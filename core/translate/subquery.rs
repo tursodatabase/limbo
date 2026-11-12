@@ -1336,6 +1336,21 @@ fn get_subquery_parser<'a>(
                 });
                 Ok(WalkControl::Continue)
             }
+            ast::Expr::FunctionCall {
+                name: _name,
+                distinctness: _distinctness,
+                args: _args,
+                order_by: _order_by,
+                within_group: _within_group,
+                filter_over: _filter_over,
+            } => {
+                // Binding expands the calls of most clauses before their
+                // subqueries are planned. A clause that is not bound, such
+                // as VALUES or RETURNING, gets the expansion here. The walk
+                // goes on into the expansion.
+                resolver.catalog.expand_call_with_subquery(expr)?;
+                Ok(WalkControl::Continue)
+            }
             _ => Ok(WalkControl::Continue),
         }
     })
