@@ -7481,7 +7481,7 @@ const VACUUM_ENC_HEXKEY: &str = "b1bbfda4f589dc9daaf004fe21111e00dc00c98237102f5
 /// VACUUM INTO with cipher+hexkey produces an encrypted destination: the rows
 /// can be read back with the matching key, and the on-disk bytes do not contain
 /// the plaintext sentinel string.
-#[turso_macros::test]
+#[turso_macros::test(mvcc)]
 fn test_vacuum_into_encrypts_destination(tmp_db: TempDatabase) -> anyhow::Result<()> {
     let _ = env_logger::try_init();
     let conn = tmp_db.connect_limbo();
@@ -7491,6 +7491,7 @@ fn test_vacuum_into_encrypts_destination(tmp_db: TempDatabase) -> anyhow::Result
     conn.execute("CREATE TABLE secrets (id INTEGER PRIMARY KEY, value TEXT)")?;
     conn.execute(format!("INSERT INTO secrets (value) VALUES ('{sentinel}')"))?;
     conn.execute("INSERT INTO secrets (value) VALUES ('another secret')")?;
+    conn.execute("PRAGMA page_size = 8192")?;
 
     let dest_dir = TempDir::new()?;
     let dest_path = dest_dir.path().join("encrypted_vacuumed.db");
@@ -7508,6 +7509,8 @@ fn test_vacuum_into_encrypts_destination(tmp_db: TempDatabase) -> anyhow::Result
         turso_core::DatabaseOpts::new().with_encryption(true),
         Arc::new(SqliteDialect),
     )?;
+    let page_size: Vec<(i64,)> = dest_conn.exec_rows("PRAGMA page_size");
+    assert_eq!(page_size, vec![(8192,)]);
     let rows: Vec<(i64, String)> = dest_conn.exec_rows("SELECT id, value FROM secrets ORDER BY id");
     assert_eq!(
         rows,
@@ -7604,6 +7607,7 @@ fn test_vacuum_into_uri_only_cipher_errors(tmp_db: TempDatabase) -> anyhow::Resu
         err.to_string(),
         "hexkey is required when cipher is provided"
     );
+    assert!(matches!(err, LimboError::InvalidArgument(_)));
     Ok(())
 }
 
@@ -7622,5 +7626,6 @@ fn test_vacuum_into_uri_only_hexkey_errors(tmp_db: TempDatabase) -> anyhow::Resu
         err.to_string(),
         "cipher is required when hexkey is provided"
     );
+    assert!(matches!(err, LimboError::InvalidArgument(_)));
     Ok(())
 }

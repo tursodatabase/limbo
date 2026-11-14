@@ -20187,22 +20187,7 @@ fn op_vacuum_into_inner(
                 };
                 let dest_path = dest_path.as_str().to_string();
                 let target = crate::util::OpenOptions::parse(&dest_path)?;
-                let encryption_opts = match (target.cipher, target.hexkey) {
-                    (Some(cipher), Some(hexkey)) => Some(EncryptionOpts { cipher, hexkey }),
-                    (Some(_), None) => {
-                        return Err(LimboError::ParseError(
-                            "hexkey is required when cipher is provided".to_string(),
-                        )
-                        .into());
-                    }
-                    (None, Some(_)) => {
-                        return Err(LimboError::ParseError(
-                            "cipher is required when hexkey is provided".to_string(),
-                        )
-                        .into());
-                    }
-                    (None, None) => None,
-                };
+                let encryption_opts = target.encryption_opts()?;
                 let output_in_memory = target.path.is_empty()
                     || target.path == crate::util::MEMORY_PATH
                     || target.mode == crate::util::OpenMode::Memory;
@@ -20308,15 +20293,17 @@ fn op_vacuum_into_inner(
                             .flags(OpenFlags::Create)
                             .db_opts(output_opts)
                             .encryption(encryption_opts.clone())
+                            .page_size(PageSize::new(page_size).expect("valid vacuum page size"))
                             .page_codec(codec.clone()),
                     )?,
-                    None => crate::Database::open_file_with_flags(
+                    None => crate::Database::open(
                         io,
                         &dest_path,
-                        OpenFlags::Create,
-                        output_opts,
-                        encryption_opts.clone(),
-                        source_db.dialect(),
+                        crate::OpenOptions::new(source_db.dialect())
+                            .flags(OpenFlags::Create)
+                            .db_opts(output_opts)
+                            .encryption(encryption_opts.clone())
+                            .page_size(PageSize::new(page_size).expect("valid vacuum page size")),
                     )?,
                 };
                 // set reserved_space on destination to match source or use encryption parameters,
@@ -20340,7 +20327,9 @@ fn op_vacuum_into_inner(
                             .with_encryption_key(encryption_key),
                     )?,
                 };
-                output_conn.reset_page_size(MAIN_DB_ID, page_size)?;
+                if output_conn.get_encryption_cipher_mode().is_none() {
+                    output_conn.reset_page_size(MAIN_DB_ID, page_size)?;
+                }
                 output_conn.set_reserved_bytes(reserved_bytes)?;
 
                 mirror_symbols(connection, &output_conn);
