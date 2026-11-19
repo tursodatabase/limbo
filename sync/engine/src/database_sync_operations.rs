@@ -2770,6 +2770,10 @@ pub async fn read_cdc_sequence_watermark<Ctx>(
     }
 }
 
+/// Writes the last synced change id. Creates the sync table if it is missing, but does not
+/// publish it to the schema cache shared by all connections: when the caller is inside a
+/// transaction, the table is not committed yet and other connections must not compile statements
+/// against it.
 pub async fn update_last_change_id<Ctx>(
     coro: &Coro<Ctx>,
     conn: &Arc<turso_core::Connection>,
@@ -2777,13 +2781,13 @@ pub async fn update_last_change_id<Ctx>(
     pull_gen: i64,
     change_id: i64,
 ) -> Result<()> {
+    if !has_table(coro, conn, TURSO_SYNC_TABLE_NAME).await? {
+        create_sync_last_change_id_table(conn)?;
+        tracing::info!("update_last_change_id(client_id={client_id}): initialized table");
+    }
     tracing::info!(
         "update_last_change_id(client_id={client_id}): pull_gen={pull_gen}, change_id={change_id}"
     );
-    if !has_table(coro, conn, TURSO_SYNC_TABLE_NAME).await? {
-        ensure_sync_last_change_id_table(coro, conn, client_id).await?;
-        tracing::info!("update_last_change_id(client_id={client_id}): initialized table");
-    }
     let mut select_stmt = conn.prepare(TURSO_SYNC_SELECT_LAST_CHANGE_ID)?;
     select_stmt.bind_at(
         1.try_into().unwrap(),
@@ -2826,72 +2830,17 @@ pub async fn update_last_change_id<Ctx>(
 }
 
 /// Ensures the local high-water mark table exists and publishes schema changes.
-pub async fn ensure_sync_last_change_id_table<Ctx>(
-    coro: &Coro<Ctx>,
-    conn: &Arc<turso_core::Connection>,
-    client_id: &str,
-) -> Result<()> {
-    for attempt in 0..=2 {
-        match conn.execute(TURSO_SYNC_CREATE_TABLE) {
-            Ok(()) => {
-                conn.publish_schema_if_newer();
-                return Ok(());
-            }
-            Err(LimboError::ParseError(err)) if err.contains("already exists") => {
-                tracing::debug!(
-                    "update_last_change_id(client_id={client_id}): sync table already exists while initializing; refreshing schema"
-                );
-                conn.publish_schema_if_newer();
-                return Ok(());
-            }
-            Err(LimboError::SchemaUpdated) => {
-                tracing::debug!(
-                    "update_last_change_id(client_id={client_id}): schema updated while initializing sync table; refreshing schema"
-                );
-                force_reparse_schema_with_retry(conn)?;
-                publish_schema_after_external_restore(
-                    conn,
-                    "sync high-water mark table initialization",
-                )?;
-                if attempt == 2 {
-                    return Ok(());
-                }
-                match has_table(coro, conn, TURSO_SYNC_TABLE_NAME).await {
-                    Ok(true) => return Ok(()),
-                    Ok(false) => continue,
-                    Err(Error::TursoError(LimboError::SchemaUpdated)) => continue,
-                    Err(error) => return Err(error),
-                }
-            }
-            Err(err) => return Err(err.into()),
-        }
-    }
-    Err(Error::DatabaseSyncEngineError(format!(
-        "failed to initialize sync high-water mark table after schema refresh: client_id={client_id}"
-    )))
-}
-
-fn force_reparse_schema_with_retry(conn: &Arc<turso_core::Connection>) -> Result<()> {
-    for attempt in 0..=2 {
-        match conn.force_reparse_schema() {
-            Ok(()) => return Ok(()),
-            Err(LimboError::SchemaUpdated) if attempt < 2 => continue,
-            Err(error) => return Err(error.into()),
-        }
-    }
+pub fn ensure_sync_last_change_id_table(conn: &Arc<turso_core::Connection>) -> Result<()> {
+    create_sync_last_change_id_table(conn)?;
+    conn.publish_schema_if_newer();
     Ok(())
 }
 
-fn publish_schema_after_external_restore(
-    conn: &Arc<turso_core::Connection>,
-    context: &str,
-) -> Result<()> {
-    conn.publish_schema_after_external_restore()
-        .map_err(|error| {
-            Error::DatabaseSyncEngineError(format!(
-                "failed to publish schema after {context}: {error}",
-            ))
-        })
+/// Creates the local high-water mark table if it is missing. Does not publish the schema to the
+/// cache shared by all connections. A schema error is returned to the caller.
+fn create_sync_last_change_id_table(conn: &Arc<turso_core::Connection>) -> Result<()> {
+    conn.execute(TURSO_SYNC_CREATE_TABLE)?;
+    Ok(())
 }
 
 pub async fn read_last_change_id<Ctx>(
