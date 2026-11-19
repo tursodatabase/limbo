@@ -871,6 +871,21 @@ fn reload_connection_after_external_restore(
     Ok(())
 }
 
+/// Publishes the schema of a pull that already committed and released the write lock. Other
+/// connections are not gated for these pulls, so one of them can commit DDL in between, and its
+/// schema must stay in the shared cache.
+fn publish_schema_after_pull_commit(
+    conn: &Arc<turso_core::Connection>,
+    context: &str,
+) -> Result<()> {
+    conn.publish_schema_after_external_restore_if_current()
+        .map_err(|error| {
+            Error::DatabaseSyncEngineError(format!(
+                "failed to publish schema after {context}: {error}",
+            ))
+        })
+}
+
 fn publish_schema_after_sync_checkpoint(conn: &Arc<turso_core::Connection>) -> Result<()> {
     conn.get_pager().clear_page_cache(true);
     match force_reparse_schema_with_retry(conn) {
@@ -3431,10 +3446,7 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
             // transition is atomic — a concurrent CDC-enabled statement never observes a
             // schema lacking turso_cdc ("no such table: turso_cdc").
             if raw_replay_refresh || recreate_cdc {
-                publish_schema_after_external_restore(
-                    &main_conn,
-                    "post-raw-WAL-replay schema publish",
-                )?;
+                publish_schema_after_pull_commit(&main_conn, "post-raw-WAL-replay schema publish")?;
             }
 
             let logical_table_names_by_stable_id =
