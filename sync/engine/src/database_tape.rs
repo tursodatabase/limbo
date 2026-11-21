@@ -172,6 +172,9 @@ impl DatabaseTape {
     pub(crate) fn mvcc_enabled(&self) -> bool {
         self.inner.mvcc_enabled()
     }
+    pub(crate) fn database(&self) -> &Arc<turso_core::Database> {
+        &self.inner
+    }
     pub(crate) fn connect_untracked(&self) -> Result<Arc<turso_core::Connection>> {
         let connection = self.inner.connect(self.connect_options())?;
         if self.disable_auto_checkpoint {
