@@ -3,6 +3,7 @@
 //! FIXME(pg-catalog): This file is temporary. An expression does not carry its type, so this file reads the type of a cast operand from the type core gives it, which for a type that is not registered is only a name (`cast_rule`, `named_cast_type`), and it has no way to convert a value where the cast is but to rewrite the expression into a call of the function `pg_cast` (`conversion_call`). Once float4, float8 and text are registered types and the expression tree is typed, the engine asks the target type for the cast with the source type in hand, calls `resolve` and `convert` of casts.rs itself, and this file goes away.
 
 use crate::casts::{convert, resolve, CastType, CastType::*, Resolution};
+use std::borrow::Cow;
 use crate::error::{sqlstate_error, sqlstate_error_with_hint};
 use crate::functions::format_type;
 use std::sync::Arc;
@@ -76,7 +77,7 @@ pub(crate) fn check_column_default(
         crate::catalog::pg_type_oid(name).expect("a type with casts has a pg_type oid")
     };
     Err(LimboError::Dialect(Box::new(DialectError {
-        code: SQLSTATE_DATATYPE_MISMATCH,
+        code: Cow::Borrowed(SQLSTATE_DATATYPE_MISMATCH),
         message: format!(
             "column \"{column_name}\" is of type {} but default expression is of type {}",
             format_type(type_oid(column_type.name()), -1),

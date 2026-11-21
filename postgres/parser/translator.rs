@@ -6700,7 +6700,6 @@ impl SequenceOptions {
                 if elem.defname == "as" && data_type.is_some() {
                     return Err(conflicting_options());
                 }
-                }
                 match elem.defname.as_str() {
                     "as" => {
                         let Some(pg_query::protobuf::node::Node::TypeName(tn)) =
@@ -6869,7 +6868,9 @@ pub(crate) fn conflicting_options() -> ParseError {
 impl From<ParseError> for ast::SequenceOptionError {
     fn from(error: ParseError) -> Self {
         match error {
-            ParseError::Sqlstate { sqlstate, message } => Self {
+            ParseError::Sqlstate {
+                sqlstate, message, ..
+            } => Self {
                 code: Some(sqlstate.to_string()),
                 message,
             },
@@ -14131,7 +14132,7 @@ mod tests {
         ] {
             let parsed = crate::parse(sql).unwrap();
             let err = try_extract_copy_from(&parsed).expect_err(sql);
-            let ParseError::Sqlstate { sqlstate, message } = &err else {
+            let ParseError::Sqlstate { sqlstate, message, .. } = &err else {
                 panic!("{sql}: {err}")
             };
             assert_eq!(*sqlstate, SQLSTATE_SYNTAX_ERROR, "{sql}");
@@ -15540,7 +15541,7 @@ mod tests {
             let err = PostgreSQLTranslator::new()
                 .translate_with_prereqs(&parsed)
                 .expect_err(sql);
-            let ParseError::Sqlstate { sqlstate, message } = &err else {
+            let ParseError::Sqlstate { sqlstate, message, .. } = &err else {
                 panic!("{sql}: {err}")
             };
             assert_eq!(*sqlstate, SQLSTATE_SYNTAX_ERROR, "{sql}");
@@ -15555,7 +15556,7 @@ mod tests {
         let err = PostgreSQLTranslator::new()
             .translate_with_prereqs(&parsed)
             .expect_err("repeated OWNED BY");
-        let ParseError::Sqlstate { sqlstate, message } = &err else {
+        let ParseError::Sqlstate { sqlstate, message, .. } = &err else {
             panic!("{err}")
         };
         assert_eq!(*sqlstate, SQLSTATE_SYNTAX_ERROR);

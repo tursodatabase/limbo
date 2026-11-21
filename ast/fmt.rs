@@ -825,9 +825,9 @@ impl WriteSql for Stmt {
                 min_value,
                 max_value,
                 cycle,
-                conflicting_options: _,
+                option_error: _,
             } => {
-                s.keyword("CREATE")?
+                s.keyword("CREATE")?;
                 s.text("SEQUENCE")?;
                 if *if_not_exists {
                     s.keyword("IF")?;

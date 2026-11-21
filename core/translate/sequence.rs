@@ -42,7 +42,6 @@ use crate::vdbe::insn::{
 };
 use crate::Connection;
 use crate::{DialectError, LimboError, Result};
-use turso_parser::ast;
 
 pub fn sequence_backing_table_name(seq_name: &str) -> String {
     String::from(SEQ_BACKING_TABLE_PREFIX) + seq_name
@@ -1090,6 +1089,8 @@ pub fn translate_create_sequence(
             Some(code) => LimboError::Dialect(Box::new(DialectError {
                 code: code.into(),
                 message: error.message,
+                detail: None,
+                hint: None,
             })),
             None => LimboError::ParseError(error.message),
         });
