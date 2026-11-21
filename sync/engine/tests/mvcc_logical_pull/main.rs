@@ -1,4 +1,5 @@
 mod concurrent_readers;
+mod app_checkpoint;
 mod fresh_bootstrap;
 mod harness;
 mod plain_frames;
