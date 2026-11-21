@@ -687,6 +687,8 @@ Inside a transaction, the checkpoint fails with `database table is locked` once 
 
 In MVCC mode, `FULL`, `RESTART` and `TRUNCATE` all run as a `TRUNCATE` checkpoint. If another checkpoint is in progress, the checkpoint fails with a busy error (`SQLITE_BUSY`) in every mode, `PASSIVE` included, and does not change the logical log.
 
+On a connection to a synced database, the checkpoint fails with an error. The sync engine keeps local changes that are not pushed yet in the WAL, so only the sync API's checkpoint may move WAL pages into the database file.
+
 ### wal_autocheckpoint
 
 Returns or sets how many pages the WAL can hold before a commit on this connection runs a checkpoint. The default is 1000 pages. Zero or a negative value turns automatic checkpoints off.
