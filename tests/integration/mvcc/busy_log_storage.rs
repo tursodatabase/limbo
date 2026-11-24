@@ -123,6 +123,10 @@ impl DurableStorage for BusyOnLogTxStorage {
         self.inner.logical_log_offset()
     }
 
+    fn logical_log_salt(&self) -> Result<u64> {
+        self.inner.logical_log_salt()
+    }
+
     fn should_checkpoint(&self) -> bool {
         self.inner.should_checkpoint()
     }
