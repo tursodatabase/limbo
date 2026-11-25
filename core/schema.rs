@@ -6729,7 +6729,10 @@ impl BTreeTable {
             })
     }
 
-    fn primary_key_constraint_collation(&self, column_name: &str) -> Option<TextCollation> {
+    pub(crate) fn primary_key_constraint_collation(
+        &self,
+        column_name: &str,
+    ) -> Option<TextCollation> {
         self.unique_sets
             .iter()
             .find(|unique_set| unique_set.is_primary_key)
