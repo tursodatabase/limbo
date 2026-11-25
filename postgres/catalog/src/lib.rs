@@ -51,6 +51,7 @@ mod text_out;
 
 pub use builtin_catalog::{BuiltinCatalog, BuiltinRows, CatalogTable};
 pub use generated::*;
+pub use text_out::push_array;
 
 #[cfg(test)]
 mod tests {
