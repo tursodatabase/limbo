@@ -17375,7 +17375,7 @@ pub fn op_rename_table(
                     check.source = None;
                 }
 
-                btree.name = Ident::new(normalized_to.clone());
+                btree.name = Ident::new(to.clone());
             }
             Table::Virtual(vtab) => {
                 Arc::make_mut(vtab).name.clone_from(&normalized_to);
