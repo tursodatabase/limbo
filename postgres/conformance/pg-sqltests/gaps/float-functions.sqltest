@@ -1,0 +1,168 @@
+# Known tursopg gaps against PostgreSQL: functions of float4 and float8
+#
+# See errors.sqltest for how a gap test reads.
+
+@database :memory:
+
+# Core's round rounds half away from zero. PostgreSQL rounds a float to the
+# nearest even number.
+@compat-gap "function:round"
+test round-of-a-float-rounds-half-to-even {
+    SELECT round(2.5::float8), round(3.5::float8), round(2.5::float4);
+}
+expect {
+    2|4|2
+}
+expect @tursopg {
+    3.0|4.0|3.0
+}
+
+# The result of abs has no registered type, so it is written as a plain REAL.
+@compat-gap "function:abs"
+test abs-of-an-infinity-is-written-as-postgres-writes-it {
+    SELECT abs('-Infinity'::float8);
+}
+expect {
+    Infinity
+}
+expect @tursopg {
+    inf
+}
+
+# The result of sum and avg has no registered type, so it is written as a
+# plain REAL.
+@compat-gap "function:sum"
+test sum-and-avg-of-floats-are-written-as-postgres-writes-them {
+    CREATE TABLE t (x float8);
+    INSERT INTO t VALUES (1.5), (2.5);
+    SELECT sum(x), avg(x) FROM t;
+}
+expect {
+    4|2
+}
+expect @tursopg {
+    4.0|2.0
+}
+
+@compat-gap "function:sum"
+test sum-of-an-infinity-and-a-number-is-written-as-postgres-writes-it {
+    CREATE TABLE t (x float8);
+    INSERT INTO t VALUES ('Infinity'), (1.5);
+    SELECT sum(x) FROM t;
+}
+expect {
+    Infinity
+}
+expect @tursopg {
+    inf
+}
+
+# Core returns NULL for these log domain errors; PostgreSQL fails.
+@compat-gap "function:ln"
+test ln-of-zero-fails {
+    SELECT ln(0::float8);
+}
+@sqlstate 2201E
+expect error {}
+expect @tursopg {
+
+}
+
+@compat-gap "function:ln"
+test ln-of-a-negative-number-fails {
+    SELECT ln(-1::float8);
+}
+@sqlstate 2201E
+expect error {}
+expect @tursopg {
+
+}
+
+# The engine writes an element of an array by its engine kind, not with the
+# output of its type.
+@compat-gap "type:float8"
+test array-of-floats-is-written-as-postgres-writes-it {
+    CREATE TABLE t (x float8);
+    INSERT INTO t VALUES ('NaN'), ('Infinity'), ('-Infinity'), ('-0'), (1.5);
+    SELECT array_agg(x), ARRAY[0.1::float4, 1e6::float4] FROM t;
+}
+expect {
+    {NaN,Infinity,-Infinity,-0,1.5}|{0.1,1e+06}
+}
+expect @tursopg {
+    {NaN,inf,-inf,0.0,1.5}|{0.10000000149011612,1000000.0}
+}
+
+# An operator on a float and a value of another type, such as an integer or a
+# decimal, has no pg_operator row for exactly these types. PostgreSQL casts
+# the other operand to float8 and runs float8pl or its kin. Here the engine
+# runs its own operator, so the result has no registered type and an overflow
+# is not an error.
+@compat-gap "operator:float8 + int4"
+test float-and-integer-arithmetic-gives-a-float8 {
+    SELECT 2::float8 + 1, 'Infinity'::float8 * 2;
+}
+expect {
+    3|Infinity
+}
+expect @tursopg {
+    3.0|inf
+}
+
+@compat-gap "operator:float8 * int4"
+test float-and-integer-overflow-fails {
+    SELECT 1e308::float8 * 10;
+}
+@sqlstate 22003
+expect error {}
+expect @tursopg {
+    inf
+}
+
+# Core returns NaN for the square root of a negative number; PostgreSQL fails.
+@compat-gap "function:sqrt"
+test sqrt-of-a-negative-number-fails {
+    SELECT sqrt(-1::float8);
+}
+@sqlstate 2201F
+expect error {}
+expect @tursopg {
+    NaN
+}
+
+# `||`, concat and format write a float by its engine kind, not with the
+# output of its type.
+@compat-gap "type:float4"
+test float4-in-a-text-expression-is-written-as-postgres-writes-it {
+    SELECT 0.1::float4 || '', concat(0.1::float4), format('%s', 0.1::float4);
+}
+expect {
+    0.1|0.1|0.1
+}
+expect @tursopg {
+    0.100000001490116|0.100000001490116|0.100000001490116
+}
+
+@compat-gap "type:float8"
+test float8-in-a-text-expression-is-written-as-postgres-writes-it {
+    SELECT 1e20::float8 || '', concat('Infinity'::float8), format('%s', 1e20::float8);
+}
+expect {
+    1e+20|Infinity|1e+20
+}
+expect @tursopg {
+    1.0e+20|Inf|1.0e+20
+}
+
+# pg_cast has the rows of these casts, but their functions float4_numeric and
+# float8_numeric, which keep 6 and 15 digits, need the numeric type.
+@compat-gap "cast:float4 -> numeric"
+test float-cast-to-numeric-keeps-the-digits-of-its-type {
+    SELECT 0.1::float4::numeric, 312985.12::float4::numeric, (1::float8 / 3::float8)::numeric;
+}
+expect {
+    0.1|312985|0.333333333333333
+}
+expect @tursopg {
+    0.10000000149011612|312985.125|0.3333333333333333
+}
