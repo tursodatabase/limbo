@@ -20,6 +20,7 @@ mod uuid;
 mod vector;
 
 pub(crate) use bytea_functions::{bytea_to_int, int_to_bytea, register_bytea_functions};
+pub(crate) use float::convert_float;
 pub(crate) use float_operators::{register_float_operator_functions, FloatOperator, FloatType};
 pub use integer::IntegerType;
 pub(crate) use integer_operators::{register_integer_operator_functions, IntegerOperator};
