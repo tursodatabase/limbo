@@ -12,7 +12,7 @@ use crate::{
         expression_index::normalize_expr_for_index_matching,
         optimizer::access_method::AccessMethodParams,
         optimizer::constraints::{
-            usable_constraints_for_lhs_mask, Constraint, RangeConstraintRef, TableConstraints,
+            automatic_index_key, Constraint, RangeConstraintRef, TableConstraints,
         },
         plan::{
             GroupBy, IterationDirection, JoinInfo, JoinedTable, Operation, Plan, Scan,
@@ -349,9 +349,10 @@ pub fn plan_satisfies_order_target(
                 constraint_refs,
             } => {
                 if *build_index {
-                    let constraint_refs = usable_constraints_for_lhs_mask(
-                        &table_constraints[*table_index].constraints,
-                        &table_constraints[*table_index].temporary_index_terms,
+                    let constraints = &table_constraints[*table_index];
+                    let (_, constraint_refs) = automatic_index_key(
+                        &constraints.constraints,
+                        &constraints.temporary_index_terms,
                         &prior_tables,
                         *table_index,
                     );
