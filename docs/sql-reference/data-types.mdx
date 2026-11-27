@@ -27,9 +27,13 @@ SELECT typeof(x'CAFE');    -- 'blob'
 ```
 
 A floating-point NaN is `NULL`. This applies to results
-from arithmetic, functions, and extensions, and to NaN bits in a database REAL
-field. Table reads and index lookups use the same rule. Positive and negative
-infinity remain REAL values.
+from arithmetic, functions, and extensions. Positive and negative infinity
+remain REAL values.
+
+Turso and SQLite do not write NaN bits to a REAL field. If another program
+wrote them, Turso reads them as `NULL`, as SQLite does. One NaN bit pattern,
+`0x7ff800545552534f`, is reserved for internal use: do not write it to a
+database file.
 
 ## Type Affinity
 
