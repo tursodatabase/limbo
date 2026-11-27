@@ -37,8 +37,8 @@ use turso_pg_parser::sqlstate::{
 
 use crate::error::{sql_parse_error, sqlstate_error};
 
-use turso_pg_parser::translator::BOOTSTRAP_SUPERUSER_NAME;
 pub use turso_pg_parser::translator::{is_catalog_table_name, is_catalog_view_name};
+use turso_pg_parser::translator::{type_token, BOOTSTRAP_SUPERUSER_NAME};
 use turso_pg_parser::translator::{PG_CLASS_OID, PG_NAMESPACE_OID};
 
 /// PostgreSQL uses OID zero when no object is referenced.
@@ -424,7 +424,7 @@ impl Dialect for PostgresDialect {
             return Ok(());
         }
         let Some(type_def) = schema
-            .get_type_def_unchecked(name)
+            .get_type_def_unchecked(&type_token(name))
             .filter(|type_def| !type_def.is_builtin)
         else {
             return Ok(());
@@ -457,7 +457,7 @@ impl Dialect for PostgresDialect {
             return Err(crate::error::type_outside_public());
         }
         if let Some(type_def) = schema
-            .get_type_def_unchecked(name)
+            .get_type_def_unchecked(&type_token(name))
             .filter(|type_def| !type_def.is_builtin && type_def.name != name)
         {
             return Err(names_differ_only_in_case("two types", &type_def.name, name));
