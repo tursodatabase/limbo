@@ -1770,6 +1770,8 @@ enum JsonElement {
     Number,
     /// The value as it is, since it is already JSON.
     Json,
+    /// The value as jsonb writes it: `{"a": 1, "b": 2}`.
+    Jsonb,
     /// `"\\x0102"`: the bytes in hex, as a string.
     Bytea,
     /// A JSON string with a `T` between the date and the time.
@@ -1788,8 +1790,11 @@ impl JsonElement {
     fn of_type(name: &str) -> Self {
         match name {
             "boolean" => Self::Boolean,
-            "integer" | "smallint" | "bigint" | "real" | "numeric" => Self::Number,
-            "json" | "jsonb" => Self::Json,
+            "integer" | "smallint" | "bigint" | "int2" | "int4" | "int8" | "real" | "numeric" => {
+                Self::Number
+            }
+            "json" => Self::Json,
+            "jsonb" => Self::Jsonb,
             // A cast to bytea is a cast to blob, so a blob is a bytea.
             "bytea" | "blob" => Self::Bytea,
             "timestamp" => Self::Timestamp,
@@ -1824,18 +1829,23 @@ fn write_json_array_level(
             Value::Null => json.push_str("null"),
             // Only the outermost level gets line feeds, as in PostgreSQL.
             _ if inner_level => write_json_array_level(element, layout, ",", level + 1, json)?,
-            _ => write_json_element(element, layout.element, json),
+            _ => write_json_element(element, layout.element, json)?,
         }
     }
     json.push(']');
     Ok(())
 }
 
-fn write_json_element(element: &Value, kind: JsonElement, json: &mut String) {
+fn write_json_element(element: &Value, kind: JsonElement, json: &mut String) -> Result<()> {
     match (kind, element) {
         (JsonElement::Boolean, Value::Numeric(Numeric::Integer(0))) => json.push_str("false"),
         (JsonElement::Boolean, Value::Numeric(_)) => json.push_str("true"),
         (JsonElement::Json, Value::Text(text)) => json.push_str(text.as_str()),
+        // tursopg keeps a jsonb value as the text it was given, so it is read
+        // and written again in the form PostgreSQL gives it.
+        (JsonElement::Jsonb, Value::Text(text)) => {
+            write_jsonb_text(&read_json_document(text.as_str())?, json)
+        }
         (JsonElement::Timestamp, Value::Text(text)) => {
             write_json_string(&text.as_str().replacen(' ', "T", 1), json)
         }
@@ -1843,6 +1853,15 @@ fn write_json_element(element: &Value, kind: JsonElement, json: &mut String) {
             &format!("{}+00:00", text.as_str().replacen(' ', "T", 1)),
             json,
         ),
+        // A numeric value is read as its text, such as `1.50`, and written as
+        // numeric writes it, which is also a JSON number. NaN and the
+        // infinities are not numbers, so they are strings.
+        (JsonElement::Number, Value::Text(text)) => {
+            match turso_core::format_numeric_text(text.as_str()) {
+                Ok(number) => json.push_str(&number),
+                Err(_) => write_json_string(text.as_str(), json),
+            }
+        }
         (JsonElement::Text, Value::Numeric(number)) => {
             write_json_string(&Value::Numeric(*number).to_string(), json)
         }
@@ -1861,6 +1880,68 @@ fn write_json_element(element: &Value, kind: JsonElement, json: &mut String) {
             write_json_string(&format!("\\x{}", hex::encode(bytes.as_slice())), json)
         }
         (_, Value::Null) => json.push_str("null"),
+    }
+    Ok(())
+}
+
+/// Writes the jsonb value `node` as PostgreSQL's jsonb_out writes it: a space
+/// after each `,` and `:`, the fields of an object ordered by the length of
+/// their names and then by their bytes, and numbers as numeric writes them.
+///
+/// A list of the steps that are left does the work, not a function that calls
+/// itself for each level, for the reason that read_json_document gives.
+fn write_jsonb_text(node: &JsonNode, out: &mut String) {
+    enum Step<'a> {
+        Node(&'a JsonNode),
+        Name(&'a str),
+        Text(&'static str),
+    }
+    let mut steps = vec![Step::Node(node)];
+    while let Some(step) = steps.pop() {
+        let node = match step {
+            Step::Node(node) => node,
+            Step::Name(name) => {
+                push_json_string(name, out);
+                out.push_str(": ");
+                continue;
+            }
+            Step::Text(text) => {
+                out.push_str(text);
+                continue;
+            }
+        };
+        match node {
+            JsonNode::Null => out.push_str("null"),
+            JsonNode::Bool(true) => out.push_str("true"),
+            JsonNode::Bool(false) => out.push_str("false"),
+            JsonNode::Number(number) => out.push_str(&number.to_string()),
+            JsonNode::String(string) => push_json_string(string, out),
+            JsonNode::Array(elements) => {
+                out.push('[');
+                steps.push(Step::Text("]"));
+                // The steps are taken from the end, so they are pushed in
+                // reverse order.
+                for (i, element) in elements.iter().enumerate().rev() {
+                    steps.push(Step::Node(element));
+                    if i > 0 {
+                        steps.push(Step::Text(", "));
+                    }
+                }
+            }
+            JsonNode::Object(fields) => {
+                out.push('{');
+                steps.push(Step::Text("}"));
+                let mut fields: Vec<&(String, JsonNode)> = fields.iter().collect();
+                fields.sort_by(|(a, _), (b, _)| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+                for (i, (name, value)) in fields.iter().enumerate().rev() {
+                    steps.push(Step::Node(value));
+                    steps.push(Step::Name(name));
+                    if i > 0 {
+                        steps.push(Step::Text(", "));
+                    }
+                }
+            }
+        }
     }
 }
 
