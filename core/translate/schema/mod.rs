@@ -1040,7 +1040,10 @@ fn derive_ctas_schema(
     // Collect names first, then make them unique as a FROM subquery does.
     let mut names: Vec<String> = result_columns
         .iter()
-        .map(|col| col.name_or_expr(table_refs))
+        .map(|col| {
+            col.output_column_name(table_refs)
+                .map_or_else(|| col.expr.to_string(), String::from)
+        })
         .collect();
     crate::translate::plan::make_column_names_unique(&mut names);
 

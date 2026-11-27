@@ -3,7 +3,7 @@ use crate::ast;
 use crate::namespace::NamespaceId;
 use crate::schema::ColDef;
 use crate::translate::expand::star_column_uses_merged_value;
-use crate::translate::expr::WalkControl;
+use crate::translate::expr::{skip_parens_and_collate, unwrap_parens, WalkControl};
 use crate::translate::plan::{
     left_using_column_sources, unqualified_column_sources, ColumnLookup, JoinInfo, JoinType,
 };
@@ -527,7 +527,7 @@ fn extract_view_columns_inner(
                     .as_ref()
                     .filter(|alias| !matches!(alias, ast::As::ImplicitColumnName(_)))
                     .map(|alias| alias.name().as_str().to_string())
-                    .or_else(|| extract_column_name_from_expr(expr))
+                    .or_else(|| view_column_reference_name(expr, &sources))
                     .unwrap_or_else(|| expr.to_string());
                 let mut column = view_result_column(expr, &sources);
                 column.column.name = Some(name);
@@ -609,6 +609,31 @@ pub(crate) fn select_table_column_names(
         .filter_map(view_column_name)
         .map(normalize_ident)
         .collect())
+}
+
+/// The name of `expr` if it is a column reference, which
+/// [extract_column_name_from_expr] gives. A bare name that no source has is
+/// not a column reference but a double-quoted string, as in SQLite, and the
+/// text as written names the column.
+///
+/// FIXME: A source that was not found, such as a table of main that a TEMP
+/// view reads, can have the column. Thus a bare double-quoted name can be a
+/// column or a string. Such a name does not skip COLLATE, so that it keeps
+/// the name that it had before COLLATE was skipped: `"x"` is named x, as a
+/// column, and `"x" COLLATE nocase` by its text, as a string. When the
+/// tables of main are found here, SQLite's name replaces both.
+fn view_column_reference_name(expr: &ast::Expr, sources: &[ViewSource]) -> Option<String> {
+    let reference = skip_parens_and_collate(expr);
+    if let ast::Expr::Id(name) = reference {
+        if view_referenced_column(reference, sources).is_none() {
+            let all_sources_found = sources.iter().all(|source| !source.columns.is_empty());
+            let under_collate = !matches!(unwrap_parens(expr), Ok(ast::Expr::Id(_)));
+            if all_sources_found || (name.quoted_with('"') && under_collate) {
+                return None;
+            }
+        }
+    }
+    extract_column_name_from_expr(expr)
 }
 
 fn view_result_column(expr: &ast::Expr, sources: &[ViewSource]) -> ViewColumn {

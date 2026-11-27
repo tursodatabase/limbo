@@ -16,8 +16,9 @@ use crate::translate::emitter::{OperationMode, Resolver};
 use crate::translate::expand::{expand_select, CteScope};
 use crate::translate::expr::expr_type::select_column_type;
 use crate::translate::expr::{
-    bind_and_rewrite_expr, expr_contains_function_that_changes_within_statement, expr_vector_size,
-    walk_expr, walk_expr_mut, BindScope, WalkControl,
+    bind_and_rewrite_expr, column_reference_name,
+    expr_contains_function_that_changes_within_statement, expr_vector_size,
+    skip_parens_and_collate, walk_expr, walk_expr_mut, BindScope, WalkControl,
 };
 use crate::translate::group_by::compute_group_by_sort_order;
 use crate::translate::optimizer::{optimize_plan, Optimizable};
@@ -136,7 +137,12 @@ fn insert_value_sources(
             ]);
         }
     }
-    let (_, types) = crate::translate::plan::query_output_columns(plan, None, resolver)?;
+    let (_, types) = crate::translate::plan::query_output_columns(
+        plan,
+        None,
+        crate::translate::plan::OutputColumnNames::AsWritten,
+        resolver,
+    )?;
     Ok(types
         .into_iter()
         .map(|ty| crate::translate::expr::expr_type::dialect_cast_source(ty, resolver.schema()))
@@ -790,6 +796,9 @@ fn finish_select_plan(
                     unreachable!("expand_select replaces every * in the result columns")
                 }
                 ResultColumn::Expr(mut expr, maybe_alias) => {
+                    // Take the name before binding replaces the identifier.
+                    let written_name =
+                        column_reference_name(&expr).map(|name| name.as_str().to_string());
                     bind_and_rewrite_expr(
                         &mut expr,
                         Some(&mut plan.table_references),
@@ -803,18 +812,22 @@ fn finish_select_plan(
                         Some(&mut windows),
                         &mut named_windows,
                     )?;
-                    let (alias, implicit_column_name) = match &maybe_alias {
+                    let (alias, implicit_column_name, written_name) = match &maybe_alias {
                         Some(ast::As::As(name)) | Some(ast::As::Elided(name)) => {
-                            (Some(name.as_str().to_string()), None)
+                            (Some(name.as_str().to_string()), None, None)
                         }
                         Some(ast::As::ImplicitColumnName(name)) => {
-                            (None, Some(name.as_str().to_string()))
+                            (None, Some(name.as_str().to_string()), written_name)
                         }
-                        None => (None, None),
+                        Some(ast::As::ReplacedColumnName(name)) => {
+                            (None, None, Some(name.as_str().to_string()))
+                        }
+                        None => (None, None, written_name),
                     };
                     plan.result_columns.push(ResultSetColumn {
                         alias,
                         implicit_column_name,
+                        written_name,
                         expr: *expr,
                         contains_aggregates,
                         values_condition_type: None,
@@ -1220,6 +1233,7 @@ fn prepare_values_plan(
             expr: ast::Expr::Literal(ast::Literal::Numeric(i.to_string())),
             alias: Some(format!("column{}", i + 1)),
             implicit_column_name: None,
+            written_name: None,
             contains_aggregates: false,
             values_condition_type: None,
         });
@@ -1610,7 +1624,7 @@ fn bind_sort_term(
     }
     check_sort_name_is_one_output_column(expr, clause, plan, resolver)?;
     let (is_name, reads_aliases) = match resolver.catalog.dialect.sort_term_matching() {
-        SortTermMatching::Sqlite => (bare_name(skip_collate(expr)).is_some(), true),
+        SortTermMatching::Sqlite => (bare_name(skip_parens_and_collate(expr)).is_some(), true),
         SortTermMatching::Sql92 => {
             let is_name = bare_name(expr).is_some();
             (is_name, is_name)
@@ -1838,16 +1852,6 @@ fn bare_name(expr: &ast::Expr) -> Option<&ast::Name> {
         ast::Expr::Id(name) => Some(name),
         ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => bare_name(&exprs[0]),
         _ => None,
-    }
-}
-
-/// `expr` without the COLLATE operators and parentheses around it, like
-/// SQLite's sqlite3ExprSkipCollate.
-fn skip_collate(expr: &ast::Expr) -> &ast::Expr {
-    match expr {
-        ast::Expr::Collate(inner, _) => skip_collate(inner),
-        ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => skip_collate(&exprs[0]),
-        _ => expr,
     }
 }
 
