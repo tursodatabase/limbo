@@ -797,8 +797,19 @@ fn finish_select_plan(
                 }
                 ResultColumn::Expr(mut expr, maybe_alias) => {
                     // Take the name before binding replaces the identifier.
-                    let written_name =
-                        column_reference_name(&expr).map(|name| name.as_str().to_string());
+                    // SQLite parses TRUE and FALSE as identifiers, so they
+                    // are names as written too.
+                    let true_false_are_identifiers =
+                        resolver.catalog.dialect.parses_true_false_as_identifiers();
+                    let written_name = match skip_parens_and_collate(&expr) {
+                        ast::Expr::Literal(ast::Literal::True) if true_false_are_identifiers => {
+                            Some("true".to_string())
+                        }
+                        ast::Expr::Literal(ast::Literal::False) if true_false_are_identifiers => {
+                            Some("false".to_string())
+                        }
+                        _ => column_reference_name(&expr).map(|name| name.as_str().to_string()),
+                    };
                     bind_and_rewrite_expr(
                         &mut expr,
                         Some(&mut plan.table_references),

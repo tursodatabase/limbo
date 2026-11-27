@@ -133,7 +133,9 @@ pub struct ResultSetColumn {
     pub implicit_column_name: Option<String>,
     /// The name of a column reference without an alias, as written and
     /// without its table: `X` in `SELECT t.X`, `rowid` in `SELECT rowid`.
-    /// It names the column in a FROM subquery or a CTE.
+    /// The keywords TRUE and FALSE have the names true and false, as SQLite
+    /// parses them as identifiers. It names the column in a FROM subquery or
+    /// a CTE.
     pub(crate) written_name: Option<String>,
     // TODO: encode which aggregates (e.g. index bitmask of plan.aggregates) are present in this column
     pub contains_aggregates: bool,
@@ -3279,8 +3281,48 @@ fn subquery_output_columns(
 ) -> Result<(alloc::Vec<Column>, alloc::Vec<ExprType>)> {
     let (mut columns, column_types) =
         query_output_columns(plan, explicit_columns, names, resolver)?;
-    make_column_names_unique(columns.iter_mut().filter_map(|column| column.name.as_mut()));
+    make_stored_column_names(
+        columns
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(index, column)| Some((index, column.name.as_mut()?))),
+        resolver.catalog.dialect.as_ref(),
+    );
     Ok((columns, column_types))
+}
+
+/// Gives the stored columns of a subquery, a CTE, a view or CREATE TABLE AS
+/// the names that SQLite's sqlite3ColumnsFromExprList() gives them. `names`
+/// has each name with the 0-based index of its column. A column named true
+/// or false is named columnN, and a name that an earlier name already uses
+/// gets a `:N` suffix.
+pub(crate) fn make_stored_column_names<'a>(
+    names: impl IntoIterator<Item = (usize, &'a mut String)>,
+    dialect: &dyn crate::dialect::Dialect,
+) {
+    make_column_names_unique(names.into_iter().map(|(index, name)| {
+        *name = stored_column_name(std::mem::take(name), index, dialect);
+        name
+    }));
+}
+
+/// The name a stored column gets from the name `name` of the column at the
+/// 0-based `index`. SQLite's sqlite3ColumnsFromExprList() does not name a
+/// column true or false, also when an alias or a column list gives that
+/// name, and uses columnN instead. It keeps the name when `dialect` does
+/// not parse TRUE and FALSE as identifiers.
+pub(crate) fn stored_column_name(
+    name: String,
+    index: usize,
+    dialect: &dyn crate::dialect::Dialect,
+) -> String {
+    if dialect.parses_true_false_as_identifiers()
+        && (name.eq_ignore_ascii_case("true") || name.eq_ignore_ascii_case("false"))
+    {
+        format!("column{}", index + 1)
+    } else {
+        name
+    }
 }
 
 /// Make column names unique as SQLite's sqlite3ColumnsFromExprList() does.

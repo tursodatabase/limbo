@@ -1037,7 +1037,7 @@ fn derive_ctas_schema(
         _ => None,
     };
 
-    // Collect names first, then make them unique as a FROM subquery does.
+    // Collect names first, then name them as a FROM subquery does.
     let mut names: Vec<String> = result_columns
         .iter()
         .map(|col| {
@@ -1045,7 +1045,10 @@ fn derive_ctas_schema(
                 .map_or_else(|| col.expr.to_string(), String::from)
         })
         .collect();
-    crate::translate::plan::make_column_names_unique(&mut names);
+    crate::translate::plan::make_stored_column_names(
+        names.iter_mut().enumerate(),
+        resolver.catalog.dialect.as_ref(),
+    );
 
     let mut sql_parts = Vec::with_capacity(result_columns.len());
     let mut col_defs = Vec::with_capacity(result_columns.len());
