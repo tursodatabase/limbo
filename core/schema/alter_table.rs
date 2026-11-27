@@ -1,8 +1,8 @@
-use crate::alloc::TursoIteratorExt;
 use crate::ast;
 use crate::namespace::NamespaceId;
 use crate::schema::view::{extract_view_columns, ViewColumnSchema};
 use crate::translate::expr::{walk_expr_mut, WalkControl};
+use crate::translate::plan::stored_column_name;
 use crate::util::normalize_ident;
 use crate::{
     schema::{Column, Schema},
@@ -122,6 +122,7 @@ mod rename_column_view {
         let rewrite_result = (|| -> Result<Option<RewrittenView>> {
             let original_select = select.clone();
             let original_columns = schema.view_columns(
+                dialect,
                 namespace,
                 &original_select,
                 view_columns.iter().map(|column| column.col_name.as_str()),
@@ -139,14 +140,13 @@ mod rename_column_view {
             let sql_changed =
                 rewrite_view_select_for_column_rename(&mut select, &ctx, &[], visiting_views)?;
 
-            let view_column_schema = extract_view_columns(namespace, &select, schema)?;
-            let mut final_columns = apply_view_column_rename(view_column_schema, &ctx);
-
-            for (i, indexed_col) in view_columns.iter().enumerate() {
-                if let Some(col) = final_columns.get_mut(i) {
-                    col.name = Some(indexed_col.col_name.as_str().to_string());
-                }
-            }
+            let mut view_column_schema = extract_view_columns(namespace, &select, schema, dialect)?;
+            rename_target_columns(&mut view_column_schema, &ctx);
+            view_column_schema.rename_columns(
+                view_columns.iter().map(|column| column.col_name.as_str()),
+                dialect,
+            );
+            let final_columns = view_column_schema.flat_columns()?;
 
             let columns_changed = !columns_equivalent(&original_columns, &final_columns);
 
@@ -175,39 +175,6 @@ mod rename_column_view {
         })();
         visiting_views.remove(&current_view_name);
         rewrite_result
-    }
-
-    fn apply_view_column_rename(
-        view_columns: ViewColumnSchema,
-        ctx: &ViewRewriteCtx,
-    ) -> crate::alloc::Vec<Column> {
-        let target_norm = ctx.target_table_norm.as_str();
-        let mut columns = view_columns.columns;
-
-        for view_column in &mut columns {
-            if view_column.table_index == usize::MAX || view_column.named_by_alias {
-                continue;
-            }
-            let table = &view_columns.tables[view_column.table_index];
-            if table_name_matches_target(
-                &table.name,
-                table.db_name.as_deref(),
-                target_norm,
-                &ctx.local_qualifiers,
-            ) {
-                if let Some(ref mut name) = view_column.column.name {
-                    if name.as_str().eq_ignore_ascii_case(ctx.old_column) {
-                        *name = ctx.new_column.to_string();
-                    }
-                }
-            }
-        }
-
-        columns
-            .into_iter()
-            .map(|vc| vc.column)
-            .try_collect()
-            .expect(crate::alloc::ALLOC_ERR_MSG)
     }
 
     fn columns_equivalent(left: &[Column], right: &[Column]) -> bool {
@@ -312,7 +279,7 @@ mod rename_column_view {
                 changed |= cte_changed;
                 let mut after_cols = select_output_columns(&cte.select, ctx, true)?;
                 apply_explicit_column_names(&mut after_cols, &cte.columns);
-                let rename_map = build_rename_map(&before_cols, &after_cols, &ctx.old_column_norm);
+                let rename_map = build_rename_map(&before_cols, &after_cols, ctx);
                 ctes.insert(
                     normalize_ident(cte.tbl_name.as_str()),
                     CteInfo {
@@ -639,10 +606,20 @@ mod rename_column_view {
                             ctx.new_column,
                             visiting_views,
                         )? {
-                            rename_map = build_rename_map_from_columns(
-                                &view.columns,
-                                &rewritten.columns,
-                                &ctx.old_column_norm,
+                            // A column without a name is named ?, as in
+                            // select_output_columns().
+                            let names = |columns: &[Column]| -> Vec<String> {
+                                columns
+                                    .iter()
+                                    .map(|column| {
+                                        column.name.clone().unwrap_or_else(|| "?".to_string())
+                                    })
+                                    .collect()
+                            };
+                            rename_map = build_rename_map(
+                                &names(&view.columns),
+                                &names(&rewritten.columns),
+                                ctx,
                             );
                         }
 
@@ -699,7 +676,7 @@ mod rename_column_view {
                     visiting_views,
                 )?;
                 let after_cols = select_output_columns(select, ctx, true)?;
-                let rename_map = build_rename_map(&before_cols, &after_cols, &ctx.old_column_norm);
+                let rename_map = build_rename_map(&before_cols, &after_cols, ctx);
                 let qualifiers = alias
                     .as_ref()
                     .map(|alias| vec![normalize_ident(alias_name(alias))])
@@ -726,7 +703,7 @@ mod rename_column_view {
                     visiting_views,
                 )?;
                 let after_cols = from_clause_output_columns(from_clause, ctx, true)?;
-                let rename_map = build_rename_map(&before_cols, &after_cols, &ctx.old_column_norm);
+                let rename_map = build_rename_map(&before_cols, &after_cols, ctx);
                 let qualifiers = alias
                     .as_ref()
                     .map(|alias| vec![normalize_ident(alias_name(alias))])
@@ -829,28 +806,45 @@ mod rename_column_view {
         old_column_norm: &str,
         new_column: &str,
     ) -> bool {
-        let apply_rename = |source: &ViewSourceInfo, set_name: &mut dyn FnMut(String)| {
-            if source.is_target_table {
-                set_name(new_column.to_string());
-                return true;
-            }
-            if let Some(mapped) = source.rename_map.get(old_column_norm) {
-                set_name(mapped.to_string());
-                return true;
-            }
-            false
+        // A view that the FROM clause reads can give a new name also to a
+        // column whose name is not the renamed column, such as a rowid named
+        // after it. The `rename_map` of the source has the old names.
+        let may_rename = |name: &str| {
+            let name_norm = normalize_ident(name);
+            name_norm.eq_ignore_ascii_case(old_column_norm)
+                || sources
+                    .iter()
+                    .chain(outer_scopes.iter().flat_map(|scope| scope.iter()))
+                    .any(|source| source.rename_map.contains_key(&name_norm))
         };
+        let apply_rename =
+            |source: &ViewSourceInfo, name: &str, set_name: &mut dyn FnMut(String)| {
+                let name_norm = normalize_ident(name);
+                if source.is_target_table {
+                    if !name_norm.eq_ignore_ascii_case(old_column_norm) {
+                        return false;
+                    }
+                    set_name(new_column.to_string());
+                    return true;
+                }
+                if let Some(mapped) = source.rename_map.get(&name_norm) {
+                    set_name(mapped.to_string());
+                    return true;
+                }
+                false
+            };
 
         match expr {
             ast::Expr::Qualified(ns, col) => {
                 let ns_norm = normalize_ident(ns.as_str());
-                if !col.as_str().eq_ignore_ascii_case(old_column_norm) {
+                if !may_rename(col.as_str()) {
                     return false;
                 }
+                let col_name = col.as_str().to_string();
                 let (source, local_ambiguous) =
                     resolve_qualified(sources, &ns_norm, local_qualifiers);
                 if let Some(source) = source {
-                    return apply_rename(source, &mut |name| {
+                    return apply_rename(source, &col_name, &mut |name| {
                         *col = ast::Name::exact(name);
                     });
                 }
@@ -860,7 +854,7 @@ mod rename_column_view {
                 for scope in outer_scopes {
                     let (source, ambiguous) = resolve_qualified(scope, &ns_norm, local_qualifiers);
                     if let Some(source) = source {
-                        return apply_rename(source, &mut |name| {
+                        return apply_rename(source, &col_name, &mut |name| {
                             *col = ast::Name::exact(name);
                         });
                     }
@@ -875,13 +869,14 @@ mod rename_column_view {
                     return false;
                 }
                 let ns_norm = normalize_ident(ns.as_str());
-                if !col.as_str().eq_ignore_ascii_case(old_column_norm) {
+                if !may_rename(col.as_str()) {
                     return false;
                 }
+                let col_name = col.as_str().to_string();
                 let (source, local_ambiguous) =
                     resolve_qualified(sources, &ns_norm, std::slice::from_ref(&schema_norm));
                 if let Some(source) = source {
-                    return apply_rename(source, &mut |name| {
+                    return apply_rename(source, &col_name, &mut |name| {
                         *col = ast::Name::exact(name);
                     });
                 }
@@ -892,7 +887,7 @@ mod rename_column_view {
                     let (source, ambiguous) =
                         resolve_qualified(scope, &ns_norm, std::slice::from_ref(&schema_norm));
                     if let Some(source) = source {
-                        return apply_rename(source, &mut |name| {
+                        return apply_rename(source, &col_name, &mut |name| {
                             *col = ast::Name::exact(name);
                         });
                     }
@@ -902,13 +897,13 @@ mod rename_column_view {
                 }
             }
             ast::Expr::Id(col) | ast::Expr::Name(col) => {
-                if !col.as_str().eq_ignore_ascii_case(old_column_norm) {
+                if !may_rename(col.as_str()) {
                     return false;
                 }
                 let col_norm = normalize_ident(col.as_str());
                 let (source, local_ambiguous) = resolve_unqualified(sources, &col_norm);
                 if let Some(source) = source {
-                    return apply_rename(source, &mut |name| {
+                    return apply_rename(source, &col_norm, &mut |name| {
                         *expr = ast::Expr::Id(ast::Name::exact(name));
                     });
                 }
@@ -918,7 +913,7 @@ mod rename_column_view {
                 for scope in outer_scopes {
                     let (source, ambiguous) = resolve_unqualified(scope, &col_norm);
                     if let Some(source) = source {
-                        return apply_rename(source, &mut |name| {
+                        return apply_rename(source, &col_norm, &mut |name| {
                             *expr = ast::Expr::Id(ast::Name::exact(name));
                         });
                     }
@@ -1005,34 +1000,45 @@ mod rename_column_view {
         ctx: &ViewRewriteCtx,
         apply_rename: bool,
     ) -> Result<Vec<String>> {
-        let view_columns = extract_view_columns(ctx.namespace, select, ctx.schema)?;
-        let mut columns = view_columns.columns;
+        let mut view_columns =
+            extract_view_columns(ctx.namespace, select, ctx.schema, ctx.dialect)?;
         if apply_rename {
-            let target_norm = ctx.target_table_norm.as_str();
-            for view_column in &mut columns {
-                if view_column.table_index == usize::MAX || view_column.named_by_alias {
-                    continue;
-                }
-                let table = &view_columns.tables[view_column.table_index];
-                if table_name_matches_target(
-                    &table.name,
-                    table.db_name.as_deref(),
-                    target_norm,
-                    &ctx.local_qualifiers,
-                ) {
-                    if let Some(ref mut name) = view_column.column.name {
-                        if name.as_str().eq_ignore_ascii_case(ctx.old_column) {
-                            *name = ctx.new_column.to_string();
-                        }
-                    }
-                }
-            }
+            rename_target_columns(&mut view_columns, ctx);
         }
 
-        Ok(columns
+        Ok(view_columns
+            .columns
             .into_iter()
             .map(|vc| vc.column.name.unwrap_or_else(|| "?".to_string()))
             .collect())
+    }
+
+    /// Gives the new name to each column of `view_columns` that reads the
+    /// renamed column of the target table, unless an `AS` alias names it.
+    /// The names are stored names, so a column that reads a column named
+    /// true or false has the name columnN (see [stored_column_name]).
+    fn rename_target_columns(view_columns: &mut ViewColumnSchema, ctx: &ViewRewriteCtx) {
+        let target_norm = ctx.target_table_norm.as_str();
+        for (index, view_column) in view_columns.columns.iter_mut().enumerate() {
+            if view_column.table_index == usize::MAX || view_column.named_by_alias {
+                continue;
+            }
+            let table = &view_columns.tables[view_column.table_index];
+            if !table_name_matches_target(
+                &table.name,
+                table.db_name.as_deref(),
+                target_norm,
+                &ctx.local_qualifiers,
+            ) {
+                continue;
+            }
+            let stored_name = |name: &str| stored_column_name(name.to_string(), index, ctx.dialect);
+            if let Some(name) = &mut view_column.column.name {
+                if name.eq_ignore_ascii_case(&stored_name(ctx.old_column)) {
+                    *name = stored_name(ctx.new_column);
+                }
+            }
+        }
     }
 
     fn apply_explicit_column_names(columns: &mut [String], explicit: &[ast::IndexedColumn]) {
@@ -1067,47 +1073,35 @@ mod rename_column_view {
         select_output_columns(&dummy_select, ctx, apply_rename)
     }
 
+    /// The new name of each column of a view, a FROM subquery or a CTE that
+    /// the rename gives a new name, by its old name: a column named after the
+    /// renamed column, also a rowid named after it as the INTEGER PRIMARY KEY
+    /// column, and a column named columnN because the renamed column has the
+    /// name true or false. `before_cols` and `after_cols` are the stored names
+    /// of the columns before and after the rename. A name that a `:N` suffix
+    /// makes unique keeps the references to it, as on main and in SQLite.
     fn build_rename_map(
         before_cols: &[String],
         after_cols: &[String],
-        old_column_norm: &str,
-    ) -> HashMap<String, String> {
-        let mut map = HashMap::default();
-        for (before, after) in before_cols.iter().zip(after_cols.iter()) {
-            if before.as_str().eq_ignore_ascii_case(old_column_norm)
-                && !after.as_str().eq_ignore_ascii_case(before.as_str())
-            {
-                map.insert(old_column_norm.to_string(), after.to_string());
-            }
-        }
-        map
-    }
-
-    fn build_rename_map_from_columns(
-        before_cols: &[Column],
-        after_cols: &[Column],
-        old_column_norm: &str,
+        ctx: &ViewRewriteCtx,
     ) -> HashMap<String, String> {
         if before_cols.len() != after_cols.len() {
             return HashMap::default();
         }
-        let mut map = HashMap::default();
-        for (before, after) in before_cols.iter().zip(after_cols.iter()) {
-            let Some(before_name) = before.name.as_ref() else {
-                continue;
-            };
-            let Some(after_name) = after.name.as_ref() else {
-                continue;
-            };
-            if before_name.as_str().eq_ignore_ascii_case(old_column_norm)
-                && !after_name
-                    .as_str()
-                    .eq_ignore_ascii_case(before_name.as_str())
-            {
-                map.insert(old_column_norm.to_string(), after_name.to_string());
-            }
-        }
-        map
+        before_cols
+            .iter()
+            .zip(after_cols)
+            .enumerate()
+            .filter(|&(index, (before, after))| {
+                let stored_name =
+                    |name: &str| stored_column_name(name.to_string(), index, ctx.dialect);
+                let renamed = before.eq_ignore_ascii_case(&ctx.old_column_norm)
+                    || (before.eq_ignore_ascii_case(&stored_name(&ctx.old_column_norm))
+                        && after.eq_ignore_ascii_case(&stored_name(ctx.new_column)));
+                renamed && !after.eq_ignore_ascii_case(before)
+            })
+            .map(|(_, (before, after))| (normalize_ident(before), after.clone()))
+            .collect()
     }
 
     fn table_name_matches_target(

@@ -4017,7 +4017,7 @@ impl Schema {
                 columns, select, ..
             })) = crate::dialect::parse_statement(dialect, &sql)?
             {
-                self.populate_view(namespace, view_name, sql, &columns, select)?;
+                self.populate_view(dialect, namespace, view_name, sql, &columns, select)?;
                 continue;
             }
 
@@ -4163,6 +4163,7 @@ impl Schema {
     /// Builds an ordinary view after its source relations and namespaces are known.
     fn populate_view(
         &mut self,
+        dialect: &dyn crate::dialect::Dialect,
         namespace: NamespaceId,
         name: String,
         sql: String,
@@ -4170,6 +4171,7 @@ impl Schema {
         select: ast::Select,
     ) -> Result<()> {
         let columns = self.view_columns(
+            dialect,
             namespace,
             &select,
             column_names.iter().map(|column| column.col_name.as_str()),
@@ -4191,12 +4193,13 @@ impl Schema {
     /// body `select` and the column list `column_names`.
     pub(crate) fn view_columns<'a>(
         &self,
+        dialect: &dyn crate::dialect::Dialect,
         namespace: NamespaceId,
         select: &ast::Select,
         column_names: impl IntoIterator<Item = &'a str>,
     ) -> Result<crate::alloc::Vec<Column>> {
-        let mut columns = view::extract_view_columns(namespace, select, self)?;
-        columns.rename_columns(column_names);
+        let mut columns = view::extract_view_columns(namespace, select, self, dialect)?;
+        columns.rename_columns(column_names, dialect);
         columns.flat_columns()
     }
 
@@ -4692,6 +4695,7 @@ impl Schema {
                                 );
                             } else {
                                 self.populate_view(
+                                    dialect,
                                     namespace,
                                     view_name,
                                     sql.to_string(),

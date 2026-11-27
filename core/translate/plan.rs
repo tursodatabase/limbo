@@ -158,7 +158,10 @@ impl ResultSetColumn {
     /// names: unlike `name`, it also looks through COLLATE, so
     /// `t.x COLLATE nocase` is named x. The result set itself is named by
     /// `name`, as SQLite's sqlite3GenerateColumnNames() names it
-    /// `t.x COLLATE nocase`.
+    /// `t.x COLLATE nocase`. `view_result_column_name()` in core/schema/view.rs
+    /// names the columns that the schema stores for a view with the same
+    /// rules, on the syntax tree. A change to the rules here must change it
+    /// too.
     pub fn output_column_name<'a>(&'a self, tables: &'a TableReferences) -> Option<&'a str> {
         if let Some(alias) = &self.alias {
             return Some(alias);

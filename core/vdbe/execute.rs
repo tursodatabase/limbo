@@ -18109,6 +18109,7 @@ fn refresh_view_columns(conn: &Arc<Connection>, db: usize, namespace: NamespaceI
     if !conn.with_schema(db, |schema| schema.views(namespace).next().is_some()) {
         return Ok(());
     }
+    let dialect = conn.dialect();
     conn.with_database_schema_mut(db, |schema| -> Result<()> {
         let view_names: Vec<String> = schema
             .views(namespace)
@@ -18127,6 +18128,7 @@ fn refresh_view_columns(conn: &Arc<Connection>, db: usize, namespace: NamespaceI
                     continue;
                 };
                 let columns = schema.view_columns(
+                    dialect.as_ref(),
                     namespace,
                     &view.select_stmt,
                     view.explicit_columns.iter().map(String::as_str),

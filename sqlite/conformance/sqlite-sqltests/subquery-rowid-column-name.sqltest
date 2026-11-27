@@ -95,3 +95,113 @@ expect {
     rowid
     x:1
 }
+
+@setup schema
+test view-table-info-names-are-resolved-names {
+    CREATE VIEW v AS SELECT rowid, t.X, oid, x COLLATE nocase, (_rowid_), t.rowid FROM t;
+    SELECT name FROM pragma_table_info('v');
+}
+expect {
+    a
+    x
+    a:1
+    x:1
+    a:2
+    a:3
+}
+
+@setup schema
+test view-table-info-subquery-names-are-written-names {
+    CREATE TABLE w(y);
+    CREATE VIEW v AS SELECT * FROM (SELECT t.X, rowid, (x) FROM t);
+    CREATE VIEW v2 AS SELECT rowid, oid FROM w;
+    SELECT name FROM pragma_table_info('v');
+    SELECT name FROM pragma_table_info('v2');
+}
+expect {
+    X
+    rowid
+    x:1
+    rowid
+    rowid:1
+}
+
+@setup schema
+test view-table-info-names-with-schema-qualifier-are-resolved-names {
+    CREATE TABLE s(A, xY);
+    CREATE VIEW v AS SELECT main.t.rowid, main.u.xy, main.t.X, main.u.a FROM main.t, main.s AS u;
+    SELECT name FROM pragma_table_info('v');
+}
+expect {
+    a
+    xY
+    x
+    A:1
+}
+
+@setup schema
+test temp-view-table-info-qualified-reference-to-main-table {
+    CREATE TEMP VIEW v AS SELECT t.X FROM t;
+    SELECT name FROM pragma_table_info('v');
+}
+expect {
+    x
+}
+
+# SQLite reads a USING column of a FULL JOIN as coalesce() of its copies, so
+# a view names it by its text as written, not after a table column. A star
+# names it after the column of the first table, and a RIGHT JOIN reads the
+# copy of the right table.
+test view-table-info-full-join-using-column-is-named-as-written {
+    CREATE TABLE p(Id INTEGER PRIMARY KEY, x);
+    CREATE TABLE q(Id, z);
+    CREATE TABLE r(Id, y);
+    CREATE VIEW v1 AS SELECT id, (id), id COLLATE nocase FROM p FULL JOIN q USING(id);
+    CREATE VIEW v2 AS SELECT * FROM p FULL JOIN q USING(id);
+    CREATE VIEW v3 AS SELECT ID FROM p RIGHT JOIN q USING(id);
+    CREATE VIEW v4 AS SELECT iD FROM p NATURAL FULL JOIN q JOIN r USING(id);
+    CREATE VIEW v5 AS SELECT id FROM p LEFT JOIN q USING(id) RIGHT JOIN r USING(id);
+    SELECT name FROM pragma_table_info('v1');
+    SELECT name FROM pragma_table_info('v2');
+    SELECT name FROM pragma_table_info('v3');
+    SELECT name FROM pragma_table_info('v4');
+    SELECT name FROM pragma_table_info('v5');
+}
+expect {
+    id
+    (id)
+    id COLLATE nocase
+    Id
+    x
+    z
+    Id
+    iD
+    Id
+}
+
+# A view column that reads the rowid reads the INTEGER PRIMARY KEY column, so
+# it gets the type of that column.
+@setup schema
+test view-table-info-rowid-has-type-of-rowid-alias {
+    CREATE VIEW v AS SELECT rowid, oid AS r FROM t;
+    SELECT name, type FROM pragma_table_info('v');
+}
+expect {
+    a|INTEGER
+    r|INTEGER
+}
+
+# Without an INTEGER PRIMARY KEY column, a view column that reads the rowid
+# gets the type INTEGER, as in SQLite. An expression of the rowid has no
+# declared type.
+test view-table-info-rowid-without-rowid-alias-is-integer {
+    CREATE TABLE n(x);
+    CREATE VIEW v AS SELECT rowid, n.oid AS r, (_rowid_) AS p, rowid + 0 AS e FROM n;
+    SELECT name, type FROM pragma_table_info('v');
+}
+expect {
+    rowid|INTEGER
+    r|INTEGER
+    p|INTEGER
+    e|
+}

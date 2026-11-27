@@ -1,15 +1,18 @@
 use crate::alloc::TursoIteratorExt;
 use crate::ast;
+use crate::dialect::Dialect;
 use crate::namespace::NamespaceId;
 use crate::schema::ColDef;
 use crate::translate::expand::star_column_uses_merged_value;
-use crate::translate::expr::{skip_parens_and_collate, unwrap_parens, WalkControl};
+use crate::translate::expr::{
+    column_reference_name, skip_parens_and_collate, unwrap_parens, WalkControl,
+};
 use crate::translate::plan::{
-    left_using_column_sources, unqualified_column_sources, ColumnLookup, JoinInfo, JoinType,
+    left_using_column_sources, stored_column_name, unqualified_column_sources, ColumnLookup,
+    JoinInfo, JoinType, OutputColumnNames, UnqualifiedColumnSources,
 };
-use crate::util::{
-    extract_column_name_from_expr, normalize_ident, type_from_name, visit_select, AstVisitor,
-};
+use crate::translate::planner::ROWID_STRS;
+use crate::util::{normalize_ident, type_from_name, visit_select, AstVisitor};
 use crate::vdbe::affinity::Affinity;
 use crate::{
     schema::{Column, Schema, Table},
@@ -73,10 +76,15 @@ impl ViewColumnSchema {
 
     /// Name the view's columns from the column list of `CREATE VIEW v(x, y)`.
     /// Give a name of the list as `Name::as_str()`: its Display gives the
-    /// quoted form, with the quote characters in the name.
-    pub fn rename_columns<'a>(&mut self, names: impl IntoIterator<Item = &'a str>) {
-        for (view_column, name) in self.columns.iter_mut().zip(names) {
-            view_column.column.name = Some(name.to_string());
+    /// quoted form, with the quote characters in the name. See
+    /// [stored_column_name] for the names true and false.
+    pub fn rename_columns<'a>(
+        &mut self,
+        names: impl IntoIterator<Item = &'a str>,
+        dialect: &dyn Dialect,
+    ) {
+        for (index, (view_column, name)) in self.columns.iter_mut().zip(names).enumerate() {
+            view_column.column.name = Some(stored_column_name(name.to_string(), index, dialect));
         }
     }
 }
@@ -84,6 +92,10 @@ impl ViewColumnSchema {
 #[derive(Clone)]
 struct ViewSource {
     qualifiers: Vec<String>,
+    /// The namespace of the table or view this source reads, which a
+    /// column reference with a schema qualifier must name. A subquery or
+    /// CTE has none.
+    namespace: Option<NamespaceId>,
     columns: Vec<ViewColumn>,
     /// The join that added this source. The first source has no join.
     join_info: Option<JoinInfo>,
@@ -111,6 +123,7 @@ fn view_source_from_select_table(
     namespace: NamespaceId,
     select_table: &ast::SelectTable,
     schema: &Schema,
+    dialect: &dyn Dialect,
     ctes: &HashMap<String, ViewColumnSchema>,
     tables: &mut Vec<ViewTable>,
 ) -> Result<ViewSource> {
@@ -126,6 +139,7 @@ fn view_source_from_select_table(
                 if let Some(cte) = ctes.get(&table_name) {
                     return Ok(ViewSource {
                         qualifiers,
+                        namespace: None,
                         columns: append_view_column_schema(cte.clone(), tables),
                         join_info: None,
                     });
@@ -141,7 +155,7 @@ fn view_source_from_select_table(
                     .map(|db| normalize_ident(db.as_str())),
                 alias: table_alias,
             });
-            let table_namespace = view_source_namespace(schema, namespace, name);
+            let table_namespace = view_source_namespace(schema, namespace, name.namespace.as_ref());
             let mut table = schema.get_table(table_namespace, &table_name);
             let mut view = table
                 .is_none()
@@ -174,17 +188,26 @@ fn view_source_from_select_table(
                 .collect();
             Ok(ViewSource {
                 qualifiers,
+                namespace: Some(table_namespace),
                 columns,
                 join_info: None,
             })
         }
         ast::SelectTable::Select { select, alias, .. } => {
-            let derived = extract_view_columns_inner(namespace, select, schema, ctes)?;
+            let derived = extract_view_columns_inner(
+                namespace,
+                select,
+                schema,
+                dialect,
+                ctes,
+                OutputColumnNames::AsWritten,
+            )?;
             Ok(ViewSource {
                 qualifiers: alias
                     .as_ref()
                     .map(|a| vec![normalize_ident(a.name().as_str())])
                     .unwrap_or_default(),
+                namespace: None,
                 columns: append_view_column_schema(derived, tables),
                 join_info: None,
             })
@@ -200,15 +223,16 @@ fn view_source_from_select_table(
                 }
                 | ast::SelectTable::Sub(_, source_alias) => source_alias.clone_from(alias),
             }
-            view_source_from_select_table(namespace, &source_table, schema, ctes, tables)
+            view_source_from_select_table(namespace, &source_table, schema, dialect, ctes, tables)
         }
         ast::SelectTable::Sub(from, alias) => {
-            let sources = view_sources_from_clause(namespace, from, schema, ctes, tables)?;
+            let sources = view_sources_from_clause(namespace, from, schema, dialect, ctes, tables)?;
             Ok(ViewSource {
                 qualifiers: alias
                     .as_ref()
                     .map(|a| vec![normalize_ident(a.name().as_str())])
                     .unwrap_or_default(),
+                namespace: None,
                 columns: expand_view_star(&sources),
                 join_info: None,
             })
@@ -245,6 +269,7 @@ fn view_source_from_select_table(
                 .unwrap_or_default();
             Ok(ViewSource {
                 qualifiers,
+                namespace: Some(namespace),
                 columns,
                 join_info: None,
             })
@@ -259,9 +284,9 @@ fn view_source_from_select_table(
 fn view_source_namespace(
     schema: &Schema,
     view_namespace: NamespaceId,
-    name: &ast::QualifiedName,
+    qualifier: Option<&ast::Name>,
 ) -> NamespaceId {
-    let Some(qualifier) = name.namespace.as_ref() else {
+    let Some(qualifier) = qualifier else {
         return view_namespace;
     };
     schema
@@ -296,10 +321,12 @@ fn view_sources_from_clause(
     namespace: NamespaceId,
     from: &ast::FromClause,
     schema: &Schema,
+    dialect: &dyn Dialect,
     ctes: &HashMap<String, ViewColumnSchema>,
     tables: &mut Vec<ViewTable>,
 ) -> Result<Vec<ViewSource>> {
-    let first = view_source_from_select_table(namespace, &from.select, schema, ctes, tables)?;
+    let first =
+        view_source_from_select_table(namespace, &from.select, schema, dialect, ctes, tables)?;
     let mut sources = vec![first];
     // SQLite enables strict USING checks for the full list when any join keeps right rows.
     let has_right_or_full_join = from
@@ -308,7 +335,8 @@ fn view_sources_from_clause(
         .any(|join| JoinType::from_join_operator(&join.operator).keeps_right_rows());
 
     for join in &from.joins {
-        let right = view_source_from_select_table(namespace, &join.table, schema, ctes, tables)?;
+        let right =
+            view_source_from_select_table(namespace, &join.table, schema, dialect, ctes, tables)?;
         let natural = matches!(
             join.operator,
             ast::JoinOperator::TypedJoin(Some(join_type))
@@ -461,18 +489,7 @@ fn view_star_column(
 /// SQLite accepts a view whose column name is ambiguous, so this uses the
 /// first copy instead of failing.
 fn resolve_view_column(sources: &[ViewSource], column_name: &str) -> Option<ViewColumn> {
-    let found = unqualified_column_sources(
-        sources,
-        column_name,
-        |source| source.join_info.as_ref(),
-        |source| match source.columns.iter().position(|column| {
-            view_column_name(column)
-                .is_some_and(|candidate| candidate.eq_ignore_ascii_case(column_name))
-        }) {
-            Some(column_index) => ColumnLookup::Found(column_index),
-            None => ColumnLookup::Missing,
-        },
-    );
+    let found = view_column_sources(sources, column_name);
     let &(source_index, column_index) = found.sources.first()?;
     let first_column = &sources[source_index].columns[column_index];
     if found.sources.len() == 1 {
@@ -502,13 +519,18 @@ fn view_merged_column(first_column: &ViewColumn) -> ViewColumn {
     }
 }
 
+/// The columns of `select_stmt`. `names` says how a result column without
+/// an alias is named, as for the planner: a view names it after it
+/// resolves names, a FROM subquery or a CTE before.
 fn extract_view_columns_inner(
     namespace: NamespaceId,
     select_stmt: &ast::Select,
     schema: &Schema,
+    dialect: &dyn Dialect,
     outer_ctes: &HashMap<String, ViewColumnSchema>,
+    names: OutputColumnNames,
 ) -> Result<ViewColumnSchema> {
-    let ctes = extract_cte_columns(namespace, &select_stmt.with, schema, outer_ctes)?;
+    let ctes = extract_cte_columns(namespace, &select_stmt.with, schema, dialect, outer_ctes)?;
 
     let mut tables = Vec::new();
     let mut columns = Vec::new();
@@ -524,20 +546,15 @@ fn extract_view_columns_inner(
 
     let sources = from
         .as_ref()
-        .map(|from| view_sources_from_clause(namespace, from, schema, &ctes, &mut tables))
+        .map(|from| view_sources_from_clause(namespace, from, schema, dialect, &ctes, &mut tables))
         .transpose()?
         .unwrap_or_default();
 
     for result_column in select_columns {
         match result_column {
             ast::ResultColumn::Expr(expr, alias) => {
-                let name = alias
-                    .as_ref()
-                    .filter(|alias| !matches!(alias, ast::As::ImplicitColumnName(_)))
-                    .map(|alias| alias.name().as_str().to_string())
-                    .or_else(|| view_column_reference_name(expr, &sources))
-                    .unwrap_or_else(|| expr.to_string());
-                let mut column = view_result_column(expr, &sources);
+                let name = view_result_column_name(expr, alias.as_ref(), &sources, schema, names);
+                let mut column = view_result_column(expr, &sources, schema);
                 column.column.name = Some(name);
                 column.named_by_alias |= alias.as_ref().is_some_and(ast::As::is_explicit);
                 columns.push(column);
@@ -577,12 +594,14 @@ fn extract_view_columns_inner(
         }
     }
 
-    // A column without a name is named ?. The names are made unique as a
-    // FROM subquery makes them unique.
-    crate::translate::plan::make_column_names_unique(
+    // A column without a name is named ?. Then the columns get the names
+    // that a FROM subquery gives its columns.
+    crate::translate::plan::make_stored_column_names(
         columns
             .iter_mut()
-            .map(|column| column.column.name.get_or_insert_with(|| "?".to_string())),
+            .map(|column| column.column.name.get_or_insert_with(|| "?".to_string()))
+            .enumerate(),
+        dialect,
     );
 
     Ok(ViewColumnSchema { tables, columns })
@@ -592,14 +611,23 @@ pub(crate) fn extract_cte_columns(
     namespace: NamespaceId,
     with: &Option<ast::With>,
     schema: &Schema,
+    dialect: &dyn Dialect,
     outer_ctes: &HashMap<String, ViewColumnSchema>,
 ) -> Result<HashMap<String, ViewColumnSchema>> {
     let mut ctes = outer_ctes.clone();
     for cte in with.iter().flat_map(|with| &with.ctes) {
-        let mut derived = extract_view_columns_inner(namespace, &cte.select, schema, &ctes)?;
-        for (column, explicit_name) in derived.columns.iter_mut().zip(&cte.columns) {
-            column.column.name = Some(explicit_name.col_name.as_str().to_string());
-        }
+        let mut derived = extract_view_columns_inner(
+            namespace,
+            &cte.select,
+            schema,
+            dialect,
+            &ctes,
+            OutputColumnNames::AsWritten,
+        )?;
+        derived.rename_columns(
+            cte.columns.iter().map(|column| column.col_name.as_str()),
+            dialect,
+        );
         ctes.insert(normalize_ident(cte.tbl_name.as_str()), derived);
     }
     Ok(ctes)
@@ -609,10 +637,17 @@ pub(crate) fn select_table_column_names(
     namespace: NamespaceId,
     select_table: &ast::SelectTable,
     schema: &Schema,
+    dialect: &dyn Dialect,
     ctes: &HashMap<String, ViewColumnSchema>,
 ) -> Result<Vec<String>> {
-    let source =
-        view_source_from_select_table(namespace, select_table, schema, ctes, &mut Vec::new())?;
+    let source = view_source_from_select_table(
+        namespace,
+        select_table,
+        schema,
+        dialect,
+        ctes,
+        &mut Vec::new(),
+    )?;
     Ok(source
         .columns
         .iter()
@@ -621,36 +656,132 @@ pub(crate) fn select_table_column_names(
         .collect())
 }
 
-/// The name of `expr` if it is a column reference, which
-/// [extract_column_name_from_expr] gives. A bare name that no source has is
-/// not a column reference but a double-quoted string, as in SQLite, and the
-/// text as written names the column.
+/// The name of the result column `expr` with `alias`, before
+/// [stored_column_name] and before it is made unique, as SQLite's
+/// sqlite3ColumnsFromExprList() gives it: the alias, else the name of a
+/// column reference, else the text of the expression. With
+/// [OutputColumnNames::Resolved], a column reference has the name of the
+/// column it reads, and a rowid reference the name of the table's
+/// INTEGER PRIMARY KEY column. With [OutputColumnNames::AsWritten], it has
+/// its name as written.
 ///
-/// FIXME: A source that was not found, such as a table of main that a TEMP
-/// view reads, can have the column. Thus a bare double-quoted name can be a
-/// column or a string. Such a name does not skip COLLATE, so that it keeps
-/// the name that it had before COLLATE was skipped: `"x"` is named x, as a
-/// column, and `"x" COLLATE nocase` by its text, as a string. When the
-/// tables of main are found here, SQLite's name replaces both.
-fn view_column_reference_name(expr: &ast::Expr, sources: &[ViewSource]) -> Option<String> {
-    let reference = skip_parens_and_collate(expr);
-    if let ast::Expr::Id(name) = reference {
-        if view_referenced_column(reference, sources).is_none() {
-            let all_sources_found = sources.iter().all(|source| !source.columns.is_empty());
-            let under_collate = !matches!(unwrap_parens(expr), Ok(ast::Expr::Id(_)));
-            if all_sources_found || (name.quoted_with('"') && under_collate) {
-                return None;
+/// The text of an expression comes from `expr`, not from the
+/// [ast::As::ImplicitColumnName] that the parser kept, because RENAME COLUMN
+/// rewrites the expression but not that text.
+///
+/// The planner names the same columns in
+/// `ResultSetColumn::output_column_name()` and `subquery_column_name()`, on
+/// the bound expression. A change to the rules here must change them too.
+fn view_result_column_name(
+    expr: &ast::Expr,
+    alias: Option<&ast::As>,
+    sources: &[ViewSource],
+    schema: &Schema,
+    names: OutputColumnNames,
+) -> String {
+    if let Some(alias) = alias.filter(|alias| !matches!(alias, ast::As::ImplicitColumnName(_))) {
+        return alias.name().as_str().to_string();
+    }
+    if names == OutputColumnNames::Resolved {
+        let reference = skip_parens_and_collate(expr);
+        // SQLite reads a USING column of a FULL JOIN as coalesce() of its
+        // copies, which is not a column reference, so the column gets its
+        // text, as in the planner.
+        if view_reads_merged_column(reference, sources) {
+            return expr.to_string();
+        }
+        if let Some(name) = view_referenced_column(reference, sources, schema)
+            .and_then(|column| column.column.name)
+            .or_else(|| view_rowid_column_name(reference, sources, schema))
+        {
+            return name;
+        }
+        // FIXME: A TEMP view can read the tables of main, but `schema` has
+        // only the tables of temp, so such a reference does not resolve here.
+        // SQLite names the column after the declared column. Until the
+        // tables of main are found here, a qualified reference gets its name
+        // in lowercase and a bare reference gets its name as written.
+        match reference {
+            ast::Expr::Qualified(_, name) | ast::Expr::DoublyQualified(_, _, name) => {
+                return normalize_ident(name.as_str());
             }
+            // When all sources are found, a bare name that none of them has
+            // is not a column reference but a double-quoted string, so the
+            // column gets its text, as in SQLite.
+            ast::Expr::Id(_) if !view_has_missing_source(sources) => return expr.to_string(),
+            // Else a bare double-quoted name can be a column or a string.
+            // With COLLATE, it keeps the text that it had before COLLATE was
+            // skipped.
+            ast::Expr::Id(name)
+                if name.quoted_with('"')
+                    && !matches!(unwrap_parens(expr), Ok(ast::Expr::Id(_))) =>
+            {
+                return expr.to_string();
+            }
+            _ => {}
         }
     }
-    extract_column_name_from_expr(expr)
+    column_reference_name(expr).map_or_else(|| expr.to_string(), |name| name.as_str().to_string())
 }
 
-fn view_result_column(expr: &ast::Expr, sources: &[ViewSource]) -> ViewColumn {
-    if let Some(column) = view_referenced_column(expr, sources) {
+/// Whether a FROM source of the view was not found, such as a table of main
+/// that a TEMP view reads. Such a source has no columns here.
+fn view_has_missing_source(sources: &[ViewSource]) -> bool {
+    sources.iter().any(|source| source.columns.is_empty())
+}
+
+/// Whether `expr` is an unqualified reference to a USING column of a FULL
+/// JOIN, which more than one source supplies.
+fn view_reads_merged_column(expr: &ast::Expr, sources: &[ViewSource]) -> bool {
+    matches!(expr, ast::Expr::Id(column_name)
+        if view_column_sources(sources, column_name.as_str()).sources.len() > 1)
+}
+
+/// The sources that an unqualified reference to `column_name` reads, with
+/// the same rules as query binding; see [unqualified_column_sources].
+fn view_column_sources(sources: &[ViewSource], column_name: &str) -> UnqualifiedColumnSources {
+    unqualified_column_sources(
+        sources,
+        column_name,
+        |source| source.join_info.as_ref(),
+        |source| match source.columns.iter().position(|column| {
+            view_column_name(column)
+                .is_some_and(|candidate| candidate.eq_ignore_ascii_case(column_name))
+        }) {
+            Some(column_index) => ColumnLookup::Found(column_index),
+            None => ColumnLookup::Missing,
+        },
+    )
+}
+
+/// The name of the column that `expr` reads, if `expr` reads the rowid of
+/// a source: the name of its INTEGER PRIMARY KEY column, else rowid.
+fn view_rowid_column_name(
+    expr: &ast::Expr,
+    sources: &[ViewSource],
+    schema: &Schema,
+) -> Option<String> {
+    let source = view_rowid_source(expr, sources, schema)?;
+    let rowid_alias = view_rowid_alias_column(source).and_then(view_column_name);
+    Some(rowid_alias.unwrap_or("rowid").to_string())
+}
+
+fn view_result_column(expr: &ast::Expr, sources: &[ViewSource], schema: &Schema) -> ViewColumn {
+    if let Some(column) = view_referenced_column(expr, sources, schema) {
         return column;
     }
-    let ty_str = view_affinity_type_name(view_expression_affinity(expr, sources));
+    let ty_str = match view_rowid_source(unwrap_parens(expr).unwrap_or(expr), sources, schema) {
+        Some(source) => {
+            // A rowid reads the INTEGER PRIMARY KEY column, so the view column
+            // gets its type, and RENAME COLUMN of it renames the view column.
+            if let Some(column) = view_rowid_alias_column(source) {
+                return view_output_column(column);
+            }
+            // Without that column, SQLite gives a rowid the type INTEGER.
+            "INTEGER"
+        }
+        None => view_affinity_type_name(view_expression_affinity(expr, sources, schema)),
+    };
     let (ty, _) = type_from_name(ty_str);
     ViewColumn {
         table_index: usize::MAX,
@@ -667,42 +798,104 @@ fn view_result_column(expr: &ast::Expr, sources: &[ViewSource]) -> ViewColumn {
     }
 }
 
-fn view_referenced_column(expr: &ast::Expr, sources: &[ViewSource]) -> Option<ViewColumn> {
-    match expr {
-        ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => {
-            view_referenced_column(&exprs[0], sources)
+/// The source whose rowid `expr` reads, if `expr` is a rowid reference.
+fn view_rowid_source<'a>(
+    expr: &ast::Expr,
+    sources: &'a [ViewSource],
+    schema: &Schema,
+) -> Option<&'a ViewSource> {
+    let (qualifier, column_name) = match expr {
+        ast::Expr::Id(column_name) => (None, column_name),
+        ast::Expr::Qualified(table, column_name) => (Some((None, table)), column_name),
+        ast::Expr::DoublyQualified(database, table, column_name) => {
+            (Some((Some(database), table)), column_name)
         }
-        ast::Expr::Id(column_name) => resolve_view_column(sources, column_name.as_str()),
-        ast::Expr::Qualified(qualifier, column_name) => sources
-            .iter()
-            .find(|source| {
-                source
-                    .qualifiers
-                    .iter()
-                    .any(|candidate| candidate.eq_ignore_ascii_case(qualifier.as_str()))
-            })
-            .and_then(|source| {
-                source.columns.iter().find(|column| {
-                    view_column_name(column).is_some_and(|candidate| {
-                        candidate.eq_ignore_ascii_case(column_name.as_str())
-                    })
-                })
-            })
-            .map(view_output_column),
-        _ => None,
+        _ => return None,
+    };
+    if !ROWID_STRS
+        .iter()
+        .any(|rowid| rowid.eq_ignore_ascii_case(column_name.as_str()))
+    {
+        return None;
+    }
+    // SQLite refuses an unqualified rowid when the FROM clause has more than
+    // one source, so the first source is the one it reads.
+    match qualifier {
+        None => sources.first(),
+        Some((database, table)) => view_source_named(sources, schema, database, table),
     }
 }
 
-fn view_expression_affinity(expr: &ast::Expr, sources: &[ViewSource]) -> Affinity {
+/// The INTEGER PRIMARY KEY column of `source`, which is its rowid.
+fn view_rowid_alias_column(source: &ViewSource) -> Option<&ViewColumn> {
+    source
+        .columns
+        .iter()
+        .find(|column| column.column.is_rowid_alias())
+}
+
+fn view_referenced_column(
+    expr: &ast::Expr,
+    sources: &[ViewSource],
+    schema: &Schema,
+) -> Option<ViewColumn> {
+    let (database, table, column_name) = match expr {
+        ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => {
+            return view_referenced_column(&exprs[0], sources, schema);
+        }
+        ast::Expr::Id(column_name) => {
+            return resolve_view_column(sources, column_name.as_str());
+        }
+        ast::Expr::Qualified(table, column_name) => (None, table, column_name),
+        ast::Expr::DoublyQualified(database, table, column_name) => {
+            (Some(database), table, column_name)
+        }
+        _ => return None,
+    };
+    view_source_named(sources, schema, database, table)?
+        .columns
+        .iter()
+        .find(|column| {
+            view_column_name(column)
+                .is_some_and(|candidate| candidate.eq_ignore_ascii_case(column_name.as_str()))
+        })
+        .map(view_output_column)
+}
+
+/// The source that a column reference qualified with `table`, and with
+/// `database` if it has a schema qualifier, reads from. As in SQLite, a
+/// reference with a schema qualifier reads only a table or view of that
+/// schema, never a subquery or CTE.
+fn view_source_named<'a>(
+    sources: &'a [ViewSource],
+    schema: &Schema,
+    database: Option<&ast::Name>,
+    table: &ast::Name,
+) -> Option<&'a ViewSource> {
+    sources.iter().find(|source| {
+        let database_matches = database.is_none_or(|database| {
+            source.namespace.is_some_and(|namespace| {
+                view_source_namespace(schema, namespace, Some(database)) == namespace
+            })
+        });
+        database_matches
+            && source
+                .qualifiers
+                .iter()
+                .any(|candidate| candidate.eq_ignore_ascii_case(table.as_str()))
+    })
+}
+
+fn view_expression_affinity(expr: &ast::Expr, sources: &[ViewSource], schema: &Schema) -> Affinity {
     match expr {
         ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => {
-            view_expression_affinity(&exprs[0], sources)
+            view_expression_affinity(&exprs[0], sources, schema)
         }
-        ast::Expr::Collate(inner, _) => view_expression_affinity(inner, sources),
+        ast::Expr::Collate(inner, _) => view_expression_affinity(inner, sources, schema),
         ast::Expr::Cast { type_name, .. } => {
             Affinity::affinity(type_name.as_ref().map_or("", |type_name| &type_name.name))
         }
-        _ => view_referenced_column(expr, sources).map_or(Affinity::None, |column| {
+        _ => view_referenced_column(expr, sources, schema).map_or(Affinity::None, |column| {
             Affinity::affinity(&column.column.ty_str)
         }),
     }
@@ -727,13 +920,22 @@ fn view_affinity_type_name(affinity: Affinity) -> &'static str {
 /// which source supplies a merged column.
 ///
 /// `namespace` is the namespace of the view, where the names of its body
-/// that have no qualifier are looked up.
+/// that have no qualifier are looked up. `dialect` says whether a column
+/// can have the name true or false.
 pub fn extract_view_columns(
     namespace: NamespaceId,
     select_stmt: &ast::Select,
     schema: &Schema,
+    dialect: &dyn Dialect,
 ) -> Result<ViewColumnSchema> {
-    extract_view_columns_inner(namespace, select_stmt, schema, &HashMap::default())
+    extract_view_columns_inner(
+        namespace,
+        select_stmt,
+        schema,
+        dialect,
+        &HashMap::default(),
+        OutputColumnNames::Resolved,
+    )
 }
 
 /// The tables `select` reads, each with the namespace it is written

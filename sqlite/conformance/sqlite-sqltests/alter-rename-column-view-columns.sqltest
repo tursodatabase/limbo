@@ -53,3 +53,114 @@ expect {
     2
     2
 }
+
+# A view names a column true or false as columnN, and a rowid after the
+# INTEGER PRIMARY KEY column. A rename gives these columns the names of the
+# renamed table too.
+test rename-column-renames-view-columns-named-columnn-and-rowid {
+    CREATE TABLE t("true", b);
+    CREATE VIEW v AS SELECT * FROM t;
+    ALTER TABLE t RENAME COLUMN "true" TO z;
+    SELECT name FROM pragma_table_info('v');
+    CREATE TABLE u(a INTEGER PRIMARY KEY, x);
+    CREATE VIEW w AS SELECT rowid, x FROM u;
+    ALTER TABLE u RENAME COLUMN a TO id;
+    SELECT name FROM pragma_table_info('w');
+    ALTER TABLE u RENAME COLUMN x TO "false";
+    SELECT name FROM pragma_table_info('w');
+}
+expect {
+    z
+    b
+    id
+    x
+    id
+    column2
+}
+
+# A view that reads the rowid or a columnN column of another view reads the
+# new name of the column after the rename. SQLite refuses such a rename,
+# because it does not rewrite a view that reads a view.
+@skip-if sqlite "sqlite does not rewrite dependent views on RENAME COLUMN"
+test rename-column-rewrites-view-that-reads-rowid-or-columnn-of-view {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a);
+    INSERT INTO t VALUES(1, 2);
+    CREATE VIEW v AS SELECT rowid, a FROM t;
+    CREATE VIEW w AS SELECT id FROM v;
+    CREATE TABLE u("true", b);
+    INSERT INTO u VALUES(3, 4);
+    CREATE VIEW v2 AS SELECT "true", b FROM u;
+    CREATE VIEW w2 AS SELECT column1 FROM v2;
+    ALTER TABLE t RENAME COLUMN id TO k;
+    ALTER TABLE u RENAME COLUMN "true" TO z;
+    SELECT sql FROM sqlite_schema WHERE name IN ('w', 'w2') ORDER BY name;
+    SELECT * FROM w;
+    SELECT * FROM w2;
+}
+expect {
+    CREATE VIEW w AS SELECT k FROM v
+    CREATE VIEW w2 AS SELECT z FROM v2
+    1
+    3
+}
+
+# `SELECT *` in a view, a FROM subquery or a CTE names a column true or false
+# as columnN. A reference to such a column reads the new name after a rename
+# to or from true. SQLite refuses these renames, because it does not rewrite
+# a reference to a column of a view, a FROM subquery or a CTE.
+@skip-if sqlite "sqlite does not rewrite dependent views on RENAME COLUMN"
+test rename-column-to-and-from-true-rewrites-references-to-star-column {
+    CREATE TABLE t(id INTEGER PRIMARY KEY);
+    INSERT INTO t VALUES(5);
+    CREATE VIEW v AS SELECT * FROM t;
+    CREATE VIEW w1 AS SELECT id FROM v;
+    CREATE VIEW w2 AS SELECT v.id AS k FROM v;
+    CREATE VIEW w3 AS SELECT s.id FROM (SELECT * FROM t) AS s;
+    CREATE VIEW w4 AS WITH c AS (SELECT * FROM t) SELECT id FROM c;
+    ALTER TABLE t RENAME COLUMN id TO "true";
+    SELECT sql FROM sqlite_schema WHERE name LIKE 'w_' ORDER BY name;
+    SELECT * FROM w1, w2, w3, w4;
+    ALTER TABLE t RENAME COLUMN "true" TO z;
+    SELECT sql FROM sqlite_schema WHERE name LIKE 'w_' ORDER BY name;
+    SELECT * FROM w1, w2, w3, w4;
+}
+expect {
+    CREATE VIEW w1 AS SELECT column1 FROM v
+    CREATE VIEW w2 AS SELECT v.column1 AS k FROM v
+    CREATE VIEW w3 AS SELECT s.column1 FROM (SELECT * FROM t) AS s
+    CREATE VIEW w4 AS WITH c AS (SELECT * FROM t) SELECT column1 FROM c
+    5|5|5|5
+    CREATE VIEW w1 AS SELECT z FROM v
+    CREATE VIEW w2 AS SELECT v.z AS k FROM v
+    CREATE VIEW w3 AS SELECT s.z FROM (SELECT * FROM t) AS s
+    CREATE VIEW w4 AS WITH c AS (SELECT * FROM t) SELECT z FROM c
+    5|5|5|5
+}
+
+# A view column that is an expression gets the text of the rewritten
+# expression after the rename.
+test rename-column-renames-view-expression-columns {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT a + 1, - a FROM t;
+    ALTER TABLE t RENAME COLUMN a TO z;
+    SELECT name FROM pragma_table_info('v');
+}
+expect {
+    z + 1
+    - z
+}
+
+# The rename keeps a reference to a name that a `:N` suffix makes unique, as
+# SQLite does. The CI SQLite build does not accept double-quoted strings, so
+# it refuses this rename.
+@skip-if sqlite "the CI SQLite build does not accept double-quoted strings"
+test rename-column-keeps-reference-to-unique-name-of-view-column {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT a, a FROM t;
+    CREATE VIEW w AS SELECT "a:1" FROM v;
+    ALTER TABLE t RENAME COLUMN a TO z;
+    SELECT sql FROM sqlite_schema WHERE name = 'w';
+}
+expect {
+    CREATE VIEW w AS SELECT "a:1" FROM v
+}

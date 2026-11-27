@@ -3211,6 +3211,7 @@ impl TargetQualifiers {
                                 NamespaceId::ROOT,
                                 select_table,
                                 schema,
+                                resolver.catalog.dialect.as_ref(),
                                 &self.ctes,
                             )
                         })?
@@ -3519,6 +3520,7 @@ impl TriggerColumnRename<'_> {
                     NamespaceId::ROOT,
                     &select.with,
                     schema,
+                    self.resolver.catalog.dialect.as_ref(),
                     &outer_target_qualifiers.ctes,
                 )
             })?,
