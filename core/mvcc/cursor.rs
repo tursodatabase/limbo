@@ -212,30 +212,6 @@ impl<A: ConcurrentAllocator> Default for DualCursorPeek<A> {
     }
 }
 
-/// Where the heads are relative to the current row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Heads {
-    /// The heads are not the entries next to the current row: after a reposition, an insert
-    /// at another key or an existence probe. A step seeks past the current row first.
-    Detached,
-    /// The heads are the entries next to the current row in this direction.
-    Next(IterationDirection),
-    /// As `Next`. Also, the walk that moved the cursor to the current row started at an edge
-    /// (`rewind` or `last`), and the cursor did not move since. So every entry between that
-    /// edge and the current row is hidden.
-    NextFromEdge(IterationDirection),
-}
-
-impl Heads {
-    /// The direction in which the heads are the entries next to the current row.
-    fn dir(self) -> Option<IterationDirection> {
-        match self {
-            Heads::Detached => None,
-            Heads::Next(dir) | Heads::NextFromEdge(dir) => Some(dir),
-        }
-    }
-}
-
 /// The bound of an equality seek.
 #[derive(Debug, Clone)]
 struct EqBound {
@@ -592,8 +568,10 @@ pub struct MvccLazyCursor<Clock: LogicalClock + 'static, A: ConcurrentAllocator 
     count_state: Option<CountState>,
     /// The heads of the merge walk. See [`Self::walk`].
     dual_peek: DualCursorPeek<A>,
-    /// Where the heads are relative to `current_pos`.
-    heads: Heads,
+    /// The direction in which the heads are the entries next to `current_pos`. `None` when
+    /// they are not: after an existence probe, after an insert at another key, and while a
+    /// reposition has not walked yet. A step then seeks past the current row first.
+    heads_dir: Option<IterationDirection>,
     /// The bound of the last equality seek. The seek ends with its bound in place, and the
     /// next step or seek drops it, unless [`Self::keep_eq_bound`] kept it.
     eq_bound: Option<EqBound>,
@@ -681,7 +659,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             state: None,
             count_state: None,
             dual_peek: DualCursorPeek::default(),
-            heads: Heads::Detached,
+            heads_dir: None,
             eq_bound: None,
             mvcc_range_end: None,
             index_shadow_scan: IndexShadowScan::default(),
@@ -975,7 +953,6 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             Some(state) => panic!("invalid state for a step: {state:?}"),
             None => {
                 self.drop_eq_bound_unless_kept();
-                let head_is_current = !self.mvcc_head_is_stale();
                 match &self.current_pos {
                     CursorPosition::End if dir == IterationDirection::Forwards => {
                         return Ok(IOResult::Done(()));
@@ -983,41 +960,10 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                     CursorPosition::BeforeFirst if dir == IterationDirection::Backwards => {
                         return Ok(IOResult::Done(()));
                     }
-                    CursorPosition::BeforeFirst | CursorPosition::End
-                        if matches!(self.heads, Heads::NextFromEdge(walk_dir) if walk_dir != dir)
-                            && head_is_current =>
-                    {
-                        // The walk from the other edge found no visible row, and nothing
-                        // changed since. NewRowid relies on this when all rows are hidden: it
-                        // reads the last row, finds none, and then steps forward.
-                        self.current_pos = match dir {
-                            IterationDirection::Forwards => CursorPosition::End,
-                            IterationDirection::Backwards => CursorPosition::BeforeFirst,
-                        };
-                        return Ok(IOResult::Done(()));
-                    }
-                    CursorPosition::Loaded { .. }
-                        if matches!(self.heads, Heads::NextFromEdge(walk_dir) if walk_dir != dir)
-                            && head_is_current =>
-                    {
-                        // The walk to this row started at the edge in `dir` and found every
-                        // entry before this row hidden. Nothing changed since, so no row is
-                        // past this row in `dir`. NewRowid relies on this: it reads the last
-                        // row and then steps past it.
-                        if let Heads::NextFromEdge(walk_dir) = self.heads {
-                            self.heads = Heads::Next(walk_dir);
-                        }
-                        self.current_pos = match dir {
-                            IterationDirection::Forwards => CursorPosition::End,
-                            IterationDirection::Backwards => CursorPosition::BeforeFirst,
-                        };
-                        return Ok(IOResult::Done(()));
-                    }
                     CursorPosition::Loaded { row_id, .. } => {
-                        if self.heads.dir() != Some(dir) {
+                        if self.heads_dir != Some(dir) {
                             return self.seek_past_current_row(dir);
                         }
-                        self.heads = Heads::Next(dir);
                         let current = row_id.row_id.clone();
                         self.dual_peek.mvcc_peek.consume(&current);
                         self.dual_peek.btree_peek.consume(&current);
@@ -1123,7 +1069,6 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         );
         return_if_io!(self.walk(dir));
         self.state = None;
-        self.heads = Heads::NextFromEdge(dir);
         self.invalidate_record();
         Ok(IOResult::Done(()))
     }
@@ -1176,7 +1121,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                     IterationDirection::Forwards => CursorPosition::End,
                     IterationDirection::Backwards => CursorPosition::BeforeFirst,
                 };
-                self.heads = Heads::Next(dir);
+                self.heads_dir = Some(dir);
                 return Ok(IOResult::Done(()));
             };
             // A tie checks a B-tree row that has an MvStore chain. That needs the
@@ -1477,7 +1422,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             in_btree,
             versions,
         };
-        self.heads = Heads::Next(dir);
+        self.heads_dir = Some(dir);
     }
 
     /// Positions the MvStore iterator at the first entry from `start` in `dir`, and sets the
@@ -1772,7 +1717,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         // walk returns that head.
         if !walk_ended
             || self.eq_bound.is_none()
-            || self.heads != Heads::Next(dir)
+            || self.heads_dir != Some(dir)
             || self.mvcc_head_is_stale()
             || !matches!(self.dual_peek.btree_peek, CursorPeek::Raw { .. })
             || !seek_key_names_one_row(seek_key, &self.mv_cursor_type)?
@@ -1829,7 +1774,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         self.dual_peek = DualCursorPeek::default();
         self.table_iterator = None;
         self.index_iterator = None;
-        self.heads = Heads::Detached;
+        self.heads_dir = None;
         self.eq_bound = None;
         self.note_mvcc_head_positioned();
         self.eq_seek_row = None;
@@ -2117,15 +2062,12 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
             _ => false,
         };
 
-        // An insert at another key moves the cursor away from the heads. An insert at the
-        // current key ends the walk from an edge.
+        // An insert at another key moves the cursor away from the heads.
         let on_same_row =
             matches!(&self.current_pos, CursorPosition::Loaded { row_id, .. } if *row_id == row.id);
-        self.heads = match self.heads {
-            _ if !on_same_row => Heads::Detached,
-            Heads::NextFromEdge(dir) => Heads::Next(dir),
-            heads => heads,
-        };
+        if !on_same_row {
+            self.heads_dir = None;
+        }
         self.current_pos = CursorPosition::Loaded {
             row_id: row.id.clone(),
             in_btree: was_btree_resident,
@@ -2452,10 +2394,10 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
     }
 
     fn seek_to_last(&mut self) -> IOResultOr<()> {
-        return_if_io!(self.seek(SeekKey::TableRowId(i64::MAX), SeekOp::LE { eq_only: false }));
-        // The walk of this seek started at the end of the table, as the walk of last() does.
-        self.heads = Heads::NextFromEdge(IterationDirection::Backwards);
-        Ok(IOResult::Done(()))
+        match self.seek(SeekKey::TableRowId(i64::MAX), SeekOp::LE { eq_only: false })? {
+            IOResult::Done(_) => Ok(IOResult::Done(())),
+            IOResult::IO(iocompletions) => Ok(IOResult::IO(iocompletions)),
+        }
     }
 
     fn invalidate_record(&mut self) {
