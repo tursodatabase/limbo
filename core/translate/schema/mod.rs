@@ -3371,6 +3371,16 @@ fn check_name_not_cast_to(kind: &str, normalized_name: &str, resolver: &Resolver
     Ok(())
 }
 
+pub fn translate_alter_type(
+    type_name: &str,
+    _body: &ast::AlterTypeBody,
+    _resolver: &Resolver,
+    _connection: &Arc<Connection>,
+    _program: &mut ProgramBuilder,
+) -> Result<()> {
+    bail_parse_error!("ALTER TYPE {type_name} is not supported yet")
+}
+
 pub fn translate_drop_type(
     type_name: &str,
     if_exists: bool,

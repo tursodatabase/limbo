@@ -824,6 +824,47 @@ impl WriteSql for Stmt {
                 }
                 Ok(())
             }
+            Self::AlterType { type_name, body } => {
+                s.keyword("ALTER")?;
+                s.keyword("TYPE")?;
+                s.text(type_name)?;
+                let quote = |text: &str| format!("'{}'", text.replace('\'', "''"));
+                match body {
+                    AlterTypeBody::AddValue {
+                        label,
+                        if_not_exists,
+                        position,
+                    } => {
+                        s.keyword("ADD")?;
+                        s.text("VALUE")?;
+                        if *if_not_exists {
+                            s.keyword("IF")?;
+                            s.keyword("NOT")?;
+                            s.keyword("EXISTS")?;
+                        }
+                        s.text(&quote(label))?;
+                        match position {
+                            Some(EnumPosition::Before(other)) => {
+                                s.keyword("BEFORE")?;
+                                s.text(&quote(other))?;
+                            }
+                            Some(EnumPosition::After(other)) => {
+                                s.keyword("AFTER")?;
+                                s.text(&quote(other))?;
+                            }
+                            None => {}
+                        }
+                    }
+                    AlterTypeBody::RenameValue { from, to } => {
+                        s.keyword("RENAME")?;
+                        s.text("VALUE")?;
+                        s.text(&quote(from))?;
+                        s.keyword("TO")?;
+                        s.text(&quote(to))?;
+                    }
+                }
+                Ok(())
+            }
             Self::DropType {
                 if_exists,
                 type_name,
