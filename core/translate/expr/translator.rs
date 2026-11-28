@@ -2106,9 +2106,8 @@ fn translate_function_call_expr(
                         );
                     }
 
-                    // SQLite accepts only a floating point literal from 0.0 to 1.0, also
-                    // when it has parentheses or an exponent. An integer, a string or any
-                    // other expression gets the same error (exprProbability in resolve.c).
+                    // SQLite accepts only a floating point literal here, not an integer
+                    // (exprProbability in resolve.c).
                     let is_probability = match unwrap_parens(&args[1])? {
                         ast::Expr::Literal(ast::Literal::Numeric(value)) => matches!(
                             parse_numeric_literal(value),
