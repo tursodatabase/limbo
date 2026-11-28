@@ -278,14 +278,15 @@ impl Database {
     /// Quote components containing a dot or a double quote as SQL identifiers.
     ///
     /// ```
-    /// use turso_core::{ChangeFilter, ChangeSubscription, Database, Value};
+    /// use turso_core::{ChangeBatch, ChangeFilter, Database, Value};
     ///
     /// // For a table declared with PRIMARY KEY (org_id, user_id).
-    /// fn watch_member(db: &Database) -> ChangeSubscription {
-    ///     db.subscribe_changes(ChangeFilter::Row {
+    /// async fn wait_for_member(db: &Database) -> Option<ChangeBatch> {
+    ///     let mut sub = db.subscribe_changes(ChangeFilter::Row {
     ///         table: "membership".into(),
     ///         primary_key: vec![Value::from_i64(7), Value::build_text("sam")],
-    ///     })
+    ///     });
+    ///     sub.recv_async().await
     /// }
     /// ```
     pub fn subscribe_changes(&self, filter: ChangeFilter) -> ChangeSubscription {

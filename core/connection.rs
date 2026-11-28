@@ -497,8 +497,9 @@ pub struct Connection {
 
     /// Ordered row changes captured once per connection transaction, with
     /// consumer indexes for materialized-view maintenance.
-    pub(crate) pending_changes: crate::subscription::PendingChanges,
     pub(crate) transaction_changes: crate::incremental::view::TransactionChanges,
+    /// Changes to publish to subscribers when this transaction commits.
+    pub(crate) pending_changes: crate::subscription::PendingChanges,
     /// Prepared IVM bytecode keyed by schema epoch and physical view layout.
     pub(crate) maintenance_program_cache:
         crate::incremental::vdbe_maintenance::MaintenanceProgramCache,
