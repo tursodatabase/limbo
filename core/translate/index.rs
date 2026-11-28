@@ -1120,6 +1120,16 @@ fn resolve_sorted_columns_with_catalog(
                 crate::bail_parse_error!("Error: invalid expression in CREATE INDEX: {}", sc.expr);
             }
             let ty = expression_type(unwrapped_expr, table, schema, syms)?;
+            if resolver.is_some() {
+                if let ExprType::Custom { type_def, .. } = &ty {
+                    if schema.type_is_enum(type_def) {
+                        crate::bail_parse_error!(
+                            "cannot index an expression of enum type {}: the index would keep the texts of its labels, not their ids",
+                            type_def.name
+                        );
+                    }
+                }
+            }
             let collation = key_collation(explicit_collation, &ty, schema)?;
             let expr = without_table_qualifiers(&sc.expr)?;
             IndexColumn {

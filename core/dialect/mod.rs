@@ -656,6 +656,14 @@ pub trait Dialect: Send + Sync + 'static {
         false
     }
 
+    /// How an error message writes the name of a type, which is given
+    /// without quotes. SQLite writes it as an identifier in a statement;
+    /// PostgreSQL also quotes a name with a capital letter or one that is a
+    /// keyword.
+    fn type_name_in_message(&self, name: &str) -> String {
+        crate::util::quote_identifier(name)
+    }
+
     /// Whether constraint errors report the values that broke the constraint.
     ///
     /// PostgreSQL shows them in the error DETAIL, so custom type and array

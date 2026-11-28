@@ -2852,7 +2852,14 @@ pub fn translate_create_type(
             validate_type_expr(decode, "DECODE", &resolver.catalog)?;
         }
         crate::schema::check_type_param_use(params, encode, decode)?;
-        let type_def = TypeDef::from_create_type(&normalized_name, body, String::new())?;
+        let type_def = TypeDef::from_create_type(
+            resolver.catalog.dialect.as_ref(),
+            resolver.schema().enum_ranks(),
+            crate::type_ordering::RankSource::Added,
+            &normalized_name,
+            body,
+            String::new(),
+        )?;
         resolver
             .schema()
             .plain_value_type(&normalized_name, type_def.value_input_type())?;
@@ -2864,8 +2871,41 @@ pub fn translate_create_type(
         check_decode_type(&type_def, resolver)?;
     }
 
-    // Build canonical SQL (without IF NOT EXISTS) for persistence
-    let sql = build_create_type_sql(&normalized_name, body);
+    // Build canonical SQL (without IF NOT EXISTS) for persistence. An enum
+    // is stored with the id of each label.
+    let sql = match body {
+        ast::CreateTypeBody::Enum { labels, identity } => {
+            let labels = crate::types::resolve_enum_values(labels)?
+                .into_iter()
+                .map(|value| ast::EnumLabel {
+                    label: value.label,
+                    id: Some(value.id),
+                })
+                .collect();
+            if let Some(identity) = identity {
+                let holder = resolver
+                    .schema()
+                    .type_registry
+                    .values()
+                    .find(|type_def| type_def.enum_identity() == Some(*identity));
+                if let Some(holder) = holder {
+                    bail_parse_error!(
+                        "enum identity {identity} is already the identity of type {}",
+                        holder.name
+                    );
+                }
+            }
+            let identity = identity.unwrap_or_else(rand::random);
+            build_create_type_sql(
+                type_name,
+                &ast::CreateTypeBody::Enum {
+                    labels,
+                    identity: Some(identity),
+                },
+            )
+        }
+        _ => build_create_type_sql(&normalized_name, body),
+    };
 
     persist_type_definition(normalized_name, sql, resolver, connection, program)
 }

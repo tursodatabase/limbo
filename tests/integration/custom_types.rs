@@ -7,6 +7,58 @@ mod tests {
     use turso_core::SessionRole;
     use turso_sqlite::SqliteDialect;
 
+    fn enum_database(mvcc: bool, create_type: &str) -> TempDatabase {
+        let db = TempDatabase::builder()
+            .with_opts(turso_core::DatabaseOpts::new().with_custom_types(true))
+            .with_mvcc(mvcc)
+            .build();
+        let conn = db.connect_limbo();
+        conn.execute(create_type).unwrap();
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, m mood) STRICT")
+            .unwrap();
+        conn.execute("CREATE INDEX t_m ON t (m)").unwrap();
+        conn.execute("INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+            .unwrap();
+        db
+    }
+
+    fn labels_in_order(conn: &Arc<turso_core::Connection>) -> Vec<String> {
+        let rows: Vec<(String,)> = conn.exec_rows("SELECT m FROM t ORDER BY m, id");
+        rows.into_iter().map(|(label,)| label).collect()
+    }
+
+    fn integrity_check(conn: &Arc<turso_core::Connection>) -> Vec<String> {
+        let rows: Vec<(String,)> = conn.exec_rows("PRAGMA integrity_check");
+        rows.into_iter().map(|(line,)| line).collect()
+    }
+
+    #[test]
+    fn two_databases_with_one_enum_identity_keep_their_own_order() {
+        for mvcc in [false, true] {
+            let forward = enum_database(
+                mvcc,
+                "CREATE TYPE mood AS ENUM ('a' = 1, 'b' = 2, 'c' = 3) IDENTITY 7",
+            );
+            let backward = enum_database(
+                mvcc,
+                "CREATE TYPE mood AS ENUM ('c' = 3, 'b' = 2, 'a' = 1) IDENTITY 7",
+            );
+            let (forward, backward) = (forward.connect_limbo(), backward.connect_limbo());
+            assert_eq!(labels_in_order(&forward), ["a", "b", "c"], "mvcc={mvcc}");
+            assert_eq!(labels_in_order(&backward), ["c", "b", "a"], "mvcc={mvcc}");
+            let above_a: Vec<(i64,)> =
+                forward.exec_rows("SELECT id FROM t WHERE m > 'a' ORDER BY id");
+            assert_eq!(above_a, [(2,), (3,)], "mvcc={mvcc}");
+            let above_c: Vec<(i64,)> =
+                backward.exec_rows("SELECT id FROM t WHERE m > 'c' ORDER BY id");
+            assert_eq!(above_c, [(1,), (2,)], "mvcc={mvcc}");
+            forward.execute("INSERT INTO t VALUES (4, 'a')").unwrap();
+            backward.execute("INSERT INTO t VALUES (4, 'a')").unwrap();
+            assert_eq!(integrity_check(&forward), ["ok"], "mvcc={mvcc}");
+            assert_eq!(integrity_check(&backward), ["ok"], "mvcc={mvcc}");
+        }
+    }
+
     #[test]
     fn builtin_types_read_as_the_kind_their_decode_gives() {
         let db = TempDatabase::builder()

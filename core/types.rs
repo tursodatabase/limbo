@@ -39,7 +39,7 @@ mod enum_type;
 
 pub(crate) use builtin::builtin_types;
 pub use custom_type::{Conversion, ConversionFn, TextInput, TextOutput, Type, UserType};
-pub use enum_type::EnumValue;
+pub use enum_type::{enum_identity_of, resolve_enum_values, EnumValue};
 
 /// SQLite by default uses 2000 as maximum numbers in a row.
 /// It controlld by the constant called SQLITE_MAX_COLUMN

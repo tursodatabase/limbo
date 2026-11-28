@@ -251,6 +251,43 @@ pub struct UserType {
     pub enum_identity: Option<u64>,
 }
 
+impl UserType {
+    /// The type that `CREATE TYPE name AS ENUM` defines: a column stores the
+    /// id of a label, reads the label back and sorts by the order of `values`.
+    /// `display_name` is how an error message writes the name. `identity`
+    /// tells the type from every other enum type and stays the same when its
+    /// labels change.
+    pub fn enumeration(
+        name: &str,
+        display_name: &str,
+        identity: u64,
+        enum_ranks: &crate::type_ordering::EnumRanks,
+        source: crate::type_ordering::RankSource,
+        values: Vec<EnumValue>,
+    ) -> Result<Self> {
+        let ordering = enum_ranks.order(identity, &values, source)?;
+        Ok(Self {
+            name: name.to_string(),
+            params: vec![ast::TypeParam {
+                name: "value".to_string(),
+                ty: Some("text".to_string()),
+            }],
+            base: "integer".to_string(),
+            encode: Some(Box::new(super::enum_type::enum_encode(
+                display_name,
+                &values,
+            ))),
+            coerce: None,
+            decode: Some(Box::new(super::enum_type::enum_decode(&values))),
+            operators: Vec::new(),
+            default: None,
+            ordering: Some(ordering),
+            enum_values: Some(values),
+            enum_identity: Some(identity),
+        })
+    }
+}
+
 impl Type for UserType {
     fn name(&self) -> &str {
         &self.name

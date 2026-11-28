@@ -389,6 +389,7 @@ impl ResolvedType {
     /// compare by it.
     pub fn comparison_affinity(&self) -> Affinity {
         match self.ordering() {
+            Some(ordering) if ordering.compares_operands_unconverted() => Affinity::None,
             Some(_) => Affinity::affinity(&self.primitive),
             None => self.leaf().value_type().affinity(),
         }
@@ -594,6 +595,13 @@ impl TypeDef {
             || self.is_union()
             || self.encode().is_some()
             || !self.decode_returns_value_unchanged()
+    }
+
+    /// Whether different stored values always read back as different values:
+    /// the DECODE is `value`, or the type is an enum, whose labels are
+    /// distinct.
+    pub fn decode_is_one_to_one(&self) -> bool {
+        self.decode_returns_value_unchanged() || self.enum_values().is_some()
     }
 
     /// True when stored values are read back unchanged (no DECODE, or `DECODE value`).
@@ -812,6 +820,9 @@ impl TypeDef {
 
     /// Construct a TypeDef from a parsed CREATE TYPE statement.
     pub fn from_create_type(
+        dialect: &dyn crate::dialect::Dialect,
+        enum_ranks: &crate::type_ordering::EnumRanks,
+        rank_source: crate::type_ordering::RankSource,
         type_name: &str,
         body: &ast::CreateTypeBody,
         sql: String,
@@ -844,10 +855,24 @@ impl TypeDef {
                 };
                 Self::from_type(&user_type, false, None, sql)
             }
-            ast::CreateTypeBody::Enum { .. } => {
-                return Err(crate::LimboError::ParseError(
-                    "CREATE TYPE ... AS ENUM is not supported yet".to_string(),
-                ));
+            ast::CreateTypeBody::Enum { labels, identity } => {
+                let values = crate::types::resolve_enum_values(labels)?;
+                let display_name = dialect.type_name_in_message(&crate::util::dequote(type_name));
+                let identity =
+                    identity.unwrap_or_else(|| crate::types::enum_identity_of(type_name, &values));
+                Self::from_type(
+                    &UserType::enumeration(
+                        type_name,
+                        &display_name,
+                        identity,
+                        enum_ranks,
+                        rank_source,
+                        values,
+                    )?,
+                    false,
+                    None,
+                    sql,
+                )
             }
             ast::CreateTypeBody::Struct(fields) => {
                 let struct_fields: Vec<StructFieldDef> = fields
@@ -2270,6 +2295,18 @@ impl Schema {
             .ordering()
     }
 
+    /// Whether `type_def` is an enum type, or a domain over one.
+    pub fn type_is_enum(&self, type_def: &TypeDef) -> bool {
+        if !type_def.is_domain {
+            return type_def.enum_values().is_some();
+        }
+        self.resolve_type_unchecked(&type_def.name)
+            .ok()
+            .flatten()
+            .and_then(|resolved| resolved.base_type().cloned())
+            .is_some_and(|base| base.enum_values().is_some())
+    }
+
     /// Whether values of `type_def` take a COLLATE. See
     /// [ResolvedType::accepts_collate].
     pub fn type_accepts_collate(&self, type_def: &TypeDef) -> crate::Result<bool> {
@@ -2286,7 +2323,8 @@ impl Schema {
 
     /// Fails when `element_type` is neither a STRICT type nor a custom type,
     /// or when it has its own order, as numeric does. Array elements compare
-    /// by their stored form, which does not sort in the type's order.
+    /// by their stored form, which does not sort in the type's order. An enum
+    /// is allowed: its array elements compare as their labels do, as text.
     pub fn check_array_element_type(&self, element_type: &str) -> crate::Result<()> {
         let Some(type_def) = self.get_type_def_unchecked(element_type) else {
             return match StrictType::named(element_type) {
@@ -2297,7 +2335,7 @@ impl Schema {
                 ),
             };
         };
-        if self.type_ordering(type_def).is_some() {
+        if self.type_ordering(type_def).is_some() && !self.type_is_enum(type_def) {
             crate::bail_parse_error!(
                 "arrays of type {} are not supported, because their elements would not compare in the order of {}",
                 type_def.name,
@@ -2340,6 +2378,17 @@ impl Schema {
     /// Fails when `column` is lossy, so it cannot be an index, UNIQUE, PRIMARY KEY
     /// or FOREIGN KEY column. See [Self::column_is_lossy].
     pub fn check_column_can_be_key(&self, column: &Column, is_strict: bool) -> crate::Result<()> {
+        if column.is_array()
+            && self
+                .get_type_def(&column.ty_str, is_strict)
+                .is_some_and(|type_def| self.type_is_enum(type_def))
+        {
+            crate::bail_parse_error!(
+                "column '{}' of type '{}[]' cannot be a key: the elements of an array of an enum type compare as texts, not in the order of the enum",
+                column.name.as_deref().unwrap_or_default(),
+                column.ty_str
+            );
+        }
         if !self.column_is_lossy(column, is_strict) {
             return Ok(());
         }
@@ -2369,7 +2418,7 @@ impl Schema {
             Ok(Some(resolved)) => !resolved
                 .chain
                 .iter()
-                .all(|td| td.is_builtin || td.decode_returns_value_unchanged()),
+                .all(|td| td.is_builtin || td.decode_is_one_to_one()),
             Err(_) => true,
         }
     }
@@ -2593,7 +2642,7 @@ impl Schema {
         sql: &str,
         syms: &SymbolTable,
     ) -> crate::Result<()> {
-        self.insert_type_from_sql(dialect, sql)?;
+        self.insert_type_from_sql(dialect, sql, crate::type_ordering::RankSource::Added)?;
         self.update_value_types(syms)
     }
 
@@ -2612,6 +2661,7 @@ impl Schema {
         &mut self,
         dialect: &dyn crate::dialect::Dialect,
         sql: &str,
+        rank_source: crate::type_ordering::RankSource,
     ) -> crate::Result<()> {
         use crate::ast::{Cmd, Stmt};
 
@@ -2620,7 +2670,14 @@ impl Schema {
             Ok(Some(Cmd::Stmt(Stmt::CreateType {
                 type_name, body, ..
             }))) => {
-                let type_def = TypeDef::from_create_type(&type_name, &body, sql.to_string())?;
+                let type_def = TypeDef::from_create_type(
+                    dialect,
+                    &self.enum_ranks,
+                    rank_source,
+                    &type_name,
+                    &body,
+                    sql.to_string(),
+                )?;
                 self.type_registry
                     .insert(type_registry_key(&type_name), Arc::new(type_def));
             }
@@ -2729,9 +2786,10 @@ impl Schema {
         syms: &SymbolTable,
     ) -> crate::Result<()> {
         for sql in type_sqls {
-            self.insert_type_from_sql(dialect, sql).map_err(|e| {
-                crate::LimboError::Corrupt(format!("malformed database schema - {e}"))
-            })?;
+            self.insert_type_from_sql(dialect, sql, crate::type_ordering::RankSource::Loaded)
+                .map_err(|e| {
+                    crate::LimboError::Corrupt(format!("malformed database schema - {e}"))
+                })?;
         }
         self.update_value_types(syms)
             .map_err(|e| crate::LimboError::Corrupt(format!("malformed database schema - {e}")))?;
@@ -9747,7 +9805,15 @@ mod tests {
             operators: std::vec![],
             default: None,
         };
-        let price = TypeDef::from_create_type("price", &body, String::new()).unwrap();
+        let price = TypeDef::from_create_type(
+            &crate::dialect::cannot_parse::DialectThatCannotParse,
+            &crate::type_ordering::EnumRanks::default(),
+            crate::type_ordering::RankSource::Loaded,
+            "price",
+            &body,
+            String::new(),
+        )
+        .unwrap();
         price.value_type();
     }
 
