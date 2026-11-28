@@ -17,6 +17,11 @@ This project depends on rustls, rustls-native-certs, and tokio-rustls, distribut
 * Homepage: https://github.com/rustls/rustls-native-certs
 * Homepage: https://github.com/rustls/tokio-rustls
 
+This project depends on rustls-platform-verifier, distributed by the rustls project:
+
+* License: licenses/serverless/rust/rustls-platform-verifier-mit-license.md (MIT License)
+* Homepage: https://github.com/rustls/rustls-platform-verifier
+
 This product depends on Error Prone, distributed by the Error Prone project:
 
 * License: licenses/bindings/java/assertj-license.md (Apache License v2.0)
