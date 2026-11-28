@@ -197,9 +197,9 @@ fn cursor_yield_key(tx_id: u64, table_id: MVTableId) -> u64 {
 #[derive(Debug, Clone)]
 struct DualCursorPeek<A: ConcurrentAllocator = TursoAllocator> {
     /// Head of the MvStore
-    mvcc_peek: CursorPeek<A>,
+    mvcc_peek: CursorPeek<RowVersions<A>>,
     /// Head of the B-tree
-    btree_peek: CursorPeek<A>,
+    btree_peek: CursorPeek<()>,
 }
 
 impl<A: ConcurrentAllocator> Default for DualCursorPeek<A> {
@@ -248,7 +248,7 @@ impl EntryKey<'_> {
 }
 
 #[derive(Debug, Clone)]
-enum CursorPeek<A: ConcurrentAllocator = TursoAllocator> {
+enum CursorPeek<V> {
     /// The source is not positioned. The walk starts it at the edge it walks from.
     Uninitialized,
     /// The source is on an entry that the cursor returned or found hidden. The walk steps
@@ -257,8 +257,8 @@ enum CursorPeek<A: ConcurrentAllocator = TursoAllocator> {
     /// The next entry of the source. Its visibility is not checked yet.
     Raw {
         key: RowKey,
-        /// The MvStore chain of the entry. `None` for the B-tree.
-        versions: Option<RowVersions<A>>,
+        /// The MvStore chain of the entry. `()` for the B-tree.
+        versions: V,
     },
     /// The source has no more entries in the walk direction.
     Exhausted,
@@ -268,13 +268,13 @@ enum CursorPeek<A: ConcurrentAllocator = TursoAllocator> {
     SeekPast(RowKey),
 }
 
-impl<A: ConcurrentAllocator> Default for CursorPeek<A> {
+impl<V> Default for CursorPeek<V> {
     fn default() -> Self {
         Self::Uninitialized
     }
 }
 
-impl<A: ConcurrentAllocator> CursorPeek<A> {
+impl<V> CursorPeek<V> {
     fn raw_key(&self) -> Option<&RowKey> {
         match self {
             CursorPeek::Raw { key, .. } => Some(key),
@@ -1288,10 +1288,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             };
             return Ok(None);
         };
-        dual_peek.mvcc_peek = CursorPeek::Raw {
-            key,
-            versions: Some(versions),
-        };
+        dual_peek.mvcc_peek = CursorPeek::Raw { key, versions };
         Ok(row)
     }
 
@@ -1304,7 +1301,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             unreachable!("the MvStore head holds an entry");
         };
         let (key, versions) = (key.clone(), versions.clone());
-        self.land(key, false, versions, dir);
+        self.land(key, false, Some(versions), dir);
     }
 
     /// The key of the B-tree head.
@@ -1318,13 +1315,13 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
 
     /// The key of a head that the walk can return: a head past the bound of an equality
     /// seek ends its source for the walk.
-    fn walkable_key<'p>(&self, peek: &'p CursorPeek<A>) -> Option<&'p RowKey> {
+    fn walkable_key<'p, V>(&self, peek: &'p CursorPeek<V>) -> Option<&'p RowKey> {
         Self::key_under_bound(peek, self.eq_bound.as_ref())
     }
 
     /// See [`Self::walkable_key`].
-    fn key_under_bound<'p>(
-        peek: &'p CursorPeek<A>,
+    fn key_under_bound<'p, V>(
+        peek: &'p CursorPeek<V>,
         eq_bound: Option<&EqBound>,
     ) -> Option<&'p RowKey> {
         let key = peek.raw_key()?;
@@ -1338,11 +1335,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
 
     /// What this cursor sees in the chain of the MvStore head.
     fn view_mvcc_head(&self) -> Result<ChainView> {
-        let CursorPeek::Raw {
-            key,
-            versions: Some(versions),
-        } = &self.dual_peek.mvcc_peek
-        else {
+        let CursorPeek::Raw { key, versions } = &self.dual_peek.mvcc_peek else {
             unreachable!("the MvStore head holds an entry");
         };
         cursor_work(&self.work).visibility_check();
@@ -1370,11 +1363,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
     /// Whether the B-tree head is visible when the MvStore head has the same key. The
     /// MvStore head holds the chain of that key, so no skiplist search is necessary.
     fn tied_btree_head_is_valid(&self) -> Result<bool> {
-        let CursorPeek::Raw {
-            versions: Some(versions),
-            ..
-        } = &self.dual_peek.mvcc_peek
-        else {
+        let CursorPeek::Raw { versions, .. } = &self.dual_peek.mvcc_peek else {
             unreachable!("the MvStore head holds an entry");
         };
         cursor_work(&self.work).visibility_check();
@@ -1506,7 +1495,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                     // All tables share one map, so an entry of another table ends this one.
                     Some(entry) if entry.key().table_id == table_id => CursorPeek::Raw {
                         key: entry.key().row_id.clone(),
-                        versions: Some(entry.value().clone()),
+                        versions: entry.value().clone(),
                     },
                     _ => end,
                 }
@@ -1519,7 +1508,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                 match iter.next() {
                     Some(entry) => CursorPeek::Raw {
                         key: RowKey::Record(entry.key().clone()),
-                        versions: Some(entry.value().clone()),
+                        versions: entry.value().clone(),
                     },
                     None => end,
                 }
@@ -1604,10 +1593,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             None
         };
         self.dual_peek.btree_peek = match key {
-            Some(key) => CursorPeek::Raw {
-                key,
-                versions: None,
-            },
+            Some(key) => CursorPeek::Raw { key, versions: () },
             None => CursorPeek::Exhausted,
         };
         Ok(())
@@ -2186,7 +2172,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
             if let Some(versions) = mvcc_versions {
                 self.dual_peek.mvcc_peek = CursorPeek::Raw {
                     key: RowKey::Int(*int_key),
-                    versions: Some(versions.clone()),
+                    versions: versions.clone(),
                 };
                 self.current_pos = CursorPosition::Loaded {
                     row_id: RowID {
@@ -2249,7 +2235,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
                 // B-tree row is visible (not shadowed), update dual_peek
                 self.dual_peek.btree_peek = CursorPeek::Raw {
                     key: row_key.clone(),
-                    versions: None,
+                    versions: (),
                 };
                 self.current_pos = CursorPosition::Loaded {
                     row_id: RowID {
