@@ -1850,6 +1850,25 @@ pub enum CreateTypeBody {
     Struct(Vec<TypeField>),
     /// `CREATE TYPE name AS UNION(variant1 type1, variant2 type2, ...)`
     Union(Vec<TypeField>),
+    /// `CREATE TYPE name AS ENUM ('label1' [= id1], 'label2' [= id2], ...)
+    /// [IDENTITY n]`. The labels are in the order the type sorts its values.
+    Enum {
+        labels: Vec<EnumLabel>,
+        /// A number that tells this type from every other enum type, and
+        /// stays the same when its labels change. The statement does not
+        /// have to give one.
+        identity: Option<u64>,
+    },
+}
+
+/// A label of an enum type, as `'ok' = 5` in `ENUM ('sad' = 3, 'ok' = 5)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct EnumLabel {
+    pub label: String,
+    /// The integer a column stores for the label. Without one, the label gets
+    /// the id after the one before it, and the first label gets 1.
+    pub id: Option<i64>,
 }
 
 /// `CREATE TABLE` body
