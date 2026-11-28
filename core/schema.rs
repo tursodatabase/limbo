@@ -1346,6 +1346,11 @@ pub struct Schema {
     /// inside. None when the dialect loads nothing. Copies of the schema
     /// share it.
     pub dialect_schema: Option<Arc<dyn std::any::Any + Send + Sync>>,
+
+    /// The ranks of the enum types of the database. Every schema of one
+    /// database shares them, so an order that an index was made with stays
+    /// right when a schema is replaced.
+    enum_ranks: Arc<crate::type_ordering::EnumRanks>,
 }
 
 /// What kind of relation a schema object is, for the relations that
@@ -1463,6 +1468,7 @@ impl SchemaBuilder {
                 namespace_names_loaded: true,
                 pending_views: None,
                 dialect_schema: None,
+                enum_ranks: Arc::default(),
             },
         })
     }
@@ -1601,6 +1607,17 @@ impl Schema {
             .expect("failed to allocate an empty schema")
             .custom_types(true)
             .build()
+    }
+
+    /// The ranks of the enum types of the database.
+    pub fn enum_ranks(&self) -> &Arc<crate::type_ordering::EnumRanks> {
+        &self.enum_ranks
+    }
+
+    /// Makes the schema share `enum_ranks` with the other schemas of its
+    /// database.
+    pub(crate) fn set_enum_ranks(&mut self, enum_ranks: Arc<crate::type_ordering::EnumRanks>) {
+        self.enum_ranks = enum_ranks;
     }
 
     /// The ids of the namespaces of the schema.
@@ -5412,6 +5429,7 @@ impl TryClone for Schema {
             dropped_root_pages: self.dropped_root_pages.try_clone()?,
             type_registry: self.type_registry.try_clone()?,
             custom_types_enabled: self.custom_types_enabled,
+            enum_ranks: Arc::clone(&self.enum_ranks),
         })
     }
 }

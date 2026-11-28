@@ -804,6 +804,9 @@ pub struct Database<
     pub(crate) mv_store: ArcSwapOption<mvcc::MvStore<mvcc::MvccClock, A>>,
     pub(crate) allocators: DatabaseAllocators<A, F>,
     pub(crate) schema: Arc<Mutex<Arc<Schema>>>,
+    /// The ranks of the enum types of this database, shared by all of its
+    /// schemas.
+    pub(crate) enum_ranks: Arc<crate::type_ordering::EnumRanks>,
     pub db_file: Arc<dyn DatabaseStorage>,
     pub path: String,
     wal_path: String,
@@ -973,14 +976,18 @@ impl Database {
             .map(|options| EncryptionKey::from_hex_string(&options.hexkey))
             .transpose()?;
 
+        let enum_ranks = Arc::new(crate::type_ordering::EnumRanks::default());
         let db = Database {
             mv_store,
             allocators,
             path,
             wal_path,
-            schema: Arc::new(Mutex::new(Arc::new(
-                dialect.new_schema(enable_custom_types)?,
-            ))),
+            schema: Arc::new(Mutex::new(Arc::new({
+                let mut schema = dialect.new_schema(enable_custom_types)?;
+                schema.set_enum_ranks(Arc::clone(&enum_ranks));
+                schema
+            }))),
+            enum_ranks,
             _shared_page_cache: shared_page_cache,
             shared_wal,
             #[cfg(host_shared_wal)]
@@ -4008,6 +4015,16 @@ impl Database {
         let mut schema_ref = self.schema.lock();
         let schema = Schema::try_make_mut(&mut schema_ref)?;
         f(schema)
+    }
+
+    /// An empty schema for this database, which shares the ranks of its enum
+    /// types with the others.
+    pub(crate) fn new_schema(&self) -> Result<Schema> {
+        let mut schema = self
+            .dialect
+            .new_schema(self.experimental_custom_types_enabled())?;
+        schema.set_enum_ranks(Arc::clone(&self.enum_ranks));
+        Ok(schema)
     }
 
     pub(crate) fn replace_schema(&self, schema: Arc<Schema>) {
