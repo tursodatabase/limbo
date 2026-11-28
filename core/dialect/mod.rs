@@ -321,6 +321,12 @@ pub trait Dialect: Send + Sync + 'static {
         false
     }
 
+    /// Whether a column of a virtual table that declares a registered type
+    /// holds values of that type, as the columns of PostgreSQL's catalogs do.
+    fn virtual_columns_have_declared_types(&self) -> bool {
+        false
+    }
+
     /// Whether a comparison of a `timestamp` with a `timestamptz` is allowed.
     ///
     /// FIXME(pg-catalog): HACK. This stands in for pg_operator's comparison
