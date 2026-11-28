@@ -1655,12 +1655,18 @@ pub(super) fn partial_index_predicate_terms(
     break_predicate_at_and_boundaries(bound, &mut index_conjuncts);
     let mut matched_terms = SmallVec::<[usize; 4]>::new();
     for index_conjunct in index_conjuncts.iter() {
+        // As in SQLite's whereUsablePartialIndex(), a term must not prove the
+        // conjunct when the conjunct's columns belong to no table: then the
+        // proof does not depend on the rows of this table.
+        let unbound_conjunct = without_table_columns(index_conjunct);
+        let proves_from_table =
+            |term: &WhereTerm| !query_term_implies_predicate(&term.expr, &unbound_conjunct);
         // A term that is the conjunct is true for every row in the index, so
         // it is consumed. Look for one first: a covering index read relies on
         // it (see `JoinedTable::apply_expression_index_coverage`).
-        if let Some((term_idx, _)) =
-            usable_terms().find(|(_, term)| exprs_are_equivalent(index_conjunct, &term.expr))
-        {
+        if let Some((term_idx, _)) = usable_terms().find(|(_, term)| {
+            exprs_are_equivalent(index_conjunct, &term.expr) && proves_from_table(term)
+        }) {
             if !matched_terms.contains(&term_idx) {
                 matched_terms.push(term_idx);
             }
@@ -1668,12 +1674,27 @@ pub(super) fn partial_index_predicate_terms(
         }
         // A term that only implies the conjunct, such as one that proves one
         // branch of an OR, makes the index usable but stays a filter.
-        usable_terms()
-            .find(|(_, term)| query_term_implies_predicate(&term.expr, index_conjunct))?;
+        usable_terms().find(|(_, term)| {
+            query_term_implies_predicate(&term.expr, index_conjunct) && proves_from_table(term)
+        })?;
     }
     Some(matched_terms)
     // TODO: recognize implication beyond syntactic equivalence (e.g. `x = 5` implies
     // `x IS NOT NULL`, `x > 10` implies `x > 5`).
+}
+
+/// Returns `expr` with its columns bound to a table that no query has, so that
+/// no column of a query term matches them.
+fn without_table_columns(expr: &ast::Expr) -> ast::Expr {
+    let no_table = TableInternalId::from(usize::MAX);
+    let mut expr = expr.clone();
+    let _ = walk_expr_mut(&mut expr, &mut |e: &mut ast::Expr| -> Result<WalkControl> {
+        if let ast::Expr::Column { table, .. } | ast::Expr::RowId { table, .. } = e {
+            *table = no_table;
+        }
+        Ok(WalkControl::Continue)
+    });
+    expr
 }
 
 pub(crate) fn partial_index(index: Option<&Arc<Index>>) -> Option<&Index> {

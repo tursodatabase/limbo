@@ -1397,6 +1397,18 @@ expect {
     12|9
 }
 
+# SQLite uses a partial index only when the proof of its WHERE clause depends
+# on the rows of the table.
+test partial-index-not-null-predicate-on-constant-not-proven-by-column-term {
+    CREATE TABLE t (a, b);
+    CREATE INDEX idx ON t(a) WHERE 5 IS NOT NULL;
+    INSERT INTO t VALUES (1, 5);
+    SELECT a FROM t INDEXED BY idx WHERE b = 5;
+}
+expect error {
+    no query solution
+}
+
 # Partial index must NOT be used when the query only satisfies a subset of the
 # index WHERE conjuncts — the partial index would skip rows the query needs.
 @skip-if sqlite "query plan explanation output is different in sqlite"
