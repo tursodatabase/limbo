@@ -74,6 +74,11 @@ fn check_header_size(header_size: u64, record_len: usize) -> Result<()> {
     Ok(())
 }
 
+/// Whether `blob` has a frame, which a blob with the default lower bound does not.
+pub fn is_framed(blob: &[u8]) -> bool {
+    read_varint(blob).is_ok_and(|(first, _)| first >= FRAME_MARK)
+}
+
 /// A stored array, read in place.
 #[derive(Clone)]
 pub struct ArrayView<'a> {
