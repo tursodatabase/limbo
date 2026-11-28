@@ -5,7 +5,7 @@
 //! CREATE TYPE, which is [`UserType`]. The schema keeps a
 //! [`TypeDef`](crate::schema::TypeDef) for each registered type.
 
-use super::StorageClass;
+use super::{EnumValue, StorageClass};
 use crate::ast;
 use crate::schema::{OperatorSignature, RangeOffsets};
 use crate::type_ordering::TypeOrdering;
@@ -209,6 +209,18 @@ pub trait Type: Debug + Send + Sync {
         None
     }
 
+    /// The labels of an enum type, in the order the type sorts them, each
+    /// with the integer a column stores for it.
+    fn enum_values(&self) -> Option<Vec<EnumValue>> {
+        None
+    }
+
+    /// The identity of an enum type, which stays the same when its labels
+    /// change.
+    fn enum_identity(&self) -> Option<u64> {
+        None
+    }
+
     /// The kind of value DECODE gives. A type whose DECODE is a Rust function
     /// has to say it. Without one, a built-in type reads as the kind it
     /// stores, and the kind of a [`UserType`] is worked out from its DECODE.
@@ -234,6 +246,9 @@ pub struct UserType {
     pub decode: Option<Box<ast::Expr>>,
     pub operators: Vec<ast::TypeOperator>,
     pub default: Option<Box<ast::Expr>>,
+    pub ordering: Option<TypeOrdering>,
+    pub enum_values: Option<Vec<EnumValue>>,
+    pub enum_identity: Option<u64>,
 }
 
 impl Type for UserType {
@@ -267,6 +282,18 @@ impl Type for UserType {
 
     fn operators(&self) -> Vec<ast::TypeOperator> {
         self.operators.clone()
+    }
+
+    fn ordering(&self) -> Option<TypeOrdering> {
+        self.ordering.clone()
+    }
+
+    fn enum_values(&self) -> Option<Vec<EnumValue>> {
+        self.enum_values.clone()
+    }
+
+    fn enum_identity(&self) -> Option<u64> {
+        self.enum_identity
     }
 
     /// A user type takes a COLLATE when its values are text.

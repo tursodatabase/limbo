@@ -3316,6 +3316,9 @@ pub(crate) fn type_def_uses_type(type_def: &TypeDef, registry_key: &str) -> Resu
             ordering: _,
             operators: _,
             operator_signatures: _,
+            // Labels are text and ids are integers.
+            enum_values: _,
+            enum_identity: _,
             // Worked out from the parts above.
             kinds: _,
         } => (

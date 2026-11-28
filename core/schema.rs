@@ -284,6 +284,10 @@ pub enum TypeDefKind {
         /// How operators such as `+` and `-x` run on values of this type.
         operator_signatures: std::vec::Vec<OperatorSignature>,
         default: Option<Box<ast::Expr>>,
+        /// The labels of an enum type, in the order it sorts them.
+        enum_values: Option<Arc<[crate::types::EnumValue]>>,
+        /// The identity of an enum type.
+        enum_identity: Option<u64>,
     },
     Struct(StructDef),
     Union(UnionDef),
@@ -613,6 +617,23 @@ impl TypeDef {
         }
     }
 
+    /// The labels of an enum type, in the order it sorts them.
+    pub fn enum_values(&self) -> Option<&[crate::types::EnumValue]> {
+        match &self.kind {
+            TypeDefKind::Custom { enum_values, .. } => enum_values.as_deref(),
+            TypeDefKind::Struct(_) | TypeDefKind::Union(_) => None,
+        }
+    }
+
+    /// The identity of an enum type, which stays the same when its labels
+    /// change.
+    pub fn enum_identity(&self) -> Option<u64> {
+        match &self.kind {
+            TypeDefKind::Custom { enum_identity, .. } => *enum_identity,
+            TypeDefKind::Struct(_) | TypeDefKind::Union(_) => None,
+        }
+    }
+
     /// How values of the type compare, when it has its own order.
     pub fn ordering(&self) -> Option<TypeOrdering> {
         match &self.kind {
@@ -817,6 +838,9 @@ impl TypeDef {
                     decode: decode.clone(),
                     operators: operators.clone(),
                     default: default.clone(),
+                    ordering: None,
+                    enum_values: None,
+                    enum_identity: None,
                 };
                 Self::from_type(&user_type, false, None, sql)
             }
@@ -938,6 +962,8 @@ impl TypeDef {
                 operators: ty.operators(),
                 operator_signatures: ty.operator_signatures(),
                 default: ty.default(),
+                enum_values: ty.enum_values().map(Into::into),
+                enum_identity: ty.enum_identity(),
             },
         }
     }
@@ -981,6 +1007,8 @@ impl TypeDef {
                 operators: std::vec::Vec::new(),
                 operator_signatures: std::vec::Vec::new(),
                 default,
+                enum_values: None,
+                enum_identity: None,
             },
         }
     }
