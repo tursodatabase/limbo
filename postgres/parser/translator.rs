@@ -127,12 +127,13 @@ impl PostgreSQLTranslator {
         if !range_var.catalogname.is_empty() {
             return Err(ParseError::not_supported("a cross-database reference"));
         }
-        let is_schemata = range_var
-            .schemaname
-            .eq_ignore_ascii_case("information_schema")
-            && range_var.relname.eq_ignore_ascii_case("schemata");
-        let mapped_name = if is_schemata {
-            "pg_information_schema_schemata".to_string()
+        let is_information_schema_view = range_var.schemaname == "information_schema"
+            && matches!(
+                range_var.relname.as_str(),
+                "schemata" | "tables" | "columns"
+            );
+        let mapped_name = if is_information_schema_view {
+            format!("pg_information_schema_{}", range_var.relname)
         } else {
             self.map_table_name(&range_var.relname)
         };
@@ -192,8 +193,6 @@ impl PostgreSQLTranslator {
             | "pg_extension"
             | "pg_tables"
             | "pg_indexes" => table_name.to_string(),
-            "information_schema.tables" => "sqlite_master".to_string(),
-            "information_schema.columns" => "pragma_table_info".to_string(),
             // Default: keep original name
             _ => table_name.to_string(),
         }
@@ -14234,6 +14233,23 @@ mod tests {
             err.contains("not supported") && err.contains(needle),
             "{sql}: expected a not-supported error mentioning {needle:?}, got: {err}"
         );
+    }
+
+    #[test]
+    fn a_quoted_information_schema_name_in_another_case_is_not_the_information_schema() {
+        for sql in [
+            "SELECT * FROM \"INFORMATION_SCHEMA\".tables",
+            "SELECT * FROM information_schema.\"Tables\"",
+        ] {
+            let parsed = crate::parse(sql).unwrap();
+            let translated = PostgreSQLTranslator::new()
+                .translate_with_prereqs(&parsed)
+                .unwrap();
+            assert!(
+                !format!("{translated:?}").contains("pg_information_schema_"),
+                "{sql}: {translated:?}"
+            );
+        }
     }
 
     fn assert_rejected(sql: &str, needle: &str) {
