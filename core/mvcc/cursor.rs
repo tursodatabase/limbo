@@ -970,13 +970,11 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         }
         if self.mvcc_head_is_stale() {
             // The write can come before the step, or while the step waits on IO.
-            match &self.current_pos {
-                CursorPosition::Loaded { row_id, .. } => {
-                    let current = row_id.row_id.clone();
-                    self.position_mvcc_head(Bound::Excluded(current), dir, None)?;
-                }
-                _ => self.position_mvcc_head(Bound::Unbounded, dir, None)?,
-            }
+            let start = match &self.current_pos {
+                CursorPosition::Loaded { row_id, .. } => Bound::Excluded(row_id.row_id.clone()),
+                _ => Bound::Unbounded,
+            };
+            self.position_mvcc_head(start, dir, None)?;
         }
         return_if_io!(self.walk(dir));
         self.state = None;
@@ -1768,7 +1766,6 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         self.index_iterator = None;
         self.heads_dir = None;
         self.eq_bound = None;
-        self.note_mvcc_head_positioned();
         self.eq_seek_row = None;
         // The forward scan is monotonic; a reposition invalidates it.
         self.index_shadow_scan.reset();
