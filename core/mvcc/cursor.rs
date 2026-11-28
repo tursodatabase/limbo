@@ -193,8 +193,7 @@ fn cursor_yield_key(tx_id: u64, table_id: MVTableId) -> u64 {
 }
 
 /// The cursor merges the rows of the MvStore and of the B-tree in key order. Each source has
-/// a head: its next physical entry in the walk direction. The walk checks the visibility of a
-/// head only when that head comes first. See [`MvccLazyCursor::walk`].
+/// a head: its next physical entry in the walk direction. See [`MvccLazyCursor::walk`].
 #[derive(Debug, Clone)]
 struct DualCursorPeek<A: ConcurrentAllocator = TursoAllocator> {
     /// Head of the MvStore
@@ -1077,12 +1076,12 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
     /// the walk is in the heads, so a call that returned IO continues where it stopped.
     fn walk(&mut self, dir: IterationDirection) -> IOResultOr<()> {
         loop {
-            // A head that is not positioned is past the bound of an equality seek, so a walk
-            // under that bound does not need it.
             if matches!(self.dual_peek.mvcc_peek, CursorPeek::Stale) {
                 self.step_mvcc_head();
             }
-            // The step above can end a bounded range, so this check comes after it.
+            // A head that is not positioned is past the bound of an equality seek, so a walk
+            // under that bound does not need it. The step above can end a bounded range, so
+            // this check comes after it.
             if let (CursorPeek::SeekPast(key), None) = (&self.dual_peek.mvcc_peek, &self.eq_bound) {
                 let key = key.clone();
                 self.position_mvcc_head(Bound::Excluded(key), dir, None)?;
@@ -1173,11 +1172,9 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
     /// iterator ends, the head ends as in [`Self::step_mvcc_head`].
     ///
     /// For each entry, the loop does the same checks and counts the same work as a turn of
-    /// the walk. But a turn of the walk clones the keys of both heads, makes a head for the
-    /// entry and drops the head before it. When many hidden entries come before the next
-    /// visible row, that work costs more than the check of the entries. So the loop reads
-    /// each entry in the iterator and makes a head only for the entry where it stops. The
-    /// B-tree head does not move while the MvStore head steps, so the loop does not step it.
+    /// the walk. It makes a head only for the entry where it stops, because a turn of the
+    /// walk for each hidden entry costs more than the check of the entry. The B-tree head
+    /// does not move while the MvStore head steps, so the loop does not step it.
     ///
     /// Returns the copy of the row when the entry where it stops is visible and comes
     /// first. The walk then lands on the MvStore head.
@@ -1199,9 +1196,6 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         let (snapshot, table_id, work) = (*snapshot, *table_id, cursor_work(work));
         let eq_bound = eq_bound.as_ref();
         let btree_key = Self::key_under_bound(&dual_peek.btree_peek, eq_bound);
-        // The loop compares each index entry with the same B-tree key. The comparison costs
-        // as much as the visibility check of the entry, so the probe reads the B-tree key
-        // only once.
         let btree_probe = match btree_key {
             Some(RowKey::Record(key)) => Some(IndexKeyProbe::new(key)),
             _ => None,

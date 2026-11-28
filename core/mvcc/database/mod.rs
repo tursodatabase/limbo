@@ -1384,11 +1384,6 @@ impl<A: RowVersionAllocator> Transaction<A> {
     }
 
     /// Record a version that was created during the current savepoint.
-    /// See [`Self::writes`].
-    fn note_write(&self) {
-        self.writes.fetch_add(1, Ordering::SeqCst);
-    }
-
     fn record_created_table_version(&self, rowid: RowID, version_id: u64) {
         self.note_write();
         if let Some(savepoint) = self.savepoint_stack.write().last_mut() {
@@ -1452,6 +1447,11 @@ impl<A: RowVersionAllocator> Transaction<A> {
             );
             savepoint.deleted_index_versions.push((key, version_id));
         }
+    }
+
+    /// Counts a write of this transaction. See [`Self::writes`].
+    fn note_write(&self) {
+        self.writes.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -6385,10 +6385,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 // of scanning forward over every invisible neighbor until it happens to
                 // find the next visible row. Without this bound a single probe costs
                 // O(pending invisible versions), which compounds into quadratic work
-                // when each row of a concurrent batch insert pays it. This mirrors the
-                // eq-only bound in `seek_index`. The cursor's final position is still
-                // decided by `PickWinner` from the merged MVCC/B-tree peeks, so bounding
-                // the range here does not change where the cursor lands.
+                // when each row of a concurrent batch insert pays it.
                 (Bound::Included(start.clone()), Bound::Included(start))
             } else {
                 let start = if inclusive {
