@@ -820,6 +820,11 @@ impl TypeDef {
                 };
                 Self::from_type(&user_type, false, None, sql)
             }
+            ast::CreateTypeBody::Enum { .. } => {
+                return Err(crate::LimboError::ParseError(
+                    "CREATE TYPE ... AS ENUM is not supported yet".to_string(),
+                ));
+            }
             ast::CreateTypeBody::Struct(fields) => {
                 let struct_fields: Vec<StructFieldDef> = fields
                     .iter()

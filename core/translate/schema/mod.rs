@@ -2977,6 +2977,22 @@ fn build_create_type_sql(name: &str, body: &ast::CreateTypeBody) -> String {
                 field_strs.join(", ")
             )
         }
+        ast::CreateTypeBody::Enum { labels, identity } => {
+            let label_strs: Vec<String> = labels
+                .iter()
+                .map(|label| match label.id {
+                    Some(id) => format!("'{}' = {id}", quote_string_literal(&label.label)),
+                    None => format!("'{}'", quote_string_literal(&label.label)),
+                })
+                .collect();
+            let identity =
+                identity.map_or_else(String::new, |identity| format!(" IDENTITY {identity}"));
+            format!(
+                "CREATE TYPE {} AS ENUM ({}){identity}",
+                quote_ident(name),
+                label_strs.join(", ")
+            )
+        }
         ast::CreateTypeBody::Union(fields) => {
             let variant_strs: Vec<String> = fields
                 .iter()
