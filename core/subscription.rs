@@ -434,15 +434,13 @@ impl crate::Connection {
                     s.to_owned()
                 }
             };
-            for (id, namespace) in schema.namespaces() {
-                if schema
-                    .get_btree_table(id, &table.name)
-                    .is_some_and(|t| t.root_page == table.root_page)
-                {
-                    return format!("{}.{}", name(namespace), name(&table.name));
-                }
+            let namespace = schema
+                .btree_table_with_root(&table.name, table.root_page)
+                .and_then(|(id, _)| schema.namespace_name(id));
+            match namespace {
+                Some(namespace) => format!("{}.{}", name(namespace), name(&table.name)),
+                None => name(&table.name),
             }
-            name(&table.name)
         })
     }
 }

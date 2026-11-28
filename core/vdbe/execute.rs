@@ -14551,26 +14551,16 @@ fn op_clear_btree_inner(
                 match count {
                     ClearBtreeCount::Nothing => {}
                     ClearBtreeCount::RowsWritten => state.record_rows_written(removed_entries),
-                    ClearBtreeCount::ChangesAndRowsWritten => {
+                    ClearBtreeCount::ChangesAndRowsWritten { table } => {
                         let changes = i64::try_from(removed_entries).map_err(|_| {
                             LimboError::InternalError(format!(
                                 "ClearBtree: removed row count {removed_entries} does not fit in i64"
                             ))
                         })?;
                         if removed_entries > 0 && *db == MAIN_DB_ID {
-                            let table = connection
-                                .schema
-                                .read()
-                                .all_tables()
-                                .filter_map(|t| t.btree())
-                                .find(|t| t.root_page == *root);
-                            if let Some(table) = table {
-                                connection
-                                    .subscription_route(&table)
-                                    .record(connection, None);
-                            } else {
-                                connection.pending_changes.record_refresh(connection);
-                            }
+                            connection
+                                .subscription_route(table)
+                                .record(connection, None);
                         }
                         state.record_statement_changes(changes);
                         state.record_rows_written(removed_entries);

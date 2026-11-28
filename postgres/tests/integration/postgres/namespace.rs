@@ -607,4 +607,9 @@ fn subscription_separates_namespaces(db: TempDatabase) {
         app.try_recv(),
         Some(ChangeBatch::Tables([("app.t".into(), keys(2))].into()))
     );
+
+    conn.execute("DELETE FROM app.t").unwrap();
+    let deleted = ChangeBatch::Tables([("app.t".into(), keys(2))].into());
+    assert_eq!(all.try_recv(), Some(deleted.clone()));
+    assert_eq!(app.try_recv(), Some(deleted));
 }
