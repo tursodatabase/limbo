@@ -19,9 +19,20 @@ use crate::vdbe::array::{parse_text_array_of_texts_value, parse_text_array_value
 use crate::vdbe::array_value::ArrayValue;
 use crate::{Value, ValueRef};
 
-/// One order of a type. Two handles are equal when they refer to the same definition.
+/// One order of a type. Two handles are equal when they refer to the same
+/// definition, or to the same enum type.
 #[derive(Clone)]
-pub struct TypeOrdering(&'static OrderingDef);
+pub struct TypeOrdering(Kind);
+
+mod ranked;
+
+pub use ranked::{EnumRanks, RankSource};
+
+#[derive(Clone)]
+enum Kind {
+    Defined(&'static OrderingDef),
+    Ranked(ranked::Ranked),
+}
 
 /// How a type compares and hashes its values.
 ///
@@ -101,44 +112,60 @@ static STORED_VECTOR_DEF: OrderingDef = OrderingDef {
 
 impl TypeOrdering {
     pub const fn numeric() -> Self {
-        Self(&NUMERIC_DEF)
+        Self(Kind::Defined(&NUMERIC_DEF))
     }
     /// Arrays whose elements are not texts, such as `integer[]`. An array in
     /// text form is read with numbers for its elements.
     pub const fn array() -> Self {
-        Self(&ARRAY_DEF)
+        Self(Kind::Defined(&ARRAY_DEF))
     }
     /// Arrays whose elements are texts, such as `text[]`. An array in text
     /// form is read with texts for its elements, so `{1}` and `{1.0}` differ.
     pub const fn text_array() -> Self {
-        Self(&TEXT_ARRAY_DEF)
+        Self(Kind::Defined(&TEXT_ARRAY_DEF))
     }
     /// Arrays whose type reads text itself, such as `int2vector`.
     pub const fn stored_array() -> Self {
-        Self(&STORED_ARRAY_DEF)
+        Self(Kind::Defined(&STORED_ARRAY_DEF))
     }
     /// Like [Self::stored_array], but a shorter array is less than a longer one,
     /// as for `oidvector`.
     pub const fn stored_vector() -> Self {
-        Self(&STORED_VECTOR_DEF)
+        Self(Kind::Defined(&STORED_VECTOR_DEF))
     }
 
     pub const fn new(def: &'static OrderingDef) -> Self {
-        Self(def)
+        Self(Kind::Defined(def))
+    }
+
+    /// Whether a comparison under this order takes its operands as they are,
+    /// without converting them to the affinity of the column. The labels of
+    /// an enum type are texts that can look like numbers.
+    pub const fn compares_operands_unconverted(&self) -> bool {
+        matches!(self.0, Kind::Ranked(_))
     }
 
     /// The name EXPLAIN shows for the order.
     pub const fn name(&self) -> &'static str {
-        self.0.name
+        match &self.0 {
+            Kind::Defined(def) => def.name,
+            Kind::Ranked(_) => "ranked",
+        }
     }
 
     /// Whether the order reads a text operand itself.
     pub const fn reads_text_operands(&self) -> bool {
-        self.0.reads_text_operands
+        match &self.0 {
+            Kind::Defined(def) => def.reads_text_operands,
+            Kind::Ranked(_) => false,
+        }
     }
 
     pub fn compare(&self, left: ValueRef, right: ValueRef) -> Ordering {
-        (self.0.compare)(left, right)
+        match &self.0 {
+            Kind::Defined(def) => (def.compare)(left, right),
+            Kind::Ranked(ranked) => ranked.compare(left, right),
+        }
     }
 
     /// Orders the two sides of a comparison operator, such as `n = 'abc'`.
@@ -146,14 +173,27 @@ impl TypeOrdering {
     /// value that is not a number, as in PostgreSQL. The other orders never
     /// fail.
     pub fn compare_operands(&self, left: ValueRef, right: ValueRef) -> crate::Result<Ordering> {
-        match self.0.compare_operands {
-            Some(compare) => compare(left, right),
-            None => Ok(self.compare(left, right)),
+        match &self.0 {
+            Kind::Defined(OrderingDef {
+                compare_operands: Some(compare),
+                ..
+            }) => compare(left, right),
+            _ => Ok(self.compare(left, right)),
         }
     }
 
     pub fn hash<H: Hasher>(&self, value: ValueRef, mut state: &mut H) {
-        (self.0.hash)(value, &mut state)
+        match &self.0 {
+            Kind::Defined(def) => (def.hash)(value, &mut state),
+            Kind::Ranked(ranked) => ranked.hash(value, &mut state),
+        }
+    }
+
+    fn address(&self) -> *const () {
+        match &self.0 {
+            Kind::Defined(def) => std::ptr::from_ref(*def).cast(),
+            Kind::Ranked(ranked) => ranked.address(),
+        }
     }
 
     /// Fails for a stored value that the type cannot read and so cannot order.
@@ -168,7 +208,7 @@ impl TypeOrdering {
 
 impl PartialEq for TypeOrdering {
     fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self.0, other.0)
+        self.address() == other.address()
     }
 }
 
@@ -176,7 +216,7 @@ impl Eq for TypeOrdering {}
 
 impl Hash for TypeOrdering {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        std::ptr::from_ref(self.0).hash(state)
+        self.address().hash(state)
     }
 }
 
@@ -188,16 +228,15 @@ impl PartialOrd for TypeOrdering {
 
 impl Ord for TypeOrdering {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.0
-            .name
-            .cmp(other.0.name)
-            .then_with(|| std::ptr::from_ref(self.0).cmp(&std::ptr::from_ref(other.0)))
+        self.name()
+            .cmp(other.name())
+            .then_with(|| self.address().cmp(&other.address()))
     }
 }
 
 impl std::fmt::Debug for TypeOrdering {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0.name)
+        f.write_str(self.name())
     }
 }
 
@@ -473,6 +512,11 @@ mod tests {
             ValueRef::Blob(blob) => blob.len(),
             _ => 0,
         }
+    }
+
+    #[test]
+    fn an_order_is_two_words() {
+        assert!(std::mem::size_of::<TypeOrdering>() <= 16);
     }
 
     #[test]

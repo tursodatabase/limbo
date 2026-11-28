@@ -35,9 +35,11 @@ use std::task::{Poll, Waker};
 
 mod builtin;
 mod custom_type;
+mod enum_type;
 
 pub(crate) use builtin::builtin_types;
 pub use custom_type::{Conversion, ConversionFn, Subscript, TextInput, TextOutput, Type, UserType};
+pub use enum_type::EnumValue;
 
 /// SQLite by default uses 2000 as maximum numbers in a row.
 /// It controlld by the constant called SQLITE_MAX_COLUMN
