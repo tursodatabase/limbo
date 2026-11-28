@@ -6241,20 +6241,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         }
     }
 
-    /// Whether the B-tree row with the key of the chain `versions` is valid for `tx_id`: no
-    /// version in the chain hides it. The caller already holds the chain, so this does not
-    /// search the skiplist.
-    pub(crate) fn btree_row_valid_under_chain(
-        &self,
-        tx_id: TxID,
-        table_id: MVTableId,
-        versions: &RowVersions<A>,
-    ) -> Result<bool> {
-        let versions = versions.read();
-        self.chain_leaves_btree_row_valid(tx_id, table_id, &versions)
-    }
-
-    fn chain_leaves_btree_row_valid(
+    pub(crate) fn chain_leaves_btree_row_valid(
         &self,
         tx_id: TxID,
         table_id: MVTableId,
@@ -6277,7 +6264,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         Ok(!btree_is_invalid)
     }
 
-    fn find_visible_version<'a>(
+    pub(crate) fn find_visible_version<'a>(
         &self,
         snapshot: MvccReadSnapshot,
         versions: &'a [RowVersion],
@@ -6351,19 +6338,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             })),
             None => ChainView::Hidden,
         })
-    }
-
-    /// Whether a cursor with `snapshot` sees a version in the MvStore chain `versions` of an
-    /// index row. This is [`Self::cursor_view_of_chain`] for an index key without a copy of
-    /// the row: `Visible` gives true, and `Hidden` gives false. It takes no key, so that a
-    /// cursor that passes many index entries does not make a `RowKey` for each of them.
-    pub(crate) fn index_chain_has_visible_version(
-        &self,
-        snapshot: MvccReadSnapshot,
-        versions: &RowVersions<A>,
-    ) -> Result<bool> {
-        let versions = versions.read();
-        Ok(self.find_visible_version(snapshot, &versions)?.is_some())
     }
 
     fn find_next_visible_table_row<'a, I>(

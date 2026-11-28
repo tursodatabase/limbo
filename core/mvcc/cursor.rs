@@ -283,13 +283,6 @@ impl<A: ConcurrentAllocator> CursorPeek<A> {
         }
     }
 
-    fn versions(&self) -> Option<RowVersions<A>> {
-        match self {
-            CursorPeek::Raw { versions, .. } => versions.clone(),
-            _ => None,
-        }
-    }
-
     /// Marks the head stale if it is on `key`, so that the next walk steps past it.
     fn consume(&mut self, key: &RowKey) {
         if self.raw_key() == Some(key) {
@@ -1000,7 +993,8 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
 
     /// Lands on the MvStore head if it matches the equality seek in progress and is visible.
     /// Call it only when the seek key matches at most one row: the B-tree then has no other
-    /// visible match, so the seek does not read the B-tree.
+    /// visible match, so the seek does not read the B-tree. A later step positions the B-tree
+    /// past the row.
     fn land_on_visible_mvcc_head(&mut self, dir: IterationDirection) -> Result<bool> {
         let Some(key) = self.walkable_key(&self.dual_peek.mvcc_peek).cloned() else {
             return Ok(false);
@@ -1015,11 +1009,8 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             }
             ChainView::BtreeCovers => return Ok(false),
         };
-        if row.is_some() {
-            self.eq_seek_row = row;
-        }
-        let versions = self.dual_peek.mvcc_peek.versions();
-        self.land(key, false, versions, dir);
+        self.land_on_mvcc_head(row, dir);
+        self.dual_peek.btree_peek = CursorPeek::SeekPast(key);
         Ok(true)
     }
 
@@ -1283,7 +1274,10 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                     let key = entry.key();
                     let row = if comes_first(EntryKey::Index(key)) {
                         work.visibility_check();
-                        if !db.index_chain_has_visible_version(snapshot, entry.value())? {
+                        if db
+                            .find_visible_version(snapshot, &entry.value().read())?
+                            .is_none()
+                        {
                             continue;
                         }
                         Some(None)
@@ -1393,7 +1387,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         };
         cursor_work(&self.work).visibility_check();
         self.db
-            .btree_row_valid_under_chain(self.tx_id, self.table_id, versions)
+            .chain_leaves_btree_row_valid(self.tx_id, self.table_id, &versions.read())
     }
 
     /// Whether the B-tree row `key` is visible: no MvStore version hides it.
@@ -1725,9 +1719,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             return Ok(false);
         }
         let key = self.seek_row_key(seek_key)?;
-        let Some(btree_key) = self.dual_peek.btree_peek.raw_key().cloned() else {
-            return Ok(false);
-        };
+        let btree_key = self.btree_head_key();
         // For an index, the seek key can be a prefix of the B-tree key. The comparison of
         // SortableIndexKey compares only the columns that both keys have.
         if !btree_key.cmp(&key).is_eq() || !self.query_btree_version_is_valid(&btree_key)? {
@@ -1953,15 +1945,10 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
                     self.position_mvcc_head_at_seek_key(&seek_key, op)?;
                 }
                 Some(MvccLazyCursorState::Seek(SeekState::SeekBtree, direction)) => {
-                    if op.eq_only()
-                        && self.eq_bound.as_ref().is_some_and(|bound| bound.one_row)
+                    if self.eq_bound.as_ref().is_some_and(|bound| bound.one_row)
                         && self.land_on_visible_mvcc_head(direction)?
                     {
                         self.state = None;
-                        // A later step positions the B-tree past this row.
-                        let key = self.dual_peek.mvcc_peek.raw_key().cloned();
-                        self.dual_peek.btree_peek =
-                            CursorPeek::SeekPast(key.expect("the seek landed on the MvStore head"));
                         return Ok(IOResult::Done(SeekResult::Found));
                     }
                     if self.is_btree_allocated() {
@@ -1974,15 +1961,13 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
                             SeekResult::TryAdvance => {
                                 self.dual_peek.btree_peek = CursorPeek::Stale;
                             }
-                            // No B-tree entry has the key, so the B-tree is past it.
-                            SeekResult::NotFound if op.eq_only() => {
-                                let key = self.eq_bound.as_ref().map(|bound| bound.key.clone());
-                                self.dual_peek.btree_peek = CursorPeek::SeekPast(
-                                    key.expect("an equality seek sets its bound"),
-                                );
-                            }
+                            // No B-tree entry has the key of an equality seek, so the B-tree
+                            // is past it.
                             SeekResult::NotFound => {
-                                self.dual_peek.btree_peek = CursorPeek::Exhausted;
+                                self.dual_peek.btree_peek = match &self.eq_bound {
+                                    Some(bound) => CursorPeek::SeekPast(bound.key.clone()),
+                                    None => CursorPeek::Exhausted,
+                                };
                             }
                         }
                     } else {
