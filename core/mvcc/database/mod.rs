@@ -2955,6 +2955,13 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
             }
             self.state = CommitState::CommitEnd { end_ts };
         } else {
+            if self.db_id == crate::MAIN_DB_ID {
+                let notice = self
+                    .connection
+                    .pending_changes
+                    .for_mvcc_commit(self.tx_id, &self.connection.db.subscriptions);
+                *tx.value().subscription_notification.lock() = Some(notice);
+            }
             self.state = CommitState::BeginCommitLogicalLog { end_ts, log_record };
         }
         Ok(TransitionResult::Continue)
@@ -7141,15 +7148,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             self.commit_coordinator.clone(),
             self.global_header.clone(),
         )?);
-        if db_id == crate::MAIN_DB_ID {
-            if let Some(notification) = connection
-                .pending_changes
-                .for_mvcc_commit(tx_id, &connection.db.subscriptions)
-            {
-                let tx = self.txs.get(&tx_id).expect("committing transaction exists");
-                *tx.value().subscription_notification.lock() = Some(notification);
-            }
-        }
         let state_machine = StateMachine::new(state);
         Ok(state_machine)
     }

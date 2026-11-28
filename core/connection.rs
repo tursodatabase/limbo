@@ -2156,19 +2156,16 @@ impl Connection {
 
             let mut committed = false;
             let commit_err = if force_commit {
-                let previous_commit = wal.get_max_frame_in_wal();
                 pager
                     .io
                     .block(|| {
-                        return_if_io!(pager.commit_wal(
+                        committed = return_if_io!(pager.commit_wal_pages(
                             WalAutoActions::empty(),
                             self.get_wal_autocheckpoint(),
                             self.get_sync_mode(),
                             self.get_data_sync_retry(),
                         ));
                         pager.commit_wal_end();
-                        // With no dirty SQL pages, the pager can finish without a commit frame.
-                        committed = wal.get_max_frame_in_wal() > previous_commit;
                         Ok(IOResult::Done(()))
                     })
                     .err()

@@ -3596,7 +3596,7 @@ impl Pager {
                     return Ok(IOResult::Done(()));
                 }
                 _ => {
-                    return_if_io!(self.commit_wal(
+                    let wrote_pages = return_if_io!(self.commit_wal_pages(
                         connection.wal_auto_actions(),
                         connection.get_wal_autocheckpoint(),
                         sync_mode,
@@ -3620,7 +3620,7 @@ impl Pager {
                     if update_transaction_state {
                         connection
                             .pending_changes
-                            .finish(None, Some(&connection.db.subscriptions));
+                            .finish(None, wrote_pages.then_some(&connection.db.subscriptions));
                     }
                     if self.commit_info.read().state != CommitState::AutoCheckpoint {
                         complete_commit();
@@ -4654,7 +4654,6 @@ impl Pager {
     /// commit time. Only `WalAutoActions::Checkpoint` is consulted here — it
     /// gates the post-commit auto-checkpoint when `should_checkpoint()` is
     /// true.
-    #[instrument(skip_all, level = Level::DEBUG)]
     pub fn commit_wal(
         &self,
         allowed_auto_actions: WalAutoActions,
@@ -4662,6 +4661,26 @@ impl Pager {
         sync_mode: SyncMode,
         data_sync_retry: bool,
     ) -> IOResultOr<()> {
+        Ok(self
+            .commit_wal_pages(
+                allowed_auto_actions,
+                checkpoint_threshold,
+                sync_mode,
+                data_sync_retry,
+            )?
+            .map(|_| ()))
+    }
+
+    /// Returns true if this commit published new frames. Syncing an existing WAL can
+    /// succeed without publishing any pages.
+    #[instrument(name = "commit_wal", skip_all, level = Level::DEBUG)]
+    pub(crate) fn commit_wal_pages(
+        &self,
+        allowed_auto_actions: WalAutoActions,
+        checkpoint_threshold: u32,
+        sync_mode: SyncMode,
+        data_sync_retry: bool,
+    ) -> IOResultOr<bool> {
         {
             let mut commit_info = self.commit_info.write();
             if commit_info.state == CommitState::PrepareWal {
@@ -4698,7 +4717,7 @@ impl Pager {
         checkpoint_threshold: u32,
         sync_mode: SyncMode,
         data_sync_retry: bool,
-    ) -> IOResultOr<()> {
+    ) -> IOResultOr<bool> {
         let Some(wal) = self.wal.as_ref() else {
             turso_soft_unreachable!("commit_wal() called without WAL");
             return Err(LimboError::InternalError("commit_wal() called without WAL".into()).into());
@@ -4856,7 +4875,7 @@ impl Pager {
                             self.dirty_pages.read().is_empty(),
                             "dirty pages must be empty if no frames prepared"
                         );
-                        return Ok(IOResult::Done(()));
+                        return Ok(IOResult::Done(false));
                     }
                     // Submit all WAL writes
                     let wal_file = wal.wal_file()?;
@@ -4943,7 +4962,7 @@ impl Pager {
                         // Nothing to publish: the frames this fsync covered
                         // published themselves via finish_append_frames_commit()
                         // when they were appended.
-                        return Ok(IOResult::Done(()));
+                        return Ok(IOResult::Done(false));
                     }
                     commit_info.state = CommitState::WalCommitDone;
                 }
@@ -4961,7 +4980,7 @@ impl Pager {
                     if need_checkpoint {
                         commit_info.state = CommitState::AutoCheckpoint;
                     }
-                    return Ok(IOResult::Done(()));
+                    return Ok(IOResult::Done(true));
                 }
                 CommitState::AutoCheckpoint => panic!("checkpoint must be handled externally"),
             }

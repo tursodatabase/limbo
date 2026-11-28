@@ -269,7 +269,9 @@ impl Database {
     /// may cause an extra refresh. A new subscriber can receive Refresh for
     /// writes that a transaction made before it registered. The feed covers SQL and
     /// incremental blob writes to ordinary B-tree tables in this instance's main
-    /// database. A commit that publishes frames imported through the connection
+    /// database. If storage commits writes with no recorded changes, subscribers
+    /// receive `Refresh`. This can happen when a WAL commit writes back pages restored
+    /// by a savepoint. A commit that publishes frames imported through the connection
     /// WAL API causes a full refresh. Writes made through another connection's
     /// `ATTACH` alias are outside this feed.
     /// Connections sharing this Database see each other's commits. Other processes
@@ -347,7 +349,7 @@ impl ChangeRegistry {
         }
         let state = self.state.lock();
         let mut wakers = Vec::new();
-        if state.generation != through
+        if state.generation > through
             || matches!(batch.map(Arc::as_ref), Some(ChangeBatch::Refresh))
         {
             for listener in state.buckets.values().flatten() {
@@ -424,7 +426,8 @@ impl Drop for ChangeRegistry {
 impl crate::Connection {
     pub(crate) fn subscription_route(&self, table: &BTreeTable) -> Capture {
         if table.root_page == 1 || crate::schema::is_system_table(&table.name) {
-            return Capture::Ignore;
+            // Internal writes are accounted for, even for listeners that register later.
+            return Capture::Unwatched(u64::MAX);
         }
         self.db.subscriptions.route(|| {
             let schema = self.schema.read();
@@ -513,9 +516,9 @@ impl ChangeSnapshot {
     }
 
     fn publish(&self, registry: &ChangeRegistry) {
-        if let Some(through) = self.through {
-            registry.publish(through, self.batch.as_ref());
-        }
+        // Storage published writes. If no capture path accounted for them, every
+        // subscriber must reread its filter.
+        registry.publish(self.through.unwrap_or(0), self.batch.as_ref());
     }
 }
 
@@ -617,22 +620,23 @@ impl PendingChanges {
         &self,
         tx_id: u64,
         registry: &Arc<ChangeRegistry>,
-    ) -> Option<CommitNotification> {
+    ) -> CommitNotification {
         let pending = self.0.lock();
         let mut changes = ChangeSnapshot::default();
         for delta in pending
             .saved
             .iter()
             .chain(std::iter::once(&pending.transaction))
+            .chain(pending.statement.iter())
         {
             if delta.owner == Some(tx_id) {
                 changes.merge(delta.clone());
             }
         }
-        changes.through.map(|_| CommitNotification {
+        CommitNotification {
             registry: Arc::downgrade(registry),
             changes,
-        })
+        }
     }
 
     pub(crate) fn finish(&self, owner: Option<u64>, registry: Option<&ChangeRegistry>) {

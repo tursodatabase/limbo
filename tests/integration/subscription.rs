@@ -60,6 +60,61 @@ fn composite_key_changes(db: TempDatabase) {
 }
 
 #[turso_macros::test(mvcc)]
+fn untracked_main_write_refreshes_only_after_commit(db: TempDatabase) {
+    let writer = db.connect_limbo();
+    let reader = db.connect_limbo();
+    writer
+        .execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    let sub = reader
+        .db
+        .subscribe_changes(ChangeFilter::Table { table: "t".into() });
+
+    writer.execute("BEGIN IMMEDIATE; COMMIT").unwrap();
+    writer
+        .execute("BEGIN; PRAGMA user_version = 1; ROLLBACK")
+        .unwrap();
+    assert_eq!(sub.try_recv(), None);
+
+    // This writes the database header without going through a table write opcode.
+    writer.execute("BEGIN; PRAGMA user_version = 2").unwrap();
+    assert_eq!(sub.try_recv(), None);
+    writer.execute("COMMIT").unwrap();
+    let version = reader
+        .prepare("PRAGMA user_version")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(version, vec![vec![Value::from_i64(2)]]);
+    assert_eq!(sub.try_recv(), Some(ChangeBatch::Refresh));
+    assert_eq!(sub.try_recv(), None);
+
+    writer
+        .execute("BEGIN; PRAGMA user_version = 3; INSERT INTO t VALUES(3); COMMIT")
+        .unwrap();
+    assert_eq!(sub.try_recv(), Some(batch("t", [vec![Value::from_i64(3)]])));
+    assert_eq!(sub.try_recv(), None);
+}
+
+#[cfg(all(feature = "fs", feature = "conn_raw_api"))]
+#[turso_macros::test]
+fn untracked_main_write_in_wal_session(db: TempDatabase) {
+    let writer = db.connect_limbo();
+    writer
+        .execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    let sub = db.db.subscribe_changes(ChangeFilter::All);
+    for force_commit in [false, true] {
+        writer.wal_insert_begin().unwrap();
+        writer.execute("PRAGMA user_version = 1").unwrap();
+        assert_eq!(sub.try_recv(), None);
+        writer.wal_insert_end(force_commit).unwrap();
+        assert_eq!(sub.try_recv(), force_commit.then_some(ChangeBatch::Refresh));
+        assert_eq!(sub.try_recv(), None);
+    }
+}
+
+#[turso_macros::test(mvcc)]
 fn publish_only_kept_rows(db: TempDatabase) {
     let conn = db.connect_limbo();
     conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
@@ -341,15 +396,18 @@ fn wal_session_sql_changes(db: TempDatabase) {
     );
 }
 
-#[turso_macros::test]
+#[turso_macros::test(mvcc)]
 fn bulk_delete_of_internal_table_is_silent(db: TempDatabase) {
     let conn = db.connect_limbo();
     conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT)")
         .unwrap();
     conn.execute("INSERT INTO t DEFAULT VALUES").unwrap();
     let sub = db.db.subscribe_changes(ChangeFilter::All);
-    conn.execute("DELETE FROM sqlite_sequence").unwrap();
+    conn.execute("BEGIN; DELETE FROM sqlite_sequence").unwrap();
+    let late = db.db.subscribe_changes(ChangeFilter::All);
+    conn.execute("COMMIT").unwrap();
     assert_eq!(sub.try_recv(), None);
+    assert_eq!(late.try_recv(), None);
 }
 
 #[turso_macros::test(mvcc)]
