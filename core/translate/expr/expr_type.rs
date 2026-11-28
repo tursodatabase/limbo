@@ -2150,7 +2150,14 @@ mod tests {
             operators: vec![],
             default: None,
         };
-        let cents = TypeDef::from_create_type("cents", &cents, sql.to_string()).unwrap();
+        let cents = TypeDef::from_create_type(
+            &crate::type_ordering::EnumRanks::default(),
+            crate::type_ordering::RankSource::Loaded,
+            "cents",
+            &cents,
+            sql.to_string(),
+        )
+        .unwrap();
         schema.add_type(cents, &SymbolTable::new()).unwrap();
         schema
     }

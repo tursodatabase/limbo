@@ -1191,10 +1191,18 @@ fn op_comparison_slow(
     // converted values are only compared, and the registers keep their values:
     // other instructions read them too, such as the other uses of a constant,
     // or the record of a row that a CHECK constraint compares a column of.
-    let (new_lhs, new_rhs) = (
-        affinity.convert_for_compare(lhs_value),
-        affinity.convert_for_compare(rhs_value),
+    let converts_operands = !matches!(
+        collation,
+        CollationSeq::Type(ordering) if ordering.compares_operands_unconverted()
     );
+    let (new_lhs, new_rhs) = if converts_operands {
+        (
+            affinity.convert_for_compare(lhs_value),
+            affinity.convert_for_compare(rhs_value),
+        )
+    } else {
+        (None, None)
+    };
 
     let lhs_for_compare = new_lhs
         .as_ref()

@@ -2876,9 +2876,6 @@ pub fn translate_create_type(
     connection: &Arc<Connection>,
     program: &mut ProgramBuilder,
 ) -> Result<()> {
-    if matches!(body, ast::CreateTypeBody::Enum { .. }) {
-        return Err(crate::schema::enum_types_not_supported());
-    }
     let normalized_name = normalize_ident(type_name);
 
     // Reject names that shadow SQLite base types
@@ -2922,7 +2919,13 @@ pub fn translate_create_type(
             validate_type_expr(decode, "DECODE", &resolver.catalog)?;
         }
         crate::schema::check_type_param_use(params, encode, decode)?;
-        let type_def = TypeDef::from_create_type(&normalized_name, body, String::new())?;
+        let type_def = TypeDef::from_create_type(
+            resolver.schema().enum_ranks(),
+            crate::type_ordering::RankSource::Added,
+            &normalized_name,
+            body,
+            String::new(),
+        )?;
         resolver
             .schema()
             .plain_value_type(&normalized_name, type_def.value_input_type())?;
@@ -2934,8 +2937,41 @@ pub fn translate_create_type(
         check_decode_type(&type_def, resolver)?;
     }
 
-    // Build canonical SQL (without IF NOT EXISTS) for persistence
-    let sql = build_create_type_sql(&normalized_name, body);
+    // Build canonical SQL (without IF NOT EXISTS) for persistence.
+    let sql = match body {
+        ast::CreateTypeBody::Enum { labels, identity } => {
+            let labels = crate::types::resolve_enum_values(labels)?
+                .into_iter()
+                .map(|value| ast::EnumLabel {
+                    label: value.label,
+                    id: Some(value.id),
+                })
+                .collect();
+            if let Some(identity) = identity {
+                let holder = resolver
+                    .schema()
+                    .type_registry
+                    .values()
+                    .find(|type_def| type_def.enum_identity() == Some(*identity));
+                if let Some(holder) = holder {
+                    bail_parse_error!(
+                        "enum identity {identity} is already the identity of type {}",
+                        holder.name
+                    );
+                }
+            }
+            let identity = identity
+                .unwrap_or_else(|| connection.get_pager().io.generate_random_number() as u64);
+            build_create_type_sql(
+                type_name,
+                &ast::CreateTypeBody::Enum {
+                    labels,
+                    identity: Some(identity),
+                },
+            )
+        }
+        _ => build_create_type_sql(&normalized_name, body),
+    };
 
     persist_type_definition(normalized_name, sql, resolver, connection, program)
 }
@@ -3047,8 +3083,21 @@ fn build_create_type_sql(name: &str, body: &ast::CreateTypeBody) -> String {
                 field_strs.join(", ")
             )
         }
-        ast::CreateTypeBody::Enum { .. } => {
-            unreachable!("translate_create_type refuses CREATE TYPE ... AS ENUM")
+        ast::CreateTypeBody::Enum { labels, identity } => {
+            let label_strs: Vec<String> = labels
+                .iter()
+                .map(|label| match label.id {
+                    Some(id) => format!("'{}' = {id}", quote_string_literal(&label.label)),
+                    None => format!("'{}'", quote_string_literal(&label.label)),
+                })
+                .collect();
+            let identity =
+                identity.map_or_else(String::new, |identity| format!(" IDENTITY {identity}"));
+            format!(
+                "CREATE TYPE {} AS ENUM ({}){identity}",
+                quote_ident(name),
+                label_strs.join(", ")
+            )
         }
         ast::CreateTypeBody::Union(fields) => {
             let variant_strs: Vec<String> = fields
@@ -3380,6 +3429,9 @@ pub(crate) fn type_def_uses_type(type_def: &TypeDef, registry_key: &str) -> Resu
             ordering: _,
             operators: _,
             operator_signatures: _,
+            // Labels are text and ids are integers.
+            enum_values: _,
+            enum_identity: _,
             // Worked out from the parts above.
             kinds: _,
         } => (

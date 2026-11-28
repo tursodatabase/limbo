@@ -407,6 +407,7 @@ pub(crate) fn resolve_builtin_function_name(
         "int_to_boolean" => Ok(Some(Func::Scalar(ScalarFunc::IntToBoolean))),
         "validate_ipaddr" => Ok(Some(Func::Scalar(ScalarFunc::ValidateIpAddr))),
         "temporal_encode" => Ok(Some(Func::Scalar(ScalarFunc::TemporalEncode))),
+        "enum_invalid_label" => Ok(Some(Func::Scalar(ScalarFunc::EnumInvalidLabel))),
         "numeric_encode" => Ok(Some(Func::Scalar(ScalarFunc::NumericEncode))),
         "numeric_fit" => Ok(Some(Func::Scalar(ScalarFunc::NumericFit))),
         "numeric_decode" => Ok(Some(Func::Scalar(ScalarFunc::NumericDecode))),
@@ -1094,6 +1095,15 @@ pub fn call_builtin_scalar(
         ScalarFunc::TemporalEncode => {
             check_arg_count(args, 2)?;
             exec_temporal_encode(args[0].get_value(), args[1].get_value())
+        }
+        ScalarFunc::EnumInvalidLabel => {
+            check_arg_count(args, 2)?;
+            Err(LimboError::InvalidEnumLabel(Box::new(
+                crate::error::InvalidEnumLabel {
+                    type_name: args[1].get_value().to_string(),
+                    label: args[0].get_value().to_string(),
+                },
+            )))
         }
         ScalarFunc::NumericFit => {
             check_arg_count(args, 3)?;
