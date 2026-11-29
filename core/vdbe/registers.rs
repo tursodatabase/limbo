@@ -2,20 +2,22 @@ use std::ops::{Deref, DerefMut};
 use std::slice::SliceIndex;
 
 use super::{decode_serial_type_into_register, Register, ValueIteratorExt};
-use crate::types::ValueIterator;
+use crate::types::{NanPolicy, ValueIterator};
 use crate::Value;
 
-/// Registers visible to SQL instructions. Instructions read them as a slice
-/// and write them through setters, decoders or a guard.
+/// Registers visible to SQL instructions. Setters and decoders apply the
+/// dialect rule; general mutation uses a guard before another instruction reads it.
 #[derive(Debug)]
 pub(crate) struct Registers {
     values: Box<[Register]>,
+    nan_policy: NanPolicy,
 }
 
 impl Registers {
-    pub(crate) fn new(count: usize) -> Self {
+    pub(crate) fn new(count: usize, nan_policy: NanPolicy) -> Self {
         Self {
             values: (0..count).map(|_| Register::Value(Value::Null)).collect(),
+            nan_policy,
         }
     }
 
@@ -84,7 +86,7 @@ impl Registers {
         }
     }
 
-    /// Decode one column.
+    /// Decode one column without checking its value again after decoding.
     #[inline]
     pub(crate) fn decode_column(
         &mut self,
@@ -155,6 +157,8 @@ impl Registers {
         Ok(())
     }
 
+    // Only the decoders above can borrow unguarded outputs. Each uses this
+    // register file's rule, including when decoding stops with an error.
     fn read_and_write(
         &mut self,
         source: usize,
@@ -178,16 +182,21 @@ impl Registers {
         indices: [usize; N],
     ) -> Result<DisjointWrites<'_, N>, std::slice::GetDisjointMutError> {
         let values = self.values.get_disjoint_mut(indices)?;
-        Ok(DisjointWrites { values })
+        Ok(DisjointWrites {
+            values,
+            nan_policy: self.nan_policy,
+        })
     }
 
     #[inline]
     pub(crate) fn write<I>(&mut self, index: I) -> RegisterWrite<'_, I::Output>
     where
         I: SliceIndex<[Register]>,
+        I::Output: Normalize,
     {
         RegisterWrite {
             value: &mut self.values[index],
+            nan_policy: self.nan_policy,
         }
     }
 }
@@ -201,13 +210,16 @@ impl Deref for Registers {
     }
 }
 
-/// The handle for a write that has no setter.
+/// The guard also covers direct numeric mutation and extension callbacks.
+/// Aggregate accumulators are scratch state; only their published result is
+/// normalized. Dropping the guard applies the rule on I/O yields and errors too.
 #[derive(Debug)]
-pub(crate) struct RegisterWrite<'a, T: ?Sized> {
+pub(crate) struct RegisterWrite<'a, T: Normalize + ?Sized> {
     value: &'a mut T,
+    nan_policy: NanPolicy,
 }
 
-impl<T: ?Sized> Deref for RegisterWrite<'_, T> {
+impl<T: Normalize + ?Sized> Deref for RegisterWrite<'_, T> {
     type Target = T;
     #[inline]
     fn deref(&self) -> &T {
@@ -215,15 +227,47 @@ impl<T: ?Sized> Deref for RegisterWrite<'_, T> {
     }
 }
 
-impl<T: ?Sized> DerefMut for RegisterWrite<'_, T> {
+impl<T: Normalize + ?Sized> DerefMut for RegisterWrite<'_, T> {
     #[inline]
     fn deref_mut(&mut self) -> &mut T {
         self.value
     }
 }
 
+impl<T: Normalize + ?Sized> Drop for RegisterWrite<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        self.value.normalize(self.nan_policy);
+    }
+}
+
+pub(crate) trait Normalize {
+    fn normalize(&mut self, policy: NanPolicy);
+}
+
+impl Normalize for Register {
+    #[inline]
+    fn normalize(&mut self, policy: NanPolicy) {
+        if let Register::Value(value) = self {
+            policy.normalize(value);
+        }
+    }
+}
+
+impl Normalize for [Register] {
+    #[inline]
+    fn normalize(&mut self, policy: NanPolicy) {
+        if policy == NanPolicy::Null {
+            for register in self {
+                register.normalize(policy);
+            }
+        }
+    }
+}
+
 pub(crate) struct DisjointWrites<'a, const N: usize> {
     values: [&'a mut Register; N],
+    nan_policy: NanPolicy,
 }
 
 impl<'a, const N: usize> Deref for DisjointWrites<'a, N> {
@@ -236,5 +280,13 @@ impl<'a, const N: usize> Deref for DisjointWrites<'a, N> {
 impl<const N: usize> DerefMut for DisjointWrites<'_, N> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.values
+    }
+}
+
+impl<const N: usize> Drop for DisjointWrites<'_, N> {
+    fn drop(&mut self) {
+        for value in &mut self.values {
+            value.normalize(self.nan_policy);
+        }
     }
 }

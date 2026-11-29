@@ -22,7 +22,7 @@ pub(crate) mod registers;
 use crate::alloc::{TryReserveError, TursoFromIterator};
 use crate::translate::plan::BitSet;
 use crate::types::IOResultOr;
-use crate::types::{Extendable, Text, ValueBlob};
+use crate::types::{Extendable, NanPolicy, Text, ValueBlob};
 use crate::{turso_assert, turso_assert_ne, turso_debug_assert, Double};
 pub mod affinity;
 pub mod array;
@@ -1307,11 +1307,20 @@ unsafe impl Sync for ProgramState {}
 crate::assert::assert_send_sync!(ProgramState);
 
 impl ProgramState {
+    #[cfg(test)]
     pub fn new(max_registers: usize, max_cursors: usize) -> Self {
+        Self::new_with_nan_policy(max_registers, max_cursors, NanPolicy::Null)
+    }
+
+    pub(crate) fn new_with_nan_policy(
+        max_registers: usize,
+        max_cursors: usize,
+        nan_policy: NanPolicy,
+    ) -> Self {
         let cursors: Vec<Option<Cursor>> = (0..max_cursors).map(|_| None).collect();
         let cursor_databases = vec![None; max_cursors];
         let cursor_seqs = vec![0i64; max_cursors];
-        let registers = registers::Registers::new(max_registers);
+        let registers = registers::Registers::new(max_registers, nan_policy);
         Self {
             check_countdown: 1,
             countdown_synced: 1,

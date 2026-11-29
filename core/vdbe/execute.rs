@@ -3271,6 +3271,7 @@ pub fn op_union_extract(
         _ => None,
     };
 
+    // Decode the record after its tag, using the register file's NaN rule.
     match record_range {
         Some(range) => {
             state
