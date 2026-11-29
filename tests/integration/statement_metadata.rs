@@ -302,6 +302,8 @@ mod tests {
         // Concat is always TEXT.
         let concat = conn.prepare("SELECT 'hello' || ' world'").unwrap();
         assert_eq!(expect_info(&concat, 0).declared_name, "TEXT");
+        let blob_concat = conn.prepare("SELECT x'41' || x'42'").unwrap();
+        assert_eq!(expect_info(&blob_concat, 0).declared_name, "TEXT");
     }
 
     /// Each unary operator, checked against what SQLite's `typeof()` actually
