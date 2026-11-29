@@ -64,12 +64,13 @@ expect error {
     error in table t after drop column: no such column: a
 }
 
+# Error patterns ignore case; (?-i) makes these check how the names are spelled.
 test drop-column-named-in-a-table-unique-with-capitals {
     CREATE TABLE users (Email, Name, UNIQUE (Email));
     ALTER TABLE users DROP COLUMN Email;
 }
 expect error {
-    error in table users after drop column: no such column: Email
+    (?-i)^error in table users after drop column: no such column: Email$
 }
 
 test drop-column-named-in-a-table-unique-keeps-the-declared-spelling {
@@ -77,5 +78,38 @@ test drop-column-named-in-a-table-unique-keeps-the-declared-spelling {
     ALTER TABLE t DROP COLUMN A;
 }
 expect error {
-    error in table T after drop column: no such column: a
+    (?-i)^error in table T after drop column: no such column: a$
+}
+
+test drop-column-in-a-table-check-names-the-table-as-declared {
+    CREATE TABLE T (a, b, CHECK (a > b));
+    ALTER TABLE t DROP COLUMN a;
+}
+expect error {
+    (?-i)^error in table T after drop column: no such column: a$
+}
+
+test drop-column-in-a-table-foreign-key-names-the-table-as-declared {
+    CREATE TABLE P (id INTEGER PRIMARY KEY);
+    CREATE TABLE C (p, b, FOREIGN KEY (p) REFERENCES P (id));
+    ALTER TABLE c DROP COLUMN p;
+}
+expect error {
+    (?-i)^error in table C after drop column: unknown column "p" in foreign key definition$
+}
+
+test drop-column-a-generated-column-uses-names-the-table-as-declared {
+    CREATE TABLE T (a, b, c AS (a + 1));
+    ALTER TABLE t DROP COLUMN a;
+}
+expect error {
+    (?-i)^error in table T after drop column: no such column: a$
+}
+
+test drop-the-last-non-generated-column-names-the-table-as-declared {
+    CREATE TABLE T (a, b AS (1));
+    ALTER TABLE t DROP COLUMN a;
+}
+expect error {
+    (?-i)^error in table T after drop column: must have at least one non-generated column$
 }

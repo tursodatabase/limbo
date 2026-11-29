@@ -859,7 +859,7 @@ pub fn translate_alter_table(
                 // Table-level constraint: check if it references the dropped column
                 if check_expr_references_column(&check.expr, &col_normalized) {
                     return Err(refuse(DropColumnRefusal::InTableCheck {
-                        table: table_name,
+                        table: btree.name.as_str(),
                     }));
                 }
             }
@@ -870,13 +870,13 @@ pub fn translate_alter_table(
                     .is_none_or(|col| normalize_ident(col) != normalize_ident(column_name))
             });
 
-            // Check if column is used in a foreign key constraint (child side)
-            // SQLite does not allow dropping a column that is part of a FK constraint
-            let column_name_norm = normalize_ident(column_name);
+            // Check if column is used in a foreign key constraint (child side).
+            // SQLite refuses a column that a table-level FOREIGN KEY names; the engine also
+            // refuses a column with its own REFERENCES, which SQLite drops with the column.
             for fk in &btree.foreign_keys {
-                if fk.child_columns.contains(&column_name_norm) {
+                if fk.child_columns.contains(&col_normalized) {
                     return Err(refuse(DropColumnRefusal::InForeignKey {
-                        table: table_name,
+                        table: btree.name.as_str(),
                     }));
                 }
             }
@@ -891,7 +891,8 @@ pub fn translate_alter_table(
                     .count();
                 if remaining_non_generated == 0 {
                     return Err(LimboError::ParseError(format!(
-                        "error in table {table_name} after drop column: must have at least one non-generated column"
+                        "error in table {} after drop column: must have at least one non-generated column",
+                        btree.name.as_str()
                     )));
                 }
             }
@@ -902,7 +903,8 @@ pub fn translate_alter_table(
                 for idx in &affected {
                     if idx != dropped_index && btree.columns()[idx].is_generated() {
                         return Err(LimboError::ParseError(format!(
-                            "error in table {table_name} after drop column: no such column: {column_name}"
+                            "error in table {} after drop column: no such column: {column_name}",
+                            btree.name.as_str()
                         )));
                     }
                 }
@@ -989,7 +991,7 @@ pub fn translate_alter_table(
                     resolver.schema(),
                     namespace.id,
                     &table_name_norm,
-                    Some(&column_name_norm),
+                    Some(&col_normalized),
                 )
             } else {
                 Vec::new()
@@ -1001,12 +1003,12 @@ pub fn translate_alter_table(
                 &owned_sequences,
                 schema::DroppedWithSequences::Column {
                     table: &table_name_norm,
-                    column: &column_name_norm,
+                    column: &col_normalized,
                 },
             )? {
                 return Err(LimboError::dependent_objects(
                     format!(
-                        "column {column_name_norm} of table {}",
+                        "column {col_normalized} of table {}",
                         resolver.with_schema(database_id, |schema| {
                             connection.dialect().relation_name_in_messages(
                                 connection,
