@@ -7,10 +7,10 @@ sidebarTitle: Array
 # Array Functions
 
 <Info>
-**Turso Extension**: Array types and functions are a Turso-specific feature for working with ordered collections directly in SQL. These functions are not part of the SQLite standard. Array columns require [STRICT tables](/docs/sql-reference/statements/create-table#strict-tables).
+**Turso Extension**: Array types and functions are a Turso-specific feature for working with ordered collections directly in SQL. These functions are not part of the SQLite standard. Array columns require [STRICT tables](/docs/sql-reference/statements/create-table#strict-tables) and the experimental `custom_types` feature (see [Experimental Features](/docs/sql-reference/experimental-features)).
 </Info>
 
-Turso provides built-in support for array columns and a set of functions for constructing, querying, and transforming arrays. Arrays are stored internally as compact record-format BLOBs and displayed as JSON arrays on output.
+Turso provides built-in support for array columns and a set of functions for constructing, querying, and transforming arrays. Arrays are stored internally as compact record-format BLOBs and displayed as text in the PostgreSQL array form, such as `{1,2,3}`, on output.
 
 ---
 
@@ -26,26 +26,26 @@ ARRAY[expr1, expr2, ...]
 
 ```sql
 SELECT ARRAY[1, 2, 3];
--- [1,2,3]
+-- {1,2,3}
 
 SELECT ARRAY['hello', 'world'];
--- ["hello","world"]
+-- {hello,world}
 
 SELECT ARRAY[];
--- []
+-- {}
 ```
 
-Arrays can also be inserted as JSON text:
+An array can also be written as text in the PostgreSQL array form:
 
 ```sql
 CREATE TABLE t (id INTEGER PRIMARY KEY, tags TEXT[]) STRICT;
 
 INSERT INTO t VALUES (1, ARRAY['a', 'b', 'c']);
-INSERT INTO t VALUES (2, '["x", "y", "z"]');
+INSERT INTO t VALUES (2, '{x,y,z}');
 
 SELECT tags FROM t ORDER BY id;
--- ["a","b","c"]
--- ["x","y","z"]
+-- {a,b,c}
+-- {x,y,z}
 ```
 
 ### string_to_array
@@ -67,13 +67,13 @@ string_to_array(text, delimiter, null_string)
 
 ```sql
 SELECT string_to_array('one,two,three', ',');
--- ["one","two","three"]
+-- {one,two,three}
 
 SELECT string_to_array('hello', NULL);
--- ["h","e","l","l","o"]
+-- {h,e,l,l,o}
 
 SELECT string_to_array('a,NULL,b', ',', 'NULL');
--- ["a",null,"b"]
+-- {a,NULL,b}
 ```
 
 ---
@@ -157,7 +157,7 @@ For multi-dimensional arrays the walker peeks into element zero at each level, s
 SELECT array_length(ARRAY[10, 20, 30]);
 -- 3
 
-SELECT array_length('[]');
+SELECT array_length('{}');
 -- 0
 
 SELECT array_length(NULL);
@@ -246,14 +246,14 @@ array_append(array, element)
 **Returns:** BLOB -- a new array with the element appended.
 
 ```sql
-SELECT array_append('[1, 2]', 3);
--- [1,2,3]
+SELECT array_append('{1,2}', 3);
+-- {1,2,3}
 
-SELECT array_append('[]', 'x');
--- ["x"]
+SELECT array_append('{}', 'x');
+-- {x}
 
 SELECT array_append(NULL, 'x');
--- ["x"]
+-- {x}
 ```
 
 ### array_prepend
@@ -272,8 +272,8 @@ array_prepend(element, array)
 **Returns:** BLOB -- a new array with the element prepended.
 
 ```sql
-SELECT array_prepend('z', '["a", "b"]');
--- ["z","a","b"]
+SELECT array_prepend('z', '{a,b}');
+-- {z,a,b}
 ```
 
 ### array_cat
@@ -292,11 +292,11 @@ array_cat(array1, array2)
 **Returns:** BLOB -- a new array containing all elements from both arrays.
 
 ```sql
-SELECT array_cat('[1, 2]', '[3, 4]');
--- [1,2,3,4]
+SELECT array_cat('{1,2}', '{3,4}');
+-- {1,2,3,4}
 
-SELECT array_cat('[]', '[1, 2]');
--- [1,2]
+SELECT array_cat('{}', '{1,2}');
+-- {1,2}
 ```
 
 The `||` operator also works for array concatenation:
@@ -307,15 +307,15 @@ INSERT INTO t VALUES (1, ARRAY['a', 'b']);
 
 -- Append element
 SELECT tags || 'c' FROM t;
--- ["a","b","c"]
+-- {a,b,c}
 
 -- Prepend element
 SELECT 'z' || tags FROM t;
--- ["z","a","b"]
+-- {z,a,b}
 
 -- Concatenate arrays
 SELECT tags || ARRAY['x', 'y'] FROM t;
--- ["a","b","x","y"]
+-- {a,b,x,y}
 ```
 
 ### array_remove
@@ -334,11 +334,11 @@ array_remove(array, element)
 **Returns:** BLOB -- a new array with all occurrences of the element removed.
 
 ```sql
-SELECT array_remove('[1, 2, 3, 2, 1]', 2);
--- [1,3,1]
+SELECT array_remove('{1,2,3,2,1}', 2);
+-- {1,3,1}
 
-SELECT array_remove('[1, 2, 3]', 99);
--- [1,2,3]
+SELECT array_remove('{1,2,3}', 99);
+-- {1,2,3}
 ```
 
 ### array_contains
@@ -357,10 +357,10 @@ array_contains(array, element)
 **Returns:** INTEGER -- 1 if found, 0 if not found.
 
 ```sql
-SELECT array_contains('[1, 2, 3]', 2);
+SELECT array_contains('{1,2,3}', 2);
 -- 1
 
-SELECT array_contains('[1, 2, 3]', 5);
+SELECT array_contains('{1,2,3}', 5);
 -- 0
 ```
 
@@ -432,16 +432,16 @@ array_to_string(array, delimiter, null_string)
 **Returns:** TEXT -- the joined string.
 
 ```sql
-SELECT array_to_string('[1, 2, 3]', ',');
+SELECT array_to_string('{1,2,3}', ',');
 -- 1,2,3
 
-SELECT array_to_string('["hello", "world"]', ' ');
+SELECT array_to_string('{hello,world}', ' ');
 -- hello world
 
-SELECT array_to_string('[1, null, 3]', ',');
+SELECT array_to_string('{1,NULL,3}', ',');
 -- 1,3
 
-SELECT array_to_string('[1, null, 3]', ',', 'N/A');
+SELECT array_to_string('{1,NULL,3}', ',', 'N/A');
 -- 1,N/A,3
 ```
 
@@ -461,13 +461,13 @@ array_contains_all(haystack, needles)
 **Returns:** INTEGER -- 1 if all elements of `needles` are found in `haystack`, 0 otherwise.
 
 ```sql
-SELECT array_contains_all('[1, 2, 3, 4, 5]', '[2, 4]');
+SELECT array_contains_all('{1,2,3,4,5}', '{2,4}');
 -- 1
 
-SELECT array_contains_all('[1, 2, 3]', '[2, 4]');
+SELECT array_contains_all('{1,2,3}', '{2,4}');
 -- 0
 
-SELECT array_contains_all('[1, 2, 3]', '[]');
+SELECT array_contains_all('{1,2,3}', '{}');
 -- 1
 ```
 
@@ -489,13 +489,13 @@ array_overlap(array1, array2)
 **Returns:** INTEGER -- 1 if any element appears in both arrays, 0 otherwise.
 
 ```sql
-SELECT array_overlap('[1, 2, 3]', '[3, 4, 5]');
+SELECT array_overlap('{1,2,3}', '{3,4,5}');
 -- 1
 
-SELECT array_overlap('[1, 2, 3]', '[4, 5, 6]');
+SELECT array_overlap('{1,2,3}', '{4,5,6}');
 -- 0
 
-SELECT array_overlap('[]', '[1, 2]');
+SELECT array_overlap('{}', '{1,2}');
 -- 0
 ```
 
@@ -534,7 +534,7 @@ SELECT grp, array_agg(val) FROM t GROUP BY grp ORDER BY grp;
 ```sql
 -- Control order with a subquery
 SELECT array_agg(val) FROM (SELECT val FROM t ORDER BY val);
--- ["a","b","c","d","e"]
+-- {a,b,c,d,e}
 
 -- Combine with array_length
 SELECT array_length(array_agg(val)) FROM t;
@@ -596,9 +596,9 @@ SELECT ARRAY[1,NULL] = ARRAY[1,NULL]; -- 1
 When either operand is an array, `||` performs array concatenation or element append/prepend instead of string concatenation.
 
 ```sql
-SELECT ARRAY[1,2] || ARRAY[3,4];  -- [1,2,3,4]  (array + array)
-SELECT ARRAY[1,2] || 3;           -- [1,2,3]    (append element)
-SELECT 0 || ARRAY[1,2];           -- [0,1,2]    (prepend element)
+SELECT ARRAY[1,2] || ARRAY[3,4];  -- {1,2,3,4}  (array + array)
+SELECT ARRAY[1,2] || 3;           -- {1,2,3}    (append element)
+SELECT 0 || ARRAY[1,2];           -- {0,1,2}    (prepend element)
 ```
 
 ### Using operators in WHERE clauses
@@ -684,6 +684,8 @@ INSERT INTO articles VALUES (3, 'Rust for Systems', ARRAY['rust','systems']);
 
 -- Find articles tagged 'sql'
 SELECT title FROM articles WHERE array_contains(tags, 'sql');
+-- Getting Started with SQL
+-- Advanced Indexing
 
 -- Find articles with both 'sql' and 'advanced'
 SELECT title FROM articles WHERE tags @> ARRAY['sql','advanced'];
@@ -691,11 +693,15 @@ SELECT title FROM articles WHERE tags @> ARRAY['sql','advanced'];
 
 -- Count tags per article
 SELECT title, array_length(tags) AS tag_count FROM articles;
+-- Getting Started with SQL|3
+-- Advanced Indexing|3
+-- Rust for Systems|2
 
--- Collect all unique tags
-SELECT array_agg(DISTINCT tag) FROM (
-    SELECT array_to_string(tags, ',') AS tag FROM articles
-);
+-- Show the tags of each article as one text
+SELECT title, array_to_string(tags, ', ') AS tag_list FROM articles;
+-- Getting Started with SQL|sql, beginner, tutorial
+-- Advanced Indexing|sql, performance, advanced
+-- Rust for Systems|rust, systems
 ```
 
 ### Multi-dimensional arrays
@@ -709,11 +715,11 @@ CREATE TABLE matrices (
 INSERT INTO matrices VALUES (1, ARRAY[ARRAY[1,2,3], ARRAY[4,5,6]]);
 
 -- Access a row
-SELECT data[0] FROM matrices WHERE id = 1;
--- [1,2,3]
+SELECT data[1] FROM matrices WHERE id = 1;
+-- {1,2,3}
 
 -- Access a single element
-SELECT data[1][2] FROM matrices WHERE id = 1;
+SELECT data[2][3] FROM matrices WHERE id = 1;
 -- 6
 
 -- Get number of rows
@@ -729,20 +735,20 @@ Array columns in STRICT tables validate element types on insert and update:
 CREATE TABLE scores (id INTEGER PRIMARY KEY, vals INTEGER[]) STRICT;
 
 -- OK: exact integers
-INSERT INTO scores VALUES (1, '[1, 2, 3]');
+INSERT INTO scores VALUES (1, '{1,2,3}');
 
 -- OK: floats that are exact integers are coerced
-INSERT INTO scores VALUES (2, '[1.0, 2.0]');
+INSERT INTO scores VALUES (2, '{1.0,2.0}');
 
 -- OK: numeric strings are coerced
-INSERT INTO scores VALUES (3, '["42", "100"]');
+INSERT INTO scores VALUES (3, '{"42","100"}');
 
 -- Error: non-numeric string in INTEGER array
-INSERT INTO scores VALUES (4, '["hello"]');
+INSERT INTO scores VALUES (4, '{hello}');
 -- Error: cannot store TEXT value in INTEGER
 
 -- NULL elements are always allowed
-INSERT INTO scores VALUES (5, '[1, null, 3]');
+INSERT INTO scores VALUES (5, '{1,NULL,3}');
 ```
 
 ## See Also
