@@ -1383,15 +1383,13 @@ pub(super) fn validate_custom_type_function_call(
     args: &[Box<ast::Expr>],
     resolver: &Resolver<'_>,
 ) -> Result<()> {
-    let normalized = crate::util::normalize_ident(name);
-    match normalized.as_str() {
-        // Arrays
-        "array" | "array_element" | "array_set_element" | "array_length" | "cardinality"
-        | "array_append" | "array_prepend" | "array_cat" | "array_remove" | "array_contains"
-        | "array_position" | "array_slice" | "string_to_array" | "array_to_string"
-        | "array_overlap" | "array_contains_all" => {
+    if let Ok(Some(Func::Scalar(func))) = Func::resolve_function(name, args.len()) {
+        if func.is_array_function() {
             resolver.require_custom_types("Array features")?;
         }
+    }
+    let normalized = crate::util::normalize_ident(name);
+    match normalized.as_str() {
         // Structs
         "struct_pack" => {
             resolver.require_custom_types("Struct features")?;

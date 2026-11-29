@@ -135,8 +135,10 @@ frontend registers them in `postgres/frontend/pg_type/vector.rs`.
 
 - The text form of an array of more than one dimension is not supported, for
   input or output, with or without bounds. See [Text form](#text-form).
-- `array_dims` is missing, and so are `cardinality` and `unnest` in a select
-  list.
+- `unnest` in a select list is missing.
+- `cardinality` and `array_dims` count the dimensions of an array whose type is
+  unknown, such as a `VALUES` column, from its first elements. A bytea element
+  that parses as an array is then read as an inner array.
 - An array of vectors, such as `int2vector[]`, is refused. `ARRAY[v]` of a
   vector prints the stored bytes of the vector.
 - Array operators and functions take any two arrays. PostgreSQL also refuses

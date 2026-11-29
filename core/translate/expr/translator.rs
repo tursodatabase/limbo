@@ -2239,30 +2239,59 @@ fn translate_function_call_expr(
                     target_register,
                     func_ctx,
                 ),
-                ScalarFunc::Cardinality => {
+                ScalarFunc::Cardinality
+                | ScalarFunc::ArrayDims
+                | ScalarFunc::ArrayLength
+                | ScalarFunc::ArrayLower
+                | ScalarFunc::ArrayUpper => {
                     let env = TypeEnv::new(referenced_tables, resolver);
-                    let dimensions = type_of(&args[0], &env).array_dimensions().max(1);
-                    let start_reg = program.alloc_registers(2);
+                    let argument_type = type_of(&args[0], &env);
+                    let dimensions = if argument_type.is_array_of_unknown_elements() {
+                        0
+                    } else {
+                        argument_type.array_dimensions()
+                    };
+                    let takes_dimension =
+                        !matches!(srf, ScalarFunc::Cardinality | ScalarFunc::ArrayDims);
+                    let arg_count = if takes_dimension { 3 } else { 2 };
+                    let start_reg = program.alloc_registers(arg_count);
                     translate_expr(program, referenced_tables, &args[0], start_reg, resolver)?;
+                    if takes_dimension {
+                        match args.get(1) {
+                            Some(dim) => {
+                                translate_expr(
+                                    program,
+                                    referenced_tables,
+                                    dim,
+                                    start_reg + 1,
+                                    resolver,
+                                )?;
+                            }
+                            None => {
+                                program.emit_insn(Insn::Integer {
+                                    value: 1,
+                                    dest: start_reg + 1,
+                                });
+                            }
+                        }
+                    }
                     program.emit_insn(Insn::Integer {
                         value: i64::from(dimensions),
-                        dest: start_reg + 1,
+                        dest: start_reg + arg_count - 1,
                     });
+                    let registers: Vec<usize> = (start_reg..start_reg + arg_count).collect();
                     emit_function_call(
                         program,
                         FuncCtx {
-                            arg_count: 2,
+                            arg_count,
                             ..func_ctx
                         },
-                        &[start_reg, start_reg + 1],
+                        &registers,
                         target_register,
                     )?;
                     Ok(target_register)
                 }
-                ScalarFunc::ArrayLength
-                | ScalarFunc::ArrayLower
-                | ScalarFunc::ArrayUpper
-                | ScalarFunc::ArrayAppend
+                ScalarFunc::ArrayAppend
                 | ScalarFunc::ArrayPrepend
                 | ScalarFunc::ArrayCat
                 | ScalarFunc::ArrayRemove

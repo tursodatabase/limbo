@@ -137,16 +137,11 @@ expect @tursopg {
     f
 }
 
-@compat-gap "function:array_dims"
 test array-dims {
     SELECT array_dims(ARRAY[1,2]), array_dims(ARRAY[ARRAY[1,2],ARRAY[3,4]]);
 }
 expect {
     [1:2]|[1:2][1:2]
-}
-@sqlstate 42883
-expect @tursopg error {
-    no such function: array_dims
 }
 
 # An array compares its elements by their stored form. An enum is stored as
