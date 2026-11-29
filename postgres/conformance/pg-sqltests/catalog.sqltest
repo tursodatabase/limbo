@@ -3052,3 +3052,13 @@ expect {
     t|-1|text
     d|329730|numeric(5,-2)
 }
+
+test pg-type-reports-a-not-null-domain-as-typnotnull {
+    CREATE DOMAIN dn AS int;
+    CREATE DOMAIN dnn AS int NOT NULL;
+    SELECT typname, typnotnull FROM pg_type WHERE typname IN ('dn', 'dnn') ORDER BY typname;
+}
+expect {
+    dn|f
+    dnn|t
+}
