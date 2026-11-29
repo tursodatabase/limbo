@@ -2177,6 +2177,7 @@ impl SnapshotRows for PgTypeTable {
             };
             let oid = user_type_oid(&td.name);
             let storage = type_storage(&schema, &td.name);
+            let not_null = i64::from(td.is_domain && td.not_null);
             rows.push(vec![
                 Value::from_i64(oid),             // oid
                 Value::Text(name.clone().into()), // typname
@@ -2202,7 +2203,7 @@ impl SnapshotRows for PgTypeTable {
                 Value::Null,                      // typanalyze
                 Value::build_text("i"),           // typalign
                 Value::build_text(storage),       // typstorage
-                Value::from_i64(0),               // typnotnull
+                Value::from_i64(not_null),        // typnotnull
                 Value::from_i64(typbasetype),     // typbasetype
                 Value::from_i64(-1),              // typtypmod
                 Value::from_i64(0),               // typndims
