@@ -2269,7 +2269,7 @@ fn translate_function_call_expr(
                     target_register,
                     func_ctx,
                 ),
-                ScalarFunc::Cardinality => {
+                ScalarFunc::Cardinality | ScalarFunc::ArrayDims => {
                     let env = TypeEnv::new(referenced_tables, resolver);
                     let dimensions = type_of(&args[0], &env).array_dimensions().max(1);
                     let start_reg = program.alloc_registers(2);

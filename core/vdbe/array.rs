@@ -363,6 +363,21 @@ pub(crate) fn compute_cardinality(val: &Value, dimensions: i64) -> Option<i64> {
     Some(total)
 }
 
+/// The bounds of an array of `dimensions` dimensions as PostgreSQL's
+/// `array_dims` prints them, such as `[1:2][0:1]`. None for NULL, for a value
+/// that is not an array and for an empty array.
+pub(crate) fn compute_array_dims(val: &Value, dimensions: i64) -> Option<String> {
+    if matches!(val, Value::Null) || array_from_any(val)?.elements.is_empty() {
+        return None;
+    }
+    let mut dims = String::new();
+    for dim in 1..=dimensions.max(1) {
+        let (lower_bound, length) = array_dimension(val, dim)?;
+        let _ = write!(dims, "[{lower_bound}:{}]", lower_bound + length - 1);
+    }
+    Some(dims)
+}
+
 /// The lower bound of array dimension `dim` (1-based). None for NULL, for a
 /// value that is not an array, for an empty array and for a `dim` that the
 /// array does not have.
