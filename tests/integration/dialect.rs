@@ -1805,6 +1805,53 @@ fn primary_key_of_a_type_that_can_be_a_rowid_alias_is_the_rowid() {
     conn.close().unwrap();
 }
 
+/// A zero of a type with BASE real is stored and read with its sign, from the
+/// table and from an index. A zero in a REAL column loses it, as in SQLite.
+#[test]
+fn zero_of_a_type_with_base_real_is_stored_with_its_sign() {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let db = open_db(&io, "dialect-zero-sign.db", Arc::new(RustTypesDialect)).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE t (kept signed_real, dropped REAL) STRICT")
+        .unwrap();
+    conn.execute("CREATE INDEX t_kept ON t (kept)").unwrap();
+    conn.execute("CREATE INDEX t_dropped ON t (dropped)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (-0.0, -0.0), (2, 2)")
+        .unwrap();
+    conn.execute("UPDATE t SET kept = kept, dropped = dropped")
+        .unwrap();
+    let sign_is_negative = |sql: &str| {
+        let rows = conn.prepare(sql).unwrap().run_collect_rows().unwrap();
+        let [Value::Numeric(Numeric::Float(zero))] = rows[0][..] else {
+            panic!("{sql} must give a REAL, got {rows:?}");
+        };
+        assert_eq!(f64::from(zero), 0.0, "{sql}");
+        f64::from(zero).is_sign_negative()
+    };
+    assert!(sign_is_negative(
+        "SELECT kept FROM t NOT INDEXED WHERE kept = 0"
+    ));
+    assert!(sign_is_negative(
+        "SELECT kept FROM t INDEXED BY t_kept WHERE kept = 0"
+    ));
+    assert!(sign_is_negative("SELECT CAST(-0.0 AS signed_real)"));
+    assert!(!sign_is_negative(
+        "SELECT dropped FROM t NOT INDEXED WHERE dropped = 0"
+    ));
+    assert!(!sign_is_negative(
+        "SELECT dropped FROM t INDEXED BY t_dropped WHERE dropped = 0"
+    ));
+    let rows = |sql: &str| conn.prepare(sql).unwrap().run_collect_rows().unwrap();
+    assert_eq!(
+        rows("SELECT kept FROM t ORDER BY kept DESC LIMIT 1"),
+        vec![vec![Value::from_f64(2.0)]]
+    );
+    conn.close().unwrap();
+}
+
 /// The function that a dialect names for an operator runs it, and the result
 /// has the type the dialect gives.
 #[test]
@@ -1931,7 +1978,8 @@ impl Dialect for RustTypesDialect {
             .builtin_type(&SiNoBoolean)?
             .builtin_type(&Truth)?
             .builtin_type(&Percent)?
-            .builtin_type(&MagnitudeInt)
+            .builtin_type(&MagnitudeInt)?
+            .builtin_type(&SignedReal)
     }
 
     fn choose_operator(
@@ -2102,6 +2150,32 @@ impl Type for Percent {
 
     fn can_be_rowid_alias(&self) -> bool {
         true
+    }
+}
+
+/// A type with BASE real.
+#[derive(Debug)]
+struct SignedReal;
+
+impl Type for SignedReal {
+    fn name(&self) -> &str {
+        "signed_real"
+    }
+
+    fn params(&self) -> Vec<turso_core::ast::TypeParam> {
+        vec![value_param("real")]
+    }
+
+    fn base(&self) -> &str {
+        "real"
+    }
+
+    fn coerce(&self) -> Option<Conversion> {
+        Some(Conversion::Function(|value, _params| match value {
+            Value::Numeric(Numeric::Integer(integer)) => Ok(Value::from_f64(*integer as f64)),
+            Value::Numeric(Numeric::Float(_)) => Ok(value.clone()),
+            other => Err(LimboError::Constraint(format!("{other} is not a number"))),
+        }))
     }
 }
 

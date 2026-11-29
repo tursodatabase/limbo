@@ -8973,8 +8973,9 @@ impl Column {
             Some(resolved) => {
                 let (base_ty, _) = type_from_name(&resolved.primitive);
                 self.set_ty(base_ty);
-                let stored_affinity = Affinity::affinity(&resolved.primitive);
-                self.override_affinity(stored_affinity);
+                // A type stores the value that it gives. Affinity is for a
+                // column that has no such type.
+                self.override_affinity(Affinity::Blob);
                 self.type_ordering = resolved.ordering();
                 self.value_affinity = Some(resolved.comparison_affinity());
             }

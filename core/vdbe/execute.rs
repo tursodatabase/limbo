@@ -2704,6 +2704,7 @@ pub fn op_type_check(
             }
             match col.strict_type(&table_reference.name)? {
                 StrictType::Stores(expected_type) => {
+                    apply_affinity_char(reg, col.affinity());
                     if let Err(value_type) = convert_to_strict_type(reg, expected_type) {
                         return Err(datatype_violation(format!(
                             "cannot store {} value in {} column {}.{}",
@@ -2998,7 +2999,11 @@ fn convert_to_strict_type(
     reg: &mut Register,
     storage_class: StorageClass,
 ) -> Result<(), ValueType> {
-    apply_affinity_char(reg, storage_class.affinity());
+    // A value that is of the kind already is left as it is. REAL affinity
+    // would turn -0.0 into 0.0, which is for a REAL column when its record is made.
+    if reg.get_value().value_type() != storage_class.value_type() {
+        apply_affinity_char(reg, storage_class.affinity());
+    }
     let actual = reg.get_value().value_type();
     if actual == storage_class.value_type() {
         Ok(())
