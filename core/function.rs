@@ -1114,6 +1114,8 @@ pub enum ScalarFunc {
     ArraySetElement,
     // Array utility functions
     ArrayLength,
+    Cardinality,
+    ArrayDims,
     ArrayLower,
     ArrayUpper,
     ArrayAppend,
@@ -1242,6 +1244,8 @@ impl Deterministic for ScalarFunc {
             | ScalarFunc::ArrayElement
             | ScalarFunc::ArraySetElement
             | ScalarFunc::ArrayLength
+            | ScalarFunc::Cardinality
+            | ScalarFunc::ArrayDims
             | ScalarFunc::ArrayLower
             | ScalarFunc::ArrayUpper
             | ScalarFunc::ArrayAppend
@@ -1316,6 +1320,8 @@ impl ScalarFunc {
             | Self::BooleanToInt
             | Self::DateDiff
             | Self::ArrayLength
+            | Self::Cardinality
+            | Self::ArrayDims
             | Self::ArrayLower
             | Self::ArrayUpper
             | Self::ArrayPosition
@@ -1506,6 +1512,8 @@ impl ScalarFunc {
             | Self::DateDiff
             | Self::ArrayElement
             | Self::ArrayLength
+            | Self::Cardinality
+            | Self::ArrayDims
             | Self::ArrayLower
             | Self::ArrayUpper
             | Self::ArraySlice
@@ -1644,6 +1652,8 @@ impl Display for ScalarFunc {
             Self::ArrayElement => "array_element",
             Self::ArraySetElement => "array_set_element",
             Self::ArrayLength => "array_length",
+            Self::Cardinality => "cardinality",
+            Self::ArrayDims => "array_dims",
             Self::ArrayLower => "array_lower",
             Self::ArrayUpper => "array_upper",
             Self::ArrayAppend => "array_append",
@@ -1797,6 +1807,7 @@ impl ScalarFunc {
             Self::ArraySetElement => &[3],
             // Array functions
             Self::ArrayLength => &[1, 2],
+            Self::Cardinality | Self::ArrayDims => &[1],
             Self::ArrayLower | Self::ArrayUpper => &[2],
             Self::ArrayAppend
             | Self::ArrayPrepend

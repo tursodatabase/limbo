@@ -1976,3 +1976,130 @@ test array-set-element-two-args {
 expect error {
     wrong number of arguments to function array_set_element()
 }
+
+test array-of-arrays-of-different-lengths-is-refused {
+    SELECT ARRAY[ARRAY[1,2], ARRAY[3]];
+}
+expect error {
+    multidimensional arrays must have array expressions with matching dimensions
+}
+
+test array-of-an-array-and-a-null-is-refused {
+    SELECT ARRAY[ARRAY[1,2], NULL];
+}
+expect error {
+    multidimensional arrays must have array expressions with matching dimensions
+}
+
+test array-of-empty-arrays-is-an-empty-array {
+    SELECT array_length(ARRAY[CAST('{}' AS INTEGER[]), CAST('{}' AS INTEGER[])]);
+}
+expect {
+    0
+}
+
+test array-of-null-arrays-is-an-empty-array {
+    SELECT array_length(ARRAY[CAST(NULL AS INTEGER[]), CAST(NULL AS INTEGER[])]),
+           array_length(ARRAY[CAST(NULL AS INTEGER[]), CAST('{}' AS INTEGER[])]);
+}
+expect {
+    0|0
+}
+
+test array-of-an-array-and-a-null-array-is-refused-in-a-column {
+    CREATE TABLE nm (id INTEGER PRIMARY KEY, a INTEGER[]) STRICT;
+    INSERT INTO nm VALUES (1, NULL);
+    SELECT ARRAY[ARRAY[1,2], a] FROM nm;
+}
+expect error {
+    multidimensional arrays must have array expressions with matching dimensions
+}
+
+test cardinality-counts-every-dimension {
+    SELECT cardinality(ARRAY[1,2,3]), cardinality(ARRAY[ARRAY[1,2], ARRAY[3,4]]);
+}
+expect {
+    3|4
+}
+
+test cardinality-of-empty-and-null-arrays {
+    SELECT cardinality(CAST('{}' AS INTEGER[])), cardinality(NULL) IS NULL;
+}
+expect {
+    0|1
+}
+
+test cardinality-of-an-array-column {
+    CREATE TABLE card (id INTEGER PRIMARY KEY, a INTEGER[], m INTEGER[][]) STRICT;
+    INSERT INTO card VALUES (1, ARRAY[1,2,3], ARRAY[ARRAY[1,2], ARRAY[3,4]]);
+    SELECT cardinality(a), cardinality(m) FROM card;
+}
+expect {
+    3|4
+}
+
+test array-dims-of-one-and-two-dimensions {
+    SELECT array_dims(ARRAY[1,2,3]), array_dims(ARRAY[ARRAY[1,2], ARRAY[3,4]]);
+}
+expect {
+    [1:3]|[1:2][1:2]
+}
+
+test array-dims-shows-the-lower-bound {
+    SELECT array_dims(CAST('[0:2]={1,2,3}' AS INTEGER[]));
+}
+expect {
+    [0:2]
+}
+
+test array-dims-of-an-empty-array-is-null {
+    SELECT array_dims(CAST('{}' AS INTEGER[])) IS NULL;
+}
+expect {
+    1
+}
+
+test two-dimensional-array-text-input {
+    CREATE TABLE md_in (id INTEGER PRIMARY KEY, grid INTEGER[][]) STRICT;
+    INSERT INTO md_in VALUES (1, '{ {1,2},{3,4} }');
+    SELECT grid[1][2], grid[2][1], array_dims(grid), cardinality(grid) FROM md_in;
+}
+expect {
+    2|3|[1:2][1:2]|4
+}
+
+test two-dimensional-text-array-input-keeps-nulls-and-quotes {
+    CREATE TABLE md_text_in (id INTEGER PRIMARY KEY, grid TEXT[][]) STRICT;
+    INSERT INTO md_text_in VALUES (1, '{ {a,"b,c"},{d,NULL} }');
+    SELECT grid[1][2], grid[2][2] IS NULL FROM md_text_in;
+}
+expect {
+    b,c|1
+}
+
+test two-dimensional-array-text-with-lower-bounds {
+    CREATE TABLE md_bounds (id INTEGER PRIMARY KEY, grid INTEGER[][]) STRICT;
+    INSERT INTO md_bounds VALUES (1, '[0:1][5:6]={ {1,2},{3,4} }');
+    SELECT array_dims(grid), grid[0][5], grid[1][6] FROM md_bounds;
+}
+expect {
+    [0:1][5:6]|1|4
+}
+
+test two-dimensional-array-text-with-inner-arrays-of-different-lengths {
+    CREATE TABLE md_bad (id INTEGER PRIMARY KEY, grid INTEGER[][]) STRICT;
+    INSERT INTO md_bad VALUES (1, '{ {1,2},{3} }');
+}
+expect error {
+    cannot store non-array value
+}
+
+test array-of-arrays-read-through-a-subquery {
+    CREATE TABLE sq (id INTEGER PRIMARY KEY, a INTEGER[][]) STRICT;
+    INSERT INTO sq VALUES (1, ARRAY[ARRAY[1,2], ARRAY[3,4]]);
+    SELECT array_length(x, 1), array_length(x, 2), cardinality(x), array_dims(x)
+    FROM (SELECT a AS x FROM sq);
+}
+expect {
+    2|2|4|[1:2][1:2]
+}

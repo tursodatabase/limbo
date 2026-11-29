@@ -95,10 +95,6 @@ expect @tursopg {
     {1,0}|{1}
 }
 
-# An array of more than one dimension is an array of arrays in a record.
-# tursopg accepts inner arrays of different lengths and reads the length of
-# a dimension from the first inner array.
-@compat-gap "type:_int4"
 test ragged-array-is-refused {
     SELECT array_length(ARRAY[ARRAY[1,2],ARRAY[3]], 2);
 }
@@ -106,24 +102,16 @@ test ragged-array-is-refused {
 expect error {
     multidimensional arrays must have array expressions with matching dimensions
 }
-expect @tursopg {
-    2
-}
 
 # tursopg has no text form for an array of more than one dimension. It
 # refuses the text of one, and it prints each inner array as the bytes of
 # its record. The texts below are joined from parts, because the test files
 # read two braces in a row as a macro.
-@compat-gap "type:_int4"
 test two-dimensional-array-text-input {
     SELECT array_length(('{' || '{1,2},{3,4}' || '}')::int[][], 1);
 }
 expect {
     2
-}
-@sqlstate 23000
-expect @tursopg error {
-    cannot cast a non-array value to an array
 }
 
 @compat-gap "type:_int4"
@@ -137,16 +125,11 @@ expect @tursopg {
     f
 }
 
-@compat-gap "function:array_dims"
 test array-dims {
     SELECT array_dims(ARRAY[1,2]), array_dims(ARRAY[ARRAY[1,2],ARRAY[3,4]]);
 }
 expect {
     [1:2]|[1:2][1:2]
-}
-@sqlstate 42883
-expect @tursopg error {
-    no such function: array_dims
 }
 
 # An array compares its elements by their stored form. An enum is stored as
@@ -234,4 +217,21 @@ expect error {
 @sqlstate 0A000
 expect @tursopg error {
     cannot compare type int4\[\] with type text\[\]
+}
+
+# tursopg gives the SQLSTATE of a constraint violation for the text of an
+# array that is not valid, and PostgreSQL gives the SQLSTATE of an invalid
+# text. The texts of the arrays of the test are joined from parts, because the
+# test files read two braces in a row as a macro.
+@compat-gap "type:_int4"
+test two-dimensional-array-text-with-inner-arrays-of-different-lengths {
+    SELECT ('{' || '{1,2},{3}' || '}')::int[][];
+}
+@sqlstate 22P02
+expect error {
+    malformed array literal
+}
+@sqlstate 23000
+expect @tursopg error {
+    cannot cast a non-array value to an array
 }

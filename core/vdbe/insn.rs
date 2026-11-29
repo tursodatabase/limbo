@@ -1042,6 +1042,8 @@ pub enum Insn {
     /// Input: reg = record-format BLOB. Output: reg = PG array text like '{1,2,3}'.
     ArrayDecode {
         reg: usize,
+        /// The number of dimensions of the array.
+        dimensions: u32,
     },
 
     /// Access element at index from a record-format array BLOB.
@@ -1075,10 +1077,14 @@ pub enum Insn {
     /// Create an array from contiguous registers (static count).
     /// Reads `count` values from start_reg..start_reg+count,
     /// serializes via ImmutableRecord, stores Value::Blob in dest.
+    /// `element_dimensions` is the number of dimensions of each element when
+    /// the elements are arrays, and 0 otherwise. The arrays must have the
+    /// same shape.
     MakeArray {
         start_reg: usize,
         count: usize,
         dest: usize,
+        element_dimensions: u32,
     },
 
     /// Extract a field from a struct blob by field index.
