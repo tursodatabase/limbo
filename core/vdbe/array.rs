@@ -345,6 +345,24 @@ pub(crate) fn compute_array_length_at_dim(val: &Value, dim: i64) -> Option<i64> 
     compute_array_length_at_dim(&first, dim - 1)
 }
 
+/// The number of elements of an array of `dimensions` dimensions: the product
+/// of the lengths of its dimensions. None for NULL and for a value that is not
+/// an array. The lengths of the inner dimensions are read from the first
+/// element, as [compute_array_length_at_dim] does.
+pub(crate) fn compute_cardinality(val: &Value, dimensions: i64) -> Option<i64> {
+    if matches!(val, Value::Null) {
+        return None;
+    }
+    let mut total = array_from_any(val)?.elements.len() as i64;
+    for dim in 2..=dimensions {
+        match array_dimension(val, dim) {
+            Some((_, length)) => total *= length,
+            None => return Some(0),
+        }
+    }
+    Some(total)
+}
+
 /// The lower bound of array dimension `dim` (1-based). None for NULL, for a
 /// value that is not an array, for an empty array and for a `dim` that the
 /// array does not have.
