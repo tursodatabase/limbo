@@ -6,6 +6,10 @@ sidebarTitle: Array
 
 # Array Functions
 
+<Warning>
+**Arrays are experimental and not stable.** The syntax, the behavior, and the way arrays are stored in the database file can change in any release, without notice and without a migration. A change can be silent: after an upgrade, a database that holds arrays can still open and return different values, instead of failing with an error. It can also stop opening. Turso does not promise that arrays written by one version can be read by another. Do not keep data in arrays that you cannot afford to lose or to create again.
+</Warning>
+
 <Info>
 **Turso Extension**: Array types and functions are a Turso-specific feature for working with ordered collections directly in SQL. These functions are not part of the SQLite standard. Array columns require [STRICT tables](/docs/sql-reference/statements/create-table#strict-tables) and the experimental `custom_types` feature (see [Experimental Features](/docs/sql-reference/experimental-features)).
 </Info>

@@ -4,9 +4,17 @@ An array value is a BLOB. This page describes the bytes of that BLOB, how a
 reader finds out what it holds, and the rules a writer follows. The code is in
 `core/vdbe/array_value.rs`.
 
-Arrays are an experimental feature. Their format may still change, but a change
-must keep every database that older versions wrote readable, as the rules in
-[Compatibility](#compatibility) say.
+> **WARNING: arrays are experimental and not stable.**
+>
+> The syntax, the behavior, and the way arrays are stored in the database file
+> can change in any release, without notice and without a migration. A change can
+> be silent: after an upgrade, a database that holds arrays can still open and
+> return different values, instead of failing with an error. It can also stop
+> opening. Turso does not promise that arrays written by one version can be read
+> by another. Do not keep data in arrays that you cannot afford to lose or to
+> create again.
+
+This page describes the format as it is now. It is not a promise.
 
 ## Plain array
 
@@ -134,7 +142,8 @@ them from the first element.
 
 ## Compatibility
 
-Three rules keep old data and old software safe:
+The format today has three rules that keep old data and old software safe. They
+describe what the code does now, and a later version may change them:
 
 - Every array that a version without lower bounds wrote is a plain array. It
   reads as the lower bound 1, with no change.

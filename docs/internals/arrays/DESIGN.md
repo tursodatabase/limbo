@@ -5,8 +5,18 @@ page describes what an array is, how the engine keeps and compares it, and where
 the code is. The bytes of a stored array are in [STORAGE_FORMAT.md](STORAGE_FORMAT.md).
 The SQL that users write is in `docs/sql-reference/functions/array.mdx`.
 
-Arrays are an experimental feature. Both frontends use the same code in
-`turso_core`, and both read and print arrays in the PostgreSQL text form.
+> **WARNING: arrays are experimental and not stable.**
+>
+> The syntax, the behavior, and the way arrays are stored in the database file
+> can change in any release, without notice and without a migration. A change can
+> be silent: after an upgrade, a database that holds arrays can still open and
+> return different values, instead of failing with an error. It can also stop
+> opening. Turso does not promise that arrays written by one version can be read
+> by another. Do not keep data in arrays that you cannot afford to lose or to
+> create again.
+
+Both frontends use the same code in `turso_core`, and both read and print arrays
+in the PostgreSQL text form.
 
 ## What an array is
 
