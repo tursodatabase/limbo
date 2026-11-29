@@ -6933,6 +6933,14 @@ pub fn op_seek(
         Insn::SeekLT { .. } => SeekOp::LT,
         _ => unreachable!("unexpected Insn {:?}", insn),
     };
+    if op.eq_only() {
+        let cursor = state.get_cursor(*cursor_id);
+        let cursor = cursor.as_btree_mut() as &mut dyn Any;
+        if let Some(mvcc_cursor) = cursor.downcast_mut::<MvCursor>() {
+            // The loop of this seek ends at the first key past the seek key.
+            mvcc_cursor.keep_eq_bound_for_next_seek();
+        }
+    }
     match seek_internal(
         program,
         state,
