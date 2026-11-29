@@ -2269,6 +2269,26 @@ fn translate_function_call_expr(
                     target_register,
                     func_ctx,
                 ),
+                ScalarFunc::Cardinality => {
+                    let env = TypeEnv::new(referenced_tables, resolver);
+                    let dimensions = type_of(&args[0], &env).array_dimensions().max(1);
+                    let start_reg = program.alloc_registers(2);
+                    translate_expr(program, referenced_tables, &args[0], start_reg, resolver)?;
+                    program.emit_insn(Insn::Integer {
+                        value: i64::from(dimensions),
+                        dest: start_reg + 1,
+                    });
+                    emit_function_call(
+                        program,
+                        FuncCtx {
+                            arg_count: 2,
+                            ..func_ctx
+                        },
+                        &[start_reg, start_reg + 1],
+                        target_register,
+                    )?;
+                    Ok(target_register)
+                }
                 ScalarFunc::ArrayLength
                 | ScalarFunc::ArrayLower
                 | ScalarFunc::ArrayUpper

@@ -234,6 +234,31 @@ SELECT array_upper(CAST('[0:2]={10,20,30}' AS INTEGER[]), 1);
 -- 2
 ```
 
+### cardinality
+
+Returns the total number of elements of an array, counting every dimension.
+
+```sql
+cardinality(array)
+```
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `array` | BLOB/TEXT | The array to count |
+
+**Returns:** INTEGER -- the number of elements: the product of the lengths of the dimensions. 0 for an empty array. NULL if the array is NULL.
+
+```sql
+SELECT cardinality(ARRAY[10, 20, 30]);
+-- 3
+
+SELECT cardinality(ARRAY[ARRAY[1,2], ARRAY[3,4]]);
+-- 4
+
+SELECT cardinality(CAST('{}' AS INTEGER[]));
+-- 0
+```
+
 ### array_append
 
 Appends an element to the end of an array.
