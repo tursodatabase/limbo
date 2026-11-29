@@ -174,6 +174,9 @@ pub enum LimboError {
     /// An array has a bound that does not fit its 32-bit subscripts.
     #[error("array {which} bound is too large: {bound}")]
     ArrayBoundTooLarge { which: &'static str, bound: i64 },
+    /// The arrays of a multi-dimensional array do not have the same shape.
+    #[error("multidimensional arrays must have array expressions with matching dimensions")]
+    ArrayShapeMismatch,
     #[error("database table is locked")]
     TableLocked,
     #[error("attempt to write a readonly database")]

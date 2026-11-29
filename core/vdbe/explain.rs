@@ -843,6 +843,7 @@ pub fn insn_to_row(
                 start_reg,
                 count,
                 dest,
+                ..
             } => (
                 "MakeArray",
                 *start_reg as i64,

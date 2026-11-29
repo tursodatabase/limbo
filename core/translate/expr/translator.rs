@@ -1109,6 +1109,30 @@ fn translate_collate_expr(
     Ok(target_register)
 }
 
+/// Evaluates `args` into consecutive registers and makes an array of them.
+/// `element_dimensions` is the number of dimensions of each argument when the
+/// arguments are arrays, and 0 otherwise.
+fn emit_make_array(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    resolver: &Resolver,
+    args: &[Box<ast::Expr>],
+    target_register: usize,
+    element_dimensions: u32,
+) -> Result<usize> {
+    let start_reg = program.alloc_registers(args.len());
+    for (i, arg) in args.iter().enumerate() {
+        translate_expr(program, referenced_tables, arg, start_reg + i, resolver)?;
+    }
+    program.emit_insn(Insn::MakeArray {
+        start_reg,
+        count: args.len(),
+        dest: target_register,
+        element_dimensions,
+    });
+    Ok(target_register)
+}
+
 #[inline(never)]
 fn translate_function_call_expr(
     program: &mut ProgramBuilder,
@@ -1458,13 +1482,19 @@ fn translate_function_call_expr(
                 // Arity and custom-types checks are done at bind time
                 // in validate_custom_type_function_call.
                 ScalarFunc::Array => {
-                    translate_variadic_insn!(
+                    let env = TypeEnv::new(referenced_tables, resolver);
+                    let element_dimensions = args
+                        .iter()
+                        .map(|arg| type_of(arg, &env).array_dimensions())
+                        .max()
+                        .unwrap_or(0);
+                    emit_make_array(
                         program,
                         referenced_tables,
                         resolver,
                         args,
                         target_register,
-                        MakeArray
+                        element_dimensions,
                     )
                 }
                 ScalarFunc::ArrayElement => {
@@ -2260,16 +2290,14 @@ fn translate_function_call_expr(
                     target_register,
                     func_ctx,
                 ),
-                ScalarFunc::StructPack => {
-                    translate_variadic_insn!(
-                        program,
-                        referenced_tables,
-                        resolver,
-                        args,
-                        target_register,
-                        MakeArray
-                    )
-                }
+                ScalarFunc::StructPack => emit_make_array(
+                    program,
+                    referenced_tables,
+                    resolver,
+                    args,
+                    target_register,
+                    0,
+                ),
                 ScalarFunc::UnionValueFunc => {
                     let args = expect_arguments_exact!(args, 2, srf);
                     let tag_name = extract_string_literal(&args[0])?;

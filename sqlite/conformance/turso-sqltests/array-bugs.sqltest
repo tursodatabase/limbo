@@ -411,7 +411,7 @@ test array-of-encoded-type-holds-element-values {
     SELECT 'cs-seek-input', count(*) FROM s WHERE a = ARRAY[3,4];
     -- In an array of arrays, ENCODE runs on each element of the inner arrays.
     CREATE TABLE sm(id INTEGER PRIMARY KEY, m cs[][]) STRICT;
-    INSERT INTO sm VALUES (1, ARRAY[ARRAY[1,2],ARRAY[3]]);
+    INSERT INTO sm VALUES (1, ARRAY[ARRAY[1,2],ARRAY[3,4]]);
     SELECT 'cs-nested', m[1][2], m[2][1] FROM sm;
 }
 expect {

@@ -3132,7 +3132,8 @@ pub fn op_make_array(
         MakeArray {
             start_reg,
             count,
-            dest
+            dest,
+            element_dimensions
         },
         insn
     );
@@ -3153,6 +3154,7 @@ pub fn op_make_array(
         &state.registers,
         *start_reg,
         *count,
+        *element_dimensions,
     )?);
 
     state.pc += 1;

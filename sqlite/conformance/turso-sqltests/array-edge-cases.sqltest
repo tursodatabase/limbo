@@ -1976,3 +1976,41 @@ test array-set-element-two-args {
 expect error {
     wrong number of arguments to function array_set_element()
 }
+
+test array-of-arrays-of-different-lengths-is-refused {
+    SELECT ARRAY[ARRAY[1,2], ARRAY[3]];
+}
+expect error {
+    multidimensional arrays must have array expressions with matching dimensions
+}
+
+test array-of-an-array-and-a-null-is-refused {
+    SELECT ARRAY[ARRAY[1,2], NULL];
+}
+expect error {
+    multidimensional arrays must have array expressions with matching dimensions
+}
+
+test array-of-empty-arrays-is-an-empty-array {
+    SELECT array_length(ARRAY[CAST('{}' AS INTEGER[]), CAST('{}' AS INTEGER[])]);
+}
+expect {
+    0
+}
+
+test array-of-null-arrays-is-an-empty-array {
+    SELECT array_length(ARRAY[CAST(NULL AS INTEGER[]), CAST(NULL AS INTEGER[])]),
+           array_length(ARRAY[CAST(NULL AS INTEGER[]), CAST('{}' AS INTEGER[])]);
+}
+expect {
+    0|0
+}
+
+test array-of-an-array-and-a-null-array-is-refused-in-a-column {
+    CREATE TABLE nm (id INTEGER PRIMARY KEY, a INTEGER[]) STRICT;
+    INSERT INTO nm VALUES (1, NULL);
+    SELECT ARRAY[ARRAY[1,2], a] FROM nm;
+}
+expect error {
+    multidimensional arrays must have array expressions with matching dimensions
+}

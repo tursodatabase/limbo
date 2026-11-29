@@ -692,18 +692,134 @@ pub(crate) fn make_array_from_registers(
     registers: &[super::Register],
     start_reg: usize,
     count: usize,
+    element_dimensions: u32,
 ) -> Result<Value> {
-    encode_array(
-        DEFAULT_LOWER_BOUND,
-        registers[start_reg..start_reg + count]
-            .iter()
-            .map(|register| register.get_value()),
-    )
+    let elements = registers[start_reg..start_reg + count]
+        .iter()
+        .map(|register| register.get_value());
+    if element_dimensions > 0 && inner_arrays_are_empty(elements.clone(), element_dimensions)? {
+        return encode_array(DEFAULT_LOWER_BOUND, std::iter::empty::<&Value>());
+    }
+    encode_array(DEFAULT_LOWER_BOUND, elements)
+}
+
+/// The shape that every array of `elements` has, which are arrays of
+/// `dimensions` dimensions. A NULL is an empty array, as in PostgreSQL. It
+/// fails when two have another shape. None when there are no elements.
+fn inner_arrays_shape<'a>(
+    elements: impl Iterator<Item = &'a Value>,
+    dimensions: u32,
+) -> Result<Option<Vec<(i32, usize)>>> {
+    let mut shared = None;
+    for element in elements {
+        let shape = match element {
+            Value::Null => vec![(DEFAULT_LOWER_BOUND, 0)],
+            _ => array_shape(element, dimensions)?,
+        };
+        match &shared {
+            None => shared = Some(shape),
+            Some(first) if *first != shape => return Err(LimboError::ArrayShapeMismatch),
+            Some(_) => {}
+        }
+    }
+    Ok(shared)
+}
+
+/// Checks that the arrays of `elements` have the same shape, and says whether
+/// they have no elements.
+fn inner_arrays_are_empty<'a>(
+    elements: impl Iterator<Item = &'a Value>,
+    dimensions: u32,
+) -> Result<bool> {
+    Ok(inner_arrays_shape(elements, dimensions)?.is_some_and(|shape| shape[0].1 == 0))
+}
+
+/// The lower bound and the length of each of the `dimensions` dimensions of
+/// `value`, outermost first. It fails when `value` is not an array, or when
+/// its inner arrays have different shapes.
+fn array_shape(value: &Value, dimensions: u32) -> Result<Vec<(i32, usize)>> {
+    let Value::Blob(blob) = value else {
+        return Err(LimboError::ArrayShapeMismatch);
+    };
+    let array = ArrayValue::decode(blob).map_err(|_| LimboError::ArrayShapeMismatch)?;
+    let mut shape = vec![(array.lower_bound, array.elements.len())];
+    if dimensions > 1 {
+        shape
+            .extend(inner_arrays_shape(array.elements.iter(), dimensions - 1)?.unwrap_or_default());
+    }
+    Ok(shape)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn int_array_value(values: &[i64]) -> Value {
+        ArrayValue::new(values.iter().map(|v| Value::from_i64(*v)).collect())
+            .encode()
+            .unwrap()
+    }
+
+    fn registers_of(values: Vec<Value>) -> Vec<crate::vdbe::Register> {
+        values
+            .into_iter()
+            .map(crate::vdbe::Register::Value)
+            .collect()
+    }
+
+    #[test]
+    fn make_array_of_arrays_requires_the_same_shape() {
+        let same = registers_of(vec![int_array_value(&[1, 2]), int_array_value(&[3, 4])]);
+        assert!(make_array_from_registers(&same, 0, 2, 1).is_ok());
+
+        let lengths = registers_of(vec![int_array_value(&[1, 2]), int_array_value(&[3])]);
+        assert!(matches!(
+            make_array_from_registers(&lengths, 0, 2, 1),
+            Err(LimboError::ArrayShapeMismatch)
+        ));
+
+        let null = registers_of(vec![int_array_value(&[1, 2]), Value::Null]);
+        assert!(matches!(
+            make_array_from_registers(&null, 0, 2, 1),
+            Err(LimboError::ArrayShapeMismatch)
+        ));
+
+        let bounds = registers_of(vec![
+            int_array_value(&[1, 2]),
+            ArrayValue {
+                lower_bound: 0,
+                elements: vec![Value::from_i64(3), Value::from_i64(4)],
+            }
+            .encode()
+            .unwrap(),
+        ]);
+        assert!(matches!(
+            make_array_from_registers(&bounds, 0, 2, 1),
+            Err(LimboError::ArrayShapeMismatch)
+        ));
+    }
+
+    #[test]
+    fn make_array_of_empty_arrays_is_an_empty_array() {
+        let empties = registers_of(vec![int_array_value(&[]), int_array_value(&[])]);
+        let made = make_array_from_registers(&empties, 0, 2, 1).unwrap();
+        assert_eq!(compute_array_length(&made), Some(0));
+    }
+
+    #[test]
+    fn make_array_of_arrays_checks_every_dimension() {
+        let inner_a = ArrayValue::new(vec![int_array_value(&[1, 2]), int_array_value(&[3, 4])])
+            .encode()
+            .unwrap();
+        let inner_b = ArrayValue::new(vec![int_array_value(&[1, 2])])
+            .encode()
+            .unwrap();
+        let cubes = registers_of(vec![inner_a, inner_b]);
+        assert!(matches!(
+            make_array_from_registers(&cubes, 0, 2, 2),
+            Err(LimboError::ArrayShapeMismatch)
+        ));
+    }
 
     #[test]
     fn test_parse_text_array_multibyte_utf8() {
@@ -1057,7 +1173,7 @@ mod tests {
             Register::Value(Value::build_text("two")),
             Register::Value(Value::from_i64(3)),
         ];
-        let result = make_array_from_registers(&registers, 0, 3).unwrap();
+        let result = make_array_from_registers(&registers, 0, 3, 0).unwrap();
         let Value::Blob(blob) = &result else {
             panic!("Expected Blob");
         };
