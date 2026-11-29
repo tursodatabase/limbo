@@ -1222,39 +1222,44 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             };
             btree_order == btree_after
         };
-        // The entry where the loop stops, and the copy of its row if it is visible.
-        let mut stop = None;
-        match mv_cursor_type {
+        let stop = match mv_cursor_type {
             MvccCursorType::Table => {
                 let iter = table_iterator
                     .as_mut()
                     .expect("the MvStore iterator is positioned");
-                for entry in iter {
-                    let RowID {
-                        table_id: entry_table_id,
-                        row_id: key,
-                    } = entry.key();
-                    // All tables share one map, so an entry of another table ends this one.
-                    if *entry_table_id != table_id {
-                        break;
-                    }
-                    let row = if comes_first(EntryKey::Row(key)) {
-                        work.visibility_check();
-                        match db.cursor_view_of_chain(
+                match (eq_bound, btree_key) {
+                    // A table scan has no bound and a B-tree head with a rowid. The loop
+                    // compares each rowid with the rowid of the B-tree head as integers,
+                    // because the comparison of two `RowKey` values costs more.
+                    (None, Some(RowKey::Int(btree_rowid))) => {
+                        let btree_rowid = *btree_rowid;
+                        Self::skip_hidden_table_entries(
+                            db,
+                            iter,
                             snapshot,
                             table_id,
-                            key,
-                            entry.value(),
                             take_payload,
-                        )? {
-                            ChainView::Visible(row) => Some(row),
-                            ChainView::Hidden | ChainView::BtreeCovers => continue,
-                        }
-                    } else {
-                        None
-                    };
-                    stop = Some((key.clone(), entry.value().clone(), row));
-                    break;
+                            work,
+                            |key| match (key, dir) {
+                                (RowKey::Int(key), IterationDirection::Forwards) => {
+                                    *key < btree_rowid
+                                }
+                                (RowKey::Int(key), IterationDirection::Backwards) => {
+                                    *key > btree_rowid
+                                }
+                                (key, _) => comes_first(EntryKey::Row(key)),
+                            },
+                        )?
+                    }
+                    _ => Self::skip_hidden_table_entries(
+                        db,
+                        iter,
+                        snapshot,
+                        table_id,
+                        take_payload,
+                        work,
+                        |key| comes_first(EntryKey::Row(key)),
+                    )?,
                 }
             }
             MvccCursorType::Index(_) => {
@@ -1262,6 +1267,8 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                 let iter = index_iterator
                     .as_mut()
                     .expect("the MvStore iterator is positioned");
+                // The entry where the loop stops, and the copy of its row if it is visible.
+                let mut stop = None;
                 for entry in iter {
                     let key = entry.key();
                     let row = if comes_first(EntryKey::Index(key)) {
@@ -1279,8 +1286,9 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                     stop = Some((RowKey::Record(key.clone()), entry.value().clone(), row));
                     break;
                 }
+                stop
             }
-        }
+        };
         let Some((key, versions, row)) = stop else {
             dual_peek.mvcc_peek = match mvcc_range_end {
                 Some(key) => CursorPeek::SeekPast(key.clone()),
@@ -1290,6 +1298,53 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         };
         dual_peek.mvcc_peek = CursorPeek::Raw { key, versions };
         Ok(row)
+    }
+
+    /// The loop of [`Self::skip_hidden_mvcc_entries`] over the entries of a table.
+    /// `comes_first` tells if the walk checks the chain of the entry with a rowid before the
+    /// B-tree head. The caller gives a closure that it made for its case, so that the loop
+    /// does not do the checks of the other cases.
+    ///
+    /// Returns the entry where the loop stops, and the copy of its row if it is visible
+    /// and comes first. Returns None when the iterator ends.
+    #[allow(clippy::type_complexity)]
+    #[inline(always)]
+    fn skip_hidden_table_entries(
+        db: &MvStore<Clock, A>,
+        iter: &mut MvccIterator<'static, RowID, A>,
+        snapshot: MvccReadSnapshot,
+        table_id: MVTableId,
+        take_payload: bool,
+        work: CursorWorkRef<'_>,
+        comes_first: impl Fn(&RowKey) -> bool,
+    ) -> Result<Option<(RowKey, RowVersions<A>, Option<Option<Row>>)>> {
+        for entry in iter {
+            let RowID {
+                table_id: entry_table_id,
+                row_id: key,
+            } = entry.key();
+            // All tables share one map, so an entry of another table ends this one.
+            if *entry_table_id != table_id {
+                break;
+            }
+            let row = if comes_first(key) {
+                work.visibility_check();
+                match db.cursor_view_of_chain(
+                    snapshot,
+                    table_id,
+                    key,
+                    entry.value(),
+                    take_payload,
+                )? {
+                    ChainView::Visible(row) => Some(row),
+                    ChainView::Hidden | ChainView::BtreeCovers => continue,
+                }
+            } else {
+                None
+            };
+            return Ok(Some((key.clone(), entry.value().clone(), row)));
+        }
+        Ok(None)
     }
 
     /// Lands on the MvStore head. `row` is the copy of the row from the view of its chain.
