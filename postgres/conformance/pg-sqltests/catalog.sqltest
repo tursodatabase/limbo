@@ -2904,7 +2904,7 @@ test a-type-named-like-a-type-whose-name-has-a-space {
 }
 @sqlstate 42710
 expect error {
-    type "?zz dup space"? already exists
+    type "zz dup space" already exists
 }
 
 test a-quoted-type-name-has-no-quotes-in-pg-type {
@@ -3132,7 +3132,16 @@ test a-repeated-type-name-is-a-duplicate-object {
 }
 @sqlstate 42710
 expect error {
-    type "?zz_twice"? already exists
+    type "zz_twice" already exists
+}
+
+test a-repeated-type-name-keeps-its-letter-case-in-the-error {
+    CREATE TYPE "Zz Twice Case" AS ENUM ('a');
+    CREATE TYPE "Zz Twice Case" AS ENUM ('b');
+}
+@sqlstate 42710
+expect error {
+    type "Zz Twice Case" already exists
 }
 
 test constraint-oids-are-not-relation-oids {

@@ -458,8 +458,11 @@ impl Dialect for PostgresDialect {
         }
         if let Some(type_def) = schema
             .get_type_def_unchecked(&type_token(name))
-            .filter(|type_def| !type_def.is_builtin && type_def.name != name)
+            .filter(|type_def| !type_def.is_builtin)
         {
+            if type_def.name == name {
+                return Err(crate::error::type_already_exists(name, None));
+            }
             return Err(names_differ_only_in_case("two types", &type_def.name, name));
         }
         // The engine looks relations up by the lower-case name. The row type
