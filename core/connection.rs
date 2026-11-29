@@ -2884,6 +2884,11 @@ impl Connection {
         stmt.run_collect_rows()
     }
 
+    /// The NaN rule of the database this connection belongs to.
+    pub(crate) fn nan_policy(&self) -> crate::types::NanPolicy {
+        self.db.nan_policy()
+    }
+
     /// The SQL dialect of the database this connection belongs to.
     pub fn dialect(&self) -> Arc<dyn crate::Dialect> {
         self.db.dialect()

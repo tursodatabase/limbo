@@ -8,11 +8,12 @@
 //! Nothing here reads a statement: `resolve` and `convert` take the types as
 //! `CastType`. cast_planning.rs finds the `CastType` of an expression.
 
-use crate::catalog::{regclass_oid_of_text, regclass_text};
+use crate::catalog::regclass_text;
 use crate::error::sqlstate_error;
 use crate::functions::{built_in_input_error, float8_text};
-use crate::pg_type::{check_oid_range, type_input};
-use crate::text::{value_text, TextType};
+use crate::pg_type::{bytea_to_int, check_oid_range, int_to_bytea, type_input, IntegerType};
+use crate::pg_type::{regtype_text, vector_text};
+use crate::text::{encode_bytea, value_text, TextType};
 use std::sync::Arc;
 use turso_core::dialect::CastContext;
 use turso_core::{Connection, LimboError, Numeric, Result, Value};
@@ -34,7 +35,10 @@ pub(crate) enum CastType {
     Oid,
     RegClass,
     Uuid,
-    // FIXME(pg-catalog): bytea is not a registered type yet, so the engine casts it as before. It is listed here and in CASTS once bytea has a pg_type row.
+    RegType,
+    Int2Vector,
+    OidVector,
+    Bytea,
     Timestamp,
     TimestampTz,
 }
@@ -53,6 +57,10 @@ impl CastType {
             Self::Oid => "oid",
             Self::RegClass => "regclass",
             Self::Uuid => "uuid",
+            Self::RegType => "regtype",
+            Self::Int2Vector => "int2vector",
+            Self::OidVector => "oidvector",
+            Self::Bytea => "bytea",
             Self::Timestamp => "timestamp",
             Self::TimestampTz => "timestamptz",
         }
@@ -76,14 +84,27 @@ impl CastType {
             "oid" => Self::Oid,
             "regclass" => Self::RegClass,
             "uuid" => Self::Uuid,
+            "regtype" => Self::RegType,
+            "int2vector" => Self::Int2Vector,
+            "oidvector" => Self::OidVector,
+            "bytea" => Self::Bytea,
             "timestamp" => Self::Timestamp,
             "timestamptz" => Self::TimestampTz,
             _ => return None,
         })
     }
 
-    fn is_integer(self) -> bool {
-        matches!(self, Self::Int2 | Self::Int4 | Self::Int8)
+    pub(crate) fn is_integer(self) -> bool {
+        self.integer_type().is_some()
+    }
+
+    fn integer_type(self) -> Option<IntegerType> {
+        match self {
+            Self::Int2 => Some(IntegerType::Int2),
+            Self::Int4 => Some(IntegerType::Int4),
+            Self::Int8 => Some(IntegerType::Int8),
+            _ => None,
+        }
     }
 
     /// The smallest number that a type of integers holds.
@@ -92,7 +113,7 @@ impl CastType {
             Self::Int2 => Some(i64::from(i16::MIN)),
             Self::Int4 => Some(i64::from(i32::MIN)),
             Self::Int8 => Some(i64::MIN),
-            Self::Oid | Self::RegClass => Some(0),
+            Self::Oid | Self::RegClass | Self::RegType => Some(0),
             _ => None,
         }
     }
@@ -106,13 +127,21 @@ struct Cast {
     source: CastType,
     target: CastType,
     context: CastContext,
+    /// The `oid` of the pg_proc row of the conversion function, 0 when pg_proc
+    /// does not have the function.
+    function: i64,
 }
 
 const fn cast(source: CastType, target: CastType, context: CastContext) -> Cast {
+    cast_by(source, target, context, 0)
+}
+
+const fn cast_by(source: CastType, target: CastType, context: CastContext, function: i64) -> Cast {
     Cast {
         source,
         target,
         context,
+        function,
     }
 }
 
@@ -148,6 +177,19 @@ const CASTS: &[Cast] = &[
     cast(RegClass, Int4, A),
     cast(RegClass, Int8, A),
     cast(Text, RegClass, I),
+    cast(Int2, RegType, I),
+    cast(Int4, RegType, I),
+    cast(Int8, RegType, I),
+    cast(Oid, RegType, I),
+    cast(RegType, Oid, I),
+    cast(RegType, Int4, A),
+    cast(RegType, Int8, A),
+    cast_by(Int2, Bytea, E, 6367),
+    cast_by(Int4, Bytea, E, 6368),
+    cast_by(Int8, Bytea, E, 6369),
+    cast_by(Bytea, Int2, E, 6370),
+    cast_by(Bytea, Int4, E, 6371),
+    cast_by(Bytea, Int8, E, 6372),
     cast(Int4, Bool, E),
     cast(Bool, Int4, E),
     cast(Bool, Text, A),
@@ -173,18 +215,31 @@ const CASTS: &[Cast] = &[
 /// The `oid` of the first row of `pg_cast`.
 pub(crate) const FIRST_CAST_OID: i64 = 10_000;
 
-/// The rows of `pg_cast`: source, target, the letter of the context and the
-/// letter of the method. Every cast in `CASTS` goes through a conversion
+/// A row of `pg_cast`.
+pub(crate) struct CastRow {
+    pub(crate) source: CastType,
+    pub(crate) target: CastType,
+    pub(crate) function: i64,
+    pub(crate) context: &'static str,
+    pub(crate) method: &'static str,
+}
+
+/// The rows of `pg_cast`. Every cast in `CASTS` goes through a conversion
 /// function.
-pub(crate) fn cast_rows() -> impl Iterator<Item = (CastType, CastType, &'static str, &'static str)>
-{
+pub(crate) fn cast_rows() -> impl Iterator<Item = CastRow> {
     CASTS.iter().map(|cast| {
         let context = match cast.context {
             CastContext::Implicit => "i",
             CastContext::Assignment => "a",
             CastContext::Explicit => "e",
         };
-        (cast.source, cast.target, context, "f")
+        CastRow {
+            source: cast.source,
+            target: cast.target,
+            function: cast.function,
+            context,
+            method: "f",
+        }
     })
 }
 
@@ -246,7 +301,13 @@ pub(crate) fn convert(
     if let (Value::Text(text), CastType::Text, Some(read)) =
         (value, source, type_input(target.oid()))
     {
-        return read(text.as_str());
+        return read(Some(connection), text.as_str());
+    }
+    if let (Bytea, Some(target)) = (source, target.integer_type()) {
+        return from_bytea(value, target);
+    }
+    if let (Some(source), Bytea) = (source.integer_type(), target) {
+        return to_bytea(value, source);
     }
     if target.is_integer() {
         return to_integer(value, source, target);
@@ -254,11 +315,8 @@ pub(crate) fn convert(
     if target.is_float() {
         return to_float(value, source, target);
     }
-    if target == Oid {
+    if matches!(target, Oid | RegClass | RegType) {
         return to_oid(value, source);
-    }
-    if target == RegClass {
-        return to_regclass(connection, value, source);
     }
     match target {
         Text => to_text(connection, value, source),
@@ -267,11 +325,18 @@ pub(crate) fn convert(
     }
 }
 
-fn to_regclass(connection: &Arc<Connection>, value: &Value, source: CastType) -> Result<Value> {
-    let Value::Text(text) = value else {
-        return to_oid(value, source);
-    };
-    regclass_oid_of_text(connection, text.as_str()).map(Value::from_i64)
+fn from_bytea(value: &Value, target: IntegerType) -> Result<Value> {
+    match value {
+        Value::Blob(bytes) => bytea_to_int(bytes, target).map(Value::from_i64),
+        other => Ok(other.clone()),
+    }
+}
+
+fn to_bytea(value: &Value, source: IntegerType) -> Result<Value> {
+    match value {
+        Value::Numeric(Numeric::Integer(number)) => int_to_bytea(*number, source),
+        other => Ok(other.clone()),
+    }
 }
 
 fn to_oid(value: &Value, source: CastType) -> Result<Value> {
@@ -288,7 +353,7 @@ fn to_integer(value: &Value, source: CastType, target: CastType) -> Result<Value
         (Value::Text(text), CastType::Numeric) => {
             float_to_i64(parse_numeric(text.as_str())?.round(), target)?
         }
-        (Value::Numeric(Numeric::Integer(n)), Oid | RegClass) if target == Int4 => {
+        (Value::Numeric(Numeric::Integer(n)), Oid | RegClass | RegType) if target == Int4 => {
             i64::from(*n as u32 as i32)
         }
         (Value::Numeric(Numeric::Integer(n)), _) => *n,
@@ -296,7 +361,7 @@ fn to_integer(value: &Value, source: CastType, target: CastType) -> Result<Value
         // when it looks like one. As text it is not an integer.
         (Value::Numeric(Numeric::Float(f)), CastType::Text) => {
             let read = type_input(target.oid()).expect("an integer type has an INPUT");
-            return read(&format!("{:?}", f64::from(*f)));
+            return read(None, &format!("{:?}", f64::from(*f)));
         }
         (Value::Numeric(Numeric::Float(f)), CastType::Numeric) => {
             float_to_i64(f64::from(*f).round(), target)?
@@ -437,11 +502,19 @@ fn to_text(connection: &Arc<Connection>, value: &Value, source: CastType) -> Res
             if *n == 0 { "false" } else { "true" }.to_string()
         }
         (Value::Numeric(Numeric::Integer(n)), CastType::RegClass) => regclass_text(connection, *n),
+        (Value::Numeric(Numeric::Integer(n)), CastType::RegType) => regtype_text(connection, *n),
         (Value::Numeric(Numeric::Integer(n)), _) => n.to_string(),
         // FIXME(pg-catalog): A numeric without a type modifier is REAL, which is read as float8, so `1.0::numeric::text` is `1` where PostgreSQL gives `1.0`. A registered numeric type that needs no modifier gives the value its own output function.
         // FIXME(pg-catalog): Core types a float4 expression REAL, which is read as float8, so no float4 value gets here and `1e6::float4::text` is `1000000` where PostgreSQL gives `1e+06`. A registered float4 type gives the value its own output function.
         (Value::Numeric(Numeric::Float(f)), CastType::Float4 | CastType::Float8) => {
             float8_text(f64::from(*f))
+        }
+        (Value::Blob(bytes), CastType::Bytea) => encode_bytea(bytes, false),
+        (Value::Blob(bytes), CastType::Int2Vector | CastType::OidVector) => {
+            match vector_text(bytes) {
+                Some(text) => text,
+                None => return Ok(value.clone()),
+            }
         }
         (Value::Text(_), CastType::TimestampTz) => {
             match value_text(value, TextType::TimestampTz, connection) {

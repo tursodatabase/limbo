@@ -13,7 +13,8 @@ use std::hash::{Hash, Hasher};
 use crate::numeric::decimal::{numeric_compare, numeric_compare_operands, numeric_hash};
 use crate::numeric::Numeric;
 use crate::types::AsValueRef;
-use crate::vdbe::array::{array_values_from_blob, parse_text_array, parse_text_array_of_texts};
+use crate::vdbe::array::{parse_text_array_of_texts_value, parse_text_array_value};
+use crate::vdbe::array_value::ArrayValue;
 use crate::{Value, ValueRef};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -25,10 +26,21 @@ pub enum TypeOrdering {
     /// Arrays whose elements are texts, such as `text[]`. An array in text
     /// form is read with texts for its elements, so `{1}` and `{1.0}` differ.
     TextArray,
+    /// Arrays whose type reads text itself, such as `int2vector`.
+    StoredArray,
+    /// Like [Self::StoredArray], but a shorter array is less than a longer one,
+    /// as for `oidvector`.
+    StoredVector,
 }
 
 impl TypeOrdering {
-    pub const ALL: [Self; 3] = [Self::Numeric, Self::Array, Self::TextArray];
+    pub const ALL: [Self; 5] = [
+        Self::Numeric,
+        Self::Array,
+        Self::TextArray,
+        Self::StoredArray,
+        Self::StoredVector,
+    ];
 
     /// The name EXPLAIN shows for the order.
     pub const fn name(self) -> &'static str {
@@ -36,16 +48,29 @@ impl TypeOrdering {
             Self::Numeric => "numeric",
             Self::Array => "array",
             Self::TextArray => "text_array",
+            Self::StoredArray => "stored_array",
+            Self::StoredVector => "stored_vector",
         }
+    }
+
+    /// Whether the order reads a text operand itself.
+    pub const fn reads_text_operands(self) -> bool {
+        !matches!(self, Self::StoredArray | Self::StoredVector)
     }
 
     pub fn compare(self, left: ValueRef, right: ValueRef) -> Ordering {
         match self {
             Self::Numeric => numeric_compare(left, right),
-            Self::Array => ArraySortKey::of(left, parse_text_array)
-                .cmp(&ArraySortKey::of(right, parse_text_array)),
-            Self::TextArray => ArraySortKey::of(left, parse_text_array_of_texts)
-                .cmp(&ArraySortKey::of(right, parse_text_array_of_texts)),
+            Self::Array => ArraySortKey::of(left, parse_text_array_value, false)
+                .cmp(&ArraySortKey::of(right, parse_text_array_value, false)),
+            Self::TextArray => ArraySortKey::of(left, parse_text_array_of_texts_value, false).cmp(
+                &ArraySortKey::of(right, parse_text_array_of_texts_value, false),
+            ),
+            Self::StoredArray => ArraySortKey::of(left, no_array, false)
+                .cmp(&ArraySortKey::of(right, no_array, false)),
+            Self::StoredVector => {
+                ArraySortKey::of(left, no_array, true).cmp(&ArraySortKey::of(right, no_array, true))
+            }
         }
     }
 
@@ -63,14 +88,22 @@ impl TypeOrdering {
     pub fn hash<H: Hasher>(self, value: ValueRef, state: &mut H) {
         match self {
             Self::Numeric => numeric_hash(value, state),
-            Self::Array => ArraySortKey::of(value, parse_text_array).hash(state),
-            Self::TextArray => ArraySortKey::of(value, parse_text_array_of_texts).hash(state),
+            Self::Array => ArraySortKey::of(value, parse_text_array_value, false).hash(state),
+            Self::TextArray => {
+                ArraySortKey::of(value, parse_text_array_of_texts_value, false).hash(state)
+            }
+            Self::StoredArray => ArraySortKey::of(value, no_array, false).hash(state),
+            Self::StoredVector => ArraySortKey::of(value, no_array, true).hash(state),
         }
     }
 }
 
-/// NULL first; then arrays, element by element and then shorter first; then
-/// any other value in SQLite's order.
+fn no_array(_: &str) -> Option<ArrayValue> {
+    None
+}
+
+/// NULL first; then arrays, element by element, then shorter first, then by
+/// lower bound; then any other value in SQLite's order.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum ArraySortKey<'a> {
     Null,
@@ -79,16 +112,21 @@ enum ArraySortKey<'a> {
 }
 
 impl<'a> ArraySortKey<'a> {
-    /// `parse_text` reads an array in text form.
-    fn of(value: ValueRef<'a>, parse_text: fn(&str) -> Option<Vec<Value>>) -> Self {
-        let elements = match value {
+    /// `parse_text` reads an array in text form, and `length_first` compares
+    /// the lengths of two arrays before their elements.
+    fn of(
+        value: ValueRef<'a>,
+        parse_text: fn(&str) -> Option<ArrayValue>,
+        length_first: bool,
+    ) -> Self {
+        let array = match value {
             ValueRef::Null => return Self::Null,
-            ValueRef::Blob(blob) => array_values_from_blob(blob).ok(),
+            ValueRef::Blob(blob) => ArrayValue::decode(blob).ok(),
             ValueRef::Text(text) => parse_text(text.as_str()),
             ValueRef::Numeric(_) => None,
         };
-        match elements {
-            Some(elements) => Self::Elements(ArrayElements(elements)),
+        match array {
+            Some(array) => Self::Elements(ArrayElements(array, length_first)),
             None => Self::Other(value),
         }
     }
@@ -98,10 +136,11 @@ impl Hash for ArraySortKey<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         match self {
             Self::Null => 0u8.hash(state),
-            Self::Elements(elements) => {
+            Self::Elements(array) => {
                 1u8.hash(state);
-                elements.0.len().hash(state);
-                for element in &elements.0 {
+                array.0.elements.len().hash(state);
+                array.0.lower_bound.hash(state);
+                for element in &array.0.elements {
                     hash_sqlite_value(element.as_value_ref(), state);
                 }
             }
@@ -113,10 +152,11 @@ impl Hash for ArraySortKey<'_> {
     }
 }
 
-/// Array elements compared element by element, as PostgreSQL's `array_cmp`
-/// does: a NULL element is greater than any other element and equal to
-/// another NULL. Other elements compare in SQLite's order.
-struct ArrayElements(Vec<Value>);
+/// Arrays compared as PostgreSQL's `array_cmp` does: element by element, then
+/// by length, then by lower bound. A NULL element is greater than any other
+/// element and equal to another NULL. Other elements compare in SQLite's
+/// order.
+struct ArrayElements(ArrayValue, bool);
 
 impl PartialEq for ArrayElements {
     fn eq(&self, other: &Self) -> bool {
@@ -134,10 +174,20 @@ impl PartialOrd for ArrayElements {
 
 impl Ord for ArrayElements {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.0
-            .iter()
-            .map(null_last_key)
-            .cmp(other.0.iter().map(null_last_key))
+        let by_length = if self.1 {
+            self.0.elements.len().cmp(&other.0.elements.len())
+        } else {
+            Ordering::Equal
+        };
+        by_length
+            .then_with(|| {
+                self.0
+                    .elements
+                    .iter()
+                    .map(null_last_key)
+                    .cmp(other.0.elements.iter().map(null_last_key))
+            })
+            .then(self.0.lower_bound.cmp(&other.0.lower_bound))
     }
 }
 
@@ -158,9 +208,7 @@ fn hash_sqlite_value<H: Hasher>(value: ValueRef, state: &mut H) {
                 Numeric::Integer(i) => i as f64,
                 Numeric::Float(f) => f64::from(f),
             };
-            // -0.0 equals 0.0 but has other bits.
-            let real = if real == 0.0 { 0.0 } else { real };
-            real.to_bits().hash(state);
+            crate::Double::new(real).canonical_bits().hash(state);
         }
         ValueRef::Text(text) => {
             2u8.hash(state);
@@ -231,6 +279,60 @@ mod tests {
                 &[Value::from_blob(crate::alloc::vec![0xff, 0xff])],
             ],
         );
+    }
+
+    fn array_with_bound(lower_bound: i32, elements: &[i64]) -> Value {
+        ArrayValue {
+            lower_bound,
+            elements: elements.iter().map(|element| int(*element)).collect(),
+        }
+        .encode()
+        .unwrap()
+    }
+
+    #[test]
+    fn array_order_compares_the_lower_bound_after_the_elements() {
+        assert_order(
+            TypeOrdering::Array,
+            &[
+                &[array_with_bound(0, &[1, 2])],
+                &[array_with_bound(1, &[1, 2]), Value::from_text("{1, 2}")],
+                &[array_with_bound(5, &[1, 2])],
+                &[array_with_bound(0, &[1, 2, 3])],
+            ],
+        );
+    }
+
+    #[test]
+    fn stored_array_order_does_not_read_text() {
+        assert_order(
+            TypeOrdering::StoredArray,
+            &[
+                &[Value::Null],
+                &[array_with_bound(0, &[-1])],
+                &[array_with_bound(0, &[1, 2])],
+                &[array_with_bound(0, &[3])],
+                &[array_with_bound(0, &[300])],
+                &[Value::from_text("1 2")],
+            ],
+        );
+        assert!(!TypeOrdering::StoredArray.reads_text_operands());
+    }
+
+    #[test]
+    fn stored_vector_order_compares_the_length_first() {
+        assert_order(
+            TypeOrdering::StoredVector,
+            &[
+                &[Value::Null],
+                &[array_with_bound(0, &[300])],
+                &[array_with_bound(0, &[1, 2])],
+                &[array_with_bound(0, &[1, 3])],
+                &[array_with_bound(0, &[1, 1, 1])],
+                &[Value::from_text("1 2")],
+            ],
+        );
+        assert!(!TypeOrdering::StoredVector.reads_text_operands());
     }
 
     #[test]

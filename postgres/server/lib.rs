@@ -745,8 +745,8 @@ enum BinaryEncoding {
     Int8,
     Float8,
     Bytea,
-    /// Four bytes, the oid as an unsigned number.
-    Regclass,
+    /// Four bytes, the oid as an unsigned number: regclass and regtype.
+    OidAlias,
 }
 
 impl BinaryEncoding {
@@ -760,7 +760,7 @@ impl BinaryEncoding {
             Type::INT8 => Some(Self::Int8),
             Type::FLOAT8 => Some(Self::Float8),
             Type::BYTEA => Some(Self::Bytea),
-            Type::REGCLASS => Some(Self::Regclass),
+            Type::REGCLASS | Type::REGTYPE => Some(Self::OidAlias),
             _ => None,
         }
     }
@@ -977,6 +977,7 @@ fn bind_portal_parameters(
         portal.parameter_len(),
         "parameter",
     )?;
+    let connection = stmt.connection().clone();
     for (i, (bytes, binary)) in portal.parameters.iter().zip(binary).enumerate() {
         let declared = portal.statement.parameter_types.get(i);
         let value = match bytes {
@@ -984,9 +985,9 @@ fn bind_portal_parameters(
             Some(bytes) => {
                 let pg_type = declared.and_then(|t| t.as_ref()).unwrap_or(&Type::UNKNOWN);
                 if binary {
-                    binary_parameter_value(bytes, pg_type, i + 1)?
+                    binary_parameter_value(bytes, pg_type, i + 1, &connection)?
                 } else {
-                    pg_bytes_to_value(bytes, pg_type)?
+                    pg_bytes_to_value(bytes, pg_type, Some(&connection))?
                 }
             }
         };
@@ -1010,17 +1011,24 @@ fn bind_portal_parameters(
 /// format. A parameter whose type Parse left out or left unspecified (OID 0)
 /// has type `unknown` and is refused: PostgreSQL works out its type from the
 /// query, and tursopg cannot.
-fn binary_parameter_value(bytes: &[u8], pg_type: &Type, n: usize) -> PgWireResult<Value> {
+fn binary_parameter_value(
+    bytes: &[u8],
+    pg_type: &Type,
+    n: usize,
+    connection: &Arc<turso_core::Connection>,
+) -> PgWireResult<Value> {
     match BinaryEncoding::of(pg_type) {
-        Some(BinaryEncoding::Text) => pg_bytes_to_value(bytes, pg_type),
-        Some(BinaryEncoding::Bytea) => Ok(Value::from_blob(bytes.to_vec())),
+        Some(BinaryEncoding::Text) => pg_bytes_to_value(bytes, pg_type, Some(connection)),
+        // A failed allocation of the copy is an out-of-memory error.
+        Some(BinaryEncoding::Bytea) => Value::from_slice(bytes)
+            .map_err(|error| pg_error(turso_core::LimboError::from(error).into())),
         Some(
             BinaryEncoding::Bool
             | BinaryEncoding::Int2
             | BinaryEncoding::Int4
             | BinaryEncoding::Int8
             | BinaryEncoding::Float8
-            | BinaryEncoding::Regclass,
+            | BinaryEncoding::OidAlias,
         )
         | None => Err(binary_not_supported(&format!("parameter ${n}"), pg_type)),
     }
@@ -1029,7 +1037,11 @@ fn binary_parameter_value(bytes: &[u8], pg_type: &Type, n: usize) -> PgWireResul
 /// FIXME(pg-catalog): This hand-codes the input function (typinput in pg_type) of each declared parameter type, and differs from it: it reads numeric as a float. A call to the typinput function of the declared type replaces this.
 /// Convert raw parameter bytes to a turso Value based on the PostgreSQL type.
 /// Assumes text format encoding (UTF-8 string representations).
-fn pg_bytes_to_value(bytes: &[u8], pg_type: &Type) -> PgWireResult<Value> {
+fn pg_bytes_to_value(
+    bytes: &[u8],
+    pg_type: &Type,
+    connection: Option<&Arc<turso_core::Connection>>,
+) -> PgWireResult<Value> {
     let text = std::str::from_utf8(bytes).map_err(|e| {
         PgWireError::UserError(Box::new(error_info(&format!(
             "invalid UTF-8 in parameter: {e}"
@@ -1037,7 +1049,7 @@ fn pg_bytes_to_value(bytes: &[u8], pg_type: &Type) -> PgWireResult<Value> {
     })?;
 
     if let Some(read) = type_input(i64::from(pg_type.oid())) {
-        return read(text).map_err(|error| pg_error(error.into()));
+        return read(connection, text).map_err(|error| pg_error(error.into()));
     }
 
     match *pg_type {
@@ -1048,20 +1060,6 @@ fn pg_bytes_to_value(bytes: &[u8], pg_type: &Type) -> PgWireResult<Value> {
                 ))))
             })?;
             Ok(Value::from_f64(f))
-        }
-        Type::BYTEA => {
-            // PostgreSQL text format for bytea uses \x hex encoding
-            if let Some(hex_str) = text.strip_prefix("\\x") {
-                let data = decode_hex(hex_str).map_err(|e| {
-                    PgWireError::UserError(Box::new(error_info(&format!(
-                        "invalid bytea hex parameter: {e}"
-                    ))))
-                })?;
-                Ok(Value::from_blob(data))
-            } else {
-                // Raw bytes as-is
-                Ok(Value::from_blob(bytes.to_vec()))
-            }
         }
         // FIXME(pg-catalog): PostgreSQL resolves an unknown-type parameter from its context, as an operand of an operator or a function or as a target column. A typed expression tree replaces this guess.
         // UNKNOWN: try to infer type from text content (numeric-looking values
@@ -1081,32 +1079,6 @@ fn pg_bytes_to_value(bytes: &[u8], pg_type: &Type) -> PgWireResult<Value> {
         }
         // TEXT, VARCHAR, and all other types → text
         _ => Ok(Value::from_text(text.to_owned())),
-    }
-}
-
-/// Decode a hex string into bytes.
-fn decode_hex(hex: &str) -> Result<Vec<u8>, String> {
-    if hex.len() % 2 != 0 {
-        return Err("odd-length hex string".to_owned());
-    }
-    hex.as_bytes()
-        .chunks_exact(2)
-        .enumerate()
-        .map(|(pair_index, pair)| {
-            let position = 2 * pair_index;
-            let high = decode_hex_digit(pair[0], position)?;
-            let low = decode_hex_digit(pair[1], position + 1)?;
-            Ok((high << 4) | low)
-        })
-        .collect()
-}
-
-fn decode_hex_digit(byte: u8, position: usize) -> Result<u8, String> {
-    match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'f' => Ok(byte - b'a' + 10),
-        b'A'..=b'F' => Ok(byte - b'A' + 10),
-        _ => Err(format!("invalid hex at position {position}")),
     }
 }
 
@@ -1155,7 +1127,7 @@ fn encode_binary(
     connection: &Arc<turso_core::Connection>,
 ) -> turso_core::Result<()> {
     use turso_core::Numeric::{Float, Integer};
-    use BinaryEncoding::{Bool, Bytea, Float8, Int2, Int4, Int8, Regclass, Text};
+    use BinaryEncoding::{Bool, Bytea, Float8, Int2, Int4, Int8, OidAlias, Text};
     let encoding = BinaryEncoding::of(pg_type)
         .expect("build_field_info refuses binary format for a type without a binary encoding");
     let written = match (encoding, val) {
@@ -1174,7 +1146,7 @@ fn encode_binary(
         (Float8, Value::Numeric(Integer(i))) => encoder.encode_field(&(*i as f64)),
         (Float8, Value::Numeric(Float(f))) => encoder.encode_field(&f64::from(*f)),
         (Bytea, Value::Blob(b)) => encoder.encode_field(&b.as_slice()),
-        (Regclass, Value::Numeric(Integer(i))) => match u32::try_from(*i) {
+        (OidAlias, Value::Numeric(Integer(i))) => match u32::try_from(*i) {
             Ok(oid) => encoder.encode_field_with_type_and_format(
                 &oid,
                 &Type::OID,
@@ -1183,10 +1155,10 @@ fn encode_binary(
             ),
             Err(_) => return Err(binary_value_not_supported(pg_type)),
         },
-        (Bool | Int2 | Int4 | Int8 | Regclass, Value::Numeric(Float(_)))
+        (Bool | Int2 | Int4 | Int8 | OidAlias, Value::Numeric(Float(_)))
         | (Bytea, Value::Numeric(_))
-        | (Bool | Int2 | Int4 | Int8 | Float8 | Bytea | Regclass, Value::Text(_))
-        | (Bool | Int2 | Int4 | Int8 | Float8 | Regclass, Value::Blob(_)) => {
+        | (Bool | Int2 | Int4 | Int8 | Float8 | Bytea | OidAlias, Value::Text(_))
+        | (Bool | Int2 | Int4 | Int8 | Float8 | OidAlias, Value::Blob(_)) => {
             return Err(binary_value_not_supported(pg_type))
         }
     };
@@ -1214,6 +1186,9 @@ fn sqlite_type_to_pg_type(type_str: &str) -> Type {
         "BLOB" | "BYTEA" => Type::BYTEA,
         "BOOLEAN" | "BOOL" => Type::BOOL,
         "REGCLASS" => Type::REGCLASS,
+        "REGTYPE" => Type::REGTYPE,
+        "INT2VECTOR" => Type::INT2_VECTOR,
+        "OIDVECTOR" => Type::OID_VECTOR,
         "UUID" => Type::UUID,
         "JSON" => Type::JSON,
         "JSONB" => Type::JSONB,
@@ -1323,7 +1298,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use turso_pg_parser::sqlstate::SQLSTATE_INVALID_TEXT_REPRESENTATION;
+    use turso_pg_parser::sqlstate::{
+        SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_INVALID_TEXT_REPRESENTATION,
+    };
 
     use turso_pg_client::{BackendEvent, ConnParams, PgConn};
 
@@ -1394,7 +1371,7 @@ mod tests {
             let mut stmt = conn
                 .prepare(r#"UPDATE "A""B;C" SET data = $1 WHERE id = $2"#)
                 .unwrap();
-            stmt.bind_at(NonZero::new(1).unwrap(), Value::from_blob(bytes))
+            stmt.bind_at(NonZero::new(1).unwrap(), Value::from_slice(&bytes).unwrap())
                 .unwrap();
             stmt.bind_at(NonZero::new(2).unwrap(), Value::from_i64(id))
                 .unwrap();
@@ -1699,6 +1676,12 @@ mod tests {
                 b"\0\0\0\x04\0\0\x04\xeb",
                 b"\0\0\0\x08pg_class",
             ),
+            (
+                "SELECT 'int4'::regtype",
+                Type::REGTYPE,
+                b"\0\0\0\x04\0\0\0\x17",
+                b"\0\0\0\x07integer",
+            ),
             // The column's type, not the stored value, picks the encoding.
             (
                 "SELECT count(*) FROM t",
@@ -1785,7 +1768,7 @@ mod tests {
             (
                 vec![Some(Type::BYTEA)],
                 b"\\x41",
-                Some(Value::from_blob(b"\\x41".to_vec())),
+                Some(Value::from_slice(b"\\x41").unwrap()),
             ),
             (vec![Some(Type::INT8)], b"\0\0\0\0\0\0\0\x2a", None),
             (vec![Some(Type::TIMESTAMPTZ)], b"\0\0\0\0\0\0\0\0", None),
@@ -2349,13 +2332,13 @@ mod tests {
 
     #[test]
     fn test_pg_bytes_to_value_integer() {
-        let val = pg_bytes_to_value(b"42", &Type::INT4).unwrap();
+        let val = pg_bytes_to_value(b"42", &Type::INT4, None).unwrap();
         assert_eq!(val, Value::from_i64(42));
 
-        let val = pg_bytes_to_value(b"-100", &Type::INT8).unwrap();
+        let val = pg_bytes_to_value(b"-100", &Type::INT8, None).unwrap();
         assert_eq!(val, Value::from_i64(-100));
 
-        let val = pg_bytes_to_value(b"0", &Type::INT2).unwrap();
+        let val = pg_bytes_to_value(b"0", &Type::INT2, None).unwrap();
         assert_eq!(val, Value::from_i64(0));
     }
 
@@ -2363,7 +2346,7 @@ mod tests {
     fn test_pg_bytes_to_value_integer_reads_text_as_postgres_does() {
         for (text, expected) in [(" 42 ", 42), ("+7", 7), ("0x1F", 31), ("1_000", 1000)] {
             for pg_type in [Type::INT2, Type::INT4, Type::INT8] {
-                let val = pg_bytes_to_value(text.as_bytes(), &pg_type).unwrap();
+                let val = pg_bytes_to_value(text.as_bytes(), &pg_type, None).unwrap();
                 assert_eq!(val, Value::from_i64(expected), "{text:?} as {pg_type}");
             }
         }
@@ -2376,7 +2359,7 @@ mod tests {
             ("-2147483649", Type::INT4),
             ("9223372036854775808", Type::INT8),
         ] {
-            let Err(error) = pg_bytes_to_value(text.as_bytes(), &pg_type) else {
+            let Err(error) = pg_bytes_to_value(text.as_bytes(), &pg_type, None) else {
                 panic!("{text:?} as {pg_type}: no error");
             };
             assert_eq!(sqlstate(error), "22003", "{text:?} as {pg_type}");
@@ -2385,28 +2368,28 @@ mod tests {
 
     #[test]
     fn test_pg_bytes_to_value_float() {
-        let val = pg_bytes_to_value(b"3.25", &Type::FLOAT8).unwrap();
+        let val = pg_bytes_to_value(b"3.25", &Type::FLOAT8, None).unwrap();
         assert_eq!(val, Value::from_f64(3.25));
 
-        let val = pg_bytes_to_value(b"-0.5", &Type::FLOAT4).unwrap();
+        let val = pg_bytes_to_value(b"-0.5", &Type::FLOAT4, None).unwrap();
         assert_eq!(val, Value::from_f64(-0.5));
 
-        let val = pg_bytes_to_value(b"1.23", &Type::NUMERIC).unwrap();
+        let val = pg_bytes_to_value(b"1.23", &Type::NUMERIC, None).unwrap();
         assert_eq!(val, Value::from_f64(1.23));
     }
 
     #[test]
     fn test_pg_bytes_to_value_bool() {
-        let val = pg_bytes_to_value(b"t", &Type::BOOL).unwrap();
+        let val = pg_bytes_to_value(b"t", &Type::BOOL, None).unwrap();
         assert_eq!(val, Value::from_i64(1));
 
-        let val = pg_bytes_to_value(b"f", &Type::BOOL).unwrap();
+        let val = pg_bytes_to_value(b"f", &Type::BOOL, None).unwrap();
         assert_eq!(val, Value::from_i64(0));
 
-        let val = pg_bytes_to_value(b"true", &Type::BOOL).unwrap();
+        let val = pg_bytes_to_value(b"true", &Type::BOOL, None).unwrap();
         assert_eq!(val, Value::from_i64(1));
 
-        let val = pg_bytes_to_value(b"false", &Type::BOOL).unwrap();
+        let val = pg_bytes_to_value(b"false", &Type::BOOL, None).unwrap();
         assert_eq!(val, Value::from_i64(0));
     }
 
@@ -2415,64 +2398,76 @@ mod tests {
     #[test]
     fn test_pg_bytes_to_value_bool_reads_text_as_postgres_does() {
         for text in ["y", "True", " t", "tr", "YES", "on", "1"] {
-            let val = pg_bytes_to_value(text.as_bytes(), &Type::BOOL).unwrap();
+            let val = pg_bytes_to_value(text.as_bytes(), &Type::BOOL, None).unwrap();
             assert_eq!(val, Value::from_i64(1), "{text:?}");
         }
         for text in ["n", "False", "f ", "fals", "NO", "of", "off", "0"] {
-            let val = pg_bytes_to_value(text.as_bytes(), &Type::BOOL).unwrap();
+            let val = pg_bytes_to_value(text.as_bytes(), &Type::BOOL, None).unwrap();
             assert_eq!(val, Value::from_i64(0), "{text:?}");
         }
     }
 
     #[test]
     fn test_pg_bytes_to_value_text() {
-        let val = pg_bytes_to_value(b"hello world", &Type::TEXT).unwrap();
+        let val = pg_bytes_to_value(b"hello world", &Type::TEXT, None).unwrap();
         assert_eq!(val, Value::from_text("hello world".to_owned()));
 
-        let val = pg_bytes_to_value(b"Alice", &Type::VARCHAR).unwrap();
+        let val = pg_bytes_to_value(b"Alice", &Type::VARCHAR, None).unwrap();
         assert_eq!(val, Value::from_text("Alice".to_owned()));
     }
 
     #[test]
     fn test_pg_bytes_to_value_bytea() {
-        let val = pg_bytes_to_value(b"\\xDEADBEEF", &Type::BYTEA).unwrap();
-        assert_eq!(val, Value::from_blob(vec![0xDE, 0xAD, 0xBE, 0xEF]));
+        let val = pg_bytes_to_value(b"\\xDEADBEEF", &Type::BYTEA, None).unwrap();
+        assert_eq!(val, Value::from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]).unwrap());
     }
 
     #[test]
-    fn test_pg_bytes_to_value_bytea_rejects_multi_byte_character() {
-        let result = pg_bytes_to_value("\\x\u{20ac}a".as_bytes(), &Type::BYTEA);
-        assert!(matches!(
-            result,
-            Err(PgWireError::UserError(info))
-                if info.message == "invalid bytea hex parameter: invalid hex at position 0"
-        ));
+    fn test_pg_bytes_to_value_bytea_reads_the_escape_format() {
+        let val = pg_bytes_to_value(b"a\\101\\\\", &Type::BYTEA, None).unwrap();
+        assert_eq!(val, Value::from_slice(b"aA\\").unwrap());
+    }
+
+    #[test]
+    fn test_pg_bytes_to_value_bytea_rejects_bad_hex() {
+        for text in ["\\xabc", "\\xzz", "\\x\u{20ac}a"] {
+            let Err(error) = pg_bytes_to_value(text.as_bytes(), &Type::BYTEA, None) else {
+                panic!("{text:?}: no error");
+            };
+            assert_eq!(
+                sqlstate(error),
+                SQLSTATE_INVALID_PARAMETER_VALUE,
+                "{text:?}"
+            );
+        }
     }
 
     #[test]
     fn test_pg_bytes_to_value_unknown_type_as_text() {
         // Unknown types should be treated as text
-        let val = pg_bytes_to_value(b"some-macaddr-value", &Type::MACADDR).unwrap();
+        let val = pg_bytes_to_value(b"some-macaddr-value", &Type::MACADDR, None).unwrap();
         assert_eq!(val, Value::from_text("some-macaddr-value".to_owned()));
     }
 
     #[test]
     fn test_pg_bytes_to_value_uuid_is_read_by_its_input() {
-        let stored = pg_bytes_to_value(b"{A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11}", &Type::UUID);
-        let canonical = pg_bytes_to_value(b"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", &Type::UUID);
+        let stored =
+            pg_bytes_to_value(b"{A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11}", &Type::UUID, None);
+        let canonical =
+            pg_bytes_to_value(b"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", &Type::UUID, None);
         assert_eq!(stored.unwrap(), canonical.unwrap());
         for text in [
             "urn:uuid:a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
             " a0eebc999c0b4ef8bb6d6bb9bd380a11",
         ] {
-            assert!(pg_bytes_to_value(text.as_bytes(), &Type::UUID).is_err());
+            assert!(pg_bytes_to_value(text.as_bytes(), &Type::UUID, None).is_err());
         }
     }
 
     #[test]
     fn test_pg_bytes_to_value_integer_parse_error() {
         for text in ["not_a_number", "1.5", "1e2", ""] {
-            let Err(error) = pg_bytes_to_value(text.as_bytes(), &Type::INT4) else {
+            let Err(error) = pg_bytes_to_value(text.as_bytes(), &Type::INT4, None) else {
                 panic!("{text:?}: no error");
             };
             assert_eq!(
@@ -2485,14 +2480,14 @@ mod tests {
 
     #[test]
     fn test_pg_bytes_to_value_float_parse_error() {
-        let result = pg_bytes_to_value(b"not_a_float", &Type::FLOAT8);
+        let result = pg_bytes_to_value(b"not_a_float", &Type::FLOAT8, None);
         assert!(result.is_err());
     }
 
     #[test]
     fn test_pg_bytes_to_value_bool_invalid() {
         for text in ["maybe", "o", "truex", ""] {
-            let Err(error) = pg_bytes_to_value(text.as_bytes(), &Type::BOOL) else {
+            let Err(error) = pg_bytes_to_value(text.as_bytes(), &Type::BOOL, None) else {
                 panic!("{text:?}: no error");
             };
             assert_eq!(
@@ -2501,37 +2496,6 @@ mod tests {
                 "{text:?}"
             );
         }
-    }
-
-    #[test]
-    fn test_decode_hex() {
-        assert_eq!(
-            decode_hex("DEADBEEF").unwrap(),
-            vec![0xDE, 0xAD, 0xBE, 0xEF]
-        );
-        assert_eq!(decode_hex("00ff").unwrap(), vec![0x00, 0xFF]);
-        assert_eq!(decode_hex("0aff").unwrap(), vec![0x0A, 0xFF]);
-        assert_eq!(
-            decode_hex("0123456789abcdefABCDEF").unwrap(),
-            vec![0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0xAB, 0xCD, 0xEF]
-        );
-        assert_eq!(decode_hex("").unwrap(), Vec::<u8>::new());
-        assert!(decode_hex("0").is_err()); // odd length
-        assert!(decode_hex("GG").is_err()); // invalid hex
-        assert!(decode_hex("zz").is_err());
-        assert!(decode_hex("+f").is_err());
-    }
-
-    #[test]
-    fn test_decode_hex_rejects_multi_byte_character() {
-        assert_eq!(
-            decode_hex("\u{20ac}a"),
-            Err("invalid hex at position 0".to_owned())
-        );
-        assert_eq!(
-            decode_hex("a\u{20ac}"),
-            Err("invalid hex at position 1".to_owned())
-        );
     }
 
     #[test]
@@ -2560,14 +2524,14 @@ mod tests {
     #[test]
     fn test_unknown_type_inference() {
         // UNKNOWN type should infer integers from numeric-looking strings
-        let val = pg_bytes_to_value(b"42", &Type::UNKNOWN).unwrap();
+        let val = pg_bytes_to_value(b"42", &Type::UNKNOWN, None).unwrap();
         assert!(matches!(
             val,
             Value::Numeric(turso_core::Numeric::Integer(42))
         ));
 
         // UNKNOWN type should infer floats
-        let val = pg_bytes_to_value(b"3.14", &Type::UNKNOWN).unwrap();
+        let val = pg_bytes_to_value(b"3.14", &Type::UNKNOWN, None).unwrap();
         if let Value::Numeric(turso_core::Numeric::Float(f)) = val {
             #[allow(clippy::approx_constant)]
             let expected = 3.14;
@@ -2577,7 +2541,7 @@ mod tests {
         }
 
         // UNKNOWN type should keep text for non-numeric strings
-        let val = pg_bytes_to_value(b"hello", &Type::UNKNOWN).unwrap();
+        let val = pg_bytes_to_value(b"hello", &Type::UNKNOWN, None).unwrap();
         assert!(matches!(val, Value::Text(_)));
     }
 

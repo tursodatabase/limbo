@@ -321,6 +321,12 @@ pub trait Dialect: Send + Sync + 'static {
         false
     }
 
+    /// Whether a column of a virtual table that declares a registered type
+    /// holds values of that type, as the columns of PostgreSQL's catalogs do.
+    fn virtual_columns_have_declared_types(&self) -> bool {
+        false
+    }
+
     /// Whether a comparison of a `timestamp` with a `timestamptz` is allowed.
     ///
     /// FIXME(pg-catalog): HACK. This stands in for pg_operator's comparison
@@ -587,6 +593,16 @@ pub trait Dialect: Send + Sync + 'static {
         false
     }
 
+    /// Whether a REAL can be NaN.
+    ///
+    /// SQLite cannot: a result that is not a number is NULL, and the bits of a
+    /// NaN in a database file are read as NULL. So the SQLite dialect never
+    /// writes a NaN to a record, and reads one from a record as NULL.
+    /// PostgreSQL's float4 and float8 have NaN as a value.
+    fn nan_is_a_value(&self) -> bool {
+        false
+    }
+
     /// Whether `ALTER TABLE ADD COLUMN` with a non-constant default works on
     /// a table that has rows.
     ///
@@ -677,7 +693,8 @@ pub trait Dialect: Send + Sync + 'static {
 
     /// Chooses the operator `op` for operands of the given types: one type
     /// for a prefix operator, two for the others. `op` is an arithmetic, bit
-    /// or comparison operator. An error refuses the operator. `operands` gives
+    /// or comparison operator, `||`, `~~` (LIKE) or `@>`. An error refuses the
+    /// operator. `operands` gives
     /// the types, and is only called by a dialect that needs them.
     fn choose_operator(
         &self,
@@ -685,6 +702,17 @@ pub trait Dialect: Send + Sync + 'static {
         _operands: &dyn Fn() -> Vec<OperandType>,
     ) -> Result<OperatorChoice> {
         Ok(OperatorChoice::LeftToTheEngine)
+    }
+
+    /// Called when a string literal that nothing read is compared with a value
+    /// of a registered type that is stored as a blob and converts no operand.
+    /// The engine compares the literal as written, which is text, and a blob
+    /// is never equal to text, so the comparison is false for every row. A
+    /// dialect may refuse it. A string literal in a statement is read by
+    /// [Dialect::choose_operator] before this, so this is reached only for an
+    /// expression that is compiled without that step.
+    fn check_string_literal_comparison(&self, _type_name: &str) -> Result<()> {
+        Ok(())
     }
 
     /// Chooses the `=` of `x IN (a, b, ...)` for the values that read no
