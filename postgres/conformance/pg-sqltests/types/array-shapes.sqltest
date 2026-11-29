@@ -135,3 +135,104 @@ test array-dims-of-an-empty-array-and-of-null-is-null {
 expect {
     t|t
 }
+
+# The test files read two braces in a row as a macro, so the texts below write
+# braces as < and >, and replace() turns them into braces.
+
+test two-dimensional-array-text {
+    SELECT array_dims(replace(replace('<<1,2>,<3,4>>', '<', '{'), '>', '}')::int[][]),
+           (replace(replace('<<1,2>,<3,4>>', '<', '{'), '>', '}')::int[][])[2][1],
+           cardinality(replace(replace('<<1,2>,<3,4>>', '<', '{'), '>', '}')::int[][]);
+}
+expect {
+    [1:2][1:2]|3|4
+}
+
+test three-dimensional-array-text {
+    SELECT array_dims(replace(replace('<<<1,2>,<3,4>>,<<5,6>,<7,8>>>', '<', '{'), '>', '}')::int[][][]);
+}
+expect {
+    [1:2][1:2][1:2]
+}
+
+test text-array-of-two-dimensions-with-quotes-and-nulls {
+    SELECT (replace(replace('<<a,"b,c">,<d,NULL>>', '<', '{'), '>', '}')::text[][])[1][2],
+           (replace(replace('<<a,"b,c">,<d,NULL>>', '<', '{'), '>', '}')::text[][])[2][2] IS NULL;
+}
+expect {
+    b,c|t
+}
+
+test lower-bounds-of-a-two-dimensional-array-text {
+    SELECT array_dims(replace(replace('[0:1][5:6]=<<1,2>,<3,4>>', '<', '{'), '>', '}')::int[][]);
+}
+expect {
+    [0:1][5:6]
+}
+
+test two-dimensional-array-text-in-a-column {
+    CREATE TABLE m (id int, a int[][]);
+    INSERT INTO m VALUES (1, replace(replace('<<1,2>,<3,4>>', '<', '{'), '>', '}')::int[][]);
+    SELECT a[1][2], a[2][1], array_dims(a) FROM m;
+}
+expect {
+    2|3|[1:2][1:2]
+}
+
+test empty-inner-arrays-make-an-empty-array {
+    SELECT array_dims(replace(replace('<<>,<>>', '<', '{'), '>', '}')::int[][]) IS NULL,
+           cardinality(replace(replace('<<>,<>>', '<', '{'), '>', '}')::int[][]);
+}
+expect {
+    t|0
+}
+
+# The patterns below write a brace as [{] or [}], because the test files read
+# two braces in a row as a macro.
+
+test two-dimensional-array-output {
+    SELECT ARRAY[ARRAY[1,2], ARRAY[3,4]];
+}
+expect pattern {
+    ^[{][{]1,2[}],[{]3,4[}][}]$
+}
+
+test two-dimensional-text-array-output-with-quotes-and-nulls {
+    SELECT ARRAY[ARRAY['a','b c'], ARRAY[NULL,'d']];
+}
+expect pattern {
+    ^[{][{]a,"b c"[}],[{]NULL,d[}][}]$
+}
+
+test three-dimensional-array-output {
+    SELECT ARRAY[ARRAY[ARRAY[1,2], ARRAY[3,4]], ARRAY[ARRAY[5,6], ARRAY[7,8]]];
+}
+expect pattern {
+    ^[{][{][{]1,2[}],[{]3,4[}][}],[{][{]5,6[}],[{]7,8[}][}][}]$
+}
+
+test two-dimensional-array-column-output {
+    CREATE TABLE m (id int, a int[][]);
+    INSERT INTO m VALUES (1, ARRAY[ARRAY[1,2], ARRAY[3,4]]);
+    SELECT a FROM m;
+}
+expect pattern {
+    ^[{][{]1,2[}],[{]3,4[}][}]$
+}
+
+test two-dimensional-array-output-with-lower-bounds {
+    SELECT replace(replace('[0:1][5:6]=<<1,2>,<3,4>>', '<', '{'), '>', '}')::int[][];
+}
+expect pattern {
+    ^\[0:1\]\[5:6\]=[{][{]1,2[}],[{]3,4[}][}]$
+}
+
+test an-array-of-arrays-read-through-a-subquery {
+    CREATE TABLE q (id int, a int[][]);
+    INSERT INTO q VALUES (1, ARRAY[ARRAY[1,2], ARRAY[3,4]]);
+    SELECT array_length(x, 1), array_length(x, 2), cardinality(x), array_dims(x)
+    FROM (SELECT a AS x FROM q) s;
+}
+expect {
+    2|2|4|[1:2][1:2]
+}

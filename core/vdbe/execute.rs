@@ -149,8 +149,8 @@ impl OpenedBTree {
 use super::{
     array::{
         compute_array_length, compute_array_lower_bound, exec_array_append, exec_array_cat,
-        exec_array_prepend, exec_array_slice, make_array_from_registers, parse_text_array_value,
-        serialize_array_from_blob,
+        exec_array_prepend, exec_array_slice, make_array_from_registers,
+        parse_text_array_value_of_dimensions, serialize_array_from_blob,
     },
     array_value::{
         encode_array, is_framed, position_of, ArrayValue, ArrayView, DEFAULT_LOWER_BOUND,
@@ -2855,7 +2855,7 @@ pub fn op_array_encode(
     // Extract elements from either blob (MakeArray) or text (JSON literal)
     let raw_array = match val {
         Value::Blob(b) => ArrayValue::decode(b).ok(),
-        Value::Text(text) => parse_text_array_value(text.as_str()),
+        Value::Text(text) => parse_text_array_value_of_dimensions(text.as_str(), *dimensions),
         _ => None,
     };
     let Some(raw_array) = raw_array else {

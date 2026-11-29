@@ -2023,20 +2023,21 @@ expect error {
     cannot store non-array value in INTEGER column m.a
 }
 
-# Text input has no nested arrays, so '{ {abc} }' is an array of the text
-# '{abc}'. (The spaces keep the sqltest parser from reading the braces.)
-test array-2d-refuses-nested-text-input {
+# The text of an array of two dimensions has one pair of braces for each
+# dimension. (The spaces keep the sqltest parser from reading the braces.)
+test array-2d-text-input-checks-the-elements {
     CREATE TABLE m(a INTEGER[][]) STRICT;
     INSERT INTO m VALUES ('{ {abc} }');
 }
 expect error {
-    cannot store non-array value in INTEGER column m.a
+    cannot store TEXT value in INTEGER
 }
 
-test array-2d-refuses-nested-text-input-of-integers {
+test array-2d-text-input-of-integers {
     CREATE TABLE m(a INTEGER[][]) STRICT;
     INSERT INTO m VALUES ('{ {1,2},{3,4} }');
+    SELECT a[1][2], a[2][1] FROM m;
 }
-expect error {
-    cannot store non-array value in INTEGER column m.a
+expect {
+    2|3
 }

@@ -2058,3 +2058,48 @@ test array-dims-of-an-empty-array-is-null {
 expect {
     1
 }
+
+test two-dimensional-array-text-input {
+    CREATE TABLE md_in (id INTEGER PRIMARY KEY, grid INTEGER[][]) STRICT;
+    INSERT INTO md_in VALUES (1, '{ {1,2},{3,4} }');
+    SELECT grid[1][2], grid[2][1], array_dims(grid), cardinality(grid) FROM md_in;
+}
+expect {
+    2|3|[1:2][1:2]|4
+}
+
+test two-dimensional-text-array-input-keeps-nulls-and-quotes {
+    CREATE TABLE md_text_in (id INTEGER PRIMARY KEY, grid TEXT[][]) STRICT;
+    INSERT INTO md_text_in VALUES (1, '{ {a,"b,c"},{d,NULL} }');
+    SELECT grid[1][2], grid[2][2] IS NULL FROM md_text_in;
+}
+expect {
+    b,c|1
+}
+
+test two-dimensional-array-text-with-lower-bounds {
+    CREATE TABLE md_bounds (id INTEGER PRIMARY KEY, grid INTEGER[][]) STRICT;
+    INSERT INTO md_bounds VALUES (1, '[0:1][5:6]={ {1,2},{3,4} }');
+    SELECT array_dims(grid), grid[0][5], grid[1][6] FROM md_bounds;
+}
+expect {
+    [0:1][5:6]|1|4
+}
+
+test two-dimensional-array-text-with-inner-arrays-of-different-lengths {
+    CREATE TABLE md_bad (id INTEGER PRIMARY KEY, grid INTEGER[][]) STRICT;
+    INSERT INTO md_bad VALUES (1, '{ {1,2},{3} }');
+}
+expect error {
+    cannot store non-array value
+}
+
+test array-of-arrays-read-through-a-subquery {
+    CREATE TABLE sq (id INTEGER PRIMARY KEY, a INTEGER[][]) STRICT;
+    INSERT INTO sq VALUES (1, ARRAY[ARRAY[1,2], ARRAY[3,4]]);
+    SELECT array_length(x, 1), array_length(x, 2), cardinality(x), array_dims(x)
+    FROM (SELECT a AS x FROM sq);
+}
+expect {
+    2|2|4|[1:2][1:2]
+}
