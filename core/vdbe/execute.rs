@@ -2980,7 +2980,7 @@ pub fn op_array_decode(
     connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
-    load_insn!(ArrayDecode { reg }, insn);
+    load_insn!(ArrayDecode { reg, dimensions }, insn);
 
     let val = state.registers[*reg].get_value();
     if matches!(val, Value::Null) {
@@ -2990,7 +2990,7 @@ pub fn op_array_decode(
 
     let text = match val {
         Value::Blob(b) if b.is_empty() => "{}".to_string(),
-        Value::Blob(b) => serialize_array_from_blob(b, connection.dialect().as_ref())?,
+        Value::Blob(b) => serialize_array_from_blob(b, connection.dialect().as_ref(), *dimensions)?,
         _ => {
             // Not a blob — leave as-is (might be text from a function result)
             state.pc += 1;

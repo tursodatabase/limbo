@@ -227,7 +227,7 @@ Arrays can be inserted using the `ARRAY[...]` constructor or as text in the Post
 INSERT INTO sensors VALUES (1, ARRAY[1.5, 2.5, 3.5], '{a,b}', '{0,1,1}');
 ```
 
-Arrays are displayed as text in the PostgreSQL array form, such as `{1,2,3}`. The text of an array of more than one dimension is not supported yet: its inner arrays are displayed as bytes, so read their elements with subscripts. Element types are validated against the declared base type — for example, an `INTEGER[]` column rejects non-numeric text elements. The element type must be one a STRICT column accepts (INTEGER, INT, REAL, TEXT, BLOB, ANY) or a custom type, in columns and in `CAST(... AS type[])` alike: `CAST('{5}' AS FLOAT[])` is an error.
+Arrays are displayed as text in the PostgreSQL array form, such as `{1,2,3}`. An array of more than one dimension is displayed with a pair of braces for each dimension, such as `{{1,2},{3,4}}`. Element types are validated against the declared base type — for example, an `INTEGER[]` column rejects non-numeric text elements. The element type must be one a STRICT column accepts (INTEGER, INT, REAL, TEXT, BLOB, ANY) or a custom type, in columns and in `CAST(... AS type[])` alike: `CAST('{5}' AS FLOAT[])` is an error.
 
 Arrays compare element by element, each element by its stored value: in an `INTEGER[]`, `'{1}'` and `'{1.0}'` are equal, while in a `TEXT[]` they are the different texts `'1'` and `'1.0'`. Because of this, an array of a type with its own order, such as `numeric[]`, is an error: its elements would not compare in that type's order.
 

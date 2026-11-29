@@ -1042,6 +1042,8 @@ pub enum Insn {
     /// Input: reg = record-format BLOB. Output: reg = PG array text like '{1,2,3}'.
     ArrayDecode {
         reg: usize,
+        /// The number of dimensions of the array.
+        dimensions: u32,
     },
 
     /// Access element at index from a record-format array BLOB.

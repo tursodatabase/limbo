@@ -308,14 +308,42 @@ fn parse_pg_text_array(text: &str, unquoted: UnquotedElements) -> Option<Vec<Val
 /// - Text elements → double-quoted if they contain special chars, unquoted otherwise
 /// - Numeric elements → unquoted
 /// - Blob elements → as `dialect` writes them
-pub(crate) fn serialize_array_from_blob(blob: &[u8], dialect: &dyn Dialect) -> Result<String> {
-    let view = ArrayView::parse(blob)?;
+///
+/// An array of `dimensions` dimensions has the text of each inner array for
+/// an element, and its text starts with the bounds of its dimensions when one
+/// of them does not start at 1, such as `[0:1][1:2]={{1,2},{3,4}}`.
+pub(crate) fn serialize_array_from_blob(
+    blob: &[u8],
+    dialect: &dyn Dialect,
+    dimensions: u32,
+) -> Result<String> {
     let mut result = String::new();
-    if view.lower_bound() != DEFAULT_LOWER_BOUND {
-        let count = view.elements().count() as i64;
-        let upper_bound = i64::from(view.lower_bound()) + count - 1;
-        let _ = write!(result, "[{}:{upper_bound}]=", view.lower_bound());
+    let shape = array_shape_of_blob(blob, dimensions.max(1)).unwrap_or_default();
+    if shape
+        .iter()
+        .any(|&(lower_bound, _)| lower_bound != DEFAULT_LOWER_BOUND)
+    {
+        for (lower_bound, length) in shape {
+            let _ = write!(
+                result,
+                "[{lower_bound}:{}]",
+                i64::from(lower_bound) + length as i64 - 1
+            );
+        }
+        result.push('=');
     }
+    write_array_text(&mut result, blob, dialect, dimensions.max(1))?;
+    Ok(result)
+}
+
+/// Writes the text of the array in `blob` between braces.
+fn write_array_text(
+    result: &mut String,
+    blob: &[u8],
+    dialect: &dyn Dialect,
+    dimensions: u32,
+) -> Result<()> {
+    let view = ArrayView::parse(blob)?;
     result.push('{');
     let mut first = true;
     for vref in view.elements() {
@@ -324,10 +352,15 @@ pub(crate) fn serialize_array_from_blob(blob: &[u8], dialect: &dyn Dialect) -> R
             result.push(',');
         }
         first = false;
-        write_value_ref_pg(&mut result, &vref, dialect);
+        match vref {
+            crate::ValueRef::Blob(inner) if dimensions > 1 => {
+                write_array_text(result, inner, dialect, dimensions - 1)?;
+            }
+            _ => write_value_ref_pg(result, &vref, dialect),
+        }
     }
     result.push('}');
-    Ok(result)
+    Ok(())
 }
 
 /// Formats texts as an array literal in the same format, such as
@@ -893,6 +926,11 @@ fn array_shape(value: &Value, dimensions: u32) -> Result<Vec<(i32, usize)>> {
     let Value::Blob(blob) = value else {
         return Err(LimboError::ArrayShapeMismatch);
     };
+    array_shape_of_blob(blob, dimensions)
+}
+
+/// [array_shape] of the array stored in `blob`.
+fn array_shape_of_blob(blob: &[u8], dimensions: u32) -> Result<Vec<(i32, usize)>> {
     let array = ArrayValue::decode(blob).map_err(|_| LimboError::ArrayShapeMismatch)?;
     let mut shape = vec![(array.lower_bound, array.elements.len())];
     if dimensions > 1 {
@@ -922,6 +960,66 @@ mod tests {
             .into_iter()
             .map(crate::vdbe::Register::Value)
             .collect()
+    }
+
+    fn serialized(array: &ArrayValue, dimensions: u32) -> String {
+        let Value::Blob(blob) = array.encode().unwrap() else {
+            panic!("an array is a blob");
+        };
+        serialize_array_from_blob(
+            &blob,
+            &crate::dialect::cannot_parse::DialectThatCannotParse,
+            dimensions,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn serialize_prints_an_array_of_two_dimensions_between_nested_braces() {
+        let array = ArrayValue::new(vec![int_array_value(&[1, 2]), int_array_value(&[3, 4])]);
+        assert_eq!(serialized(&array, 2), "{{1,2},{3,4}}");
+        let texts = ArrayValue::new(vec![
+            ArrayValue::new(vec![Value::build_text("a"), Value::build_text("b c")])
+                .encode()
+                .unwrap(),
+            ArrayValue::new(vec![Value::Null, Value::build_text("d")])
+                .encode()
+                .unwrap(),
+        ]);
+        assert_eq!(serialized(&texts, 2), r#"{{a,"b c"},{NULL,d}}"#);
+    }
+
+    #[test]
+    fn serialize_prints_the_bounds_of_every_dimension() {
+        let inner = |values: [i64; 2]| {
+            ArrayValue {
+                lower_bound: 5,
+                elements: values.iter().map(|v| Value::from_i64(*v)).collect(),
+            }
+            .encode()
+            .unwrap()
+        };
+        let array = ArrayValue {
+            lower_bound: 0,
+            elements: vec![inner([1, 2]), inner([3, 4])],
+        };
+        assert_eq!(serialized(&array, 2), "[0:1][5:6]={{1,2},{3,4}}");
+        let only_inner = ArrayValue::new(vec![inner([1, 2]), inner([3, 4])]);
+        assert_eq!(serialized(&only_inner, 2), "[1:2][5:6]={{1,2},{3,4}}");
+    }
+
+    #[test]
+    fn serialize_prints_three_dimensions() {
+        let plane = |a: i64| {
+            ArrayValue::new(vec![
+                int_array_value(&[a, a + 1]),
+                int_array_value(&[a + 2, a + 3]),
+            ])
+            .encode()
+            .unwrap()
+        };
+        let array = ArrayValue::new(vec![plane(1), plane(5)]);
+        assert_eq!(serialized(&array, 3), "{{{1,2},{3,4}},{{5,6},{7,8}}}");
     }
 
     #[test]
@@ -1264,7 +1362,7 @@ mod tests {
         for (lower_bound, expected) in [(1, "{1,2}"), (0, "[0:1]={1,2}"), (-3, "[-3:-2]={1,2}")] {
             let blob = bounded_blob(lower_bound, &elements);
             assert_eq!(
-                serialize_array_from_blob(&blob, &dialect).unwrap(),
+                serialize_array_from_blob(&blob, &dialect, 1).unwrap(),
                 expected
             );
         }
@@ -1375,9 +1473,12 @@ mod tests {
         let Value::Blob(blob) = &arr else {
             panic!("Expected Blob");
         };
-        let text =
-            serialize_array_from_blob(blob, &crate::dialect::cannot_parse::DialectThatCannotParse)
-                .unwrap();
+        let text = serialize_array_from_blob(
+            blob,
+            &crate::dialect::cannot_parse::DialectThatCannotParse,
+            1,
+        )
+        .unwrap();
         assert_eq!(text, r#"{1,hello,NULL,"X'6162'"}"#);
     }
 

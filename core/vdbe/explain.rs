@@ -790,10 +790,10 @@ pub fn insn_to_row(
                 0,
                 format!("{} ({})", data.target, data.element_type),
             ),
-            Insn::ArrayDecode { reg } => (
+            Insn::ArrayDecode { reg, dimensions } => (
                 "ArrayDecode",
                 *reg as i64,
-                0,
+                i64::from(*dimensions),
                 0,
                 Value::build_text(""),
                 0,

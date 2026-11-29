@@ -1073,7 +1073,10 @@ pub(crate) fn emit_constraint_values_decode(
             resolver,
         )?;
         if column.is_array() {
-            program.emit_insn(Insn::ArrayDecode { reg: decoded_reg });
+            program.emit_insn(Insn::ArrayDecode {
+                reg: decoded_reg,
+                dimensions: column.array_dimensions(),
+            });
         }
         info.violation_regs[i] = decoded_reg;
     }
