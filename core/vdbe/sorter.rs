@@ -17,7 +17,7 @@ use crate::types::{cmp_in_column, IOCompletions, ValueIterator};
 use crate::{
     error::LimboError,
     io::{start_in_group, Buffer, Completion, CompletionGroup, File, IO},
-    storage::sqlite3_ondisk::{read_varint, varint_len, write_varint},
+    storage::sqlite3_ondisk::{read_varint, size_within, varint_len, write_varint},
     translate::collate::CollationSeq,
     types::{IOResult, ImmutableRecord, KeyInfo, RecordBuf, ValueRef},
     Result,
@@ -689,9 +689,7 @@ impl SortedChunk {
                             // Extract records from the buffer until we run out of the buffer or we hit an incomplete record.
                             let (record_size, bytes_read) =
                                 match read_varint(&buffer[buffer_offset..buffer_len]) {
-                                    Ok((record_size, bytes_read)) => {
-                                        (record_size as usize, bytes_read)
-                                    }
+                                    Ok((record_size, bytes_read)) => (record_size, bytes_read),
                                     Err(LimboError::Corrupt(_))
                                         if *self.io_state.read() != SortedChunkIOState::ReadEOF =>
                                     {
@@ -702,12 +700,14 @@ impl SortedChunk {
                                         return Err(e);
                                     }
                                 };
-                            if record_size > buffer_len - (buffer_offset + bytes_read) {
+                            let Some(record_size) =
+                                size_within(record_size, buffer_len - (buffer_offset + bytes_read))
+                            else {
                                 if *self.io_state.read() == SortedChunkIOState::ReadEOF {
                                     crate::bail_corrupt_error!("Incomplete record");
                                 }
                                 break;
-                            }
+                            };
                             buffer_offset += bytes_read;
 
                             let mut record = ImmutableRecord::new(record_size)?;

@@ -4688,7 +4688,11 @@ impl BTreeCursor {
                             // record carries one byte of padding here. The parent stores the cell's
                             // real size after the child pointer, so drop the padding when promoting.
                             let (payload_len, n_payload) = read_varint(divider_cell)?;
-                            let real_len = n_payload + payload_len as usize;
+                            let real_len = crate::storage::sqlite3_ondisk::size_within(
+                                payload_len,
+                                divider_cell.len(),
+                            )
+                            .map_or(divider_cell.len(), |len| n_payload + len);
                             let divider_cell = if real_len < divider_cell.len() {
                                 turso_assert!(
                                     real_len < MINIMUM_CELL_SIZE,
@@ -6025,7 +6029,8 @@ impl BTreeCursor {
         let (local, local_off, payload_size, first_overflow) =
             contents.cell_read_payload_at(cell_idx, self.payload_limits)?;
         let local_len = local.len();
-        let payload_size = payload_size as usize;
+        let payload_size = usize::try_from(payload_size)
+            .map_err(|_| LimboError::Corrupt("payload size does not fit in memory".into()))?;
         turso_debug_assert!(
             local_len <= payload_size,
             "a cell holds no more payload bytes on the page than the payload has"
@@ -10776,7 +10781,7 @@ fn fill_cell_payload(
                 let min_local = payload_overflow_threshold_min(page_type, usable_space);
 
                 let Some(local_payload_size) =
-                    payload_overflows(record_buf.len(), max_local, min_local, usable_space)
+                    payload_overflows(record_buf.len() as u64, max_local, min_local, usable_space)
                 else {
                     // enough allowed space to fit inside a btree page
                     crate::with_btree_allocation_site!(

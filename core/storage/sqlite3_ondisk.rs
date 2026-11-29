@@ -865,7 +865,7 @@ pub fn read_btree_cell(
             pos += nr;
 
             let to_read = if let Some(local_size) =
-                payload_overflows(payload_size as usize, max_local, min_local, usable_size)
+                payload_overflows(payload_size, max_local, min_local, usable_size)
             {
                 local_size
             } else {
@@ -880,7 +880,7 @@ pub fn read_btree_cell(
                 page.len()
             );
             let (payload, first_overflow_page) =
-                read_payload(&page[pos..pos + to_read], payload_size as usize)?;
+                read_payload(&page[pos..pos + to_read], payload_size)?;
             Ok(BTreeCell::IndexInteriorCell(IndexInteriorCell {
                 left_child_page,
                 payload,
@@ -911,7 +911,7 @@ pub fn read_btree_cell(
             pos += nr;
 
             let to_read = if let Some(local_size) =
-                payload_overflows(payload_size as usize, max_local, min_local, usable_size)
+                payload_overflows(payload_size, max_local, min_local, usable_size)
             {
                 local_size
             } else {
@@ -926,7 +926,7 @@ pub fn read_btree_cell(
                 page.len()
             );
             let (payload, first_overflow_page) =
-                read_payload(&page[pos..pos + to_read], payload_size as usize)?;
+                read_payload(&page[pos..pos + to_read], payload_size)?;
             Ok(BTreeCell::IndexLeafCell(IndexLeafCell {
                 payload,
                 first_overflow_page,
@@ -941,7 +941,7 @@ pub fn read_btree_cell(
             pos += nr;
 
             let to_read = if let Some(local_size) =
-                payload_overflows(payload_size as usize, max_local, min_local, usable_size)
+                payload_overflows(payload_size, max_local, min_local, usable_size)
             {
                 local_size
             } else {
@@ -956,7 +956,7 @@ pub fn read_btree_cell(
                 page.len()
             );
             let (payload, first_overflow_page) =
-                read_payload(&page[pos..pos + to_read], payload_size as usize)?;
+                read_payload(&page[pos..pos + to_read], payload_size)?;
             Ok(BTreeCell::TableLeafCell(TableLeafCell {
                 rowid: rowid as i64,
                 payload,
@@ -970,13 +970,10 @@ pub fn read_btree_cell(
 /// read_payload takes in the unread bytearray with the payload size
 /// and returns the payload on the page, and optionally the first overflow page number.
 #[allow(clippy::readonly_write_lock)]
-fn read_payload(
-    unread: &'static [u8],
-    payload_size: usize,
-) -> Result<(&'static [u8], Option<u32>)> {
+fn read_payload(unread: &'static [u8], payload_size: u64) -> Result<(&'static [u8], Option<u32>)> {
     let cell_len = unread.len();
     // We will let overflow be constructed back if needed or requested.
-    if payload_size <= cell_len {
+    if let Some(payload_size) = size_within(payload_size, cell_len) {
         // fit within 1 page
         Ok((&unread[..payload_size], None))
     } else {
@@ -1236,24 +1233,29 @@ pub fn read_value_serial_type<'a>(
         n if n >= 12 => match n % 2 {
             0 => {
                 // Blob
-                let content_size = ((n - 12) / 2) as usize;
-                let data = buf.get(..content_size).ok_or_else(|| {
-                    mark_unlikely();
-                    LimboError::Corrupt("Invalid Blob value".into())
-                })?;
+                let data = size_within((n - 12) / 2, buf.len())
+                    .map(|content_size| &buf[..content_size])
+                    .ok_or_else(|| {
+                        mark_unlikely();
+                        LimboError::Corrupt("Invalid Blob value".into())
+                    })?;
+                let content_size = data.len();
                 Ok((ValueRef::Blob(data), content_size))
             }
             1 => {
                 // Text
-                let content_size = ((n - 13) / 2) as usize;
-                let data = buf.get(..content_size).ok_or_else(|| {
-                    mark_unlikely();
-                    LimboError::Corrupt(format!(
-                        "Invalid String value, length {} < expected length {}",
-                        buf.len(),
-                        content_size
-                    ))
-                })?;
+                let content_size = (n - 13) / 2;
+                let data = size_within(content_size, buf.len())
+                    .map(|content_size| &buf[..content_size])
+                    .ok_or_else(|| {
+                        mark_unlikely();
+                        LimboError::Corrupt(format!(
+                            "Invalid String value, length {} < expected length {}",
+                            buf.len(),
+                            content_size
+                        ))
+                    })?;
+                let content_size = data.len();
                 let val = read_text(data)?;
                 Ok((
                     ValueRef::Text(TextRef::new(val, TextSubtype::Text)),
@@ -1392,6 +1394,17 @@ pub(crate) fn split_varint(buf: &[u8]) -> Result<(u64, &[u8])> {
     }
     let (value, len) = read_varint(buf)?;
     Ok((value, &buf[len..]))
+}
+
+/// A size read from the file, as a size within a buffer of `len` bytes. None
+/// when the size is larger than the buffer.
+#[inline(always)]
+pub const fn size_within(size: u64, len: usize) -> Option<usize> {
+    if size <= len as u64 {
+        Some(size as usize)
+    } else {
+        None
+    }
 }
 
 #[inline(always)]
@@ -2275,21 +2288,28 @@ pub fn begin_write_wal_header<F: File + ?Sized>(
 /// Otherwise, returns `None`.
 #[inline]
 pub fn payload_overflows(
-    payload_size: usize,
+    payload_size: u64,
     max_local_bytes: usize,
     min_local_bytes: usize,
     usable_size: usize,
 ) -> Option<usize> {
     // See https://github.com/sqlite/sqlite/blob/9591d3fe93936533c8c3b0dc4d025ac999539e11/src/dbstat.c#L371
-    if payload_size <= max_local_bytes {
+    if payload_size <= max_local_bytes as u64 {
         return None;
     }
 
-    let mut space_left = min_local_bytes + (payload_size - min_local_bytes) % (usable_size - 4);
+    let surplus = (payload_size - min_local_bytes as u64) % (usable_size as u64 - 4);
+    let mut space_left = min_local_bytes + surplus as usize;
     if space_left > max_local_bytes {
         space_left = min_local_bytes;
     }
     Some(space_left + 4)
+}
+
+/// The size of a payload that does not overflow, which is at most `max_local_bytes`.
+pub fn local_payload_size(payload_size: u64, max_local_bytes: usize) -> usize {
+    size_within(payload_size, max_local_bytes)
+        .expect("a payload that does not overflow fits on the page")
 }
 
 /// The checksum is computed by interpreting the input as an even number of unsigned 32-bit integers: x(0) through x(N).
@@ -2400,7 +2420,7 @@ mod tests {
     fn test_payload_overflows(
         #[case] page_type: PageType,
         #[case] usable_size: usize,
-        #[case] payload_size: usize,
+        #[case] payload_size: u64,
         #[case] expected: Option<usize>,
     ) {
         let result = payload_overflows(
@@ -2410,6 +2430,15 @@ mod tests {
             usable_size,
         );
         assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn a_size_is_within_a_buffer_only_if_it_is_not_larger() {
+        assert_eq!(size_within(0, 0), Some(0));
+        assert_eq!(size_within(5, 5), Some(5));
+        assert_eq!(size_within(6, 5), None);
+        assert_eq!(size_within(u64::MAX, 8), None);
+        assert_eq!(size_within((1 << 32) + 3, 3), None);
     }
 
     #[rstest]

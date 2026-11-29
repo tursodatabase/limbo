@@ -15,8 +15,8 @@ use crate::pseudo::PseudoCursor;
 use crate::schema::Index;
 use crate::storage::btree::{BTreeCursor, CursorTrait};
 use crate::storage::sqlite3_ondisk::{
-    read_integer, read_value, read_value_serial_type, read_varint, try_read_integer, varint_len,
-    write_varint,
+    read_integer, read_value, read_value_serial_type, read_varint, size_within, try_read_integer,
+    varint_len, write_varint,
 };
 use crate::translate::collate::CollationSeq;
 use crate::translate::plan::IterationDirection;
@@ -1711,9 +1711,13 @@ mod immutable_record {
 
     fn contains_null(payload: &[u8]) -> Result<bool> {
         let (header_size, header_varint_len) = read_varint(payload)?;
-        let header_size = header_size as usize;
+        let Some(header_size) = size_within(header_size, payload.len()) else {
+            return Err(LimboError::Corrupt(
+                "Payload too small for indicated header size".into(),
+            ));
+        };
 
-        if header_size > payload.len() || header_varint_len > payload.len() {
+        if header_varint_len > payload.len() {
             return Err(LimboError::Corrupt(
                 "Payload too small for indicated header size".into(),
             ));
@@ -2262,16 +2266,11 @@ impl<'a> ValueIterator<'a> {
     #[inline(always)]
     pub fn new(payload: &'a [u8]) -> Result<Self> {
         let (header_size, header_varint_len) = read_varint(payload)?;
-        let header_size = header_size as usize;
-
-        if header_size > payload.len()
-            || header_varint_len > payload.len()
-            || header_varint_len > header_size
-        {
-            return Err(LimboError::Corrupt(
-                "Payload too small for indicated header size".into(),
-            ));
-        }
+        let header_size = size_within(header_size, payload.len())
+            .filter(|&size| header_varint_len <= payload.len() && header_varint_len <= size)
+            .ok_or_else(|| {
+                LimboError::Corrupt("Payload too small for indicated header size".into())
+            })?;
 
         Ok(Self {
             header_section: Cell::new(&payload[header_varint_len..header_size]),
@@ -3065,15 +3064,13 @@ where
     }
 
     let (header_size, offset_1st_serialtype) = read_varint(left_packed)?;
-    let header_size = header_size as usize;
-
-    if left_packed.len() < header_size {
+    let Some(header_size) = size_within(header_size, left_packed.len()) else {
         return Err(LimboError::Corrupt(format!(
             "Record payload too short: claimed header size {} but payload only {} bytes",
             header_size,
             left_packed.len()
         )));
-    }
+    };
 
     let (first_serial_type, _) = read_varint(&left_packed[offset_1st_serialtype..])?;
 
@@ -3160,15 +3157,13 @@ where
     }
 
     let (header_size, offset_1st_serialtype) = read_varint(left_packed)?;
-    let header_size = header_size as usize;
-
-    if left_packed.len() < header_size {
+    let Some(header_size) = size_within(header_size, left_packed.len()) else {
         return Err(LimboError::Corrupt(format!(
             "Record payload too short: claimed header size {} but payload only {} bytes",
             header_size,
             left_packed.len()
         )));
-    }
+    };
 
     let (first_serial_type, _) = read_varint(&left_packed[offset_1st_serialtype..])?;
 
@@ -3183,12 +3178,11 @@ where
         return compare_payload_generic(left_packed, right_unpacked, index_info, 0, tie_breaker);
     };
 
-    let string_len = (first_serial_type as usize - 13) / 2;
+    let serial_type = SerialType::try_from(first_serial_type)?;
     let data_start = header_size;
 
-    turso_debug_assert!(data_start + string_len <= left_packed.len());
+    turso_debug_assert!(data_start + serial_type.size() <= left_packed.len());
 
-    let serial_type = SerialType::try_from(first_serial_type)?;
     let (lhs_value, _) = read_value(&left_packed[data_start..], serial_type)?;
 
     let ValueRef::Text(lhs_text) = lhs_value else {
@@ -3276,10 +3270,15 @@ where
     }
 
     let (header_size, mut header_pos) = read_varint(left_packed)?;
-    let header_end = header_size as usize;
-    turso_debug_assert!(header_end <= left_packed.len());
+    let Some(header_end) = size_within(header_size, left_packed.len()) else {
+        return Err(LimboError::Corrupt(format!(
+            "Record payload too short: claimed header size {} but payload only {} bytes",
+            header_size,
+            left_packed.len()
+        )));
+    };
 
-    let mut data_pos = header_size as usize;
+    let mut data_pos = header_end;
 
     // Skip over `skip` number of fields
     for _ in 0..skip {
@@ -3477,10 +3476,18 @@ impl SerialType {
             SerialTypeKind::F64 => 8,
             SerialTypeKind::ConstInt0 => 0,
             SerialTypeKind::ConstInt1 => 0,
-            SerialTypeKind::Text => (self.0 as usize - 13) / 2,
-            SerialTypeKind::Blob => (self.0 as usize - 12) / 2,
+            SerialTypeKind::Text => ((self.0 - 13) / 2) as usize,
+            SerialTypeKind::Blob => ((self.0 - 12) / 2) as usize,
         }
     }
+}
+
+/// The length of the text or blob that serial type `serial` has, where `base`
+/// is 12 for a blob and 13 for a text. It fails when no buffer has that length.
+#[inline(always)]
+fn serial_type_length(serial: u64, base: u64) -> Result<usize> {
+    usize::try_from((serial - base) / 2)
+        .map_err(|_| LimboError::Corrupt(format!("Invalid serial type: {serial}")))
 }
 
 #[inline(always)]
@@ -3494,8 +3501,8 @@ pub fn get_serial_type_size(serial: u64) -> Result<usize> {
         5 => Ok(6),
         6 | 7 => Ok(8),
         n if n >= 12 => match n % 2 {
-            0 => Ok(((n - 12) / 2) as usize), // Blob
-            1 => Ok(((n - 13) / 2) as usize), // Text
+            0 => serial_type_length(n, 12), // Blob
+            1 => serial_type_length(n, 13), // Text
             _ => {
                 mark_unlikely();
                 unreachable!();
@@ -3545,6 +3552,9 @@ impl TryFrom<u64> for SerialType {
     fn try_from(uint: u64) -> Result<Self> {
         if unlikely(uint == 10 || uint == 11) {
             return Err(LimboError::Corrupt(format!("Invalid serial type: {uint}")));
+        }
+        if uint >= 12 {
+            serial_type_length(uint, 12 + uint % 2)?;
         }
         Ok(SerialType(uint))
     }
@@ -4518,6 +4528,39 @@ mod tests {
             gold_result, generic_result,
             "Test '{test_name}' failed with generic: Full Comparison: {gold_result:?}, Generic: {generic_result:?}\n LHS: {serialized_values:?}\n RHS: {unpacked_values:?}"
         );
+    }
+
+    #[test]
+    fn a_header_size_larger_than_the_payload_is_corrupt_whatever_the_pointer_width() {
+        let record = ImmutableRecord::from_values(&[Value::from_i64(1)], 1)
+            .unwrap()
+            .into_payload();
+        for header_size in [
+            (1u64 << 32) | 3,
+            (1u64 << 40) | 3,
+            (1u64 << 63) | 3,
+            u64::MAX,
+        ] {
+            let mut payload = Vec::new();
+            crate::storage::sqlite3_ondisk::write_varint_to_vec(header_size, &mut payload);
+            payload.extend_from_slice(&record);
+            assert!(
+                matches!(ValueIterator::new(&payload), Err(LimboError::Corrupt(_))),
+                "{header_size:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_serial_type_longer_than_memory_is_refused() {
+        let too_long = (usize::MAX as u64)
+            .checked_mul(2)
+            .and_then(|longest| longest.checked_add(14));
+        if let Some(serial) = too_long {
+            assert!(SerialType::try_from(serial).is_err());
+            assert!(get_serial_type_size(serial).is_err());
+        }
+        assert_eq!(SerialType::try_from(12 + 2 * 1000).unwrap().size(), 1000);
     }
 
     #[test]

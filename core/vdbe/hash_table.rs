@@ -6,7 +6,9 @@ use crate::{
     error::LimboError,
     io::{Buffer, Completion, TempFile, IO},
     io_yield_one, return_if_io,
-    storage::sqlite3_ondisk::{read_varint, read_varint_partial, varint_len, write_varint_to_vec},
+    storage::sqlite3_ondisk::{
+        read_varint, read_varint_partial, size_within, varint_len, write_varint_to_vec,
+    },
     sync::{
         atomic::{self, AtomicUsize},
         Arc, RwLock,
@@ -310,8 +312,10 @@ impl HashEntry {
         // Read number of keys and key values
         let (num_keys, varint_len) = read_varint(&buf[offset..])?;
         offset += varint_len;
+        let num_keys = size_within(num_keys, buf.len() - offset)
+            .ok_or_else(|| LimboError::Corrupt("HashEntry: more keys than bytes".to_string()))?;
 
-        let mut key_values = Vec::try_with_capacity_ext(num_keys as usize)?;
+        let mut key_values = Vec::try_with_capacity_ext(num_keys)?;
         for _ in 0..num_keys {
             let (value, consumed) = Self::deserialize_value(&buf[offset..])?;
             key_values
@@ -323,8 +327,11 @@ impl HashEntry {
         // Read number of payload values and payload values
         let (num_payload, varint_len) = read_varint(&buf[offset..])?;
         offset += varint_len;
+        let num_payload = size_within(num_payload, buf.len() - offset).ok_or_else(|| {
+            LimboError::Corrupt("HashEntry: more payload values than bytes".to_string())
+        })?;
 
-        let mut payload_values = Vec::try_with_capacity_ext(num_payload as usize)?;
+        let mut payload_values = Vec::try_with_capacity_ext(num_payload)?;
         for _ in 0..num_payload {
             let (value, consumed) = Self::deserialize_value(&buf[offset..])?;
             payload_values
@@ -382,30 +389,29 @@ impl HashEntry {
             TEXT_HASH => {
                 let (str_len, varint_len) = read_varint(&buf[offset..])?;
                 offset += varint_len;
-                if unlikely(offset + str_len as usize > buf.len()) {
+                let Some(str_len) = size_within(str_len, buf.len() - offset) else {
                     return Err(LimboError::Corrupt(
                         "HashEntry: buffer too small for text".to_string(),
                     ));
-                }
+                };
                 // SAFETY: We serialized this data ourselves, so it should be valid UTF-8.
                 // Skipping validation here for performance in the spill/reload path.
                 // Doing checked utf8 construction here is a massive performance hit.
-                let bytes = buf[offset..offset + str_len as usize].to_vec();
+                let bytes = buf[offset..offset + str_len].to_vec();
                 let s = unsafe { String::from_utf8_unchecked(bytes) };
-                offset += str_len as usize;
+                offset += str_len;
                 Value::Text(s.into())
             }
             BLOB_HASH => {
                 let (blob_len, varint_len) = read_varint(&buf[offset..])?;
                 offset += varint_len;
-                if unlikely(offset + blob_len as usize > buf.len()) {
+                let Some(blob_len) = size_within(blob_len, buf.len() - offset) else {
                     return Err(LimboError::Corrupt(
                         "HashEntry: buffer too small for blob".to_string(),
                     ));
-                }
-                let b =
-                    crate::types::value_blob_from_slice(&buf[offset..offset + blob_len as usize])?;
-                offset += blob_len as usize;
+                };
+                let b = crate::types::value_blob_from_slice(&buf[offset..offset + blob_len])?;
+                offset += blob_len;
                 Value::Blob(b)
             }
             _ => {
@@ -2565,8 +2571,8 @@ impl HashTable {
                     break;
                 };
 
-                let total_needed = varint_size + entry_len as usize;
-                if offset + total_needed > parse_buf.len() {
+                let start = offset + varint_size;
+                let Some(entry_len) = size_within(entry_len, parse_buf.len() - start) else {
                     partition
                         .partial_entry
                         .try_reserve(parse_buf.len() - offset)?;
@@ -2574,15 +2580,12 @@ impl HashTable {
                         .partial_entry
                         .extend_from_slice(&parse_buf[offset..]);
                     break;
-                }
+                };
+                let total_needed = varint_size + entry_len;
 
-                let start = offset + varint_size;
-                let end = start + entry_len as usize;
+                let end = start + entry_len;
                 let (entry, consumed) = HashEntry::deserialize(&parse_buf[start..end])?;
-                turso_assert!(
-                    consumed == entry_len as usize,
-                    "expected to consume entire entry"
-                );
+                turso_assert!(consumed == entry_len, "expected to consume entire entry");
 
                 let bucket_idx = (entry.hash as usize) % partition.buckets.len();
                 partition.buckets[bucket_idx].insert(entry)?;
@@ -3282,14 +3285,14 @@ impl HashTable {
                         "truncated grace probe spill chunk header".into(),
                     ));
                 };
-                let total_needed = varint_size + entry_len as usize;
-                if offset + total_needed > data_len {
+                let start = offset + varint_size;
+                let Some(entry_len) = size_within(entry_len, data_len - start) else {
                     return Err(LimboError::InternalError(
                         "truncated grace probe spill chunk payload".into(),
                     ));
-                }
-                let start = offset + varint_size;
-                let end = start + entry_len as usize;
+                };
+                let total_needed = varint_size + entry_len;
+                let end = start + entry_len;
                 let (entry, _consumed) = HashEntry::deserialize(&data[start..end])?;
                 entries.try_push(entry)?;
                 offset += total_needed;

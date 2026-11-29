@@ -683,7 +683,7 @@ impl PageInner {
 
         let (payload_slice, first_overflow) = if let Some(local_size) =
             sqlite3_ondisk::payload_overflows(
-                payload_size as usize,
+                payload_size,
                 limits.max_local(page_type),
                 limits.min_local,
                 limits.usable_size,
@@ -715,7 +715,8 @@ impl PageInner {
             };
             (slice, Some(first_overflow_page))
         } else {
-            let payload_end = payload_start + payload_size as usize;
+            let payload_end =
+                payload_start + sqlite3_ondisk::local_payload_size(payload_size, buf.len());
             crate::assert_or_bail_corrupt!(
                 payload_end <= buf.len(),
                 "payload range {}..{} out of bounds for page size {}",
@@ -803,7 +804,7 @@ impl PageInner {
                 let (len_payload, n_payload) =
                     read_varint(crate::slice_in_bounds_or_corrupt!(buf, start + 4..))?;
                 if let Some(local_size) = sqlite3_ondisk::payload_overflows(
-                    len_payload as usize,
+                    len_payload,
                     max_local,
                     min_local,
                     usable_size,
@@ -811,7 +812,7 @@ impl PageInner {
                     overflows = true;
                     4 + local_size + n_payload
                 } else {
-                    4 + len_payload as usize + n_payload
+                    4 + sqlite3_ondisk::local_payload_size(len_payload, max_local) + n_payload
                 }
             }
             PageType::TableInterior => {
@@ -823,7 +824,7 @@ impl PageInner {
                 let (len_payload, n_payload) =
                     read_varint(crate::slice_in_bounds_or_corrupt!(buf, start..))?;
                 if let Some(local_size) = sqlite3_ondisk::payload_overflows(
-                    len_payload as usize,
+                    len_payload,
                     max_local,
                     min_local,
                     usable_size,
@@ -831,7 +832,8 @@ impl PageInner {
                     overflows = true;
                     local_size + n_payload
                 } else {
-                    let mut size = len_payload as usize + n_payload;
+                    let mut size =
+                        sqlite3_ondisk::local_payload_size(len_payload, max_local) + n_payload;
                     if size < MINIMUM_CELL_SIZE {
                         size = MINIMUM_CELL_SIZE;
                     }
@@ -844,7 +846,7 @@ impl PageInner {
                 let (_, n_rowid) =
                     read_varint(crate::slice_in_bounds_or_corrupt!(buf, start + n_payload..))?;
                 if let Some(local_size) = sqlite3_ondisk::payload_overflows(
-                    len_payload as usize,
+                    len_payload,
                     max_local,
                     min_local,
                     usable_size,
@@ -852,7 +854,9 @@ impl PageInner {
                     overflows = true;
                     local_size + n_payload + n_rowid
                 } else {
-                    let mut size = len_payload as usize + n_payload + n_rowid;
+                    let mut size = sqlite3_ondisk::local_payload_size(len_payload, max_local)
+                        + n_payload
+                        + n_rowid;
                     if size < MINIMUM_CELL_SIZE {
                         size = MINIMUM_CELL_SIZE;
                     }
