@@ -313,6 +313,15 @@ pub trait Dialect: Send + Sync + 'static {
         Err(LimboError::ParseError(format!("no such function: {name}")))
     }
 
+    /// Whether `DROP TYPE` and `DROP DOMAIN` find a built-in type by its name,
+    /// to refuse dropping it. SQLite's custom types do. The PostgreSQL frontend
+    /// refuses each built-in type of PostgreSQL before the engine sees the
+    /// statement, so a built-in name that still reaches the engine, such as
+    /// `bigint` or `public.int4`, is one PostgreSQL has no type by.
+    fn drop_type_finds_builtin_types(&self) -> bool {
+        true
+    }
+
     /// Whether this dialect needs the custom-type machinery (DECODE/ENCODE,
     /// affinity metadata) regardless of the experimental database flag.
     /// A dialect whose type system leans on custom types (e.g. PostgreSQL)

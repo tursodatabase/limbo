@@ -41,6 +41,14 @@ expect {
     ok
 }
 
+# SQLite's custom types refuse to drop a built-in type, with IF EXISTS too.
+test drop-type-of-a-built-in-type-is-refused {
+    DROP TYPE IF EXISTS boolean;
+}
+expect error {
+    cannot drop built-in type: boolean
+}
+
 @requires strict "uses STRICT tables"
 test strict-table-with-custom-type {
     CREATE TYPE test_uint(value any) BASE text ENCODE test_uint_encode(value) DECODE test_uint_decode(value);
