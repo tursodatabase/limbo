@@ -1,5 +1,7 @@
 use crate::functions::validate_pg_input;
-use crate::pg_type::{built_in_type, type_modifier_input, BuiltInType, BUILT_IN_TYPES};
+use crate::pg_type::{
+    built_in_type, type_modifier_input, BuiltInType, InformationSchemaFacts, BUILT_IN_TYPES,
+};
 use crate::roles::{connection_roles, schema_roles, Role, RoleCatalog};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::borrow::Cow;
@@ -1113,6 +1115,545 @@ impl SnapshotRows for SchemataTable {
                 ]
             })
             .collect()
+    }
+}
+
+/// A table or view of a user schema, which information_schema.tables and
+/// information_schema.columns list.
+struct InformationSchemaRelation {
+    oid: i64,
+    schema: String,
+    name: String,
+    is_view: bool,
+}
+
+/// The position of the column `name` in the rows of the catalog `T`, as the schema that `T`
+/// declares gives it.
+fn column_index<T: SnapshotRows>(name: &str) -> usize {
+    let schema = T::SCHEMA;
+    let start = schema.find('(').expect("a schema has a column list") + 1;
+    let end = schema.rfind(')').expect("a schema has a column list");
+    let mut depth = 0;
+    let mut piece_start = start;
+    let mut position = 0;
+    for (offset, character) in schema[start..end].char_indices() {
+        let at = start + offset;
+        let is_end_of_piece = match character {
+            '(' => {
+                depth += 1;
+                false
+            }
+            ')' => {
+                depth -= 1;
+                false
+            }
+            ',' => depth == 0,
+            _ => false,
+        };
+        if is_end_of_piece {
+            if schema[piece_start..at].split_whitespace().next() == Some(name) {
+                return position;
+            }
+            position += 1;
+            piece_start = at + 1;
+        }
+    }
+    assert!(
+        schema[piece_start..end].split_whitespace().next() == Some(name),
+        "{name} is not a column of {schema}"
+    );
+    position
+}
+
+fn namespace_names(conn: &Connection) -> HashMap<i64, String> {
+    let oid = column_index::<PgNamespaceTable>("oid");
+    let name = column_index::<PgNamespaceTable>("nspname");
+    PgNamespaceTable::load_rows(conn)
+        .into_iter()
+        .map(|row| {
+            let oid = row[oid].as_int().expect("namespace oids are integers");
+            let name = row[name].to_text().expect("namespace names are text");
+            (oid, name.to_string())
+        })
+        .collect()
+}
+
+fn information_schema_relations(conn: &Connection) -> Vec<InformationSchemaRelation> {
+    let namespaces = namespace_names(conn);
+    let oid = column_index::<PgClassTable>("oid");
+    let name = column_index::<PgClassTable>("relname");
+    let namespace = column_index::<PgClassTable>("relnamespace");
+    let kind = column_index::<PgClassTable>("relkind");
+    let mut relations: Vec<_> = PgClassTable::load_rows(conn)
+        .into_iter()
+        .filter_map(|row| {
+            let is_view = match row[kind].to_text()? {
+                "r" => false,
+                "v" => true,
+                _ => return None,
+            };
+            let schema = namespaces.get(&row[namespace].as_int()?)?;
+            if BUILTIN_SCHEMAS.iter().any(|(_, builtin)| builtin == schema) {
+                return None;
+            }
+            Some(InformationSchemaRelation {
+                oid: row[oid].as_int()?,
+                schema: schema.clone(),
+                name: row[name].to_text()?.to_string(),
+                is_view,
+            })
+        })
+        .collect();
+    relations.sort_by(|a, b| (&a.schema, &a.name).cmp(&(&b.schema, &b.name)));
+    relations
+}
+
+/// FIXME(pg-views): PostgreSQL defines this as a view, and it should be a view here, over
+/// the catalogs. It is a virtual table because views are still badly supported:
+/// - The catalogs are virtual tables. They build all their rows again each time a scan
+///   starts, and they cannot look up a row by key. A view that joins them rescans a whole
+///   catalog for each row of another one, so it is far slower than this table.
+/// - A view that is created in `information_schema` is kept in the root namespace of the
+///   engine, and it makes the database file impossible to open.
+///
+/// For a view to replace this table, a catalog has to build its rows once for each
+/// statement and to look up a row by key, and a statement that creates an object in
+/// `information_schema` has to fail, as it does in PostgreSQL.
+///
+/// FIXME(pg-information-schema): This ports the `tables` view of PostgreSQL's
+/// `information_schema.sql`. It hand-codes `table_type`, `is_insertable_into` and
+/// `is_typed`, and it does not filter rows with `pg_has_role`, `has_table_privilege` and
+/// `has_any_column_privilege`, as the view does. The FIXME on
+/// `InformationSchemaColumnsTable` says what removes it.
+/// Virtual table implementation for information_schema.tables
+#[derive(Debug)]
+struct InformationSchemaTablesTable;
+
+impl SnapshotRows for InformationSchemaTablesTable {
+    const SCHEMA: &'static str = "CREATE TABLE pg_information_schema_tables (
+            table_catalog TEXT,
+            table_schema TEXT,
+            table_name TEXT,
+            table_type TEXT,
+            self_referencing_column_name TEXT,
+            reference_generation TEXT,
+            user_defined_type_catalog TEXT,
+            user_defined_type_schema TEXT,
+            user_defined_type_name TEXT,
+            is_insertable_into TEXT,
+            is_typed TEXT,
+            commit_action TEXT
+        )";
+    const TABLE_OID: Option<i64> = None;
+    const ESTIMATED_COST: f64 = 100.0;
+    const ESTIMATED_ROWS: u32 = 100;
+
+    fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
+        let catalog = db_name_from_path(conn.db_file_path());
+        information_schema_relations(conn)
+            .into_iter()
+            .map(|relation| {
+                vec![
+                    Value::build_text(catalog.clone()),
+                    Value::build_text(relation.schema),
+                    Value::build_text(relation.name),
+                    Value::build_text(if relation.is_view {
+                        "VIEW"
+                    } else {
+                        "BASE TABLE"
+                    }),
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::build_text(if relation.is_view { "NO" } else { "YES" }),
+                    Value::build_text("NO"),
+                    Value::Null,
+                ]
+            })
+            .collect()
+    }
+}
+
+/// The columns of information_schema.columns that depend on the type of the
+/// column and its modifier.
+#[derive(Default)]
+struct TypeFacts {
+    character_maximum_length: Option<i64>,
+    character_octet_length: Option<i64>,
+    numeric_precision: Option<i64>,
+    numeric_precision_radix: Option<i64>,
+    numeric_scale: Option<i64>,
+    datetime_precision: Option<i64>,
+}
+
+fn type_facts(type_oid: i64, typmod: i64) -> TypeFacts {
+    const UNBOUNDED_CHARACTER_OCTETS: i64 = 1_073_741_824;
+    const UTF8_MAXIMUM_OCTETS: i64 = 4;
+    const DEFAULT_TIME_PRECISION: i64 = 6;
+    let Some(ty) = built_in_type(type_oid) else {
+        return TypeFacts::default();
+    };
+    match ty.information_schema {
+        InformationSchemaFacts::None => TypeFacts::default(),
+        InformationSchemaFacts::Text => TypeFacts {
+            character_octet_length: Some(UNBOUNDED_CHARACTER_OCTETS),
+            ..TypeFacts::default()
+        },
+        InformationSchemaFacts::CharacterWithLength => TypeFacts {
+            character_maximum_length: (typmod > 4).then(|| typmod - 4),
+            character_octet_length: Some(if typmod > 4 {
+                (typmod - 4) * UTF8_MAXIMUM_OCTETS
+            } else {
+                UNBOUNDED_CHARACTER_OCTETS
+            }),
+            ..TypeFacts::default()
+        },
+        InformationSchemaFacts::Integer { precision } => TypeFacts {
+            numeric_precision: Some(precision),
+            numeric_precision_radix: Some(2),
+            numeric_scale: Some(0),
+            ..TypeFacts::default()
+        },
+        InformationSchemaFacts::Float { precision } => TypeFacts {
+            numeric_precision: Some(precision),
+            numeric_precision_radix: Some(2),
+            ..TypeFacts::default()
+        },
+        InformationSchemaFacts::Numeric => TypeFacts {
+            numeric_precision: (typmod >= 0).then(|| ((typmod - 4) >> 16) & 0xffff),
+            numeric_precision_radix: Some(10),
+            numeric_scale: (typmod >= 0).then(|| (typmod - 4) & 0xffff),
+            ..TypeFacts::default()
+        },
+        InformationSchemaFacts::Date => TypeFacts {
+            datetime_precision: Some(0),
+            ..TypeFacts::default()
+        },
+        InformationSchemaFacts::Timestamp => TypeFacts {
+            datetime_precision: Some(if typmod >= 0 {
+                typmod
+            } else {
+                DEFAULT_TIME_PRECISION
+            }),
+            ..TypeFacts::default()
+        },
+    }
+}
+
+/// The type of a column as information_schema.columns names it.
+struct ColumnType {
+    data_type: String,
+    udt_schema: String,
+    udt_name: String,
+    /// The type that the column has, or the base type of a domain.
+    true_type_oid: i64,
+    /// The schema and the name of the domain of the column.
+    domain: Option<(String, String)>,
+    domain_is_not_null: bool,
+}
+
+/// The positions of the columns of `pg_type` that information_schema.columns reads.
+struct TypeColumns {
+    oid: usize,
+    name: usize,
+    namespace: usize,
+    length: usize,
+    kind: usize,
+    element: usize,
+    not_null: usize,
+    base_type: usize,
+}
+
+impl TypeColumns {
+    fn new() -> Self {
+        Self {
+            oid: column_index::<PgTypeTable>("oid"),
+            name: column_index::<PgTypeTable>("typname"),
+            namespace: column_index::<PgTypeTable>("typnamespace"),
+            length: column_index::<PgTypeTable>("typlen"),
+            kind: column_index::<PgTypeTable>("typtype"),
+            element: column_index::<PgTypeTable>("typelem"),
+            not_null: column_index::<PgTypeTable>("typnotnull"),
+            base_type: column_index::<PgTypeTable>("typbasetype"),
+        }
+    }
+}
+
+/// FIXME(pg-information-schema): This ports the `data_type`, `udt_name` and `domain_*` parts
+/// of the `columns` view of PostgreSQL's `information_schema.sql`: ARRAY for an array,
+/// `format_type` for a type of `pg_catalog`, USER-DEFINED for any other type, and the base
+/// type for a domain. Like the view, it reads `pg_type`. The FIXME on
+/// `InformationSchemaColumnsTable` says what removes it.
+fn column_type(
+    types: &HashMap<i64, Vec<Value>>,
+    columns: &TypeColumns,
+    namespaces: &HashMap<i64, String>,
+    type_oid: i64,
+) -> ColumnType {
+    let integer =
+        |row: &[Value], column: usize| row[column].as_int().expect("pg_type holds integers");
+    let Some(row) = types.get(&type_oid) else {
+        return ColumnType {
+            data_type: crate::functions::format_type(type_oid, -1),
+            udt_schema: "pg_catalog".to_string(),
+            udt_name: crate::functions::format_type(type_oid, -1),
+            true_type_oid: type_oid,
+            domain: None,
+            domain_is_not_null: false,
+        };
+    };
+    let is_domain = row[columns.kind].to_text() == Some("d");
+    let resolved = if is_domain {
+        types.get(&integer(row, columns.base_type)).unwrap_or(row)
+    } else {
+        row
+    };
+    let is_array =
+        integer(resolved, columns.element) != 0 && integer(resolved, columns.length) == -1;
+    let namespace = integer(resolved, columns.namespace);
+    let schema_of = |namespace: i64| namespaces.get(&namespace).cloned().unwrap_or_default();
+    let data_type = if is_array {
+        "ARRAY".to_string()
+    } else if schema_of(namespace) == "pg_catalog" {
+        crate::functions::format_type(integer(resolved, columns.oid), -1)
+    } else {
+        "USER-DEFINED".to_string()
+    };
+    ColumnType {
+        data_type,
+        udt_schema: schema_of(namespace),
+        udt_name: resolved[columns.name]
+            .to_text()
+            .expect("type names are text")
+            .to_string(),
+        true_type_oid: integer(resolved, columns.oid),
+        domain_is_not_null: is_domain && integer(row, columns.not_null) != 0,
+        domain: is_domain.then(|| {
+            (
+                schema_of(integer(row, columns.namespace)),
+                row[columns.name]
+                    .to_text()
+                    .expect("type names are text")
+                    .to_string(),
+            )
+        }),
+    }
+}
+
+/// FIXME(pg-views): This should be a view, like `InformationSchemaTablesTable`. The FIXME
+/// there says why it is not.
+///
+/// FIXME(pg-information-schema): This ports the `columns` view of PostgreSQL's
+/// `information_schema.sql` as Rust, because tursopg cannot run that file. This table,
+/// `InformationSchemaTablesTable`, `column_type` and the `InformationSchemaFacts` of the
+/// type rows go away when tursopg runs
+/// the `tables` and `columns` views and the `_pg_*` helpers of that file as they are. For
+/// that, tursopg needs:
+/// - the functions `pg_encoding_max_length`, `pg_my_temp_schema`, `pg_is_other_temp_schema`,
+///   `pg_has_role`, `has_table_privilege`, `has_any_column_privilege`,
+///   `has_column_privilege`, `pg_relation_is_updatable` and `pg_column_is_updatable`;
+/// - the helpers `_pg_truetypid`, `_pg_truetypmod`, `_pg_char_max_length`,
+///   `_pg_char_octet_length`, `_pg_numeric_precision`, `_pg_numeric_precision_radix`,
+///   `_pg_numeric_scale`, `_pg_datetime_precision` and `_pg_interval_type`, either as
+///   `CREATE FUNCTION ... LANGUAGE sql` with a `RETURN` body, named parameters, the
+///   operator `^`, `SIMILAR TO ... ESCAPE` and field selection on a row argument
+///   (`$2.typtype`), or as built-in functions with the same names;
+/// - whole rows as arguments, as in `_pg_truetypid(a, t)` with `a` from `pg_attribute`,
+///   and the row types of `pg_attribute` and `pg_type`;
+/// - a type modifier in `CREATE DOMAIN`, for the domain `yes_or_no` (`varchar(3)`);
+/// - a way to create these views, functions and domains in `information_schema` whenever a
+///   database opens, so that a newer version can change them.
+///
+/// Virtual table implementation for information_schema.columns
+#[derive(Debug)]
+struct InformationSchemaColumnsTable;
+
+impl SnapshotRows for InformationSchemaColumnsTable {
+    const SCHEMA: &'static str = "CREATE TABLE pg_information_schema_columns (
+            table_catalog TEXT,
+            table_schema TEXT,
+            table_name TEXT,
+            column_name TEXT,
+            ordinal_position INTEGER,
+            column_default TEXT,
+            is_nullable TEXT,
+            data_type TEXT,
+            character_maximum_length INTEGER,
+            character_octet_length INTEGER,
+            numeric_precision INTEGER,
+            numeric_precision_radix INTEGER,
+            numeric_scale INTEGER,
+            datetime_precision INTEGER,
+            interval_type TEXT,
+            interval_precision INTEGER,
+            character_set_catalog TEXT,
+            character_set_schema TEXT,
+            character_set_name TEXT,
+            collation_catalog TEXT,
+            collation_schema TEXT,
+            collation_name TEXT,
+            domain_catalog TEXT,
+            domain_schema TEXT,
+            domain_name TEXT,
+            udt_catalog TEXT,
+            udt_schema TEXT,
+            udt_name TEXT,
+            scope_catalog TEXT,
+            scope_schema TEXT,
+            scope_name TEXT,
+            maximum_cardinality INTEGER,
+            dtd_identifier TEXT,
+            is_self_referencing TEXT,
+            is_identity TEXT,
+            identity_generation TEXT,
+            identity_start TEXT,
+            identity_increment TEXT,
+            identity_maximum TEXT,
+            identity_minimum TEXT,
+            identity_cycle TEXT,
+            is_generated TEXT,
+            generation_expression TEXT,
+            is_updatable TEXT
+        )";
+    const TABLE_OID: Option<i64> = None;
+    const ESTIMATED_COST: f64 = 1000.0;
+    const ESTIMATED_ROWS: u32 = 1000;
+
+    fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
+        let attrelid = column_index::<PgAttributeTable>("attrelid");
+        let attname = column_index::<PgAttributeTable>("attname");
+        let atttypid = column_index::<PgAttributeTable>("atttypid");
+        let attnum = column_index::<PgAttributeTable>("attnum");
+        let atttypmod = column_index::<PgAttributeTable>("atttypmod");
+        let attnotnull = column_index::<PgAttributeTable>("attnotnull");
+        let attidentity = column_index::<PgAttributeTable>("attidentity");
+        let attgenerated = column_index::<PgAttributeTable>("attgenerated");
+        let adrelid = column_index::<PgAttrdefTable>("adrelid");
+        let adnum = column_index::<PgAttrdefTable>("adnum");
+        let adbin = column_index::<PgAttrdefTable>("adbin");
+        let type_columns = TypeColumns::new();
+        let integer = |value: &Value| value.as_int().expect("catalog numbers are integers");
+        let text = |value: &Value| value.to_text().expect("catalog names are text").to_string();
+        let nullable_integer = |value: Option<i64>| value.map_or(Value::Null, Value::from_i64);
+
+        let catalog = db_name_from_path(conn.db_file_path());
+        let namespaces = namespace_names(conn);
+        let types: HashMap<i64, Vec<Value>> = PgTypeTable::load_rows(conn)
+            .into_iter()
+            .map(|row| (integer(&row[type_columns.oid]), row))
+            .collect();
+        let defaults: HashMap<(i64, i64), String> = PgAttrdefTable::load_rows(conn)
+            .into_iter()
+            .map(|row| {
+                (
+                    (integer(&row[adrelid]), integer(&row[adnum])),
+                    text(&row[adbin]),
+                )
+            })
+            .collect();
+        let mut attributes: HashMap<i64, Vec<Vec<Value>>> = HashMap::default();
+        for row in PgAttributeTable::load_rows(conn) {
+            if integer(&row[attnum]) > 0 {
+                attributes
+                    .entry(integer(&row[attrelid]))
+                    .or_default()
+                    .push(row);
+            }
+        }
+
+        let mut rows = Vec::new();
+        for relation in information_schema_relations(conn) {
+            let mut relation_attributes = attributes.remove(&relation.oid).unwrap_or_default();
+            relation_attributes.sort_by_key(|row| integer(&row[attnum]));
+            for attribute in relation_attributes {
+                let ordinal = integer(&attribute[attnum]);
+                let type_oid = integer(&attribute[atttypid]);
+                let column_type = column_type(&types, &type_columns, &namespaces, type_oid);
+                let typmod = if column_type.domain.is_some() {
+                    -1
+                } else {
+                    integer(&attribute[atttypmod])
+                };
+                let facts = type_facts(column_type.true_type_oid, typmod);
+                let (domain_catalog, domain_schema, domain_name) = match column_type.domain {
+                    Some((schema, name)) => (
+                        Value::build_text(catalog.clone()),
+                        Value::build_text(schema),
+                        Value::build_text(name),
+                    ),
+                    None => (Value::Null, Value::Null, Value::Null),
+                };
+                let identity = text(&attribute[attidentity]);
+                let generated = !text(&attribute[attgenerated]).is_empty();
+                let definition = defaults.get(&(relation.oid, ordinal)).cloned();
+                let (column_default, generation_expression) = if generated {
+                    (None, definition)
+                } else {
+                    (definition, None)
+                };
+                let optional_text =
+                    |value: Option<String>| value.map_or(Value::Null, Value::build_text);
+                rows.push(vec![
+                    Value::build_text(catalog.clone()),
+                    Value::build_text(relation.schema.clone()),
+                    Value::build_text(relation.name.clone()),
+                    attribute[attname].clone(),
+                    Value::from_i64(ordinal),
+                    optional_text(column_default),
+                    Value::build_text(
+                        if integer(&attribute[attnotnull]) == 0 && !column_type.domain_is_not_null {
+                            "YES"
+                        } else {
+                            "NO"
+                        },
+                    ),
+                    Value::build_text(column_type.data_type),
+                    nullable_integer(facts.character_maximum_length),
+                    nullable_integer(facts.character_octet_length),
+                    nullable_integer(facts.numeric_precision),
+                    nullable_integer(facts.numeric_precision_radix),
+                    nullable_integer(facts.numeric_scale),
+                    nullable_integer(facts.datetime_precision),
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    domain_catalog,
+                    domain_schema,
+                    domain_name,
+                    Value::build_text(catalog.clone()),
+                    Value::build_text(column_type.udt_schema),
+                    Value::build_text(column_type.udt_name),
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::build_text(ordinal.to_string()),
+                    Value::build_text("NO"),
+                    Value::build_text(if identity.is_empty() { "NO" } else { "YES" }),
+                    match identity.as_str() {
+                        "a" => Value::build_text("ALWAYS"),
+                        "d" => Value::build_text("BY DEFAULT"),
+                        _ => Value::Null,
+                    },
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::build_text("NO"),
+                    Value::build_text(if generated { "ALWAYS" } else { "NEVER" }),
+                    optional_text(generation_expression),
+                    Value::build_text(if relation.is_view { "NO" } else { "YES" }),
+                ]);
+            }
+        }
+        rows
     }
 }
 
@@ -2892,6 +3433,16 @@ pub(crate) fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions 
         "pg_information_schema_schemata",
         VTabKind::TableValuedFunction,
         SnapshotCatalog::<SchemataTable>(PhantomData),
+    );
+    options = options.native_module(
+        "pg_information_schema_tables",
+        VTabKind::TableValuedFunction,
+        SnapshotCatalog::<InformationSchemaTablesTable>(PhantomData),
+    );
+    options = options.native_module(
+        "pg_information_schema_columns",
+        VTabKind::TableValuedFunction,
+        SnapshotCatalog::<InformationSchemaColumnsTable>(PhantomData),
     );
     options = options.native_module(
         "pg_get_tabledef",
@@ -4873,6 +5424,21 @@ pub(crate) fn unique_set_is_primary_key(table: &BTreeTable, set: &UniqueSet) -> 
 mod tests {
     use super::*;
     use crate::{Database, Numeric, PlatformIO, StepResult};
+
+    #[test]
+    fn column_index_finds_a_column_by_its_name_in_the_declared_schema() {
+        assert_eq!(column_index::<PgClassTable>("oid"), RelationRow::OID_COLUMN);
+        assert_eq!(
+            column_index::<PgClassTable>("relnamespace"),
+            RelationRow::NAMESPACE_OID_COLUMN
+        );
+        assert_eq!(
+            column_index::<PgClassTable>("relkind"),
+            RelationRow::KIND_COLUMN
+        );
+        assert_eq!(column_index::<PgAttributeTable>("attname"), 1);
+        assert_eq!(column_index::<PgAttributeTable>("tableoid"), 26);
+    }
     use tempfile::tempdir;
     use turso_core::{ConnectOpts, SessionRole};
 
