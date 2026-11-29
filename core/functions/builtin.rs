@@ -24,9 +24,9 @@ use crate::translate::roles;
 use crate::types::AsValueRef;
 use crate::vdbe::array::{
     compute_array_length_at_dim, compute_array_lower_at_dim, compute_array_upper_at_dim,
-    exec_array_append, exec_array_cat, exec_array_contains, exec_array_contains_all,
-    exec_array_overlap, exec_array_position, exec_array_prepend, exec_array_remove,
-    exec_array_slice, exec_array_to_string, exec_string_to_array,
+    compute_cardinality, exec_array_append, exec_array_cat, exec_array_contains,
+    exec_array_contains_all, exec_array_overlap, exec_array_position, exec_array_prepend,
+    exec_array_remove, exec_array_slice, exec_array_to_string, exec_string_to_array,
 };
 use crate::vdbe::{registers_to_ref_values, Register};
 use crate::{LimboError, Value, ValueRef};
@@ -428,6 +428,7 @@ pub(crate) fn resolve_builtin_function_name(
         "array_set_element" => Ok(Some(Func::Scalar(ScalarFunc::ArraySetElement))),
         // Array functions
         "array_length" => Ok(Some(Func::Scalar(ScalarFunc::ArrayLength))),
+        "cardinality" => Ok(Some(Func::Scalar(ScalarFunc::Cardinality))),
         "array_lower" => Ok(Some(Func::Scalar(ScalarFunc::ArrayLower))),
         "array_upper" => Ok(Some(Func::Scalar(ScalarFunc::ArrayUpper))),
         "array_append" => Ok(Some(Func::Scalar(ScalarFunc::ArrayAppend))),
@@ -1204,6 +1205,12 @@ pub fn call_builtin_scalar(
                     None => Value::Null,
                 },
             )
+        }
+        ScalarFunc::Cardinality => {
+            check_arg_count(args, 2)?;
+            let dimensions = args[1].get_value().as_int().unwrap_or(1);
+            Ok(compute_cardinality(args[0].get_value(), dimensions)
+                .map_or(Value::Null, Value::from_i64))
         }
         ScalarFunc::ArrayLower | ScalarFunc::ArrayUpper => {
             check_arg_count(args, 2)?;

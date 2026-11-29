@@ -280,15 +280,12 @@ expect {
 
 # B-37: array_length / cardinality
 @setup t_id_s_n_arr_ia_j_ok_with_rows
-@compat-gap "function:array_length"
 test array-length-cardinality {
     SELECT array_length(arr, 1), cardinality(arr) FROM t WHERE id = 1;
 }
 expect {
     2|2
 }
-@sqlstate 42883
-expect @tursopg error {}
 
 # B-38: unnest
 @setup t_id_s_n_arr_ia_j_ok_with_rows

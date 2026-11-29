@@ -807,6 +807,18 @@ expect error {permission denied for table pg_operator}
 @sqlstate 42501
 expect @tursopg error {cannot delete from pg_catalog table "pg_operator"}
 
+# pg_proc has the row of PostgreSQL for cardinality.
+test pg-proc-lists-cardinality {
+    SELECT oid, proname, pronamespace, proowner, prolang, procost::int, prorows::int, provariadic,
+           prokind, prosecdef, proleakproof, proisstrict, proretset, provolatile, proparallel,
+           pronargs, pronargdefaults, prorettype, proargtypes::text
+    FROM pg_proc
+    WHERE proname = 'cardinality';
+}
+expect {
+    3179|cardinality|11|10|12|1|0|0|f|f|f|t|f|i|s|1|0|23|2277
+}
+
 # pg_proc has the rows of PostgreSQL for the functions of the frontend: the
 # aggregates count, sum, avg, min, max, stddev and string_agg over the number,
 # text, bytea, date and timestamp types, and a few scalar functions.
