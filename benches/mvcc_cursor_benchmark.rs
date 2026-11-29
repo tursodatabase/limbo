@@ -29,6 +29,10 @@
 //!   - scan_with_writes : a scan where another connection inserts rows between the
 //!     steps of the scan.
 //!   - ends        : ORDER BY ... LIMIT 1 at each end of the table and of an index.
+//!   - range       : a range scan of the table and of an index whose range ends at the
+//!     last visible row, with hidden entries after the end of the range. The `_all`
+//!     variants have a range that holds all the hidden entries, so they measure the
+//!     cost of a hidden entry in a range with an end.
 //!
 //! Only the query is measured. The database is built before the measurement.
 //!
@@ -149,6 +153,47 @@ fn ends_index_last(bencher: Bencher, kind: &str) {
         "SCAN t USING COVERING INDEX t_k",
         LAST_VISIBLE,
     );
+}
+
+// --- range ---------------------------------------------------------------------
+
+#[turso_macros::divan_bench_single_call(args = ["mvstore", "btree"])]
+fn range_rowid(bencher: Bencher, kind: &str) {
+    let sql = format!("SELECT sum(w) FROM t WHERE {}", visible_range("id"));
+    let plan = "SEARCH t USING INTEGER PRIMARY KEY (rowid>=? AND rowid<=?)";
+    bench_scan(bencher, kind, &sql, plan, VISIBLE_SUM);
+}
+
+#[turso_macros::divan_bench_single_call(args = ["mvstore", "btree"])]
+fn range_index(bencher: Bencher, kind: &str) {
+    let sql = format!("SELECT sum(k) FROM t WHERE {}", visible_range("k"));
+    let plan = "SEARCH t USING COVERING INDEX t_k (k>=? AND k<=?)";
+    bench_scan(bencher, kind, &sql, plan, VISIBLE_SUM);
+}
+
+#[turso_macros::divan_bench_single_call(args = ["mvstore", "btree"])]
+fn range_rowid_all(bencher: Bencher, kind: &str) {
+    let sql = format!("SELECT sum(w) FROM t WHERE {}", full_range("id"));
+    let plan = "SEARCH t USING INTEGER PRIMARY KEY (rowid>=? AND rowid<=?)";
+    bench_scan(bencher, kind, &sql, plan, VISIBLE_SUM);
+}
+
+#[turso_macros::divan_bench_single_call(args = ["mvstore", "btree"])]
+fn range_index_all(bencher: Bencher, kind: &str) {
+    let sql = format!("SELECT sum(k) FROM t WHERE {}", full_range("k"));
+    let plan = "SEARCH t USING COVERING INDEX t_k (k>=? AND k<=?)";
+    bench_scan(bencher, kind, &sql, plan, VISIBLE_SUM);
+}
+
+/// The range of the visible rows. `HIDDEN / 2` hidden entries come after its end, and
+/// the scan must not step over them.
+fn visible_range(column: &str) -> String {
+    format!("{column} BETWEEN {FIRST_VISIBLE} AND {LAST_VISIBLE}")
+}
+
+/// A range that holds all the rows of the table.
+fn full_range(column: &str) -> String {
+    format!("{column} BETWEEN 0 AND {}", HIDDEN + VISIBLE)
 }
 
 /// Runs `sql` on the table of [`build_scan_table`]. `sql` must have the query plan
