@@ -2926,3 +2926,76 @@ fn test_first_rowid_allocation_reads_hidden_rows_once() {
         );
     }
 }
+
+/// Yields at each step of the B-tree head, as a page read that misses the page cache does.
+#[derive(Debug)]
+struct YieldAtBtreeSteps;
+
+impl YieldInjector for YieldAtBtreeSteps {
+    fn should_yield(&self, _instance: u64, _key: u64, point: YieldPoint) -> bool {
+        point == CursorYieldPoint::AdvanceBtreeForwardProgress.point()
+            || point == CursorYieldPoint::AdvanceBtreeBackwardProgress.point()
+    }
+}
+
+/// Runs `sql` on `conn`, and makes `writer` commit an insert into table `other` at each
+/// yield. Returns the rows, the cursor work and the number of yields.
+fn run_with_writer_at_yields(
+    conn: &Arc<Connection>,
+    writer: &Arc<Connection>,
+    sql: &str,
+) -> (Vec<Vec<Value>>, CursorWork, usize) {
+    conn.set_yield_injector(Some(Arc::new(YieldAtBtreeSteps)));
+    let mut stmt = conn
+        .prepare(sql)
+        .unwrap_or_else(|e| panic!("prepare `{sql}` failed: {e}"));
+    let (mut rows, mut yields) = (Vec::new(), 0);
+    loop {
+        match stmt.step().unwrap() {
+            StepResult::IO => stmt._io().step().unwrap(),
+            StepResult::Yield => {
+                yields += 1;
+                run(writer, "INSERT INTO other(v) VALUES (0)");
+            }
+            StepResult::Row => rows.push(stmt.row().unwrap().get_values().cloned().collect()),
+            StepResult::Done => break,
+            other => panic!("`{sql}`: unexpected {other:?}"),
+        }
+    }
+    conn.set_yield_injector(None);
+    let work = stmt.metrics().cursor_work;
+    (rows, work, yields)
+}
+
+/// The first rowid allocation over a table whose rows are all hidden must read them once,
+/// also when another transaction writes while the allocation waits on IO.
+#[test]
+fn test_first_rowid_allocation_with_foreign_writes_reads_hidden_rows_once() {
+    let n = 4 * N;
+    let mut db = MvccTestDbNoConn::new_with_random_db();
+    {
+        let conn = db.connect();
+        run(&conn, "PRAGMA mvcc_checkpoint_threshold = -1");
+        run(&conn, "CREATE TABLE t(id INTEGER PRIMARY KEY, a)");
+        run(&conn, "CREATE TABLE other(id INTEGER PRIMARY KEY, v INT)");
+        run(
+            &conn,
+            &format!("INSERT INTO t SELECT value, value FROM generate_series(1, {n})"),
+        );
+        run(&conn, "PRAGMA wal_checkpoint(TRUNCATE)");
+        run(&conn, "DELETE FROM t");
+    }
+    db.restart();
+    let conn = db.connect();
+    let writer = db.connect();
+    run(&conn, "BEGIN CONCURRENT");
+    let (_, work, yields) =
+        run_with_writer_at_yields(&conn, &writer, "INSERT INTO t(a) VALUES ('n1')");
+    run(&conn, "COMMIT");
+    let n = n as u64;
+    assert!(yields > 0, "the allocation did not yield");
+    assert!(
+        work.btree_rows_examined <= n + 1 && work.mvcc_entries_examined <= n + 1,
+        "the allocation reads the hidden rows more than once: {work:?}"
+    );
+}
