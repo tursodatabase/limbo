@@ -455,17 +455,17 @@ array_slice(array, start, end)
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `array` | BLOB/TEXT | The source array |
-| `start` | INTEGER | Start subscript (inclusive). NULL means the start of the array |
+| `start` | INTEGER | Start subscript (inclusive) |
 | `end` | INTEGER | End subscript (inclusive) |
 
-**Returns:** BLOB -- a new array, starting at 1, with the elements from subscript `start` to subscript `end`.
+**Returns:** BLOB -- a new array, starting at 1, with the elements from subscript `start` to subscript `end`. NULL if the array, `start` or `end` is NULL.
 
 ```sql
 SELECT array_slice(ARRAY[1, 2, 3, 4], 2, 3);
 -- {2,3}
 
 SELECT array_slice(ARRAY[1, 2, 3, 4], NULL, 2);
--- {1,2}
+-- NULL
 ```
 
 ### array_to_string

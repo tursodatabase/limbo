@@ -611,17 +611,17 @@ expect {
 }
 
 test array-slice-null-start {
-    SELECT array_slice('{1,2,3,4}', NULL, 2);
+    SELECT array_slice('{1,2,3,4}', NULL, 2) IS NULL;
 }
 expect {
-    {1,2}
+    1
 }
 
 test array-slice-null-end {
-    SELECT array_slice('{1,2,3,4}', 2, NULL);
+    SELECT array_slice('{1,2,3,4}', 2, NULL) IS NULL;
 }
 expect {
-    {}
+    1
 }
 
 test array-slice-negative-start {

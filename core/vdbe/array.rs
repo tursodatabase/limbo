@@ -522,7 +522,10 @@ fn array_find_streaming(
 }
 
 pub(crate) fn exec_array_slice(arr: &Value, start: &Value, end: &Value) -> Result<Value> {
-    if matches!(arr, Value::Null) {
+    if [arr, start, end]
+        .iter()
+        .any(|value| matches!(value, Value::Null))
+    {
         return Ok(Value::Null);
     }
     let Some(array) = array_from_any(arr) else {

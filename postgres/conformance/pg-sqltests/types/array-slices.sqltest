@@ -1,0 +1,53 @@
+# A slice may leave out its lower bound, its upper bound, or both. A bound
+# that is left out is the first or the last subscript of the array.
+
+@database :memory:
+
+setup t_a {
+    CREATE TABLE t (id int, a int[]);
+    INSERT INTO t VALUES (1, '{10,20,30,40}'), (2, '[0:2]={1,2,3}');
+}
+
+@setup t_a
+test slice-without-a-lower-bound {
+    SELECT a[:2] FROM t ORDER BY id;
+}
+expect {
+    {10,20}
+    {1,2,3}
+}
+
+@setup t_a
+test slice-without-an-upper-bound {
+    SELECT a[2:] FROM t ORDER BY id;
+}
+expect {
+    {20,30,40}
+    {3}
+}
+
+@setup t_a
+test slice-without-either-bound {
+    SELECT a[:] FROM t ORDER BY id;
+}
+expect {
+    {10,20,30,40}
+    {1,2,3}
+}
+
+test slice-of-a-literal-without-a-bound {
+    SELECT (ARRAY[1,2,3])[:0], (ARRAY[1,2,3])[5:], (ARRAY[1,2,3])[:2], (ARRAY[1,2,3])[2:];
+}
+expect {
+    {}|{}|{1,2}|{2,3}
+}
+
+test a-null-bound-makes-a-null-slice {
+    SELECT (ARRAY[1,2,3])[NULL:] IS NULL,
+           (ARRAY[1,2,3])[:NULL] IS NULL,
+           (ARRAY[1,2,3])[NULL:3] IS NULL,
+           (ARRAY[1,2,3])[2:NULL] IS NULL;
+}
+expect {
+    t|t|t|t
+}

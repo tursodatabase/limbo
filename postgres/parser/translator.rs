@@ -4009,21 +4009,18 @@ impl PostgreSQLTranslator {
                     match &step.node {
                         Some(pg_query::protobuf::node::Node::AIndices(indices)) => {
                             if indices.is_slice {
-                                // Slice: expr[start:end] → array_slice(expr, start, end)
-                                let start = indices.lidx.as_ref().ok_or_else(|| {
-                                    ParseError::sqlstate(
-                                        SQLSTATE_FEATURE_NOT_SUPPORTED,
-                                        "Array slice missing lower index",
-                                    )
-                                })?;
-                                let end = indices.uidx.as_ref().ok_or_else(|| {
-                                    ParseError::sqlstate(
-                                        SQLSTATE_FEATURE_NOT_SUPPORTED,
-                                        "Array slice missing upper index",
-                                    )
-                                })?;
-                                let start_expr = self.translate_expr(start)?;
-                                let end_expr = self.translate_expr(end)?;
+                                // Slice: expr[start:end] → array_slice(expr, start, end).
+                                // A bound that is left out is the smallest or the
+                                // largest subscript, and a slice clamps its bounds
+                                // to the array.
+                                let start_expr = match indices.lidx.as_ref() {
+                                    Some(start) => self.translate_expr(start)?,
+                                    None => integer_literal(i64::from(i32::MIN)),
+                                };
+                                let end_expr = match indices.uidx.as_ref() {
+                                    Some(end) => self.translate_expr(end)?,
+                                    None => integer_literal(i64::from(i32::MAX)),
+                                };
                                 expr = ast::Expr::FunctionCall {
                                     name: exact_name("array_slice"),
                                     distinctness: None,
