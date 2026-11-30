@@ -781,9 +781,9 @@ pub(crate) fn type_ordering(ty: &ExprType, schema: &Schema) -> Option<TypeOrderi
                 ExprType::Builtin(BuiltinType::Text) | ExprType::Untyped
             );
             Some(if element_is_text {
-                TypeOrdering::TEXT_ARRAY
+                TypeOrdering::text_array()
             } else {
-                TypeOrdering::ARRAY
+                TypeOrdering::array()
             })
         }
         ExprType::Builtin(_)

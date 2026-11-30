@@ -248,7 +248,7 @@ fn index_key_with_a_version_1_numeric_is_refused_before_it_is_ordered() {
             .unwrap(),
         )
     };
-    let numeric = CollationSeq::Type(crate::type_ordering::TypeOrdering::NUMERIC);
+    let numeric = CollationSeq::Type(crate::type_ordering::TypeOrdering::numeric());
     let key = |value: Value, collation| {
         let record = ImmutableRecord::from_values(&[value], 1).unwrap();
         SortableIndexKey::new_from_payload_in(record.get_payload(), info(collation), TursoAllocator)
