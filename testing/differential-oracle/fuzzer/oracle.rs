@@ -711,7 +711,9 @@ fn chosen_columns(
                 let comparison = prepared[0].comparisons[position];
                 (
                     comparison.collation.or_binary(),
-                    comparison.numbers == Numbers::BOTH,
+                    comparison
+                        .kinds
+                        .is_some_and(ValueKinds::integer_matches_real),
                 )
             }
         })
@@ -871,15 +873,16 @@ struct PreparedArm<'a> {
 struct Comparison {
     /// The collation of the result expression.
     collation: ExprCollation,
-    /// Which numbers with an integer value the column holds.
-    numbers: Numbers,
+    /// The kinds of value the column holds; `None` when the oracle cannot
+    /// tell them.
+    kinds: Option<ValueKinds>,
 }
 
 impl Comparison {
     /// A column that the oracle cannot read.
     const UNKNOWN: Comparison = Comparison {
         collation: ExprCollation::Unknown,
-        numbers: Numbers::BOTH,
+        kinds: None,
     };
 }
 
@@ -914,10 +917,9 @@ fn prepare_arm<'a>(
                         } else {
                             ExprCollation::Unknown
                         },
-                        numbers: exprs
-                            .iter()
-                            .map(|expr| expression_numbers(expr))
-                            .fold(Numbers::NONE, Numbers::union),
+                        kinds: exprs.iter().try_fold(ValueKinds::NONE, |union, expr| {
+                            Some(union.union(expr_kinds(expr, &scope)?))
+                        }),
                     }
                 })
                 .collect();
@@ -934,29 +936,37 @@ fn prepare_arm<'a>(
         } => {
             let scope = ArmScope::new(sqlite_conn, select.with.as_ref(), from.as_ref());
             let expanded = expand_result_columns(result_columns, &scope.items);
-            let comparisons =
-                match origin_columns(sqlite_conn, &arm_select(select, arm).to_string()) {
-                    Some(origins) => (0..width)
-                        .map(|position| match origins.get(position) {
-                            Some(Some(origin)) => Comparison {
-                                collation: ChosenValueCollation::from_name(&origin.collation)
-                                    .map_or(ExprCollation::Unknown, ExprCollation::Defined),
-                                numbers: declared_type_numbers(&origin.declared_type),
-                            },
-                            _ => match expanded
-                                .as_ref()
-                                .and_then(|expanded| expanded.get(position))
-                            {
-                                Some(ResultColumn::Expr(expr, _)) => Comparison {
-                                    collation: expr_collation(expr, &scope),
-                                    numbers: result_expression_numbers(expr, &scope),
-                                },
-                                _ => Comparison::UNKNOWN,
-                            },
-                        })
-                        .collect(),
-                    None => vec![Comparison::UNKNOWN; width],
-                };
+            // SQLite reports the table column behind a column reference,
+            // also one through a view, CTE or subquery, and behind a scalar
+            // subquery, which has no collation; so only a column reference
+            // takes the column's collation and type.
+            let origins = origin_columns(sqlite_conn, &arm_select(select, arm).to_string());
+            let comparisons = (0..width)
+                .map(|position| {
+                    let expr = match expanded
+                        .as_ref()
+                        .and_then(|expanded| expanded.get(position))
+                    {
+                        Some(ResultColumn::Expr(expr, _)) => expr,
+                        _ => return Comparison::UNKNOWN,
+                    };
+                    let origin = origins
+                        .as_ref()
+                        .and_then(|origins| origins.get(position))
+                        .and_then(Option::as_ref);
+                    match origin {
+                        Some(origin) if is_column_reference(expr) => Comparison {
+                            collation: ChosenValueCollation::from_name(&origin.collation)
+                                .map_or(ExprCollation::Unknown, ExprCollation::Defined),
+                            kinds: Some(declared_type_kinds(&origin.declared_type)),
+                        },
+                        _ => Comparison {
+                            collation: expr_collation(expr, &scope),
+                            kinds: expr_kinds(expr, &scope),
+                        },
+                    }
+                })
+                .collect();
             PreparedArm {
                 scope,
                 expanded,
@@ -981,11 +991,13 @@ fn compound_comparison(
         .map(|arm| arm.comparisons[position].collation)
         .find(|collation| *collation != ExprCollation::Undefined)
         .map_or(Some(ChosenValueCollation::Binary), ExprCollation::or_binary);
-    let numbers = arms
-        .iter()
-        .map(|arm| arm.comparisons[position].numbers)
-        .fold(Numbers::NONE, Numbers::union);
-    (collation, numbers == Numbers::BOTH)
+    let kinds = arms.iter().try_fold(ValueKinds::NONE, |union, arm| {
+        Some(union.union(arm.comparisons[position].kinds?))
+    });
+    (
+        collation,
+        kinds.is_some_and(ValueKinds::integer_matches_real),
+    )
 }
 
 /// The collation of GROUP BY `term`, which groups by the result column
@@ -1261,8 +1273,9 @@ fn is_plain_table(
 /// reference, also under CAST or a unary `+`, gives the column's collation;
 /// another expression with a COLLATE operator in an operand takes the
 /// collation from its leftmost such operand; any other expression has none.
-/// The oracle cannot tell the collation of an expression with a subquery, a
-/// FILTER, OVER or ORDER BY clause, or a column of a view, CTE or subquery.
+/// A scalar subquery has none. The oracle cannot tell the collation of an
+/// expression with an IN subquery, a FILTER, OVER or ORDER BY clause, or a
+/// column of a view, CTE or subquery.
 fn expr_collation(expr: &Expr, scope: &ArmScope) -> ExprCollation {
     match expr {
         Expr::Collate(_, name) => ChosenValueCollation::from_name(name.as_str())
@@ -1321,6 +1334,9 @@ fn operands(expr: &Expr) -> Option<Vec<&Expr>> {
         | Expr::DoublyQualified(..)
         | Expr::Variable(_)
         | Expr::FunctionCallStar { .. } => Vec::new(),
+        // SQLite does not carry a COLLATE operator out of a subquery, so a
+        // subquery has no collation, also when its result column has one.
+        Expr::Subquery(_) | Expr::Exists(_) => Vec::new(),
         Expr::Collate(operand, _)
         | Expr::Unary(_, operand)
         | Expr::IsNull(operand)
@@ -1371,25 +1387,216 @@ fn operands(expr: &Expr) -> Option<Vec<&Expr>> {
     })
 }
 
-/// Which numbers with an integer value the result column `expr` can hold.
-/// A reference to a table column holds what its type affinity stores, also
-/// under a unary `+` or COLLATE, which keep the value; `||` holds text; see
-/// `expression_numbers` for other expressions.
-fn result_expression_numbers(expr: &Expr, scope: &ArmScope) -> Numbers {
-    match expr {
-        Expr::Unary(UnaryOperator::Positive, operand) | Expr::Collate(operand, _) => {
-            result_expression_numbers(operand, scope)
+/// The kinds of value that the result column `expr` can produce; `None`
+/// when the oracle cannot tell them. A table column produces what its type
+/// affinity stores; other expressions follow SQLite's rules for operators
+/// and functions, which `typeof` shows. An expression or function that is
+/// not listed here gives `None`, so that its column compares exactly.
+fn expr_kinds(expr: &Expr, scope: &ArmScope) -> Option<ValueKinds> {
+    let kinds = |expr: &Expr| expr_kinds(expr, scope);
+    let all = |exprs: &mut dyn Iterator<Item = &Expr>| {
+        let mut union = ValueKinds::NONE;
+        for expr in exprs {
+            union = union.union(kinds(expr)?);
         }
-        Expr::Parenthesized(exprs) if exprs.len() == 1 => {
-            result_expression_numbers(&exprs[0], scope)
-        }
+        Some(union)
+    };
+    Some(match expr {
+        Expr::Literal(literal) => literal_kinds(literal)?,
         Expr::Id(_) | Expr::Name(_) | Expr::Qualified(..) | Expr::DoublyQualified(..) => {
-            scope.column_origin(expr).map_or(Numbers::BOTH, |origin| {
-                declared_type_numbers(&origin.declared_type)
-            })
+            declared_type_kinds(&scope.column_origin(expr)?.declared_type)
         }
-        Expr::Binary(_, Operator::Concat, _) => Numbers::NONE,
-        _ => expression_numbers(expr),
+        Expr::Parenthesized(exprs) if exprs.len() == 1 => kinds(&exprs[0])?,
+        // A unary `+` and COLLATE keep the value.
+        Expr::Unary(UnaryOperator::Positive, operand) | Expr::Collate(operand, _) => {
+            kinds(operand)?
+        }
+        Expr::Unary(UnaryOperator::Negative, operand) => {
+            let operand = kinds(operand)?;
+            ValueKinds {
+                fraction: operand.fraction,
+                ..operand.as_numbers()
+            }
+        }
+        Expr::Unary(UnaryOperator::Not | UnaryOperator::BitwiseNot, _) => ValueKinds::INTEGER,
+        Expr::Binary(left, operator, right) => match operator {
+            Operator::Add
+            | Operator::Subtract
+            | Operator::Multiply
+            | Operator::Divide
+            | Operator::Modulus => arithmetic_kinds(kinds(left)?, *operator, kinds(right)?),
+            Operator::Concat => ValueKinds::TEXT,
+            Operator::ArrowRight
+            | Operator::ArrowRightShift
+            | Operator::ArrayContains
+            | Operator::ArrayOverlap => return None,
+            _ => ValueKinds::INTEGER,
+        },
+        Expr::Between { .. }
+        | Expr::InList { .. }
+        | Expr::InSelect { .. }
+        | Expr::InTable { .. }
+        | Expr::Exists(_)
+        | Expr::IsNull(_)
+        | Expr::NotNull(_)
+        | Expr::Like { .. } => ValueKinds::INTEGER,
+        Expr::Cast { expr, type_name } => {
+            let operand = kinds(expr)?;
+            let type_name = type_name.as_ref().map_or(String::new(), |type_name| {
+                type_name.name.to_ascii_uppercase()
+            });
+            cast_kinds(operand, &type_name)
+        }
+        Expr::Case {
+            when_then_pairs,
+            else_expr,
+            ..
+        } => all(&mut when_then_pairs
+            .iter()
+            .map(|(_, then)| &**then)
+            .chain(else_expr.as_deref()))?,
+        Expr::FunctionCallStar { name, filter_over } => {
+            if filter_over.over_clause.is_none() && name.as_str().eq_ignore_ascii_case("count") {
+                ValueKinds::INTEGER
+            } else {
+                return None;
+            }
+        }
+        Expr::FunctionCall {
+            name,
+            args,
+            order_by,
+            within_group,
+            filter_over,
+            ..
+        } => {
+            if !order_by.is_empty() || !within_group.is_empty() || filter_over.over_clause.is_some()
+            {
+                return None;
+            }
+            let arg = |index: usize| args.get(index).map(|arg| &**arg);
+            match name.as_str().to_ascii_lowercase().as_str() {
+                // These return one of their arguments unchanged.
+                "coalesce" | "ifnull" | "min" | "max" => all(&mut args.iter().map(|arg| &**arg))?,
+                // iif(condition, value, ..., else): a value follows each
+                // condition, and an odd count of arguments ends with else.
+                "iif" | "if" => all(&mut args.iter().enumerate().filter_map(|(index, arg)| {
+                    (index % 2 == 1 || (args.len() % 2 == 1 && index == args.len() - 1))
+                        .then_some(&**arg)
+                }))?,
+                "nullif" | "likely" | "unlikely" | "likelihood" => kinds(arg(0)?)?,
+                "count" | "length" | "octet_length" | "instr" | "unicode" | "sign" | "random"
+                | "changes" | "total_changes" | "last_insert_rowid" | "glob" | "like" => {
+                    ValueKinds::INTEGER
+                }
+                "total" | "avg" | "round" => ValueKinds::REAL,
+                "abs" => {
+                    let operand = kinds(arg(0)?)?;
+                    ValueKinds {
+                        integer: operand.integer,
+                        real: operand.real || operand.text,
+                        fraction: operand.fraction,
+                        text: false,
+                    }
+                }
+                // sum() returns an integer while every value is an integer,
+                // and a real once one is a real; text counts as the number
+                // it starts with.
+                "sum" | "ceil" | "ceiling" | "floor" | "trunc" => {
+                    let operand = kinds(arg(0)?)?.as_numbers();
+                    ValueKinds {
+                        real: operand.real || operand.fraction,
+                        fraction: false,
+                        ..operand
+                    }
+                }
+                "upper" | "lower" | "trim" | "ltrim" | "rtrim" | "substr" | "substring"
+                | "replace" | "hex" | "quote" | "printf" | "format" | "char" | "typeof"
+                | "group_concat" | "string_agg" | "unhex" | "zeroblob" | "randomblob"
+                | "soundex" | "concat" | "concat_ws" => ValueKinds::TEXT,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    })
+}
+
+/// The kinds of value of the literal `literal`. A numeric literal is an
+/// integer when it is written without a decimal point or exponent and fits
+/// in 64 bits; otherwise it is a real. `None` for a keyword.
+fn literal_kinds(literal: &Literal) -> Option<ValueKinds> {
+    Some(match literal {
+        Literal::Numeric(number) => {
+            let is_hex = number.starts_with("0x") || number.starts_with("0X");
+            if is_hex || (!number.contains(['.', 'e', 'E']) && number.parse::<i64>().is_ok()) {
+                ValueKinds::INTEGER
+            } else {
+                match number.parse::<f64>() {
+                    Ok(real) if real_equals_an_integer(real) => ValueKinds::REAL,
+                    _ => ValueKinds::FRACTION,
+                }
+            }
+        }
+        Literal::True | Literal::False => ValueKinds::INTEGER,
+        Literal::Null => ValueKinds::NONE,
+        Literal::String(_)
+        | Literal::Blob(_)
+        | Literal::CurrentDate
+        | Literal::CurrentTime
+        | Literal::CurrentTimestamp => ValueKinds::TEXT,
+        Literal::Keyword(_) => return None,
+    })
+}
+
+/// Whether the real `real` equals some 64-bit integer.
+fn real_equals_an_integer(real: f64) -> bool {
+    real.fract() == 0.0
+        && (-9.223_372_036_854_775_808e18..9.223_372_036_854_775_808e18).contains(&real)
+}
+
+/// The kinds of value of `left operator right` for the arithmetic operators
+/// `+`, `-`, `*`, `/` and `%`: an integer when both operands are integers,
+/// else a real. SQLite converts text and blobs to the number they start
+/// with, which is an integer or a real. Adding an integer to a real with a
+/// fractional part keeps the fractional part; other mixes can give a real
+/// that equals an integer, such as 2.5 * 2 or 2.5 % 2.
+fn arithmetic_kinds(left: ValueKinds, operator: Operator, right: ValueKinds) -> ValueKinds {
+    let (left, right) = (left.as_numbers(), right.as_numbers());
+    if left == ValueKinds::NONE || right == ValueKinds::NONE {
+        return ValueKinds::NONE;
+    }
+    let real = match operator {
+        Operator::Add | Operator::Subtract => {
+            left.real || right.real || (left.fraction && right.fraction)
+        }
+        _ => left.real || left.fraction || right.real || right.fraction,
+    };
+    ValueKinds {
+        integer: left.integer && right.integer,
+        real,
+        fraction: left.fraction || right.fraction,
+        text: false,
+    }
+}
+
+/// The kinds of value of `CAST(x AS type_name)` where `x` has the kinds
+/// `operand` and `type_name` is in uppercase. The type name gives the
+/// affinity as for a column (see `declared_type_kinds`). A cast to NUMERIC
+/// turns text into an integer when it can and keeps a real a real.
+fn cast_kinds(operand: ValueKinds, type_name: &str) -> ValueKinds {
+    match affinity(type_name) {
+        Affinity::Integer => ValueKinds::INTEGER,
+        Affinity::Real => ValueKinds {
+            real: operand.integer || operand.real || operand.text,
+            fraction: operand.fraction,
+            ..ValueKinds::NONE
+        },
+        Affinity::Numeric => ValueKinds {
+            integer: operand.integer || operand.text,
+            text: false,
+            ..operand
+        },
+        Affinity::Text | Affinity::Blob => ValueKinds::TEXT,
     }
 }
 
@@ -1442,81 +1649,117 @@ fn declared_type_is_integer(declared_type: Option<&std::ffi::CStr>) -> bool {
         .is_some_and(|declared_type| declared_type.eq_ignore_ascii_case("INTEGER"))
 }
 
-/// Which kinds of number with an integer value a result column can hold: the
-/// integer 2, the real 2.0, or both.
+/// The kinds of value that a result column can hold, as far as they decide
+/// whether it can hold an integer and a real that compare equal, such as 2
+/// and 2.0.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Numbers {
+struct ValueKinds {
+    /// An integer.
     integer: bool,
+    /// A real that can equal an integer, such as 2.0.
     real: bool,
+    /// A real that equals no integer, such as 2.5: one with a fractional
+    /// part or outside the range of 64-bit integers.
+    fraction: bool,
+    /// Text or a blob, which arithmetic converts to an integer or a real.
+    text: bool,
 }
 
-impl Numbers {
-    const NONE: Numbers = Numbers {
+impl ValueKinds {
+    const NONE: ValueKinds = ValueKinds {
         integer: false,
         real: false,
+        fraction: false,
+        text: false,
     };
-    const INTEGER: Numbers = Numbers {
+    const INTEGER: ValueKinds = ValueKinds {
         integer: true,
-        real: false,
+        ..ValueKinds::NONE
     };
-    const REAL: Numbers = Numbers {
-        integer: false,
+    const REAL: ValueKinds = ValueKinds {
         real: true,
+        ..ValueKinds::NONE
     };
-    const BOTH: Numbers = Numbers {
-        integer: true,
-        real: true,
+    const FRACTION: ValueKinds = ValueKinds {
+        fraction: true,
+        ..ValueKinds::NONE
+    };
+    const TEXT: ValueKinds = ValueKinds {
+        text: true,
+        ..ValueKinds::NONE
     };
 
-    fn union(self, other: Numbers) -> Numbers {
-        Numbers {
+    fn union(self, other: ValueKinds) -> ValueKinds {
+        ValueKinds {
             integer: self.integer || other.integer,
             real: self.real || other.real,
+            fraction: self.fraction || other.fraction,
+            text: self.text || other.text,
+        }
+    }
+
+    /// Whether these values can include an integer and a real equal to it.
+    fn integer_matches_real(self) -> bool {
+        self.integer && self.real
+    }
+
+    /// The numbers that arithmetic converts these values to: text or a blob
+    /// becomes an integer or a real, depending on its characters.
+    fn as_numbers(self) -> ValueKinds {
+        ValueKinds {
+            integer: self.integer || self.text,
+            real: self.real || self.text,
+            fraction: self.fraction || self.text,
+            text: false,
         }
     }
 }
 
-/// Which numbers with an integer value a column with `declared_type` (in
-/// uppercase) holds, by its affinity, determined by the rules in
+/// The type affinity of a column or a CAST, by the rules in
 /// <https://sqlite.org/datatype3.html#determination_of_column_affinity>.
-/// INTEGER and NUMERIC affinity store the real 2.0 as the integer 2, REAL
-/// affinity stores the integer 2 as the real 2.0, TEXT affinity stores both
-/// as text, and only BLOB affinity keeps each value's storage class.
-fn declared_type_numbers(declared_type: &str) -> Numbers {
+enum Affinity {
+    Integer,
+    Text,
+    Blob,
+    Real,
+    Numeric,
+}
+
+/// The affinity of the declared type `declared_type`, in uppercase.
+fn affinity(declared_type: &str) -> Affinity {
     let has = |part| declared_type.contains(part);
     if has("INT") {
-        Numbers::INTEGER
+        Affinity::Integer
     } else if has("CHAR") || has("CLOB") || has("TEXT") {
-        Numbers::NONE
+        Affinity::Text
     } else if declared_type.is_empty() || has("BLOB") {
-        Numbers::BOTH
+        Affinity::Blob
     } else if has("REAL") || has("FLOA") || has("DOUB") {
-        Numbers::REAL
+        Affinity::Real
     } else {
-        Numbers::INTEGER
+        Affinity::Numeric
     }
 }
 
-/// Which numbers with an integer value the result column `expr` without a
-/// table column behind it can hold. A numeric literal holds its own kind; a
-/// text, blob or NULL literal holds none; any other expression may hold both.
-fn expression_numbers(expr: &Expr) -> Numbers {
-    match expr {
-        Expr::Literal(Literal::Numeric(number)) => {
-            let is_hex = number.starts_with("0x") || number.starts_with("0X");
-            if !is_hex && number.contains(['.', 'e', 'E']) {
-                Numbers::REAL
-            } else {
-                Numbers::INTEGER
-            }
-        }
-        Expr::Literal(Literal::True | Literal::False) => Numbers::INTEGER,
-        Expr::Literal(Literal::String(_) | Literal::Blob(_) | Literal::Null) => Numbers::NONE,
-        Expr::Unary(UnaryOperator::Negative | UnaryOperator::Positive, operand) => {
-            expression_numbers(operand)
-        }
-        Expr::Parenthesized(exprs) if exprs.len() == 1 => expression_numbers(&exprs[0]),
-        _ => Numbers::BOTH,
+/// The kinds of value that a column with the declared type `declared_type`
+/// (in uppercase) holds. INTEGER and NUMERIC affinity store a real that
+/// equals an integer as that integer and keep other reals; REAL affinity
+/// stores an integer as a real; TEXT affinity stores numbers as text; BLOB
+/// affinity keeps each value as it is. Text that a column of numeric
+/// affinity keeps because it does not look like a number is left out, and
+/// so is the real -9223372036854775808.0, which INTEGER and NUMERIC
+/// affinity keep a real although it equals an integer.
+fn declared_type_kinds(declared_type: &str) -> ValueKinds {
+    match affinity(declared_type) {
+        Affinity::Integer | Affinity::Numeric => ValueKinds::INTEGER.union(ValueKinds::FRACTION),
+        Affinity::Text => ValueKinds::TEXT,
+        Affinity::Blob => ValueKinds {
+            integer: true,
+            real: true,
+            fraction: true,
+            text: true,
+        },
+        Affinity::Real => ValueKinds::REAL.union(ValueKinds::FRACTION),
     }
 }
 
@@ -2505,11 +2748,11 @@ mod tests {
             // root has no collation, also when it reads a NOCASE column.
             (
                 "SELECT DISTINCT coalesce(i, r), coalesce(n, '') FROM t",
-                vec![chosen(Binary, true), chosen(Binary, true)],
+                vec![chosen(Binary, true), chosen(Binary, false)],
             ),
             ("SELECT DISTINCT -x FROM t", vec![chosen(Binary, true)]),
             ("SELECT DISTINCT x + 0 FROM t", vec![chosen(Binary, true)]),
-            ("SELECT DISTINCT -r FROM t", vec![chosen(Binary, true)]),
+            ("SELECT DISTINCT -r FROM t", vec![chosen(Binary, false)]),
             (
                 "SELECT DISTINCT n || 'z' FROM t",
                 vec![chosen(Binary, false)],
@@ -2522,7 +2765,7 @@ mod tests {
                     chosen(RTrim, false),
                     chosen(Binary, false),
                     chosen(Binary, true),
-                    chosen(NoCase, true),
+                    chosen(NoCase, false),
                 ],
             ),
             // An explicit COLLATE wins, also inside a larger expression,
@@ -2608,10 +2851,98 @@ mod tests {
                 "WITH c AS (SELECT n AS w FROM t) SELECT DISTINCT +w FROM c",
                 vec![None],
             ),
-            // So does an expression with a subquery.
-            ("SELECT DISTINCT (SELECT n FROM u) || '' FROM t", vec![None]),
+            // SQLite names the column behind a scalar subquery, but gives
+            // the subquery no collation, so it compares with BINARY.
+            (
+                "SELECT DISTINCT (SELECT n FROM u) || '' FROM t",
+                vec![chosen(Binary, false)],
+            ),
+            (
+                "SELECT DISTINCT (SELECT n FROM u) FROM t",
+                vec![chosen(Binary, false)],
+            ),
         ] {
             assert_eq!(chosen_value_columns(&sqlite_conn, sql), expected, "{sql}");
+        }
+    }
+
+    /// The integer 2 matches the real 2.0 only in a column whose expression
+    /// can produce both, as `typeof` shows in SQLite: one that returns an
+    /// integer source or a real source, or reads a column without type
+    /// affinity. Elsewhere an engine that returns the other kind is wrong.
+    #[test]
+    fn integer_matches_real_only_where_the_expression_can_produce_both() {
+        let (_, sqlite_conn) = engine_pair("oracle-expression-kinds.db");
+        sqlite_conn
+            .execute_batch(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, x, i INTEGER, r REAL, \
+                 plain TEXT, n TEXT COLLATE NOCASE, rt TEXT COLLATE RTRIM);",
+            )
+            .unwrap();
+        for (sql, integer_matches_real) in [
+            // typeof gives one kind for every row.
+            ("SELECT DISTINCT -r FROM t", false),
+            ("SELECT DISTINCT length(plain) FROM t", false),
+            ("SELECT DISTINCT r + 0 FROM t", false),
+            ("SELECT DISTINCT CAST(x AS REAL) FROM t", false),
+            ("SELECT DISTINCT abs(i) FROM t", false),
+            ("SELECT DISTINCT i + 0 FROM t", false),
+            ("SELECT DISTINCT CAST(plain AS NUMERIC) FROM t", false),
+            ("SELECT DISTINCT round(i) FROM t", false),
+            ("SELECT DISTINCT i, r FROM t", false),
+            // The function or operator is not one the oracle knows.
+            ("SELECT DISTINCT unknown_function(x) FROM t", false),
+            ("SELECT DISTINCT (SELECT x) + 0 FROM t", false),
+            // These can produce 2 in one row and 2.0 in another.
+            ("SELECT DISTINCT coalesce(i, r) FROM t", true),
+            (
+                "SELECT DISTINCT CASE WHEN id > 1 THEN i ELSE r END FROM t",
+                true,
+            ),
+            ("SELECT DISTINCT iif(id > 1, i, r) FROM t", true),
+            ("SELECT DISTINCT max(i, r) FROM t", true),
+            ("SELECT DISTINCT x FROM t", true),
+            ("SELECT DISTINCT -x FROM t", true),
+            ("SELECT DISTINCT abs(x) FROM t", true),
+            // Text converts to the integer 2 or the real 2.0.
+            ("SELECT DISTINCT plain + 0 FROM t", true),
+            // 2.5 % 2 is the real 0.0, 4 % 2 the integer 0.
+            ("SELECT DISTINCT i % 2 FROM t", true),
+            ("SELECT i FROM t UNION SELECT r FROM t", true),
+            ("SELECT i FROM t UNION SELECT 2.5", false),
+        ] {
+            let chosen = chosen_value_columns(&sqlite_conn, sql);
+            assert!(
+                chosen.iter().all(|column| column
+                    .is_some_and(|column| column.integer_matches_real)
+                    == integer_matches_real),
+                "{sql}: {chosen:?}"
+            );
+        }
+
+        let rows = |value: QueryValue| {
+            QueryResult::Rows(ResultSet::new(1, vec![Row(vec![value])]).unwrap())
+        };
+        for (sql, turso, sqlite) in [
+            (
+                "SELECT DISTINCT -r FROM t",
+                QueryValue::Integer(-2),
+                QueryValue::Real(-2.0),
+            ),
+            (
+                "SELECT DISTINCT length(plain) FROM t",
+                QueryValue::Real(2.0),
+                QueryValue::Integer(2),
+            ),
+        ] {
+            let stmt = select_stmt(sql);
+            let chosen = chosen_value_columns(&sqlite_conn, sql);
+            assert!(
+                DifferentialOracle
+                    .check_with_chosen_values(&stmt, &rows(turso), &rows(sqlite), &chosen)
+                    .is_fail(),
+                "{sql}"
+            );
         }
     }
 
