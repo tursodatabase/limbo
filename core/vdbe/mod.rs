@@ -41,6 +41,8 @@ pub mod rowset;
 pub mod sorter;
 pub mod vacuum;
 pub mod value;
+#[cfg(any(test, feature = "test_helper"))]
+pub mod verify;
 #[allow(unused_imports)] // for benchmarks
 pub use crate::translate::collate::CollationSeq;
 use crate::{
