@@ -147,7 +147,8 @@ Returns the same columns as `table_info` plus a `hidden` column (0 for normal co
 
 ### table_list
 
-Returns one row for each table and view in the database.
+Returns one row for each table and view in the database. `name` has the case that the
+`CREATE` statement gave the name.
 
 ```sql
 PRAGMA table_list;
@@ -232,7 +233,8 @@ PRAGMA foreign_key_check(child);
 -- child | 3     | parent | 0
 ```
 
-table is the child table, rowid is the broken row, parent is the table the key points at, and
+table is the child table, in the case that `CREATE TABLE` gave its name. rowid is the broken
+row, parent is the table the key points at, and
 fkid is the id that foreign_key_list gives the key. A row that breaks two keys is returned
 twice. A row with a NULL in the key is skipped. The result is the same whether foreign_keys is
 on or off.

@@ -92,3 +92,33 @@ expect {
     1|2
     table|NewName
 }
+
+# PRAGMA table_list gives the name of a table as CREATE TABLE wrote it, so
+# that a lookup of the name in sqlite_schema finds the row.
+test pragma-table-list-keeps-name-case {
+    CREATE TABLE "MixedCase" (a PRIMARY KEY, b UNIQUE, c);
+    CREATE VIEW "MyView" AS SELECT 1;
+    SELECT name FROM pragma_table_list WHERE schema = 'main' ORDER BY name;
+    SELECT name FROM pragma_table_list('MIXEDCASE');
+    ALTER TABLE mixedcase RENAME TO "NewName";
+    SELECT name FROM pragma_table_list('newname');
+}
+expect {
+    MixedCase
+    MyView
+    sqlite_schema
+    MixedCase
+    NewName
+}
+
+# PRAGMA foreign_key_check gives the name of the child table as CREATE TABLE
+# wrote it.
+test pragma-foreign-key-check-keeps-child-name-case {
+    CREATE TABLE "Parent" (a PRIMARY KEY);
+    CREATE TABLE "Child" (x REFERENCES parent(a));
+    INSERT INTO child VALUES (1);
+    SELECT "table", fkid FROM pragma_foreign_key_check;
+}
+expect {
+    Child|0
+}

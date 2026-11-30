@@ -184,7 +184,7 @@ fn emit_table_list_rows_for_schema(
             };
             emit_table_row(
                 program,
-                &table.legacy_name(),
+                table.name(),
                 "table",
                 table.columns().len(),
                 wr,
@@ -209,7 +209,7 @@ fn emit_table_list_rows_for_schema(
         };
         emit_table_row(
             program,
-            &bt.name.to_ascii_lowercase(),
+            bt.name.as_str(),
             "table",
             bt.columns().len(),
             !bt.has_rowid,
