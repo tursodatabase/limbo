@@ -41,18 +41,13 @@ pub(super) fn translate_like_base(
         ast::LikeOperator::Like | ast::LikeOperator::Glob => {
             let arg_count = if escape.is_some() { 3 } else { 2 };
             let start_reg = program.alloc_registers(arg_count);
-            let mut constant_mask = 0;
             translate_expr(program, referenced_tables, lhs, start_reg + 1, resolver)?;
+            // translate_expr moves a literal pattern to the init block itself.
             let _ = translate_expr(program, referenced_tables, rhs, start_reg, resolver)?;
-            if arg_count == 3 {
-                if let Some(escape) = escape {
-                    translate_expr(program, referenced_tables, escape, start_reg + 2, resolver)?;
-                }
+            if let Some(escape) = escape {
+                translate_expr(program, referenced_tables, escape, start_reg + 2, resolver)?;
             }
-            if matches!(rhs.as_ref(), ast::Expr::Literal(_)) {
-                program.mark_last_insn_constant();
-                constant_mask = 1;
-            }
+            let constant_mask = i32::from(matches!(rhs.as_ref(), ast::Expr::Literal(_)));
             let func = match op {
                 ast::LikeOperator::Like => ScalarFunc::Like,
                 ast::LikeOperator::Glob => ScalarFunc::Glob,
