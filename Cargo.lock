@@ -6119,6 +6119,7 @@ dependencies = [
  "anarchist-readable-name-generator-lib",
  "proptest",
  "serde",
+ "sql_gen",
  "strum",
 ]
 

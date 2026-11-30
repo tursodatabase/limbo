@@ -2,6 +2,7 @@
 
 use crate::ast::Literal;
 use crate::context::Context;
+use crate::edge_values;
 use crate::policy::{LiteralConfig, Policy, StringCharset};
 use crate::schema::DataType;
 
@@ -95,19 +96,10 @@ fn generate_numeric_text(ctx: &mut Context, config: &LiteralConfig) -> Literal {
     Literal::Text(text)
 }
 
-/// Pick a boundary value for `data_type` with probability `config.edge_probability`.
-///
-/// The integers are 0, ±1 and the values just outside the i32 range. The i64
-/// limits are left out. i64::MAX, stored as a rowid, makes the next automatic
-/// rowid random in both engines, so the databases would differ without a bug.
-/// i64::MIN and i64::MIN + 1 make ABS, negation and SUM overflow, and Turso
-/// evaluates some uncorrelated subqueries that SQLite never evaluates: in a
-/// select-list column of a query that returns no rows, in a CASE branch that is
-/// not taken, and in the FILTER clause of an aggregate over no rows. Turso then
-/// fails with "integer overflow" where SQLite succeeds.
-/// The blobs include one that is not valid UTF-8, for functions that read blob
-/// operands as text such as LIKE and GLOB; random blobs stay valid UTF-8 for
-/// the reason given on `generate_blob`.
+/// Pick a boundary value from `crate::edge_values` for `data_type` with
+/// probability `config.edge_probability`. Random blobs stay valid UTF-8 for the
+/// reason given on `generate_blob`, so the edge blobs are the only invalid
+/// UTF-8 that the generator writes.
 fn generate_edge_literal(
     ctx: &mut Context,
     data_type: &DataType,
@@ -117,36 +109,22 @@ fn generate_edge_literal(
         return None;
     }
     let candidates: Vec<Literal> = match data_type {
-        DataType::Integer => [0, 1, -1, i32::MAX as i64 + 1, i32::MIN as i64 - 1]
-            .into_iter()
-            .map(Literal::Integer)
+        DataType::Integer => edge_values::INTEGERS
+            .iter()
+            .map(|&value| Literal::Integer(value))
             .collect(),
-        DataType::Real => [0.0, -0.0, 1e308, -1e308, 1e-308, 5e-324, 0.5, -1.5]
-            .into_iter()
-            .map(Literal::Real)
+        DataType::Real => edge_values::REALS
+            .iter()
+            .map(|&value| Literal::Real(value))
             .collect(),
-        DataType::Text => [
-            "",
-            " ",
-            "0",
-            "-1",
-            "1e3",
-            "0x10",
-            "NULL",
-            "it's",
-            "\u{e9}",
-            "\u{65e5}\u{672c}\u{8a9e}",
-            "\u{1f600}",
-        ]
-        .into_iter()
-        .map(|s| Literal::Text(s.to_string()))
-        .collect(),
-        DataType::Blob => vec![
-            Literal::Blob(vec![]),
-            Literal::Blob(vec![0x00]),
-            Literal::Blob(vec![0xff, 0x80]),
-            Literal::Blob(b"a".to_vec()),
-        ],
+        DataType::Text => edge_values::TEXTS
+            .iter()
+            .map(|value| Literal::Text(value.to_string()))
+            .collect(),
+        DataType::Blob => edge_values::BLOBS
+            .iter()
+            .map(|value| Literal::Blob(value.to_vec()))
+            .collect(),
         _ => return None,
     };
     let idx = ctx.gen_range(candidates.len());
