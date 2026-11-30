@@ -25,10 +25,9 @@ use crate::sync::Arc;
 use crate::translate::expression_index::selected_expression_index;
 use crate::translate::plan::{ColumnMask, Operation, ResultSetColumn, Search};
 use crate::translate::planner::parse_row_id;
-use crate::translate::subquery::emit_run_once_subquery_call;
+use crate::translate::subquery::{read_subquery_result_cursor, read_subquery_result_register};
 use crate::util::{exprs_are_equivalent, normalize_ident, parse_numeric_literal};
 use crate::vdbe::affinity::Affinity;
-use crate::vdbe::builder::SubqueryOutput;
 use crate::vdbe::builder::{CursorKey, DmlColumnContext, DmlRowForm, SelfTableContext};
 use crate::vdbe::{
     builder::ProgramBuilder,

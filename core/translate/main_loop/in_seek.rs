@@ -1,7 +1,6 @@
 use super::*;
 use crate::schema::ident::Ident;
-use crate::translate::subquery::emit_run_once_subquery_call;
-use crate::vdbe::builder::SubqueryOutput;
+use crate::translate::subquery::read_subquery_result_cursor;
 
 /// Emit the start of the two-level loop for an `IN` search.
 ///
@@ -226,8 +225,7 @@ pub(super) fn open_in_seek_source_cursor(
             Ok(eph_cursor)
         }
         InSeekSource::Subquery { cursor_id } => {
-            emit_run_once_subquery_call(program, SubqueryOutput::Cursor(*cursor_id));
-            Ok(*cursor_id)
+            Ok(read_subquery_result_cursor(program, *cursor_id))
         }
     }
 }

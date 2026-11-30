@@ -390,9 +390,9 @@ fn translate_subquery_result_expr(
     };
     match query_type {
         SubqueryType::Exists { result_reg } => {
-            emit_run_once_subquery_call(program, SubqueryOutput::Register(*result_reg));
+            let result_reg = read_subquery_result_register(program, *result_reg);
             program.emit_insn(Insn::Copy {
-                src_reg: *result_reg,
+                src_reg: result_reg,
                 dst_reg: target_register,
                 extra_amount: 0,
             });
@@ -402,7 +402,7 @@ fn translate_subquery_result_expr(
             cursor_id,
             affinity_str,
         } => {
-            emit_run_once_subquery_call(program, SubqueryOutput::Cursor(*cursor_id));
+            let cursor_id = read_subquery_result_cursor(program, *cursor_id);
             // jump here when we can definitely skip the row (result = 0/false)
             let label_skip_row = program.allocate_label();
             // jump here when we can definitely include the row (result = 1/true)
@@ -503,7 +503,7 @@ fn translate_subquery_result_expr(
             if *not_in {
                 // NOT IN: skip row if value is found
                 program.emit_insn(Insn::Found {
-                    cursor_id: *cursor_id,
+                    cursor_id,
                     target_pc: label_skip_row,
                     record_reg: lhs_column_regs_start,
                     num_regs: lhs_column_count,
@@ -511,7 +511,7 @@ fn translate_subquery_result_expr(
             } else {
                 // IN: if value found, include row; otherwise check for NULLs
                 program.emit_insn(Insn::NotFound {
-                    cursor_id: *cursor_id,
+                    cursor_id,
                     target_pc: label_null_rewind,
                     record_reg: lhs_column_regs_start,
                     num_regs: lhs_column_count,
@@ -524,7 +524,7 @@ fn translate_subquery_result_expr(
             if lhs_column_count == 1 {
                 program.preassign_label_to_next_insn(label_null_rewind);
                 program.emit_insn(Insn::Rewind {
-                    cursor_id: *cursor_id,
+                    cursor_id,
                     pc_if_empty: label_on_no_null,
                 });
                 program.emit_insn(Insn::IsNull {
@@ -533,7 +533,7 @@ fn translate_subquery_result_expr(
                 });
                 let first_value_reg = program.alloc_register();
                 program.emit_insn(Insn::Column {
-                    cursor_id: *cursor_id,
+                    cursor_id,
                     column: 0,
                     dest: first_value_reg,
                     default: None,
@@ -552,14 +552,14 @@ fn translate_subquery_result_expr(
                 let label_null_checks_next = program.allocate_label();
                 program.preassign_label_to_next_insn(label_null_rewind);
                 program.emit_insn(Insn::Rewind {
-                    cursor_id: *cursor_id,
+                    cursor_id,
                     pc_if_empty: label_on_no_null,
                 });
                 program.preassign_label_to_next_insn(label_null_checks_loop_start);
                 let column_check_reg = program.alloc_register();
                 for (i, affinity) in affinity_str.chars().map(Affinity::from_char).enumerate() {
                     program.emit_insn(Insn::Column {
-                        cursor_id: *cursor_id,
+                        cursor_id,
                         column: i,
                         dest: column_check_reg,
                         default: None,
@@ -581,7 +581,7 @@ fn translate_subquery_result_expr(
                 });
                 program.preassign_label_to_next_insn(label_null_checks_next);
                 program.emit_insn(Insn::Next {
-                    cursor_id: *cursor_id,
+                    cursor_id,
                     pc_if_next: label_null_checks_loop_start,
                     fullscan: false,
                     is_index: false,
@@ -628,7 +628,7 @@ fn translate_subquery_result_expr(
             if *num_regs != 1 {
                 crate::bail_parse_error!("sub-select returns {num_regs} columns - expected 1");
             }
-            emit_run_once_subquery_call(program, SubqueryOutput::Register(*result_reg_start));
+            let result_reg = read_subquery_result_register(program, *result_reg_start);
             if let Some(row_count_reg) = *row_count_reg {
                 program.emit_insn(Insn::HaltIfNull {
                     constraint_info: None,
@@ -640,7 +640,7 @@ fn translate_subquery_result_expr(
                 });
             }
             program.emit_insn(Insn::Copy {
-                src_reg: *result_reg_start,
+                src_reg: result_reg,
                 dst_reg: target_register,
                 extra_amount: 0,
             });

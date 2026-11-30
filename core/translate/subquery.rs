@@ -2543,7 +2543,8 @@ fn emit_compound_subquery(
 /// The subquery is emitted as a subroutine, which is returned. A correlated
 /// subquery runs where it is emitted, and a `Gosub` can run it again. An
 /// uncorrelated subquery runs on the first call of its subroutine, which the
-/// code that reads its result makes (see [emit_run_once_subquery_call]).
+/// code that reads its result makes (see [read_subquery_result_register] and
+/// [read_subquery_result_cursor]).
 pub fn emit_non_from_clause_subquery(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -2689,9 +2690,27 @@ pub fn emit_non_from_clause_subquery(
     })
 }
 
+/// Returns `result_reg`, a result register of a scalar or EXISTS subquery, after
+/// emitting a call to the run-once subroutine of the subquery if it has one. Code
+/// that reads a subquery result register gets the register from this function,
+/// so that the subquery has run before the register is read.
+pub fn read_subquery_result_register(program: &mut ProgramBuilder, result_reg: usize) -> usize {
+    emit_run_once_subquery_call(program, SubqueryOutput::Register(result_reg));
+    result_reg
+}
+
+/// Returns `cursor_id`, the ephemeral cursor of an IN subquery, after emitting a
+/// call to the run-once subroutine of the subquery if it has one. Code that reads
+/// the cursor gets it from this function, so that the subquery has run before
+/// the cursor is read.
+pub fn read_subquery_result_cursor(program: &mut ProgramBuilder, cursor_id: CursorID) -> CursorID {
+    emit_run_once_subquery_call(program, SubqueryOutput::Cursor(cursor_id));
+    cursor_id
+}
+
 /// Calls the subroutine of the uncorrelated subquery that writes `output`, if
 /// there is one, so that the subquery has run before `output` is read.
-pub fn emit_run_once_subquery_call(program: &mut ProgramBuilder, output: SubqueryOutput) {
+fn emit_run_once_subquery_call(program: &mut ProgramBuilder, output: SubqueryOutput) {
     if let Some(subroutine) = program.run_once_subquery(output) {
         program.emit_insn(Insn::Gosub {
             target_pc: subroutine.label,

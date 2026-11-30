@@ -379,8 +379,8 @@ fn translate_leaf_condition_expr(
     match expr {
         ast::Expr::SubqueryResult { query_type, .. } => match query_type {
             SubqueryType::Exists { result_reg } => {
-                emit_run_once_subquery_call(program, SubqueryOutput::Register(*result_reg));
-                emit_cond_jump(program, condition_metadata, *result_reg);
+                let result_reg = read_subquery_result_register(program, *result_reg);
+                emit_cond_jump(program, condition_metadata, result_reg);
             }
             SubqueryType::In { .. } => {
                 let result_reg = program.alloc_register();
