@@ -9,7 +9,7 @@ use rustc_hash::FxHashMap as HashMap;
 use super::{
     emitter::{OperationMode, Resolver, RowValueSubquery, RowValueSubqueryColumn, TranslateCtx},
     plan::{
-        Aggregate, InSeekSource, MultiIndexBranchAccess, Operation, QueryDestination, Search,
+        Aggregate, InSeekSource, MultiIndexBranchAccess, Operation, QueryDestination, Scan, Search,
         SelectPlan,
     },
     planner::{resolve_window_and_aggregate_functions, TableMask},
@@ -2682,8 +2682,9 @@ pub fn emit_non_from_clause_subqueries_for_eval_at(
 ///
 /// A subquery stays before the loops when other code reads its result before the
 /// loop that checks the term: a seek key made from a consumed term, an IN-seek
-/// that reads the rows of an IN subquery, any other clause of the statement, or
-/// a WHERE term that a hash join applies while it builds its hash table.
+/// that reads the rows of an IN subquery, an argument of a virtual table's filter
+/// call, any other clause of the statement, or a WHERE term that a hash join
+/// applies while it builds its hash table.
 pub fn run_where_subqueries_in_condition_loop(
     subqueries: &mut [NonFromClauseSubquery],
     where_clause: &[WhereTerm],
@@ -2699,8 +2700,12 @@ pub fn run_where_subqueries_in_condition_loop(
         return;
     }
     let mut in_seek_cursor_ids = Vec::new();
+    let mut virtual_table_arguments = Vec::new();
     for table in table_references.joined_tables() {
         match &table.op {
+            Operation::Scan(Scan::VirtualTable { constraints, .. }) => {
+                virtual_table_arguments.extend(constraints.iter());
+            }
             Operation::Search(Search::InSeek {
                 source: InSeekSource::Subquery { cursor_id },
                 ..
@@ -2723,6 +2728,14 @@ pub fn run_where_subqueries_in_condition_loop(
             if in_seek_cursor_ids.contains(cursor_id) {
                 continue;
             }
+        }
+        // The filter call of a virtual table reads its arguments when the
+        // loop opens, before the WHERE terms of that loop are checked.
+        if virtual_table_arguments
+            .iter()
+            .any(|argument| expr_references_subquery_id(argument, subquery.internal_id))
+        {
+            continue;
         }
         if subquery.correlated
             || subquery.has_been_evaluated()
