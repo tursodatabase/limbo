@@ -304,6 +304,11 @@ fn try_rewrite_in(
     // So: keep IN as a subquery when its left side, its result expression, or
     // any inner WHERE expression can fail. JSON is only one example; the same
     // rule applies to any function or operator that can return an error.
+    //
+    // A subquery in the result expression or the inner WHERE runs the first
+    // time its result is read, so its error is raised on the first inner row
+    // that reads it, which can come after the match. EXISTS stops at its first
+    // row as a semi-join does, so it does not need this check.
     if inner_plan.result_columns.len() != 1
         || expression_can_fail_on_input(
             &left,
@@ -313,6 +318,11 @@ fn try_rewrite_in(
             &right,
             &TypeEnv::new(Some(&inner_plan.table_references), resolver),
         )
+        || expr_references_any_subquery(&right)
+        || inner_plan
+            .where_clause
+            .iter()
+            .any(|term| expr_references_any_subquery(&term.expr))
     {
         return Ok(false);
     }
