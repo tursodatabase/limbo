@@ -1039,3 +1039,57 @@ matrix right-join-unmatched-rows-in-hash-build-prefix-where-filters-rows {
     WHERE $filter
     ORDER BY 1, 2, 3, 4;
 }
+
+# The hash build of t reads the rows of t from its table b-tree. An expression
+# that an index of t stores must be computed from those rows, not read from
+# the index cursor, which the build never moves.
+setup hash_build_table_with_expression_index {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT, y INTEGER);
+    CREATE TABLE u(k INTEGER);
+    CREATE TABLE v(g TEXT);
+    INSERT INTO t VALUES(1,'a',1),(2,'b',0),(3,'c',1);
+    INSERT INTO u VALUES(1),(2),(3);
+    CREATE INDEX i ON t(lower(x));
+    CREATE INDEX i_partial ON t(upper(x)) WHERE y=1;
+}
+
+@setup hash_build_table_with_expression_index
+@skip-if sqlite "SQLite does not have a hash join plan"
+test hash-build-table-with-expression-index-scans-the-table {
+    EXPLAIN QUERY PLAN
+    SELECT lower(t.x), count(*) FROM t LEFT JOIN u ON u.k=t.id GROUP BY lower(t.x);
+}
+expect {
+    1|0|0|HASH JOIN u
+    2|0|0|SCAN t
+    5|0|0|USE SORTER FOR GROUP BY
+}
+
+@setup hash_build_table_with_expression_index
+@var source { t | t INDEXED BY i }
+@var join_type { JOIN | LEFT JOIN }
+matrix hash-build-table-group-by-expression-index-value {
+    SELECT lower(t.x), count(*) FROM $source $join_type u ON u.k=t.id GROUP BY lower(t.x);
+}
+
+@setup hash_build_table_with_expression_index
+@var join_type { JOIN | LEFT JOIN }
+matrix hash-build-table-order-by-expression-index-value {
+    SELECT quote(lower(t.x)) FROM t $join_type u ON u.k=t.id ORDER BY lower(t.x) DESC;
+}
+
+@setup hash_build_table_with_expression_index
+@var join_type { JOIN | LEFT JOIN }
+matrix hash-build-table-order-by-partial-expression-index-value {
+    SELECT quote(upper(t.x)) FROM t $join_type u ON u.k=t.id WHERE t.y=1 ORDER BY upper(t.x);
+}
+
+@setup hash_build_table_with_expression_index
+@cross-check-integrity
+test hash-build-table-insert-select-expression-index-value {
+    INSERT INTO v SELECT lower(t.x) FROM t LEFT JOIN u ON u.k=t.id GROUP BY lower(t.x);
+    SELECT count(*), quote(max(g)) FROM v;
+}
+expect {
+    3|'c'
+}
