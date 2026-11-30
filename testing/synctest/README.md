@@ -158,7 +158,8 @@ SQL lines that are indented deeper than the step belong to its `exec`.
 ### Server in MVCC mode
 
 The server database starts in WAL mode. To test MVCC, make the first step
-`server exec PRAGMA journal_mode = 'mvcc';`.
+`server exec PRAGMA journal_mode = 'mvcc';`. Clients then bootstrap into MVCC, and their
+pulls get the logical log of the server, not pages. See `tests/mvcc-logical.synctest`.
 
 ## Limits
 
