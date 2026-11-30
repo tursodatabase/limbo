@@ -6369,6 +6369,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "synctest"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "regex",
+ "serde_json",
+ "shuttle",
+ "similar",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
+ "turso_core",
+ "turso_parser",
+ "turso_sdk_kit",
+ "turso_sync_sdk_kit",
+]
+
+[[package]]
 name = "synstructure"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
