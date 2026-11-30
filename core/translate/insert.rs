@@ -1869,8 +1869,13 @@ fn open_autoincrement_state(
     // A new row of sqlite_sequence gets the table name as the CREATE TABLE
     // statement wrote it, as in SQLite. The read of an existing row replaces
     // this name with the name that the row has.
-    let table_name_reg =
-        program.emit_string8_new_reg(resolver.mangle_name(ctx.namespace, ctx.table.name.as_str()));
+    let table_name = resolver.mangle_name(ctx.namespace, ctx.table.name.as_str());
+    let normalized_table_name =
+        resolver.mangle_name(ctx.namespace, &ctx.table.name.to_ascii_lowercase());
+    let table_name_reg = program.emit_string8_new_reg(table_name.clone());
+    // An older Turso version wrote the row with the normalized name.
+    let normalized_table_name_reg = (normalized_table_name != table_name)
+        .then(|| program.emit_string8_new_reg(normalized_table_name));
     let r_seq = program.alloc_register();
     let r_seq_rowid = program.alloc_register();
 
@@ -1879,6 +1884,7 @@ fn open_autoincrement_state(
         r_seq,
         r_seq_rowid,
         table_name_reg,
+        normalized_table_name_reg,
         r_max_rowid: program.alloc_register(),
         trigger_inserts_into_table: any_trigger_inserts_into(
             resolver,
@@ -1904,12 +1910,14 @@ fn reload_autoincrement_state(program: &mut ProgramBuilder, meta: AutoincMeta) {
         r_seq,
         r_seq_rowid,
         table_name_reg,
+        normalized_table_name_reg,
         ..
     } = meta;
     crate::translate::sequence::emit_sqlite_sequence_row_read(
         program,
         seq_cursor_id,
         table_name_reg,
+        normalized_table_name_reg,
         r_seq,
         r_seq_rowid,
     );
@@ -2612,7 +2620,11 @@ pub struct AutoincMeta {
     seq_cursor_id: usize,
     r_seq: usize,
     r_seq_rowid: usize,
+    /// The table name as CREATE TABLE wrote it, or the name that the row of
+    /// sqlite_sequence has, when the statement has read the row.
     table_name_reg: usize,
+    /// The normalized table name, when it differs from the name as written.
+    normalized_table_name_reg: Option<usize>,
     r_max_rowid: usize,
     /// A trigger inserts into this table. Such an INSERT runs as its own
     /// program and moves sqlite_sequence on disk, so this statement has to

@@ -178,3 +178,19 @@ expect {
     MIXEDCASE|500
     NewName|2
 }
+
+# An INSERT into an AUTOINCREMENT table does not read a row of
+# sqlite_sequence whose name differs in case from the name that CREATE TABLE
+# wrote. The row is not a row of the table, as in SQLite.
+test sqlite-sequence-row-of-other-case-is-not-read {
+    CREATE TABLE "MixedCase" (a INTEGER PRIMARY KEY AUTOINCREMENT, b);
+    INSERT INTO sqlite_sequence VALUES ('MIXEDCASE', 500);
+    INSERT INTO mixedcase (b) VALUES (1);
+    SELECT a FROM mixedcase;
+    SELECT * FROM sqlite_sequence ORDER BY name;
+}
+expect {
+    1
+    MIXEDCASE|500
+    MixedCase|1
+}
