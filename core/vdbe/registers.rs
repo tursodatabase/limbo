@@ -2,8 +2,9 @@ use std::ops::{Deref, DerefMut};
 use std::slice::SliceIndex;
 
 use super::{decode_serial_type_into_register, Register, ValueIteratorExt};
-use crate::types::{AggContext, NanPolicy, ValueIterator};
-use crate::Value;
+use crate::alloc::{TryClone, TryReserveError};
+use crate::types::{AggContext, NanPolicy, Text, ValueIterator};
+use crate::{Numeric, Value};
 
 /// Registers visible to SQL instructions. Setters and decoders apply the
 /// dialect rule; general mutation uses a guard before another instruction reads it.
@@ -215,7 +216,7 @@ impl Registers {
         lhs: usize,
         rhs: usize,
         dest: usize,
-    ) -> Option<(&Register, &Register, &mut crate::types::Text)> {
+    ) -> Option<(&Register, &Register, &mut Text)> {
         match self.values.get_disjoint_mut([lhs, rhs, dest]) {
             Ok([lhs, rhs, Register::Value(Value::Text(text))]) => Some((lhs, rhs, text)),
             _ => None,
@@ -247,6 +248,63 @@ impl Registers {
             Ok([arg, Register::Aggregate(aggregate)]) => Some((arg, aggregate)),
             _ => None,
         }
+    }
+
+    /// Copies register `src` into register `dst`. The value of `src` follows
+    /// the NaN rule of this register file, and so does a copy of it, so this
+    /// write needs no guard.
+    #[inline]
+    pub(crate) fn copy(&mut self, src: usize, dst: usize) -> Result<(), TryReserveError> {
+        if src == dst {
+            return Ok(());
+        }
+        // A number or NULL holds no heap memory, so the copy writes it over a
+        // number or NULL in place, without a call to try_clone_from.
+        let heapless = match &self.values[src] {
+            Register::Value(Value::Numeric(n)) => Some(Value::Numeric(*n)),
+            Register::Value(Value::Null) => Some(Value::Null),
+            _ => None,
+        };
+        if let Some(value) = heapless {
+            match &mut self.values[dst] {
+                Register::Value(dst @ (Value::Null | Value::Numeric(_))) => *dst = value,
+                dst => *dst = Register::Value(value),
+            }
+            return Ok(());
+        }
+        let [src, dst] = self
+            .values
+            .get_disjoint_mut([src, dst])
+            .expect("Copy source and destination registers are distinct");
+        dst.try_clone_from(src)
+    }
+
+    /// The integer that register `index` holds, to change in place. Returns
+    /// `None` when the register does not hold an integer. An integer is never
+    /// NaN, and a change to it keeps the register an integer, so this write
+    /// needs no guard.
+    #[inline]
+    pub(crate) fn int_mut(&mut self, index: usize) -> Option<&mut i64> {
+        match &mut self.values[index] {
+            Register::Value(Value::Numeric(Numeric::Integer(value))) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// The texts that the registers in `range` hold, to change in place. The
+    /// registers that do not hold text are skipped. See
+    /// [Registers::read_two_and_text].
+    #[inline]
+    pub(crate) fn texts_mut(
+        &mut self,
+        range: std::ops::Range<usize>,
+    ) -> impl Iterator<Item = &mut Text> {
+        self.values[range]
+            .iter_mut()
+            .filter_map(|register| match register {
+                Register::Value(Value::Text(text)) => Some(text),
+                _ => None,
+            })
     }
 
     pub(crate) fn write_disjoint<const N: usize>(
@@ -481,6 +539,44 @@ mod tests {
         // A truncated REAL must leave its destination untouched too.
         assert!(registers.decode_serial(7, &mut &[0; 7][..], 2).is_err());
         assert_eq!(registers[2].get_value(), &Value::from_i64(99));
+    }
+
+    #[test]
+    fn a_copy_gives_the_value_of_its_source() {
+        for policy in [NanPolicy::Null, NanPolicy::Preserve] {
+            let mut registers = Registers::new(4, policy);
+            registers.set_float(0, Double::new(f64::NAN));
+            registers.set_text(1, Text::new("abc")).unwrap();
+            registers.copy(0, 2).unwrap();
+            registers.copy(1, 3).unwrap();
+            assert_eq!(
+                registers[2].get_value().is_nan(),
+                policy == NanPolicy::Preserve
+            );
+            assert_eq!(registers[2].is_null(), policy == NanPolicy::Null);
+            assert_eq!(registers[3].get_value(), &Value::build_text("abc"));
+            // A number or NULL replaces the text of the destination.
+            registers.copy(0, 3).unwrap();
+            assert_eq!(registers[3].is_null(), policy == NanPolicy::Null);
+            registers.copy(3, 3).unwrap();
+            assert_eq!(registers[3].is_null(), policy == NanPolicy::Null);
+        }
+    }
+
+    #[test]
+    fn in_place_access_skips_registers_of_other_types() {
+        let mut registers = Registers::new(3, NanPolicy::Null);
+        registers.set_int(0, 41);
+        registers.set_text(1, Text::json("{}".to_string())).unwrap();
+        *registers.int_mut(0).unwrap() += 1;
+        assert_eq!(registers[0].get_value(), &Value::from_i64(42));
+        assert!(registers.int_mut(1).is_none());
+        assert!(registers.int_mut(2).is_none());
+        let texts: Vec<_> = registers
+            .texts_mut(0..3)
+            .map(|text| text.as_str().to_string())
+            .collect();
+        assert_eq!(texts, ["{}"]);
     }
 
     #[test]

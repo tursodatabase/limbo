@@ -12145,11 +12145,10 @@ pub fn op_yield(
         insn
     );
     let next_pc = (state.pc + 1) as i64;
-    let mut yield_register = state.registers.write(*yield_reg);
-    let Register::Value(Value::Numeric(Numeric::Integer(pc_slot))) = &mut *yield_register else {
+    let Some(pc_slot) = state.registers.int_mut(*yield_reg) else {
         unreachable!(
             "yield_reg {} contains non-integer value: {:?}",
-            *yield_reg, yield_register
+            *yield_reg, state.registers[*yield_reg]
         );
     };
     // Only EndCoroutine adds to this list, so it is usually empty. The
@@ -12168,22 +12167,18 @@ pub fn op_yield(
     *pc_slot = next_pc;
     state.pc = pc;
 
-    drop(yield_register);
-
     // Strip JSON subtypes from co-routine output columns so they do not
     // survive the subquery boundary, matching SQLite's OP_Copy P5=0x0002.
     // subtype_clear_count > 0 only for coroutine body yields.
     #[cfg(feature = "json")]
     if *subtype_clear_count > 0 {
         use crate::types::TextSubtype;
-        for reg in &mut *state
+        for text in state
             .registers
-            .write(*subtype_clear_start_reg..*subtype_clear_start_reg + *subtype_clear_count)
+            .texts_mut(*subtype_clear_start_reg..*subtype_clear_start_reg + *subtype_clear_count)
         {
-            if let Register::Value(Value::Text(text)) = reg {
-                if text.subtype == TextSubtype::Json {
-                    text.subtype = TextSubtype::Text;
-                }
+            if text.subtype == TextSubtype::Json {
+                text.subtype = TextSubtype::Text;
             }
         }
     }
@@ -14085,43 +14080,10 @@ pub fn op_copy(
         insn
     );
     if *extra_amount == 0 {
-        copy_one_register(&mut state.registers, *src_reg, *dst_reg)?;
+        state.registers.copy(*src_reg, *dst_reg)?;
     } else {
         for i in 0..=*extra_amount {
-            copy_one_register(&mut state.registers, *src_reg + i, *dst_reg + i)?;
-        }
-    }
-
-    #[inline]
-    fn copy_one_register(
-        registers: &mut super::registers::Registers,
-        src: usize,
-        dst: usize,
-    ) -> Result<(), Box<LimboError>> {
-        if src == dst {
-            return Ok(());
-        }
-        if let Some(value) = heapless_value(&registers[src]) {
-            match &mut *registers.write(dst) {
-                Register::Value(dst @ (Value::Null | Value::Numeric(_))) => *dst = value,
-                dst => *dst = Register::Value(value),
-            }
-            return Ok(());
-        }
-        let mut writes = registers
-            .write_disjoint([src, dst])
-            .expect("Copy source and destination registers are distinct");
-        let [src, dst] = &mut *writes;
-        dst.try_clone_from(src)?;
-        Ok(())
-    }
-
-    #[inline]
-    fn heapless_value(src: &Register) -> Option<Value> {
-        match src {
-            Register::Value(Value::Numeric(n)) => Some(Value::Numeric(*n)),
-            Register::Value(Value::Null) => Some(Value::Null),
-            _ => None,
+            state.registers.copy(*src_reg + i, *dst_reg + i)?;
         }
     }
 
