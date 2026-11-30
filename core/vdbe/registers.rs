@@ -3,7 +3,7 @@ use std::slice::SliceIndex;
 
 use super::{decode_serial_type_into_register, Register, ValueIteratorExt};
 use crate::alloc::{TryClone, TryReserveError};
-use crate::types::{AggContext, NanPolicy, Text, ValueIterator};
+use crate::types::{AggContext, ImmutableRecord, NanPolicy, RecordBuf, Text, ValueIterator};
 use crate::{Numeric, Value};
 
 /// Registers visible to SQL instructions. Setters and decoders apply the
@@ -329,6 +329,22 @@ impl Registers {
                 Register::Value(Value::Text(text)) => Some(text),
                 _ => None,
             })
+    }
+
+    /// Takes the record buffer of register `index` for reuse, and leaves NULL
+    /// in the register. See [Register::take_buf]. NULL is never NaN, so this
+    /// write needs no guard.
+    #[inline]
+    pub(crate) fn take_record_buf(&mut self, index: usize) -> RecordBuf {
+        self.values[index].take_buf()
+    }
+
+    /// Puts `record` into register `index`, which must hold NULL. See
+    /// [Register::put_record_into_null_register]. The NaN rule applies to
+    /// values, not to records, so this write needs no guard.
+    #[inline]
+    pub(crate) fn put_record(&mut self, index: usize, record: ImmutableRecord) {
+        self.values[index].put_record_into_null_register(record)
     }
 
     pub(crate) fn write_disjoint<const N: usize>(

@@ -3524,7 +3524,7 @@ pub fn op_make_record<C, P>(
 
     // Serialize into the destination register's spent record buffer: per-row
     // paths become allocation-free once the buffer has grown to the row size.
-    let buf = state.registers.write(dest_reg).take_buf();
+    let buf = state.registers.take_record_buf(dest_reg);
     let regs = &state.registers[start_reg..start_reg + count];
     // Check before the record is written, because a record written with a NaN
     // cannot be undone: SQLite has no NaN, and reads the bits of one as NULL,
@@ -3537,10 +3537,7 @@ pub fn op_make_record<C, P>(
         "a NaN is about to be written to a record in a dialect that has no NaN"
     );
     let record = ImmutableRecord::build_from_registers(regs, buf)?;
-    state
-        .registers
-        .write(dest_reg)
-        .put_record_into_null_register(record);
+    state.registers.put_record(dest_reg, record);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -6556,7 +6553,7 @@ pub fn op_row_data(
 
     // Copy the row into the destination register's spent record buffer: one
     // payload copy, no allocation once the buffer has grown to the row size.
-    let buf = state.registers.write(*dest).take_buf();
+    let buf = state.registers.take_record_buf(*dest);
     let record = {
         let cursor_ref = must_be_btree_cursor!(*cursor_id, program.cursor_ref, state, "RowData");
         let cursor = cursor_ref.as_btree_mut();
@@ -6569,10 +6566,7 @@ pub fn op_row_data(
 
         ImmutableRecord::copy_payload(record.get_payload(), buf)?
     };
-    state
-        .registers
-        .write(*dest)
-        .put_record_into_null_register(record);
+    state.registers.put_record(*dest, record);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -10359,7 +10353,7 @@ pub fn op_sorter_data<C, P>(
     }
     // Move the record into the content register with no allocation or copy;
     // the register's spent buffer seeds the sorter's next row.
-    let buf = state.registers.write(*dest_reg).take_buf();
+    let buf = state.registers.take_record_buf(*dest_reg);
     let record = {
         let cursor = state.get_cursor(*cursor_id);
         cursor
@@ -10367,10 +10361,7 @@ pub fn op_sorter_data<C, P>(
             .take_current(buf)
             .expect("sorter record checked above")
     };
-    state
-        .registers
-        .write(*dest_reg)
-        .put_record_into_null_register(record);
+    state.registers.put_record(*dest_reg, record);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
