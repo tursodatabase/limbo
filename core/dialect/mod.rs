@@ -583,6 +583,10 @@ pub trait Dialect: Send + Sync + 'static {
         false
     }
 
+    fn removes_unused_left_joins(&self) -> bool {
+        true
+    }
+
     /// Whether a constant expression that can raise an error, such as
     /// `abs(-9223372036854775808)`, is evaluated only when the statement reaches it.
     ///

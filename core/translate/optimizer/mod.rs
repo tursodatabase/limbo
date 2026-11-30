@@ -1174,7 +1174,10 @@ fn optimize_select_plan_form(
 
 /// Same as SQLite whereOmitNoopJoin.
 fn remove_unused_left_joins(plan: &mut SelectPlan, resolver: &Resolver) -> Result<()> {
-    if !plan.aggregates.is_empty() || plan.group_by.is_some() {
+    if !plan.aggregates.is_empty()
+        || plan.group_by.is_some()
+        || !resolver.catalog.dialect.removes_unused_left_joins()
+    {
         return Ok(());
     }
     let query_is_distinct = matches!(plan.distinctness, Distinctness::Distinct { .. });
@@ -1252,6 +1255,7 @@ fn on_clause_matches_one_row(plan: &SelectPlan, index: usize, resolver: &Resolve
         return Ok(false);
     }
     let table_id = table.internal_id;
+    let table_hint = table.indexed.as_ref();
     let ctx = ExprContext::new(Some(&plan.table_references), resolver);
     let mut matched = Vec::new();
     for term in &plan.where_clause {
@@ -1271,12 +1275,22 @@ fn on_clause_matches_one_row(plan: &SelectPlan, index: usize, resolver: &Resolve
                 continue;
             }
             let own_column = match own {
-                Expr::RowId { table, .. } if *table == table_id => return Ok(true),
+                Expr::RowId { table, .. } if *table == table_id => {
+                    if !matches!(table_hint, Some(ast::Indexed::IndexedBy(_))) {
+                        return Ok(true);
+                    }
+                    continue;
+                }
                 Expr::Column {
                     table,
                     is_rowid_alias: true,
                     ..
-                } if *table == table_id => return Ok(true),
+                } if *table == table_id => {
+                    if !matches!(table_hint, Some(ast::Indexed::IndexedBy(_))) {
+                        return Ok(true);
+                    }
+                    continue;
+                }
                 Expr::Column { table, column, .. } if *table == table_id => *column,
                 _ => continue,
             };
@@ -1287,9 +1301,15 @@ fn on_clause_matches_one_row(plan: &SelectPlan, index: usize, resolver: &Resolve
             ));
         }
     }
+    let only_index = match table_hint {
+        Some(ast::Indexed::NotIndexed) => return Ok(false),
+        Some(ast::Indexed::IndexedBy(name)) => Some(name.as_str()),
+        None => None,
+    };
     Ok(has_unique_index_with_columns(
         table,
         resolver,
+        only_index,
         |index_column| {
             matched.iter().any(|(column, collation, affinity)| {
                 *column == index_column.pos_in_table
@@ -1305,13 +1325,17 @@ fn on_clause_matches_one_row(plan: &SelectPlan, index: usize, resolver: &Resolve
 fn has_unique_index_with_columns(
     table: &JoinedTable,
     resolver: &Resolver,
+    only_index: Option<&str>,
     column_ok: impl Fn(&IndexColumn) -> bool,
 ) -> bool {
     resolver.with_schema(table.namespace.database_id, |schema| {
         schema
             .indices_including_backing(table.namespace.id, &table.table.legacy_name())
             .any(|index| {
-                index.unique && index.where_clause.is_none() && index.columns.iter().all(&column_ok)
+                index.unique
+                    && index.where_clause.is_none()
+                    && only_index.map_or(true, |name| index.name.eq_ignore_ascii_case(name))
+                    && index.columns.iter().all(&column_ok)
             })
     })
 }
@@ -1359,7 +1383,7 @@ fn distinct_is_redundant(plan: &SelectPlan, resolver: &Resolver) -> Result<bool>
             _ => {}
         }
     }
-    Ok(has_unique_index_with_columns(table, resolver, |ic| {
+    Ok(has_unique_index_with_columns(table, resolver, None, |ic| {
         ic.expr.is_none()
             && btree.columns()[ic.pos_in_table].notnull()
             && selected

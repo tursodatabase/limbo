@@ -489,6 +489,10 @@ impl Dialect for PostgresDialect {
         true
     }
 
+    fn removes_unused_left_joins(&self) -> bool {
+        false
+    }
+
     fn evaluates_failing_constants_when_reached(&self) -> bool {
         false
     }

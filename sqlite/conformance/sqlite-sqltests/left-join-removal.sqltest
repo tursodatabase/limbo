@@ -276,3 +276,52 @@ expect {
     2|20
     3|0
 }
+
+@cross-check-integrity
+test left-join-kept-with-not-indexed {
+    CREATE TABLE t1 (a INTEGER);
+    CREATE TABLE t2 (b INTEGER UNIQUE, c INTEGER);
+    INSERT INTO t1 VALUES (1);
+    INSERT INTO t2 VALUES (1, -9223372036854775808);
+    SELECT t1.a FROM t1 LEFT JOIN t2 NOT INDEXED ON t2.b = t1.a AND abs(t2.c) > 0;
+}
+expect error {
+    integer overflow
+}
+
+@cross-check-integrity
+test left-join-kept-with-indexed-by-other-index {
+    CREATE TABLE t1 (a INTEGER);
+    CREATE TABLE t2 (b INTEGER UNIQUE, c INTEGER, d INTEGER);
+    CREATE INDEX t2d ON t2 (d);
+    INSERT INTO t1 VALUES (1);
+    INSERT INTO t2 VALUES (1, -9223372036854775808, 5);
+    SELECT t1.a FROM t1 LEFT JOIN t2 INDEXED BY t2d ON t2.b = t1.a AND abs(t2.c) > 0;
+}
+expect error {
+    integer overflow
+}
+
+@cross-check-integrity
+test left-join-kept-with-indexed-by-index-on-rowid-match {
+    CREATE TABLE t1 (a INTEGER);
+    CREATE TABLE t2 (id INTEGER PRIMARY KEY, u INTEGER UNIQUE, c INTEGER);
+    INSERT INTO t1 VALUES (1);
+    INSERT INTO t2 VALUES (1, 1, -9223372036854775808);
+    SELECT t1.a FROM t1 LEFT JOIN t2 INDEXED BY sqlite_autoindex_t2_1 ON t2.id = t1.a AND abs(t2.c) > 0;
+}
+expect error {
+    integer overflow
+}
+
+@cross-check-integrity
+test left-join-kept-with-indexed-by-index-on-implicit-rowid-match {
+    CREATE TABLE t1 (a INTEGER);
+    CREATE TABLE t2 (u INTEGER UNIQUE, c INTEGER);
+    INSERT INTO t1 VALUES (1);
+    INSERT INTO t2 VALUES (1, -9223372036854775808);
+    SELECT t1.a FROM t1 LEFT JOIN t2 INDEXED BY sqlite_autoindex_t2_1 ON t2.rowid = t1.a AND abs(t2.c) > 0;
+}
+expect error {
+    integer overflow
+}

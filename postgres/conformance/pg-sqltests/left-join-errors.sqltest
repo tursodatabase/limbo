@@ -1,0 +1,28 @@
+@database :memory:
+
+setup data {
+    CREATE TABLE t1 (a INT);
+    CREATE TABLE t3 (k INT);
+    CREATE TABLE t5 (id INT UNIQUE, c INT);
+    INSERT INTO t1 VALUES (1), (2);
+    INSERT INTO t3 VALUES (1);
+    INSERT INTO t5 VALUES (1, 10), (2, 0);
+}
+
+@setup data
+test distinct-left-join-runs-its-on-clause {
+    SELECT DISTINCT t1.a FROM t1 LEFT JOIN t3 ON t3.k / 0 = t1.a;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+@setup data
+test unique-left-join-through-a-cast-runs-its-on-clause {
+    SELECT t1.a FROM t1 LEFT JOIN t5 ON t5.id = t1.a::numeric AND 10 / t5.c > 0 ORDER BY 1;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}

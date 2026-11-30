@@ -91,3 +91,13 @@ snapshot unused-left-join-on-table-function-with-distinct {
 snapshot unused-left-join-in-update-from {
     UPDATE t SET c = r.w FROM r LEFT JOIN a ON a.id = r.w WHERE t.id = r.rowid;
 }
+
+@setup schema
+snapshot unused-left-join-not-indexed-on-rowid {
+    SELECT t.c FROM t LEFT JOIN a NOT INDEXED ON a.id = t.x;
+}
+
+@setup schema
+snapshot unused-left-join-indexed-by-the-unique-index {
+    SELECT t.c FROM t LEFT JOIN a INDEXED BY sqlite_autoindex_a_2 ON a.n = t.x;
+}
