@@ -1,0 +1,3 @@
+# Functions that scripts/dead-code-scan.py never reports, one qualified name
+# per line as the scan prints it, followed by `# why it stays`. For example:
+# turso_core::storage::pager::Pager::some_helper  # only tests call it, and they cover the WAL restart path

@@ -1,0 +1,72 @@
+name: Dead code scan
+
+# Every night, lists Rust functions that nothing calls, or that only tests
+# call, and opens or updates one issue per area of the code for Autofixer to
+# delete them. rustc's dead_code lint misses these because they are `pub`
+# items of a library. scripts/dead-code-scan.py does the work.
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Print the issues instead of opening them"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: 10
+
+jobs:
+  scan:
+    if: github.repository == 'tursodatabase/turso'
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      # rust-toolchain.toml pins the toolchain and lists rust-analyzer as a
+      # component, so this installs the rust-analyzer of that toolchain.
+      - name: Install the pinned toolchain and rust-analyzer
+        run: |
+          rustup toolchain install
+          rustup component add rust-analyzer
+          rust-analyzer --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: "v1-dead-code-scan"
+          cache-on-failure: true
+      - name: Build the SCIP index
+        # Index code behind every cargo feature, not only the default ones,
+        # so that callers in feature-gated code count as callers.
+        run: |
+          echo '{"cargo": {"features": "all"}}' > "$RUNNER_TEMP/ra.json"
+          rust-analyzer scip . --config-path "$RUNNER_TEMP/ra.json" --output "$RUNNER_TEMP/turso.scip"
+      - name: Print the counts per area
+        run: python3 scripts/dead-code-scan.py "$RUNNER_TEMP/turso.scip" --format summary
+      - name: Create the labels
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh label create dead-code --force --color "c5def5" \
+            --description "Functions that nothing calls, found by the nightly dead code scan"
+          # Leave the existing Autofixer label as it is; create it only if missing.
+          gh label create "autofixer: fix-requested" --color "0e8a16" \
+            --description "Autofixer attempts this issue first" || true
+      - name: Open or update the issues
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 scripts/dead-code-scan.py "$RUNNER_TEMP/turso.scip" --issues --max-new-issues 3 \
+            ${{ inputs.dry_run && '--dry-run' || '' }}
