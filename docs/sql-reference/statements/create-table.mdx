@@ -109,7 +109,7 @@ Without `AUTOINCREMENT`, Turso may reuse rowid values after rows are deleted. Wi
 </Info>
 
 <Warning>
-**AUTOINCREMENT under MVCC (`journal_mode=experimental_mvcc`)**: `sqlite_sequence` is updated lazily — only when the WAL is checkpointed. Between checkpoints it may lag the actual high-water mark or be empty for a freshly-created AUTOINCREMENT table. Do **not** rely on `sqlite_sequence` to recover the current value in MVCC mode. Instead, query the internal sequence backing table directly:
+**AUTOINCREMENT under MVCC (`journal_mode=mvcc`)**: `sqlite_sequence` is updated lazily — only when the WAL is checkpointed. Between checkpoints it may lag the actual high-water mark or be empty for a freshly-created AUTOINCREMENT table. Do **not** rely on `sqlite_sequence` to recover the current value in MVCC mode. Instead, query the internal sequence backing table directly:
 
 ```sql
 SELECT MAX(value) FROM "__turso_internal_seq___turso_internal_autoincrement_<table_name>";
