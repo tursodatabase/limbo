@@ -140,6 +140,8 @@ fn local_path(path: &str) -> String {
 /// A sync client: a local database that syncs with the server.
 pub struct Client {
     pub path: String,
+    /// The connections do not check the sync busy gate of the SDK.
+    pub ungated: bool,
     io: Arc<ClientIo>,
 }
 
@@ -153,6 +155,7 @@ impl Client {
         port: u16,
         timeout: Duration,
         core_io: Arc<dyn IO>,
+        ungated: bool,
     ) -> Result<Self> {
         let db_config = TursoDatabaseConfig {
             path: path.to_string(),
@@ -190,13 +193,19 @@ impl Client {
         run_operation(&io, io.sync.create()).context("failed to create the client database")?;
         Ok(Self {
             path: path.to_string(),
+            ungated,
             io,
         })
     }
 
     /// Opens a new connection to the local database.
     pub fn connect(&self) -> Result<Arc<TursoConnection>> {
-        match run_operation(&self.io, self.io.sync.connect())? {
+        let op = if self.ungated {
+            self.io.sync.connect_ungated()
+        } else {
+            self.io.sync.connect()
+        };
+        match run_operation(&self.io, op)? {
             Some(TursoAsyncOperationResult::Connection { connection }) => Ok(connection),
             _ => bail!("connect returned no connection"),
         }

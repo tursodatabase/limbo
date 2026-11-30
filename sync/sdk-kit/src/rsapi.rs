@@ -482,6 +482,24 @@ impl<TBytes: AsRef<[u8]> + Send + Sync + 'static> TursoDatabaseSync<TBytes> {
         })))
     }
 
+    /// Like [Self::connect], but the connection does not check the sync busy gate: its
+    /// statements run while a pull or a checkpoint runs, as in the JavaScript binding. Tests use
+    /// it to check that sync operations are correct without the gate.
+    pub fn connect_ungated(&self) -> Box<TursoDatabaseAsyncOperation> {
+        let db_config = self.db_config.clone();
+        let sync_engine = self.sync_engine.clone();
+        let operation_gate = self.operation_gate.clone();
+        Box::new(TursoDatabaseAsyncOperation::new(Box::new(move |coro| {
+            Box::pin(async move {
+                let (sync_engine, _operation) = start_operation(&sync_engine, operation_gate)?;
+                let connection = sync_engine.connect_rw(&coro).await?;
+                Ok(Some(TursoAsyncOperationResult::Connection {
+                    connection: turso_sdk_kit::rsapi::TursoConnection::new(&db_config, connection),
+                }))
+            })
+        })))
+    }
+
     /// get stats of synced database
     pub fn stats(&self) -> Box<TursoDatabaseAsyncOperation> {
         let sync_engine = self.sync_engine.clone();

@@ -65,8 +65,10 @@ pub const DEFAULT_CONNECTION: &str = "main";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    /// Open the client's local database and bootstrap it from the server.
-    Init,
+    /// Open the client's local database and bootstrap it from the server. With `ungated`,
+    /// the connections of the client do not check the sync busy gate of the SDK (as in the
+    /// JavaScript binding), so they can run statements while a pull runs.
+    Init { ungated: bool },
     /// Run SQL.
     Exec(String),
     /// Pull changes from the server. The result is one row: `true` if changes were applied.
@@ -307,7 +309,11 @@ fn parse_step(line: &str, line_no: usize, lines: &[&str], pos: &mut usize) -> Re
             }
             Command::Exec(sql.trim().to_string())
         }
-        "init" => Command::Init,
+        "init" => match args {
+            "" => Command::Init { ungated: false },
+            "ungated" => Command::Init { ungated: true },
+            other => bail!("line {line_no}: unknown `init` option `{other}`: expected `ungated`"),
+        },
         "pull" => Command::Pull,
         "push" => Command::Push,
         "sync" => Command::Sync,
@@ -317,7 +323,7 @@ fn parse_step(line: &str, line_no: usize, lines: &[&str], pos: &mut usize) -> Re
         "" => bail!("line {line_no}: missing command after `{}`", line.trim()),
         other => bail!("line {line_no}: unknown command `{other}`"),
     };
-    if !matches!(command, Command::Exec(_)) && !args.is_empty() {
+    if !matches!(command, Command::Exec(_) | Command::Init { .. }) && !args.is_empty() {
         bail!(
             "line {line_no}: `{}` takes no arguments",
             command_name(&command)
@@ -348,7 +354,10 @@ fn parse_step(line: &str, line_no: usize, lines: &[&str], pos: &mut usize) -> Re
         }
         let can_run_as_task = match (&target, &command) {
             (Target::Server, _) => false,
-            (_, command) => !matches!(command, Command::Init | Command::Reopen | Command::Close),
+            (_, command) => !matches!(
+                command,
+                Command::Init { .. } | Command::Reopen | Command::Close
+            ),
         };
         if !can_run_as_task {
             bail!(
@@ -427,7 +436,7 @@ fn parse_expect(line: &str, line_no: usize, lines: &[&str], pos: &mut usize) -> 
 
 pub fn command_name(command: &Command) -> &'static str {
     match command {
-        Command::Init => "init",
+        Command::Init { .. } => "init",
         Command::Exec(_) => "exec",
         Command::Pull => "pull",
         Command::Push => "push",

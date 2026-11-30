@@ -73,7 +73,7 @@ Client and connection names start with a letter and contain letters, digits, `_`
 
 | Command | Meaning | Result |
 |---------|---------|--------|
-| `init` | Create the client and bootstrap it from the server. | no rows |
+| `init [ungated]` | Create the client and bootstrap it from the server. With `ungated`, the connections of the client do not check the sync busy gate of the SDK, as in the JavaScript binding, so their statements run while a sync operation runs. `reopen` keeps the option. | no rows |
 | `exec <sql>;` | Run SQL. The SQL can continue on the next lines and ends at a line that ends with `;`. On a client, several statements are allowed when the step has no `expect` with rows. On the server, give one statement per step. | the rows of the statement |
 | `pull` | Pull changes from the server. | `true` if changes were applied, else `false` |
 | `push` | Push local changes to the server. | no rows |

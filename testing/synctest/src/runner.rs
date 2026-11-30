@@ -346,19 +346,19 @@ impl Env {
                 .map_err(|e| format!("{e:#}"));
         };
         match &step.command {
-            Command::Init => {
+            Command::Init { ungated } => {
                 if self.clients.contains_key(client) {
                     return Err(format!("client `{client}` is already open"));
                 }
                 let path = self.dir.join(format!("{client}.db"));
-                self.open_client(client, &path.to_string_lossy())
+                self.open_client(client, &path.to_string_lossy(), *ungated)
             }
             Command::Reopen => {
                 let state = self.client(client)?;
-                let path = state.client.path.clone();
+                let (path, ungated) = (state.client.path.clone(), state.client.ungated);
                 self.check_no_task(client, None)?;
                 close_connections(self.clients.remove(client).unwrap());
-                self.open_client(client, &path)
+                self.open_client(client, &path, ungated)
             }
             Command::Close => {
                 self.check_no_task(client, Some(connection))?;
@@ -385,7 +385,7 @@ impl Env {
         }
     }
 
-    fn open_client(&mut self, name: &str, path: &str) -> Output {
+    fn open_client(&mut self, name: &str, path: &str, ungated: bool) -> Output {
         let core_io = match self.files.get(name) {
             Some(io) => io.clone(),
             None => {
@@ -394,7 +394,7 @@ impl Env {
                 io
             }
         };
-        let client = Client::open(path, name, self.port, self.timeout, core_io)
+        let client = Client::open(path, name, self.port, self.timeout, core_io, ungated)
             .map_err(|e| format!("failed to open client `{name}`: {e:#}"))?;
         self.clients.insert(
             name.to_string(),
@@ -427,7 +427,7 @@ impl Env {
             Command::Push => &[SyncStep::Push],
             Command::Sync => &[SyncStep::Push, SyncStep::Pull],
             Command::Checkpoint => &[SyncStep::Checkpoint],
-            Command::Init | Command::Reopen | Command::Close => {
+            Command::Init { .. } | Command::Reopen | Command::Close => {
                 unreachable!("the parser does not allow these as tasks")
             }
         };
