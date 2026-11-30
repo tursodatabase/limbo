@@ -31,15 +31,16 @@ pub enum Stmt {
     DropTrigger(DropTriggerStmt),
     Begin,
     Commit,
-    Rollback,
+    /// `ROLLBACK`, or `ROLLBACK TO` the named savepoint.
+    Rollback(Option<String>),
+    Savepoint(String),
+    Release(String),
     // Stubs: not yet generated (weight 0), shown in coverage report
     CreateView,
     DropView,
     Vacuum,
     Reindex,
     Analyze,
-    Savepoint(String),
-    Release(String),
 }
 
 impl fmt::Display for Stmt {
@@ -59,15 +60,16 @@ impl fmt::Display for Stmt {
             Stmt::DropTrigger(s) => write!(f, "{s}"),
             Stmt::Begin => write!(f, "BEGIN"),
             Stmt::Commit => write!(f, "COMMIT"),
-            Stmt::Rollback => write!(f, "ROLLBACK"),
+            Stmt::Rollback(None) => write!(f, "ROLLBACK"),
+            Stmt::Rollback(Some(name)) => write!(f, "ROLLBACK TO {name}"),
+            Stmt::Savepoint(name) => write!(f, "SAVEPOINT {name}"),
+            Stmt::Release(name) => write!(f, "RELEASE {name}"),
             // Stubs
             Stmt::CreateView => todo!("CREATE VIEW generation"),
             Stmt::DropView => todo!("DROP VIEW generation"),
             Stmt::Vacuum => todo!("VACUUM generation"),
             Stmt::Reindex => todo!("REINDEX generation"),
             Stmt::Analyze => todo!("ANALYZE generation"),
-            Stmt::Savepoint(_) => todo!("SAVEPOINT generation"),
-            Stmt::Release(_) => todo!("RELEASE generation"),
         }
     }
 }
@@ -97,7 +99,7 @@ impl Stmt {
             | Stmt::DropTrigger(_)
             | Stmt::Begin
             | Stmt::Commit
-            | Stmt::Rollback
+            | Stmt::Rollback(_)
             | Stmt::CreateView
             | Stmt::DropView
             | Stmt::Vacuum

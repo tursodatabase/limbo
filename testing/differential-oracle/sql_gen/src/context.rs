@@ -4,6 +4,7 @@ use anarchist_readable_name_generator_lib::readable_name_custom;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
+use crate::ast::Stmt;
 use crate::schema::Table;
 use crate::trace::{Coverage, ExprKind, Origin, OriginPath, StmtKind};
 
@@ -14,6 +15,92 @@ pub struct ScopedTable {
     /// The qualifier used to prefix column references: either an alias (e.g. "t0")
     /// or the table name when no alias is assigned.
     pub qualifier: String,
+}
+
+/// The transaction state that the statements generated so far leave the
+/// connection in. The generator reads it so that every transaction statement
+/// it emits is valid: no COMMIT without a transaction, no BEGIN inside one, and
+/// no RELEASE or ROLLBACK TO of a savepoint that does not exist.
+#[derive(Debug, Clone, Default)]
+pub struct TransactionState {
+    open: bool,
+    /// Whether SAVEPOINT, not BEGIN, opened the transaction. Then releasing
+    /// the outermost savepoint commits the transaction.
+    opened_by_savepoint: bool,
+    /// The names of the open savepoints, outermost first.
+    savepoints: Vec<String>,
+    /// The number used in the next savepoint name, so that names are unique.
+    next_savepoint_number: usize,
+}
+
+impl TransactionState {
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub fn savepoints(&self) -> &[String] {
+        &self.savepoints
+    }
+
+    /// A savepoint name that no earlier SAVEPOINT used.
+    pub fn new_savepoint_name(&mut self) -> String {
+        let name = format!("sp{}", self.next_savepoint_number);
+        self.next_savepoint_number += 1;
+        name
+    }
+
+    /// Update the state for a generated statement, assuming it succeeds.
+    pub fn apply(&mut self, stmt: &Stmt) {
+        match stmt {
+            Stmt::Begin => {
+                self.open = true;
+                self.opened_by_savepoint = false;
+            }
+            Stmt::Commit | Stmt::Rollback(None) => self.close(),
+            Stmt::Rollback(Some(name)) => {
+                // ROLLBACK TO keeps the named savepoint open and removes the
+                // newer ones.
+                if let Some(position) = self.savepoints.iter().rposition(|s| s == name) {
+                    self.savepoints.truncate(position + 1);
+                }
+            }
+            Stmt::Savepoint(name) => {
+                if !self.open {
+                    self.open = true;
+                    self.opened_by_savepoint = true;
+                }
+                self.savepoints.push(name.clone());
+            }
+            Stmt::Release(name) => {
+                if let Some(position) = self.savepoints.iter().rposition(|s| s == name) {
+                    self.savepoints.truncate(position);
+                }
+                if self.savepoints.is_empty() && self.opened_by_savepoint {
+                    self.close();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Set whether the connection has a transaction open. A statement can end
+    /// a transaction without a generated COMMIT or ROLLBACK, for example
+    /// through a conflict resolved with ROLLBACK, so a caller that executes
+    /// the statements calls this before generating each one.
+    pub fn set_open(&mut self, open: bool) {
+        if !open {
+            self.close();
+        } else if !self.open {
+            self.open = true;
+            self.opened_by_savepoint = false;
+        }
+    }
+
+    fn close(&mut self) {
+        self.open = false;
+        self.opened_by_savepoint = false;
+        self.savepoints.clear();
+    }
 }
 
 /// Context for SQL generation.
@@ -32,6 +119,7 @@ pub struct Context {
     /// Counter for generating unique table aliases (t0, t1, t2, ...).
     alias_counter: usize,
     generated_correlated_subquery: bool,
+    transaction: TransactionState,
 }
 
 impl Context {
@@ -51,6 +139,7 @@ impl Context {
             table_scope: Vec::new(),
             alias_counter: 0,
             generated_correlated_subquery: false,
+            transaction: TransactionState::default(),
         }
     }
 
@@ -239,6 +328,14 @@ impl Context {
 
     pub fn take_generated_correlated_subquery(&mut self) -> bool {
         std::mem::take(&mut self.generated_correlated_subquery)
+    }
+
+    pub fn transaction(&self) -> &TransactionState {
+        &self.transaction
+    }
+
+    pub fn transaction_mut(&mut self) -> &mut TransactionState {
+        &mut self.transaction
     }
 
     /// Get a reference to the coverage data.

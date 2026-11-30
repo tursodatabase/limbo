@@ -795,6 +795,8 @@ impl Fuzzer {
                 }
             }
 
+            let in_transaction = !self.turso_conn.get_auto_commit();
+            generator.set_transaction_open(in_transaction);
             let stmt = generator.generate(&schema)?;
 
             // A generated expression can branch into several subqueries at
@@ -913,7 +915,11 @@ impl Fuzzer {
                 }
             }
 
-            if stmt.is_ddl {
+            // A statement inside a transaction can end it with a rollback that
+            // the statement text does not show, for example through a conflict
+            // resolved with ROLLBACK, and that rollback can undo DDL.
+            let transaction_ended = in_transaction && self.turso_conn.get_auto_commit();
+            if stmt.is_ddl || transaction_ended {
                 schema = self.introspect_and_verify_schemas().map_err(|e| {
                     anyhow::anyhow!(
                         "Schema mismatch after DDL statement {i} ({}): {e}",
