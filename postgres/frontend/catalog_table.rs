@@ -110,9 +110,6 @@ pub(crate) struct Catalog {
     /// `n` key columns are equal to the parameters. Position 0 reads all
     /// rows.
     select_sql: Vec<String>,
-    /// The name of the unique index of the catalog on its key. None when
-    /// the key is the rowid.
-    key_index: Option<String>,
 }
 
 impl Catalog {
@@ -127,10 +124,12 @@ impl Catalog {
         let create_sql = std::iter::once(table.to_sql_as(C::NAME))
             .chain(C::INDEX_SQL.iter().map(|sql| index_sql(sql, C::NAME)))
             .collect();
-        let key_index = table.get_rowid_alias_column().is_none().then(|| {
+        // A key that is not the rowid needs a unique index, or the stored
+        // table could hold two rows with one key.
+        if table.get_rowid_alias_column().is_none() {
             let key_columns: Vec<&str> = key.iter().map(|&column| columns[column]).collect();
-            unique_index_on(C::NAME, C::INDEX_SQL, &key_columns)
-        });
+            unique_index_on(C::NAME, C::INDEX_SQL, &key_columns);
+        }
         let select_list = columns.join(", ");
         let select_sql = (0..=key.len())
             .map(|prefix| {
@@ -153,7 +152,6 @@ impl Catalog {
             rows: C::ROWS,
             create_sql,
             select_sql,
-            key_index,
         }
     }
 
@@ -176,17 +174,6 @@ impl Catalog {
     /// Whether the key is the `oid` column, which is the rowid.
     fn key_is_rowid(&self) -> bool {
         self.table.get_rowid_alias_column().is_some()
-    }
-
-    /// The name of the unique index on the key. Fails when the key of the catalog is its rowid, which has no
-    /// index: a bug of the caller.
-    pub(crate) fn key_index(&self) -> &str {
-        self.key_index.as_deref().unwrap_or_else(|| {
-            panic!(
-                "the key of {} is its rowid, which has no index",
-                self.name()
-            )
-        })
     }
 
     /// The positions of the key columns.
@@ -671,7 +658,6 @@ mod tests {
             "SELECT objoid, classoid, objsubid, description, rowid \
              FROM pg_description WHERE objoid = ?1 AND classoid = ?2"
         );
-        assert_eq!(description.key_index(), "pg_description_o_c_o_index");
         // A catalog whose key is its oid. pg_collation is not on the list,
         // but its stored table would have this SQL.
         let collation = Catalog::of::<PgCollation>();

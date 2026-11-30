@@ -22,12 +22,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use turso_core::ast::{self, RoleOptions};
+use turso_core::dialect::catalog_rows::{int, rowid, text, OpenTable};
 use turso_core::namespace::NamespaceId;
 use turso_core::schema::{RelationKind, Schema};
 use turso_core::security::roles::RoleId;
 use turso_core::{
-    to_u32, CatalogApply, Connection, CursorType, InsertFlags, Insn, LimboError, Numeric,
-    ProgramBuilder, RegisterOrLiteral, Value, MAIN_DB_ID, SQLITE_ERROR,
+    CatalogApply, Connection, LimboError, Numeric, ProgramBuilder, Value, MAIN_DB_ID,
 };
 use turso_pg_parser::sqlstate::{
     SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST, SQLSTATE_DUPLICATE_OBJECT,
@@ -39,14 +39,10 @@ use crate::catalog::{pg_role_by_name, relation_name, PgRole};
 use crate::classes::class_catalog;
 use crate::error::sqlstate_error;
 use crate::schema_init::TableInit;
-use crate::schema_state::{change_schema_state, emit_catalog_apply};
-use crate::unique_index::emit_unique_index_insert;
+use crate::schema_state::change_schema_state;
 
 /// The table that stores the roles created with `CREATE ROLE`.
 pub(crate) const AUTHID_TABLE_NAME: &str = "__turso_internal_authid";
-
-/// The unique index on the role names of [`AUTHID_TABLE_NAME`].
-const AUTHID_NAME_INDEX_NAME: &str = "__turso_internal_authid_rolname";
 
 /// Creates [`AUTHID_TABLE_NAME`]. The rowid of a row is the id of its role.
 const CREATE_AUTHID_TABLE_SQL: &str = "CREATE TABLE __turso_internal_authid (\
@@ -59,9 +55,6 @@ const CREATE_AUTHID_TABLE_SQL: &str = "CREATE TABLE __turso_internal_authid (\
 /// Keeps role names unique in the stored table, whatever writes it.
 const CREATE_AUTHID_NAME_INDEX_SQL: &str =
     "CREATE UNIQUE INDEX __turso_internal_authid_rolname ON __turso_internal_authid (rolname)";
-
-/// The number of columns of [`AUTHID_TABLE_NAME`].
-const AUTHID_COLUMN_COUNT: usize = 5;
 
 pub(crate) const TABLE_INIT: TableInit = TableInit {
     table: AUTHID_TABLE_NAME,
@@ -302,58 +295,27 @@ pub(crate) fn translate_create_role(
             None,
         ));
     }
-    let (table_cursor_id, index_cursor_id) = open_authid_cursors(program, schema)?;
-
-    let id_reg = program.alloc_register();
-    program.emit_insn(Insn::NewRowid {
-        cursor: table_cursor_id,
-        rowid_reg: id_reg,
-        prev_largest_reg: 0,
-    });
-    let first_column_reg = program.alloc_registers(AUTHID_COLUMN_COUNT);
-    // The id column is the rowid, which the record stores as NULL.
-    program.emit_insn(Insn::Null {
-        dest: first_column_reg,
-        dest_end: None,
-    });
-    program.emit_insn(Insn::String8 {
-        value: name.to_string(),
-        dest: first_column_reg + 1,
-    });
-    program.emit_insn(Insn::Integer {
-        value: 0,
-        dest: first_column_reg + 2,
-    });
-    program.emit_insn(Insn::Integer {
-        value: options.inherit as i64,
-        dest: first_column_reg + 3,
-    });
-    program.emit_insn(Insn::Integer {
-        value: options.bypassrls as i64,
-        dest: first_column_reg + 4,
-    });
-    let record_reg = program.alloc_register();
-    program.emit_insn(Insn::MakeRecord {
-        start_reg: to_u32(first_column_reg),
-        count: to_u32(AUTHID_COLUMN_COUNT),
-        dest_reg: to_u32(record_reg),
-        index_name: None,
-        affinity_str: None,
-    });
-    program.emit_insn(Insn::Insert {
-        cursor: table_cursor_id,
-        key_reg: id_reg,
-        record_reg,
-        flag: InsertFlags::new().skip_last_rowid(),
-        table_name: AUTHID_TABLE_NAME.to_string(),
-    });
-    emit_name_index_insert(program, index_cursor_id, name, id_reg);
-
-    RoleCreated {
-        name: name.to_string(),
-        options: options.clone(),
-    }
-    .emit(program, id_reg);
+    let table = open_authid_table(program, schema)?;
+    table
+        .insert([
+            rowid(),
+            text(name),
+            int(0),
+            int(options.inherit as i64),
+            int(options.bypassrls as i64),
+        ])
+        // The in-memory catalog has already rejected a name it knows, so
+        // this only fails if the stored table has a role the catalog does
+        // not.
+        .duplicate_error(format!("role \"{name}\" already exists"))
+        .then_apply(
+            RoleCreated {
+                name: name.to_string(),
+                options: options.clone(),
+            },
+            [rowid()],
+        )
+        .emit(program);
     Ok(())
 }
 
@@ -365,11 +327,7 @@ struct RoleCreated {
 }
 
 impl RoleCreated {
-    /// `id_reg` holds the id the role was stored under.
-    fn emit(self, program: &mut ProgramBuilder, id_reg: usize) {
-        emit_catalog_apply(program, self, vec![id_reg]);
-    }
-
+    /// `values` is the id the role was stored under.
     fn apply_to(&self, roles: &mut RoleCatalog, values: &[Value]) -> turso_core::Result<()> {
         let [Value::Numeric(Numeric::Integer(id))] = values else {
             return Err(LimboError::InternalError(format!(
@@ -488,9 +446,9 @@ pub(crate) fn translate_drop_role(
         .collect();
     emit_memberships_delete(program, schema, &memberships)?;
 
-    let (table_cursor_id, index_cursor_id) = open_authid_cursors(program, schema)?;
+    let table = open_authid_table(program, schema)?;
     for role in dropped {
-        emit_role_delete(program, table_cursor_id, index_cursor_id, role);
+        emit_role_delete(program, &table, role);
     }
     Ok(())
 }
@@ -581,93 +539,31 @@ fn dependents_detail(dependents: Vec<String>) -> String {
     lines.join("\n")
 }
 
-/// Opens [`AUTHID_TABLE_NAME`] and its name index for writing, and returns
-/// the cursor of each.
-fn open_authid_cursors(
+/// Opens [`AUTHID_TABLE_NAME`] and its indexes for writing.
+fn open_authid_table(
     program: &mut ProgramBuilder,
     schema: &Schema,
-) -> turso_core::Result<(usize, usize)> {
-    let Some(table) = schema.get_btree_table(NamespaceId::ROOT, AUTHID_TABLE_NAME) else {
-        return Err(sqlstate_error(
+) -> turso_core::Result<OpenTable> {
+    OpenTable::open_for_write(program, schema, AUTHID_TABLE_NAME)?.ok_or_else(|| {
+        sqlstate_error(
             SQLSTATE_READ_ONLY_SQL_TRANSACTION,
             "the database has no roles table",
             None,
-        ));
-    };
-    let name_index = schema
-        .get_indices(NamespaceId::ROOT, AUTHID_TABLE_NAME)
-        .find(|index| index.name == AUTHID_NAME_INDEX_NAME)
-        .cloned()
-        .ok_or_else(|| LimboError::Corrupt(format!("{AUTHID_TABLE_NAME} has no name index")))?;
-    let table_cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(table.clone()));
-    program.emit_insn(Insn::OpenWrite {
-        cursor_id: table_cursor_id,
-        root_page: RegisterOrLiteral::Literal(table.root_page),
-        db: MAIN_DB_ID,
-    });
-    let index_cursor_id = program.alloc_cursor_index(None, &name_index)?;
-    program.emit_insn(Insn::OpenWrite {
-        cursor_id: index_cursor_id,
-        root_page: RegisterOrLiteral::Literal(name_index.root_page),
-        db: MAIN_DB_ID,
-    });
-    Ok((table_cursor_id, index_cursor_id))
+        )
+    })
 }
 
 /// Deletes the row of `role` and its name index entry, and tells the engine
 /// to remove the role from the in-memory catalog. The catalog was loaded
 /// from the table, so the row must be there.
-fn emit_role_delete(
-    program: &mut ProgramBuilder,
-    table_cursor_id: usize,
-    index_cursor_id: usize,
-    role: &Role,
-) {
+fn emit_role_delete(program: &mut ProgramBuilder, table: &OpenTable, role: &Role) {
     let id = role.id.get();
-    let id_reg = program.alloc_register();
-    program.emit_insn(Insn::Integer {
-        value: id,
-        dest: id_reg,
-    });
-    let found = program.allocate_label();
-    let missing = program.allocate_label();
-    program.emit_insn(Insn::NotExists {
-        cursor: table_cursor_id,
-        rowid_reg: id_reg,
-        target_pc: missing,
-    });
-    program.emit_insn(Insn::Goto { target_pc: found });
-    program.preassign_label_to_next_insn(missing);
-    program.emit_insn(Insn::Halt {
-        constraint_info: None,
-        err_code: SQLITE_ERROR,
-        description: format!("{AUTHID_TABLE_NAME} has no role with id {id}"),
-        on_error: None,
-        description_reg: None,
-    });
-    program.preassign_label_to_next_insn(found);
-    let key_reg = program.alloc_registers(2);
-    program.emit_insn(Insn::String8 {
-        value: role.name.clone(),
-        dest: key_reg,
-    });
-    program.emit_insn(Insn::Copy {
-        src_reg: id_reg,
-        dst_reg: key_reg + 1,
-        extra_amount: 0,
-    });
-    program.emit_insn(Insn::IdxDelete {
-        start_reg: key_reg,
-        num_regs: 2,
-        cursor_id: index_cursor_id,
-        raise_error_if_no_matching_entry: true,
-    });
-    program.emit_insn(Insn::Delete {
-        cursor_id: table_cursor_id,
-        table_name: AUTHID_TABLE_NAME.to_string(),
-        is_part_of_update: true,
-    });
-    RoleDropped.emit(program, id_reg);
+    table
+        .by_rowid(id)
+        .expect_one(format!("{AUTHID_TABLE_NAME} has no role with id {id}"))
+        .delete()
+        .then_apply(RoleDropped, [rowid()])
+        .emit(program);
 }
 
 /// A role that `DROP ROLE` deleted. Its memberships were deleted before it.
@@ -675,11 +571,7 @@ fn emit_role_delete(
 struct RoleDropped;
 
 impl RoleDropped {
-    /// `id_reg` holds the id of the deleted role.
-    fn emit(self, program: &mut ProgramBuilder, id_reg: usize) {
-        emit_catalog_apply(program, self, vec![id_reg]);
-    }
-
+    /// `values` is the id of the deleted role.
     fn apply_to(&self, roles: &mut RoleCatalog, values: &[Value]) -> turso_core::Result<()> {
         let [Value::Numeric(Numeric::Integer(id))] = values else {
             return Err(LimboError::InternalError(format!(
@@ -697,35 +589,6 @@ impl CatalogApply for RoleDropped {
             self.apply_to(Arc::make_mut(&mut state.roles), values)
         })
     }
-}
-
-/// Adds the role's name to the name index, failing if another role has the
-/// name. The in-memory catalog has already rejected a name it knows, so this
-/// only fails if the stored table has a role the catalog does not.
-fn emit_name_index_insert(
-    program: &mut ProgramBuilder,
-    cursor_id: usize,
-    name: &str,
-    id_reg: usize,
-) {
-    let key_reg = program.alloc_registers(2);
-    program.emit_insn(Insn::String8 {
-        value: name.to_string(),
-        dest: key_reg,
-    });
-    program.emit_insn(Insn::Copy {
-        src_reg: id_reg,
-        dst_reg: key_reg + 1,
-        extra_amount: 0,
-    });
-    emit_unique_index_insert(
-        program,
-        cursor_id,
-        AUTHID_NAME_INDEX_NAME,
-        key_reg,
-        2,
-        format!("role \"{name}\" already exists"),
-    );
 }
 
 #[cfg(test)]
