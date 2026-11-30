@@ -531,6 +531,9 @@ fn execute_trigger_commands(
         return Ok(false);
     }
     let Some(depth) = program.nested_subprogram_depth() else {
+        // The parent now halts with an error at this point, after it may
+        // have written rows.
+        program.mark_may_abort();
         return Ok(true);
     };
     connection.start_trigger_compilation(trigger.clone());
@@ -602,9 +605,21 @@ fn execute_trigger_commands(
     // `resolver` as a parameter rather than capturing the outer binding -
     // see `Resolver::with_database_scope_mut`.
     subprogram_builder.prologue();
+    // Whether any command of the trigger body may raise an ABORT. SQLite
+    // codes a trigger body with the firing statement as its top-level parse,
+    // so the sqlite3MayAbort() calls made for the body set the firing
+    // statement's mayAbort flag (trigger.c codeRowTrigger). A trigger whose
+    // body cannot abort does not make the firing statement use a statement
+    // journal.
+    let mut body_may_abort = false;
     resolver.with_trigger_scope(trigger_namespace, trigger.name.clone(), |resolver| {
         for command in trigger.commands.iter() {
             let stmt = trigger_cmd_to_stmt_for_subprogram(command, &subprogram_ctx)?;
+            // The translation of an INSERT, UPDATE or DELETE sets the flag from
+            // its own analysis, or keeps this conservative value. A SELECT
+            // does not set it: it may abort only through the function calls
+            // and RAISE(ABORT) expressions that the builder records itself.
+            subprogram_builder.set_may_abort(!matches!(command, ast::TriggerCmd::Select(_)));
             translate_inner(
                 stmt,
                 resolver,
@@ -612,6 +627,7 @@ fn execute_trigger_commands(
                 connection,
                 "trigger subprogram",
             )?;
+            body_may_abort |= subprogram_builder.may_abort();
             if matches!(
                 command,
                 ast::TriggerCmd::Insert { .. }
@@ -624,6 +640,9 @@ fn execute_trigger_commands(
         Ok(())
     })?;
     subprogram_builder.epilogue(resolver.schema());
+    if body_may_abort {
+        program.mark_may_abort();
+    }
     let built_subprogram =
         build_program(subprogram_builder, connection, true, "trigger subprogram")?;
     let subprogram_prepared = built_subprogram.prepared();

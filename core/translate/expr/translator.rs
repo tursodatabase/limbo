@@ -3419,6 +3419,12 @@ fn translate_raise_expr(
             if !in_trigger && *resolve_type != ResolveType::Abort {
                 crate::bail_parse_error!("RAISE() may only be used within a trigger-program");
             }
+            // RAISE(ABORT) undoes the statement, so the statement needs a
+            // savepoint. RAISE(FAIL) keeps the earlier changes and
+            // RAISE(ROLLBACK) undoes the whole transaction, so they do not.
+            if *resolve_type == ResolveType::Abort {
+                program.mark_may_abort();
+            }
             let err_code = if in_trigger {
                 SQLITE_CONSTRAINT_TRIGGER
             } else {
