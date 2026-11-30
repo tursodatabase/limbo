@@ -140,6 +140,8 @@ impl fmt::Display for SqlValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SqlValue::Integer(i) => write!(f, "{i}"),
+            // "-0" would be parsed as the integer 0, losing the sign.
+            SqlValue::Real(r) if *r == 0.0 && r.is_sign_negative() => write!(f, "-0.0"),
             SqlValue::Real(r) => write!(f, "{r}"),
             SqlValue::Text(s) => write!(f, "'{}'", s.replace('\'', "''")),
             SqlValue::Blob(b) => {
@@ -183,19 +185,84 @@ pub fn null_value() -> impl Strategy<Value = SqlValue> {
     Just(SqlValue::Null)
 }
 
+/// Relative weight of an edge value compared to `EDGE_VALUE_BASE_WEIGHT` for an
+/// ordinary random value. Literals in function arguments, WHERE clauses and
+/// INSERT values all come from `value_for_type`, so every function call can
+/// receive an edge value.
+const EDGE_VALUE_WEIGHT: u32 = 3;
+const EDGE_VALUE_BASE_WEIGHT: u32 = 10;
+
+/// Values that sit on a boundary of a type: empty values, the extremes of the
+/// integer and float range, negative zero, multibyte text, text that looks
+/// like a number, and a blob that is not valid UTF-8 (SQL text literals cannot
+/// hold invalid UTF-8, so it is given as a blob). i64::MAX is left out of the
+/// integers: stored as a rowid, it makes the next automatic rowid random in
+/// both engines, so the databases would differ without a bug.
+fn edge_values(data_type: &DataType) -> Vec<SqlValue> {
+    match data_type {
+        DataType::Integer => [0, 1, -1, i64::MIN, i64::MIN + 1, i32::MAX as i64 + 1]
+            .into_iter()
+            .map(SqlValue::Integer)
+            .collect(),
+        DataType::Real => [
+            0.0,
+            -0.0,
+            1e308,
+            -1e308,
+            1e-308,
+            5e-324,
+            0.5,
+            -1.5,
+            9007199254740992.0,
+        ]
+        .into_iter()
+        .map(SqlValue::Real)
+        .collect(),
+        DataType::Text => [
+            "",
+            " ",
+            "0",
+            "-1",
+            "1e3",
+            "0x10",
+            "NULL",
+            "it's",
+            "\u{e9}",
+            "\u{65e5}\u{672c}\u{8a9e}",
+            "\u{1f600}",
+        ]
+        .into_iter()
+        .map(|s| SqlValue::Text(s.to_string()))
+        .collect(),
+        DataType::Blob => vec![
+            SqlValue::Blob(vec![]),
+            SqlValue::Blob(vec![0x00]),
+            SqlValue::Blob(vec![0xff, 0x80]),
+            SqlValue::Blob(vec![0xc3]),
+            SqlValue::Blob(b"a".to_vec()),
+        ],
+        DataType::Null => vec![SqlValue::Null],
+    }
+}
+
 /// Generate a value appropriate for the given data type with profile.
 pub fn value_for_type(
     data_type: &DataType,
     nullable: bool,
     profile: &StatementProfile,
 ) -> BoxedStrategy<SqlValue> {
-    let base: BoxedStrategy<SqlValue> = match data_type {
+    let random: BoxedStrategy<SqlValue> = match data_type {
         DataType::Integer => integer_value().boxed(),
         DataType::Real => real_value().boxed(),
         DataType::Text => text_value(profile).boxed(),
         DataType::Blob => blob_value(profile).boxed(),
         DataType::Null => null_value().boxed(),
     };
+    let base: BoxedStrategy<SqlValue> = prop_oneof![
+        EDGE_VALUE_BASE_WEIGHT => random,
+        EDGE_VALUE_WEIGHT => proptest::sample::select(edge_values(data_type)),
+    ]
+    .boxed();
 
     if nullable {
         prop_oneof![base, null_value()].boxed()

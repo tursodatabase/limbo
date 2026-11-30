@@ -21,6 +21,10 @@ pub fn generate_literal_with_config(
         return Literal::Null;
     }
 
+    if let Some(edge) = generate_edge_literal(ctx, &data_type, config) {
+        return edge;
+    }
+
     match data_type {
         DataType::Integer => generate_integer(ctx, config),
         DataType::Real => generate_real(ctx, config),
@@ -31,6 +35,64 @@ pub fn generate_literal_with_config(
             generate_array_literal(ctx, data_type, config)
         }
     }
+}
+
+/// Pick a boundary value for `data_type` with probability `config.edge_probability`.
+///
+/// The integers are 0, ±1 and the values just outside the i32 range. The i64
+/// limits are left out. i64::MAX, stored as a rowid, makes the next automatic
+/// rowid random in both engines, so the databases would differ without a bug.
+/// i64::MIN and i64::MIN + 1 make ABS, negation and SUM overflow, and Turso
+/// evaluates some uncorrelated subqueries that SQLite never evaluates: in a
+/// select-list column of a query that returns no rows, in a CASE branch that is
+/// not taken, and in the FILTER clause of an aggregate over no rows. Turso then
+/// fails with "integer overflow" where SQLite succeeds.
+/// The blobs include one that is not valid UTF-8, for functions that read blob
+/// operands as text such as LIKE and GLOB; random blobs stay valid UTF-8 for
+/// the reason given on `generate_blob`.
+fn generate_edge_literal(
+    ctx: &mut Context,
+    data_type: &DataType,
+    config: &LiteralConfig,
+) -> Option<Literal> {
+    if !ctx.gen_bool_with_prob(config.edge_probability) {
+        return None;
+    }
+    let candidates: Vec<Literal> = match data_type {
+        DataType::Integer => [0, 1, -1, i32::MAX as i64 + 1, i32::MIN as i64 - 1]
+            .into_iter()
+            .map(Literal::Integer)
+            .collect(),
+        DataType::Real => [0.0, -0.0, 1e308, -1e308, 1e-308, 5e-324, 0.5, -1.5]
+            .into_iter()
+            .map(Literal::Real)
+            .collect(),
+        DataType::Text => [
+            "",
+            " ",
+            "0",
+            "-1",
+            "1e3",
+            "0x10",
+            "NULL",
+            "it's",
+            "\u{e9}",
+            "\u{65e5}\u{672c}\u{8a9e}",
+            "\u{1f600}",
+        ]
+        .into_iter()
+        .map(|s| Literal::Text(s.to_string()))
+        .collect(),
+        DataType::Blob => vec![
+            Literal::Blob(vec![]),
+            Literal::Blob(vec![0x00]),
+            Literal::Blob(vec![0xff, 0x80]),
+            Literal::Blob(b"a".to_vec()),
+        ],
+        _ => return None,
+    };
+    let idx = ctx.gen_range(candidates.len());
+    Some(candidates[idx].clone())
 }
 
 /// Generate an integer literal.

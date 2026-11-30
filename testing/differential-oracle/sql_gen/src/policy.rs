@@ -870,6 +870,10 @@ pub struct LiteralConfig {
 
     /// Maximum array size for array literal generation.
     pub array_max_size: usize,
+
+    /// Probability [0.0, 1.0] of generating a boundary value (empty string,
+    /// 1e308, -0.0, multibyte text, ...) instead of a random one.
+    pub edge_probability: f64,
 }
 
 impl Default for LiteralConfig {
@@ -888,6 +892,7 @@ impl Default for LiteralConfig {
             type_weights: LiteralTypeWeights::default(),
             array_min_size: 0,
             array_max_size: 10,
+            edge_probability: 0.1,
         }
     }
 }
