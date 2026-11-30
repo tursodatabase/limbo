@@ -93,6 +93,10 @@ mod util;
 mod uuid;
 #[cfg(not(any(feature = "fuzz", feature = "bench")))]
 mod vdbe;
+/// Tools that read finished bytecode. Tests use them to check a program and
+/// to compare the programs of two builds.
+#[cfg(feature = "test_helper")]
+pub use vdbe::operands as bytecode_operands;
 pub mod vtab;
 
 #[cfg(any(feature = "fuzz", feature = "bench"))]
