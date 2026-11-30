@@ -370,6 +370,9 @@ pub struct ProgramBuilder {
     /// True once any `Insn::Function` or `Insn::TypeConversion` has been
     /// emitted. See [`Self::may_abort`].
     emitted_function_call: bool,
+    /// True once code that may raise an ABORT was emitted. See
+    /// [`Self::mark_may_abort`].
+    emitted_abort: bool,
     next_free_register: usize,
     free_register_ranges: Vec<Range<usize>>,
     next_free_cursor_id: usize,
@@ -939,6 +942,7 @@ impl ProgramBuilder {
             reg_result_cols_start: None,
             flags: ProgramBuilderFlags::new(is_subprogram),
             emitted_function_call: false,
+            emitted_abort: false,
             trigger,
             resolve_type: ResolveType::Abort,
             trigger_conflict_override: None,
@@ -1167,11 +1171,21 @@ impl ProgramBuilder {
     /// True if this statement may throw an ABORT exception. Combines the
     /// translate paths' constraint analysis with emission taint: any emitted
     /// function call can raise at runtime, like SQLite's
-    /// sqlite3VdbeAddFunctionCall() → sqlite3MayAbort(). The taint is a
-    /// separate monotonic bit (not folded into the flag) because the analysis
-    /// assigns the flag mid-translation and would clobber it.
+    /// sqlite3VdbeAddFunctionCall() → sqlite3MayAbort(), and so can the code
+    /// that [`Self::mark_may_abort`] records. The taint is a separate
+    /// monotonic bit (not folded into the flag) because the analysis assigns
+    /// the flag mid-translation and would clobber it.
     pub const fn may_abort(&self) -> bool {
-        self.flags.may_abort() || self.emitted_function_call
+        self.flags.may_abort() || self.emitted_function_call || self.emitted_abort
+    }
+
+    /// Record that code emitted into this program may raise an ABORT: a
+    /// RAISE(ABORT), a call to a trigger subprogram whose body may abort, or
+    /// the error halt that replaces a trigger call nested too deeply.
+    /// Mirrors the sqlite3MayAbort() calls that SQLite makes while it codes
+    /// these, which set the flag on the top-level statement.
+    pub const fn mark_may_abort(&mut self) {
+        self.emitted_abort = true;
     }
 
     pub const fn capture_data_changes_info(&self) -> &Option<CaptureDataChangesInfo> {

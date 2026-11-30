@@ -586,9 +586,14 @@ fn test_or_rollback_in_transaction(tmp_db: TempDatabase) -> anyhow::Result<()> {
 /// KEY) is not a constraint violation, so the statement's conflict clause does
 /// not apply to it: under OR ROLLBACK, SQLite keeps the transaction open.
 ///
-/// The first row that the statement writes fails, because SQLite versions
-/// before 3.54 keep the rows that an OR ROLLBACK or OR FAIL statement changed
-/// before the error, and 3.54 undoes them.
+/// In the first two statements, the first row that the statement writes
+/// fails. The last two statements fail on their last row, after they wrote
+/// other rows. SQLite before 3.54 (rusqlite bundles 3.50.2) undoes those rows
+/// only if the statement opened a statement journal, which it does when the
+/// statement may abort. A trigger makes the statement may-abort only if the
+/// trigger body may abort (here, through RAISE(ABORT)). SQLite 3.54 makes
+/// every statement that checks for a datatype mismatch may-abort, and undoes
+/// the rows in all of these cases.
 #[turso_macros::test]
 fn test_datatype_mismatch_ignores_conflict_clause(tmp_db: TempDatabase) -> anyhow::Result<()> {
     drop(tmp_db);
@@ -596,52 +601,72 @@ fn test_datatype_mismatch_ignores_conflict_clause(tmp_db: TempDatabase) -> anyho
     let ddl = "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)";
     let mut failures: Vec<String> = Vec::new();
 
-    for clause in ["ROLLBACK", "FAIL", "ABORT", "IGNORE", "REPLACE"] {
-        for failing_sql in [
-            format!("UPDATE OR {clause} t SET id = NULL"),
-            format!("INSERT OR {clause} INTO t VALUES ('abc', 'd')"),
-        ] {
-            let label = failing_sql.as_str();
+    let trigger_sets: [&[&str]; 3] = [
+        &[],
+        &[
+            "CREATE TRIGGER t_au AFTER UPDATE ON t BEGIN SELECT 1; END",
+            "CREATE TRIGGER t_ai AFTER INSERT ON t BEGIN SELECT 1; END",
+        ],
+        &[
+            "CREATE TRIGGER t_au AFTER UPDATE ON t BEGIN \
+             SELECT RAISE(ABORT, 'never') WHERE new.v = 'never'; END",
+            "CREATE TRIGGER t_ai AFTER INSERT ON t BEGIN \
+             SELECT RAISE(ABORT, 'never') WHERE new.v = 'never'; END",
+        ],
+    ];
 
-            let limbo_db = TempDatabase::builder()
-                .with_db_name("datatype_mismatch.db")
-                .build();
-            let limbo_conn = limbo_db.connect_limbo();
-            let sqlite_conn = rusqlite::Connection::open_in_memory().unwrap();
-
-            for sql in [
-                ddl,
-                "INSERT INTO t VALUES (1, 'a'), (2, 'b')",
-                "BEGIN",
-                "INSERT INTO t VALUES (3, 'c')",
+    for triggers in trigger_sets {
+        for clause in ["ROLLBACK", "FAIL", "ABORT", "IGNORE", "REPLACE"] {
+            for failing_sql in [
+                format!("UPDATE OR {clause} t SET id = NULL"),
+                format!("INSERT OR {clause} INTO t VALUES ('abc', 'd')"),
+                format!(
+                    "UPDATE OR {clause} t SET id = CASE WHEN id = 3 THEN 'abc' ELSE id + 100 END"
+                ),
+                format!("INSERT OR {clause} INTO t VALUES (10, 'e'), (11, 'f'), ('abc', 'g')"),
             ] {
-                limbo_conn.execute(sql).unwrap();
-                sqlite_conn.execute_batch(sql).unwrap();
-            }
+                let label = format!("{failing_sql} with triggers {triggers:?}");
+                let label = label.as_str();
 
-            let limbo_result = limbo_try_exec(&limbo_conn, &failing_sql);
-            let sqlite_result = sqlite_try_exec(&sqlite_conn, &failing_sql);
-            if limbo_result != sqlite_result {
-                failures.push(format!(
-                    "[{label}] result: sqlite={sqlite_result:?}, limbo={limbo_result:?}"
-                ));
-            }
+                let limbo_db = TempDatabase::builder()
+                    .with_db_name("datatype_mismatch.db")
+                    .build();
+                let limbo_conn = limbo_db.connect_limbo();
+                let sqlite_conn = rusqlite::Connection::open_in_memory().unwrap();
 
-            let limbo_autocommit = limbo_conn.get_auto_commit();
-            let sqlite_autocommit = sqlite_conn.is_autocommit();
-            if limbo_autocommit != sqlite_autocommit {
-                failures.push(format!(
-                    "[{label}] autocommit: sqlite={sqlite_autocommit}, limbo={limbo_autocommit}"
-                ));
-            }
+                for sql in [ddl, "INSERT INTO t VALUES (1, 'a'), (2, 'b')"]
+                    .into_iter()
+                    .chain(triggers.iter().copied())
+                    .chain(["BEGIN", "INSERT INTO t VALUES (3, 'c')"])
+                {
+                    limbo_conn.execute(sql).unwrap();
+                    sqlite_conn.execute_batch(sql).unwrap();
+                }
 
-            if let Some(e) = compare_tables(
-                label,
-                &sqlite_conn,
-                &limbo_conn,
-                "SELECT id, v FROM t ORDER BY id",
-            ) {
-                failures.push(e);
+                let limbo_result = limbo_try_exec(&limbo_conn, &failing_sql);
+                let sqlite_result = sqlite_try_exec(&sqlite_conn, &failing_sql);
+                if limbo_result != sqlite_result {
+                    failures.push(format!(
+                        "[{label}] result: sqlite={sqlite_result:?}, limbo={limbo_result:?}"
+                    ));
+                }
+
+                let limbo_autocommit = limbo_conn.get_auto_commit();
+                let sqlite_autocommit = sqlite_conn.is_autocommit();
+                if limbo_autocommit != sqlite_autocommit {
+                    failures.push(format!(
+                        "[{label}] autocommit: sqlite={sqlite_autocommit}, limbo={limbo_autocommit}"
+                    ));
+                }
+
+                if let Some(e) = compare_tables(
+                    label,
+                    &sqlite_conn,
+                    &limbo_conn,
+                    "SELECT id, v FROM t ORDER BY id",
+                ) {
+                    failures.push(e);
+                }
             }
         }
     }
