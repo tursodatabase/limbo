@@ -2,8 +2,12 @@
 # bytecode-diff.sh - Compare the bytecode that two builds emit for the .sqltest corpus
 #
 # Usage:
-#   scripts/bytecode-diff.sh dump <dir> [--exact]   # run the corpus, write the bytecode to <dir>
+#   scripts/bytecode-diff.sh dump <dir> [--exact] [--pg]   # run the corpus, write the bytecode to <dir>
 #   scripts/bytecode-diff.sh compare <dir-a> <dir-b>
+#
+# `dump` runs the SQLite corpus. With --pg it runs the PostgreSQL corpus
+# (postgres/conformance, embedded backend) and not the SQLite one. Use one
+# directory for each corpus.
 #
 # Typical use, to show that a change to translator code keeps the bytecode:
 #   git stash            # or check out the base commit
@@ -30,13 +34,30 @@ dump)
     mkdir -p "$DIR"
     DIR="$(cd "$DIR" && pwd)"
     rm -f "$DIR"/*.txt
-    if [ "${3:-}" = "--exact" ]; then
-        export TURSO_BYTECODE_DUMP_EXACT=1
+    PG=
+    for flag in "${@:3}"; do
+        case "$flag" in
+        --exact) export TURSO_BYTECODE_DUMP_EXACT=1 ;;
+        --pg) PG=1 ;;
+        *)
+            echo "unknown flag: $flag"
+            exit 64
+            ;;
+        esac
+    done
+    if [ -n "$PG" ]; then
+        # The PostgreSQL runner does not turn the dump on by default.
+        TURSO_BYTECODE_DUMP="$DIR" make -k -C "$ROOT/postgres/conformance" run-embedded \
+            CARGO_PROFILE='--features turso_core/test_helper' >"$DIR/run.log" 2>&1 ||
+            echo "WARNING: some tests failed; see $DIR/run.log. The dump is still written."
+    else
+        TURSO_BYTECODE_DUMP="$DIR" make -k -C "$ROOT/sqlite/conformance" run-rust \
+            ARGS='--snapshot-filter __never__' >"$DIR/run.log" 2>&1 ||
+            echo "WARNING: some tests failed; see $DIR/run.log. The dump is still written."
     fi
-    TURSO_BYTECODE_DUMP="$DIR" make -k -C "$ROOT/sqlite/conformance" run-rust \
-        ARGS='--snapshot-filter __never__' >"$DIR/run.log" 2>&1 ||
-        echo "WARNING: some tests failed; see $DIR/run.log. The dump is still written."
-    cat "$DIR"/*.txt | LC_ALL=C sort -u >"$DIR/programs.sorted"
+    # The text that CREATE TYPE ... AS ENUM stores ends with a random
+    # identity, so it differs on each run. Replace it with a fixed word.
+    cat "$DIR"/*.txt | sed -E 's/\) IDENTITY [0-9]+/) IDENTITY N/g' | LC_ALL=C sort -u >"$DIR/programs.sorted"
     echo "$(wc -l <"$DIR/programs.sorted") distinct programs in $DIR/programs.sorted"
     ;;
 compare)
@@ -53,7 +74,7 @@ compare)
     exit 1
     ;;
 *)
-    sed -n '2,22p' "$0"
+    sed -n '2,26p' "$0"
     exit 64
     ;;
 esac
