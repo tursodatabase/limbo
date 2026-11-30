@@ -6220,6 +6220,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         Ok(!btree_is_invalid)
     }
 
+    #[inline]
     pub(crate) fn find_visible_version<'a>(
         &self,
         snapshot: MvccReadSnapshot,
