@@ -3371,14 +3371,69 @@ fn check_name_not_cast_to(kind: &str, normalized_name: &str, resolver: &Resolver
     Ok(())
 }
 
+/// Translates `ALTER TYPE ... ADD VALUE`.
+/// The rows that hold a label store its id, so they do not change: the
+/// statement stores the type again, with the new labels, and the schema of
+/// the connection takes the new type.
 pub fn translate_alter_type(
     type_name: &str,
-    _body: &ast::AlterTypeBody,
-    _resolver: &Resolver,
-    _connection: &Arc<Connection>,
-    _program: &mut ProgramBuilder,
+    body: &ast::AlterTypeBody,
+    resolver: &Resolver,
+    connection: &Arc<Connection>,
+    program: &mut ProgramBuilder,
 ) -> Result<()> {
-    bail_parse_error!("ALTER TYPE {type_name} is not supported yet")
+    let normalized_name = normalize_ident(type_name);
+    let Some(type_def) = resolver.schema().get_type_def_unchecked(&normalized_name) else {
+        bail_parse_error!("no such type: {normalized_name}");
+    };
+    if type_def.is_builtin {
+        bail_parse_error!("cannot alter built-in type: {normalized_name}");
+    }
+    let (Some(values), Some(identity)) = (type_def.enum_values(), type_def.enum_identity()) else {
+        bail_parse_error!("type {normalized_name} is not an enum");
+    };
+    let largest_id_seen = resolver.schema().enum_ranks().largest_id(identity);
+    let Some(altered) = crate::types::alter_enum_values(values, largest_id_seen, body)? else {
+        return Ok(());
+    };
+    let labels = altered
+        .into_iter()
+        .map(|value| ast::EnumLabel {
+            label: value.label,
+            id: Some(value.id),
+        })
+        .collect();
+    let sql = build_create_type_sql(
+        &crate::util::dequote(&type_def.name),
+        &ast::CreateTypeBody::Enum {
+            labels,
+            identity: Some(identity),
+        },
+    )?;
+
+    let cmd_context = CmdContext::new(connection, resolver, MAIN_DB_ID);
+    let catalog = resolver.catalog.dialect.catalog();
+    catalog.emit(
+        program,
+        &cmd_context,
+        &CatalogCmd::DropType(DropType {
+            name: &normalized_name,
+        }),
+    )?;
+    catalog.emit(
+        program,
+        &cmd_context,
+        &CatalogCmd::CreateType(CreateType {
+            name: &normalized_name,
+            sql: TypeSql::Text(&sql),
+        }),
+    )?;
+    program.emit_insn(Insn::AddType {
+        db: MAIN_DB_ID,
+        sql: TypeText::Literal(sql),
+    });
+    emit_schema_cookie(resolver, program);
+    Ok(())
 }
 
 pub fn translate_drop_type(

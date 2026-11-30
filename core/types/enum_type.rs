@@ -43,6 +43,74 @@ pub fn resolve_enum_values(labels: &[ast::EnumLabel]) -> Result<Vec<EnumValue>> 
     Ok(values)
 }
 
+/// The labels of an enum type after `ALTER TYPE` applies `body`, or None when
+/// it changes nothing (`ADD VALUE IF NOT EXISTS` of a label the type has). A
+/// label that is added gets the id after `largest_id_seen`, the largest id
+/// the type has had in this database, rolled back or not, and after every id
+/// the type has now, so an id never means two labels.
+pub fn alter_enum_values(
+    values: &[EnumValue],
+    largest_id_seen: Option<i64>,
+    body: &ast::AlterTypeBody,
+) -> Result<Option<Vec<EnumValue>>> {
+    let position_of = |label: &str| {
+        values
+            .iter()
+            .position(|value| value.label == label)
+            .ok_or_else(|| {
+                LimboError::ParseError(format!("\"{label}\" is not an existing enum label"))
+            })
+    };
+    let mut altered = values.to_vec();
+    match body {
+        ast::AlterTypeBody::AddValue {
+            label,
+            if_not_exists,
+            position,
+        } => {
+            if values.iter().any(|value| &value.label == label) {
+                if *if_not_exists {
+                    return Ok(None);
+                }
+                return Err(already_exists(label));
+            }
+            let at = match position {
+                None => values.len(),
+                Some(ast::EnumPosition::Before(other)) => position_of(other)?,
+                Some(ast::EnumPosition::After(other)) => position_of(other)? + 1,
+            };
+            let id = match values
+                .iter()
+                .map(|value| value.id)
+                .chain(largest_id_seen)
+                .max()
+            {
+                None => 1,
+                Some(largest) => largest.checked_add(1).ok_or_else(|| {
+                    LimboError::ParseError(format!("no id is left for enum label '{label}'"))
+                })?,
+            };
+            altered.insert(
+                at,
+                EnumValue {
+                    id,
+                    label: label.clone(),
+                },
+            );
+        }
+        ast::AlterTypeBody::RenameValue { .. } => {
+            return Err(LimboError::ParseError(
+                "ALTER TYPE ... RENAME VALUE is not supported yet".to_string(),
+            ));
+        }
+    }
+    Ok(Some(altered))
+}
+
+fn already_exists(label: &str) -> LimboError {
+    LimboError::ParseError(format!("enum label \"{label}\" already exists"))
+}
+
 /// An identity for an enum type whose stored statement has none: the same
 /// for the same name and labels.
 pub fn enum_identity_of(name: &str, values: &[EnumValue]) -> u64 {
