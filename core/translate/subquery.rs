@@ -2624,8 +2624,15 @@ fn emit_compound_subquery(
     plan: &mut Plan,
     resolver: &Resolver,
 ) -> Result<Option<usize>> {
-    let resolver = resolver.fork_with_expr_cache();
+    let resolver = fork_resolver_boxed(resolver);
     emit_program_for_compound_select(program, &resolver, plan)
+}
+
+/// Forks a resolver into a Box. This function is not inlined, so that the
+/// large [Resolver] is made in this frame, and not in the frame of the caller.
+#[inline(never)]
+fn fork_resolver_boxed<'a>(resolver: &Resolver<'a>) -> Box<Resolver<'a>> {
+    Box::new(resolver.fork_with_expr_cache())
 }
 
 /// Translate a subquery that is not part of the FROM clause.
