@@ -1733,6 +1733,39 @@ pub fn emit_from_clause_subqueries(
     tables: &mut TableReferences,
     join_order: &[JoinOrderMember],
 ) -> Result<()> {
+    let (visit_order, outer_table_set) =
+        from_clause_visit_order(program, t_ctx, tables, join_order)?;
+    let from_clause_has_right_or_full_join = tables.has_right_or_full_join();
+
+    for table_index in visit_order {
+        emit_from_clause_table(
+            program,
+            t_ctx,
+            tables,
+            join_order,
+            table_index,
+            from_clause_has_right_or_full_join,
+            &outer_table_set,
+        )?;
+    }
+
+    explain_right_join_passes(program, tables);
+    Ok(())
+}
+
+/// Returns the order in which the tables of a FROM clause are visited, and the
+/// set of tables that are the inner side of an outer join. It also emits
+/// bytecode: the ConstantRow line of the EXPLAIN output, and the code that
+/// pre-materializes the CTEs. This function is not inlined, so that its values
+/// are not in the frame of [emit_from_clause_subqueries] while the subqueries
+/// are emitted.
+#[inline(never)]
+fn from_clause_visit_order(
+    program: &mut ProgramBuilder,
+    t_ctx: &mut TranslateCtx,
+    tables: &mut TableReferences,
+    join_order: &[JoinOrderMember],
+) -> Result<(Vec<usize>, TableMask)> {
     if tables.joined_tables().is_empty() {
         emit_explain!(program, false, EqpDetail::ConstantRow);
     }
@@ -1742,7 +1775,6 @@ pub fn emit_from_clause_subqueries(
     // OpenDup a CTE whose backing table has not been created yet.
     pre_materialize_multi_ref_ctes_in_tables(program, tables, t_ctx, QueryLevel::Current)?;
 
-    let from_clause_has_right_or_full_join = tables.has_right_or_full_join();
     let mut visit_order: Vec<usize> = join_order
         .iter()
         .map(|member| member.original_idx)
@@ -1770,21 +1802,7 @@ pub fn emit_from_clause_subqueries(
         .filter(|m| m.is_outer)
         .map(|m| m.original_idx)
         .try_collect()?;
-
-    for table_index in visit_order {
-        emit_from_clause_table(
-            program,
-            t_ctx,
-            tables,
-            join_order,
-            table_index,
-            from_clause_has_right_or_full_join,
-            &outer_table_set,
-        )?;
-    }
-
-    explain_right_join_passes(program, tables);
-    Ok(())
+    Ok((visit_order, outer_table_set))
 }
 
 /// Emits the rows of one table of a FROM clause, if the table is a subquery,

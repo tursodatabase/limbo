@@ -95,17 +95,7 @@ pub fn emit_query<'a>(
     let after_main_loop_label = program.allocate_label();
     t_ctx.label_main_loop_end = Some(after_main_loop_label);
 
-    // Evaluate uncorrelated subqueries as early as possible, because even LIMIT can reference a subquery.
-    // This must happen before VALUES emission since VALUES expressions may contain scalar subqueries.
-    emit_non_from_clause_subqueries_for_eval_at(
-        program,
-        &t_ctx.resolver,
-        &mut plan.non_from_clause_subqueries,
-        &plan.join_order,
-        Some(&plan.table_references),
-        EvalAt::BeforeLoop,
-        |_| true,
-    )?;
+    emit_before_loop_subqueries(program, plan, t_ctx)?;
 
     // Handle VALUES clause - emit values after subqueries are prepared
     if !plan.values.is_empty() {
@@ -116,6 +106,28 @@ pub fn emit_query<'a>(
     emit_from_clause_subqueries(program, t_ctx, &mut plan.table_references, &plan.join_order)?;
 
     emit_query_loops(program, plan, t_ctx, after_main_loop_label)
+}
+
+/// Emits the subqueries that are evaluated before the loops of a query. This
+/// function is not inlined, so that its values are not in the frame of
+/// [emit_query] while the FROM clause subqueries are emitted.
+#[inline(never)]
+fn emit_before_loop_subqueries<'a>(
+    program: &mut ProgramBuilder,
+    plan: &'a mut SelectPlan,
+    t_ctx: &TranslateCtx<'a>,
+) -> Result<()> {
+    // Evaluate uncorrelated subqueries as early as possible, because even LIMIT can reference a subquery.
+    // This must happen before VALUES emission since VALUES expressions may contain scalar subqueries.
+    emit_non_from_clause_subqueries_for_eval_at(
+        program,
+        &t_ctx.resolver,
+        &mut plan.non_from_clause_subqueries,
+        &plan.join_order,
+        Some(&plan.table_references),
+        EvalAt::BeforeLoop,
+        |_| true,
+    )
 }
 
 /// Emits a query that has a VALUES clause.
