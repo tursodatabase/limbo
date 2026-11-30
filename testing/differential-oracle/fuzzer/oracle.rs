@@ -758,7 +758,7 @@ fn chosen_columns(
             // name like any other result column.
             for (position, collations_here) in group_collations.iter_mut().enumerate() {
                 for term in &group_by.exprs {
-                    if !groups_by_result_column(term, expanded, position) {
+                    if !groups_by_result_column(scope, term, expanded, position) {
                         continue;
                     }
                     let collation = if is_compound {
@@ -1016,7 +1016,9 @@ fn group_term_collation(
         ResultColumn::Expr(expr, _) => has_collate(expr) != Some(false),
         _ => false,
     };
-    if term_has_collate || (column_has_collate && !is_result_column_name(term, result_column)) {
+    if term_has_collate
+        || (column_has_collate && !is_result_column_name(scope, term, result_column))
+    {
         expr_collation(term, scope).or_binary()
     } else {
         column_collation
@@ -1025,14 +1027,21 @@ fn group_term_collation(
 
 /// Whether GROUP BY `term` names `result_column` by its position or alias,
 /// so that SQLite groups by the result expression itself.
-fn is_result_column_name(term: &Expr, result_column: &ResultColumn) -> bool {
+fn is_result_column_name(scope: &ArmScope, term: &Expr, result_column: &ResultColumn) -> bool {
     match (term, result_column) {
         (Expr::Literal(Literal::Numeric(_)), _) => true,
         (Expr::Id(name), ResultColumn::Expr(_, Some(alias))) => {
-            name.as_str().eq_ignore_ascii_case(alias.name().as_str())
+            names_alias(scope, name, alias.name())
         }
         _ => false,
     }
+}
+
+/// Whether the GROUP BY name `name` names the result column alias `alias`.
+/// SQLite looks a GROUP BY name up in the FROM items first, and uses a result
+/// column alias only when no FROM item has a column with that name.
+fn names_alias(scope: &ArmScope, name: &Name, alias: &Name) -> bool {
+    name.as_str().eq_ignore_ascii_case(alias.as_str()) && !scope.from_has_column(name)
 }
 
 /// `expr` without the parentheses around it.
@@ -1206,6 +1215,39 @@ impl<'a> ArmScope<'a> {
                 .map(|from| from_items(sqlite_conn, with, from))
                 .unwrap_or_default(),
         }
+    }
+
+    /// Whether a FROM item has a column named `name`, or `name` names the
+    /// rowid of one: SQLite can prepare a SELECT of `name` from the FROM
+    /// clause. When the name has a `]`, which cannot be bracket-quoted, the
+    /// oracle cannot tell and answers true.
+    fn from_has_column(&self, name: &Name) -> bool {
+        let Some(from) = self.from else {
+            return false;
+        };
+        if name.as_str().contains(']') {
+            return true;
+        }
+        // A bracket-quoted name, unlike a double-quoted one, never becomes a
+        // string literal when no column has the name.
+        let column = Expr::Id(Name::bracketed(name.as_str().to_string()));
+        let select = Select {
+            with: self.with.cloned(),
+            body: SelectBody {
+                select: OneSelect::Select {
+                    distinctness: None,
+                    columns: vec![ResultColumn::Expr(Box::new(column), None)],
+                    from: Some(from.clone()),
+                    where_clause: None,
+                    group_by: None,
+                    window_clause: Vec::new(),
+                },
+                compounds: Vec::new(),
+            },
+            order_by: Vec::new(),
+            limit: None,
+        };
+        self.sqlite_conn.prepare(&select.to_string()).is_ok()
     }
 
     /// The table column that the column reference `expr` reads, as SQLite
@@ -1837,7 +1879,12 @@ fn is_column_reference(expr: &Expr) -> bool {
 /// alias, has the same text, or names the same column, leaving out the
 /// parentheses, COLLATE operators and unary `+` around either, which keep
 /// the value.
-fn groups_by_result_column(term: &Expr, result_columns: &[ResultColumn], position: usize) -> bool {
+fn groups_by_result_column(
+    scope: &ArmScope,
+    term: &Expr,
+    result_columns: &[ResultColumn],
+    position: usize,
+) -> bool {
     let Some(ResultColumn::Expr(expr, alias)) = result_columns.get(position) else {
         return false;
     };
@@ -1845,7 +1892,7 @@ fn groups_by_result_column(term: &Expr, result_columns: &[ResultColumn], positio
         return number.parse::<usize>() == Ok(position + 1);
     }
     if let (Expr::Id(name), Some(alias)) = (term, alias) {
-        if name.as_str().eq_ignore_ascii_case(alias.name().as_str()) {
+        if names_alias(scope, name, alias.name()) {
             return true;
         }
     }
@@ -2663,6 +2710,72 @@ mod tests {
         ] {
             assert_eq!(chosen_value_columns(&sqlite_conn, sql), expected, "{sql}");
         }
+    }
+
+    /// SQLite looks a GROUP BY name up in the FROM items before the result
+    /// column aliases, so a name that is both an alias and a FROM column
+    /// groups by the FROM column. Here GROUP BY plain groups by the column
+    /// plain, not by `n COLLATE NOCASE`, so 'a' and 'A' are in different
+    /// groups and Turso must return each with its own id.
+    #[test]
+    fn group_by_a_name_of_a_from_column_and_an_alias_groups_by_the_from_column() {
+        let (_, sqlite_conn) = engine_pair("oracle-group-by-alias-or-column.db");
+        sqlite_conn
+            .execute_batch(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, n TEXT COLLATE NOCASE, plain TEXT);\
+                 INSERT INTO t VALUES (1, 'a', 'x'), (2, 'A', 'y');\
+                 CREATE TABLE v (a TEXT COLLATE NOCASE, x TEXT);",
+            )
+            .unwrap();
+        use ChosenValueCollation::{Binary, NoCase};
+        for (sql, expected) in [
+            (
+                "SELECT n COLLATE NOCASE AS plain, id FROM t GROUP BY plain",
+                vec![None, None],
+            ),
+            (
+                "SELECT a AS x, x FROM v GROUP BY x",
+                vec![None, chosen(Binary, false)],
+            ),
+            // A name that no FROM item has names the alias.
+            (
+                "SELECT n COLLATE NOCASE AS k, id FROM t GROUP BY k",
+                vec![chosen(NoCase, false), None],
+            ),
+        ] {
+            assert_eq!(chosen_value_columns(&sqlite_conn, sql), expected, "{sql}");
+        }
+        let sql = "SELECT n COLLATE NOCASE AS plain, id FROM t GROUP BY plain";
+        let rows = |rows: [(&str, i64); 2]| {
+            QueryResult::Rows(
+                ResultSet::new(
+                    2,
+                    rows.into_iter()
+                        .map(|(n, id)| {
+                            Row(vec![
+                                QueryValue::Text(n.to_string()),
+                                QueryValue::Integer(id),
+                            ])
+                        })
+                        .collect(),
+                )
+                .unwrap(),
+            )
+        };
+        assert_eq!(
+            DifferentialOracle::execute_sqlite(&sqlite_conn, sql),
+            rows([("a", 1), ("A", 2)])
+        );
+        assert!(
+            DifferentialOracle
+                .check_with_chosen_values(
+                    &select_stmt(sql),
+                    &rows([("A", 1), ("a", 2)]),
+                    &rows([("a", 1), ("A", 2)]),
+                    &chosen_value_columns(&sqlite_conn, sql),
+                )
+                .is_fail()
+        );
     }
 
     /// DISTINCT over an expression keeps one member of each class of values
