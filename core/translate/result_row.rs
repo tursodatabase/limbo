@@ -589,8 +589,12 @@ pub(crate) fn emit_array_decode_for_results(
     }
     let env = TypeEnv::new(Some(table_references), resolver);
     for (i, rc) in result_columns.iter().enumerate() {
-        if type_of(&rc.expr, &env).is_array() {
-            program.emit_insn(Insn::ArrayDecode { reg: start_reg + i });
+        let ty = type_of(&rc.expr, &env);
+        if ty.is_array() {
+            program.emit_insn(Insn::ArrayDecode {
+                reg: start_reg + i,
+                element_output: ty.element_output(resolver.schema()),
+            });
         }
     }
     Ok(())

@@ -1060,7 +1060,12 @@ pub(crate) fn emit_constraint_values_decode(
         let Some((_, column)) = table.get_column(name) else {
             continue;
         };
-        if !column.is_array() && !resolver.schema().column_has_decode(column, table.is_strict) {
+        let column_type = expr_type::column_type(column, table.is_strict, resolver.schema());
+        let scalar_output = column_type.output(resolver.schema());
+        if !column.is_array()
+            && scalar_output.is_none()
+            && !resolver.schema().column_has_decode(column, table.is_strict)
+        {
             continue;
         }
         let decoded_reg = program.alloc_register();
@@ -1073,7 +1078,15 @@ pub(crate) fn emit_constraint_values_decode(
             resolver,
         )?;
         if column.is_array() {
-            program.emit_insn(Insn::ArrayDecode { reg: decoded_reg });
+            program.emit_insn(Insn::ArrayDecode {
+                reg: decoded_reg,
+                element_output: column_type.element_output(resolver.schema()),
+            });
+        } else if let Some(output) = scalar_output {
+            program.emit_insn(Insn::ValueOutput {
+                reg: decoded_reg,
+                output,
+            });
         }
         info.violation_regs[i] = decoded_reg;
     }

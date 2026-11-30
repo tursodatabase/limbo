@@ -17,7 +17,7 @@ use crate::translate::emitter::Resolver;
 use crate::translate::expr_context::TableMetadata;
 use crate::translate::plan::{Plan, SelectPlan, TableReferences};
 use crate::type_ordering::TypeOrdering;
-use crate::types::{Conversion, StorageClass, StrictType};
+use crate::types::{Conversion, StorageClass, StrictType, TextOutput};
 use crate::vdbe::affinity::Affinity;
 use crate::{Result, SymbolTable};
 
@@ -120,6 +120,31 @@ impl ExprType {
                 element: Box::new(element),
                 dimensions,
             },
+        }
+    }
+
+    /// The OUTPUT of the element type of a one-dimensional array. A condition
+    /// is a value of the schema's type for conditions, and a domain has the
+    /// OUTPUT of its base type.
+    pub(crate) fn element_output(&self, schema: &Schema) -> Option<TextOutput> {
+        let Self::Array {
+            element,
+            dimensions: 1,
+        } = self
+        else {
+            return None;
+        };
+        element.output(schema)
+    }
+
+    /// The OUTPUT of a value of this type, when the type is not an array.
+    pub(crate) fn output(&self, schema: &Schema) -> Option<TextOutput> {
+        match self {
+            Self::Custom { type_def, .. } => schema.type_output(&type_def.name, true),
+            Self::Builtin(BuiltinType::Boolean) => {
+                schema.type_output(&schema.type_of_conditions()?.name, true)
+            }
+            _ => None,
         }
     }
 

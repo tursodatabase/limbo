@@ -3017,7 +3017,13 @@ pub fn op_array_decode(
     connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
-    load_insn!(ArrayDecode { reg }, insn);
+    load_insn!(
+        ArrayDecode {
+            reg,
+            element_output
+        },
+        insn
+    );
 
     let val = state.registers[*reg].get_value();
     if matches!(val, Value::Null) {
@@ -3027,7 +3033,9 @@ pub fn op_array_decode(
 
     let text = match val {
         Value::Blob(b) if b.is_empty() => "{}".to_string(),
-        Value::Blob(b) => serialize_array_from_blob(b, connection.dialect().as_ref())?,
+        Value::Blob(b) => {
+            serialize_array_from_blob(b, connection.dialect().as_ref(), *element_output)?
+        }
         _ => {
             // Not a blob — leave as-is (might be text from a function result)
             state.pc += 1;
@@ -3035,6 +3043,25 @@ pub fn op_array_decode(
         }
     };
     state.registers.set_text(*reg, Text::new(text))?;
+
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+pub fn op_value_output(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(ValueOutput { reg, output }, insn);
+
+    let val = state.registers[*reg].get_value();
+    if !matches!(val, Value::Null) {
+        let text = output(val)?;
+        state.registers.set_text(*reg, Text::new(text))?;
+    }
 
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)

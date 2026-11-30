@@ -2658,14 +2658,22 @@ fn emit_strict_column_conversion(
     )?;
     // An array converted to a column that is not an array becomes its text,
     // such as `{1,2}`. A column added by ADD COLUMN is not in the original table.
-    let was_array = original_table
+    let original_column = original_table
         .columns()
         .get(column_index)
-        .is_some_and(|column| column.is_array());
-    if was_array && !rewritten_table.columns()[column_index].is_array() {
-        program.emit_insn(Insn::ArrayDecode {
-            reg: layout.to_register(start_reg, column_index),
-        });
+        .filter(|column| column.is_array());
+    if let Some(column) = original_column {
+        if !rewritten_table.columns()[column_index].is_array() {
+            program.emit_insn(Insn::ArrayDecode {
+                reg: layout.to_register(start_reg, column_index),
+                element_output: crate::translate::expr::expr_type::column_type(
+                    column,
+                    original_table.is_strict,
+                    resolver.schema(),
+                )
+                .element_output(resolver.schema()),
+            });
+        }
     }
     let mut sources = vec![crate::dialect::CastSource::Unnamed; rewritten_table.columns().len()];
     sources[column_index] = value_source;
