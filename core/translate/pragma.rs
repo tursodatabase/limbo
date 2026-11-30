@@ -1270,14 +1270,14 @@ fn query_pragma(
                                 .is_some_and(|bt| bt.is_primary_key_index(index))
                             {
                                 "pk"
-                            } else if index.name.starts_with("sqlite_autoindex_") {
+                            } else if index.name.as_str().starts_with("sqlite_autoindex_") {
                                 "u"
                             } else {
                                 "c"
                             };
 
                             program.emit_int(seq as i64, base_reg);
-                            program.emit_string8(index.name.clone(), base_reg + 1);
+                            program.emit_string8(index.name.as_str().to_string(), base_reg + 1);
                             program.emit_int(index.unique as i64, base_reg + 2);
                             program.emit_string8(origin.to_string(), base_reg + 3);
                             program.emit_int(index.where_clause.is_some() as i64, base_reg + 4);

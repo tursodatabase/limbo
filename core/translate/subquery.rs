@@ -1,3 +1,4 @@
+use crate::schema::ident::Ident;
 use std::sync::Arc;
 
 use crate::alloc::TursoSliceExt;
@@ -1289,7 +1290,7 @@ fn get_subquery_parser<'a>(
 
                 let ephemeral_index = Arc::new(Index {
                     columns,
-                    name: format!("ephemeral_index_where_sub_{subquery_id}"),
+                    name: Ident::new(format!("ephemeral_index_where_sub_{subquery_id}")),
                     table_name: String::new(),
                     ephemeral: true,
                     has_rowid: false,

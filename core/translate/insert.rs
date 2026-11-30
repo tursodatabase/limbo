@@ -213,7 +213,7 @@ impl<'a> InsertEmitCtx<'a> {
         let mut idx_cursors = Vec::new();
         for idx in &indices {
             idx_cursors.push((
-                idx.name.clone(),
+                idx.name.as_str().to_string(),
                 idx.root_page,
                 program.alloc_cursor_index(None, idx)?,
             ));
@@ -1540,7 +1540,7 @@ fn emit_commit_phase(
         let idx_cursor_id = ctx
             .idx_cursors
             .iter()
-            .find(|(name, _, _)| name == &index.name)
+            .find(|(name, _, _)| name == index.name.as_str())
             .map(|(_, _, c_id)| *c_id)
             .expect("no cursor found for index");
 
@@ -1573,7 +1573,7 @@ fn emit_commit_phase(
             start_reg: to_u32(idx_start_reg),
             count: to_u32(num_cols + 1),
             dest_reg: to_u32(record_reg),
-            index_name: Some(index.name.clone()),
+            index_name: Some(index.name.as_str().to_string()),
             affinity_str: None,
         });
         program.emit_insn(Insn::IdxInsert {
@@ -3279,7 +3279,7 @@ fn emit_index_uniqueness_check(
     let idx_cursor_id = ctx
         .idx_cursors
         .iter()
-        .find(|(name, _, _)| name == &index.name)
+        .find(|(name, _, _)| name == index.name.as_str())
         .map(|(_, _, c_id)| *c_id)
         .expect("no cursor found for index");
 
@@ -4054,7 +4054,7 @@ fn insert_select_temp_table(
 /// expressions: `index 'i'`
 pub fn format_unique_violation_desc(table: &BTreeTable, index: &Index) -> String {
     if index.columns.iter().any(|c| c.expression().is_some()) {
-        return format!("index '{}'", index.name);
+        return format!("index '{}'", index.name.as_str());
     }
     index
         .columns

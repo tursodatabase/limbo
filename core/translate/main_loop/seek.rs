@@ -42,7 +42,8 @@ pub(super) fn encode_seek_keys_for_custom_types<'e>(
         .ok_or_else(|| {
             crate::LimboError::InternalError(format!(
                 "seek index {} is on table {}, which is not in the query",
-                seek_index.name, seek_index.table_name
+                seek_index.name.as_str(),
+                seek_index.table_name
             ))
         })?;
     for (i, key) in keys.into_iter().enumerate() {

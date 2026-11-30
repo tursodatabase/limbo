@@ -555,7 +555,7 @@ fn translate_integrity_check_for_schema(
                     program,
                     &registers,
                     row_number_reg,
-                    &bound_index.index.name,
+                    bound_index.index.name.as_str(),
                 );
                 program.preassign_label_to_next_insn(found_label);
 
@@ -597,7 +597,10 @@ fn translate_integrity_check_for_schema(
                         target_pc: unique_ok,
                     });
                     program.emit_string8(
-                        format!("non-unique entry in index {}", bound_index.index.name),
+                        format!(
+                            "non-unique entry in index {}",
+                            bound_index.index.name.as_str()
+                        ),
                         registers.message,
                     );
                     emit_integrity_result_row(program, &registers);
@@ -633,7 +636,10 @@ fn translate_integrity_check_for_schema(
                     collation: CollationSeq::for_internal_values(),
                 });
                 program.emit_string8(
-                    format!("wrong # of entries in index {}", bound_index.index.name),
+                    format!(
+                        "wrong # of entries in index {}",
+                        bound_index.index.name.as_str()
+                    ),
                     registers.message,
                 );
                 emit_integrity_result_row(program, &registers);

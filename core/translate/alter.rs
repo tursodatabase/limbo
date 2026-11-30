@@ -771,7 +771,7 @@ pub fn translate_alter_table(
                 if let Some((pos_in_index, indexed_col)) = maybe_indexed_col {
                     return Err(LimboError::ParseError(format!(
                         "cannot drop column \"{column_name}\": it is referenced in the index {}; position in index is {pos_in_index}, position in table is {}",
-                        index.name, indexed_col.pos_in_table
+                        index.name.as_str(), indexed_col.pos_in_table
                     )));
                 }
                 // Referenced in expression index
@@ -780,7 +780,7 @@ pub fn translate_alter_table(
                         if check_expr_references_column(expr, &col_normalized) {
                             return Err(LimboError::ParseError(format!(
                                 "error in index {} after drop column: no such column: {column_name}",
-                                index.name
+                                index.name.as_str()
                             )));
                         }
                     }
@@ -1525,7 +1525,7 @@ pub fn translate_alter_table(
                     old_column_name,
                     col_name,
                 )? {
-                    renamed_index_methods.push((index.name.clone(), attachment));
+                    renamed_index_methods.push((index.name.as_str().to_string(), attachment));
                 }
             }
 
@@ -2247,7 +2247,7 @@ fn reject_change_of_indexed_column_order(
                     Some(_) if new_column.type_ordering().is_some() => {
                         return Err(LimboError::ParseError(format!(
                             "cannot ALTER COLUMN \"{column_name}\": index {} names a COLLATE for it, and the new type has its own order",
-                            index.name
+                            index.name.as_str()
                         )));
                     }
                     Some(_) => false,
@@ -2270,7 +2270,7 @@ fn reject_change_of_indexed_column_order(
             if order_changes {
                 return Err(LimboError::ParseError(format!(
                     "cannot ALTER COLUMN \"{column_name}\": it changes how the column sorts, and index {} is sorted by it",
-                    index.name
+                    index.name.as_str()
                 )));
             }
         }
@@ -2447,7 +2447,7 @@ fn validate_indexes_can_be_rewritten(
         {
             return Err(LimboError::ParseError(format!(
                 "cannot ALTER COLUMN \"{column_name}\": rebuilding affected custom index {} is not supported",
-                index.name
+                index.name.as_str()
             )));
         }
     }

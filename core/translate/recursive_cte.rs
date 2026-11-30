@@ -1,5 +1,6 @@
 use crate::alloc::TursoVecExt;
 use crate::ast::{NullsOrder, SortOrder};
+use crate::schema::ident::Ident;
 use crate::schema::{BTreeCharacteristics, BTreeTable, Index, IndexColumn, PseudoCursorType};
 use crate::sync::Arc;
 use crate::translate::collate::{first_collation, CollationSeq};
@@ -272,7 +273,7 @@ fn open_recursive_cte_cursors(
                 ))?;
             }
             let index = Arc::new(Index {
-                name: queue_name,
+                name: Ident::new(queue_name),
                 table_name: String::new(),
                 root_page: 0,
                 columns: queue_index_columns,
@@ -315,7 +316,7 @@ fn open_recursive_cte_cursors(
             })?;
         }
         let seen_row_index = Arc::new(Index {
-            name: format!("recursive-distinct-{}", recursive_cte.name),
+            name: Ident::new(format!("recursive-distinct-{}", recursive_cte.name)),
             table_name: String::new(),
             root_page: 0,
             columns: seen_row_index_columns,

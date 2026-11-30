@@ -5365,6 +5365,7 @@ fn catalog_indexes(conn: &Connection, schema: &Schema) -> Vec<CatalogIndex> {
             let primary = btree.get_rowid_alias_column().is_none()
                 && index
                     .name
+                    .as_str()
                     .starts_with(PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX)
                 && index
                     .columns
@@ -5403,6 +5404,7 @@ fn catalog_indexes(conn: &Connection, schema: &Schema) -> Vec<CatalogIndex> {
                 primary,
                 for_constraint: index
                     .name
+                    .as_str()
                     .starts_with(PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX),
                 where_clause: index
                     .where_clause

@@ -1,4 +1,5 @@
 use crate::dialect::cannot_parse::DialectThatCannotParse;
+use crate::schema::ident::Ident;
 use rustc_hash::FxHashSet as HashSet;
 
 use super::*;
@@ -2435,7 +2436,7 @@ fn test_checkpoint_index_writer_overwrites_existing_interior_key() {
     let db = MvccTestDb::new();
     let pager = db.conn.pager.load().clone();
     let index = crate::schema::Index {
-        name: "testindex".to_string(),
+        name: Ident::new("testindex".to_string()),
         table_name: "test".to_string(),
         root_page: 0,
         columns: IndexColumn::new_many(vec!["id"]),

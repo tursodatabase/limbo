@@ -595,7 +595,7 @@ impl RelationSchemas {
                     .filter(move |index| !is_stored_catalog_table(ns, &index.table_name))
                     .map(move |index| {
                         (
-                            (ns, index.name.clone()),
+                            (ns, index.name.as_str().to_string()),
                             (index.table_name.clone(), index.columns.len()),
                         )
                     })
@@ -2032,7 +2032,7 @@ fn open_class_table_for_writing(
     };
     let name_index = schema
         .get_indices(NamespaceId::ROOT, CLASSES_TABLE_NAME)
-        .find(|index| index.name == CLASSES_NAME_INDEX_NAME)
+        .find(|index| index.name.as_str() == CLASSES_NAME_INDEX_NAME)
         .cloned()
         .ok_or_else(|| LimboError::Corrupt(format!("{CLASSES_TABLE_NAME} has no name index")))?;
 
@@ -2068,7 +2068,7 @@ fn open_class_table_for_writing(
     Ok(Some(ClassTableCursors {
         table_cursor_id,
         index_cursor_id,
-        index_name: name_index.name.clone(),
+        index_name: name_index.name.as_str().to_string(),
         seq_cursor_id,
         seq_table,
     }))

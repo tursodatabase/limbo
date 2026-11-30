@@ -736,7 +736,7 @@ pub fn emit_parent_index_key_change_checks(
             fk_ref
                 .parent_unique_index
                 .as_ref()
-                .is_some_and(|idx| idx.name == index.name)
+                .is_some_and(|idx| idx.name.eq_ignore_ascii_case(index.name.as_str()))
         })
         .collect();
 

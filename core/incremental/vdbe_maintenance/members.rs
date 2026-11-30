@@ -87,7 +87,7 @@ impl MemberTable {
             table_name: table_name.to_string(),
             table_cursor_id,
             index_cursor_id,
-            index_name: index.name.clone(),
+            index_name: index.name.as_str().to_string(),
             key_width,
         })
     }

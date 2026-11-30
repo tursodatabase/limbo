@@ -1532,7 +1532,7 @@ impl std::fmt::Display for SchemaExprOwner<'_> {
             Self::Policy { table, policy } => {
                 write!(f, "policy {} on table {}", policy.name, table.legacy_name())
             }
-            Self::Index(index) => write!(f, "index {}", index.name),
+            Self::Index(index) => write!(f, "index {}", index.name.as_str()),
             Self::View(name) => write!(f, "view {name}"),
             Self::MaterializedView(name) => write!(f, "materialized view {name}"),
             Self::Trigger(trigger) => write!(f, "trigger {}", trigger.name),

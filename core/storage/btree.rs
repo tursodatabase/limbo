@@ -11031,6 +11031,7 @@ mod tests {
     use test_log::test;
 
     use super::*;
+    use crate::schema::ident::Ident;
     use crate::{
         io::{Buffer, MemoryIO, OpenFlags, IO},
         schema::IndexColumn,
@@ -12124,7 +12125,7 @@ mod tests {
                 .block(|| pager.btree_create(&CreateBTreeFlags::new_index()))
                 .unwrap() as i64;
             let index_def = Index {
-                name: "testindex".to_string(),
+                name: Ident::new("testindex".to_string()),
                 where_clause: None,
                 columns: IndexColumn::new_many((0..10).map(|i| format!("test{i}"))),
                 table_name: "test".to_string(),
@@ -12298,7 +12299,7 @@ mod tests {
                 .block(|| pager.btree_create(&CreateBTreeFlags::new_index()))
                 .unwrap() as i64;
             let index_def = Index {
-                name: "testindex".to_string(),
+                name: Ident::new("testindex".to_string()),
                 where_clause: None,
                 columns: IndexColumn::new_many(vec!["testcol"]),
                 table_name: "test".to_string(),
@@ -12700,7 +12701,7 @@ mod tests {
                 .block(|| pager.btree_create(&CreateBTreeFlags::new_index()))
                 .unwrap() as i64;
             let index_def = Index {
-                name: "testindex".to_string(),
+                name: Ident::new("testindex".to_string()),
                 where_clause: None,
                 columns: IndexColumn::new_many(vec!["testcol"]),
                 table_name: "test".to_string(),
@@ -14448,7 +14449,7 @@ mod tests {
         )
         .unwrap() as i64;
         let index = Index {
-            name: "seek_empty_index".to_string(),
+            name: Ident::new("seek_empty_index".to_string()),
             where_clause: None,
             columns: IndexColumn::new_many(["value".to_string()]),
             table_name: "seek_empty_table".to_string(),
@@ -15281,7 +15282,7 @@ mod tests {
             )
             .unwrap() as i64;
             let index = Index {
-                name: "peer_index".to_string(),
+                name: Ident::new("peer_index".to_string()),
                 where_clause: None,
                 columns: IndexColumn::new_many(["k".to_string(), "v".to_string()]),
                 table_name: "peer_table".to_string(),

@@ -437,7 +437,7 @@ impl Statement {
             .flat_map(|index| {
                 index.columns.iter().map(move |column| {
                     (
-                        format!("key {} of index {}", column.name, index.name),
+                        format!("key {} of index {}", column.name, index.name.as_str()),
                         column.collation,
                     )
                 })

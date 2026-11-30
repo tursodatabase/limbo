@@ -136,13 +136,13 @@ impl Display for SelectPlan {
                                     writeln!(
                                         f,
                                         "{indent}SCAN {table_name} USING COVERING INDEX {}",
-                                        index.name
+                                        index.name.as_str()
                                     )?;
                                 } else {
                                     writeln!(
                                         f,
                                         "{indent}SCAN {table_name} USING INDEX {}",
-                                        index.name
+                                        index.name.as_str()
                                     )?;
                                 }
                             } else {
@@ -187,7 +187,7 @@ impl Display for SelectPlan {
                             writeln!(
                                 f,
                                 "{indent}SEARCH {} USING {covering}INDEX {}{constraints}{left_join_suffix}",
-                                reference.identifier, index.name
+                                reference.identifier, index.name.as_str()
                             )?;
                         }
                         Search::InSeek {
@@ -206,7 +206,7 @@ impl Display for SelectPlan {
                             writeln!(
                                 f,
                                 "{indent}SEARCH {} USING {covering}INDEX {}{constraint}{left_join_suffix}",
-                                reference.identifier, index.name
+                                reference.identifier, index.name.as_str()
                             )?;
                         }
                     }
@@ -260,13 +260,13 @@ impl Display for DeletePlan {
                                     writeln!(
                                         f,
                                         "{indent}DELETE FROM {table_name} USING COVERING INDEX {}",
-                                        index.name
+                                        index.name.as_str()
                                     )?;
                                 } else {
                                     writeln!(
                                         f,
                                         "{indent}DELETE FROM {table_name} USING INDEX {}",
-                                        index.name
+                                        index.name.as_str()
                                     )?;
                                 }
                             } else {
@@ -302,7 +302,9 @@ impl Display for DeletePlan {
                         writeln!(
                             f,
                             "{}SEARCH {} USING INDEX {}",
-                            indent, reference.identifier, index.name
+                            indent,
+                            reference.identifier,
+                            index.name.as_str()
                         )?;
                     }
                     Search::InSeek {
@@ -316,7 +318,9 @@ impl Display for DeletePlan {
                         writeln!(
                             f,
                             "{}SEARCH {} USING INDEX {}{constraint}",
-                            indent, reference.identifier, index.name
+                            indent,
+                            reference.identifier,
+                            index.name.as_str()
                         )?;
                     }
                 },
@@ -377,13 +381,13 @@ impl fmt::Display for UpdatePlan {
                                     writeln!(
                                         f,
                                         "{indent}{action} {table_name} USING COVERING INDEX {}",
-                                        index.name
+                                        index.name.as_str()
                                     )?;
                                 } else {
                                     writeln!(
                                         f,
                                         "{indent}{action} {table_name} USING INDEX {}",
-                                        index.name
+                                        index.name.as_str()
                                     )?;
                                 }
                             } else {
@@ -423,7 +427,9 @@ impl fmt::Display for UpdatePlan {
                         writeln!(
                             f,
                             "{}SEARCH {} USING INDEX {}",
-                            indent, reference.identifier, index.name
+                            indent,
+                            reference.identifier,
+                            index.name.as_str()
                         )?;
                     }
                     Search::InSeek {
@@ -437,7 +443,9 @@ impl fmt::Display for UpdatePlan {
                         writeln!(
                             f,
                             "{}SEARCH {} USING INDEX {}{constraint}",
-                            indent, reference.identifier, index.name
+                            indent,
+                            reference.identifier,
+                            index.name.as_str()
                         )?;
                     }
                 },

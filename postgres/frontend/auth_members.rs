@@ -406,7 +406,7 @@ fn open_cursors(program: &mut ProgramBuilder, schema: &Schema) -> turso_core::Re
     };
     let role_member_index = schema
         .get_indices(NamespaceId::ROOT, AUTH_MEMBERS_TABLE_NAME)
-        .find(|index| index.name == AUTH_MEMBERS_ROLE_MEMBER_INDEX_NAME)
+        .find(|index| index.name.as_str() == AUTH_MEMBERS_ROLE_MEMBER_INDEX_NAME)
         .cloned()
         .ok_or_else(|| {
             LimboError::Corrupt(format!(
