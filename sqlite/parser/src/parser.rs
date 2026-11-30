@@ -2973,73 +2973,107 @@ impl<'a> Parser<'a> {
     /// Parses the joins that follow the first table of a FROM clause. This
     /// function is not inlined, so that its values are not in the frame of
     /// [Self::parse_from_clause] while the first table is parsed.
+    ///
+    /// This function is on the stack one time for each level of nested queries
+    /// in joins. The join operator and the work after the joined table are in
+    /// functions that are not inlined, so that their values are not in this
+    /// frame while a nested query is parsed.
     #[inline(never)]
     fn parse_joined_tables(&mut self) -> Result<Vec<JoinedSelectTable>> {
         let mut result = vec![];
-        while let Some(tok) = self.peek()? {
-            let op = match tok.token_type {
-                TK_COMMA => {
-                    eat_assert!(self, TK_COMMA);
-                    JoinOperator::Comma
-                }
-                TK_JOIN => {
-                    eat_assert!(self, TK_JOIN);
-                    JoinOperator::TypedJoin(None)
-                }
-                TK_JOIN_KW => {
-                    let jkw = eat_assert!(self, TK_JOIN_KW);
-                    let tok = eat_expect!(self, TK_JOIN, TK_ID, TK_STRING, TK_INDEXED, TK_JOIN_KW);
-
-                    match tok.token_type {
-                        TK_JOIN => JoinOperator::TypedJoin(Some(new_join_type(
-                            jkw.as_bytes(),
-                            None,
-                            None,
-                        )?)),
-                        _ => {
-                            let name_1 = tok.value;
-                            let tok = eat_expect!(
-                                self, TK_JOIN, TK_ID, TK_STRING, TK_INDEXED, TK_JOIN_KW,
-                            );
-
-                            match tok.token_type {
-                                TK_JOIN => JoinOperator::TypedJoin(Some(new_join_type(
-                                    jkw.as_bytes(),
-                                    Some(name_1),
-                                    None,
-                                )?)),
-                                _ => {
-                                    let name_2 = tok.value;
-                                    eat_expect!(self, TK_JOIN);
-                                    JoinOperator::TypedJoin(Some(new_join_type(
-                                        jkw.as_bytes(),
-                                        Some(name_1),
-                                        Some(name_2),
-                                    )?))
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => break,
-            };
-
-            let table = self.parse_select_table()?;
-            let constraint = self.parse_on_using()?;
-            result.push(JoinedSelectTable {
-                operator: op,
-                table,
-                constraint,
-            });
+        while let Some(operator) = self.parse_join_operator()? {
+            let table = self.parse_select_table();
+            self.push_joined_table(&mut result, operator, table)?;
         }
 
         Ok(result)
     }
 
+    /// Parses the operator of the next join of a FROM clause. Returns None if
+    /// the next token does not start a join.
+    #[inline(never)]
+    fn parse_join_operator(&mut self) -> Result<Option<JoinOperator>> {
+        let Some(tok) = self.peek()? else {
+            return Ok(None);
+        };
+        let op = match tok.token_type {
+            TK_COMMA => {
+                eat_assert!(self, TK_COMMA);
+                JoinOperator::Comma
+            }
+            TK_JOIN => {
+                eat_assert!(self, TK_JOIN);
+                JoinOperator::TypedJoin(None)
+            }
+            TK_JOIN_KW => {
+                let jkw = eat_assert!(self, TK_JOIN_KW);
+                let tok = eat_expect!(self, TK_JOIN, TK_ID, TK_STRING, TK_INDEXED, TK_JOIN_KW);
+
+                match tok.token_type {
+                    TK_JOIN => {
+                        JoinOperator::TypedJoin(Some(new_join_type(jkw.as_bytes(), None, None)?))
+                    }
+                    _ => {
+                        let name_1 = tok.value;
+                        let tok =
+                            eat_expect!(self, TK_JOIN, TK_ID, TK_STRING, TK_INDEXED, TK_JOIN_KW);
+
+                        match tok.token_type {
+                            TK_JOIN => JoinOperator::TypedJoin(Some(new_join_type(
+                                jkw.as_bytes(),
+                                Some(name_1),
+                                None,
+                            )?)),
+                            _ => {
+                                let name_2 = tok.value;
+                                eat_expect!(self, TK_JOIN);
+                                JoinOperator::TypedJoin(Some(new_join_type(
+                                    jkw.as_bytes(),
+                                    Some(name_1),
+                                    Some(name_2),
+                                )?))
+                            }
+                        }
+                    }
+                }
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(op))
+    }
+
+    /// Parses the constraint of a joined table, and adds the join to `joins`.
+    #[inline(never)]
+    fn push_joined_table(
+        &mut self,
+        joins: &mut Vec<JoinedSelectTable>,
+        operator: JoinOperator,
+        table: Result<Box<SelectTable>>,
+    ) -> Result<()> {
+        let table = table?;
+        let constraint = self.parse_on_using()?;
+        joins.push(JoinedSelectTable {
+            operator,
+            table,
+            constraint,
+        });
+        Ok(())
+    }
+
     /// Parses a FROM clause: the first table or subquery, and the joins that
     /// follow it.
     fn parse_from_clause(&mut self) -> Result<FromClause> {
-        let select = self.parse_select_table()?;
+        let select = self.parse_select_table();
+        self.finish_from_clause(select)
+    }
+
+    /// Makes a FROM clause from the result of the parsing of its first table.
+    /// Then parses the joins that follow it. This function is not inlined, so
+    /// that its values are not in the frame of [Self::parse_from_clause] while
+    /// a nested query is parsed.
+    #[inline(never)]
+    fn finish_from_clause(&mut self, select: Result<Box<SelectTable>>) -> Result<FromClause> {
+        let select = select?;
         let joins = self.parse_joined_tables()?;
         Ok(FromClause { select, joins })
     }
@@ -3072,7 +3106,7 @@ impl<'a> Parser<'a> {
                 eat_assert!(self, TK_LP);
                 match self.peek_no_eof()?.token_type {
                     TK_SELECT | TK_WITH | TK_VALUES => {
-                        let select = self.parse_nested(Self::parse_select);
+                        let select = self.parse_nested(Self::parse_boxed_select);
                         self.finish_subquery_table(select, 1, false)
                     }
                     _ => {
@@ -3095,7 +3129,7 @@ impl<'a> Parser<'a> {
             eat_assert!(self, TK_LP);
             open_parentheses += 1;
         }
-        let select = self.parse_nested(Self::parse_select);
+        let select = self.parse_nested(Self::parse_boxed_select);
         self.finish_subquery_table(select, open_parentheses, true)
     }
 
@@ -3130,11 +3164,11 @@ impl<'a> Parser<'a> {
     #[inline(never)]
     fn finish_subquery_table(
         &mut self,
-        select: Result<Select>,
+        select: Result<Box<Select>>,
         closing_parentheses: usize,
         lateral: bool,
     ) -> Result<Box<SelectTable>> {
-        let select = select?;
+        let select = *select?;
         for _ in 0..closing_parentheses {
             eat_expect!(self, TK_RP);
         }
@@ -3174,16 +3208,39 @@ impl<'a> Parser<'a> {
         result
     }
 
+    /// Parses a FROM clause if the next token is FROM.
+    ///
+    /// This function is on the stack one time for each level of nested queries
+    /// in FROM clauses. The keyword check and the work after the first table
+    /// are in functions that are not inlined, so that their values are not in
+    /// this frame while a nested query is parsed.
     fn parse_from_clause_opt(&mut self) -> Result<Option<FromClause>> {
+        if !self.eat_from_keyword()? {
+            return Ok(None);
+        }
+        let select = self.parse_select_table();
+        self.finish_from_clause_opt(select)
+    }
+
+    /// Eats the FROM keyword if it is the next token. Returns whether it did.
+    #[inline(never)]
+    fn eat_from_keyword(&mut self) -> Result<bool> {
         match self.peek()? {
-            None => return Ok(None),
             Some(tok) if tok.token_type == TK_FROM => {
                 eat_assert!(self, TK_FROM);
+                Ok(true)
             }
-            _ => return Ok(None),
+            _ => Ok(false),
         }
+    }
 
-        Ok(Some(self.parse_from_clause()?))
+    /// Like [Self::finish_from_clause], for a FROM clause that is optional.
+    #[inline(never)]
+    fn finish_from_clause_opt(
+        &mut self,
+        select: Result<Box<SelectTable>>,
+    ) -> Result<Option<FromClause>> {
+        self.finish_from_clause(select).map(Some)
     }
 
     fn parse_select_column(&mut self) -> Result<ResultColumn> {
@@ -3280,14 +3337,23 @@ impl<'a> Parser<'a> {
         let tok = eat_expect!(self, TK_SELECT, TK_VALUES);
         match tok.token_type {
             TK_SELECT => {
-                let distinct = self.parse_select_distinct()?;
-                let collist = self.parse_select_columns()?;
-                let from = self.parse_from_clause_opt()?;
+                let (distinct, collist) = self.parse_select_head()?;
+                let from = self.parse_from_clause_opt();
                 self.finish_one_select(distinct, collist, from)
             }
             TK_VALUES => self.parse_values(),
             _ => unreachable!(),
         }
+    }
+
+    /// Parses the DISTINCT clause and the result columns of a SELECT term.
+    /// This function is not inlined, so that its values are not in the frame
+    /// of [Self::parse_one_select] while a nested query is parsed.
+    #[inline(never)]
+    fn parse_select_head(&mut self) -> Result<(Option<SelectDistinctness>, Vec<ResultColumn>)> {
+        let distinct = self.parse_select_distinct()?;
+        let collist = self.parse_select_columns()?;
+        Ok((distinct, collist))
     }
 
     /// Parses the clauses of a SELECT term that follow its FROM clause, and
@@ -3297,8 +3363,9 @@ impl<'a> Parser<'a> {
         &mut self,
         distinctness: Option<SelectDistinctness>,
         columns: Vec<ResultColumn>,
-        from: Option<FromClause>,
+        from: Result<Option<FromClause>>,
     ) -> Result<OneSelect> {
+        let from = from?;
         let where_clause = self.parse_where()?;
         let group_by = self.parse_group_by()?;
         let window_clause = self.parse_window_clause()?;
@@ -3355,12 +3422,6 @@ impl<'a> Parser<'a> {
                 Ok(Some(SelectDistinctness::DistinctOn(exprs)))
             }
         }
-    }
-
-    fn parse_select_body(&mut self) -> Result<SelectBody> {
-        let select = self.parse_one_select()?;
-        let compounds = self.parse_compound_selects()?;
-        Ok(SelectBody { select, compounds })
     }
 
     /// Parses the compound terms that follow the first term of a query. This
@@ -3508,21 +3569,35 @@ impl<'a> Parser<'a> {
     /// Parses a query after its WITH clause.
     ///
     /// This function is on the stack one time for each level of nested
-    /// queries. The work after the body of the query is in
+    /// queries. The work after the first term is in
     /// [Self::finish_select], which is not inlined, so that its values are not
     /// in this frame while a nested query is parsed.
     fn parse_select_without_cte(&mut self, with: Option<With>) -> Result<Select> {
-        // The body goes to finish_select before it is unwrapped, so that this
-        // frame holds one copy of it.
-        let body = self.parse_select_body();
-        self.finish_select(with, body)
+        self.parse_query_terms(with, Self::finish_select)
     }
 
-    /// Makes a query from the result of the parsing of its body. Then parses
-    /// the ORDER BY and LIMIT clauses that follow the body.
+    /// Parses the first term of a query, then calls `finish` to parse the rest
+    /// and make the query. [Self::parse_select_without_cte] and
+    /// [Self::parse_boxed_select] differ only in `finish`.
+    fn parse_query_terms<T>(
+        &mut self,
+        with: Option<With>,
+        finish: fn(&mut Self, Option<With>, Result<OneSelect>) -> Result<T>,
+    ) -> Result<T> {
+        // The first term goes to finish before it is unwrapped, so that this
+        // frame holds one copy of it.
+        let first = self.parse_one_select();
+        finish(self, with, first)
+    }
+
+    /// Makes a query from the result of the parsing of its first term. Then
+    /// parses the compound terms, and the ORDER BY and LIMIT clauses that
+    /// follow the first term.
     #[inline(never)]
-    fn finish_select(&mut self, with: Option<With>, body: Result<SelectBody>) -> Result<Select> {
-        let body = body?;
+    fn finish_select(&mut self, with: Option<With>, first: Result<OneSelect>) -> Result<Select> {
+        let select = first?;
+        let compounds = self.parse_compound_selects()?;
+        let body = SelectBody { select, compounds };
         let order_by = self.parse_order_by()?;
         let limit = self.parse_limit()?;
         if !order_by.is_empty() || limit.is_some() {
@@ -3562,6 +3637,24 @@ impl<'a> Parser<'a> {
     fn parse_select(&mut self) -> Result<Select> {
         let with = self.parse_with()?;
         self.parse_select_without_cte(with)
+    }
+
+    /// Parses the query of a FROM subquery into a Box. This function is on the
+    /// stack one time for each level of nested queries. The Box is made in
+    /// [Self::finish_boxed_select], which is not inlined, so that the
+    /// [Select] is not in this frame while a nested query is parsed.
+    fn parse_boxed_select(&mut self) -> Result<Box<Select>> {
+        let with = self.parse_with()?;
+        self.parse_query_terms(with, Self::finish_boxed_select)
+    }
+
+    #[inline(never)]
+    fn finish_boxed_select(
+        &mut self,
+        with: Option<With>,
+        first: Result<OneSelect>,
+    ) -> Result<Box<Select>> {
+        self.finish_select(with, first).map(Box::new)
     }
 
     fn parse_primary_table_constraint(&mut self) -> Result<TableConstraint> {
