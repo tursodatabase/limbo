@@ -332,8 +332,17 @@ pub(crate) fn prepare_select_plan_from_arms(
             is_insert_source,
         )?));
     }
-    prepare_compound_select_plan(
+    let first = prepare_first_compound_arm(
         first_arm,
+        resolver,
+        program,
+        &with,
+        outer_query_refs,
+        &query_destination,
+        connection,
+    )?;
+    prepare_compound_select_plan(
+        first,
         compound_arms,
         with,
         order_by,
@@ -346,28 +355,23 @@ pub(crate) fn prepare_select_plan_from_arms(
     )
 }
 
-/// Plans a compound SELECT: a first arm and the compound arms after it.
-///
-/// [prepare_select_plan_from_arms] is on the stack one time for each level of
-/// nested queries. This function is not inlined, so that the values of the
-/// compound plan are not in the stack frame of [prepare_select_plan_from_arms].
-#[allow(clippy::too_many_arguments)]
+/// Plans the first arm of a compound SELECT. The arm can hold the nested FROM
+/// subqueries. This function is not inlined, so that the copies of the WITH
+/// clause and of the query destination are not in the frame of
+/// [prepare_select_plan_from_arms] while the arm is planned.
 #[inline(never)]
-fn prepare_compound_select_plan(
+fn prepare_first_compound_arm(
     first_arm: ast::OneSelect,
-    compound_arms: impl ExactSizeIterator<Item = CompoundSelect>,
-    with: Option<ast::With>,
-    order_by: Vec<ast::SortedColumn>,
-    limit: Option<ast::Limit>,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
+    with: &Option<ast::With>,
     outer_query_refs: &[OuterQueryReference],
-    query_destination: QueryDestination,
+    query_destination: &QueryDestination,
     connection: &Arc<crate::Connection>,
-) -> Result<Plan> {
+) -> Result<Box<SelectPlan>> {
     // The WITH clause applies to every arm, so each arm needs its own copy
     // while names are resolved.
-    let mut last = prepare_one_select_plan(
+    prepare_one_select_plan(
         first_arm,
         resolver,
         program,
@@ -378,8 +382,29 @@ fn prepare_compound_select_plan(
         query_destination.clone(),
         connection,
         false,
-    )?;
+    )
+}
 
+/// Plans a compound SELECT: the plan of its first arm and the compound arms
+/// after it.
+///
+/// This function is not inlined, so that the values of the compound plan are
+/// not in the stack frame of [prepare_select_plan_from_arms].
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn prepare_compound_select_plan(
+    first: Box<SelectPlan>,
+    compound_arms: impl ExactSizeIterator<Item = CompoundSelect>,
+    with: Option<ast::With>,
+    order_by: Vec<ast::SortedColumn>,
+    limit: Option<ast::Limit>,
+    resolver: &Resolver,
+    program: &mut ProgramBuilder,
+    outer_query_refs: &[OuterQueryReference],
+    query_destination: QueryDestination,
+    connection: &Arc<crate::Connection>,
+) -> Result<Plan> {
+    let mut last = first;
     let mut left = Vec::with_capacity(compound_arms.len());
     for CompoundSelect {
         select: compound_select,
