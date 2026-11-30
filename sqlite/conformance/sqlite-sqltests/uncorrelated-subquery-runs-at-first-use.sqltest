@@ -397,3 +397,109 @@ test in-with-nested-uncorrelated-subquery-result {
 expect {
     2
 }
+
+# When an index drives the loop and the table row is read with a deferred seek,
+# SQLite checks the terms that need no table column outside the index first, in
+# WHERE order, and then the other terms. A term that reads only an uncorrelated
+# subquery needs no table column, so its subquery runs before a term on a table
+# column can reject the row.
+setup index-not-covering {
+    CREATE TABLE t(a, b, c);
+    CREATE INDEX tb ON t(b);
+    INSERT INTO t VALUES (1, 1, 1);
+    CREATE TABLE r(a INTEGER PRIMARY KEY, b, c);
+    CREATE INDEX rb ON r(b);
+    INSERT INTO r VALUES (1, 1, 1);
+}
+
+@setup index-not-covering
+test index-subquery-term-after-table-column-term {
+    SELECT a FROM t WHERE c = 7 AND (SELECT abs(-9223372036854775808)) AND b = 1;
+}
+expect error {
+    integer overflow
+}
+
+@setup index-not-covering
+test index-subquery-term-before-table-column-term {
+    SELECT a FROM t WHERE (SELECT abs(-9223372036854775808)) AND c = 7 AND b = 1;
+}
+expect error {
+    integer overflow
+}
+
+@setup index-not-covering
+test index-subquery-term-table-column-term-true {
+    SELECT a FROM t WHERE c = 1 AND (SELECT abs(-9223372036854775808)) AND b = 1;
+}
+expect error {
+    integer overflow
+}
+
+@setup index-not-covering
+test index-subquery-term-table-column-term-true-returns-row {
+    SELECT a FROM t WHERE c = 1 AND (SELECT 2) AND b = 1;
+}
+expect {
+    1
+}
+
+@setup index-not-covering
+test index-subquery-compared-with-index-column-after-table-column-term {
+    SELECT a FROM t INDEXED BY tb WHERE c = 7 AND (SELECT abs(-9223372036854775808)) > b AND b = 1;
+}
+expect error {
+    integer overflow
+}
+
+@setup index-not-covering
+test index-scan-subquery-term-after-table-column-term {
+    SELECT a FROM t WHERE c = 7 AND (SELECT abs(-9223372036854775808)) AND b > 0 ORDER BY b;
+}
+expect error {
+    integer overflow
+}
+
+@setup index-not-covering
+test index-left-join-on-subquery-term-after-table-column-term {
+    SELECT t.a FROM r LEFT JOIN t INDEXED BY tb
+        ON t.c = 7 AND (SELECT abs(-9223372036854775808)) AND t.b = r.b;
+}
+expect error {
+    integer overflow
+}
+
+@setup index-not-covering
+test rowid-table-index-subquery-term-after-table-column-term {
+    SELECT c FROM r WHERE c = 7 AND (SELECT abs(-9223372036854775808)) AND b = 1;
+}
+expect error {
+    integer overflow
+}
+
+@setup index-not-covering
+test rowid-table-index-rowid-compared-with-subquery-after-table-column-term {
+    SELECT c FROM r WHERE c = 7 AND a < (SELECT abs(-9223372036854775808)) AND b = 1;
+}
+expect error {
+    integer overflow
+}
+
+# A rowid seek reads the table row itself, so the terms keep WHERE order and the
+# false term on c skips the subquery.
+@setup index-not-covering
+test rowid-seek-keeps-where-order {
+    SELECT c FROM r WHERE c = 7 AND (SELECT abs(-9223372036854775808)) AND a = 1;
+}
+expect {
+}
+
+# A covering index holds every column the loop reads, so every term is covered,
+# the terms keep WHERE order, and the false term on c skips the subquery.
+@setup index-not-covering
+test covering-index-keeps-where-order {
+    CREATE INDEX tbc ON t(b, c);
+    SELECT b FROM t INDEXED BY tbc WHERE c = 7 AND (SELECT abs(-9223372036854775808)) AND b = 1;
+}
+expect {
+}

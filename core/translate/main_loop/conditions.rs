@@ -129,7 +129,7 @@ fn emit_conditions(
         subqueries,
         join_index,
     )?;
-    for cond in predicates
+    let mut conds = predicates
         .iter()
         .enumerate()
         .filter(|(cond_idx, _)| !prefiltered_terms.contains(cond_idx))
@@ -156,11 +156,79 @@ fn emit_conditions(
                 &t_ctx.resolver,
             )
         })
-    {
+        .collect::<Vec<_>>();
+
+    // Like SQLite (the iLoop passes in sqlite3WhereCodeOneLoopStart), when an index
+    // drives the loop and the table row is read with a deferred seek, first check the
+    // terms that need no table column outside the index, then the other terms. Each
+    // group keeps WHERE order. A term that reads a correlated subquery is checked
+    // after both groups, in WHERE order, so the order of those terms does not change.
+    let loop_table = &table_references.joined_tables()[join_order[join_index].original_idx];
+    let deferred_seek_index = match subquery_ref_filter {
+        SubqueryRefFilter::WithoutSubqueryRefs => index_checked_before_table_row(loop_table),
+        SubqueryRefFilter::WithSubqueryRefs => None,
+    };
+    if let Some(index) = deferred_seek_index {
+        let (covered, not_covered): (Vec<_>, Vec<_>) = conds
+            .into_iter()
+            .partition(|cond| term_reads_only_index_columns(&cond.expr, loop_table, index));
+        conds = covered;
+        conds.extend(not_covered);
+    }
+
+    for cond in conds {
         emit_where_term(program, table_references, cond, next, &t_ctx.resolver)?;
     }
 
     Ok(())
+}
+
+/// Returns the index that drives the loop of `table` when the loop reads the table
+/// row only after it checks the terms that the index covers: a b-tree index of a
+/// b-tree table. For an index that holds every column the loop reads, every term is
+/// covered, so the terms keep WHERE order.
+fn index_checked_before_table_row(table: &JoinedTable) -> Option<&Index> {
+    let Table::BTree(_) = &table.table else {
+        return None;
+    };
+    let index = table.op.index()?;
+    if index.ephemeral || index.index_method.is_some() {
+        return None;
+    }
+    Some(index.as_ref())
+}
+
+/// Returns true if every column of `table` that `expr` reads is stored in `index`.
+/// Like SQLite's sqlite3ExprCoveredByIndex, a term that reads only the result of
+/// an uncorrelated subquery or columns of other tables is covered.
+fn term_reads_only_index_columns(expr: &Expr, table: &JoinedTable, index: &Index) -> bool {
+    let Table::BTree(btree) = &table.table else {
+        return false;
+    };
+    let mut covered = true;
+    let _ = walk_expr(expr, &mut |e: &Expr| -> Result<WalkControl> {
+        match e {
+            Expr::Column {
+                table: table_id,
+                column,
+                is_rowid_alias,
+                ..
+            } if *table_id == table.internal_id => {
+                let rowid = *is_rowid_alias && btree.has_rowid;
+                let in_index = index.column_table_pos_to_index_pos(*column).is_some()
+                    && !btree.columns()[*column].is_virtual_generated();
+                if !rowid && !in_index {
+                    covered = false;
+                    return Ok(WalkControl::SkipChildren);
+                }
+            }
+            // Every index of a rowid table stores the rowid, so an Expr::RowId is
+            // covered.
+            _ => {}
+        }
+        Ok(WalkControl::Continue)
+    });
+    covered
 }
 
 pub(super) fn emit_where_term(
