@@ -1,0 +1,332 @@
+# Sync scenarios of the JavaScript SDK tests, ported from
+# bindings/javascript/sync/packages/native/promise.test.ts (and wasm/promise.test.ts).
+# Each JS `connect({ path: ':memory:' })` is a new client here. A JS client that reopens the
+# same file path is `reopen` here. `Promise.all([db1.push(), db2.push()])` runs the
+# operations one after the other here.
+
+# promise.test.ts 'generated columns sync without an experimental option': a fresh client
+# bootstraps a table with a generated column that another client pushed.
+test generated-columns-sync {
+    writer init
+    writer exec CREATE TABLE g(x INTEGER, y INTEGER AS (x * 2));
+    writer exec INSERT INTO g(x) VALUES (1), (2), (3);
+    writer exec SELECT y FROM g ORDER BY x;
+    expect {
+        2
+        4
+        6
+    }
+    writer push
+    reader init
+    reader exec SELECT y FROM g ORDER BY x;
+    expect {
+        2
+        4
+        6
+    }
+}
+
+# promise.test.ts 'implicit connect': a query of a missing table fails, and the client stays usable.
+test implicit-connect {
+    a init
+    a exec SELECT * FROM not_found;
+    expect error {
+        no such table: not_found
+    }
+    a exec SELECT * FROM not_found;
+    expect error {
+        no such table: not_found
+    }
+    a exec SELECT 1 as x;
+    expect {
+        1
+    }
+}
+
+# promise.test.ts 'select-after-push': rows that a client pushes are in the bootstrap of a new client.
+test select-after-push {
+    seed init
+    seed exec CREATE TABLE IF NOT EXISTS t(x); DELETE FROM t;
+    seed push
+    a init
+    a exec INSERT INTO t VALUES (1), (2), (3);
+    a push
+    b init
+    b exec SELECT * FROM t;
+    expect {
+        1
+        2
+        3
+    }
+}
+
+# promise.test.ts 'select-without-push': rows that a client did not push are not in the
+# bootstrap of a new client.
+test select-without-push {
+    seed init
+    seed exec CREATE TABLE IF NOT EXISTS t(x); DELETE FROM t;
+    seed push
+    a init
+    a exec INSERT INTO t VALUES (1), (2), (3);
+    b init
+    b exec SELECT * FROM t;
+    expect {
+    }
+}
+
+# promise.test.ts 'merge-non-overlapping-keys': two clients push different keys; after the
+# pulls both clients have all keys. (JS reads db1 twice; this test reads both clients.)
+test merge-non-overlapping-keys {
+    seed init
+    seed exec CREATE TABLE IF NOT EXISTS q(x TEXT PRIMARY KEY, y); DELETE FROM q;
+    seed push
+    a init
+    a exec INSERT INTO q VALUES ('k1', 'value1'), ('k2', 'value2');
+    b init
+    b exec INSERT INTO q VALUES ('k3', 'value3'), ('k4', 'value4'), ('k5', 'value5');
+    a push
+    b push
+    a pull
+    b pull
+    a exec SELECT * FROM q;
+    expect unordered {
+        k1|value1
+        k2|value2
+        k3|value3
+        k4|value4
+        k5|value5
+    }
+    b exec SELECT * FROM q;
+    expect unordered {
+        k1|value1
+        k2|value2
+        k3|value3
+        k4|value4
+        k5|value5
+    }
+}
+
+# promise.test.ts 'last-push-wins': both clients insert the same keys; the values of the
+# client that pushes last win. (JS reads db1 twice; this test reads both clients.)
+test last-push-wins {
+    seed init
+    seed exec CREATE TABLE IF NOT EXISTS q(x TEXT PRIMARY KEY, y); DELETE FROM q;
+    seed push
+    a init
+    a exec INSERT INTO q VALUES ('k1', 'value1'), ('k2', 'value2'), ('k4', 'value4');
+    b init
+    b exec INSERT INTO q VALUES ('k1', 'value3'), ('k2', 'value4'), ('k3', 'value5');
+    b push
+    a push
+    a pull
+    b pull
+    a exec SELECT * FROM q;
+    expect unordered {
+        k1|value1
+        k2|value2
+        k3|value5
+        k4|value4
+    }
+    b exec SELECT * FROM q;
+    expect unordered {
+        k1|value1
+        k2|value2
+        k3|value5
+        k4|value4
+    }
+}
+
+# promise.test.ts 'last-push-wins-with-delete': the client that pushes last inserted and then
+# deleted its keys; its deletes win over the keys of the other client.
+# (JS reads db1 twice; this test reads both clients.)
+test last-push-wins-with-delete {
+    seed init
+    seed exec CREATE TABLE IF NOT EXISTS q(x TEXT PRIMARY KEY, y); DELETE FROM q;
+    seed push
+    a init
+    a exec INSERT INTO q VALUES ('k1', 'value1'), ('k2', 'value2'), ('k4', 'value4');
+    a exec DELETE FROM q;
+    b init
+    b exec INSERT INTO q VALUES ('k1', 'value3'), ('k2', 'value4'), ('k3', 'value5');
+    b push
+    a push
+    a pull
+    b pull
+    a exec SELECT * FROM q;
+    expect {
+        k3|value5
+    }
+    b exec SELECT * FROM q;
+    expect {
+        k3|value5
+    }
+}
+
+# promise.test.ts 'constraint-conflict': the second push of a row that breaks a UNIQUE
+# constraint on the server fails.
+test constraint-conflict {
+    seed init
+    seed exec CREATE TABLE IF NOT EXISTS u(x TEXT PRIMARY KEY, y UNIQUE); DELETE FROM u;
+    seed push
+    a init
+    a exec INSERT INTO u VALUES ('k1', 'value1');
+    b init
+    b exec INSERT INTO u VALUES ('k2', 'value1');
+    a push
+    b push
+    expect error {
+        UNIQUE constraint failed: u.y
+    }
+}
+
+# promise.test.ts 'persistence-push': unpushed changes survive two reopens and a push from
+# a reopened client.
+test persistence-push {
+    seed init
+    seed exec CREATE TABLE IF NOT EXISTS q(x TEXT PRIMARY KEY, y); DELETE FROM q;
+    seed push
+    a init
+    a exec INSERT INTO q VALUES ('k1', 'v1');
+    a exec INSERT INTO q VALUES ('k2', 'v2');
+    a reopen
+    a exec INSERT INTO q VALUES ('k3', 'v3');
+    a exec INSERT INTO q VALUES ('k4', 'v4');
+    a exec SELECT * FROM q;
+    expect {
+        k1|v1
+        k2|v2
+        k3|v3
+        k4|v4
+    }
+    a reopen
+    a push
+    a reopen
+    a exec SELECT * FROM q;
+    expect {
+        k1|v1
+        k2|v2
+        k3|v3
+        k4|v4
+    }
+}
+
+# promise.test.ts 'persistence-offline': pushed rows are readable after a reopen. (JS reopens
+# with an invalid URL; the runner reopens with the server URL, and the SELECT uses no network.)
+test persistence-offline {
+    seed init
+    seed exec CREATE TABLE IF NOT EXISTS q(x TEXT PRIMARY KEY, y); DELETE FROM q;
+    seed push
+    a init
+    a exec INSERT INTO q VALUES ('k1', 'v1');
+    a exec INSERT INTO q VALUES ('k2', 'v2');
+    a push
+    a reopen
+    a exec SELECT * FROM q;
+    expect unordered {
+        k1|v1
+        k2|v2
+    }
+}
+
+# promise.test.ts 'close releases the connection, so the next open of the same path can
+# write': a close with an open transaction rolls it back and does not keep the write lock.
+test close-releases-the-connection {
+    a init
+    a exec CREATE TABLE t(x);
+    a exec BEGIN;
+    a exec INSERT INTO t VALUES (1);
+    a reopen
+    a exec INSERT INTO t VALUES (2);
+    a exec SELECT x FROM t;
+    expect {
+        2
+    }
+}
+
+# promise.test.ts 'persistence-pull-push': two file-backed clients push and pull; both have
+# all rows. (The JS check that the revision changed uses stats, which synctest cannot read.)
+test persistence-pull-push {
+    seed init
+    seed exec CREATE TABLE IF NOT EXISTS q(x TEXT PRIMARY KEY, y); DELETE FROM q;
+    seed push
+    a init
+    a exec INSERT INTO q VALUES ('k1', 'v1');
+    a exec INSERT INTO q VALUES ('k2', 'v2');
+    b init
+    b exec INSERT INTO q VALUES ('k3', 'v3');
+    b exec INSERT INTO q VALUES ('k4', 'v4');
+    a push
+    b push
+    a pull
+    b pull
+    a exec SELECT * FROM q;
+    expect unordered {
+        k1|v1
+        k2|v2
+        k3|v3
+        k4|v4
+    }
+    b exec SELECT * FROM q;
+    expect unordered {
+        k1|v1
+        k2|v2
+        k3|v3
+        k4|v4
+    }
+}
+
+# promise.test.ts 'update': a push of an upsert that updates a pushed row succeeds.
+test update {
+    seed init
+    seed exec CREATE TABLE IF NOT EXISTS q(x TEXT PRIMARY KEY, y); DELETE FROM q;
+    seed push
+    a init
+    a exec INSERT INTO q VALUES ('1', '2');
+    a push
+    a exec INSERT INTO q VALUES ('1', '2') ON CONFLICT DO UPDATE SET y = '3';
+    a push
+}
+
+# promise.test.ts 'corruption-bug-1': 100 upserts of one row, pull, push, two times.
+test corruption-bug-1 {
+    seed init
+    seed exec CREATE TABLE IF NOT EXISTS q(x TEXT PRIMARY KEY, y); DELETE FROM q;
+    seed push
+    a init
+    a exec INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024);
+    a exec INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024);
+    a exec INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024);
+    a exec INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024);
+    a exec INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024);
+    a exec INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024);
+    a exec INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024);
+    a exec INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024);
+    a exec INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024);
+    a exec INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024);
+    a pull
+    a push
+    a exec INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024);
+    a exec INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024);
+    a exec INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024);
+    a exec INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024);
+    a exec INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024);
+    a exec INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024);
+    a exec INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024);
+    a exec INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024);
+    a exec INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024);
+    a exec INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024); INSERT INTO q VALUES ('1', 0) ON CONFLICT DO UPDATE SET y = randomblob(1024);
+    a pull
+    a push
+}
+
+# wasm/promise.test.ts 'reconnect-db': turso_cdc of a new client is empty, also after a reopen.
+test reconnect-db {
+    a init
+    a exec SELECT * FROM turso_cdc;
+    expect {
+    }
+    a reopen
+    a exec SELECT * FROM turso_cdc;
+    expect {
+    }
+}
