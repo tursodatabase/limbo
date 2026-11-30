@@ -137,6 +137,61 @@ pub fn first_difference<'a>(
     }
 }
 
+/// Writes the bytecode of each program that this process builds to a file,
+/// so that the programs of two builds can be compared. See
+/// `scripts/bytecode-diff.sh`.
+///
+/// This does nothing unless the environment variable `TURSO_BYTECODE_DUMP`
+/// names a directory. The process appends to the file `<process id>.txt` in
+/// it one line for each program: the SQL text, a tab, and the instructions
+/// with ` ;; ` between them. With `TURSO_BYTECODE_DUMP_EXACT` set, the
+/// instructions keep their register and cursor numbers. Without it they are
+/// in canonical form.
+#[cfg(feature = "test_helper")]
+pub(crate) fn dump_if_requested(sql: &str, insns: &[(Insn, usize)]) {
+    use std::{
+        fs::File,
+        io::Write as _,
+        sync::{Mutex, OnceLock},
+    };
+
+    struct Dump {
+        file: Mutex<File>,
+        exact: bool,
+    }
+    static DUMP: OnceLock<Option<Dump>> = OnceLock::new();
+
+    let dump = DUMP.get_or_init(|| {
+        let dir = std::path::PathBuf::from(std::env::var_os("TURSO_BYTECODE_DUMP")?);
+        let path = dir.join(format!("{}.txt", std::process::id()));
+        let file = File::options().create(true).append(true).open(path).ok()?;
+        Some(Dump {
+            file: Mutex::new(file),
+            exact: std::env::var_os("TURSO_BYTECODE_DUMP_EXACT").is_some(),
+        })
+    });
+    let Some(dump) = dump else {
+        return;
+    };
+
+    let lines = canonical_or_exact(insns, dump.exact);
+    // One program is one line, so that the lines of a run can be sorted.
+    let mut record = one_line(sql);
+    record.push('\t');
+    record.push_str(&one_line(&lines.join(" ;; ")));
+    record.push('\n');
+    // A failed write loses a line of a test tool. It must not fail the
+    // statement.
+    if let Ok(mut file) = dump.file.lock() {
+        let _ = file.write_all(record.as_bytes());
+    }
+}
+
+#[cfg(feature = "test_helper")]
+fn one_line(text: &str) -> String {
+    text.replace(['\n', '\r', '\t'], " ")
+}
+
 /// The new numbers of the registers and cursors seen so far.
 #[derive(Default)]
 struct Names {
