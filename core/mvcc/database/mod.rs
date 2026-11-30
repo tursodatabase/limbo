@@ -1103,8 +1103,6 @@ pub struct Transaction<A: RowVersionAllocator = TursoAllocator> {
     /// True when this transaction holds `blocking_checkpoint_lock` in read mode
     /// (truncate / flag-off path only). Passive `begin_tx` does not pin the lock.
     holds_blocking_checkpoint_read: AtomicBool,
-    /// `MvStore::schema_generation` captured at `begin_tx` (passive root publication gate).
-    schema_generation_at_begin: u64,
     /// This transaction's frozen WAL read mark `(checkpoint_seq, max_frame)`, captured when it
     /// pinned its read transaction at begin. A checkpoint-materialized B-tree is physically
     /// reachable by this transaction only if `materialized_at <= read_mark` — i.e. the
@@ -1125,7 +1123,6 @@ impl<A: RowVersionAllocator> Transaction<A> {
         begin_ts: u64,
         header: DatabaseHeader,
         read_mark: WalPos,
-        schema_generation_at_begin: u64,
         portable_logical_changes: bool,
     ) -> Transaction<A> {
         Transaction {
@@ -1133,7 +1130,6 @@ impl<A: RowVersionAllocator> Transaction<A> {
             tx_id,
             begin_ts,
             read_mark,
-            schema_generation_at_begin,
             portable_logical_changes,
             write_set: Mutex::new(WriteSet::new()),
             header: RwLock::new(header),
@@ -4514,7 +4510,6 @@ pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator>
     logical_log_alloc: DynAllocator,
     tx_ids: AtomicU64,
     version_id_counter: AtomicU64,
-    next_rowid: AtomicU64,
     next_table_id: AtomicI64,
     clock: Clock,
 
@@ -4746,7 +4741,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             logical_log_alloc,
             tx_ids: AtomicU64::new(1), // let's reserve transaction 0 for special purposes
             version_id_counter: AtomicU64::new(1), // Reserve 0 for special purposes
-            next_rowid: AtomicU64::new(0), // TODO: determine this from B-Tree
             next_table_id: AtomicI64::new(-2), // table id -1 / root page 1 is always sqlite_schema.
             clock,
             storage,
@@ -4857,16 +4851,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             begin_ts: tx.begin_ts,
             read_mark: tx.read_mark,
         })
-    }
-
-    /// This transaction's frozen WAL read mark, or [`WalPos::STAGED`] (sees everything published)
-    /// if untracked. The physical-reachability coordinate of the btree-read gate. See
-    /// [`Self::is_btree_readable_at`].
-    pub fn read_tx_mark(&self, tx_id: TxID) -> WalPos {
-        self.txs
-            .get(&tx_id)
-            .map(|tx| tx.value().read_mark)
-            .unwrap_or(WalPos::STAGED)
     }
 
     /// Bump `next_table_id` below `table_id` (and below `-root_page` for a checkpointed root) so
@@ -5519,10 +5503,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         }
     }
 
-    pub fn get_next_rowid(&self) -> i64 {
-        self.next_rowid.fetch_add(1, Ordering::SeqCst) as i64
-    }
-
     /// Inserts a new row into a table in the database.
     ///
     /// This function inserts a new `row` into the database within the context
@@ -5991,43 +5971,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             return Ok(true);
         }
         Ok(false)
-    }
-
-    /// Gets all row ids in the database.
-    pub fn scan_row_ids(&self) -> Result<Vec<RowID>> {
-        tracing::trace!("scan_row_ids");
-        let keys = self.rows.iter().map(|entry| entry.key().clone());
-        Ok(keys.collect())
-    }
-
-    pub fn get_row_id_range(
-        &self,
-        table_id: MVTableId,
-        start: i64,
-        bucket: &mut Vec<RowID>,
-        max_items: u64,
-    ) -> Result<()> {
-        tracing::trace!(
-            "get_row_id_in_range(table_id={}, range_start={})",
-            table_id,
-            start,
-        );
-        let start_id = RowID {
-            table_id,
-            row_id: RowKey::Int(start),
-        };
-
-        let end_id = RowID {
-            table_id,
-            row_id: RowKey::Int(i64::MAX),
-        };
-
-        self.rows
-            .range(start_id..end_id)
-            .take(max_items as usize)
-            .for_each(|entry| bucket.push(entry.key().clone()));
-
-        Ok(())
     }
 
     pub(crate) fn advance_cursor_and_get_row_id_for_table(
@@ -6607,14 +6550,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     .expect("global_header initialized above");
                 self.txs.insert(
                     tx_id,
-                    Transaction::new(
-                        tx_id,
-                        ts,
-                        header,
-                        read_mark,
-                        schema_generation,
-                        portable_logical_changes,
-                    ),
+                    Transaction::new(tx_id, ts, header, read_mark, portable_logical_changes),
                 );
             });
             if schema_stale {
@@ -6854,14 +6790,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             }
             self.txs.insert(
                 tx_id,
-                Transaction::new(
-                    tx_id,
-                    ts,
-                    header,
-                    read_mark,
-                    schema_generation,
-                    portable_logical_changes,
-                ),
+                Transaction::new(tx_id, ts, header, read_mark, portable_logical_changes),
             );
         });
         if schema_stale || schema_change_unpublished {
@@ -6884,12 +6813,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         tracing::trace!("begin_tx(tx_id={}, begin_ts={})", tx_id, begin_ts);
 
         Ok(tx_id)
-    }
-
-    #[turso_macros::allocation_site(crate::alloc::MvStoreAllocationSite::TxInsert)]
-    fn insert_tx_entry(&self, tx_id: TxID, tx: Transaction<A>) -> Result<(), TryReserveError> {
-        self.txs.try_insert(tx_id, tx)?;
-        Ok(())
     }
 
     pub fn remove_tx(&self, tx_id: TxID) {
@@ -7919,11 +7842,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         self.version_id_counter.fetch_add(1, Ordering::SeqCst)
     }
 
-    /// Generate a begin timestamp. No side-effect needed alongside generation.
-    pub fn get_begin_timestamp(&self) -> u64 {
-        self.clock.get_timestamp(crate::mvcc::clock::no_op)
-    }
-
     /// Generate a commit timestamp and call `f` with it while the clock
     /// lock is held, atomically publishing the timestamp before release.
     /// See [`crate::mvcc::clock::MvccClock`] for the full explanation.
@@ -8077,20 +7995,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
     pub(crate) fn bump_schema_generation(&self) {
         self.schema_generation.fetch_add(1, Ordering::Release);
-    }
-
-    /// Passive checkpoint published new physical roots after this transaction began.
-    pub fn schema_still_valid_for_tx(&self, tx_id: TxID) -> Result<()> {
-        if !self.experimental_mvcc_passive_checkpoint {
-            return Ok(());
-        }
-        let Some(entry) = self.txs.get(&tx_id) else {
-            return Ok(());
-        };
-        if entry.value().schema_generation_at_begin != self.schema_generation() {
-            return Err(LimboError::SchemaUpdated);
-        }
-        Ok(())
     }
 
     /// Compute the low-water mark: the minimum begin_ts of all active or
@@ -8325,7 +8229,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         lwm: u64,
         ckpt_max: u64,
         min_reader_mark: WalPos,
-        drop_current_if_in_btree: bool,
     ) -> usize {
         let lwm = if lwm == u64::MAX {
             self.compute_lwm()
@@ -8338,7 +8241,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             ckpt_max,
             self.experimental_mvcc_passive_checkpoint,
             min_reader_mark,
-            drop_current_if_in_btree,
         )
     }
 
@@ -8347,21 +8249,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// Covers both table rows (`self.rows`) and index rows (`self.index_rows`).
     /// Returns the number of removed versions.
     pub fn drop_unused_row_versions(&self) -> usize {
-        self.drop_unused_row_versions_inner(false, true, WalPos::STAGED)
-    }
-
-    /// Like [`Self::drop_unused_row_versions`], and remove emptied SkipMap slots.
-    /// Also drops last currents already in the B-tree (Truncate Finalize).
-    /// Writers retry if GC unlinks their Arc (`insert_version` / `insert_index_version`).
-    pub fn drop_unused_row_versions_and_slots(&self) -> usize {
-        self.drop_unused_row_versions_inner(true, true, WalPos::STAGED)
+        self.drop_unused_row_versions_inner(false, WalPos::STAGED)
     }
 
     /// Drop old versions and empty SkipMap slots, including the latest copy of each
     /// row once the B-tree has it (Rule 3). Passive Finalize uses this.
     /// `reader_mark_floor` should include pager-held readers, not only `txs`.
     pub fn drop_unused_row_versions_unlink_empty_at(&self, reader_mark_floor: WalPos) -> usize {
-        self.drop_unused_row_versions_inner(true, true, reader_mark_floor)
+        self.drop_unused_row_versions_inner(true, reader_mark_floor)
     }
 
     /// Incremental GC on the commit path: reclaim up to `max_chains` table chains
@@ -8408,7 +8303,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         let _gate = GcGate(&self.gc_in_progress);
 
         let passive = self.experimental_mvcc_passive_checkpoint;
-        let drop_current_if_in_btree = true;
         let lwm = self.sample_gc_lwm();
 
         // Short-circuit when a long-running transaction has pinned the LWM at
@@ -8449,13 +8343,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             // GC floor: retain rows of a freshly-materialized btree not yet visible to all readers.
             if !self.rootpage_gc_protected(&entry.key().table_id, min_reader_mark) {
                 let mut versions = entry.value().write();
-                dropped += self.gc_chain_now(
-                    &mut versions,
-                    lwm,
-                    ckpt_max,
-                    min_reader_mark,
-                    drop_current_if_in_btree,
-                );
+                dropped += self.gc_chain_now(&mut versions, lwm, ckpt_max, min_reader_mark);
                 if !passive && versions.is_empty() {
                     entry.remove();
                 }
@@ -8515,7 +8403,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// after the saved key; later indexes start from their first key.
     fn gc_index_incremental(&self, lwm: u64, ckpt_max: u64, max_chains: usize) -> usize {
         let passive = self.experimental_mvcc_passive_checkpoint;
-        let drop_current_if_in_btree = true;
         let mut dropped = 0;
         let mut processed = 0;
         let mut last: Option<(MVTableId, Arc<SortableIndexKey>)> = None;
@@ -8551,13 +8438,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     break 'outer;
                 }
                 let mut versions = inner_entry.value().write();
-                dropped += self.gc_chain_now(
-                    &mut versions,
-                    lwm,
-                    ckpt_max,
-                    min_reader_mark,
-                    drop_current_if_in_btree,
-                );
+                dropped += self.gc_chain_now(&mut versions, lwm, ckpt_max, min_reader_mark);
                 if !passive && versions.is_empty() {
                     self.bump_index_rows_epoch();
                     inner_entry.remove();
@@ -8576,7 +8457,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     fn drop_unused_row_versions_inner(
         &self,
         remove_empty_slots: bool,
-        drop_current_if_in_btree: bool,
         reader_mark_floor: WalPos,
     ) -> usize {
         let ckpt_max = self.durable_txid_max.load(Ordering::SeqCst);
@@ -8588,14 +8468,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             ckpt_max,
             &mut referenced_tx_ids,
             remove_empty_slots,
-            drop_current_if_in_btree,
             reader_mark_floor,
         ) + self.gc_index_row_versions(
             lwm,
             ckpt_max,
             &mut referenced_tx_ids,
             remove_empty_slots,
-            drop_current_if_in_btree,
             reader_mark_floor,
         );
         self.dec_live_version_count_approx(dropped);
@@ -8616,7 +8494,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         ckpt_max: u64,
         referenced_tx_ids: &mut HashSet<TxID>,
         remove_empty_slots: bool,
-        drop_current_if_in_btree: bool,
         reader_mark_floor: WalPos,
     ) -> usize {
         let mut dropped = 0;
@@ -8635,13 +8512,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 continue;
             }
             let mut versions = entry.value().write();
-            dropped += self.gc_chain_now(
-                &mut versions,
-                lwm,
-                ckpt_max,
-                min_reader_mark,
-                drop_current_if_in_btree,
-            );
+            dropped += self.gc_chain_now(&mut versions, lwm, ckpt_max, min_reader_mark);
             Self::collect_referenced_txids(&versions, referenced_tx_ids);
             if remove_empty_slots && versions.is_empty() {
                 entry.remove();
@@ -8656,7 +8527,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         ckpt_max: u64,
         referenced_tx_ids: &mut HashSet<TxID>,
         remove_empty_slots: bool,
-        drop_current_if_in_btree: bool,
         reader_mark_floor: WalPos,
     ) -> usize {
         let mut dropped = 0;
@@ -8678,13 +8548,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
             for inner_entry in inner_map.iter() {
                 let mut versions = inner_entry.value().write();
-                dropped += self.gc_chain_now(
-                    &mut versions,
-                    lwm,
-                    ckpt_max,
-                    min_reader_mark,
-                    drop_current_if_in_btree,
-                );
+                dropped += self.gc_chain_now(&mut versions, lwm, ckpt_max, min_reader_mark);
                 Self::collect_referenced_txids(&versions, referenced_tx_ids);
                 if remove_empty_slots && versions.is_empty() {
                     self.bump_index_rows_epoch();
@@ -8737,7 +8601,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     ///         checkpointed yet, or a B-tree-resident version whose physical
     ///         delete/overwrite hasn't been checkpointed.
     /// Rule 3: last remaining current (end unpacks as None) — drop it when
-    ///         `drop_current_if_in_btree` is true, the B-tree already has it
+    ///         the B-tree already has it
     ///         (stamped, and for Truncate inside `ckpt_max`), and
     ///         `lwm == u64::MAX`. Idle-only on both Passive and Truncate: a
     ///         dual-cursor can lose the row if the SkipMap empties mid-scan.
@@ -8752,7 +8616,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         ckpt_max: u64,
         passive: bool,
         min_reader_mark: WalPos,
-        drop_current_if_in_btree: bool,
     ) -> usize {
         let before = versions.len();
 
@@ -8794,7 +8657,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         // already skipped the key as shadowed. `lwm == MAX` is the proof that
         // no snapshot (hence no dual-cursor) is open. Under load, Rule 2 still
         // reclaims superseded history; last currents wait for quiescence.
-        if drop_current_if_in_btree && versions.len() == 1 {
+        if versions.len() == 1 {
             if let (Some(TxTimestampOrID::Timestamp(b)), None) =
                 (&versions[0].begin(), &versions[0].end())
             {
@@ -9266,23 +9129,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 }));
             }
         }
-    }
-
-    pub fn get_last_table_rowid_without_visibility_check(
-        &self,
-        table_id: MVTableId,
-    ) -> Option<RowKey> {
-        let max_rowid = RowID {
-            table_id,
-            row_id: RowKey::Int(i64::MAX),
-        };
-        let range = create_seek_range(Bound::Included(max_rowid), IterationDirection::Backwards);
-        let mut range = self.rows.range(range).rev();
-        let entry = range.next()?;
-        if entry.key().table_id != table_id {
-            return None;
-        }
-        Some(entry.key().row_id.clone())
     }
 
     pub(crate) fn get_last_index_rowid(
@@ -10491,9 +10337,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                             // Recovery applies only post-boundary header ops; the same value is later
                             // staged to pager page-1 during checkpoint.
                             self.global_header.write().replace(header);
-                        }
-                        StreamingResult::Eof => {
-                            unreachable!("next_frame does not return EOF records");
                         }
                     }
                 }
