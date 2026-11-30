@@ -231,20 +231,38 @@ impl SortableIndexKey {
     /// [Self::compare_columns] for such keys. Else None.
     #[inline(always)]
     fn compare_first_integers(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        // The values come before the metadata: for a key whose first value
-        // is not an integer, as in an index on a TEXT column, this returns
-        // after a few instructions.
-        let lhs = Self::first_integer(self.key.get_payload())?;
-        let rhs = Self::first_integer(other.key.get_payload())?;
+        Self::compare_first_integer_with(self.first_integer_and_order()?, other)
+    }
+
+    /// The first integer of the key and the sort order of its first column, when
+    /// [Self::compare_first_integers] can use them: the key has columns and its first
+    /// column has a text collation. Else None.
+    #[inline(always)]
+    fn first_integer_and_order(&self) -> Option<(i64, SortOrder)> {
+        // The value comes before the metadata: for a key whose first value is not an
+        // integer, as in an index on a TEXT column, this returns after a few instructions.
+        let value = Self::first_integer(self.key.get_payload())?;
         let key_info = self.metadata.key_info.first()?;
-        if self.metadata.num_cols.min(other.metadata.num_cols) == 0
-            || !matches!(key_info.collation, CollationSeq::Text(_))
-        {
+        if self.metadata.num_cols == 0 || !matches!(key_info.collation, CollationSeq::Text(_)) {
+            return None;
+        }
+        Some((value, key_info.sort_order))
+    }
+
+    /// The order of a key relative to `other`, when the first integers differ. `lhs` is the
+    /// result of [Self::first_integer_and_order] for the key. Else None.
+    #[inline(always)]
+    fn compare_first_integer_with(
+        (lhs, sort_order): (i64, SortOrder),
+        other: &Self,
+    ) -> Option<std::cmp::Ordering> {
+        let rhs = Self::first_integer(other.key.get_payload())?;
+        if other.metadata.num_cols == 0 {
             return None;
         }
         match lhs.cmp(&rhs) {
             std::cmp::Ordering::Equal => None,
-            ordering => Some(match key_info.sort_order {
+            ordering => Some(match sort_order {
                 SortOrder::Asc => ordering,
                 SortOrder::Desc => ordering.reverse(),
             }),
@@ -417,36 +435,26 @@ impl Ord for SortableIndexKey {
 /// only the first integer and the number of columns of the other key.
 pub(crate) struct IndexKeyProbe<'k> {
     key: &'k SortableIndexKey,
-    /// The first integer of `key` and the sort order of its first column, when
-    /// [`SortableIndexKey::compare_first_integers`] can use them for `key`.
+    /// [`SortableIndexKey::first_integer_and_order`] of `key`.
     first_integer: Option<(i64, SortOrder)>,
 }
 
 impl<'k> IndexKeyProbe<'k> {
     pub(crate) fn new(key: &'k SortableIndexKey) -> Self {
-        let first_integer = SortableIndexKey::first_integer(key.key.get_payload())
-            .zip(key.metadata.key_info.first())
-            .filter(|(_, key_info)| {
-                key.metadata.num_cols != 0 && matches!(key_info.collation, CollationSeq::Text(_))
-            })
-            .map(|(value, key_info)| (value, key_info.sort_order));
-        Self { key, first_integer }
+        Self {
+            key,
+            first_integer: key.first_integer_and_order(),
+        }
     }
 
     /// The order of the key relative to `other`. This is the result of `key.cmp(other)`.
     #[inline(always)]
     pub(crate) fn cmp(&self, other: &SortableIndexKey) -> std::cmp::Ordering {
-        // This is SortableIndexKey::compare_first_integers with the values of `key` read
-        // before.
-        if let Some((lhs, sort_order)) = self.first_integer {
-            if let Some(rhs) = SortableIndexKey::first_integer(other.key.get_payload()) {
-                if other.metadata.num_cols != 0 && lhs != rhs {
-                    return match sort_order {
-                        SortOrder::Asc => lhs.cmp(&rhs),
-                        SortOrder::Desc => lhs.cmp(&rhs).reverse(),
-                    };
-                }
-            }
+        if let Some(ordering) = self
+            .first_integer
+            .and_then(|lhs| SortableIndexKey::compare_first_integer_with(lhs, other))
+        {
+            return ordering;
         }
         self.key
             .compare_columns(other)
