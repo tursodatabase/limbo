@@ -44,3 +44,29 @@ test like-blob-escape-is-one-character {
 expect {
     1|1|0
 }
+
+# A decoded value above U+10FFFF stays as it is, so it is not U+FFFD and not
+# equal to another such value.
+@cross-check-integrity
+test like-glob-blob-code-point-above-max-is-distinct {
+    SELECT x'f4908080' GLOB char(65533), x'f4908080' LIKE char(65533), x'f4908080' LIKE x'f4908081', x'f4908080' LIKE '_', x'41f4908080' LIKE x'61f4908080';
+}
+expect {
+    0|0|0|1|1
+}
+
+@cross-check-integrity
+test glob-blob-set-with-code-point-above-max {
+    SELECT x'f4908080' GLOB x'5bf49080805d', x'f4908081' GLOB x'5bf49080805d', char(65533) GLOB x'5bf49080805d', x'f4908080' GLOB x'5b5ef49080805d', x'f4908080' GLOB x'5bf48f80802df49080815d', x'f4908082' GLOB x'5b412df49080815d';
+}
+expect {
+    1|0|0|0|1|0
+}
+
+@cross-check-integrity
+test like-blob-escape-above-max-is-not-replacement-character {
+    SELECT 'a%' LIKE x'61f490808025' ESCAPE x'f4908080', 'ab' LIKE x'61f490808025' ESCAPE x'f4908080', 'a' || char(65533) || 'x' LIKE 'a' || char(65533) || '%' ESCAPE x'f4908080';
+}
+expect {
+    1|0|1
+}

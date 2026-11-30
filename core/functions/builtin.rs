@@ -28,6 +28,7 @@ use crate::vdbe::array::{
     exec_array_contains_all, exec_array_overlap, exec_array_position, exec_array_prepend,
     exec_array_remove, exec_array_slice, exec_array_to_string, exec_string_to_array,
 };
+use crate::vdbe::value::SqliteUtf8Chars;
 use crate::vdbe::{registers_to_ref_values, Register};
 use crate::{LimboError, Value, ValueRef};
 use bigdecimal::Zero;
@@ -507,9 +508,12 @@ pub fn call_builtin_scalar(
             if matches!(pattern_value, Value::Null) || matches!(match_value, Value::Null) {
                 return Ok(Value::Null);
             }
-            let pattern_cow = text_or_cast_to_text(pattern_value)?;
-            let match_cow = text_or_cast_to_text(match_value)?;
-            let matches = Value::exec_glob(&pattern_cow, &match_cow)?;
+            let matches = match (pattern_value, match_value) {
+                (Value::Text(pattern), Value::Text(text)) => {
+                    Value::exec_glob(pattern.as_str(), text.as_str())?
+                }
+                _ => exec_glob_converted(pattern_value, match_value)?,
+            };
             Ok(Value::from_i64(matches as i64))
         }
         ScalarFunc::Instr => Ok(match args[0].get_value().exec_instr(args[1].get_value()) {
@@ -529,8 +533,8 @@ pub fn call_builtin_scalar(
                 if matches!(escape_value, Value::Null) {
                     return Ok(Value::Null);
                 }
-                let escape_cow = text_or_cast_to_text(escape_value)?;
-                let mut chars = escape_cow.chars();
+                let escape_bytes = like_operand_bytes(escape_value)?;
+                let mut chars = SqliteUtf8Chars::new(&escape_bytes);
                 let c = chars.next();
                 if c.is_none() || chars.next().is_some() {
                     return Err(LimboError::SqlError(
@@ -541,7 +545,7 @@ pub fn call_builtin_scalar(
             }
             let matches = match (pattern_value, match_value) {
                 (Value::Text(pattern), Value::Text(text)) => {
-                    Value::exec_like(pattern.as_str(), text.as_str(), escape_char)?
+                    Value::exec_like(pattern.as_str(), text.as_str(), text_escape(escape_char))?
                 }
                 _ => exec_like_converted(pattern_value, match_value, escape_char)?,
             };
@@ -1379,82 +1383,53 @@ pub(crate) fn exec_numeric_decode(value: &Value) -> crate::Result<Value> {
     })
 }
 
-/// The text that LIKE and GLOB match for an operand. A BLOB is read with
-/// SQLite's character rules (see `blob_to_like_text`), not with CAST, because
-/// CAST makes one U+FFFD for each byte of an invalid sequence and so changes
-/// how many characters `_` and `?` see.
-fn text_or_cast_to_text(value: &Value) -> crate::Result<Cow<'_, str>> {
-    match value {
-        Value::Text(s) => Ok(Cow::Borrowed(s.as_str())),
-        Value::Blob(b) => Ok(match std::str::from_utf8(b) {
-            Ok(s) => Cow::Borrowed(s),
-            Err(_) => Cow::Owned(blob_to_like_text(b)),
-        }),
-        v => match v.exec_cast("TEXT")? {
-            Value::Text(s) => Ok(Cow::Owned(s.to_string())),
-            _ => unreachable!("Cast to TEXT should yield Text"),
-        },
-    }
-}
-
-/// Decodes blob bytes into characters the way SQLite's sqlite3Utf8Read does,
-/// which is how SQLite's LIKE and GLOB read a blob operand:
-/// - a byte below 0xC0 is one character with that code point, so a lone
-///   continuation byte 0x80..0xBF is U+0080..U+00BF;
-/// - a byte at or above 0xC0 starts a character that takes every
-///   continuation byte after it, and the character is U+FFFD when the value
-///   is below 0x80, a surrogate, or U+FFFE/U+FFFF.
-///
-/// A value above U+10FFFF, which SQLite keeps as is, cannot be a Rust `char`
-/// and becomes U+FFFD. Such a character still counts as one character, but it
-/// compares equal to U+FFFD, where in SQLite it does not.
-fn blob_to_like_text(bytes: &[u8]) -> String {
-    /// The value bits of a lead byte at or above 0xC0 (SQLite's
-    /// sqlite3Utf8Trans1).
-    const LEAD_BITS: [u8; 64] = [
-        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
-        0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d,
-        0x1e, 0x1f, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
-        0x0d, 0x0e, 0x0f, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x00, 0x01, 0x02, 0x03,
-        0x00, 0x01, 0x00, 0x00,
-    ];
-    let mut out = String::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let lead = bytes[i];
-        i += 1;
-        if lead < 0xC0 {
-            out.push(char::from(lead));
-            continue;
-        }
-        let mut c = u32::from(LEAD_BITS[usize::from(lead - 0xC0)]);
-        while i < bytes.len() && bytes[i] & 0xC0 == 0x80 {
-            // SQLite's u32 drops the high bits of a long run of continuation bytes too.
-            c = (c << 6).wrapping_add(u32::from(bytes[i] & 0x3F));
-            i += 1;
-        }
-        let ch = if c < 0x80 || c & 0xFFFF_FFFE == 0xFFFE {
-            char::REPLACEMENT_CHARACTER
-        } else {
-            // `from_u32` refuses surrogates, which SQLite also makes U+FFFD,
-            // and values above U+10FFFF.
-            char::from_u32(c).unwrap_or(char::REPLACEMENT_CHARACTER)
-        };
-        out.push(ch);
-    }
-    out
-}
-
 /// LIKE with an operand that is not TEXT: both are converted to TEXT first.
 #[inline(never)]
 fn exec_like_converted(
     pattern_value: &Value,
     match_value: &Value,
-    escape_char: Option<char>,
+    escape_char: Option<u32>,
 ) -> crate::Result<bool> {
-    let pattern_cow = text_or_cast_to_text(pattern_value)?;
-    let match_cow = text_or_cast_to_text(match_value)?;
-    Value::exec_like(&pattern_cow, &match_cow, escape_char)
+    let pattern = like_operand_bytes(pattern_value)?;
+    let text = like_operand_bytes(match_value)?;
+    match (std::str::from_utf8(&pattern), std::str::from_utf8(&text)) {
+        (Ok(pattern), Ok(text)) => Value::exec_like(pattern, text, text_escape(escape_char)),
+        _ => Value::exec_like_bytes(&pattern, &text, escape_char),
+    }
+}
+
+/// GLOB with an operand that is not TEXT: both are converted to TEXT first.
+#[inline(never)]
+fn exec_glob_converted(pattern_value: &Value, match_value: &Value) -> crate::Result<bool> {
+    let pattern = like_operand_bytes(pattern_value)?;
+    let text = like_operand_bytes(match_value)?;
+    match (std::str::from_utf8(&pattern), std::str::from_utf8(&text)) {
+        (Ok(pattern), Ok(text)) => Value::exec_glob(pattern, text),
+        _ => Value::exec_glob_bytes(&pattern, &text),
+    }
+}
+
+/// The bytes that LIKE and GLOB match for an operand. A BLOB keeps its bytes,
+/// which can be invalid UTF-8, because SQLite reads them with its own
+/// character rules (see `Value::exec_like_bytes`). CAST would make one U+FFFD
+/// for each byte of an invalid sequence and so change how many characters
+/// `_` and `?` see.
+fn like_operand_bytes(value: &Value) -> crate::Result<Cow<'_, [u8]>> {
+    match value {
+        Value::Text(s) => Ok(Cow::Borrowed(s.as_str().as_bytes())),
+        Value::Blob(b) => Ok(Cow::Borrowed(b.as_slice())),
+        v => match v.exec_cast("TEXT")? {
+            Value::Text(s) => Ok(Cow::Owned(s.as_str().as_bytes().to_vec())),
+            _ => unreachable!("Cast to TEXT should yield Text"),
+        },
+    }
+}
+
+/// The ESCAPE character for a pattern that is valid UTF-8. A value that is not
+/// a `char` (above U+10FFFF) cannot occur in such a pattern, so it has no
+/// effect there.
+fn text_escape(escape: Option<u32>) -> Option<char> {
+    escape.and_then(char::from_u32)
 }
 
 fn check_arg_count(args: &[Register], expected: usize) -> crate::Result<()> {
