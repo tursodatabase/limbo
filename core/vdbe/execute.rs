@@ -17375,9 +17375,9 @@ pub fn op_rename_table(
                 for fk_arc in &mut btree.foreign_keys {
                     let fk = Arc::make_mut(fk_arc);
                     if fk.parent_namespace == *namespace
-                        && normalize_ident(&fk.parent_table) == normalized_from
+                        && normalize_ident(fk.parent_table.as_str()) == normalized_from
                     {
-                        fk.parent_table.clone_from(&normalized_to);
+                        fk.parent_table = Ident::new(to.clone());
                     }
                 }
 
@@ -17409,7 +17409,7 @@ pub fn op_rename_table(
 
         let references_renamed_table = |fk: &ForeignKey| {
             fk.parent_namespace == *namespace
-                && normalize_ident(&fk.parent_table) == normalized_from
+                && normalize_ident(fk.parent_table.as_str()) == normalized_from
         };
         for (child_namespace, tname, t_arc) in schema.all_tables_mut() {
             // skip the table we just renamed
@@ -17427,7 +17427,7 @@ pub fn op_rename_table(
                 for fk_arc in &mut child_btree.foreign_keys {
                     if references_renamed_table(fk_arc) {
                         let fk = Arc::make_mut(fk_arc);
-                        fk.parent_table.clone_from(&normalized_to);
+                        fk.parent_table = Ident::new(to.clone());
                     }
                 }
             }
@@ -18133,7 +18133,7 @@ pub fn op_alter_column(
         // parent column too (child columns were renamed above)
         for fk_arc in &mut btree.foreign_keys {
             if fk_arc.parent_namespace != *namespace
-                || normalize_ident(&fk_arc.parent_table) != normalized_table_name
+                || normalize_ident(fk_arc.parent_table.as_str()) != normalized_table_name
             {
                 continue;
             }
@@ -18148,7 +18148,7 @@ pub fn op_alter_column(
         // fix OTHER tables, of any namespace, that reference this table as parent
         let references_altered_table = |fk: &ForeignKey| {
             fk.parent_namespace == *namespace
-                && normalize_ident(&fk.parent_table) == normalized_table_name
+                && normalize_ident(fk.parent_table.as_str()) == normalized_table_name
         };
         for (child_namespace, tname, t_arc) in schema.all_tables_mut() {
             if child_namespace == *namespace && normalize_ident(tname) == normalized_table_name {

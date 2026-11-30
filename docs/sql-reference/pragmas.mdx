@@ -205,7 +205,7 @@ numbers the constraints, `seq` is the position of the column within that constra
 no parent column and so refers to the primary key of the parent. `on_update` and `on_delete` are
 `NO ACTION` unless the constraint declares an action, and `match` is always `NONE`.
 Constraints are reported newest declaration first, so a table-level `FOREIGN KEY` clause
-written last has `id` 0.
+written last has `id` 0. `table` is the parent table as the `REFERENCES` clause wrote its name.
 
 ```sql
 PRAGMA foreign_key_list(child);
@@ -234,7 +234,7 @@ PRAGMA foreign_key_check(child);
 ```
 
 table is the child table, in the case that `CREATE TABLE` gave its name. rowid is the broken
-row, parent is the table the key points at, and
+row, parent is the table the key points at, as the `REFERENCES` clause wrote its name, and
 fkid is the id that foreign_key_list gives the key. A row that breaks two keys is returned
 twice. A row with a NULL in the key is skipped. The result is the same whether foreign_keys is
 on or off.

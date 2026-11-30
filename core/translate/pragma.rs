@@ -1360,7 +1360,9 @@ fn query_pragma(
                         for (idx, child_column) in fk.child_columns.iter().enumerate() {
                             program.emit_int(id as i64, base_reg);
                             program.emit_int(idx as i64, base_reg + 1);
-                            program.emit_string8(fk.parent_table.clone(), base_reg + 2);
+                            // SQLite shows the name as the REFERENCES clause wrote it.
+                            program
+                                .emit_string8(fk.parent_table.as_str().to_string(), base_reg + 2);
                             program.emit_string8(child_column.clone(), base_reg + 3);
                             // A foreign key that names no parent column refers to the
                             // primary key of the parent. SQLite reports NULL in "to" for it.

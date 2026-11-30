@@ -2652,9 +2652,12 @@ fn foreign_key_from_outside(schema: &Schema, dropped: &[Relation]) -> Option<(St
                     .btree()?
                     .foreign_keys
                     .iter()
-                    .find(|fk| is_dropped(fk.parent_namespace, &fk.parent_table))?
+                    .find(|fk| is_dropped(fk.parent_namespace, fk.parent_table.as_str()))?
                     .clone();
-                Some((table.legacy_name(), foreign_key.parent_table.clone()))
+                Some((
+                    table.legacy_name(),
+                    foreign_key.parent_table.to_ascii_lowercase(),
+                ))
             })
     })
 }

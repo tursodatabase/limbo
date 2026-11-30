@@ -4525,7 +4525,9 @@ pub fn emit_fk_child_insert_checks(
         s.resolved_fks_for_child(namespace.id, child_tbl.name.as_str(), None)
     })? {
         let is_self_ref = fk_ref.fk.parent_namespace == namespace.id
-            && child_tbl.name.eq_ignore_ascii_case(&fk_ref.fk.parent_table);
+            && child_tbl
+                .name
+                .eq_ignore_ascii_case(fk_ref.fk.parent_table.as_str());
         let is_deferred = resolver.fk_is_deferred(&fk_ref.fk);
 
         // Short-circuit if any NEW component is NULL
@@ -4544,7 +4546,7 @@ pub fn emit_fk_child_insert_checks(
         }
         let parent_tbl = resolver
             .with_schema(database_id, |s| {
-                s.get_btree_table(fk_ref.fk.parent_namespace, &fk_ref.fk.parent_table)
+                s.get_btree_table(fk_ref.fk.parent_namespace, fk_ref.fk.parent_table.as_str())
             })
             .expect("parent btree");
         if fk_ref.parent_uses_rowid {

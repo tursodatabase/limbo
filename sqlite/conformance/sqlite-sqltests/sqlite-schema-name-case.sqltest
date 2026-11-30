@@ -303,3 +303,49 @@ expect {
     MIXEDCASE|MYIDX|9 9
     MixedCase|MyIdx|2 1
 }
+
+# The parent table of a foreign key has the name that the REFERENCES clause
+# wrote, in PRAGMA foreign_key_list and in PRAGMA foreign_key_check.
+test pragma-foreign-key-lists-keep-name-case {
+    CREATE TABLE "Parent" (a PRIMARY KEY);
+    CREATE TABLE "Child" (x REFERENCES parent(a), y REFERENCES "Parent"(a), z REFERENCES PARENT(a));
+    INSERT INTO child VALUES (1, 1, 1);
+    SELECT "table", "from" FROM pragma_foreign_key_list('child') ORDER BY "from";
+    SELECT "table", parent, fkid FROM pragma_foreign_key_check ORDER BY fkid;
+}
+expect {
+    parent|x
+    Parent|y
+    PARENT|z
+    Child|PARENT|0
+    Child|Parent|1
+    Child|parent|2
+}
+
+# ALTER TABLE RENAME gives the foreign keys of other tables the new name of
+# the parent as the statement wrote it. SQLite changes these foreign keys
+# only when foreign keys are on.
+test foreign-key-list-has-new-parent-name-after-rename {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE "Parent" (a PRIMARY KEY);
+    CREATE TABLE child (x REFERENCES parent(a));
+    ALTER TABLE parent RENAME TO "NewParent";
+    SELECT "table" FROM pragma_foreign_key_list('child');
+}
+expect {
+    NewParent
+}
+
+# A foreign key finds its parent table when the REFERENCES clause wrote the
+# name in another case than CREATE TABLE.
+test foreign-key-finds-parent-in-any-case {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE "Parent" (a PRIMARY KEY);
+    CREATE TABLE child (x REFERENCES PARENT(a));
+    INSERT INTO parent VALUES (1);
+    INSERT INTO child VALUES (1);
+    DELETE FROM parent;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}

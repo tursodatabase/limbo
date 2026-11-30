@@ -4830,7 +4830,7 @@ impl Schema {
         for fk in &child.foreign_keys {
             if let Some(updated_cols) = updated_cols {
                 let is_self_ref = fk.parent_namespace == namespace
-                    && child.name.eq_ignore_ascii_case(&fk.parent_table);
+                    && child.name.eq_ignore_ascii_case(fk.parent_table.as_str());
                 if !is_self_ref && !fk.child_key_assigned(&child, updated_cols) {
                     continue;
                 }
@@ -4840,7 +4840,7 @@ impl Schema {
                 .ok_or_else(|| {
                     fk_mismatch_err(
                         &child.name.to_ascii_lowercase(),
-                        &normalize_ident(&fk.parent_table),
+                        &normalize_ident(fk.parent_table.as_str()),
                     )
                 })?;
             out.push_within_capacity(resolved)
@@ -4858,7 +4858,7 @@ impl Schema {
         fk: &Arc<ForeignKey>,
         child: &Arc<BTreeTable>,
     ) -> crate::Result<Option<(ResolvedFkRef, Arc<BTreeTable>)>> {
-        let parent_name = normalize_ident(&fk.parent_table);
+        let parent_name = normalize_ident(fk.parent_table.as_str());
         let Some(parent_tbl) = self.get_btree_table(fk.parent_namespace, &parent_name) else {
             if self.get_table(fk.parent_namespace, &parent_name).is_some()
                 || self.get_view(fk.parent_namespace, &parent_name).is_some()
@@ -4894,7 +4894,7 @@ impl Schema {
         let mut out = Vec::try_with_capacity_ext(foreign_keys.len())?;
         for (fkid, fk) in foreign_keys.into_iter().enumerate() {
             let Some((resolved, parent_tbl)) = self.resolve_child_fk(namespace, fk, child)? else {
-                let parent_name = normalize_ident(&fk.parent_table);
+                let parent_name = normalize_ident(fk.parent_table.as_str());
                 let mut child_pos = Vec::try_with_capacity_ext(fk.child_columns.len())?;
                 for column_name in fk.child_columns.iter() {
                     let (pos, _) = child.get_column(column_name).ok_or_else(|| {
@@ -4904,7 +4904,7 @@ impl Schema {
                 }
                 out.try_push(FkCheckItem {
                     fkid,
-                    parent_table: fk.parent_table.clone(),
+                    parent_table: fk.parent_table.as_str().to_string(),
                     child_pos: child_pos.into_boxed_slice(),
                     parent: FkCheckParent::Missing,
                 })?;
@@ -4916,7 +4916,7 @@ impl Schema {
             };
             out.try_push(FkCheckItem {
                 fkid,
-                parent_table: fk.parent_table.clone(),
+                parent_table: fk.parent_table.as_str().to_string(),
                 child_pos: resolved.child_pos,
                 parent,
             })?;
@@ -5079,9 +5079,10 @@ impl Schema {
                 let Some(bt) = t.btree() else {
                     return false;
                 };
-                bt.foreign_keys
-                    .iter()
-                    .any(|fk| fk.parent_namespace == namespace && fk.parent_table == table_name)
+                bt.foreign_keys.iter().any(|fk| {
+                    fk.parent_namespace == namespace
+                        && fk.parent_table.eq_ignore_ascii_case(table_name)
+                })
             })
         })
     }
@@ -6590,7 +6591,7 @@ impl BTreeTable {
                 sql.push_str(&quote_ident(col));
             }
             sql.push_str(") REFERENCES ");
-            sql.push_str(&quote_ident(&fk.parent_table));
+            sql.push_str(&quote_ident(fk.parent_table.as_str()));
             if !fk.parent_columns.is_empty() {
                 sql.push('(');
                 for (i, col) in fk.parent_columns.iter().enumerate() {
@@ -7648,9 +7649,15 @@ pub fn create_table(
                         .try_collect()?;
                     // derive parent columns: explicit or default to parent PK
                     let mangled_parent_table = normalize_ident(clause.tbl_name.as_str());
-                    let (parent_namespace, parent_table) =
+                    let (parent_namespace, _) =
                         demangle_name(supports_namespaces, &mangled_parent_table);
-                    let parent_table = parent_table.to_string();
+                    // The foreign key keeps the name of the parent table as
+                    // the REFERENCES clause wrote it, as in SQLite.
+                    let parent_table = Ident::new(
+                        demangle_name(supports_namespaces, clause.tbl_name.as_str())
+                            .1
+                            .to_string(),
+                    );
                     let parent_columns: Box<[String]> = clause
                         .columns
                         .iter()
@@ -8174,8 +8181,9 @@ pub struct ForeignKey {
     pub constraint_name: Option<String>,
     /// Columns in this table (child side). Never empty (validated at parse time).
     pub child_columns: Box<[String]>,
-    /// Referenced (parent) table
-    pub parent_table: String,
+    /// The referenced (parent) table, as the REFERENCES clause wrote its
+    /// name.
+    pub parent_table: Ident,
     /// The namespace of the parent table, within the child's database.
     pub parent_namespace: NamespaceId,
     /// Parent-side referenced columns. Empty means "use parent's PRIMARY KEY".
@@ -8221,8 +8229,7 @@ impl ForeignKey {
             );
         }
         let mangled_parent_table = normalize_ident(clause.tbl_name.as_str());
-        let (parent_namespace, parent_table) =
-            demangle_name(supports_namespaces, &mangled_parent_table);
+        let (parent_namespace, _) = demangle_name(supports_namespaces, &mangled_parent_table);
         let find_action = |on_delete: bool| {
             clause
                 .args
@@ -8236,7 +8243,13 @@ impl ForeignKey {
         };
         Ok(ForeignKey {
             constraint_name: constraint.name.as_ref().map(|n| n.as_str().to_owned()),
-            parent_table: parent_table.to_string(),
+            // The foreign key keeps the name of the parent table as the
+            // REFERENCES clause wrote it, as in SQLite.
+            parent_table: Ident::new(
+                demangle_name(supports_namespaces, clause.tbl_name.as_str())
+                    .1
+                    .to_string(),
+            ),
             parent_namespace,
             parent_columns: clause
                 .columns
@@ -8269,7 +8282,7 @@ impl ForeignKey {
         {
             return Err(crate::LimboError::ForeignKeyConstraint(format!(
                 "foreign key mismatch referencing \"{}\"",
-                self.parent_table
+                self.parent_table.as_str()
             )));
         }
         Ok(())
