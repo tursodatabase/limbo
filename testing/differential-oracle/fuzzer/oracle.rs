@@ -666,9 +666,10 @@ pub fn chosen_value_columns(
 /// whose definitions are being read, so that a recursive CTE is read once.
 ///
 /// A chosen column compares with the comparison that SQLite uses to find
-/// equal values in it: the collation of the result expression for DISTINCT,
-/// of the compound for UNION, INTERSECT and EXCEPT, and of the GROUP BY term
-/// for a column that shows a grouped value. When two of these choose in the
+/// equal values in it: the collation of the arm's result expression for
+/// DISTINCT, of the compound for UNION, INTERSECT and EXCEPT, of the GROUP
+/// BY term for a column that shows a grouped value, and of the FROM
+/// subquery or CTE for a column that reads a value it chose. When two of these choose in the
 /// same column, each keeps any member of its class, so the column compares
 /// with the coarser collation. When the oracle cannot tell a collation, the
 /// column compares exactly. A column of a grouped query that no GROUP BY
@@ -694,42 +695,27 @@ fn chosen_columns(
                 .map(|compound| &compound.select),
         )
         .collect();
-    let is_compound = !select.body.compounds.is_empty();
     // Each arm is prepared once: its FROM items, its result columns with
     // each `*` listed, and how SQLite compares each of its result columns.
     let prepared: Vec<PreparedArm> = arms
         .iter()
         .map(|arm| prepare_arm(sqlite_conn, select, arm, width))
         .collect();
-    // The collation and the numbers of each result column as SQLite compares
-    // it for DISTINCT or a compound operator.
-    let (collations, integer_matches_real): (Vec<_>, Vec<_>) = (0..width)
-        .map(|position| {
-            if is_compound {
-                compound_comparison(&prepared, position)
-            } else {
-                let comparison = prepared[0].comparisons[position];
-                (
-                    comparison.collation.or_binary(),
-                    comparison
-                        .kinds
-                        .is_some_and(ValueKinds::integer_matches_real),
-                )
-            }
-        })
-        .unzip();
-
-    let mut distinct_chosen = select
+    // Per result column, each construct that chooses its value: the
+    // collation under which it keeps any member of a class (`None` when the
+    // oracle cannot tell it), and whether it keeps the integer 2 for the
+    // real 2.0 or the other way round.
+    let mut choices: Vec<Vec<(Option<ChosenValueCollation>, bool)>> = vec![Vec::new(); width];
+    let deduplicates = select
         .body
         .compounds
         .iter()
         .any(|compound| compound.operator != CompoundOperator::UnionAll);
-    // Per result column, the collation of each GROUP BY term that groups by
-    // it; `None` for a collation the oracle cannot tell.
-    let mut group_collations: Vec<Vec<Option<ChosenValueCollation>>> = vec![Vec::new(); width];
-    // A FROM subquery or CTE that chose a value passes it on in the result
-    // columns that read that column of it.
-    let mut fed: Vec<Option<ChosenValue>> = vec![None; width];
+    if deduplicates {
+        for (position, choices) in choices.iter_mut().enumerate() {
+            choices.push(compound_comparison(&prepared, position));
+        }
+    }
     for (arm, prepared) in arms.iter().zip(&prepared) {
         let OneSelect::Select {
             distinctness,
@@ -741,6 +727,17 @@ fn chosen_columns(
         else {
             continue;
         };
+        // DISTINCT and GROUP BY in an arm compare the arm's own values,
+        // with the collation of the arm's own expressions.
+        let arm_comparison = |position: usize| {
+            let comparison = prepared.comparisons[position];
+            (
+                comparison.collation.or_binary(),
+                comparison
+                    .kinds
+                    .is_some_and(ValueKinds::integer_matches_real),
+            )
+        };
         if distinctness == &Some(SelectDistinctness::Distinct)
             && !distinct_reads_a_unique_key(
                 sqlite_conn,
@@ -750,74 +747,60 @@ fn chosen_columns(
                 &columns,
             )
         {
-            distinct_chosen = true;
+            for (position, choices) in choices.iter_mut().enumerate() {
+                choices.push(arm_comparison(position));
+            }
         }
         let scope = &prepared.scope;
         if let (Some(group_by), Some(expanded)) = (group_by, &prepared.expanded) {
             // A `*` lists the columns of the FROM items, which GROUP BY can
             // name like any other result column.
-            for (position, collations_here) in group_collations.iter_mut().enumerate() {
-                for term in &group_by.exprs {
-                    if !groups_by_result_column(scope, term, expanded, position) {
-                        continue;
-                    }
-                    let collation = if is_compound {
-                        collations.get(position).copied().flatten()
-                    } else {
-                        group_term_collation(
-                            scope,
-                            term,
-                            &expanded[position],
-                            collations.get(position).copied().flatten(),
-                        )
-                    };
-                    collations_here.push(collation);
+            for (position, choices) in choices.iter_mut().enumerate() {
+                let (column_collation, integer_matches_real) = arm_comparison(position);
+                let term_collations: Vec<Option<ChosenValueCollation>> = group_by
+                    .exprs
+                    .iter()
+                    .filter(|term| groups_by_result_column(scope, term, expanded, position))
+                    .map(|term| {
+                        group_term_collation(scope, term, &expanded[position], column_collation)
+                    })
+                    .collect();
+                if !term_collations.is_empty() {
+                    choices.push((finest_collation(&term_collations), integer_matches_real));
                 }
             }
         }
+        // A FROM subquery or CTE that chose a value passes it on in the
+        // result columns that read that column of it.
         let chosen: Vec<Vec<Option<ChosenValue>>> = scope
             .items
             .iter()
             .map(|item| chosen_item_columns(sqlite_conn, item, open_ctes))
             .collect();
-        for (fed, read) in fed
-            .iter_mut()
-            .zip(read_columns(result_columns, &scope.items, &chosen))
+        for (choices, read) in
+            choices
+                .iter_mut()
+                .zip(read_columns(result_columns, &scope.items, &chosen))
         {
             if let Some(read) = read {
-                let fed = fed.get_or_insert(read);
-                fed.integer_matches_real |= read.integer_matches_real;
+                choices.push((Some(read.collation), read.integer_matches_real));
             }
         }
     }
 
-    columns
+    choices
         .iter()
-        .enumerate()
-        .map(|(position, column)| {
-            let mut choices = Vec::new();
-            if distinct_chosen {
-                choices.push(collations.get(position).copied().flatten());
-            }
-            let groups = &group_collations[position];
-            if !groups.is_empty() {
-                choices.push(finest_collation(groups));
-            }
-            let fed = fed[position];
-            if fed.is_some() {
-                choices.push(
-                    column
-                        .as_ref()
-                        .and_then(|column| ChosenValueCollation::from_name(&column.collation)),
-                );
-            }
+        .map(|choices| {
             if choices.is_empty() {
                 return None;
             }
+            let collations: Vec<Option<ChosenValueCollation>> =
+                choices.iter().map(|(collation, _)| *collation).collect();
             Some(ChosenValue {
-                collation: coarsest_collation(&choices)?,
-                integer_matches_real: integer_matches_real.get(position).copied().unwrap_or(false)
-                    || fed.is_some_and(|fed| fed.integer_matches_real),
+                collation: coarsest_collation(&collations)?,
+                integer_matches_real: choices
+                    .iter()
+                    .any(|(_, integer_matches_real)| *integer_matches_real),
             })
         })
         .collect()
@@ -2692,7 +2675,7 @@ mod tests {
             ),
             (
                 "SELECT r, a FROM (SELECT DISTINCT r, 1 AS a FROM t)",
-                vec![chosen(RTrim, false), None],
+                vec![chosen(RTrim, false), chosen(Binary, false)],
             ),
             (
                 "WITH c AS (SELECT b FROM t GROUP BY b) SELECT a, c.b FROM c JOIN t USING (b)",
@@ -2710,6 +2693,63 @@ mod tests {
         ] {
             assert_eq!(chosen_value_columns(&sqlite_conn, sql), expected, "{sql}");
         }
+    }
+
+    /// DISTINCT and GROUP BY in one arm of a compound compare the arm's own
+    /// values, with the collation of the arm's own expressions, not with the
+    /// collation of the compound. Here the compound column has NOCASE from
+    /// n, but GROUP BY n COLLATE BINARY keeps 'a' and 'A' apart, so Turso
+    /// must return both.
+    #[test]
+    fn distinct_and_group_by_in_a_compound_arm_use_the_arms_collation() {
+        let (_, sqlite_conn) = engine_pair("oracle-compound-arm-collation.db");
+        sqlite_conn
+            .execute_batch(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, n TEXT COLLATE NOCASE, plain TEXT);\
+                 INSERT INTO t VALUES (1, 'a', 'a'), (2, 'A', 'A');",
+            )
+            .unwrap();
+        use ChosenValueCollation::{Binary, NoCase};
+        let grouped = "SELECT n FROM t GROUP BY n COLLATE BINARY UNION ALL SELECT 'z'";
+        for (sql, expected) in [
+            (grouped, vec![chosen(Binary, false)]),
+            (
+                "SELECT plain FROM t UNION ALL SELECT DISTINCT n FROM t",
+                vec![chosen(NoCase, false)],
+            ),
+            (
+                "SELECT DISTINCT n FROM t UNION ALL SELECT plain FROM t",
+                vec![chosen(NoCase, false)],
+            ),
+        ] {
+            assert_eq!(chosen_value_columns(&sqlite_conn, sql), expected, "{sql}");
+        }
+        let rows = |values: [&str; 3]| {
+            QueryResult::Rows(
+                ResultSet::new(
+                    1,
+                    values
+                        .into_iter()
+                        .map(|value| Row(vec![QueryValue::Text(value.to_string())]))
+                        .collect(),
+                )
+                .unwrap(),
+            )
+        };
+        assert_eq!(
+            DifferentialOracle::execute_sqlite(&sqlite_conn, grouped),
+            rows(["A", "a", "z"])
+        );
+        assert!(
+            DifferentialOracle
+                .check_with_chosen_values(
+                    &select_stmt(grouped),
+                    &rows(["A", "A", "z"]),
+                    &rows(["A", "a", "z"]),
+                    &chosen_value_columns(&sqlite_conn, grouped),
+                )
+                .is_fail()
+        );
     }
 
     /// SQLite looks a GROUP BY name up in the FROM items before the result
