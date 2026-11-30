@@ -19,6 +19,7 @@ use turso_core::ast::{Cmd, Expr, Literal, OneSelect, ResultColumn, Select, Stmt}
 use turso_core::{Numeric, Value};
 
 use crate::generate::GeneratedStatement;
+use crate::schema::SchemaIntrospector;
 
 /// Result of an oracle check.
 #[derive(Debug, Clone)]
@@ -522,6 +523,7 @@ pub fn check_differential(
         _ => {}
     }
 
+    let transaction_was_open = !turso_conn.get_auto_commit();
     let turso_result = DifferentialOracle::execute_turso(turso_conn, &stmt.sql);
     let sqlite_result = DifferentialOracle::execute_sqlite(sqlite_conn, &stmt.sql);
 
@@ -529,6 +531,18 @@ pub fn check_differential(
     let direct_result = oracle.check(stmt, &turso_result, &sqlite_result);
     if !direct_result.is_pass() {
         return direct_result;
+    }
+
+    // A conflict resolved with ROLLBACK, an error that ends the transaction, or
+    // a COMMIT that fails all change whether a transaction is open. The table
+    // contents can match while the transaction state differs, and every later
+    // statement then runs under different rules on the two engines.
+    let turso_autocommit = turso_conn.get_auto_commit();
+    let sqlite_autocommit = sqlite_conn.is_autocommit();
+    if turso_autocommit != sqlite_autocommit {
+        return OracleResult::Fail(format!(
+            "Transaction state differs after the statement:\n  SQL: {stmt}\n  Turso autocommit: {turso_autocommit}\n  SQLite autocommit: {sqlite_autocommit}"
+        ));
     }
 
     if reexecution_check && !stmt.mutates_data && !stmt.is_ddl && !stmt.has_unordered_limit {
@@ -555,6 +569,27 @@ pub fn check_differential(
 
     if !stmt.mutates_data {
         return direct_result;
+    }
+
+    // A rollback inside a transaction can undo CREATE TABLE and DROP TABLE.
+    // That is a generated ROLLBACK or ROLLBACK TO (marked as DDL), or a DML
+    // statement whose conflict resolution ROLLBACK ended the transaction.
+    // Then the tables to compare are those of the current schema, not those
+    // of the schema the statement was generated for.
+    let schema_may_have_changed =
+        transaction_was_open && (stmt.is_ddl || turso_conn.get_auto_commit());
+    if schema_may_have_changed {
+        return match SchemaIntrospector::from_turso_with_attached(turso_conn) {
+            Ok(current_schema) => DifferentialOracle::verify_table_snapshots(
+                turso_conn,
+                sqlite_conn,
+                &current_schema,
+                stmt,
+            ),
+            Err(error) => OracleResult::Fail(format!(
+                "Reading the Turso schema after a rollback failed:\n  SQL: {stmt}\n  Error: {error:#}"
+            )),
+        };
     }
 
     DifferentialOracle::verify_table_snapshots(turso_conn, sqlite_conn, schema, stmt)

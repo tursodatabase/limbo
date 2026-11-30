@@ -383,7 +383,10 @@ pub struct StmtWeights {
     // Transactions
     pub begin: u32,
     pub commit: u32,
+    /// Covers both ROLLBACK and ROLLBACK TO.
     pub rollback: u32,
+    pub savepoint: u32,
+    pub release: u32,
 
     // Stubs (not yet implemented, weight 0)
     pub create_view: u32,
@@ -391,8 +394,6 @@ pub struct StmtWeights {
     pub vacuum: u32,
     pub reindex: u32,
     pub analyze: u32,
-    pub savepoint: u32,
-    pub release: u32,
 }
 
 impl Default for StmtWeights {
@@ -412,18 +413,20 @@ impl Default for StmtWeights {
             pragma_foreign_key_list: 1,
             create_trigger: 1,
             drop_trigger: 1,
-            // Transactions (disabled by default)
-            begin: 0,
-            commit: 0,
-            rollback: 0,
+            // Transactions. The generator emits only the ones that are valid
+            // in the current transaction state, so these weights apply among
+            // the valid ones.
+            begin: 2,
+            commit: 1,
+            rollback: 1,
+            savepoint: 1,
+            release: 1,
             // Stubs (not yet implemented)
             create_view: 0,
             drop_view: 0,
             vacuum: 0,
             reindex: 0,
             analyze: 0,
-            savepoint: 0,
-            release: 0,
         }
     }
 }

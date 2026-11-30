@@ -56,7 +56,7 @@ pub use capabilities::{
     CanAggregate, CanCte, CanDelete, CanInsert, CanSelect, CanSubquery, CanUpdate, CanWindowFn,
     Capabilities, DmlOnly, Full, NoSubquery, SelectOnly,
 };
-pub use context::Context;
+pub use context::{Context, TransactionState};
 pub use error::{GenError, GenErrorKind};
 pub use functions::{FunctionCategory, FunctionDef, SCALAR_FUNCTIONS};
 pub use policy::{
