@@ -1858,6 +1858,7 @@ pub fn translate_alter_table(
                                 namespace,
                                 name: view_name.to_string(),
                                 sql: rewritten.sql,
+                                columns: rewritten.columns,
                             });
                         }
                     }
@@ -1884,6 +1885,7 @@ pub fn translate_alter_table(
                                         namespace: NamespaceRef::root_of(crate::TEMP_DB_ID),
                                         name: view_name.to_string(),
                                         sql: rewritten.sql,
+                                        columns: rewritten.columns,
                                     });
                                 }
                             }
@@ -1936,6 +1938,9 @@ pub fn translate_alter_table(
                     old_name: old_column_name,
                     written_old_name: from,
                     definition: &definition,
+                    altered_table: altered_table
+                        .as_ref()
+                        .expect("a column that gets a new definition has an altered table"),
                 })
             };
             resolver

@@ -352,6 +352,7 @@ pub fn translate_create_index(
             table: &tbl_name,
             written_table: &original_tbl_name,
             statement: &written_stmt,
+            index: &idx,
             root_reg: root_page_reg,
         }),
     )?;

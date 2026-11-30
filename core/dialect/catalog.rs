@@ -5,7 +5,7 @@
 use crate::ast::{self, Grantee, Privilege, RoleSpec};
 use crate::{
     namespace::{NamespaceId, NamespaceRef},
-    schema::{load::LoadStep, BTreeTable, Index, Schema},
+    schema::{load::LoadStep, BTreeTable, Column, Index, Schema},
     translate::{
         emitter::Resolver,
         schema::{
@@ -250,6 +250,9 @@ pub struct CreateIndex<'a> {
     pub table: &'a str,
     pub written_table: &'a ast::Name,
     pub statement: &'a ast::Stmt,
+    /// The index as the schema will hold it after loading it, with no root
+    /// page yet.
+    pub index: &'a Index,
     pub root_reg: usize,
 }
 
@@ -383,12 +386,14 @@ pub struct RewrittenTrigger {
     pub sql: String,
 }
 
-/// A view whose text names a renamed column, with its new text.
+/// A view whose text names a renamed column, or whose columns get the new
+/// name, with its new text and its new columns.
 #[derive(Debug, Clone)]
 pub struct RewrittenView {
     pub namespace: NamespaceRef,
     pub name: String,
     pub sql: String,
+    pub columns: crate::alloc::Vec<Column>,
 }
 
 /// A column that gets a new definition, and with it possibly a new name.
@@ -400,6 +405,8 @@ pub struct AlterColumn<'a> {
     pub old_name: &'a str,
     pub written_old_name: &'a str,
     pub definition: &'a ast::ColumnDefinition,
+    /// The table with the new definition of the column.
+    pub altered_table: &'a BTreeTable,
 }
 
 /// A table that gets a new last column. `table` is the table with it.
