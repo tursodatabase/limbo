@@ -100,8 +100,9 @@ impl Registers {
         column: usize,
         dest: usize,
     ) -> crate::Result<bool> {
+        let nan_policy = self.nan_policy;
         Ok(ValueIterator::new(payload)?
-            .nth_into_register(column, &mut self.write(dest))
+            .nth_into_register(column, &mut self.values[dest], nan_policy)
             .transpose()?
             .is_some())
     }
@@ -114,7 +115,12 @@ impl Registers {
         column: usize,
         dests: std::ops::Range<usize>,
     ) -> crate::Result<usize> {
-        ValueIterator::new(payload)?.decode_into_registers_after(column, &mut self.write(dests))
+        let nan_policy = self.nan_policy;
+        ValueIterator::new(payload)?.decode_into_registers_after(
+            column,
+            &mut self.values[dests],
+            nan_policy,
+        )
     }
 
     /// Decode a value whose serial type was read separately from its data.
@@ -125,7 +131,8 @@ impl Registers {
         data: &mut &[u8],
         dest: usize,
     ) -> crate::Result<()> {
-        decode_serial_type_into_register(serial_type, data, &mut self.write(dest))
+        let nan_policy = self.nan_policy;
+        decode_serial_type_into_register(serial_type, data, &mut self.values[dest], nan_policy)
     }
 
     /// Decode a record held in a register into a distinct range of registers.
@@ -143,10 +150,8 @@ impl Registers {
         let Register::Record(record) = source else {
             crate::bail_parse_error!("non-register register in pseudo-record ({source:?})");
         };
-        let result = ValueIterator::new(record.get_payload())
-            .and_then(|mut values| values.decode_into_registers_after(column, dests));
-        dests.normalize(nan_policy);
-        result
+        ValueIterator::new(record.get_payload())?
+            .decode_into_registers_after(column, dests, nan_policy)
     }
 
     /// Decode a field from a blob register, or write NULL for a missing field.
@@ -162,25 +167,24 @@ impl Registers {
         let nan_policy = self.nan_policy;
         let (source, dests) = self.read_and_write(source, dest..dest + 1);
         let dest = &mut dests[0];
-        let result = match source.get_value() {
-            Value::Blob(blob) => ValueIterator::new(&blob[offset..])
-                .map(|mut values| values.nth_into_register(column, dest)),
-            _ => Ok(None),
+        let decoded = match source.get_value() {
+            Value::Blob(blob) => {
+                ValueIterator::new(&blob[offset..])?.nth_into_register(column, dest, nan_policy)
+            }
+            _ => None,
         };
-        let result = match result {
-            Ok(Some(result)) => result,
-            Ok(None) => {
+        match decoded {
+            Some(result) => result,
+            None => {
                 dest.set_null();
                 Ok(())
             }
-            Err(error) => Err(error),
-        };
-        dest.normalize(nan_policy);
-        result
+        }
     }
 
-    // Only the decoders above can borrow unguarded outputs. Each applies this
-    // register file's rule to them, including when decoding stops with an error.
+    // Only the decoders above can borrow unguarded outputs. Each gives this
+    // register file's rule to the record decoder, which applies it to each
+    // REAL as it writes it. A value written before an error follows the rule.
     #[inline(always)]
     fn read_and_write(
         &mut self,
