@@ -4881,11 +4881,11 @@ impl NonFromClauseSubquery {
         }
     }
 
-    pub fn set_subroutine(&mut self, new_subroutine: Option<Subroutine>) {
+    pub fn set_subroutine(&mut self, new_subroutine: Subroutine) {
         let SubqueryState::Evaluated { subroutine, .. } = &mut self.state else {
             panic!("subquery must be emitted before its subroutine is recorded");
         };
-        *subroutine = new_subroutine;
+        *subroutine = Some(new_subroutine);
     }
 }
 

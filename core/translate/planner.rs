@@ -26,8 +26,8 @@ use crate::translate::{
     emitter::Resolver,
     expr::{
         expr_contains_function_that_changes_within_statement,
-        expr_contains_nondeterministic_scalar_function, expr_vector_size, BindingBehavior,
-        WalkControl,
+        expr_contains_nondeterministic_scalar_function, expr_references_any_subquery,
+        expr_vector_size, BindingBehavior, WalkControl,
     },
     plan::{NonFromClauseSubquery, SubqueryState},
     subquery::outer_query_refs_for_correlated_subquery,
@@ -3287,9 +3287,13 @@ pub fn determine_where_to_eval_term(
     // SQLite we run it once per row of the outermost loop instead of once before the loops.
     // A call with the wrong number of arguments fails to resolve here. Callers drop a term whose
     // placement fails, so leave that error to the normal translation of the term instead.
-    let changes_per_call =
-        expr_contains_function_that_changes_within_statement(&term.expr, resolver).unwrap_or(false);
-    if changes_per_call && !join_order.is_empty() {
+    // A term that reads a subquery is not constant in SQLite either, so it is checked in a loop,
+    // in WHERE order with the other terms of that loop. The subquery then runs when the term is
+    // first checked, and does not run when the loops have no rows.
+    let not_constant = expr_contains_function_that_changes_within_statement(&term.expr, resolver)
+        .unwrap_or(false)
+        || expr_references_any_subquery(&term.expr);
+    if not_constant && !join_order.is_empty() {
         eval_at = eval_at.max(EvalAt::Loop(0));
     }
     // Like SQLite, an inner join's ON term is placed like a WHERE term unless the
@@ -3333,7 +3337,7 @@ pub fn determine_where_to_eval_term(
             {
                 continue;
             }
-            let reads_left_table = changes_per_call
+            let reads_left_table = not_constant
                 || referenced_tables
                     .iter()
                     .any(|table_index| table_index < right_table_index);

@@ -390,6 +390,7 @@ fn translate_subquery_result_expr(
     };
     match query_type {
         SubqueryType::Exists { result_reg } => {
+            emit_run_once_subquery_call(program, SubqueryOutput::Register(*result_reg));
             program.emit_insn(Insn::Copy {
                 src_reg: *result_reg,
                 dst_reg: target_register,
@@ -401,6 +402,7 @@ fn translate_subquery_result_expr(
             cursor_id,
             affinity_str,
         } => {
+            emit_run_once_subquery_call(program, SubqueryOutput::Cursor(*cursor_id));
             // jump here when we can definitely skip the row (result = 0/false)
             let label_skip_row = program.allocate_label();
             // jump here when we can definitely include the row (result = 1/true)
@@ -626,6 +628,7 @@ fn translate_subquery_result_expr(
             if *num_regs != 1 {
                 crate::bail_parse_error!("sub-select returns {num_regs} columns - expected 1");
             }
+            emit_run_once_subquery_call(program, SubqueryOutput::Register(*result_reg_start));
             if let Some(row_count_reg) = *row_count_reg {
                 program.emit_insn(Insn::HaltIfNull {
                     constraint_info: None,

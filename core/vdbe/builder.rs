@@ -364,6 +364,12 @@ pub struct ProgramBuilder {
     /// Maps table internal_id to result_columns_start_reg for FROM clause subqueries.
     /// Used when nested subqueries need to reference columns from outer query subqueries.
     subquery_result_regs: HashMap<TableInternalId, usize>,
+    /// Maps the result of each uncorrelated subquery (a register of a scalar or
+    /// EXISTS subquery, or the cursor of an IN subquery) to the subroutine that
+    /// runs the subquery. Code that reads the result calls the subroutine first.
+    /// The subroutine runs the subquery only on its first call, so the subquery
+    /// runs only if its result is read.
+    run_once_subqueries: HashMap<SubqueryOutput, Subroutine>,
     /// The mode in which the query is being executed.
     mode: BuilderQueryMode,
     pub flags: ProgramBuilderFlags,
@@ -651,6 +657,15 @@ pub struct MaterializedCteInfo {
     /// that never runs. A CTE that reads an outer row is never shared, so each of
     /// its references fills its own table.
     pub fill_subroutine: Subroutine,
+}
+
+/// Where a subquery that is not in the FROM clause writes its result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SubqueryOutput {
+    /// A result register of a scalar or EXISTS subquery.
+    Register(usize),
+    /// The ephemeral cursor that holds the rows of an IN subquery.
+    Cursor(CursorID),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -947,6 +962,7 @@ impl ProgramBuilder {
             hash_build_signatures: HashMap::default(),
             hash_tables_to_keep_open: BitSet::default(),
             subquery_result_regs: HashMap::default(),
+            run_once_subqueries: HashMap::default(),
             next_cte_id: 0,
             materialized_ctes: HashMap::default(),
             ctes_being_defined: Vec::new(),
@@ -1151,6 +1167,24 @@ impl ProgramBuilder {
     /// Returns None if the subquery hasn't been emitted yet.
     pub fn get_subquery_result_reg(&self, internal_id: TableInternalId) -> Option<usize> {
         self.subquery_result_regs.get(&internal_id).copied()
+    }
+
+    /// Records that the subroutine `subroutine` writes `outputs`, the result of
+    /// an uncorrelated subquery, the first time it is called.
+    pub fn set_run_once_subquery(
+        &mut self,
+        outputs: impl IntoIterator<Item = SubqueryOutput>,
+        subroutine: Subroutine,
+    ) {
+        for output in outputs {
+            self.run_once_subqueries.insert(output, subroutine);
+        }
+    }
+
+    /// Returns the subroutine that writes `output`, if an uncorrelated subquery
+    /// writes it in a subroutine.
+    pub fn run_once_subquery(&self, output: SubqueryOutput) -> Option<Subroutine> {
+        self.run_once_subqueries.get(&output).copied()
     }
 
     /// Mark that this statement may modify/insert multiple rows (mirrors SQLite's sqlite3MultiWrite).

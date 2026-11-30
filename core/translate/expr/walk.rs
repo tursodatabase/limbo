@@ -256,6 +256,9 @@ pub(crate) fn expression_can_fail_on_input(expr: &ast::Expr, env: &TypeEnv) -> b
                 | ast::Expr::FunctionCallStar { .. }
                 | ast::Expr::Like { .. }
                 | ast::Expr::Raise(_, _)
+                // A subquery runs where its result is read, so an error in it
+                // is raised there.
+                | ast::Expr::SubqueryResult { .. }
                 | ast::Expr::Binary(
                     _,
                     ast::Operator::ArrowRight

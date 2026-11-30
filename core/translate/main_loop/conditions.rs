@@ -1,7 +1,14 @@
 use super::*;
 use crate::translate::{plan::IndexMethodQuery, subquery::emit_non_from_clause_subquery};
 
-fn condition_references_subquery(expr: &Expr, subqueries: &[NonFromClauseSubquery]) -> bool {
+/// Returns true if `expr` reads the result of a correlated subquery. Like SQLite,
+/// only such a term is checked after the other terms of its loop, because the
+/// correlated subquery runs between them. An uncorrelated subquery runs when its
+/// term is checked, so its term keeps its place in WHERE order.
+fn condition_references_correlated_subquery(
+    expr: &Expr,
+    subqueries: &[NonFromClauseSubquery],
+) -> bool {
     if subqueries.is_empty() {
         return false;
     }
@@ -11,7 +18,10 @@ fn condition_references_subquery(expr: &Expr, subqueries: &[NonFromClauseSubquer
     let mut found = false;
     let _ = walk_expr(expr, &mut |e: &Expr| -> Result<WalkControl> {
         if let Expr::SubqueryResult { subquery_id, .. } = e {
-            if subqueries.iter().any(|s| s.internal_id == *subquery_id) {
+            if subqueries
+                .iter()
+                .any(|s| s.correlated && s.internal_id == *subquery_id)
+            {
                 found = true;
                 return Ok(WalkControl::SkipChildren);
             }
@@ -131,10 +141,10 @@ fn emit_conditions(
         // times, so that each call finds the loop only of its own terms.
         .filter(|cond| match subquery_ref_filter {
             SubqueryRefFilter::WithoutSubqueryRefs => {
-                !condition_references_subquery(&cond.expr, subqueries)
+                !condition_references_correlated_subquery(&cond.expr, subqueries)
             }
             SubqueryRefFilter::WithSubqueryRefs => {
-                condition_references_subquery(&cond.expr, subqueries)
+                condition_references_correlated_subquery(&cond.expr, subqueries)
             }
         })
         .filter(|cond| {
@@ -346,7 +356,7 @@ impl<'a, 'ctx> LoopConditionEmitter<'a, 'ctx> {
         }
     }
 
-    /// Emit predicates that do not depend on subquery result registers.
+    /// Emit predicates that do not read the results of correlated subqueries.
     fn emit_early_conditions(&mut self) -> Result<()> {
         emit_conditions(
             self.program,

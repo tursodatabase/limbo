@@ -49,7 +49,9 @@ use crate::{
     types::Value,
     util::parse_signed_number,
     vdbe::{
-        builder::{CursorKey, CursorType, MaterializedCteInfo, ProgramBuilder, Subroutine},
+        builder::{
+            CursorKey, CursorType, MaterializedCteInfo, ProgramBuilder, SubqueryOutput, Subroutine,
+        },
         insn::Insn,
         CursorID,
     },
@@ -2538,15 +2540,17 @@ fn emit_compound_subquery(
 /// - a range of registers for RowValue subqueries,
 /// - an ephemeral index for IN subqueries.
 ///
-/// A correlated subquery is emitted as a subroutine, which is returned so
-/// that a `Gosub` can run the subquery again.
+/// The subquery is emitted as a subroutine, which is returned. A correlated
+/// subquery runs where it is emitted, and a `Gosub` can run it again. An
+/// uncorrelated subquery runs on the first call of its subroutine, which the
+/// code that reads its result makes (see [emit_run_once_subquery_call]).
 pub fn emit_non_from_clause_subquery(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     plan: Plan,
     query_type: &SubqueryType,
     is_correlated: bool,
-) -> Result<Option<Subroutine>> {
+) -> Result<Subroutine> {
     program.nested(|program| {
         let subquery_id = program.next_subquery_eqp_id();
         match query_type {
@@ -2576,14 +2580,37 @@ pub fn emit_non_from_clause_subquery(
             }
         }
 
-        let label_skip_after_first_run = if !is_correlated {
-            let label = program.allocate_label();
-            program.emit_insn(Insn::Once {
-                target_pc_when_reentered: label,
+        let subroutine = Subroutine {
+            label: program.allocate_label(),
+            return_reg: program.alloc_register(),
+        };
+        // Like SQLite, an uncorrelated subquery runs the first time its result
+        // is read, not where it is emitted. The code that reads the result calls
+        // the subroutine, which runs the subquery only on its first call, so the
+        // subquery never runs, and cannot raise an error, when nothing reads its
+        // result: for example when the outer query has no rows or a CASE branch
+        // is not taken. A correlated subquery runs here, and again on each call.
+        // For an uncorrelated subquery: the label after the subroutine, which
+        // the code where the subquery is emitted jumps to, and the label that
+        // a call after the first one jumps to.
+        let run_once_labels = if is_correlated {
+            program.emit_insn(Insn::BeginSubrtn {
+                dest: subroutine.return_reg,
+                dest_end: None,
             });
-            Some(label)
-        } else {
+            program.preassign_label_to_next_insn(subroutine.label);
             None
+        } else {
+            let label_after_subroutine = program.allocate_label();
+            let label_skip_after_first_run = program.allocate_label();
+            program.emit_insn(Insn::Goto {
+                target_pc: label_after_subroutine,
+            });
+            program.preassign_label_to_next_insn(subroutine.label);
+            program.emit_insn(Insn::Once {
+                target_pc_when_reentered: label_skip_after_first_run,
+            });
+            Some((label_after_subroutine, label_skip_after_first_run))
         };
 
         // Helper closure to emit a select plan (simple or compound). The
@@ -2605,32 +2632,20 @@ pub fn emit_non_from_clause_subquery(
             }
         };
 
-        let subroutine = if is_correlated || !matches!(query_type, SubqueryType::In { .. }) {
-            let subroutine = Subroutine {
-                label: program.allocate_label(),
-                return_reg: program.alloc_register(),
-            };
-            program.emit_insn(Insn::BeginSubrtn {
-                dest: subroutine.return_reg,
-                dest_end: None,
-            });
-            program.preassign_label_to_next_insn(subroutine.label);
-            Some(subroutine)
-        } else {
-            None
-        };
-        match query_type {
+        let outputs: Vec<SubqueryOutput> = match query_type {
             SubqueryType::Exists { result_reg, .. } => {
                 program.emit_insn(Insn::Integer {
                     value: 0,
                     dest: *result_reg,
                 });
+                vec![SubqueryOutput::Register(*result_reg)]
             }
             SubqueryType::In { cursor_id, .. } => {
                 program.emit_insn(Insn::OpenEphemeral {
                     cursor_id: *cursor_id,
                     is_table: false,
                 });
+                vec![SubqueryOutput::Cursor(*cursor_id)]
             }
             SubqueryType::RowValue {
                 result_reg_start,
@@ -2649,24 +2664,40 @@ pub fn emit_non_from_clause_subquery(
                         dest: row_count_reg,
                     });
                 }
+                (*result_reg_start..*result_reg_start + *num_regs)
+                    .map(SubqueryOutput::Register)
+                    .collect()
             }
-        }
+        };
         emit_plan(program)?;
-        if let Some(subroutine) = subroutine {
-            program.emit_insn(Insn::Return {
-                return_reg: subroutine.return_reg,
-                can_fallthrough: true,
-            });
-        }
         // Pop the parent explain for LIST/SCALAR SUBQUERY annotations.
         if !matches!(query_type, SubqueryType::Exists { .. }) {
             program.pop_current_parent_explain();
         }
-        if let Some(label) = label_skip_after_first_run {
-            program.preassign_label_to_next_insn(label);
+        if let Some((_, label_skip_after_first_run)) = run_once_labels {
+            program.preassign_label_to_next_insn(label_skip_after_first_run);
+        }
+        program.emit_insn(Insn::Return {
+            return_reg: subroutine.return_reg,
+            can_fallthrough: is_correlated,
+        });
+        if let Some((label_after_subroutine, _)) = run_once_labels {
+            program.preassign_label_to_next_insn(label_after_subroutine);
+            program.set_run_once_subquery(outputs, subroutine);
         }
         Ok(subroutine)
     })
+}
+
+/// Calls the subroutine of the uncorrelated subquery that writes `output`, if
+/// there is one, so that the subquery has run before `output` is read.
+pub fn emit_run_once_subquery_call(program: &mut ProgramBuilder, output: SubqueryOutput) {
+    if let Some(subroutine) = program.run_once_subquery(output) {
+        program.emit_insn(Insn::Gosub {
+            target_pc: subroutine.label,
+            return_reg: subroutine.return_reg,
+        });
+    }
 }
 
 pub fn emit_non_from_clause_subqueries_for_phase(

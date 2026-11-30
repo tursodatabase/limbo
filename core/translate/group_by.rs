@@ -465,14 +465,21 @@ fn collect_result_columns<'a>(
     plan: &SelectPlan,
     result_columns: &mut Vec<&'a ast::Expr>,
 ) -> Result<()> {
-    fn is_deferred_grouped_output_subquery(
+    /// Returns true if the output of a group can compute the subquery's value,
+    /// so the row does not save it: the subquery is deferred to the grouped
+    /// output, or it is uncorrelated and gives the same value for every row.
+    /// Like SQLite, an uncorrelated subquery then runs only if a group is output.
+    fn output_computes_subquery(
         plan: &SelectPlan,
         subquery_id: crate::ast::TableInternalId,
     ) -> bool {
         plan.non_from_clause_subqueries
             .iter()
             .find(|subquery| subquery.internal_id == subquery_id)
-            .is_some_and(|subquery| matches!(subquery.eval_phase, SubqueryEvalPhase::GroupedOutput))
+            .is_some_and(|subquery| {
+                !subquery.correlated
+                    || matches!(subquery.eval_phase, SubqueryEvalPhase::GroupedOutput)
+            })
     }
 
     walk_expr(root_expr, &mut |expr: &ast::Expr| -> Result<WalkControl> {
@@ -505,9 +512,8 @@ fn collect_result_columns<'a>(
             ast::Expr::SubqueryResult {
                 subquery_id, lhs, ..
             } => {
-                // The subquery's value does not exist yet when the row is saved,
-                // but the left side of an IN still needs its columns saved.
-                if is_deferred_grouped_output_subquery(plan, *subquery_id) {
+                // The left side of an IN still needs its columns saved.
+                if output_computes_subquery(plan, *subquery_id) {
                     return Ok(WalkControl::Continue);
                 }
                 if let Some(ref lhs) = lhs {
