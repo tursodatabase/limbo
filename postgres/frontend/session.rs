@@ -570,8 +570,10 @@ fn translate_statement<'a>(
         }
         None => (Cow::Borrowed(sql), parse_result),
     };
-    let (sql, parse_result) = name_foreign_key_tables(&pg_conn.conn, sql, parse_result)?;
     let (sql, parse_result) = resolve_reg_constants(&pg_conn.conn, sql, parse_result)?;
+    // Keep this rewrite last: it writes engine names into the statement, and
+    // only its own parse keeps a long engine name whole.
+    let (sql, parse_result) = name_foreign_key_tables(&pg_conn.conn, sql, parse_result)?;
     let existing_generated = turso_pg_parser::alter_table_add_column_table(&parse_result)
         .and_then(|(schema, table)| {
             relation_lookup_namespaces(&pg_conn.conn, schema.as_deref())
@@ -1662,7 +1664,9 @@ fn name_foreign_key_tables<'a>(
         sql = turso_pg_parser::name_at(&sql, table.location, &namespace.mangle_name(&table.name))
             .map_err(sql_parse_error)?;
     }
-    let parse_result = turso_pg_parser::parse(&sql).map_err(sql_parse_error)?;
+    // An engine name can be longer than PostgreSQL's identifier limit, where
+    // `parse` cuts a name.
+    let parse_result = turso_pg_parser::parse_stored_table(&sql).map_err(sql_parse_error)?;
     Ok((Cow::Owned(sql), parse_result))
 }
 
