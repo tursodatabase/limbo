@@ -12,12 +12,15 @@ use std::{
 
 use anyhow::Result;
 use query_result_oracle::{
-    ChosenValueCollation, diff_result_sets, diff_result_sets_with_chosen_values,
+    ChosenValue, ChosenValueCollation, diff_result_sets, diff_result_sets_with_chosen_values,
 };
 pub use query_result_oracle::{ResultSet, Row, Value as QueryValue};
 use sql_gen::Schema;
 use turso_core::SubqueryUnnestingMode;
-use turso_core::ast::{Cmd, Expr, Literal, OneSelect, ResultColumn, Select, Stmt};
+use turso_core::ast::{
+    Cmd, CompoundOperator, Expr, FromClause, Literal, OneSelect, ResultColumn, Select,
+    SelectDistinctness, SelectTable, Stmt, With,
+};
 use turso_core::{Numeric, Value};
 
 use crate::generate::GeneratedStatement;
@@ -109,14 +112,14 @@ impl Oracle for DifferentialOracle {
 
 impl DifferentialOracle {
     /// Like `Oracle::check`, but in each result column `i` with
-    /// `chosen[i] == Some(collation)` any two values equal under `collation`
-    /// match. See `chosen_value_collations`.
+    /// `chosen[i] == Some(chosen_value)` any two values equal under
+    /// `chosen_value` match. See `chosen_value_columns`.
     pub fn check_with_chosen_values(
         &self,
         stmt: &GeneratedStatement,
         turso_result: &QueryResult,
         sqlite_result: &QueryResult,
-        chosen: &[Option<ChosenValueCollation>],
+        chosen: &[Option<ChosenValue>],
     ) -> OracleResult {
         let has_unordered_limit = stmt.has_unordered_limit;
 
@@ -546,7 +549,7 @@ pub fn check_differential(
 
     let chosen = match (&turso_result, &sqlite_result) {
         (QueryResult::Rows(_), QueryResult::Rows(_)) => {
-            chosen_value_collations(sqlite_conn, &stmt.sql)
+            chosen_value_columns(sqlite_conn, &stmt.sql)
         }
         _ => Vec::new(),
     };
@@ -618,36 +621,325 @@ pub fn check_differential(
     DifferentialOracle::verify_table_snapshots(turso_conn, sqlite_conn, schema, stmt)
 }
 
-/// Per result column of the SELECT `sql`, the declared collation of the
-/// table column it reads, when the statement may show in that column one value
-/// chosen from several that compare equal; `None` when the value is exact.
+/// Per result column of the SELECT `sql`, how to compare the column when the
+/// statement shows in it one value chosen from several that compare equal;
+/// `None` when the value is exact.
 ///
-/// DISTINCT, GROUP BY and a compound SELECT keep one member of each class of
-/// equal values, and SQL leaves open which one: under RTRIM 'x' or 'x  ', and
-/// under any collation the integer 0 or the real 0.0. Two engines whose plans
-/// read the rows in different orders keep different members. SQLite, the
-/// reference engine, names the table column behind each result column. An
-/// expression has none, so it still compares exactly.
-pub fn chosen_value_collations(
+/// DISTINCT, GROUP BY and the compound operators UNION, INTERSECT and EXCEPT
+/// keep one member of each class of equal values, and SQL leaves open which
+/// one: under RTRIM 'x' or 'x  ', and in a column without type affinity the
+/// integer 2 or the real 2.0. Two engines whose plans read the rows in
+/// different orders keep different members. Such a construct chooses values
+/// in the result columns of the top-level SELECT, and in the columns that the
+/// top-level SELECT reads from a FROM subquery or CTE that has one. SQLite,
+/// the reference engine, names the table column behind each result column,
+/// with its declared type and collation. An expression has none, so it
+/// compares exactly.
+pub fn chosen_value_columns(
     sqlite_conn: &rusqlite::Connection,
     sql: &str,
-) -> Vec<Option<ChosenValueCollation>> {
-    let upper = sql.to_ascii_uppercase();
-    let may_choose = ["DISTINCT", "GROUP BY", "UNION", "INTERSECT", "EXCEPT"]
-        .iter()
-        .any(|keyword| upper.contains(keyword));
-    if !may_choose || parse_select(sql).is_none() {
+) -> Vec<Option<ChosenValue>> {
+    let Some(select) = parse_select(sql) else {
         return Vec::new();
-    }
+    };
+    chosen_columns(sqlite_conn, sql, &select, &mut Vec::new())
+        .into_iter()
+        .map(|column| column.map(|column| column.value))
+        .collect()
+}
+
+/// A result column whose value a query chose among several that compare
+/// equal, with the table column it reads.
+struct ChosenColumn {
+    table: String,
+    column: String,
+    value: ChosenValue,
+}
+
+/// Per result column of `select`, which SQLite prepares from `sql`: the
+/// column when `select` or a FROM subquery or CTE it reads chose its value,
+/// otherwise `None`. `open_ctes` names the CTEs whose definitions are being
+/// read, so that a recursive CTE is read once.
+fn chosen_columns(
+    sqlite_conn: &rusqlite::Connection,
+    sql: &str,
+    select: &Select,
+    open_ctes: &mut Vec<String>,
+) -> Vec<Option<ChosenColumn>> {
     let Ok(prepared) = sqlite_conn.prepare(sql) else {
         return Vec::new();
     };
-    (0..prepared.column_count())
+    let columns: Vec<_> = (0..prepared.column_count())
         .map(|column| {
-            let (_, _, _, _, collation, ..) = prepared.column_metadata(column).ok()??;
-            ChosenValueCollation::from_name(collation?.to_str().ok()?)
+            let (_, table, origin, declared_type, collation, not_null, primary_key, _) =
+                prepared.column_metadata(column).ok()??;
+            Some(OriginColumn {
+                table: table.to_str().ok()?.to_ascii_lowercase(),
+                column: origin.to_str().ok()?.to_ascii_lowercase(),
+                declared_type: declared_type
+                    .and_then(|declared_type| declared_type.to_str().ok())
+                    .unwrap_or("")
+                    .to_ascii_uppercase(),
+                collation: collation
+                    .and_then(|collation| collation.to_str().ok())?
+                    .to_string(),
+                unique: primary_key && (not_null || declared_type_is_integer(declared_type)),
+            })
+        })
+        .collect();
+
+    let mut chosen = vec![false; columns.len()];
+    let arms = std::iter::once(&select.body.select).chain(
+        select
+            .body
+            .compounds
+            .iter()
+            .map(|compound| &compound.select),
+    );
+    if select
+        .body
+        .compounds
+        .iter()
+        .any(|compound| compound.operator != CompoundOperator::UnionAll)
+    {
+        chosen.fill(true);
+    }
+    for arm in arms.clone() {
+        let OneSelect::Select {
+            distinctness,
+            columns: result_columns,
+            from,
+            group_by,
+            ..
+        } = arm
+        else {
+            continue;
+        };
+        if distinctness == &Some(SelectDistinctness::Distinct)
+            && !distinct_reads_a_unique_key(sqlite_conn, select, from.as_ref(), &columns)
+        {
+            chosen.fill(true);
+        }
+        if let Some(group_by) = group_by {
+            for (position, chosen) in chosen.iter_mut().enumerate() {
+                *chosen |= group_by
+                    .exprs
+                    .iter()
+                    .any(|term| groups_by_result_column(term, result_columns, position));
+            }
+        }
+    }
+
+    // A FROM subquery or CTE that chose a value passes it on in the result
+    // columns that read the same table column.
+    let mut fed = Vec::new();
+    for arm in arms {
+        if let OneSelect::Select {
+            from: Some(from), ..
+        } = arm
+        {
+            collect_chosen_from(sqlite_conn, select.with.as_ref(), from, open_ctes, &mut fed);
+        }
+    }
+
+    columns
+        .into_iter()
+        .zip(chosen)
+        .map(|(column, chosen)| {
+            let column = column?;
+            let chosen = chosen
+                || fed.iter().any(|fed: &ChosenColumn| {
+                    fed.table == column.table && fed.column == column.column
+                });
+            if !chosen {
+                return None;
+            }
+            Some(ChosenColumn {
+                value: ChosenValue {
+                    collation: ChosenValueCollation::from_name(&column.collation)?,
+                    integer_matches_real: declared_type_has_blob_affinity(&column.declared_type),
+                },
+                table: column.table,
+                column: column.column,
+            })
         })
         .collect()
+}
+
+/// The table column behind a result column, as SQLite reports it.
+struct OriginColumn {
+    /// Table name, in lowercase.
+    table: String,
+    /// Column name, in lowercase.
+    column: String,
+    /// Declared type, in uppercase; empty when the column has none.
+    declared_type: String,
+    collation: String,
+    /// Whether the column alone is a primary key that holds no NULL, so no
+    /// two rows of the table share its value.
+    unique: bool,
+}
+
+fn declared_type_is_integer(declared_type: Option<&std::ffi::CStr>) -> bool {
+    declared_type
+        .and_then(|declared_type| declared_type.to_str().ok())
+        .is_some_and(|declared_type| declared_type.eq_ignore_ascii_case("INTEGER"))
+}
+
+/// Whether a column with `declared_type` (in uppercase) has BLOB affinity,
+/// by the rules in <https://sqlite.org/datatype3.html#determination_of_column_affinity>.
+/// Only such a column stores the integer 2 and the real 2.0 as different
+/// values. INTEGER, REAL and NUMERIC affinity convert one into the other, and
+/// TEXT affinity stores both as text.
+fn declared_type_has_blob_affinity(declared_type: &str) -> bool {
+    let has = |part| declared_type.contains(part);
+    !has("INT")
+        && !has("CHAR")
+        && !has("CLOB")
+        && !has("TEXT")
+        && (declared_type.is_empty() || has("BLOB"))
+}
+
+/// Whether the DISTINCT of `select` keeps every row, because `select` reads
+/// one table without joins and a result column is a unique key of it. Then
+/// no two rows compare equal and DISTINCT chooses no value.
+fn distinct_reads_a_unique_key(
+    sqlite_conn: &rusqlite::Connection,
+    select: &Select,
+    from: Option<&FromClause>,
+    columns: &[Option<OriginColumn>],
+) -> bool {
+    let Some(from) = from else {
+        return false;
+    };
+    let SelectTable::Table(table, ..) = from.select.as_ref() else {
+        return false;
+    };
+    if !select.body.compounds.is_empty() || !from.joins.is_empty() {
+        return false;
+    }
+    let table = table.name.as_str().to_ascii_lowercase();
+    let reads_a_cte = select.with.as_ref().is_some_and(|with| {
+        with.ctes
+            .iter()
+            .any(|cte| cte.tbl_name.as_str().eq_ignore_ascii_case(&table))
+    });
+    if reads_a_cte {
+        return false;
+    }
+    let primary_key_columns = |table: &str| -> i64 {
+        sqlite_conn
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info(?1) WHERE pk > 0",
+                [table],
+                |row| row.get(0),
+            )
+            .unwrap_or(0)
+    };
+    columns
+        .iter()
+        .flatten()
+        .any(|column| column.unique && column.table == table && primary_key_columns(&table) == 1)
+}
+
+/// Whether GROUP BY `term` groups by the result column at `position` of
+/// `result_columns`: it names the column's position or alias, has the same
+/// text, or names the same column.
+fn groups_by_result_column(term: &Expr, result_columns: &[ResultColumn], position: usize) -> bool {
+    if result_columns
+        .iter()
+        .any(|column| !matches!(column, ResultColumn::Expr(..)))
+    {
+        return false;
+    }
+    let Some(ResultColumn::Expr(expr, alias)) = result_columns.get(position) else {
+        return false;
+    };
+    if let Expr::Literal(Literal::Numeric(number)) = term {
+        return number.parse::<usize>() == Ok(position + 1);
+    }
+    if let (Expr::Id(name), Some(alias)) = (term, alias) {
+        if name.as_str().eq_ignore_ascii_case(alias.name().as_str()) {
+            return true;
+        }
+    }
+    if term.to_string() == expr.to_string() {
+        return true;
+    }
+    match (column_name(term), column_name(expr)) {
+        (Some(term), Some(expr)) => term.eq_ignore_ascii_case(expr),
+        _ => false,
+    }
+}
+
+/// The column name of a column reference, without its table qualifier.
+fn column_name(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Id(name) | Expr::Qualified(_, name) | Expr::DoublyQualified(_, _, name) => {
+            Some(name.as_str())
+        }
+        _ => None,
+    }
+}
+
+/// Add to `chosen` the chosen columns of each FROM subquery in `from`, and of
+/// each CTE of `with` that `from` reads.
+fn collect_chosen_from(
+    sqlite_conn: &rusqlite::Connection,
+    with: Option<&With>,
+    from: &FromClause,
+    open_ctes: &mut Vec<String>,
+    chosen: &mut Vec<ChosenColumn>,
+) {
+    let tables = std::iter::once(from.select.as_ref())
+        .chain(from.joins.iter().map(|join| join.table.as_ref()));
+    for table in tables {
+        match table {
+            SelectTable::Select { select, .. } => {
+                let source = with_scope(select, with);
+                chosen.extend(
+                    chosen_columns(sqlite_conn, &source.to_string(), &source, open_ctes)
+                        .into_iter()
+                        .flatten(),
+                );
+            }
+            SelectTable::Sub(from, _) => {
+                collect_chosen_from(sqlite_conn, with, from, open_ctes, chosen);
+            }
+            SelectTable::Table(name, ..) => {
+                let name = name.name.as_str().to_ascii_lowercase();
+                let Some(cte) = with.and_then(|with| {
+                    with.ctes
+                        .iter()
+                        .find(|cte| cte.tbl_name.as_str().eq_ignore_ascii_case(&name))
+                }) else {
+                    continue;
+                };
+                if open_ctes.contains(&name) {
+                    continue;
+                }
+                open_ctes.push(name);
+                let source = with_scope(&cte.select, with);
+                chosen.extend(
+                    chosen_columns(sqlite_conn, &source.to_string(), &source, open_ctes)
+                        .into_iter()
+                        .flatten(),
+                );
+                open_ctes.pop();
+            }
+            SelectTable::TableCall(..) => {}
+        }
+    }
+}
+
+/// `select` with the CTEs of `with` in scope, so that SQLite can prepare it
+/// alone. A SELECT with its own WITH clause keeps it.
+fn with_scope(select: &Select, with: Option<&With>) -> Select {
+    let mut select = select.clone();
+    if select.with.is_none() {
+        select.with = with.cloned();
+    }
+    select
 }
 
 /// Substrings of SQL whose result can differ between two runs of the same
@@ -985,17 +1277,12 @@ mod tests {
         );
     }
 
-    /// DISTINCT keeps one member of each class of equal values and SQL leaves
-    /// open which one. Here Turso reads the rows through an ephemeral index
-    /// and SQLite in rowid order, so they keep different members of the RTRIM
-    /// class {'x', 'x  '} and of the BINARY class {2, 2.0}. That is not a
-    /// mismatch, but keeping one row too many still is.
-    #[test]
-    fn distinct_may_keep_any_member_of_a_class_of_equal_values() {
+    /// A Turso connection and a SQLite connection, each on an empty database.
+    fn engine_pair(name: &str) -> (Arc<turso_core::Connection>, rusqlite::Connection) {
         let io = Arc::new(MemorySimIO::new(123));
         let turso_db = Database::open_file_with_flags(
             io,
-            "oracle-chosen-values.db",
+            name,
             turso_core::OpenFlags::default(),
             turso_core::DatabaseOpts::new(),
             None,
@@ -1005,29 +1292,51 @@ mod tests {
         let turso_conn = turso_db
             .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
-        let sqlite_conn = rusqlite::Connection::open_in_memory().unwrap();
-        for sql in [
-            "CREATE TABLE p (id INTEGER PRIMARY KEY, rtrim_key TEXT COLLATE RTRIM, \
-             plain_key TEXT, mix_num BLOB)",
-            "CREATE TABLE q (id INTEGER PRIMARY KEY)",
-            "INSERT INTO p VALUES (1, 'x', 'a', 2), (2, 'x  ', 'A', 2.0)",
-            "INSERT INTO q VALUES (1)",
-        ] {
-            assert!(!DifferentialOracle::execute_turso(&turso_conn, sql).is_error());
-            assert!(!DifferentialOracle::execute_sqlite(&sqlite_conn, sql).is_error());
-        }
-        let select = |sql: &str| GeneratedStatement {
+        (turso_conn, rusqlite::Connection::open_in_memory().unwrap())
+    }
+
+    fn select_stmt(sql: &str) -> GeneratedStatement {
+        GeneratedStatement {
             sql: sql.to_string(),
             is_ddl: false,
             mutates_data: false,
             has_unordered_limit: false,
             unordered_limit_reason: None,
             check_unnesting_invariant: false,
-        };
+        }
+    }
+
+    fn chosen(collation: ChosenValueCollation, integer_matches_real: bool) -> Option<ChosenValue> {
+        Some(ChosenValue {
+            collation,
+            integer_matches_real,
+        })
+    }
+
+    /// DISTINCT keeps one member of each class of equal values and SQL leaves
+    /// open which one. Here Turso reads the rows through an ephemeral index
+    /// and SQLite in rowid order, so they keep different members of the RTRIM
+    /// class {'x', 'x  '} and, in a column without type affinity, of the
+    /// class {2, 2.0}. That is not a mismatch, but keeping one row too many
+    /// still is.
+    #[test]
+    fn distinct_may_keep_any_member_of_a_class_of_equal_values() {
+        let (turso_conn, sqlite_conn) = engine_pair("oracle-chosen-values.db");
+        for sql in [
+            "CREATE TABLE p (id INTEGER PRIMARY KEY, rtrim_key TEXT COLLATE RTRIM, \
+             plain_key TEXT, mix_num BLOB, real_num REAL)",
+            "CREATE TABLE q (id INTEGER PRIMARY KEY)",
+            "INSERT INTO p VALUES (1, 'x', 'a', 2, 1), (2, 'x  ', 'A', 2.0, 1)",
+            "INSERT INTO q VALUES (1)",
+        ] {
+            assert!(!DifferentialOracle::execute_turso(&turso_conn, sql).is_error());
+            assert!(!DifferentialOracle::execute_sqlite(&sqlite_conn, sql).is_error());
+        }
         let schema = SchemaBuilder::new().build();
 
-        let stmt =
-            select("SELECT DISTINCT p.rtrim_key, p.mix_num FROM q LEFT JOIN p ON 1 <= p.plain_key");
+        let stmt = select_stmt(
+            "SELECT DISTINCT p.rtrim_key, p.mix_num FROM q LEFT JOIN p ON 1 <= p.plain_key",
+        );
         let turso_rows = DifferentialOracle::execute_turso(&turso_conn, &stmt.sql);
         let sqlite_rows = DifferentialOracle::execute_sqlite(&sqlite_conn, &stmt.sql);
         assert!(
@@ -1040,24 +1349,26 @@ mod tests {
         let result = check_differential(&turso_conn, &sqlite_conn, &schema, &stmt, false);
         assert!(result.is_pass(), "{result:?}");
 
+        use ChosenValueCollation::{Binary, RTrim};
         assert_eq!(
-            chosen_value_collations(
+            chosen_value_columns(
                 &sqlite_conn,
-                "SELECT DISTINCT rtrim_key, plain_key, mix_num, rtrim_key || '' FROM p"
+                "SELECT DISTINCT rtrim_key, plain_key, mix_num, real_num, rtrim_key || '' FROM p"
             ),
             [
-                Some(ChosenValueCollation::RTrim),
-                Some(ChosenValueCollation::Binary),
-                Some(ChosenValueCollation::Binary),
+                chosen(RTrim, false),
+                chosen(Binary, false),
+                chosen(Binary, true),
+                chosen(Binary, false),
                 None,
             ]
         );
         assert_eq!(
-            chosen_value_collations(&sqlite_conn, "SELECT rtrim_key FROM p"),
-            []
+            chosen_value_columns(&sqlite_conn, "SELECT rtrim_key FROM p"),
+            [None]
         );
 
-        let rtrim = [Some(ChosenValueCollation::RTrim)];
+        let rtrim = [chosen(RTrim, false)];
         let rows = |values: &[&str]| {
             QueryResult::Rows(
                 ResultSet::new(
@@ -1070,12 +1381,130 @@ mod tests {
                 .unwrap(),
             )
         };
-        let stmt = select("SELECT DISTINCT rtrim_key FROM p");
+        let stmt = select_stmt("SELECT DISTINCT rtrim_key FROM p");
         assert!(
             DifferentialOracle
                 .check_with_chosen_values(&stmt, &rows(&["x", "x  "]), &rows(&["x"]), &rtrim)
                 .is_fail()
         );
+    }
+
+    /// Only the result columns that DISTINCT, GROUP BY or a deduplicating
+    /// compound operator chooses compare up to their collation, whatever
+    /// words the SQL text contains. The engines hold different rows that
+    /// compare equal, and no query here chooses between them.
+    #[test]
+    fn a_query_that_chooses_no_value_compares_exactly() {
+        let (turso_conn, sqlite_conn) = engine_pair("oracle-no-chosen-values.db");
+        let create = "CREATE TABLE t (id INTEGER PRIMARY KEY, a, \
+                      b TEXT COLLATE NOCASE, r TEXT COLLATE RTRIM)";
+        for (conn_sql, sqlite_sql) in [
+            (create, create),
+            (
+                "INSERT INTO t VALUES (1, 2, 'a', 'x')",
+                "INSERT INTO t VALUES (1, 2.0, 'A', 'x   ')",
+            ),
+        ] {
+            assert!(!DifferentialOracle::execute_turso(&turso_conn, conn_sql).is_error());
+            assert!(!DifferentialOracle::execute_sqlite(&sqlite_conn, sqlite_sql).is_error());
+        }
+        let schema = SchemaBuilder::new().build();
+        for sql in [
+            "SELECT a, b, r FROM t",
+            "SELECT a, b, r FROM t UNION ALL SELECT 9, 'z', 'z'",
+            "SELECT a, b, r FROM t WHERE id NOT IN (SELECT DISTINCT 5)",
+            "SELECT a, b, r FROM t WHERE a IN (SELECT DISTINCT a FROM t)",
+            "SELECT a, b, r FROM t WHERE 'group by' <> 'except'",
+            "SELECT DISTINCT id, a, b, r FROM t",
+            "SELECT id, a, b, r FROM t GROUP BY id",
+        ] {
+            let result =
+                check_differential(&turso_conn, &sqlite_conn, &schema, &select_stmt(sql), false);
+            assert!(result.is_fail(), "{sql}: {result:?}");
+        }
+    }
+
+    /// The constructs that choose a value relax only the columns they choose,
+    /// also when they sit in a FROM subquery or a CTE that the top-level
+    /// SELECT reads, or in one arm of a UNION ALL.
+    #[test]
+    fn chosen_columns_follow_the_construct_that_chooses_them() {
+        let (_, sqlite_conn) = engine_pair("oracle-chosen-columns.db");
+        sqlite_conn
+            .execute_batch(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, a, \
+                 b TEXT COLLATE NOCASE, r TEXT COLLATE RTRIM);\
+                 CREATE TABLE u (id INTEGER PRIMARY KEY, b TEXT COLLATE NOCASE);",
+            )
+            .unwrap();
+        use ChosenValueCollation::{Binary, NoCase, RTrim};
+        for (sql, expected) in [
+            (
+                "SELECT a, b, r FROM t GROUP BY b",
+                vec![None, chosen(NoCase, false), None],
+            ),
+            (
+                "SELECT t.b, r FROM t GROUP BY 2",
+                vec![None, chosen(RTrim, false)],
+            ),
+            (
+                "SELECT r AS key, a FROM t GROUP BY key",
+                vec![chosen(RTrim, false), None],
+            ),
+            (
+                "SELECT a, b FROM t EXCEPT SELECT a, b FROM t WHERE id = 1",
+                vec![chosen(Binary, true), chosen(NoCase, false)],
+            ),
+            (
+                "SELECT b FROM t UNION ALL SELECT DISTINCT b FROM u",
+                vec![chosen(NoCase, false)],
+            ),
+            (
+                "SELECT r, a FROM (SELECT DISTINCT r, 1 AS a FROM t)",
+                vec![chosen(RTrim, false), None],
+            ),
+            (
+                "WITH c AS (SELECT b FROM t GROUP BY b) SELECT a, c.b FROM c JOIN t USING (b)",
+                vec![None, chosen(NoCase, false)],
+            ),
+            (
+                "WITH c AS (SELECT r FROM t) SELECT r FROM c WHERE r IN (SELECT DISTINCT r FROM t)",
+                vec![None],
+            ),
+            ("SELECT DISTINCT id, b FROM t", vec![None, None]),
+            (
+                "SELECT DISTINCT t.id, u.b FROM t JOIN u USING (id)",
+                vec![chosen(Binary, false), chosen(NoCase, false)],
+            ),
+        ] {
+            assert_eq!(chosen_value_columns(&sqlite_conn, sql), expected, "{sql}");
+        }
+    }
+
+    /// In a REAL column both engines must return the real 2.0. Only a column
+    /// without type affinity can hold the integer 2 and the real 2.0 as
+    /// different values, so only there may DISTINCT return either.
+    #[test]
+    fn distinct_over_a_real_column_does_not_accept_an_integer() {
+        let (turso_conn, sqlite_conn) = engine_pair("oracle-real-column.db");
+        // Turso's column has no type, so it keeps the integer 2 that a buggy
+        // engine could return from a REAL column.
+        for (turso_sql, sqlite_sql) in [
+            (
+                "CREATE TABLE u (id INTEGER PRIMARY KEY, n)",
+                "CREATE TABLE u (id INTEGER PRIMARY KEY, n REAL)",
+            ),
+            ("INSERT INTO u VALUES (1, 2)", "INSERT INTO u VALUES (1, 2)"),
+        ] {
+            assert!(!DifferentialOracle::execute_turso(&turso_conn, turso_sql).is_error());
+            assert!(!DifferentialOracle::execute_sqlite(&sqlite_conn, sqlite_sql).is_error());
+        }
+        let schema = SchemaBuilder::new().build();
+        for sql in ["SELECT DISTINCT n FROM u", "SELECT n FROM u GROUP BY n"] {
+            let result =
+                check_differential(&turso_conn, &sqlite_conn, &schema, &select_stmt(sql), false);
+            assert!(result.is_fail(), "{sql}: {result:?}");
+        }
     }
 
     #[test]

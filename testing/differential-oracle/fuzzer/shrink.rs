@@ -27,7 +27,7 @@ use turso_parser::parser::Parser;
 use turso_sqlite::SqliteDialect;
 
 use crate::memory::MemorySimIO;
-use crate::oracle::{DifferentialOracle, QueryResult, QueryValue, chosen_value_collations};
+use crate::oracle::{DifferentialOracle, QueryResult, QueryValue, chosen_value_columns};
 use query_result_oracle::diff_result_sets_with_chosen_values;
 use turso_core::SessionRole;
 
@@ -159,7 +159,7 @@ impl EnginePair {
                         !diff_result_sets_with_chosen_values(
                             turso_rows,
                             sqlite_rows,
-                            &chosen_value_collations(&self.sqlite, sql),
+                            &chosen_value_columns(&self.sqlite, sql),
                         )
                         .is_empty()
                     }
