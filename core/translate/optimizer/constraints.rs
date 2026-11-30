@@ -8,8 +8,8 @@ use crate::{
     translate::{
         collate::{comparison_collation, in_list_collation, CollationSeq},
         expr::{
-            as_binary_components, get_expr_affinity, truth_test_rhs, unwrap_parens, walk_expr_mut,
-            WalkControl,
+            as_binary_components, expr_contains_function_that_changes_within_statement,
+            get_expr_affinity, truth_test_rhs, unwrap_parens, walk_expr_mut, WalkControl,
         },
         expression_index::normalize_expr_for_index_matching,
         plan::{
@@ -115,6 +115,11 @@ pub struct Constraint {
     /// of `x = y`. None for terms that are not collating comparisons (LIKE,
     /// MATCH and other virtual-table operators).
     pub collation: Option<CollationSeq>,
+    /// Whether the constraining expression calls a function, such as `random()`,
+    /// that can return a different value each time it runs within one statement.
+    /// A term the loop evaluates for each row then compares the column with a
+    /// different value in each row.
+    pub constraining_expr_changes_within_statement: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -400,10 +405,9 @@ fn estimate_selectivity(
     is_rowid: bool,
 ) -> f64 {
     // Get ANALYZE stats for this table if available
-    let table_stats = schema.analyze_stats.table_stats(
-        table_reference.namespace.id,
-        table_reference.table.get_name(),
-    );
+    let table_stats = schema
+        .analyze_stats
+        .table_stats(table_reference.namespace.id, table_reference.table.name());
     let row_count = table_stats.and_then(|s| s.row_count).unwrap_or(0);
 
     match op {
@@ -436,7 +440,7 @@ fn estimate_selectivity(
                     return selectivity_when_unique;
                 }
                 if let Some(stats) = table_stats {
-                    if let Some(idx_stat) = stats.index_stats.get(&index.name) {
+                    if let Some(idx_stat) = stats.index_stats.get(index.name.as_str()) {
                         if let (Some(total), Some(&avg_rows)) = (
                             idx_stat.total_rows,
                             idx_stat.avg_rows_per_distinct_prefix.first(),
@@ -510,10 +514,9 @@ fn selectivity_index_for_column<'a>(
     available_indexes: &'a AvailableIndexes,
     column_pos: usize,
 ) -> Option<&'a Index> {
-    let table_stats = schema.analyze_stats.table_stats(
-        table_reference.namespace.id,
-        table_reference.table.get_name(),
-    );
+    let table_stats = schema
+        .analyze_stats
+        .table_stats(table_reference.namespace.id, table_reference.table.name());
     available_indexes
         .btree_indexes_for_column(table_reference.internal_id, column_pos)
         .find(|index| {
@@ -525,7 +528,7 @@ fn selectivity_index_for_column<'a>(
             };
             table_stats
                 .index_stats
-                .get(&index.name)
+                .get(index.name.as_str())
                 .is_some_and(|idx_stat| {
                     matches!(
                         (
@@ -905,6 +908,9 @@ pub fn table_constraints_from_where_clause(
             // on the opposite side of the constrained column.
             let null_matching =
                 |constraining_expr: &ast::Expr| is_op && !is_non_null_literal(constraining_expr);
+            let changes_within_statement = |constraining_expr: &ast::Expr| {
+                expr_contains_function_that_changes_within_statement(constraining_expr, resolver)
+            };
             // If either the LHS or RHS of the constraint is a column from the table, add the constraint.
             match lhs {
                 ast::Expr::Column { table, column, .. } => {
@@ -933,6 +939,9 @@ pub fn table_constraints_from_where_clause(
                             comparison_affinity: cmp_aff,
                             null_matching: null_matching(rhs),
                             collation: cmp_collation,
+                            constraining_expr_changes_within_statement: changes_within_statement(
+                                rhs,
+                            )?,
                         });
                     }
                 }
@@ -966,6 +975,9 @@ pub fn table_constraints_from_where_clause(
                             comparison_affinity: cmp_aff,
                             null_matching: null_matching(rhs),
                             collation: cmp_collation,
+                            constraining_expr_changes_within_statement: changes_within_statement(
+                                rhs,
+                            )?,
                         });
                     }
                 }
@@ -987,7 +999,7 @@ pub fn table_constraints_from_where_clause(
                         false,
                     );
                     tracing::debug!(
-                        table = table_reference.table.get_name(),
+                        table = table_reference.table.name(),
                         where_clause_pos = i,
                         operator = ?operator,
                         lhs_mask = ?table_mask_from_expr(rhs, table_references, subqueries)?,
@@ -1008,6 +1020,7 @@ pub fn table_constraints_from_where_clause(
                         comparison_affinity: cmp_aff,
                         null_matching: null_matching(rhs),
                         collation: cmp_collation,
+                        constraining_expr_changes_within_statement: changes_within_statement(rhs)?,
                     });
                 }
                 _ => {}
@@ -1039,6 +1052,9 @@ pub fn table_constraints_from_where_clause(
                             comparison_affinity: cmp_aff,
                             null_matching: null_matching(lhs),
                             collation: cmp_collation,
+                            constraining_expr_changes_within_statement: changes_within_statement(
+                                lhs,
+                            )?,
                         });
                     }
                 }
@@ -1072,6 +1088,9 @@ pub fn table_constraints_from_where_clause(
                             comparison_affinity: cmp_aff,
                             null_matching: null_matching(lhs),
                             collation: cmp_collation,
+                            constraining_expr_changes_within_statement: changes_within_statement(
+                                lhs,
+                            )?,
                         });
                     }
                 }
@@ -1093,7 +1112,7 @@ pub fn table_constraints_from_where_clause(
                         false,
                     );
                     tracing::debug!(
-                        table = table_reference.table.get_name(),
+                        table = table_reference.table.name(),
                         where_clause_pos = i,
                         operator = ?operator,
                         lhs_mask = ?table_mask_from_expr(lhs, table_references, subqueries)?,
@@ -1114,6 +1133,7 @@ pub fn table_constraints_from_where_clause(
                         comparison_affinity: cmp_aff,
                         null_matching: null_matching(lhs),
                         collation: cmp_collation,
+                        constraining_expr_changes_within_statement: changes_within_statement(lhs)?,
                     });
                 }
                 _ => {}
@@ -1129,17 +1149,19 @@ pub fn table_constraints_from_where_clause(
         if let ast::Expr::InList { lhs, not, rhs } = &term.expr {
             let estimated_values = rhs.len() as f64;
             let mut rhs_mask = TableMask::default();
+            let mut rhs_changes_within_statement = false;
             for rhs_expr in rhs.iter() {
                 rhs_mask.union_with(&table_mask_from_expr(
                     rhs_expr,
                     table_references,
                     subqueries,
                 )?)?;
+                rhs_changes_within_statement |=
+                    expr_contains_function_that_changes_within_statement(rhs_expr, resolver)?;
             }
-            let table_stats = schema.analyze_stats.table_stats(
-                table_reference.namespace.id,
-                table_reference.table.get_name(),
-            );
+            let table_stats = schema
+                .analyze_stats
+                .table_stats(table_reference.namespace.id, table_reference.table.name());
             let row_count = table_stats
                 .and_then(|s| s.row_count)
                 .unwrap_or(params.rows_per_table_fallback as u64)
@@ -1181,6 +1203,7 @@ pub fn table_constraints_from_where_clause(
                         comparison_affinity: cmp_aff,
                         null_matching: false,
                         collation: cmp_collation,
+                        constraining_expr_changes_within_statement: rhs_changes_within_statement,
                     });
                 }
                 ast::Expr::RowId { table, .. } if *table == table_reference.internal_id => {
@@ -1201,6 +1224,7 @@ pub fn table_constraints_from_where_clause(
                         comparison_affinity: cmp_aff,
                         null_matching: false,
                         collation: cmp_collation,
+                        constraining_expr_changes_within_statement: rhs_changes_within_statement,
                     });
                 }
                 _ => {}
@@ -1222,10 +1246,9 @@ pub fn table_constraints_from_where_clause(
                 .expect("subquery not found");
             // Only use as constraint if NOT correlated
             if !subquery.correlated {
-                let table_stats = schema.analyze_stats.table_stats(
-                    table_reference.namespace.id,
-                    table_reference.table.get_name(),
-                );
+                let table_stats = schema
+                    .analyze_stats
+                    .table_stats(table_reference.namespace.id, table_reference.table.name());
                 let row_count = table_stats
                     .and_then(|s| s.row_count)
                     .unwrap_or(params.rows_per_table_fallback as u64)
@@ -1284,6 +1307,7 @@ pub fn table_constraints_from_where_clause(
                             comparison_affinity: cmp_aff,
                             null_matching: false,
                             collation: cmp_collation,
+                            constraining_expr_changes_within_statement: false,
                         });
                     }
                     ast::Expr::RowId { table, .. } if *table == table_reference.internal_id => {
@@ -1304,6 +1328,7 @@ pub fn table_constraints_from_where_clause(
                             comparison_affinity: cmp_aff,
                             null_matching: false,
                             collation: cmp_collation,
+                            constraining_expr_changes_within_statement: false,
                         });
                     }
                     _ => {}
@@ -1864,7 +1889,7 @@ fn bind_partial_index_columns(expr: &mut ast::Expr, table_reference: &JoinedTabl
     let is_rowid_keyword = |name: &str| ROWID_STRS.iter().any(|s| s.eq_ignore_ascii_case(name));
     let qualifier_matches = |ns: &str| -> bool {
         ns.eq_ignore_ascii_case(&table_reference.identifier)
-            || ns.eq_ignore_ascii_case(table_reference.table.get_name())
+            || ns.eq_ignore_ascii_case(table_reference.table.name())
     };
     let make_column = |col_idx: usize| -> ast::Expr {
         let col = &table_reference.columns()[col_idx];
@@ -2393,6 +2418,8 @@ pub(crate) fn analyze_binary_term_for_index(
 
     let lhs_mask = table_mask_from_expr(constraining_expr, table_references, subqueries)
         .unwrap_or_else(|_| TableMask::default());
+    let changes_within_statement =
+        expr_contains_function_that_changes_within_statement(constraining_expr, resolver).ok()?;
 
     // Cannot use index seek if the constraining expression references the same table
     // being scanned, since the expression value varies per row and cannot be evaluated
@@ -2427,6 +2454,7 @@ pub(crate) fn analyze_binary_term_for_index(
         comparison_affinity: Some(affinity),
         null_matching,
         collation: Some(comparison_collation),
+        constraining_expr_changes_within_statement: changes_within_statement,
     };
 
     Some(AnalyzedTerm {

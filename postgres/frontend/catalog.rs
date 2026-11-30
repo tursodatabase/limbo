@@ -150,7 +150,7 @@ impl Dialect for PostgresDialect {
                     SQLSTATE_FEATURE_NOT_SUPPORTED,
                     format!(
                         "PostgreSQL does not support WITHOUT ROWID table '{}'",
-                        table.name
+                        table.name.to_ascii_lowercase()
                     ),
                     None,
                 ));
@@ -363,6 +363,10 @@ impl Dialect for PostgresDialect {
     }
 
     fn table_function_arguments_read_only_earlier_tables(&self) -> bool {
+        true
+    }
+
+    fn join_condition_reads_only_tables_since_comma(&self) -> bool {
         true
     }
 
@@ -623,18 +627,18 @@ fn table_columns(body: &ast::CreateTableBody) -> &[ast::ColumnDefinition] {
 /// in deterministic order: the root namespace first, then the stored
 /// namespaces by id, each sorted by name. Every catalog that assigns OIDs
 /// to tables must use this function so the OIDs agree.
-fn user_tables_sorted(schema: &Schema) -> Vec<(NamespaceId, &str, &Arc<Table>)> {
+fn user_tables_sorted(schema: &Schema) -> Vec<(NamespaceId, String, &Arc<Table>)> {
     let mut tables = Vec::new();
     for namespace in namespaces_sorted(schema) {
         let mut namespace_tables: Vec<_> = schema
             .tables(namespace)
-            .map(|table| (namespace, table.get_name(), table))
+            .map(|table| (namespace, table.legacy_name(), table))
             .filter(|(_, name, table)| {
                 turso_core::schema::is_user_relation_name(RelationKind::Table, name)
                     && matches!(table.as_ref(), Table::BTree(_))
             })
             .collect();
-        namespace_tables.sort_by_key(|(_, name, _)| *name);
+        namespace_tables.sort_by(|(_, a, _), (_, b, _)| a.cmp(b));
         tables.extend(namespace_tables);
     }
     tables
@@ -756,11 +760,11 @@ fn relation_owner_name(
 }
 
 /// The user tables with their oids, sorted like [`user_tables_sorted`].
-fn user_tables_with_oids(schema: &Schema) -> Vec<(NamespaceId, &str, &Arc<Table>, i64)> {
+fn user_tables_with_oids(schema: &Schema) -> Vec<(NamespaceId, String, &Arc<Table>, i64)> {
     user_tables_sorted(schema)
         .into_iter()
         .map(|(namespace, name, table)| {
-            let oid = stored_relation_oid(schema, namespace, name).unwrap_or(0);
+            let oid = stored_relation_oid(schema, namespace, &name).unwrap_or(0);
             (namespace, name, table, oid)
         })
         .collect()
@@ -2396,8 +2400,8 @@ impl SnapshotRows for PgTablesTable {
             let btree = table.btree().expect("user tables are B-trees");
             rows.push(vec![
                 Value::build_text(schema_name_of(&schema, namespace).to_string()), // schemaname
-                Value::Text(btree.declared_name.clone().into()),                   // tablename
-                Value::build_text(relation_owner_name(conn, &schema, namespace, name)), // tableowner
+                Value::Text(btree.name.as_str().to_string().into()),               // tablename
+                Value::build_text(relation_owner_name(conn, &schema, namespace, &name)), // tableowner
                 Value::Null,        // tablespace
                 Value::from_i64(0), // hasindexes
                 Value::from_i64(0), // hasrules
@@ -2960,7 +2964,7 @@ impl SnapshotRows for PgConstraintTable {
                 .copied()
                 .unwrap_or(0);
 
-            let table_name = &btree.declared_name;
+            let table_name = btree.name.as_str();
             if btree.get_rowid_alias_column().is_some() {
                 let index = indexes
                     .iter()
@@ -4080,7 +4084,7 @@ impl SnapshotRows for PgDependTable {
                 for sequence_name in crate::classes::owned_sequences(
                     &schema,
                     namespace,
-                    table_name,
+                    &table_name,
                     Some(column_name),
                 ) {
                     let Some(sequence_oid) =
@@ -4811,20 +4815,20 @@ impl PgGetTableDefCursor {
                 continue;
             };
 
-            let postgres_ddl = match self.sql_map.get(&mangle_name(namespace, table_name)) {
+            let postgres_ddl = match self.sql_map.get(&mangle_name(namespace, &table_name)) {
                 Some(schema_sql) => decode_stored_pg_schema_sql(schema_sql)
                     .map(|sql| {
-                        ddl_with_user_names(&schema, namespace, &btree_table.declared_name, sql)
+                        ddl_with_user_names(&schema, namespace, btree_table.name.as_str(), sql)
                     })
                     .unwrap_or_else(|| self.convert_to_postgres_ddl(schema_sql)),
                 None => {
-                    self.convert_to_postgres_ddl(&btree_table.to_sql_as(&btree_table.declared_name))
+                    self.convert_to_postgres_ddl(&btree_table.to_sql_as(btree_table.name.as_str()))
                 }
             };
 
             self.rows.push(vec![
                 Value::Text(schema_name_of(&schema, namespace).to_string().into()),
-                Value::Text(btree_table.declared_name.clone().into()),
+                Value::Text(btree_table.name.as_str().to_string().into()),
                 Value::Text(postgres_ddl.into()),
             ]);
         }
@@ -5134,7 +5138,7 @@ pub(crate) fn relation_name(
         Some(class) => class.relname.clone(),
         None => schema
             .get_btree_table(namespace, name)
-            .map_or_else(|| name.to_string(), |table| table.declared_name.clone()),
+            .map_or_else(|| name.to_string(), |table| table.name.as_str().to_string()),
     };
     // The name alone finds this relation when the exact lookup of the name
     // does, as the cast to regclass does it.
@@ -5339,7 +5343,7 @@ fn catalog_indexes(conn: &Connection, schema: &Schema) -> Vec<CatalogIndex> {
                     oid: class.oid,
                     table_oid,
                     namespace,
-                    table_name: btree.declared_name.clone(),
+                    table_name: btree.name.as_str().to_string(),
                     name: class.relname.clone(),
                     columns: vec![CatalogIndexColumn {
                         name: column.name.clone().expect("primary key columns have names"),
@@ -5355,12 +5359,13 @@ fn catalog_indexes(conn: &Connection, schema: &Schema) -> Vec<CatalogIndex> {
                 continue;
             };
             let index = schema
-                .get_indices(namespace, table_name)
+                .get_indices(namespace, &table_name)
                 .find(|index| index.name.eq_ignore_ascii_case(engine_name))
                 .expect("every index class row has an index in the schema");
             let primary = btree.get_rowid_alias_column().is_none()
                 && index
                     .name
+                    .as_str()
                     .starts_with(PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX)
                 && index
                     .columns
@@ -5373,7 +5378,7 @@ fn catalog_indexes(conn: &Connection, schema: &Schema) -> Vec<CatalogIndex> {
                 oid: class.oid,
                 table_oid,
                 namespace,
-                table_name: btree.declared_name.clone(),
+                table_name: btree.name.as_str().to_string(),
                 name: class.relname.clone(),
                 columns: index
                     .columns
@@ -5399,6 +5404,7 @@ fn catalog_indexes(conn: &Connection, schema: &Schema) -> Vec<CatalogIndex> {
                 primary,
                 for_constraint: index
                     .name
+                    .as_str()
                     .starts_with(PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX),
                 where_clause: index
                     .where_clause

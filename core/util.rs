@@ -1518,21 +1518,21 @@ impl std::fmt::Display for SchemaExprOwner<'_> {
                 f,
                 "the default of column {} in table {}",
                 column_name(column),
-                table.get_name()
+                table.legacy_name()
             ),
             Self::GeneratedColumn { table, column } => write!(
                 f,
                 "generated column {} in table {}",
                 column_name(column),
-                table.get_name()
+                table.legacy_name()
             ),
             Self::CheckConstraint { table, .. } => {
-                write!(f, "a CHECK constraint in table {}", table.get_name())
+                write!(f, "a CHECK constraint in table {}", table.legacy_name())
             }
             Self::Policy { table, policy } => {
-                write!(f, "policy {} on table {}", policy.name, table.get_name())
+                write!(f, "policy {} on table {}", policy.name, table.legacy_name())
             }
-            Self::Index(index) => write!(f, "index {}", index.name),
+            Self::Index(index) => write!(f, "index {}", index.name.as_str()),
             Self::View(name) => write!(f, "view {name}"),
             Self::MaterializedView(name) => write!(f, "materialized view {name}"),
             Self::Trigger(trigger) => write!(f, "trigger {}", trigger.name),
@@ -1587,7 +1587,7 @@ where
                     })?;
                 }
             }
-            for policy in dialect.row_security_policies(schema, namespace, table.get_name()) {
+            for policy in dialect.row_security_policies(schema, namespace, &table.legacy_name()) {
                 for policy_expr in [&policy.using_expr, &policy.check_expr]
                     .into_iter()
                     .flatten()
@@ -1597,13 +1597,10 @@ where
                     })?;
                 }
             }
-            if let Some(view) = schema.get_materialized_view(namespace, table.get_name()) {
+            if let Some(view) = schema.get_materialized_view(namespace, table.name()) {
+                let name = table.legacy_name();
                 walk_select_expressions(&view.lock().select_stmt, &mut |expr| {
-                    func(
-                        namespace,
-                        SchemaExprOwner::MaterializedView(table.get_name()),
-                        expr,
-                    )
+                    func(namespace, SchemaExprOwner::MaterializedView(&name), expr)
                 })?;
             }
         }

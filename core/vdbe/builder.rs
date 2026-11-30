@@ -101,7 +101,9 @@ impl CursorKey {
             return false;
         }
         match (self.index.as_ref(), other.index.as_ref()) {
-            (Some(self_index), Some(other_index)) => self_index.name == other_index.name,
+            (Some(self_index), Some(other_index)) => self_index
+                .name
+                .eq_ignore_ascii_case(other_index.name.as_str()),
             (None, None) => true,
             _ => false,
         }

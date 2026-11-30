@@ -76,7 +76,7 @@ fn emit_row_loop_delete(
         let table_ref = plan.table_references.joined_tables().first().unwrap();
         Some(ReturningBufferCtx::open(
             program,
-            table_ref.table.get_name(),
+            &table_ref.table.legacy_name(),
             &plan.result_columns,
             &plan.table_references,
         )?)
@@ -166,7 +166,7 @@ fn emit_row_loop_delete(
             // Open all indexes for writing (needed for DELETE)
             let write_indices: Vec<_> =
                 resolver.with_schema(table_ref.namespace.database_id, |s| {
-                    s.get_indices(table_ref.namespace.id, table_ref.table.get_name())
+                    s.get_indices(table_ref.namespace.id, table_ref.table.name())
                         .cloned()
                         .collect()
                 });
@@ -321,10 +321,10 @@ fn emit_clear_btree_delete(
         return Ok(false);
     }
 
-    let table_name = table_ref.table.get_name();
+    let table_name = table_ref.table.legacy_name();
     let has_dependent_views = resolver.with_schema(table_ref.namespace.database_id, |schema| {
         !schema
-            .get_dependent_materialized_views(table_ref.namespace.id, table_name)
+            .get_dependent_materialized_views(table_ref.namespace.id, &table_name)
             .is_empty()
     });
     if has_dependent_views {
@@ -332,8 +332,8 @@ fn emit_clear_btree_delete(
     }
     if connection.foreign_keys_enabled() {
         let has_foreign_keys = resolver.with_schema(table_ref.namespace.database_id, |schema| {
-            schema.any_resolved_fks_referencing(table_ref.namespace.id, table_name)
-                || schema.has_child_fks(table_ref.namespace.id, table_name)
+            schema.any_resolved_fks_referencing(table_ref.namespace.id, &table_name)
+                || schema.has_child_fks(table_ref.namespace.id, &table_name)
         });
         if has_foreign_keys {
             return Ok(false);
@@ -697,7 +697,7 @@ fn emit_delete_row_common(
     returning_buffer: Option<&ReturningBufferCtx>,
 ) -> Result<()> {
     let internal_id = unsafe { (*table_reference).internal_id };
-    let table_name = unsafe { &*table_reference }.table.get_name();
+    let table_name = unsafe { &*table_reference }.table.legacy_name();
 
     // Phase 1: Before Delete - build parent key registers and handle NoAction/Restrict.
     // CASCADE/SetNull/SetDefault actions are prepared but deferred until after Delete.
@@ -707,12 +707,12 @@ fn emit_delete_row_common(
             let prepared = if t_ctx
                 .resolver
                 .with_schema(delete_namespace.database_id, |s| {
-                    s.any_resolved_fks_referencing(delete_namespace.id, table_name)
+                    s.any_resolved_fks_referencing(delete_namespace.id, &table_name)
                 }) {
                 ForeignKeyActions::prepare_fk_delete_actions(
                     program,
                     &mut t_ctx.resolver,
-                    table_name,
+                    &table_name,
                     main_table_cursor_id,
                     rowid_reg,
                     None,
@@ -724,13 +724,13 @@ fn emit_delete_row_common(
             if t_ctx
                 .resolver
                 .with_schema(delete_namespace.database_id, |s| {
-                    s.has_child_fks(delete_namespace.id, table_name)
+                    s.has_child_fks(delete_namespace.id, &table_name)
                 })
             {
                 emit_fk_child_decrement_on_delete(
                     program,
                     &table,
-                    table_name,
+                    &table_name,
                     main_table_cursor_id,
                     rowid_reg,
                     delete_namespace,
@@ -761,7 +761,7 @@ fn emit_delete_row_common(
         let all_indices: Vec<_> = t_ctx
             .resolver
             .with_schema(delete_namespace.database_id, |s| {
-                s.get_indices(delete_namespace.id, table_name)
+                s.get_indices(delete_namespace.id, &table_name)
                     .cloned()
                     .collect()
             });
@@ -852,7 +852,7 @@ fn emit_delete_row_common(
                 before_record_reg,
                 None,
                 None,
-                table_name,
+                &table_name,
             )?;
         }
 
@@ -887,7 +887,7 @@ fn emit_delete_row_common(
                 .filter(|s| !s.has_been_evaluated() && s.is_post_write_returning())
             {
                 let rerun_for_target_scan =
-                    subquery.reads_table(delete_table.namespace, delete_table.table.get_name());
+                    subquery.reads_table(delete_table.namespace, delete_table.table.name());
                 let subquery_plan = subquery.consume_plan(EvalAt::Loop(0));
                 emit_non_from_clause_subquery(
                     program,

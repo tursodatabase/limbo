@@ -168,10 +168,10 @@ pub(crate) fn set_insert_stmt_journal_flags(
     let (index_modes, has_index_method): (Vec<(Option<ResolveType>, bool)>, bool) = resolver
         .with_schema(namespace.database_id, |s| {
             (
-                s.get_indices(namespace.id, &table.name)
+                s.get_indices(namespace.id, table.name.as_str())
                     .map(|idx| (idx.on_conflict, idx.unique))
                     .collect(),
-                s.get_indices(namespace.id, &table.name)
+                s.get_indices(namespace.id, table.name.as_str())
                     .any(|idx| idx.index_method.is_some()),
             )
         });
@@ -181,7 +181,8 @@ pub(crate) fn set_insert_stmt_journal_flags(
         table.rowid_alias_conflict_clause,
         index_modes.iter().map(|(oc, _)| *oc),
     );
-    let has_materialized_views = table_has_materialized_views(resolver, namespace, &table.name);
+    let has_materialized_views =
+        table_has_materialized_views(resolver, namespace, table.name.as_str());
     let has_check = !table.check_constraints.is_empty();
     // Multi-row AUTOINCREMENT inserts taint `may_abort` even when no
     // constraint clause is declared on the table: `op_sequence_compute_next`
@@ -267,7 +268,12 @@ pub(crate) fn set_update_stmt_journal_flags(
         &btree_table,
         connection,
     );
-    let has_fks = table_has_fks(connection, resolver, namespace, btree_table.name.as_str());
+    let has_fks = table_has_fks(
+        connection,
+        resolver,
+        namespace,
+        &btree_table.name.to_ascii_lowercase(),
+    );
 
     let or_conflict = plan.or_conflict.unwrap_or(ResolveType::Abort);
     let has_statement_conflict = plan.or_conflict.is_some();
@@ -355,7 +361,7 @@ pub(crate) fn set_delete_stmt_journal_flags(
         connection,
         resolver,
         target_table.namespace,
-        btree_table.name.as_str(),
+        &btree_table.name.to_ascii_lowercase(),
     );
 
     // After rowset rewriting (for triggers/safety), the target table op is reset to a

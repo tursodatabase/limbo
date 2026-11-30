@@ -213,7 +213,7 @@ impl<'a> InsertEmitCtx<'a> {
         let mut idx_cursors = Vec::new();
         for idx in &indices {
             idx_cursors.push((
-                idx.name.clone(),
+                idx.name.as_str().to_string(),
                 idx.root_page,
                 program.alloc_cursor_index(None, idx)?,
             ));
@@ -311,11 +311,12 @@ pub fn translate_insert(
         crate::bail_parse_error!("unsafe use of virtual table \"{}\"", tbl_name.name.as_str());
     }
     validate(table_name.as_str(), resolver, &table, namespace, connection)?;
+    let lowercase_name = table.legacy_name();
     roles::check_write_privileges(
         resolver,
         connection,
         namespace,
-        table.get_name(),
+        &lowercase_name,
         ast::Privilege::Insert,
         false,
     )?;
@@ -324,7 +325,7 @@ pub fn translate_insert(
         resolver,
         connection,
         namespace,
-        table.get_name(),
+        &lowercase_name,
     );
 
     let fk_enabled = connection.foreign_keys_enabled();
@@ -377,7 +378,7 @@ pub fn translate_insert(
         program,
         resolver.schema(),
         database_id,
-        Some(table.get_name()),
+        Some(&lowercase_name),
     )?;
 
     let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
@@ -456,7 +457,7 @@ pub fn translate_insert(
             crate::bail_parse_error!("CDC on WITHOUT ROWID tables is not supported");
         }
         if resolver.with_schema(database_id, |s| {
-            !s.get_dependent_materialized_views(namespace.id, &btree_table.name)
+            !s.get_dependent_materialized_views(namespace.id, btree_table.name.as_str())
                 .is_empty()
         }) {
             crate::bail_parse_error!(
@@ -491,7 +492,7 @@ pub fn translate_insert(
     if !result_columns.is_empty() {
         ctx.returning_buffer = Some(ReturningBufferCtx::open(
             program,
-            &btree_table.name,
+            &btree_table.name.to_ascii_lowercase(),
             &result_columns,
             &table_references,
         )?);
@@ -662,7 +663,7 @@ pub fn translate_insert(
             // strictly greater. The helper is a no-op when the explicit
             // rowid is already <= current watermark.
             let seq_name = crate::schema::autoincrement_sequence_name(
-                &resolver.mangle_name(ctx.namespace, &ctx.table.name),
+                &resolver.mangle_name(ctx.namespace, &ctx.table.name.to_ascii_lowercase()),
             );
             let seq = resolver
                 .with_schema(ctx.namespace.database_id, |s| {
@@ -671,7 +672,7 @@ pub fn translate_insert(
                 .ok_or_else(|| {
                     crate::LimboError::InternalError(format!(
                         "missing implicit sequence for AUTOINCREMENT table \"{}\"",
-                        ctx.table.name
+                        ctx.table.name.to_ascii_lowercase()
                     ))
                 })?;
             crate::translate::sequence::emit_disk_advance_past(
@@ -747,7 +748,12 @@ pub fn translate_insert(
     if let Some(type_check_table) = &maybe_type_check_table {
         if !program.flags.writes_stored_values() {
             // Encode values for columns with custom types.
-            emit_custom_type_encode(program, resolver, &insertion, &ctx.table.name)?;
+            emit_custom_type_encode(
+                program,
+                resolver,
+                &insertion,
+                &ctx.table.name.to_ascii_lowercase(),
+            )?;
         }
 
         // Post-encode TypeCheck: validate that encode produced the correct storage type (BASE).
@@ -966,7 +972,7 @@ pub fn translate_insert(
         flag: insert_flags,
         // Runtime change attribution must use the resolved table identity,
         // not the SQL token spelling (`"t"`, `[t]`, aliases, case, ...).
-        table_name: btree_table.name.clone(),
+        table_name: btree_table.name.to_ascii_lowercase(),
     });
     emit_remember_written_rowid(program, &ctx, insertion.key_register());
 
@@ -1265,7 +1271,7 @@ pub(crate) fn emit_returning_subqueries(
             .filter(|s| !s.has_been_evaluated())
         {
             let rerun_for_target_scan =
-                subquery.reads_table(target_table.namespace, target_table.table.get_name());
+                subquery.reads_table(target_table.namespace, target_table.table.name());
             let subquery_plan = subquery.consume_plan(EvalAt::Loop(0));
             emit_non_from_clause_subquery(
                 program,
@@ -1306,7 +1312,7 @@ pub(crate) fn emit_remember_written_rowid(
         flag: InsertFlags::new()
             .require_seek()
             .is_ephemeral_table_insert(),
-        table_name: ctx.table.name.clone(),
+        table_name: ctx.table.name.to_ascii_lowercase(),
     });
 }
 
@@ -1534,7 +1540,7 @@ fn emit_commit_phase(
         let idx_cursor_id = ctx
             .idx_cursors
             .iter()
-            .find(|(name, _, _)| name == &index.name)
+            .find(|(name, _, _)| name == index.name.as_str())
             .map(|(_, _, c_id)| *c_id)
             .expect("no cursor found for index");
 
@@ -1567,7 +1573,7 @@ fn emit_commit_phase(
             start_reg: to_u32(idx_start_reg),
             count: to_u32(num_cols + 1),
             dest_reg: to_u32(record_reg),
-            index_name: Some(index.name.clone()),
+            index_name: Some(index.name.as_str().to_string()),
             affinity_str: None,
         });
         program.emit_insn(Insn::IdxInsert {
@@ -1637,7 +1643,7 @@ fn emit_rowid_generation(
 ) -> Result<()> {
     if ctx.table.has_autoincrement && is_mvcc {
         let seq_name = crate::schema::autoincrement_sequence_name(
-            &resolver.mangle_name(ctx.namespace, &ctx.table.name),
+            &resolver.mangle_name(ctx.namespace, &ctx.table.name.to_ascii_lowercase()),
         );
         let seq = resolver
             .with_schema(ctx.namespace.database_id, |s| {
@@ -1646,7 +1652,7 @@ fn emit_rowid_generation(
             .ok_or_else(|| {
                 crate::LimboError::InternalError(format!(
                     "missing implicit sequence for AUTOINCREMENT table \"{}\"",
-                    ctx.table.name
+                    ctx.table.name.to_ascii_lowercase()
                 ))
             })?;
         crate::translate::sequence::emit_disk_read_nextval(
@@ -1860,8 +1866,9 @@ fn open_autoincrement_state(
         db: ctx.namespace.database_id,
     });
 
-    let table_name_reg =
-        program.emit_string8_new_reg(resolver.mangle_name(ctx.namespace, &ctx.table.name));
+    let table_name_reg = program.emit_string8_new_reg(
+        resolver.mangle_name(ctx.namespace, &ctx.table.name.to_ascii_lowercase()),
+    );
     let r_seq = program.alloc_register();
     let r_seq_rowid = program.alloc_register();
 
@@ -1874,7 +1881,7 @@ fn open_autoincrement_state(
         trigger_inserts_into_table: any_trigger_inserts_into(
             resolver,
             ctx.namespace,
-            &ctx.table.name,
+            ctx.table.name.as_str(),
         ),
     });
 
@@ -2038,7 +2045,7 @@ fn emit_notnulls(
                 kind: crate::ConstraintKind::NotNull,
                 constraint_name: None,
                 index_name: None,
-                table_name: ctx.table.name.as_str().to_string(),
+                table_name: ctx.table.name.to_ascii_lowercase(),
                 column_names: vec![col_name],
                 violation_regs: all_regs,
                 row_col_names: all_names,
@@ -2077,7 +2084,7 @@ fn emit_notnulls(
                                 .len()
                             + 2,
                     );
-                    description.push_str(ctx.table.name.as_str());
+                    description.push_str(&ctx.table.name.to_ascii_lowercase());
                     description.push('.');
                     description.push_str(
                         column_mapping
@@ -2108,8 +2115,8 @@ fn check_upsert_privileges(
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
     let target = &table_references.joined_tables()[0];
-    let name = target.table.get_name();
-    let object = || Object::Table(name.to_string());
+    let name = target.table.legacy_name();
+    let object = || Object::Table(name.clone());
     let updates = upsert_actions
         .iter()
         .any(|(_, _, upsert)| matches!(upsert.do_clause, ast::UpsertDo::Set { .. }));
@@ -2118,7 +2125,7 @@ fn check_upsert_privileges(
             resolver,
             connection,
             target.namespace,
-            name,
+            &name,
             ast::Privilege::Update,
             object(),
         )?;
@@ -2128,7 +2135,7 @@ fn check_upsert_privileges(
             resolver,
             connection,
             target.namespace,
-            name,
+            &name,
             ast::Privilege::Select,
             object(),
         )?;
@@ -2783,7 +2790,7 @@ fn build_insertion<'a>(
     if !columns.is_empty() && num_values != columns.len() {
         crate::bail_parse_error!(
             "table {} has {} columns but {} values were supplied",
-            &table.get_name(),
+            &table.legacy_name(),
             columns.len(),
             num_values
         );
@@ -2797,7 +2804,7 @@ fn build_insertion<'a>(
         if num_values != num_storable_columns {
             crate::bail_parse_error!(
                 "table {} has {} columns but {} values were supplied",
-                &table.get_name(),
+                &table.legacy_name(),
                 num_storable_columns,
                 num_values
             );
@@ -2857,7 +2864,7 @@ fn build_insertion<'a>(
             } else {
                 crate::bail_parse_error!(
                     "table {} has no column named {}",
-                    &table.get_name(),
+                    &table.legacy_name(),
                     column_name
                 );
             }
@@ -3158,11 +3165,11 @@ fn emit_pk_uniqueness_check(
                 .table
                 .primary_key_columns
                 .iter()
-                .map(|(name, _)| format!("{}.{}", ctx.table.name, name))
+                .map(|(name, _)| format!("{}.{}", ctx.table.name.to_ascii_lowercase(), name))
                 .collect::<Vec<_>>()
                 .join(", ");
             let mut constraint_info = ConstraintInfo::primary_key(
-                ctx.table.name.as_str(),
+                &ctx.table.name.to_ascii_lowercase(),
                 ctx.table.primary_key_constraint_name.clone(),
                 ctx.table
                     .primary_key_columns
@@ -3230,10 +3237,14 @@ fn emit_pk_uniqueness_check(
             });
             break 'emit_halt;
         }
-        let raw_desc = format!("{}.{}", ctx.table.name, rowid_column_name);
+        let raw_desc = format!(
+            "{}.{}",
+            ctx.table.name.to_ascii_lowercase(),
+            rowid_column_name
+        );
         program.emit_insn(Insn::Halt {
             constraint_info: Some(Box::new(ConstraintInfo::primary_key(
-                ctx.table.name.as_str(),
+                &ctx.table.name.to_ascii_lowercase(),
                 ctx.table.primary_key_constraint_name.clone(),
                 vec![rowid_column_name.to_string()],
                 vec![insertion.key_register()],
@@ -3268,7 +3279,7 @@ fn emit_index_uniqueness_check(
     let idx_cursor_id = ctx
         .idx_cursors
         .iter()
-        .find(|(name, _, _)| name == &index.name)
+        .find(|(name, _, _)| name == index.name.as_str())
         .map(|(_, _, c_id)| *c_id)
         .expect("no cursor found for index");
 
@@ -4027,7 +4038,7 @@ fn insert_select_temp_table(
         .try_collect()?;
     Ok(Arc::new(BTreeTable::new(
         0,
-        table.get_name().to_string(),
+        table.legacy_name(),
         crate::alloc::vec![],
         value_columns,
         BTreeCharacteristics::HAS_ROWID,
@@ -4043,7 +4054,7 @@ fn insert_select_temp_table(
 /// expressions: `index 'i'`
 pub fn format_unique_violation_desc(table: &BTreeTable, index: &Index) -> String {
     if index.columns.iter().any(|c| c.expression().is_some()) {
-        return format!("index '{}'", index.name);
+        return format!("index '{}'", index.name.as_str());
     }
     index
         .columns
@@ -4053,7 +4064,7 @@ pub fn format_unique_violation_desc(table: &BTreeTable, index: &Index) -> String
                 .name
                 .as_deref()
                 .expect("index column must name a table column");
-            format!("{}.{column}", table.name)
+            format!("{}.{column}", table.name.to_ascii_lowercase())
         })
         .collect::<Vec<_>>()
         .join(", ")
@@ -4352,7 +4363,7 @@ fn emit_replace_delete_conflicting_row(
         let prepared = ForeignKeyActions::prepare_fk_delete_actions(
             program,
             resolver,
-            ctx.table.name.as_str(),
+            &ctx.table.name.to_ascii_lowercase(),
             ctx.cursor_id,
             ctx.conflict_rowid_reg,
             None,
@@ -4377,13 +4388,13 @@ fn emit_replace_delete_conflicting_row(
     };
 
     let table = &ctx.table;
-    let table_name = table.name.as_str();
+    let table_name = table.name.to_ascii_lowercase();
     let main_cursor_id = ctx.cursor_id;
 
     for (name, _, index_cursor_id) in ctx.idx_cursors.iter() {
         let index = resolver
             .with_schema(ctx.namespace.database_id, |s| {
-                s.get_index(ctx.namespace.id, table_name, name).cloned()
+                s.get_index(ctx.namespace.id, &table_name, name).cloned()
             })
             .expect("index to exist");
         let table_internal_id = table_references.joined_tables()[0].internal_id;
@@ -4459,7 +4470,7 @@ fn emit_replace_delete_conflicting_row(
             before_record_reg,
             None,
             None,
-            table_name,
+            &table_name,
         )?;
     }
     program.emit_insn(Insn::Delete {
@@ -4501,10 +4512,10 @@ pub fn emit_fk_child_insert_checks(
 ) -> crate::Result<()> {
     let database_id = namespace.database_id;
     for fk_ref in resolver.with_schema(database_id, |s| {
-        s.resolved_fks_for_child(namespace.id, &child_tbl.name, None)
+        s.resolved_fks_for_child(namespace.id, child_tbl.name.as_str(), None)
     })? {
         let is_self_ref = fk_ref.fk.parent_namespace == namespace.id
-            && fk_ref.fk.parent_table.eq_ignore_ascii_case(&child_tbl.name);
+            && child_tbl.name.eq_ignore_ascii_case(&fk_ref.fk.parent_table);
         let is_deferred = resolver.fk_is_deferred(&fk_ref.fk);
 
         // Short-circuit if any NEW component is NULL
@@ -4754,7 +4765,8 @@ fn build_parent_key_image_for_insert(
                 .ok_or_else(|| {
                     crate::LimboError::PlanningError(format!(
                         "Column '{}' not present in INSERT image for parent {}",
-                        pname, parent_table.name
+                        pname,
+                        parent_table.name.to_ascii_lowercase()
                     ))
                 })?
                 .register
@@ -4806,13 +4818,13 @@ pub fn emit_parent_side_fk_decrement_on_insert(
 ) -> crate::Result<()> {
     let database_id = namespace.database_id;
     for pref in resolver.with_schema(database_id, |s| {
-        s.resolved_fks_referencing(namespace.id, &parent_table.name)
+        s.resolved_fks_referencing(namespace.id, parent_table.name.as_str())
     })? {
         let is_self_ref = pref.child_namespace == namespace.id
             && pref
                 .child_table
                 .name
-                .eq_ignore_ascii_case(&parent_table.name);
+                .eq_ignore_ascii_case(parent_table.name.as_str());
         let is_deferred = resolver.fk_is_deferred(&pref.fk);
         // Skip only when it cannot repair anything: non-deferred and not self-referencing
         if !force_immediate && !is_deferred && !is_self_ref {

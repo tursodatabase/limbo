@@ -596,7 +596,7 @@ fn open_authid_cursors(
     };
     let name_index = schema
         .get_indices(NamespaceId::ROOT, AUTHID_TABLE_NAME)
-        .find(|index| index.name == AUTHID_NAME_INDEX_NAME)
+        .find(|index| index.name.as_str() == AUTHID_NAME_INDEX_NAME)
         .cloned()
         .ok_or_else(|| LimboError::Corrupt(format!("{AUTHID_TABLE_NAME} has no name index")))?;
     let table_cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(table.clone()));

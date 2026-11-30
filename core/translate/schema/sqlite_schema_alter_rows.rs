@@ -498,7 +498,7 @@ fn emit_update_of_table_sql(
         id: namespace,
     };
     let stored_name = resolver.mangle_name(namespace, name);
-    let sql = table.to_sql_as(&resolver.mangle_name(namespace, &table.declared_name));
+    let sql = table.to_sql_as(&resolver.mangle_name(namespace, table.name.as_str()));
     emit_update_of_stored_sql(
         program,
         ctx,

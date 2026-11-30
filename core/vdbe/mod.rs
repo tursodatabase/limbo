@@ -1466,6 +1466,16 @@ impl ProgramState {
         self.parameters.get(i).cloned().unwrap_or(Value::Null)
     }
 
+    /// Whether this statement is stepping an MVCC commit state machine: its
+    /// own commit, or the commit of the transaction `nextval()` opens.
+    pub(crate) fn has_active_mvcc_commit(&self) -> bool {
+        self.sequence_inner_commit.is_some()
+            || matches!(
+                self.commit_state,
+                CommitState::CommittingMvcc { .. } | CommitState::CommittingAttachedMvcc { .. }
+            )
+    }
+
     pub fn reset(&mut self, max_registers: Option<usize>, max_cursors: Option<usize>) {
         turso_assert!(
             !self.is_active_read && !self.is_active_destroy,
@@ -4536,6 +4546,41 @@ fn read_serial_type(header: &mut &[u8]) -> Result<u64> {
     let (serial_type, rest) = split_varint(bytes)?;
     *header = rest;
     Ok(serial_type)
+}
+
+/// The type of the value that the record `payload` stores in `column`, read
+/// from its serial type, or `None` when the record has fewer columns.
+pub(crate) fn record_column_type(
+    payload: &[u8],
+    column: usize,
+) -> Result<Option<crate::types::ValueType>> {
+    let mut header = crate::types::ValueIterator::new(payload)?.header_section_ref();
+    for _ in 0..column {
+        if header.is_empty() {
+            return Ok(None);
+        }
+        read_serial_type(&mut header)?;
+    }
+    if header.is_empty() {
+        return Ok(None);
+    }
+    use crate::types::{SerialType, SerialTypeKind, ValueType};
+    // Serial type 7 is a REAL even when its bits are a NaN, which reads as NULL.
+    let value_type = match SerialType::try_from(read_serial_type(&mut header)?)?.kind() {
+        SerialTypeKind::Null => ValueType::Null,
+        SerialTypeKind::I8
+        | SerialTypeKind::I16
+        | SerialTypeKind::I24
+        | SerialTypeKind::I32
+        | SerialTypeKind::I48
+        | SerialTypeKind::I64
+        | SerialTypeKind::ConstInt0
+        | SerialTypeKind::ConstInt1 => ValueType::Integer,
+        SerialTypeKind::F64 => ValueType::Float,
+        SerialTypeKind::Text => ValueType::Text,
+        SerialTypeKind::Blob => ValueType::Blob,
+    };
+    Ok(Some(value_type))
 }
 
 /// Puts a TEXT value in a register that does not hold text yet.

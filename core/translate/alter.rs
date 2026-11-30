@@ -320,7 +320,7 @@ fn emit_add_column_custom_type_default_check(
                 program,
                 column,
                 default_expr,
-                &original_btree.name,
+                &original_btree.name.to_ascii_lowercase(),
                 default_reg,
                 resolver,
             )
@@ -419,7 +419,7 @@ fn emit_column_constraints_validation(
     let (new_column_idx, _) = resolved_table.get_column(new_column_name).ok_or_else(|| {
         LimboError::ParseError(format!(
             "new generated column unexpectedly missing from table {}",
-            resolved_table.name
+            resolved_table.name.to_ascii_lowercase()
         ))
     })?;
 
@@ -481,6 +481,7 @@ fn emit_column_constraints_validation(
             let type_passed = program.allocate_label();
             program.emit_insn(Insn::IsType {
                 reg: result_reg,
+                column: None,
                 target_pc: type_passed,
                 value_type,
             });
@@ -508,7 +509,7 @@ fn emit_column_constraints_validation(
                 std::slice::from_ref(column),
                 store_reg,
                 None,
-                &table.name,
+                &table.name.to_ascii_lowercase(),
                 &ColumnLayout::Identity { column_count: 1 },
             )?;
         }
@@ -522,7 +523,7 @@ fn emit_column_constraints_validation(
                 op: Operation::default_scan_for(&table),
                 unmatched_right_rows_plan: None,
                 table,
-                identifier: resolved_table.name.clone(),
+                identifier: resolved_table.name.to_ascii_lowercase(),
                 has_alias: false,
                 internal_id: program.table_reference_counter.next(),
                 join_info: None,
@@ -770,7 +771,7 @@ pub fn translate_alter_table(
                 if let Some((pos_in_index, indexed_col)) = maybe_indexed_col {
                     return Err(LimboError::ParseError(format!(
                         "cannot drop column \"{column_name}\": it is referenced in the index {}; position in index is {pos_in_index}, position in table is {}",
-                        index.name, indexed_col.pos_in_table
+                        index.name.as_str(), indexed_col.pos_in_table
                     )));
                 }
                 // Referenced in expression index
@@ -779,7 +780,7 @@ pub fn translate_alter_table(
                         if check_expr_references_column(expr, &col_normalized) {
                             return Err(LimboError::ParseError(format!(
                                 "error in index {} after drop column: no such column: {column_name}",
-                                index.name
+                                index.name.as_str()
                             )));
                         }
                     }
@@ -1051,7 +1052,7 @@ pub fn translate_alter_table(
             program.emit_insn(Insn::DropColumn {
                 db: database_id,
                 namespace: namespace.id,
-                table: btree.name.clone(),
+                table: btree.name.to_ascii_lowercase(),
                 column_index: dropped_index,
             });
         }
@@ -1108,7 +1109,7 @@ pub fn translate_alter_table(
             if btree.columns().len() >= crate::types::MAX_COLUMN {
                 return Err(LimboError::ParseError(format!(
                     "too many columns on {}",
-                    btree.name
+                    btree.name.to_ascii_lowercase()
                 )));
             }
 
@@ -1166,7 +1167,12 @@ pub fn translate_alter_table(
                             .iter()
                             .filter_map(|c| c.name.as_deref())
                             .collect();
-                        validate_check_expr(expr, &btree.name, &column_names, &resolver.catalog)?;
+                        validate_check_expr(
+                            expr,
+                            btree.name.as_str(),
+                            &column_names,
+                            &resolver.catalog,
+                        )?;
                         btree.check_constraints.push(CheckConstraint::new(
                             constraint.name.as_ref(),
                             expr,
@@ -1519,7 +1525,7 @@ pub fn translate_alter_table(
                     old_column_name,
                     col_name,
                 )? {
-                    renamed_index_methods.push((index.name.clone(), attachment));
+                    renamed_index_methods.push((index.name.as_str().to_string(), attachment));
                 }
             }
 
@@ -1719,7 +1725,12 @@ pub fn translate_alter_table(
                     .collect();
                 for constraint in &definition.constraints {
                     if let ast::ColumnConstraint::Check { expr, .. } = &constraint.constraint {
-                        validate_check_expr(expr, &table.name, &column_names, &resolver.catalog)?;
+                        validate_check_expr(
+                            expr,
+                            table.name.as_str(),
+                            &column_names,
+                            &resolver.catalog,
+                        )?;
                     }
                 }
                 Some(table)
@@ -2236,7 +2247,7 @@ fn reject_change_of_indexed_column_order(
                     Some(_) if new_column.type_ordering().is_some() => {
                         return Err(LimboError::ParseError(format!(
                             "cannot ALTER COLUMN \"{column_name}\": index {} names a COLLATE for it, and the new type has its own order",
-                            index.name
+                            index.name.as_str()
                         )));
                     }
                     Some(_) => false,
@@ -2259,7 +2270,7 @@ fn reject_change_of_indexed_column_order(
             if order_changes {
                 return Err(LimboError::ParseError(format!(
                     "cannot ALTER COLUMN \"{column_name}\": it changes how the column sorts, and index {} is sorted by it",
-                    index.name
+                    index.name.as_str()
                 )));
             }
         }
@@ -2436,7 +2447,7 @@ fn validate_indexes_can_be_rewritten(
         {
             return Err(LimboError::ParseError(format!(
                 "cannot ALTER COLUMN \"{column_name}\": rebuilding affected custom index {} is not supported",
-                index.name
+                index.name.as_str()
             )));
         }
     }
@@ -2515,7 +2526,7 @@ fn emit_rewrite_table_rows(
 
     let non_virtual_column_count = layout.num_non_virtual_cols();
     let root_page = rewritten_table.root_page;
-    let table_name = rewritten_table.name.clone();
+    let table_name = rewritten_table.name.to_ascii_lowercase();
     let affinity_str = non_virtual_affinity_str(rewritten_table);
     let cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(original_btree.clone()));
 
@@ -2673,7 +2684,7 @@ fn emit_strict_column_conversion(
         rewritten_table.columns(),
         start_reg,
         Some(&column_mask),
-        &rewritten_table.name,
+        &rewritten_table.name.to_ascii_lowercase(),
         layout,
     )?;
     program.emit_insn(Insn::TypeCheck {

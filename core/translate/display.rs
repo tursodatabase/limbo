@@ -122,10 +122,11 @@ impl Display for SelectPlan {
 
             match &reference.op {
                 Operation::Scan(scan) => {
-                    let table_name = if reference.table.get_name() == reference.identifier {
-                        reference.identifier.clone()
+                    let table_name = reference.table.legacy_name();
+                    let table_name = if table_name == reference.identifier {
+                        table_name
                     } else {
-                        format!("{} AS {}", reference.table.get_name(), reference.identifier)
+                        format!("{} AS {}", table_name, reference.identifier)
                     };
 
                     match scan {
@@ -135,13 +136,13 @@ impl Display for SelectPlan {
                                     writeln!(
                                         f,
                                         "{indent}SCAN {table_name} USING COVERING INDEX {}",
-                                        index.name
+                                        index.name.as_str()
                                     )?;
                                 } else {
                                     writeln!(
                                         f,
                                         "{indent}SCAN {table_name} USING INDEX {}",
-                                        index.name
+                                        index.name.as_str()
                                     )?;
                                 }
                             } else {
@@ -186,7 +187,7 @@ impl Display for SelectPlan {
                             writeln!(
                                 f,
                                 "{indent}SEARCH {} USING {covering}INDEX {}{constraints}{left_join_suffix}",
-                                reference.identifier, index.name
+                                reference.identifier, index.name.as_str()
                             )?;
                         }
                         Search::InSeek {
@@ -205,7 +206,7 @@ impl Display for SelectPlan {
                             writeln!(
                                 f,
                                 "{indent}SEARCH {} USING {covering}INDEX {}{constraint}{left_join_suffix}",
-                                reference.identifier, index.name
+                                reference.identifier, index.name.as_str()
                             )?;
                         }
                     }
@@ -245,10 +246,11 @@ impl Display for DeletePlan {
 
             match &reference.op {
                 Operation::Scan(scan) => {
-                    let table_name = if reference.table.get_name() == reference.identifier {
-                        reference.identifier.clone()
+                    let table_name = reference.table.legacy_name();
+                    let table_name = if table_name == reference.identifier {
+                        table_name
                     } else {
-                        format!("{} AS {}", reference.table.get_name(), reference.identifier)
+                        format!("{} AS {}", table_name, reference.identifier)
                     };
 
                     match scan {
@@ -258,13 +260,13 @@ impl Display for DeletePlan {
                                     writeln!(
                                         f,
                                         "{indent}DELETE FROM {table_name} USING COVERING INDEX {}",
-                                        index.name
+                                        index.name.as_str()
                                     )?;
                                 } else {
                                     writeln!(
                                         f,
                                         "{indent}DELETE FROM {table_name} USING INDEX {}",
-                                        index.name
+                                        index.name.as_str()
                                     )?;
                                 }
                             } else {
@@ -300,7 +302,9 @@ impl Display for DeletePlan {
                         writeln!(
                             f,
                             "{}SEARCH {} USING INDEX {}",
-                            indent, reference.identifier, index.name
+                            indent,
+                            reference.identifier,
+                            index.name.as_str()
                         )?;
                     }
                     Search::InSeek {
@@ -314,7 +318,9 @@ impl Display for DeletePlan {
                         writeln!(
                             f,
                             "{}SEARCH {} USING INDEX {}{constraint}",
-                            indent, reference.identifier, index.name
+                            indent,
+                            reference.identifier,
+                            index.name.as_str()
                         )?;
                     }
                 },
@@ -360,10 +366,11 @@ impl fmt::Display for UpdatePlan {
 
             match &reference.op {
                 Operation::Scan(scan) => {
-                    let table_name = if reference.table.get_name() == reference.identifier {
-                        reference.identifier.clone()
+                    let table_name = reference.table.legacy_name();
+                    let table_name = if table_name == reference.identifier {
+                        table_name
                     } else {
-                        format!("{} AS {}", reference.table.get_name(), reference.identifier)
+                        format!("{} AS {}", table_name, reference.identifier)
                     };
 
                     match scan {
@@ -374,13 +381,13 @@ impl fmt::Display for UpdatePlan {
                                     writeln!(
                                         f,
                                         "{indent}{action} {table_name} USING COVERING INDEX {}",
-                                        index.name
+                                        index.name.as_str()
                                     )?;
                                 } else {
                                     writeln!(
                                         f,
                                         "{indent}{action} {table_name} USING INDEX {}",
-                                        index.name
+                                        index.name.as_str()
                                     )?;
                                 }
                             } else {
@@ -420,7 +427,9 @@ impl fmt::Display for UpdatePlan {
                         writeln!(
                             f,
                             "{}SEARCH {} USING INDEX {}",
-                            indent, reference.identifier, index.name
+                            indent,
+                            reference.identifier,
+                            index.name.as_str()
                         )?;
                     }
                     Search::InSeek {
@@ -434,7 +443,9 @@ impl fmt::Display for UpdatePlan {
                         writeln!(
                             f,
                             "{}SEARCH {} USING INDEX {}{constraint}",
-                            indent, reference.identifier, index.name
+                            indent,
+                            reference.identifier,
+                            index.name.as_str()
                         )?;
                     }
                 },
@@ -604,8 +615,8 @@ impl WriteSql for JoinedTable {
     fn write_sql<C: ToSqlContext>(&self, s: &mut SqlWriter<'_>, _context: &C) -> fmt::Result {
         match &self.table {
             Table::BTree(..) | Table::Virtual(..) | Table::RecursiveCteInput(..) => {
-                let name = self.table.get_name();
-                s.text(name)?;
+                let name = self.table.legacy_name();
+                s.text(&name)?;
                 if self.identifier != name {
                     s.keyword("AS")?;
                     s.text(&self.identifier)?;
@@ -776,7 +787,7 @@ impl WriteSql for DeletePlan {
 
         s.keyword("DELETE")?;
         s.keyword("FROM")?;
-        s.text(table.table.get_name())?;
+        s.text(&table.table.legacy_name())?;
 
         if !self.where_clause.is_empty() {
             s.keyword("WHERE")?;
@@ -806,7 +817,7 @@ impl WriteSql for UpdatePlan {
         let context = &PlanContext(&context);
 
         s.keyword("UPDATE")?;
-        s.text(table.table.get_name())?;
+        s.text(&table.table.legacy_name())?;
         s.keyword("SET")?;
 
         s.comma(

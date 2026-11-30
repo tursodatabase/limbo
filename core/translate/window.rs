@@ -3,6 +3,7 @@ use crate::ast::Name;
 use crate::ast::{Expr, FrameBound, Literal, Over, SortOrder, TableInternalId};
 use crate::function::{AccumulatorFunc, AggFunc, WindowFunc};
 use crate::namespace::NamespaceRef;
+use crate::schema::ident::Ident;
 use crate::schema::{BTreeCharacteristics, BTreeTable, Index, IndexColumn, Table};
 use crate::schema::{RangeOffsets, TypeDef};
 use crate::sync::Arc;
@@ -714,7 +715,11 @@ fn allocate_window_minmax(
             .expect("min/max window calls must have one argument");
         let collation = ExprContext::new(Some(table_references), resolver).expr_collation(arg)?;
         let index = Arc::new(Index {
-            name: format!("window_minmax_{}_{}", program.offset().as_offset_int(), i),
+            name: Ident::new(format!(
+                "window_minmax_{}_{}",
+                program.offset().as_offset_int(),
+                i
+            )),
             table_name: String::new(),
             root_page: 0,
             columns: crate::alloc::vec![
@@ -1413,7 +1418,7 @@ impl EmitWindow {
             },
             src_column_count,
             expressions_referencing_subquery,
-            buffer_table_name: buffer_table.name.clone(),
+            buffer_table_name: buffer_table.name.to_ascii_lowercase(),
             minmax,
         }));
 

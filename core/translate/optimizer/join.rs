@@ -890,8 +890,8 @@ fn join_lhs_and_rhs<'a, 'w>(
                 && rhs_table_reference.row_filter.is_none();
 
             tracing::debug!(
-                lhs_table = build_table.table.get_name(),
-                rhs_table = rhs_table_reference.table.get_name(),
+                lhs_table = build_table.table.name(),
+                rhs_table = rhs_table_reference.table.name(),
                 allow_hash_join,
                 rhs_has_selective_seek,
                 rhs_builds_index,
@@ -1047,8 +1047,8 @@ fn join_lhs_and_rhs<'a, 'w>(
                                 *materialize_build_input = false;
                             }
                             tracing::debug!(
-                                lhs_table = build_table.table.get_name(),
-                                rhs_table = rhs_table_reference.table.get_name(),
+                                lhs_table = build_table.table.name(),
+                                rhs_table = rhs_table_reference.table.name(),
                                 materialize_build_input = *materialize_build_input,
                                 needs_materialization,
                                 estimated_materialized_rows,
@@ -2557,6 +2557,7 @@ mod tests {
     use super::*;
     use crate::alloc::TursoSliceExt;
     use crate::namespace::NamespaceRef;
+    use crate::schema::ident::Ident;
     use crate::{
         schema::{
             BTreeCharacteristics, BTreeTable, ColDef, ColDefFlags, Column, Index, IndexColumn,
@@ -3335,7 +3336,7 @@ mod tests {
         let mut access_methods_arena = Vec::new();
         let mut available_indexes = AvailableIndexes::default();
         let index = Arc::new(Index {
-            name: "sqlite_autoindex_test_table_1".to_string(),
+            name: Ident::new("sqlite_autoindex_test_table_1".to_string()),
             table_name: "test_table".to_string(),
             where_clause: None,
             columns: crate::alloc::vec![IndexColumn::new(
@@ -3396,7 +3397,7 @@ mod tests {
         let (iter_dir, index, constraint_refs) = _as_btree(access_method);
         assert!(!constraint_refs.is_empty());
         assert!(iter_dir == IterationDirection::Forwards);
-        assert!(index.as_ref().unwrap().name == "sqlite_autoindex_test_table_1");
+        assert!(index.as_ref().unwrap().name.as_str() == "sqlite_autoindex_test_table_1");
         assert!(constraint_refs.len() == 1);
         assert!(
             table_constraints[0].constraints
@@ -3433,7 +3434,7 @@ mod tests {
         let mut available_indexes = AvailableIndexes::default();
         // Index on the outer table (table1)
         let index1 = Arc::new(Index {
-            name: "index1".to_string(),
+            name: Ident::new("index1".to_string()),
             table_name: "table1".to_string(),
             where_clause: None,
             columns: crate::alloc::vec![IndexColumn::new(
@@ -3503,7 +3504,7 @@ mod tests {
         let (iter_dir, index, constraint_refs) = _as_btree(access_method);
         assert!(!constraint_refs.is_empty());
         assert!(iter_dir == IterationDirection::Forwards);
-        assert!(index.as_ref().unwrap().name == "index1");
+        assert!(index.as_ref().unwrap().name.as_str() == "index1");
         assert!(constraint_refs.len() == 1);
         assert!(
             table_constraints[TABLE1].constraints
@@ -3577,7 +3578,7 @@ mod tests {
                 // add primary key index called sqlite_autoindex_<tablename>_1
                 let index_name = format!("sqlite_autoindex_{table_name}_1");
                 let index = Arc::new(Index {
-                    name: index_name,
+                    name: Ident::new(index_name),
                     where_clause: None,
                     table_name: table_name.to_string(),
                     columns: crate::alloc::vec![IndexColumn::new(
@@ -3600,7 +3601,7 @@ mod tests {
                 );
             });
         let customer_id_idx = Arc::new(Index {
-            name: "orders_customer_id_idx".to_string(),
+            name: Ident::new("orders_customer_id_idx".to_string()),
             table_name: "orders".to_string(),
             where_clause: None,
             columns: crate::alloc::vec![IndexColumn::new(
@@ -3617,7 +3618,7 @@ mod tests {
             constraint_name: None,
         });
         let order_id_idx = Arc::new(Index {
-            name: "order_items_order_id_idx".to_string(),
+            name: Ident::new("order_items_order_id_idx".to_string()),
             table_name: "order_items".to_string(),
             where_clause: None,
             columns: crate::alloc::vec![IndexColumn::new(
@@ -3708,7 +3709,7 @@ mod tests {
         let access_method = &access_methods_arena[best_plan.data[0].1];
         let (iter_dir, index, constraint_refs) = _as_btree(access_method);
         assert!(iter_dir == IterationDirection::Forwards);
-        assert!(index.as_ref().unwrap().name == "sqlite_autoindex_customers_1");
+        assert!(index.as_ref().unwrap().name.as_str() == "sqlite_autoindex_customers_1");
         assert!(constraint_refs.len() == 1);
         let constraint = &table_constraints[TABLE_NO_CUSTOMERS].constraints
             [constraint_refs[0].eq.as_ref().unwrap().constraint_pos];
@@ -3717,7 +3718,7 @@ mod tests {
         let access_method = &access_methods_arena[best_plan.data[1].1];
         let (iter_dir, index, constraint_refs) = _as_btree(access_method);
         assert!(iter_dir == IterationDirection::Forwards);
-        assert!(index.as_ref().unwrap().name == "orders_customer_id_idx");
+        assert!(index.as_ref().unwrap().name.as_str() == "orders_customer_id_idx");
         assert!(constraint_refs.len() == 1);
         let constraint = &table_constraints[TABLE_NO_ORDERS].constraints
             [constraint_refs[0].eq.as_ref().unwrap().constraint_pos];
@@ -3726,7 +3727,7 @@ mod tests {
         let access_method = &access_methods_arena[best_plan.data[2].1];
         let (iter_dir, index, constraint_refs) = _as_btree(access_method);
         assert!(iter_dir == IterationDirection::Forwards);
-        assert!(index.as_ref().unwrap().name == "order_items_order_id_idx");
+        assert!(index.as_ref().unwrap().name.as_str() == "order_items_order_id_idx");
         assert!(constraint_refs.len() == 1);
         let constraint = &table_constraints[TABLE_NO_ORDER_ITEMS].constraints
             [constraint_refs[0].eq.as_ref().unwrap().constraint_pos];
@@ -4132,7 +4133,7 @@ mod tests {
 
         // Create a two-column index on (x,y)
         let index = Arc::new(Index {
-            name: "idx_xy".to_string(),
+            name: Ident::new("idx_xy".to_string()),
             table_name: "t1".to_string(),
             where_clause: None,
             columns: crate::alloc::vec![
@@ -4237,7 +4238,7 @@ mod tests {
         let columns = _create_column_list(&["c1", "c2", "c3"], Type::Integer);
         let table = _create_btree_table("t1", columns);
         let index = Arc::new(Index {
-            name: "idx1".to_string(),
+            name: Ident::new("idx1".to_string()),
             table_name: "t1".to_string(),
             where_clause: None,
             columns: crate::alloc::vec![
@@ -4342,7 +4343,7 @@ mod tests {
         // Verify access method is a seek, and only uses the first column of the index
         let access_method = &access_methods_arena[best_plan.data[0].1];
         let (_, index, constraint_refs) = _as_btree(access_method);
-        assert!(index.as_ref().is_some_and(|i| i.name == "idx1"));
+        assert!(index.as_ref().is_some_and(|i| i.name.as_str() == "idx1"));
         assert!(constraint_refs.len() == 1);
         let constraint = &table_constraints[0].constraints
             [constraint_refs[0].eq.as_ref().unwrap().constraint_pos];
@@ -4361,7 +4362,7 @@ mod tests {
         let columns = _create_column_list(&["c1", "c2", "c3"], Type::Integer);
         let table = _create_btree_table("t1", columns);
         let index = Arc::new(Index {
-            name: "idx1".to_string(),
+            name: Ident::new("idx1".to_string()),
             table_name: "t1".to_string(),
             where_clause: None,
             columns: IndexColumn::new_many(vec!["c1", "c2", "c3"]),
@@ -4477,7 +4478,7 @@ mod tests {
         // The third column can't be used because the second is a range query.
         let access_method = &access_methods_arena[best_plan.data[0].1];
         let (_, index, constraint_refs) = _as_btree(access_method);
-        assert!(index.as_ref().is_some_and(|i| i.name == "idx1"));
+        assert!(index.as_ref().is_some_and(|i| i.name.as_str() == "idx1"));
         assert!(constraint_refs.len() == 2);
         let constraint = &table_constraints[0].constraints
             [constraint_refs[0].eq.as_ref().unwrap().constraint_pos];
@@ -4547,7 +4548,7 @@ mod tests {
         unique: bool,
     ) -> Arc<Index> {
         Arc::new(Index {
-            name: name.to_string(),
+            name: Ident::new(name.to_string()),
             table_name: table_name.to_string(),
             where_clause: None,
             columns: columns
@@ -4577,7 +4578,7 @@ mod tests {
         join_info: Option<JoinInfo>,
         internal_id: TableInternalId,
     ) -> JoinedTable {
-        let name = table.name.clone();
+        let name = table.name.to_ascii_lowercase();
         let table = Table::BTree(table);
         JoinedTable {
             op: Operation::default_scan_for(&table),
@@ -4706,7 +4707,7 @@ mod tests {
         // Index on t2.a
         let mut available_indexes = AvailableIndexes::default();
         let index_t2_a = Arc::new(Index {
-            name: "idx_t2_a".to_string(),
+            name: Ident::new("idx_t2_a".to_string()),
             table_name: "t2".to_string(),
             where_clause: None,
             columns: crate::alloc::vec![IndexColumn::new(
@@ -4795,7 +4796,7 @@ mod tests {
                     "t2 should use index idx_t2_a, not a hash join"
                 );
                 assert_eq!(
-                    index.as_ref().unwrap().name,
+                    index.as_ref().unwrap().name.as_str(),
                     "idx_t2_a",
                     "t2 should use index idx_t2_a"
                 );

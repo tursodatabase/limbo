@@ -1,5 +1,6 @@
 use crate::alloc::{TursoIteratorExt, TursoTryWithCapacityExt, TursoVecExt};
 use crate::ast::{CompoundOperator, Expr, Literal, SortOrder};
+use crate::schema::ident::Ident;
 use crate::schema::{Index, IndexColumn, PseudoCursorType};
 use crate::sync::Arc;
 use crate::translate::collate::{compound_column_collation, CollationSeq};
@@ -746,7 +747,7 @@ fn create_dedupe_index(
 
     let dedupe_index = Arc::new(Index {
         columns: dedupe_columns,
-        name: "compound_dedupe".to_string(),
+        name: Ident::new("compound_dedupe".to_string()),
         root_page: 0,
         ephemeral: true,
         table_name: String::new(),
@@ -949,7 +950,7 @@ fn create_collection_index(
 
     let index = Arc::new(Index {
         columns,
-        name: "compound_collection".to_string(),
+        name: Ident::new("compound_collection".to_string()),
         root_page: 0,
         ephemeral: true,
         table_name: String::new(),

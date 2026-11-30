@@ -6,6 +6,7 @@ use crate::function::Func;
 use crate::index_method::IndexMethodConfiguration;
 use crate::namespace::{is_reserved_object_name, NamespaceRef};
 use crate::numeric::Numeric;
+use crate::schema::ident::Ident;
 use crate::schema::{
     Column, GeneratedType, Schema, Table, EXPR_INDEX_SENTINEL, RESERVED_TABLE_PREFIXES,
 };
@@ -293,7 +294,7 @@ pub fn translate_create_index(
             index_method = Some(index_module.attach(
                 connection.dialect().as_ref(),
                 &IndexMethodConfiguration {
-                    table_name: tbl.name.clone(),
+                    table_name: tbl.name.to_ascii_lowercase(),
                     index_name: idx_name.clone(),
                     columns: columns.try_clone()?,
                     parameters,
@@ -302,8 +303,8 @@ pub fn translate_create_index(
         }
     }
     let idx = Arc::new(Index {
-        name: idx_name.clone(),
-        table_name: tbl.name.clone(),
+        name: Ident::new(idx_name.clone()),
+        table_name: tbl.name.to_ascii_lowercase(),
         root_page: 0, //  we dont have access till its created, after we parse the schema table
         columns,
         unique,
@@ -450,7 +451,7 @@ pub(crate) fn emit_refill_index(
         column_count: tbl.columns().len(),
     }));
     let columns = &idx.columns;
-    let tbl_name = normalize_ident(tbl.name.as_str());
+    let tbl_name = tbl.name.to_ascii_lowercase();
 
     let mut table_references = TableReferences::new(
         vec![JoinedTable {
@@ -543,7 +544,7 @@ pub(crate) fn emit_refill_index(
             start_reg: to_u32(start_reg),
             count: to_u32(columns.len() + 1),
             dest_reg: to_u32(record_reg),
-            index_name: Some(idx.name.clone()),
+            index_name: Some(idx.name.as_str().to_string()),
             affinity_str: None,
         });
 
@@ -643,7 +644,7 @@ pub(crate) fn emit_refill_index(
             start_reg: to_u32(start_reg),
             count: to_u32(columns.len() + 1),
             dest_reg: to_u32(record_reg),
-            index_name: Some(idx.name.clone()),
+            index_name: Some(idx.name.as_str().to_string()),
             affinity_str: None,
         });
         program.emit_insn(Insn::SorterInsert {
@@ -954,7 +955,7 @@ fn find_reindex_table_in_namespace(
         };
         Some(
             schema
-                .indices_including_backing(namespace.id, table.name.as_str())
+                .indices_including_backing(namespace.id, &table.name.to_ascii_lowercase())
                 .cloned()
                 .map(|index| (namespace, table.clone(), index))
                 .collect(),
@@ -1177,7 +1178,7 @@ fn has_qualified_columns(
             _ => return Ok(WalkControl::Continue),
         };
         let resolves = db_qualifier.is_none_or(|db| names_index_namespace(db.as_str()))
-            && table_qualifier.as_str().eq_ignore_ascii_case(&table.name)
+            && table.name.eq_ignore_ascii_case(table_qualifier.as_str())
             && table.get_column(column.as_str()).is_some();
         if !resolves {
             let table_column = format!("{}.{}", table_qualifier.as_str(), column.as_str());
@@ -1296,7 +1297,7 @@ fn validate_index_expression(expr: &Expr, table: &BTreeTable) -> bool {
         return false;
     }
 
-    let tbl_norm = normalize_ident(table.name.as_str());
+    let tbl_norm = table.name.to_ascii_lowercase();
     let has_col = |name: &str| {
         let n = normalize_ident(name);
         table
@@ -1486,7 +1487,7 @@ pub fn translate_drop_index(
     let mut maybe_index = None;
     let indexes: Vec<_> = resolver.with_schema(database_id, |s| {
         s.indexes(namespace.id)
-            .filter(|idx| idx.name == idx_name)
+            .filter(|idx| idx.name.as_str() == idx_name)
             .cloned()
             .collect()
     });
@@ -1511,6 +1512,7 @@ pub fn translate_drop_index(
     if let Some(ref idx) = maybe_index {
         if idx
             .name
+            .as_str()
             .starts_with(PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX)
         {
             return Err(crate::error::LimboError::InvalidArgument(
@@ -1594,7 +1596,7 @@ pub fn translate_optimize(
 
         resolver.with_schema(database_id, |schema| {
             for idx in schema.indexes(namespace.id) {
-                if idx.name == idx_name {
+                if idx.name.as_str() == idx_name {
                     if idx.index_method.is_some() && !idx.is_backing_btree_index() {
                         indexes_to_optimize.push((database_id, idx.clone()));
                     } else {

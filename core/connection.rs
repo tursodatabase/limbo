@@ -576,6 +576,10 @@ pub struct Connection {
     /// How many of `n_active_read_statements` free a b-tree
     /// (`PreparedProgram::destroys_btree`), as DROP TABLE and DROP INDEX do.
     pub(crate) n_active_destroy_statements: AtomicI32,
+    /// How many MVCC commit state machines of this connection exist, from
+    /// `CommitStateMachine::new` until they are dropped. While it is above 0,
+    /// only the statement stepping the commit may step (see `Statement::_step`).
+    pub(crate) n_active_mvcc_commits: AtomicI32,
     /// Prevents root statements and explicit checkpoints from overlapping on this connection.
     pub(crate) statement_activity: Arc<Mutex<StatementActivity>>,
     /// Whether pragma ignore_check_constraints=ON for this connection
@@ -2261,10 +2265,18 @@ impl Connection {
         }
     }
 
-    /// Close a connection and checkpoint.
+    /// Close a connection and checkpoint. Fails with `StatementsInProgress`
+    /// while an MVCC commit of this connection is in progress.
     pub fn close(&self) -> Result<()> {
         if self.is_closed() {
             return Ok(());
+        }
+        // Rolling back a transaction whose commit has built its log record
+        // would remove its rows in memory while recovery still replays them.
+        if self.n_active_mvcc_commits.load(Ordering::SeqCst) > 0 {
+            return Err(LimboError::StatementsInProgress(
+                "cannot close a connection while a commit is in progress",
+            ));
         }
         self.closed.store(true, Ordering::SeqCst);
         let pager = self.pager.load();
@@ -4984,6 +4996,12 @@ impl Connection {
             self.auto_commit.store(true, Ordering::SeqCst);
         }
         self.rollback_attached_wal_txns();
+        // The temp pager was rolled back with the attached pagers above, so
+        // its schema cookie is back at the committed value. The in-memory temp
+        // schema must go back to the committed snapshot too; otherwise it keeps
+        // DDL from this transaction and every later temp read reports a schema
+        // change.
+        self.rollback_temp_schema();
         self.index_methods_on_transaction_rolled_back();
         self.set_tx_state(TransactionState::None);
         self.set_tx_read_only(false);
@@ -5018,6 +5036,7 @@ impl Connection {
                 self.rollback_attached_mvcc_txs(clear_attached_schemas);
             }
             self.rollback_attached_wal_txns();
+            self.rollback_temp_schema();
             self.index_methods_on_transaction_rolled_back();
             self.set_tx_state(TransactionState::None);
             self.auto_commit.store(true, Ordering::SeqCst);
@@ -5025,7 +5044,6 @@ impl Connection {
             self.set_defer_foreign_keys(false);
         }
 
-        self.rollback_temp_schema();
         self.clear_tx_poison();
         self.set_cdc_transaction_id(-1);
         self.clear_named_savepoints();
