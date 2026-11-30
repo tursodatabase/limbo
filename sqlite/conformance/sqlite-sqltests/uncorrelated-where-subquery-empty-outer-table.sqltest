@@ -1,0 +1,111 @@
+@database :memory:
+
+# SQLite runs an uncorrelated subquery in WHERE inside the loop over the outer
+# table, behind a Once, so the subquery does not run when the outer table has
+# no rows. An error that the subquery would raise, such as an integer
+# overflow, must then not happen.
+
+setup overflow-subquery {
+    CREATE TABLE a(x INTEGER);
+    CREATE TABLE g(i INTEGER);
+    INSERT INTO g VALUES (-9223372036854775808);
+    CREATE TABLE s(i INTEGER);
+    INSERT INTO s VALUES (4611686018427387905), (4611686018427387906);
+}
+
+@setup overflow-subquery
+test select-where-subquery-empty-outer-table {
+    SELECT * FROM a WHERE (SELECT abs(i) FROM g);
+}
+expect {
+}
+
+@setup overflow-subquery
+test select-where-in-subquery-empty-outer-table {
+    SELECT * FROM a WHERE x IN (SELECT abs(i) FROM g);
+}
+expect {
+}
+
+@setup overflow-subquery
+test select-where-comparison-subquery-empty-outer-table {
+    SELECT * FROM a WHERE x = (SELECT abs(i) FROM g);
+}
+expect {
+}
+
+@setup overflow-subquery
+test select-join-on-subquery-empty-outer-table {
+    SELECT * FROM a JOIN a AS b ON (SELECT abs(i) FROM g);
+}
+expect {
+}
+
+@setup overflow-subquery
+test delete-where-subquery-empty-outer-table {
+    DELETE FROM a WHERE (SELECT SUM(i) FROM s);
+    SELECT count(*) FROM a;
+}
+expect {
+    0
+}
+
+@setup overflow-subquery
+test update-where-subquery-empty-outer-table {
+    UPDATE a SET x = 1 WHERE (SELECT SUM(i) FROM s);
+    SELECT count(*) FROM a;
+}
+expect {
+    0
+}
+
+# With a row in the outer table, the subquery runs and raises its error.
+@setup overflow-subquery
+test select-where-subquery-outer-table-has-row {
+    INSERT INTO a VALUES (1);
+    SELECT * FROM a WHERE (SELECT abs(i) FROM g);
+}
+expect error {
+    integer overflow
+}
+
+setup small-values {
+    CREATE TABLE a(x INTEGER);
+    CREATE TABLE g(i INTEGER);
+    INSERT INTO a VALUES (1), (2), (3), (NULL);
+    INSERT INTO g VALUES (2), (3), (NULL);
+}
+
+# The subquery runs once and its result is used for every row.
+@setup small-values
+test select-where-subquery-reused-for-each-row {
+    SELECT a.x, b.x FROM a, a AS b
+    WHERE b.x = (SELECT max(i) FROM g) AND a.x < (SELECT max(i) FROM g)
+    ORDER BY a.x;
+}
+expect {
+    1|3
+    2|3
+}
+
+@setup small-values
+test delete-where-in-subquery-reused-for-each-row {
+    DELETE FROM a WHERE x IN (SELECT i FROM g);
+    SELECT x FROM a ORDER BY x;
+}
+expect {
+
+    1
+}
+
+@setup small-values
+test update-where-subquery-reused-for-each-row {
+    UPDATE a SET x = x + 10 WHERE x < (SELECT max(i) FROM g);
+    SELECT x FROM a ORDER BY x;
+}
+expect {
+
+    3
+    11
+    12
+}

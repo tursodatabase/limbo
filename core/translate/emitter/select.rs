@@ -26,7 +26,7 @@ use crate::{
         select::emit_simple_count,
         subquery::{
             emit_from_clause_subqueries, emit_non_from_clause_subqueries_for_eval_at,
-            emit_non_from_clause_subqueries_for_phase,
+            emit_non_from_clause_subqueries_for_phase, run_where_subqueries_in_condition_loop,
         },
         values::emit_values,
         window::{emit_window_flush, EmitWindow},
@@ -95,6 +95,12 @@ pub fn emit_query<'a>(
     let after_main_loop_label = program.allocate_label();
     t_ctx.label_main_loop_end = Some(after_main_loop_label);
 
+    run_where_subqueries_in_condition_loop(
+        &mut plan.non_from_clause_subqueries,
+        &plan.where_clause,
+        &plan.table_references,
+        &plan.join_order,
+    );
     // Evaluate uncorrelated subqueries as early as possible, because even LIMIT can reference a subquery.
     // This must happen before VALUES emission since VALUES expressions may contain scalar subqueries.
     emit_non_from_clause_subqueries_for_eval_at(

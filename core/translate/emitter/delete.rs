@@ -27,7 +27,10 @@ use crate::{
             DeletePlan, EvalAt, JoinOrderMember, JoinedTable, NonFromClauseSubquery, Operation,
             ResultSetColumn, Search, TableReferences,
         },
-        subquery::{emit_non_from_clause_subqueries_for_eval_at, emit_non_from_clause_subquery},
+        subquery::{
+            emit_non_from_clause_subqueries_for_eval_at, emit_non_from_clause_subquery,
+            run_where_subqueries_in_condition_loop,
+        },
         trigger_exec::{fire_trigger, TriggerContext},
     },
     vdbe::{
@@ -106,6 +109,12 @@ fn emit_row_loop_delete(
     // Evaluate uncorrelated subqueries as early as possible (only for normal path without rowset)
     // For the rowset path, subqueries are handled by emit_program_for_select on the rowset_plan.
     if plan.rowset_plan.is_none() {
+        run_where_subqueries_in_condition_loop(
+            &mut plan.non_from_clause_subqueries,
+            &plan.where_clause,
+            &plan.table_references,
+            &join_order,
+        );
         emit_non_from_clause_subqueries_for_eval_at(
             program,
             &t_ctx.resolver,

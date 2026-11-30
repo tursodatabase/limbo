@@ -4775,6 +4775,11 @@ pub struct NonFromClauseSubquery {
     /// Run after this table, either because a later loop needs fewer calls or
     /// because this table's hash join loads columns the subquery reads.
     pub preferred_eval_after_table: Option<TableInternalId>,
+    /// Run this uncorrelated subquery in the loop that checks the WHERE term
+    /// that reads it, after that loop has a row, instead of before the loops.
+    /// SQLite runs it there too, so the subquery does not run, and cannot
+    /// raise an error, when the loops produce no rows.
+    pub run_in_condition_loop: bool,
 }
 
 impl NonFromClauseSubquery {
@@ -4814,7 +4819,10 @@ impl NonFromClauseSubquery {
                 return Ok(*evaluated_at);
             }
         };
-        let required_eval_at = eval_at_for_plan(plan, join_order, table_references)?;
+        let mut required_eval_at = eval_at_for_plan(plan, join_order, table_references)?;
+        if self.run_in_condition_loop && !join_order.is_empty() {
+            required_eval_at = required_eval_at.max(EvalAt::Loop(0));
+        }
         let preferred_eval_at = self
             .preferred_eval_after_table
             .and_then(|table_id| resolve_outer_ref_loop(table_id, join_order, table_references))
