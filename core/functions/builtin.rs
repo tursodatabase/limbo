@@ -14,9 +14,7 @@ use crate::info;
 #[cfg(feature = "json")]
 use crate::json;
 use crate::namespace::{mangle_name, NamespaceId};
-use crate::numeric::decimal::{
-    bigdecimal_to_blob, blob_to_bigdecimal, validate_precision_scale, Decimal,
-};
+use crate::numeric::decimal::Decimal;
 use crate::numeric::Numeric;
 use crate::stats::StatAccum;
 use crate::translate::roles;
@@ -1325,7 +1323,7 @@ pub(crate) fn exec_numeric_fit(
     Ok(match value {
         Value::Null => Value::Null,
         Value::Blob(stored) => {
-            let bd = blob_to_bigdecimal(stored)?;
+            let value = Decimal::from_blob(stored)?;
             let (
                 Value::Numeric(Numeric::Integer(precision)),
                 Value::Numeric(Numeric::Integer(scale)),
@@ -1335,8 +1333,7 @@ pub(crate) fn exec_numeric_fit(
                     "numeric_fit: precision and scale must be integers".to_string(),
                 ));
             };
-            let fitted = validate_precision_scale(&bd, *precision, *scale)?;
-            Value::from_blob(bigdecimal_to_blob(&fitted)?)
+            Value::from_blob(value.fit(*precision, *scale)?.to_blob())
         }
         other => {
             return Err(LimboError::InternalError(format!(

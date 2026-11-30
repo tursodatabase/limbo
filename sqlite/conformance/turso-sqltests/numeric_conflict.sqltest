@@ -87,7 +87,7 @@ test numeric-overflow-with-or-fail-is-an-error {
     INSERT OR FAIL INTO t VALUES (1, '1.5'), (2, '99999');
 }
 expect error {
-    numeric value out of range
+    numeric field overflow
 }
 
 @requires strict "uses STRICT tables"

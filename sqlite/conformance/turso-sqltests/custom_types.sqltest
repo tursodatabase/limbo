@@ -1785,7 +1785,7 @@ test numeric-precision-scale-out-of-range {
     INSERT INTO t1 VALUES (1, 9999.99);
 }
 expect error {
-    numeric value out of range
+    numeric field overflow
 }
 
 @requires strict "uses STRICT tables"
@@ -1828,16 +1828,16 @@ test numeric-zero-precision-rejected {
     INSERT INTO t1 VALUES (1, 5);
 }
 expect error {
-    numeric precision must be positive
+    NUMERIC precision 0 must be between 1 and 1000
 }
 
 @requires strict "uses STRICT tables"
-test numeric-scale-exceeds-precision-rejected {
+test numeric-scale-above-precision-refuses-a-whole-number {
     CREATE TABLE t1(id INTEGER PRIMARY KEY, val numeric(3,5)) STRICT;
     INSERT INTO t1 VALUES (1, 5);
 }
 expect error {
-    numeric scale
+    numeric field overflow
 }
 
 # AFTER UPDATE trigger should see decoded OLD and NEW values, not encoded blobs
