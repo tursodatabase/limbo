@@ -315,7 +315,7 @@ pub fn translate_analyze(
             });
             let target_idx_reg = program.alloc_register();
             program.emit_insn(Insn::String8 {
-                value: idx.name.to_string(),
+                value: idx.name.as_str().to_string(),
                 dest: target_idx_reg,
             });
             program.mark_last_insn_constant();
@@ -645,7 +645,7 @@ fn emit_index_stats(
     });
     program.mark_last_insn_constant();
     program.emit_insn(Insn::String8 {
-        value: index.name.to_string(),
+        value: index.name.as_str().to_string(),
         dest: record_start + 1,
     });
     program.mark_last_insn_constant();

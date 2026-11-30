@@ -343,7 +343,7 @@ impl<'a> RenameTable<'a> {
     pub fn renamed_automatic_indexes(&self) -> impl Iterator<Item = (&'a str, String)> + '_ {
         self.indexes.iter().filter_map(|index| {
             let new_name = renamed_automatic_index_name(
-                &index.name,
+                index.name.as_str(),
                 self.stored_old_name,
                 self.stored_new_name,
             )?;

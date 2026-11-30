@@ -1771,12 +1771,16 @@ impl Schema {
                     continue;
                 }
                 for index in indexes {
-                    if !is_user_relation_name(RelationKind::Index, &index.name)
+                    if !is_user_relation_name(RelationKind::Index, index.name.as_str())
                         || index.is_backing_btree_index()
                     {
                         continue;
                     }
-                    relations.push((*namespace, index.name.clone(), RelationKind::Index));
+                    relations.push((
+                        *namespace,
+                        index.name.as_str().to_string(),
+                        RelationKind::Index,
+                    ));
                 }
             }
         }
@@ -2697,7 +2701,7 @@ impl Schema {
         !objects
             .indexes
             .iter()
-            .any(|idx| idx.1.iter().any(|i| i.name == name))
+            .any(|idx| idx.1.iter().any(|i| i.name.as_str() == name))
     }
 
     pub fn add_materialized_view(
@@ -3285,7 +3289,7 @@ impl Schema {
     }
 
     pub fn add_index(&mut self, namespace: NamespaceId, index: Arc<Index>) -> Result<()> {
-        self.check_object_name_conflict(namespace, &index.name, SchemaObjectType::Index)?;
+        self.check_object_name_conflict(namespace, index.name.as_str(), SchemaObjectType::Index)?;
         let table_name = normalize_ident(&index.table_name);
         // We must add the new index to the front of the deque, because SQLite stores index definitions as a linked list
         // where the newest parsed index entry is at the head of list. If we would add it to the back of a regular Vec for example,
@@ -3365,7 +3369,7 @@ impl Schema {
             .filter(|method| !method.definition().backing_btree)
             .any(|method| {
                 method.backing_schema().indexes.iter().any(|owned| {
-                    normalize_ident(&owned.name) == normalize_ident(&backing_btree.name)
+                    normalize_ident(&owned.name) == normalize_ident(backing_btree.name.as_str())
                 })
             })
     }
@@ -3390,7 +3394,7 @@ impl Schema {
             .indexes
             .get(&name)?
             .iter()
-            .find(|index| index.name == index_name)
+            .find(|index| index.name.as_str() == index_name)
     }
 
     pub fn remove_indices_for_table(&mut self, namespace: NamespaceId, table_name: &str) {
@@ -3405,8 +3409,9 @@ impl Schema {
             .indexes
             .get_mut(&name)
             .expect("Must have the index")
-            .retain_mut(|other_idx| other_idx.name != idx.name);
-        self.analyze_stats.remove_index(namespace, &name, &idx.name);
+            .retain_mut(|other_idx| !other_idx.name.eq_ignore_ascii_case(idx.name.as_str()));
+        self.analyze_stats
+            .remove_index(namespace, &name, idx.name.as_str());
     }
 
     pub fn table_has_indexes(&self, namespace: NamespaceId, table_name: &str) -> bool {
@@ -3779,8 +3784,8 @@ impl Schema {
                 table.as_ref(),
                 self,
             )?;
-            let index_name = self.demangle_name(&index.name).1.to_string();
-            index.name = index_name;
+            let index_name = self.demangle_name(index.name.as_str()).1.to_string();
+            index.name = Ident::new(index_name);
             index.table_name = table.name.to_ascii_lowercase();
             self.add_index(namespace, Arc::new(index))?;
         }
@@ -4057,10 +4062,10 @@ impl Schema {
                     .find_map(|t| t.btree().filter(|bt| bt.root_page == table_root));
                 if let Some(state_table) = state_table {
                     let mut index = create_dbsp_state_index(index_root, &state_table)?;
-                    index.name = format!(
+                    index.name = Ident::new(format!(
                         "sqlite_autoindex_{}_1",
                         state_table.name.to_ascii_lowercase()
-                    );
+                    ));
                     if let Err(e) = self.add_index(NamespaceId::ROOT, std::sync::Arc::new(index)) {
                         if !e.to_string().contains("already exists") {
                             return Err(e);
@@ -6300,6 +6305,7 @@ impl BTreeTable {
         self.get_rowid_alias_column().is_none()
             && index
                 .name
+                .as_str()
                 .starts_with(crate::util::PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX)
             && index.columns.len() == self.primary_key_columns.len()
             && index
@@ -9078,7 +9084,10 @@ pub fn sqlite_schema_table() -> Result<BTreeTable> {
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct Index {
-    pub name: String,
+    /// The name of the index. It is not yet the name as written in each
+    /// case: the code that makes an index from a statement puts the name in
+    /// lowercase.
+    pub name: Ident,
     pub table_name: String,
     pub root_page: i64,
     pub columns: Vec<IndexColumn>,
@@ -9251,7 +9260,7 @@ impl Index {
                     };
                     let descriptor = module.attach(dialect, &configuration)?;
                     Ok(Index {
-                        name: index_name,
+                        name: Ident::new(index_name),
                         table_name: normalize_ident(tbl_name.as_str()),
                         root_page,
                         columns: index_columns,
@@ -9265,7 +9274,7 @@ impl Index {
                     })
                 } else {
                     Ok(Index {
-                        name: index_name,
+                        name: Ident::new(index_name),
                         table_name: normalize_ident(tbl_name.as_str()),
                         root_page,
                         columns: index_columns,
@@ -9342,7 +9351,7 @@ impl Index {
         assert!(primary_keys.len() == column_count);
 
         Ok(Index {
-            name: normalize_ident(index_name.as_str()),
+            name: Ident::new(normalize_ident(index_name.as_str())),
             table_name: table.name.to_ascii_lowercase(),
             root_page,
             columns: primary_keys,
@@ -9396,7 +9405,7 @@ impl Index {
         }
 
         Ok(Index {
-            name: normalize_ident(index_name.as_str()),
+            name: Ident::new(normalize_ident(index_name.as_str())),
             table_name: table.name.to_ascii_lowercase(),
             root_page,
             columns: unique_cols,
@@ -9567,7 +9576,7 @@ impl Index {
             assert!(
                 matches.next().is_none(),
                 "multiple table references match the table of partial index {}",
-                self.name
+                self.name.as_str()
             );
             target
         });

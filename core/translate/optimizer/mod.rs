@@ -12,6 +12,7 @@ use super::{
 use crate::alloc::{TursoIteratorExt, TursoVecExt};
 use crate::ast::RefAct;
 use crate::ast::{self, Expr, SortOrder, SubqueryType, TableInternalId, TriggerEvent};
+use crate::schema::ident::Ident;
 use crate::schema::GeneratedType;
 use crate::translate::plan::{BitSet, ColumnMask, MultiIndexBranchAccess};
 use crate::translate::planner::{table_mask_from_expr, TableMask};
@@ -1802,7 +1803,7 @@ fn update_write_set_reason(
         if plan
             .indexes_to_update
             .iter()
-            .any(|updated| updated.name == index.name)
+            .any(|updated| updated.name.eq_ignore_ascii_case(index.name.as_str()))
         {
             break 'requires Some(DmlSafetyReason::KeyMutation);
         }
@@ -4571,11 +4572,11 @@ fn ephemeral_index_build(
         }
     }
     let ephemeral_index = Index {
-        name: format!(
+        name: Ident::new(format!(
             "ephemeral_{}_{}",
             table_reference.table.legacy_name(),
             table_reference.internal_id
-        ),
+        )),
         columns: ephemeral_columns,
         unique: false,
         ephemeral: true,

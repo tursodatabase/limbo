@@ -313,7 +313,7 @@ fn emit_values_to_index(
             start_reg: to_u32(record_start),
             count: to_u32(record_count),
             dest_reg: to_u32(record_reg),
-            index_name: Some(index.name.clone()),
+            index_name: Some(index.name.as_str().to_string()),
             affinity_str: affinity_str.as_ref().map(|s| (**s).clone()),
         });
         program.emit_insn(Insn::IdxInsert {

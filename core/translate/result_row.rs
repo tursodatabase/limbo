@@ -257,7 +257,7 @@ pub fn emit_columns_to_destination(
                     start_reg: to_u32(record_start),
                     count: to_u32(record_count),
                     dest_reg: to_u32(record_reg),
-                    index_name: Some(dedupe_index.name.clone()),
+                    index_name: Some(dedupe_index.name.as_str().to_string()),
                     affinity_str: affinity_str.as_ref().map(|s| (**s).clone()),
                 });
                 program.emit_insn(Insn::IdxInsert {
@@ -352,7 +352,7 @@ pub fn emit_columns_to_destination(
                     start_reg: to_u32(start_reg),
                     count: to_u32(num_columns),
                     dest_reg: to_u32(record_reg),
-                    index_name: Some(index.name.clone()),
+                    index_name: Some(index.name.as_str().to_string()),
                     affinity_str: None,
                 });
                 program.emit_insn(Insn::Found {
@@ -449,7 +449,7 @@ pub fn emit_columns_to_destination(
                         start_reg: to_u32(queue_row_start_reg),
                         count: to_u32(sort_key_column_count + 1 + num_columns),
                         dest_reg: to_u32(record_reg),
-                        index_name: Some(index.name.clone()),
+                        index_name: Some(index.name.as_str().to_string()),
                         affinity_str: None,
                     });
                     program.emit_insn(Insn::IdxInsert {

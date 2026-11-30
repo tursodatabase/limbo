@@ -80,7 +80,7 @@ pub fn insn_to_row(
         let cursor_type = &program.cursor_ref[cursor_id].1;
         let name = match cursor_type {
             CursorType::BTreeTable(table) => table.name.to_ascii_lowercase(),
-            CursorType::BTreeIndex(index) => index.name.clone(),
+            CursorType::BTreeIndex(index) => index.name.as_str().to_string(),
             CursorType::IndexMethod(descriptor) => descriptor.definition().index_name.to_string(),
             CursorType::Pseudo(_) => "pseudo".to_string(),
             CursorType::VirtualTable(virtual_table) => virtual_table.name.clone(),
@@ -2172,9 +2172,9 @@ pub fn insn_to_row(
                 0,
                 0,
                 0,
-                Value::build_text(index.name.clone()),
+                Value::build_text(index.name.as_str().to_string()),
                 0,
-                format!("DROP INDEX {}", index.name),
+                format!("DROP INDEX {}", index.name.as_str()),
             ),
             Insn::Close { cursor_id } => (
                 "Close",

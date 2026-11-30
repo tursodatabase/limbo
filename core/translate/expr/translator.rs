@@ -2917,21 +2917,22 @@ fn translate_column_expr(
                                 .or(index_cursor_id)
                                 .expect("cursor should be opened")
                         };
-                        let column = if read_from_index {
-                            let index = program.resolve_index_for_cursor_id(
-                                index_cursor_id.expect("index cursor should be opened"),
-                            );
-                            index
-                                .column_table_pos_to_index_pos(*column)
-                                .unwrap_or_else(|| {
-                                    panic!(
+                        let column =
+                            if read_from_index {
+                                let index = program.resolve_index_for_cursor_id(
+                                    index_cursor_id.expect("index cursor should be opened"),
+                                );
+                                index
+                                    .column_table_pos_to_index_pos(*column)
+                                    .unwrap_or_else(|| {
+                                        panic!(
                                         "index {} does not contain column number {} of table {}",
-                                        index.name, column, table_ref_id
+                                        index.name.as_str(), column, table_ref_id
                                     )
-                                })
-                        } else {
-                            *column
-                        };
+                                    })
+                            } else {
+                                *column
+                            };
 
                         emit_stored_column(
                             program,

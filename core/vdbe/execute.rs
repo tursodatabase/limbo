@@ -17334,11 +17334,11 @@ pub fn op_rename_table(
                 let index = Arc::make_mut(index);
                 normalized_to.clone_into(&mut index.table_name);
                 if let Some(name) = crate::util::renamed_automatic_index_name(
-                    &index.name,
+                    index.name.as_str(),
                     &mangled_from,
                     &mangled_to,
                 ) {
-                    index.name = name;
+                    index.name = Ident::new(name);
                 }
             });
 
@@ -18060,7 +18060,7 @@ pub fn op_alter_column(
             }
             if let Some((_, attachment)) = renamed_index_methods
                 .iter()
-                .find(|(name, _)| *name == idx.name)
+                .find(|(name, _)| name == idx.name.as_str())
             {
                 idx.index_method = Some(attachment.clone());
             }

@@ -1,6 +1,7 @@
 use super::*;
 use crate::alloc::TursoIteratorExt;
 use crate::function::AggFunc;
+use crate::schema::ident::Ident;
 use crate::translate::expr_context::ExprContext;
 
 pub fn init_distinct(
@@ -215,11 +216,9 @@ impl InitLoop {
                                         .collect()
                                 });
                         for index in &indices {
-                            if table
-                                .op
-                                .index()
-                                .is_some_and(|table_index| table_index.name == index.name)
-                            {
+                            if table.op.index().is_some_and(|table_index| {
+                                table_index.name.eq_ignore_ascii_case(index.name.as_str())
+                            }) {
                                 continue;
                             }
                             let cursor_id = program.alloc_cursor_index(
@@ -335,11 +334,9 @@ impl InitLoop {
                                                 .collect()
                                         });
                                 for index in &indices {
-                                    if table
-                                        .op
-                                        .index()
-                                        .is_some_and(|table_index| table_index.name == index.name)
-                                    {
+                                    if table.op.index().is_some_and(|table_index| {
+                                        table_index.name.eq_ignore_ascii_case(index.name.as_str())
+                                    }) {
                                         continue;
                                     }
                                     let cursor_id = program.alloc_cursor_index(
@@ -441,11 +438,9 @@ impl InitLoop {
                                         .collect()
                                 });
                         for index in &indices {
-                            if table
-                                .op
-                                .index()
-                                .is_some_and(|table_index| table_index.name == index.name)
-                            {
+                            if table.op.index().is_some_and(|table_index| {
+                                table_index.name.eq_ignore_ascii_case(index.name.as_str())
+                            }) {
                                 continue;
                             }
                             let cursor_id = program.alloc_cursor_index(
@@ -608,7 +603,10 @@ fn right_join_metadata(
     };
     let key_len = key_columns.len();
     let matched_rows_index = Arc::new(Index {
-        name: format!("right_join_matches_{}", usize::from(table.internal_id)),
+        name: Ident::new(format!(
+            "right_join_matches_{}",
+            usize::from(table.internal_id)
+        )),
         table_name: table.table.legacy_name(),
         root_page: 0,
         columns: key_columns,

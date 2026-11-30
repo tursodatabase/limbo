@@ -3,6 +3,7 @@ use crate::ast;
 use crate::ast::{Cmd, Stmt};
 use crate::io::{Buffer, Completion, File, TempFile, IO};
 use crate::namespace::NamespaceId;
+use crate::schema::ident::Ident;
 use crate::schema::view::{extract_view_columns, ViewColumnSchema};
 use crate::schema::{BTreeTable, Schema};
 use crate::sync::atomic::{AtomicUsize, Ordering};
@@ -113,7 +114,7 @@ pub fn create_dbsp_state_index(
         })?;
     }
     Ok(Index {
-        name: "dbsp_state_pk".to_string(),
+        name: Ident::new("dbsp_state_pk".to_string()),
         table_name: state_table.name.to_ascii_lowercase(),
         root_page,
         columns,

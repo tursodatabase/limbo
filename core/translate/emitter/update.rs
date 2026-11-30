@@ -419,12 +419,14 @@ pub fn emit_program_for_update(
                     .indexes_to_update
                     .iter()
                     .zip(&index_cursors)
-                    .find(|(idx, _)| idx.name == index.name)
+                    .find(|(idx, _)| idx.name.eq_ignore_ascii_case(index.name.as_str()))
                     .map(|(_, (cursor_id, _))| *cursor_id);
 
                 let cursor = if let Some(cursor) = existing_cursor {
                     cursor
-                } else if iteration_index_name == Some(&index.name) {
+                } else if iteration_index_name
+                    .is_some_and(|name| name.eq_ignore_ascii_case(index.name.as_str()))
+                {
                     // This index is being used for iteration - reuse that cursor
                     program.resolve_cursor_id(&CursorKey::index(internal_id, index.clone()))
                 } else {
@@ -2147,7 +2149,7 @@ fn emit_update_insns<'a>(
             start_reg: to_u32(idx_start_reg),
             count: to_u32(num_cols + 1),
             dest_reg: to_u32(*record_reg),
-            index_name: Some(index.name.clone()),
+            index_name: Some(index.name.as_str().to_string()),
             affinity_str: None,
         });
 

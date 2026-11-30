@@ -547,7 +547,7 @@ fn emit_deduplicating_set_op(
             start_reg: to_u32(key_start),
             count: to_u32(k + 1),
             dest_reg: to_u32(c_index_record_reg),
-            index_name: Some(state_index.name.clone()),
+            index_name: Some(state_index.name.as_str().to_string()),
             affinity_str: None,
         });
         program.emit_insn(Insn::IdxInsert {
@@ -738,7 +738,7 @@ fn emit_deduplicating_set_op(
                 start_reg: to_u32(index_key_start),
                 count: to_u32(k + 1),
                 dest_reg: to_u32(c_index_record_reg),
-                index_name: Some(state_index.name.clone()),
+                index_name: Some(state_index.name.as_str().to_string()),
                 affinity_str: None,
             });
             program.emit_insn(Insn::IdxInsert {
@@ -905,7 +905,7 @@ fn emit_deduplicating_set_op(
             start_reg: to_u32(akey_start),
             count: 3,
             dest_reg: to_u32(a_index_record_reg),
-            index_name: Some(append_index.name.clone()),
+            index_name: Some(append_index.name.as_str().to_string()),
             affinity_str: None,
         });
         program.emit_insn(Insn::IdxInsert {
