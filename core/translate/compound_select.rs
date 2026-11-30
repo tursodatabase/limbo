@@ -669,6 +669,42 @@ fn emit_compound_term(
     offset_reg: Option<usize>,
     reg_result_cols_start: Option<usize>,
 ) -> crate::Result<()> {
+    let mut term_ctx = prepare_compound_term(
+        program,
+        term,
+        op,
+        limit,
+        offset,
+        resolver,
+        limit_ctx,
+        offset_reg,
+        reg_result_cols_start,
+    )?;
+    emit_query(program, term, &mut term_ctx)?;
+    program.pop_current_parent_explain();
+    Ok(())
+}
+
+/// Makes the context to emit one term of a compound SELECT, and emits what
+/// comes before its query.
+///
+/// [emit_compound_term] is on the stack one time for each level of nested
+/// compound SELECTs. This function is not inlined, so that the forked
+/// [Resolver] and the other values that it makes are not in that frame while
+/// the term is emitted.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn prepare_compound_term<'a>(
+    program: &mut ProgramBuilder,
+    term: &mut SelectPlan,
+    op: EqpCompoundOp,
+    limit: &Option<Box<Expr>>,
+    offset: &Option<Box<Expr>>,
+    resolver: &Resolver<'a>,
+    limit_ctx: Option<LimitCtx>,
+    offset_reg: Option<usize>,
+    reg_result_cols_start: Option<usize>,
+) -> crate::Result<Box<TranslateCtx<'a>>> {
     let mut term_ctx = TranslateCtx::new_boxed(
         program,
         resolver.fork_with_expr_cache(),
@@ -694,9 +730,7 @@ fn emit_compound_term(
     );
     term_ctx.materialized_build_inputs =
         emit_materialized_build_inputs(program, &term_ctx.resolver, term)?;
-    emit_query(program, term, &mut term_ctx)?;
-    program.pop_current_parent_explain();
-    Ok(())
+    Ok(term_ctx)
 }
 
 /// Returns the destination's index when the compound can remove duplicates in it
