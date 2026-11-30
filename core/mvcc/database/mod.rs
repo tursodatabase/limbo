@@ -463,9 +463,10 @@ impl<'k> IndexKeyProbe<'k> {
 }
 
 /// What a cursor sees in one MvStore chain. See [`MvStore::cursor_view_of_chain`].
-pub(crate) enum ChainView {
-    /// A version is visible. It holds a copy of the row when the caller asked for one.
-    Visible(Option<Row>),
+pub(crate) enum ChainView<T = Option<Row>> {
+    /// A version is visible. [`MvStore::cursor_view_of_chain`] gives a copy of the row when
+    /// the caller asked for one. [`MvStore::view_of_versions`] gives the version.
+    Visible(T),
     /// No version is visible.
     Hidden,
     /// The B-tree row at the same key is the row to read: the chain only buffers a
@@ -6289,18 +6290,38 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         take_payload: bool,
     ) -> Result<ChainView> {
         let versions = versions.read();
+        Ok(
+            match self.view_of_versions(snapshot, table_id, key, &versions)? {
+                ChainView::Visible(version) => ChainView::Visible(take_payload.then(|| {
+                    version.row(&RowID {
+                        table_id,
+                        row_id: key.clone(),
+                    })
+                })),
+                ChainView::Hidden => ChainView::Hidden,
+                ChainView::BtreeCovers => ChainView::BtreeCovers,
+            },
+        )
+    }
+
+    /// See [`Self::cursor_view_of_chain`]. It takes the versions under the chain lock and
+    /// gives the visible version instead of a copy of the row. The loops of the cursor that
+    /// pass hidden entries call it for each entry, so it is inlined into them.
+    #[inline(always)]
+    pub(crate) fn view_of_versions<'v>(
+        &self,
+        snapshot: MvccReadSnapshot,
+        table_id: MVTableId,
+        key: &RowKey,
+        versions: &'v [RowVersion],
+    ) -> Result<ChainView<&'v RowVersion>> {
         if matches!(key, RowKey::Int(_))
-            && self.btree_covers_chain_for_snapshot(snapshot, table_id, &versions)
+            && self.btree_covers_chain_for_snapshot(snapshot, table_id, versions)
         {
             return Ok(ChainView::BtreeCovers);
         }
-        Ok(match self.find_visible_version(snapshot, &versions)? {
-            Some(version) => ChainView::Visible(take_payload.then(|| {
-                version.row(&RowID {
-                    table_id,
-                    row_id: key.clone(),
-                })
-            })),
+        Ok(match self.find_visible_version(snapshot, versions)? {
+            Some(version) => ChainView::Visible(version),
             None => ChainView::Hidden,
         })
     }

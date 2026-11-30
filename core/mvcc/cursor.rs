@@ -1322,16 +1322,10 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             }
             let row = if comes_first(key) {
                 work.visibility_check();
-                // These are the checks of `MvStore::cursor_view_of_chain`. The loop does
-                // them here, because a `ChainView` in a `Result` for each entry costs more
-                // than the checks.
                 let versions = entry.value().read();
-                if matches!(key, RowKey::Int(_))
-                    && db.btree_covers_chain_for_snapshot(snapshot, table_id, &versions)
-                {
-                    continue;
-                }
-                let Some(version) = db.find_visible_version(snapshot, &versions)? else {
+                let ChainView::Visible(version) =
+                    db.view_of_versions(snapshot, table_id, key, &versions)?
+                else {
                     continue;
                 };
                 Some(take_payload.then(|| {
