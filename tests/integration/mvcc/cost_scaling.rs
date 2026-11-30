@@ -42,15 +42,62 @@
 //! cells that it fixes from the list.
 //!
 //! Run with `MVCC_COST_REPORT=1` and `--nocapture` to print the counts of each cell.
+//!
+//! # Environments
+//!
+//! In a plain run, one connection runs each statement to its end without a pause, and all
+//! the pages are in the page cache. A cost that depends on what other connections do while
+//! a cursor waits is not visible in such a run. For example, a cursor that starts its
+//! MvStore walk again after each change of another connection does work in proportion to
+//! (pauses x hidden entries) only when the walk pauses and another connection changes the
+//! MvStore during the pause.
+//!
+//! So three more tests run all the cells again, each database in an [`Environment`]:
+//!
+//! - The measured statements pause ([`Pauses`]): the cursors yield at each cursor yield
+//!   point, or each page read waits on IO and returns `StepResult::IO`, or both.
+//! - At each pause, a seeded scheduler on the thread of the test runs one step of one of
+//!   1 to 3 other connections ([`Scheduler`]). The other connections change table `f`,
+//!   which no cell reads ([`Workload`]): they keep `BEGIN CONCURRENT` transactions open
+//!   with uncommitted inserts, commit, roll back, collect garbage and run passive
+//!   checkpoints. An other connection can stop in the middle of a statement, for example
+//!   in a commit that waits on IO.
+//!
+//! The measured transaction started before the changes of the other connections, so it
+//! cannot see them. Thus each statement of a query cell must return the rows of the plain
+//! run of the cell, and the work of each cell must stay in its class. A cell that fails
+//! only in an environment is listed in [`KNOWN_ENVIRONMENT_SUPER_LINEAR`]. A cell of
+//! [`KNOWN_SUPER_LINEAR`] already fails in a plain run, so it runs without its
+//! environment and is not checked there ([`known_cell_plain`]).
+//!
+//! The tests do not run each cell in all the environments. The [`environments`] contain
+//! each pair of values of two parameters, and the seed rotates them over the databases of
+//! the cells. Each test prints its seed. Set `MVCC_COST_SEED` to run the cells in other
+//! environments. The known failures are for the default seed, so with another seed a
+//! known cell that passes is not an error, but a new failure is.
+//!
+//! The plain tests and the environment tests share the plain runs, and each database runs
+//! on its own thread. Together the tests take about a minute in a debug build.
 
 use super::test_db::MvccTestDbNoConn;
+use crate::queued_io::QueuedIo;
 use rand::seq::SliceRandom;
+use rand::Rng;
 use rand_chacha::rand_core::SeedableRng;
 use rand_chacha::ChaCha8Rng;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::num::NonZero;
-use std::sync::Arc;
-use turso_core::{Connection, CursorWork, Value};
+use std::sync::{Arc, OnceLock};
+use turso_core::alloc::DynAllocator;
+use turso_core::io::MemoryIO;
+use turso_core::mvcc::cursor::CursorYieldPoint;
+use turso_core::mvcc::database::MvStore;
+use turso_core::mvcc::yield_hooks::YieldPointMarker;
+use turso_core::mvcc::yield_points::{YieldInjector, YieldPoint};
+use turso_core::mvcc::MvccClock;
+use turso_core::{Connection, CursorWork, DatabaseOpts, LimboError, Statement, StepResult, Value};
 
 /// The size of the state at the smaller run. The larger run uses `4 * N`.
 const N: usize = 200;
@@ -107,7 +154,8 @@ fn run(conn: &Arc<Connection>, sql: &str) {
 }
 
 /// Runs `sql` once for each list of parameters with one prepared statement, and returns
-/// the rows and the cursor work of all the runs.
+/// the rows and the cursor work of all the runs. In an environment ([`in_environment`]),
+/// the statement pauses and other connections run at each pause.
 fn run_measured(
     conn: &Arc<Connection>,
     sql: &str,
@@ -116,6 +164,15 @@ fn run_measured(
     let mut stmt = conn
         .prepare(sql)
         .unwrap_or_else(|e| panic!("prepare `{sql}` failed: {e}"));
+    let pauses = current_pauses();
+    let yields = pauses.is_some_and(Pauses::yields);
+    if yields {
+        conn.set_yield_injector(Some(Arc::new(YieldAtCursorPoints)));
+    }
+    if pauses.is_some_and(Pauses::page_reads) {
+        conn.get_pager().clear_page_cache(false);
+    }
+    statement_started();
     let mut rows = Vec::new();
     let no_params = [Vec::new()];
     let params = if params.is_empty() {
@@ -129,11 +186,18 @@ fn run_measured(
             stmt.bind_at(NonZero::new(i + 1).unwrap(), value.clone())
                 .unwrap();
         }
-        stmt.run_with_row_callback(|row| {
-            rows.push(row.get_values().cloned().collect());
-            Ok(())
-        })
-        .unwrap_or_else(|e| panic!("`{sql}` failed: {e}"));
+        match pauses {
+            Some(_) => run_paused(&mut stmt, sql, &mut rows),
+            None => stmt
+                .run_with_row_callback(|row| {
+                    rows.push(row.get_values().cloned().collect());
+                    Ok(())
+                })
+                .unwrap_or_else(|e| panic!("`{sql}` failed: {e}")),
+        }
+    }
+    if yields {
+        conn.set_yield_injector(None);
     }
     let work = stmt.metrics().cursor_work;
     (rows, work)
@@ -141,6 +205,526 @@ fn run_measured(
 
 fn int(v: i64) -> Value {
     Value::from_i64(v)
+}
+
+// ---------------------------------------------------------------------------------------
+// Environments: other connections, and pauses of the measured statement
+// ---------------------------------------------------------------------------------------
+
+/// What pauses a measured statement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pauses {
+    /// The cursors yield at each cursor yield point.
+    Yields,
+    /// The page cache is empty at the start of each statement, and each IO request
+    /// waits in [`QueuedIo`] until the test runs it. So each page read returns
+    /// `StepResult::IO`, as with an asynchronous IO backend. The minimum size of the page
+    /// cache is larger than the tables of the cells, so a small cache cannot do this.
+    PageReads,
+    /// Both of them.
+    Both,
+}
+
+impl Pauses {
+    fn yields(self) -> bool {
+        matches!(self, Pauses::Yields | Pauses::Both)
+    }
+
+    fn page_reads(self) -> bool {
+        matches!(self, Pauses::PageReads | Pauses::Both)
+    }
+}
+
+/// What the other connections do. They change table `f` only, which no cell reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Workload {
+    /// Long `BEGIN CONCURRENT` transactions with uncommitted inserts, committed from time
+    /// to time.
+    Uncommitted,
+    /// Autocommit inserts: each one is a commit.
+    Commits,
+    /// Short `BEGIN CONCURRENT` transactions that insert rows and roll back.
+    Rollbacks,
+    /// Autocommit inserts, incremental garbage collection of the MvStore and passive
+    /// checkpoints.
+    Maintenance,
+}
+
+const PAUSES: [Pauses; 3] = [Pauses::Yields, Pauses::PageReads, Pauses::Both];
+const WORKLOADS: [Workload; 4] = [
+    Workload::Uncommitted,
+    Workload::Commits,
+    Workload::Rollbacks,
+    Workload::Maintenance,
+];
+/// The number of checkpoints and garbage collections that each measured statement can see.
+const MAINTENANCE_PER_STATEMENT: u32 = 4;
+/// The largest number of other connections.
+const MAX_OTHERS: usize = 3;
+
+/// The environment of a measured run: the measured connection pauses, and at each pause a
+/// seeded scheduler runs one step of one of `others` other connections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Environment {
+    pauses: Pauses,
+    workload: Workload,
+    others: usize,
+}
+
+/// Environments that contain each pair of values of two parameters at least once. They
+/// are fewer than all the combinations, which keeps the tests short.
+fn environments() -> Vec<Environment> {
+    let mut environments = Vec::new();
+    for (p, &pauses) in PAUSES.iter().enumerate() {
+        for (w, &workload) in WORKLOADS.iter().enumerate() {
+            environments.push(Environment {
+                pauses,
+                workload,
+                others: 1 + (p + w) % MAX_OTHERS,
+            });
+        }
+    }
+    environments
+}
+
+/// The seed of the environments when `MVCC_COST_SEED` is not set. The lists of known
+/// failures are for this seed.
+const DEFAULT_SEED: u64 = 0x5eed;
+
+fn seed() -> u64 {
+    std::env::var("MVCC_COST_SEED")
+        .ok()
+        .map(|v| v.parse().expect("MVCC_COST_SEED must be a number"))
+        .unwrap_or(DEFAULT_SEED)
+}
+
+/// How a measured run is set up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Setting {
+    /// A plain run with files on disk.
+    Disk,
+    /// A run in an environment with files in memory, and the seed of its scheduler. The
+    /// other connections make many commits, and commits to files on disk would make the
+    /// tests slow. The cursor work does not depend on where the files are.
+    Environment(Environment, u64),
+}
+
+/// The setting of the `i`-th database of an environment test. The seed rotates the
+/// environments over the databases.
+fn environment_setting(seed: u64, i: usize) -> Setting {
+    let environments = environments();
+    let count = environments.len();
+    let environment = environments[((seed % count as u64) as usize + i) % count];
+    Setting::Environment(
+        environment,
+        seed ^ (i as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15),
+    )
+}
+
+fn open_db(setting: Setting) -> MvccTestDbNoConn {
+    match setting {
+        Setting::Disk => MvccTestDbNoConn::new_with_random_db(),
+        // The other connections run passive checkpoints, which need the option.
+        Setting::Environment(environment, _) if environment.pauses.page_reads() => {
+            let queue = Arc::new(QueuedIo::new());
+            let db = MvccTestDbNoConn::new_with_random_db_and_io(queue.clone(), passive_opts());
+            QUEUES.with(|q| q.borrow_mut().insert(db.path().to_string(), queue));
+            db
+        }
+        Setting::Environment(..) => {
+            MvccTestDbNoConn::new_with_random_db_and_io(Arc::new(MemoryIO::new()), passive_opts())
+        }
+    }
+}
+
+fn passive_opts() -> DatabaseOpts {
+    DatabaseOpts::new().with_experimental_mvcc_passive_checkpoint(true)
+}
+
+/// Creates the table that the other connections change. A database in a plain setting
+/// does not have it, so the work of the plain runs does not change.
+fn create_other_table(conn: &Arc<Connection>, setting: Setting) {
+    if let Setting::Environment(..) = setting {
+        run(conn, "CREATE TABLE f(id INTEGER PRIMARY KEY, x INTEGER)");
+        run(conn, "CREATE INDEX f_x ON f(x)");
+    }
+}
+
+/// All the cursor yield points. Each one is a boundary where the cursor can resume, and a
+/// cursor that waits on IO pauses at each of them.
+const CURSOR_YIELD_POINTS: [CursorYieldPoint; 9] = [
+    CursorYieldPoint::NextStart,
+    CursorYieldPoint::NextBtreeAdvance,
+    CursorYieldPoint::PrevBtreeAdvance,
+    CursorYieldPoint::SeekStart,
+    CursorYieldPoint::SeekBtreeProgress,
+    CursorYieldPoint::ExistsBtreeFallback,
+    CursorYieldPoint::CountProgress,
+    CursorYieldPoint::AdvanceBtreeForwardProgress,
+    CursorYieldPoint::AdvanceBtreeBackwardProgress,
+];
+
+/// Yields each time a cursor reaches one of [`CURSOR_YIELD_POINTS`].
+#[derive(Debug)]
+struct YieldAtCursorPoints;
+
+impl YieldInjector for YieldAtCursorPoints {
+    fn should_yield(&self, _instance_id: u64, _selection_key: u64, point: YieldPoint) -> bool {
+        CURSOR_YIELD_POINTS.iter().any(|p| p.point() == point)
+    }
+}
+
+const INSERT_OTHER: &str = "INSERT INTO f(id, x) VALUES (?, ?)";
+const BEGIN_CONCURRENT: &str = "BEGIN CONCURRENT";
+const COMMIT: &str = "COMMIT";
+const ROLLBACK: &str = "ROLLBACK";
+const PASSIVE_CHECKPOINT: &str = "PRAGMA wal_checkpoint(PASSIVE)";
+
+/// The next operation of another connection.
+enum OtherOp {
+    Sql(&'static str),
+    Insert,
+    GarbageCollection,
+}
+
+/// Another connection. It runs one statement at a time, one step for each pause of the
+/// measured statement, so it can also stop in the middle of a statement, for example in
+/// a commit that waits on IO.
+struct Other {
+    conn: Arc<Connection>,
+    /// The statements are prepared once, because the tests run them many times.
+    statements: HashMap<&'static str, Statement>,
+    /// The statement that runs now.
+    current: Option<&'static str>,
+}
+
+impl Other {
+    fn in_transaction(&self) -> bool {
+        !self.conn.get_auto_commit()
+    }
+
+    fn statement(&mut self, sql: &'static str) -> &mut Statement {
+        let conn = &self.conn;
+        self.statements
+            .entry(sql)
+            .or_insert_with(|| conn.prepare(sql).unwrap())
+    }
+
+    /// Runs one step of the current statement. Returns true when the statement ended.
+    fn step(&mut self) -> bool {
+        let sql = self.current.expect("a statement runs");
+        let stmt = self.statement(sql);
+        let ended = match stmt.step() {
+            Ok(StepResult::Done) => true,
+            Ok(StepResult::Row | StepResult::Yield) => false,
+            // The IO of the request runs now, so the next step can go on.
+            Ok(StepResult::IO) => {
+                stmt._io().step().unwrap();
+                false
+            }
+            // A change that conflicts with another connection is dropped, as an
+            // application drops or retries it.
+            Ok(StepResult::Busy)
+            | Err(
+                LimboError::Busy
+                | LimboError::BusySnapshot
+                | LimboError::Conflict(_)
+                | LimboError::WriteWriteConflict
+                | LimboError::CommitDependencyAborted
+                | LimboError::TxTerminated
+                | LimboError::TxError(_),
+            ) => {
+                stmt.reset().unwrap();
+                true
+            }
+            Ok(other) => panic!("`{sql}` of another connection: unexpected {other:?}"),
+            Err(e) => panic!("`{sql}` of another connection failed: {e}"),
+        };
+        if ended {
+            self.current = None;
+        }
+        ended
+    }
+
+    /// Runs the current statement to its end.
+    fn finish(&mut self) {
+        while self.current.is_some() {
+            self.step();
+        }
+    }
+}
+
+/// Runs the other connections of an environment, one step at each pause of the measured
+/// statement. All of it runs on the thread of the test, in an order that the seed sets.
+struct Scheduler {
+    environment: Environment,
+    store: Arc<MvStore<MvccClock, DynAllocator>>,
+    /// The IO queue of the database, if its page reads pause.
+    queue: Option<Arc<QueuedIo>>,
+    others: Vec<Other>,
+    rng: ChaCha8Rng,
+    /// The next id of `f`. The ids grow, so the inserts do not conflict.
+    next_id: i64,
+    /// The number of pauses of the measured statements.
+    pauses: u64,
+    /// How many more checkpoints and garbage collections the current measured statement
+    /// can see. Each one reads all the MvStore, so without a limit the test would take
+    /// time in proportion to (pauses x rows).
+    maintenance_left: u32,
+}
+
+impl Scheduler {
+    fn new(db: &MvccTestDbNoConn, environment: Environment, seed: u64) -> Self {
+        let others = (0..environment.others)
+            .map(|_| {
+                let conn = db.connect();
+                run(&conn, "PRAGMA mvcc_checkpoint_threshold = -1");
+                Other {
+                    conn,
+                    statements: HashMap::new(),
+                    current: None,
+                }
+            })
+            .collect();
+        Self {
+            environment,
+            store: db.get_mvcc_store(),
+            queue: QUEUES.with(|q| q.borrow().get(db.path()).cloned()),
+            others,
+            rng: ChaCha8Rng::seed_from_u64(seed),
+            next_id: 1,
+            pauses: 0,
+            maintenance_left: 0,
+        }
+    }
+
+    /// Called when a measured statement starts.
+    fn statement_started(&mut self) {
+        self.maintenance_left = MAINTENANCE_PER_STATEMENT;
+    }
+
+    /// Called at each pause of a measured statement: runs one step of one other
+    /// connection, then all the IO requests that wait, as an IO backend completes them
+    /// while the statements wait. If each pause ran one request only, the requests of the
+    /// other connections could fill the queue, and each page read of the measured
+    /// statement would wait for more pauses.
+    fn at_pause(&mut self) {
+        self.pauses += 1;
+        self.step_other();
+        if let Some(queue) = &self.queue {
+            queue.drain_all().unwrap();
+        }
+    }
+
+    fn step_other(&mut self) {
+        let i = self.rng.random_range(0..self.others.len());
+        if self.others[i].current.is_none() {
+            let op = self.next_op(self.others[i].in_transaction());
+            let other = &mut self.others[i];
+            match op {
+                OtherOp::GarbageCollection => {
+                    self.store
+                        .gc_incremental(MvStore::<MvccClock, DynAllocator>::MAX_CHAINS_PER_GC);
+                    return;
+                }
+                OtherOp::Insert => {
+                    let id = self.next_id;
+                    self.next_id += 1;
+                    let stmt = other.statement(INSERT_OTHER);
+                    stmt.reset().unwrap();
+                    // `x` repeats, so the index entries of `f` are next to each other.
+                    stmt.bind_at(NonZero::new(1).unwrap(), int(id)).unwrap();
+                    stmt.bind_at(NonZero::new(2).unwrap(), int(id % 7)).unwrap();
+                    other.current = Some(INSERT_OTHER);
+                }
+                OtherOp::Sql(sql) => {
+                    other.statement(sql).reset().unwrap();
+                    other.current = Some(sql);
+                }
+            }
+        }
+        self.others[i].step();
+    }
+
+    fn next_op(&mut self, in_transaction: bool) -> OtherOp {
+        let r = self.rng.random_range(0..16);
+        match self.environment.workload {
+            Workload::Uncommitted if !in_transaction => OtherOp::Sql(BEGIN_CONCURRENT),
+            Workload::Uncommitted if r == 0 => OtherOp::Sql(COMMIT),
+            Workload::Uncommitted | Workload::Commits => OtherOp::Insert,
+            Workload::Rollbacks if !in_transaction => OtherOp::Sql(BEGIN_CONCURRENT),
+            Workload::Rollbacks if r < 4 => OtherOp::Sql(ROLLBACK),
+            Workload::Rollbacks => OtherOp::Insert,
+            Workload::Maintenance if self.maintenance_left > 0 && r < 4 => {
+                self.maintenance_left -= 1;
+                if r == 0 {
+                    OtherOp::Sql(PASSIVE_CHECKPOINT)
+                } else {
+                    OtherOp::GarbageCollection
+                }
+            }
+            Workload::Maintenance => OtherOp::Insert,
+        }
+    }
+
+    /// Runs the current statement of each other connection to its end, so that the
+    /// measured connection can start a transaction that needs the exclusive lock.
+    fn settle(&mut self) {
+        for other in &mut self.others {
+            other.finish();
+        }
+    }
+}
+
+impl Drop for Scheduler {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        self.settle();
+        for other in &self.others {
+            if other.in_transaction() {
+                run(&other.conn, ROLLBACK);
+            }
+        }
+    }
+}
+
+thread_local! {
+    /// The IO queues of the databases of this thread, by path.
+    static QUEUES: RefCell<HashMap<String, Arc<QueuedIo>>> = RefCell::new(HashMap::new());
+    /// The schedulers of the environments that run on this thread. The last one is the
+    /// scheduler of the database that the measured statements use now.
+    static SCHEDULERS: RefCell<Vec<Scheduler>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` in the environment of `setting`: each statement that [`run_measured`] runs
+/// on `db` pauses, and other connections run at each pause.
+fn in_environment<T>(db: &MvccTestDbNoConn, setting: Setting, f: impl FnOnce() -> T) -> T {
+    let Setting::Environment(environment, seed) = setting else {
+        return f();
+    };
+    let scheduler = Scheduler::new(db, environment, seed);
+    SCHEDULERS.with(|s| s.borrow_mut().push(scheduler));
+    let result = f();
+    let scheduler = SCHEDULERS.with(|s| s.borrow_mut().pop().unwrap());
+    drop(scheduler);
+    result
+}
+
+/// Runs a cell of [`KNOWN_SUPER_LINEAR`] in a plain run, also in an environment. Its work
+/// already grows faster than its class in a plain run, and the work and the pauses grow
+/// as fast in an environment. The other connections run at each pause, so the test would
+/// take long. The environment tests do not check such a cell, and a fix that removes it
+/// from the list makes the tests run it in its environment.
+fn known_cell_plain<T>(name: &str, f: impl FnOnce() -> T) -> T {
+    if known_reason(name).is_none() {
+        return f();
+    }
+    // An other connection can hold the exclusive lock in the middle of a statement.
+    settle_others();
+    without_environment(f)
+}
+
+/// Runs `f` with no environment, as in a plain run.
+fn without_environment<T>(f: impl FnOnce() -> T) -> T {
+    let schedulers = SCHEDULERS.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    let result = f();
+    SCHEDULERS.with(|s| *s.borrow_mut() = schedulers);
+    result
+}
+
+/// The pauses of the current environment, if a test runs in one.
+fn current_pauses() -> Option<Pauses> {
+    SCHEDULERS.with(|s| s.borrow().last().map(|s| s.environment.pauses))
+}
+
+/// Tells the scheduler of the current environment that a measured statement starts.
+fn statement_started() {
+    SCHEDULERS.with(|s| {
+        if let Some(scheduler) = s.borrow_mut().last_mut() {
+            scheduler.statement_started();
+        }
+    });
+}
+
+/// The number of pauses of the measured statements so far in the current environment.
+fn pause_count() -> u64 {
+    SCHEDULERS.with(|s| s.borrow().last().map_or(0, |s| s.pauses))
+}
+
+fn at_pause() {
+    SCHEDULERS.with(|s| s.borrow_mut().last_mut().unwrap().at_pause());
+}
+
+/// Starts the measured write transaction of a replay or a pull. In an environment, the
+/// statements of the other connections end first, and the transaction takes the write lock
+/// at once, as the sync engine does with `BEGIN IMMEDIATE`. A deferred transaction that
+/// first reads cannot take the write lock after another connection commits, and a pull
+/// first reads.
+fn begin_write(conn: &Arc<Connection>) {
+    if current_pauses().is_some() {
+        settle_others();
+        run(conn, "BEGIN IMMEDIATE");
+    } else {
+        run(conn, "BEGIN");
+    }
+}
+
+/// Lets the statements of the other connections end. A measured transaction that writes
+/// with `BEGIN` takes the exclusive lock, and an autocommit insert of another connection
+/// that stopped in its commit holds it.
+fn settle_others() {
+    SCHEDULERS.with(|s| {
+        if let Some(scheduler) = s.borrow_mut().last_mut() {
+            scheduler.settle();
+        }
+    });
+}
+
+/// The state of the other connections, for a failure message.
+fn describe_others() -> String {
+    SCHEDULERS.with(|s| {
+        s.borrow()
+            .last()
+            .map(|s| {
+                s.others
+                    .iter()
+                    .map(|o| format!("({:?}, in transaction {})", o.current, o.in_transaction()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default()
+    })
+}
+
+/// Runs `stmt` to its end with pauses, and runs the other connections at each pause.
+fn run_paused(stmt: &mut Statement, sql: &str, rows: &mut Vec<Vec<Value>>) {
+    let mut busy = 0;
+    loop {
+        match stmt
+            .step()
+            .unwrap_or_else(|e| panic!("`{sql}` failed: {e}"))
+        {
+            StepResult::Row => rows.push(stmt.row().unwrap().get_values().cloned().collect()),
+            StepResult::Done => break,
+            // The pause runs the IO request of the statement.
+            StepResult::IO => {
+                at_pause();
+                stmt._io().step().unwrap();
+            }
+            StepResult::Yield => at_pause(),
+            // An autocommit statement of another connection holds the exclusive lock that
+            // a write of a `BEGIN` transaction needs. As a busy handler waits, the test
+            // lets the other statements end, and the step runs again.
+            StepResult::Busy => {
+                busy += 1;
+                assert!(busy < 1000, "`{sql}` stays busy: {}", describe_others());
+                settle_others();
+            }
+            other => panic!("`{sql}`: unexpected {other:?}"),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -290,13 +874,20 @@ fn in_list(keys: &[i64]) -> String {
 /// A database in a state: the reader connection has an open transaction that sees the
 /// state. The writer connection may hold uncommitted rows.
 struct State {
-    _db: MvccTestDbNoConn,
     reader: Arc<Connection>,
     _writer: Arc<Connection>,
+    // The database is dropped after the connections.
+    db: MvccTestDbNoConn,
 }
 
-fn build_state(shape: Shape, placement: Placement, source: ProbeSource, n: usize) -> State {
-    let db = MvccTestDbNoConn::new_with_random_db();
+fn build_state(
+    shape: Shape,
+    placement: Placement,
+    source: ProbeSource,
+    n: usize,
+    setting: Setting,
+) -> State {
+    let db = open_db(setting);
     let reader = db.connect();
     let writer = db.connect();
     for conn in [&reader, &writer] {
@@ -314,6 +905,7 @@ fn build_state(shape: Shape, placement: Placement, source: ProbeSource, n: usize
     run(&reader, "CREATE INDEX t_kd ON t(kd DESC, u)");
     run(&reader, "CREATE INDEX t_nk ON t(nk, k)");
     run(&reader, "CREATE TABLE p(id INTEGER PRIMARY KEY, x INTEGER)");
+    create_other_table(&reader, setting);
     let probe_values = (0..PROBES)
         .map(|i| format!("({i}, {})", probe_k(i)))
         .collect::<Vec<_>>();
@@ -375,9 +967,9 @@ fn build_state(shape: Shape, placement: Placement, source: ProbeSource, n: usize
         run(&writer, &state_rows_sql(&keys));
     }
     State {
-        _db: db,
         reader,
         _writer: writer,
+        db,
     }
 }
 
@@ -509,9 +1101,17 @@ fn probe_ks() -> Vec<i64> {
     (0..PROBES).map(probe_k).collect()
 }
 
-/// Runs `query` on the reader and returns its cursor work. Checks the rows that the query
-/// returns where they do not depend on the state.
-fn run_query(state: &State, query: Query) -> CursorWork {
+/// The result of one query of a query cell.
+struct QueryRun {
+    rows: Vec<Vec<Value>>,
+    work: CursorWork,
+    /// The number of pauses in an environment.
+    pauses: u64,
+}
+
+/// Runs `query` on the reader and returns its rows and cursor work. Checks the rows that
+/// the query returns where they do not depend on the state.
+fn run_query(state: &State, query: Query) -> QueryRun {
     let conn = &state.reader;
     let one_param = |keys: Vec<i64>| keys.into_iter().map(|k| vec![int(k)]).collect::<Vec<_>>();
     let range = format!("BETWEEN {} AND {}", SENTINEL_LOW + 1, SENTINEL_HIGH - 1);
@@ -657,14 +1257,16 @@ fn run_query(state: &State, query: Query) -> CursorWork {
     if let Some(index) = query_index(query) {
         assert_plan_uses(conn, &sql, index);
     }
+    let pauses = pause_count();
     let (rows, work) = run_measured(conn, &sql, &params);
+    let pauses = pause_count() - pauses;
     if let Some(expected) = expected_rows {
         assert_eq!(rows.len(), expected, "{query:?}: `{sql}` returned {rows:?}");
     }
     if query == Query::IntegrityCheck {
         assert_eq!(rows[0][0].to_string(), "ok");
     }
-    work
+    QueryRun { rows, work, pauses }
 }
 
 /// The index that a query must use, so that the cell measures the access path that its name
@@ -705,17 +1307,26 @@ fn assert_plan_uses(conn: &Arc<Connection>, sql: &str, index: &str) {
     assert!(uses, "`{sql}` must search index {index}, plan:\n{plan}");
 }
 
-/// The cursor work of each query on one state.
+/// The rows and the cursor work of each query on one state.
 fn measure_state(
     shape: Shape,
     placement: Placement,
     source: ProbeSource,
     n: usize,
-) -> Vec<CursorWork> {
-    let state = build_state(shape, placement, source, n);
-    let work = QUERIES.iter().map(|&q| run_query(&state, q)).collect();
+    setting: Setting,
+) -> Vec<QueryRun> {
+    let state = build_state(shape, placement, source, n, setting);
+    let runs = in_environment(&state.db, setting, || {
+        QUERIES
+            .iter()
+            .map(|&q| {
+                let name = query_cell_name(shape, placement, source, q);
+                known_cell_plain(&name, || run_query(&state, q))
+            })
+            .collect()
+    });
     run(&state.reader, "ROLLBACK");
-    work
+    runs
 }
 
 // ---------------------------------------------------------------------------------------
@@ -839,10 +1450,12 @@ fn build_replay_base(
     table: ReplayTable,
     index: SecondaryIndex,
     n: usize,
+    setting: Setting,
 ) -> (MvccTestDbNoConn, Arc<Connection>) {
-    let db = MvccTestDbNoConn::new_with_random_db();
+    let db = open_db(setting);
     let conn = db.connect();
     run(&conn, "PRAGMA mvcc_checkpoint_threshold = -1");
+    create_other_table(&conn, setting);
     match table {
         ReplayTable::Rowid => run(
             &conn,
@@ -951,7 +1564,7 @@ fn measure_replay(
         values
     };
     let predicate = pk_predicate(table);
-    run(conn, "BEGIN");
+    begin_write(conn);
     let mut work = CursorWork::default();
     let mut replay = |sql: &str, params: Vec<Vec<Value>>| {
         let (_, w) = run_measured(conn, sql, &params);
@@ -1144,10 +1757,15 @@ const PULL_COLUMNS: [&str; 10] = [
     "id", "payload", "version", "c0", "c1", "c2", "c3", "c4", "c5", "c6",
 ];
 
-fn build_pull_base(table: PullTable, n: usize) -> (MvccTestDbNoConn, Arc<Connection>) {
-    let db = MvccTestDbNoConn::new_with_random_db();
+fn build_pull_base(
+    table: PullTable,
+    n: usize,
+    setting: Setting,
+) -> (MvccTestDbNoConn, Arc<Connection>) {
+    let db = open_db(setting);
     let conn = db.connect();
     run(&conn, "PRAGMA mvcc_checkpoint_threshold = -1");
+    create_other_table(&conn, setting);
     let mut columns = vec![
         "id INTEGER PRIMARY KEY".to_string(),
         "payload TEXT".to_string(),
@@ -1293,7 +1911,8 @@ fn recorded_pull(conn: &Arc<Connection>, keys: &[i64], pulls: i64) -> CursorWork
 }
 
 /// Measures a pull of `n` changes in `order`, after `prior`. A cell with an earlier pull
-/// builds its own database; the others share `base`, built for `n`, and roll back.
+/// builds its own database in `setting`; the others share `base`, built for `n`, and roll
+/// back.
 fn measure_pull(
     base: &Arc<Connection>,
     table: PullTable,
@@ -1301,6 +1920,7 @@ fn measure_pull(
     order: Order,
     prior: PriorPull,
     n: usize,
+    setting: Setting,
 ) -> CursorWork {
     let mut keys = (1..=n as i64).collect::<Vec<_>>();
     if order == Order::Random {
@@ -1310,22 +1930,30 @@ fn measure_pull(
         keys.truncate(n);
     }
     if prior == PriorPull::None {
-        run(base, "BEGIN");
+        begin_write(base);
         let work = replay_pull(base, change, &keys, 1);
         run(base, "ROLLBACK");
         return work;
     }
-    let (_db, conn) = build_pull_base(table, n);
-    run(&conn, "BEGIN");
-    replay_pull(&conn, change, &keys, 1);
-    run(&conn, "COMMIT");
-    if prior == PriorPull::Checkpointed {
-        run(&conn, "PRAGMA wal_checkpoint(TRUNCATE)");
-    }
-    run(&conn, "BEGIN");
-    let work = replay_pull(&conn, change, &keys, 2);
-    run(&conn, "ROLLBACK");
-    work
+    // The earlier pull runs as in a plain run. The other connections of the current
+    // environment use the database of `base`, and a checkpoint cannot run while their
+    // transactions are open.
+    let (db, conn) = without_environment(|| {
+        let (db, conn) = build_pull_base(table, n, setting);
+        run(&conn, "BEGIN");
+        replay_pull(&conn, change, &keys, 1);
+        run(&conn, "COMMIT");
+        if prior == PriorPull::Checkpointed {
+            run(&conn, "PRAGMA wal_checkpoint(TRUNCATE)");
+        }
+        (db, conn)
+    });
+    in_environment(&db, setting, || {
+        begin_write(&conn);
+        let work = replay_pull(&conn, change, &keys, 2);
+        run(&conn, "ROLLBACK");
+        work
+    })
 }
 
 fn pull_cell_name(table: PullTable, change: PullChange, order: Order, prior: PriorPull) -> String {
@@ -1718,6 +2346,83 @@ const KNOWN_SUPER_LINEAR: &[(&str, &[&str])] = &[
     ),
 ];
 
+/// Cells that grow faster than their class only in their environment with the default
+/// seed, grouped by cause, with the same rules as [`KNOWN_SUPER_LINEAR`].
+const KNOWN_ENVIRONMENT_SUPER_LINEAR: &[(&str, &[&str])] = &[(
+    "FIXME: when the table or index epoch of the MvStore changed, an MVCC cursor seeks \
+     the MvStore again from its current key (`reseek_mvcc_if_rows_changed` in \
+     core/mvcc/cursor.rs). Each insert or delete of a row version by any connection \
+     changes the epoch, also in another table and also before a commit. The new seek \
+     does not keep the bound of an equality seek, so it walks all the hidden entries \
+     after the current key. Thus after a pause and a change of another connection, each \
+     equality probe of an index walks all the hidden entries after its key. The changes \
+     of other connections are not visible to the transaction of the cursor, so the \
+     cursor must not seek again for them.",
+    &[
+        "Tombstones/Before/probes-in-Btree/PointDescIndex",
+        "Tombstones/After/probes-in-Btree/PointUnique",
+        "Tombstones/After/probes-in-Btree/PointNonUnique",
+        "Tombstones/After/probes-in-Btree/PointNocase",
+        "Tombstones/After/probes-in-Btree/PointNullPrefix",
+        "Tombstones/After/probes-in-Btree/JoinUnique",
+        "Tombstones/After/probes-in-Btree/JoinNonUnique",
+        "Tombstones/Around/probes-in-Btree/PointUnique",
+        "Tombstones/Around/probes-in-Btree/PointNocase",
+        "DeletedMvRows/After/probes-in-Btree/PointUnique",
+        "DeletedMvRows/After/probes-in-Btree/PointNonUnique",
+        "DeletedMvRows/After/probes-in-Btree/PointNocase",
+        "DeletedMvRows/After/probes-in-Btree/PointNullPrefix",
+        "DeletedMvRows/After/probes-in-Btree/JoinUnique",
+        "DeletedMvRows/After/probes-in-Btree/JoinNonUnique",
+        "DeletedMvRows/Around/probes-in-Btree/PointUnique",
+        "DeletedMvRows/Around/probes-in-Btree/PointNonUnique",
+        "DeletedMvRows/Around/probes-in-Btree/PointNocase",
+        "DeletedMvRows/Around/probes-in-Btree/PointDescIndex",
+        "DeletedMvRows/Around/probes-in-Btree/PointNullPrefix",
+        "DeletedMvRows/Around/probes-in-Btree/JoinUnique",
+        "DeletedMvRows/Around/probes-in-Btree/JoinNonUnique",
+        "UpdatedIndexKeys/After/probes-in-Btree/PointUnique",
+        "UpdatedIndexKeys/After/probes-in-Btree/PointNonUnique",
+        "UpdatedIndexKeys/After/probes-in-Btree/PointNocase",
+        "UpdatedIndexKeys/After/probes-in-Btree/PointNullPrefix",
+        "UpdatedIndexKeys/After/probes-in-Btree/JoinUnique",
+        "UpdatedIndexKeys/After/probes-in-Btree/JoinNonUnique",
+        "UpdatedIndexKeys/Around/probes-in-Btree/PointUnique",
+        "UpdatedIndexKeys/Around/probes-in-Btree/PointNocase",
+        "UpdatedIndexKeys/Around/probes-in-Btree/JoinNonUnique",
+        "Uncommitted/After/probes-in-Btree/PointUnique",
+        "Uncommitted/After/probes-in-Btree/PointNonUnique",
+        "Uncommitted/After/probes-in-Btree/PointNocase",
+        "Uncommitted/After/probes-in-Btree/PointNullPrefix",
+        "Uncommitted/After/probes-in-Btree/JoinUnique",
+        "Uncommitted/After/probes-in-Btree/JoinNonUnique",
+        "Uncommitted/Around/probes-in-Btree/PointUnique",
+        "Uncommitted/Around/probes-in-Btree/PointNonUnique",
+        "Uncommitted/Around/probes-in-Btree/PointNocase",
+        "Uncommitted/Around/probes-in-Btree/PointDescIndex",
+        "Uncommitted/Around/probes-in-Btree/PointNullPrefix",
+        "Uncommitted/Around/probes-in-Btree/JoinUnique",
+        "Uncommitted/Around/probes-in-Btree/JoinNonUnique",
+        "CommittedAfterSnapshot/Before/probes-in-Btree/PointDescIndex",
+        "CommittedAfterSnapshot/After/probes-in-Btree/PointUnique",
+        "CommittedAfterSnapshot/After/probes-in-Btree/PointNonUnique",
+        "CommittedAfterSnapshot/After/probes-in-Btree/PointNocase",
+        "CommittedAfterSnapshot/After/probes-in-Btree/PointNullPrefix",
+        "CommittedAfterSnapshot/After/probes-in-Btree/JoinUnique",
+        "CommittedAfterSnapshot/After/probes-in-Btree/JoinNonUnique",
+        "CommittedAfterSnapshot/Around/probes-in-Btree/PointUnique",
+        "CommittedAfterSnapshot/Around/probes-in-Btree/PointNocase",
+        "CommittedAfterSnapshot/Around/probes-in-Btree/JoinUnique",
+    ],
+)];
+
+fn known_environment_reason(name: &str) -> Option<&'static str> {
+    KNOWN_ENVIRONMENT_SUPER_LINEAR
+        .iter()
+        .find(|(_, cells)| cells.contains(&name))
+        .map(|(reason, _)| *reason)
+}
+
 fn known_reason(name: &str) -> Option<&'static str> {
     KNOWN_SUPER_LINEAR
         .iter()
@@ -1802,27 +2507,236 @@ fn finish(report: &str, failures: &[String]) {
     );
 }
 
+/// Checks one cell that ran in an environment against the plain run of the same cell: the
+/// work must stay in the class of the cell. A cell of [`KNOWN_SUPER_LINEAR`] ran without
+/// the environment ([`known_cell_plain`]), so it is not checked.
+///
+/// The other connections can make the work at N smaller than in the plain run: a garbage
+/// collection removes versions, and a checkpoint moves them to the B-tree. So the work at
+/// 4N is compared with the larger of the work at N in the environment and in the plain
+/// run.
+fn check_environment_cell(
+    name: &str,
+    setting: Setting,
+    class: Class,
+    plain: [&CursorWork; 2],
+    work: [&CursorWork; 2],
+    failures: &mut Vec<String>,
+    report: &mut String,
+) {
+    let [small, large] = work;
+    let bad = counters(small)
+        .into_iter()
+        .zip(counters(plain[0]))
+        .zip(counters(large))
+        .filter(|&(((_, s), (_, p)), (_, l))| !class.allows(s.max(p), l))
+        .map(|(((counter, s), (_, p)), (_, l))| format!("{counter} {} -> {l}", s.max(p)))
+        .collect::<Vec<_>>();
+    let status = match (bad.is_empty(), known_environment_reason(name)) {
+        _ if known_reason(name).is_some() => "plain",
+        (true, None) => "ok",
+        (false, Some(_)) => "known",
+        (false, None) => {
+            failures.push(format!(
+                "{name}: grows faster than {class:?} in {setting:?}: {}",
+                bad.join(", ")
+            ));
+            "FAIL"
+        }
+        // The known failures are for the default seed. Another seed runs the cell in
+        // another environment.
+        (true, Some(_)) if seed() != DEFAULT_SEED => "known",
+        (true, Some(_)) => {
+            failures.push(format!(
+                "{name}: listed in KNOWN_ENVIRONMENT_SUPER_LINEAR but grows within \
+                 {class:?}; remove it"
+            ));
+            "FIXED"
+        }
+    };
+    let _ = writeln!(
+        report,
+        "{status:5} {name} ({class:?}) entries {}+{} -> {}+{} (plain {}+{} -> {}+{}), \
+         seeks {}+{} -> {}+{}, checks {} -> {} {} in {setting:?}",
+        small.mvcc_entries_examined,
+        small.btree_rows_examined,
+        large.mvcc_entries_examined,
+        large.btree_rows_examined,
+        plain[0].mvcc_entries_examined,
+        plain[0].btree_rows_examined,
+        plain[1].mvcc_entries_examined,
+        plain[1].btree_rows_examined,
+        small.mvcc_seeks,
+        small.btree_seeks,
+        large.mvcc_seeks,
+        large.btree_seeks,
+        small.visibility_checks,
+        large.visibility_checks,
+        bad.join(", "),
+    );
+}
+
+/// Runs `measure` on one thread for each item. The databases of the items are separate,
+/// and the counts of a statement do not depend on other threads, so the results are the
+/// same as on one thread.
+fn on_threads<I: Copy + Send, T: Send>(
+    items: &[I],
+    measure: impl Fn(usize, I) -> T + Sync,
+) -> Vec<T> {
+    std::thread::scope(|scope| {
+        let threads = items
+            .iter()
+            .enumerate()
+            .map(|(i, &item)| {
+                let measure = &measure;
+                scope.spawn(move || measure(i, item))
+            })
+            .collect::<Vec<_>>();
+        threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect()
+    })
+}
+
+/// Runs `measure` at N and at 4N, each on its own thread.
+fn at_both_sizes<T: Send>(measure: impl Fn(usize) -> T + Sync) -> [T; 2] {
+    std::thread::scope(|scope| {
+        let measure = &measure;
+        let small = scope.spawn(move || measure(N));
+        let large = scope.spawn(move || measure(4 * N));
+        [small.join().unwrap(), large.join().unwrap()]
+    })
+}
+
+/// The query states, in the order of their environments.
+fn query_states() -> Vec<(Shape, Placement, ProbeSource)> {
+    let mut states = Vec::new();
+    for shape in SHAPES {
+        for placement in PLACEMENTS {
+            for source in PROBE_SOURCES {
+                states.push((shape, placement, source));
+            }
+        }
+    }
+    states
+}
+
+/// The bases of the replay cells, in the order of their environments.
+fn replay_bases() -> Vec<(ReplayTable, SecondaryIndex)> {
+    let mut bases = Vec::new();
+    for table in REPLAY_TABLES {
+        for index in SECONDARY_INDEXES {
+            bases.push((table, index));
+        }
+    }
+    bases
+}
+
+const PULL_TABLES: [PullTable; 2] = [PullTable::Indexed, PullTable::IndexedGenerated];
+
+fn pull_cells(table: PullTable) -> Vec<(PullChange, Order, PriorPull)> {
+    PULL_CELLS
+        .iter()
+        .filter(|(cell_table, _, _)| *cell_table == table)
+        .flat_map(|&(_, change, prior)| ORDERS.map(|order| (change, order, prior)))
+        .collect()
+}
+
+/// The runs of the queries on a state of size N and 4N.
+fn measure_query_state(
+    (shape, placement, source): (Shape, Placement, ProbeSource),
+    setting: Setting,
+) -> [Vec<QueryRun>; 2] {
+    at_both_sizes(|n| measure_state(shape, placement, source, n, setting))
+}
+
+/// The work of the replay cells of a base table of size N and 4N.
+fn measure_replay_base(
+    (table, index): (ReplayTable, SecondaryIndex),
+    setting: Setting,
+) -> [Vec<CursorWork>; 2] {
+    at_both_sizes(|n| {
+        let (db, conn) = build_replay_base(table, index, n, setting);
+        in_environment(&db, setting, || {
+            let mut work = Vec::new();
+            for &(change, _) in REPLAY_CELLS {
+                for order in ORDERS {
+                    let name = replay_cell_name(table, index, change, order);
+                    work.push(known_cell_plain(&name, || {
+                        measure_replay(&conn, table, index, change, order, n)
+                    }));
+                }
+            }
+            work
+        })
+    })
+}
+
+/// The work of the pull cells of a table of size N and 4N.
+fn measure_pull_table(table: PullTable, setting: Setting) -> [Vec<CursorWork>; 2] {
+    at_both_sizes(|n| {
+        let (db, base) = build_pull_base(table, n, setting);
+        in_environment(&db, setting, || {
+            pull_cells(table)
+                .into_iter()
+                .map(|(change, order, prior)| {
+                    known_cell_plain(&pull_cell_name(table, change, order, prior), || {
+                        measure_pull(&base, table, change, order, prior, n, setting)
+                    })
+                })
+                .collect()
+        })
+    })
+}
+
+// The plain runs. The plain tests and the environment tests share them, so each one runs
+// once in a process.
+
+fn plain_query_runs() -> &'static [[Vec<QueryRun>; 2]] {
+    static RUNS: OnceLock<Vec<[Vec<QueryRun>; 2]>> = OnceLock::new();
+    RUNS.get_or_init(|| {
+        on_threads(&query_states(), |_, state| {
+            measure_query_state(state, Setting::Disk)
+        })
+    })
+}
+
+fn plain_replay_runs() -> &'static [[Vec<CursorWork>; 2]] {
+    static RUNS: OnceLock<Vec<[Vec<CursorWork>; 2]>> = OnceLock::new();
+    RUNS.get_or_init(|| {
+        on_threads(&replay_bases(), |_, base| {
+            measure_replay_base(base, Setting::Disk)
+        })
+    })
+}
+
+fn plain_pull_runs() -> &'static [[Vec<CursorWork>; 2]] {
+    static RUNS: OnceLock<Vec<[Vec<CursorWork>; 2]>> = OnceLock::new();
+    RUNS.get_or_init(|| {
+        on_threads(&PULL_TABLES, |_, table| {
+            measure_pull_table(table, Setting::Disk)
+        })
+    })
+}
+
 #[test]
 fn test_mvcc_query_cost_scaling() {
     let mut failures = Vec::new();
     let mut report = String::new();
-    for shape in SHAPES {
-        for placement in PLACEMENTS {
-            for source in PROBE_SOURCES {
-                let small = measure_state(shape, placement, source, N);
-                let large = measure_state(shape, placement, source, 4 * N);
-                for (i, &query) in QUERIES.iter().enumerate() {
-                    let name = query_cell_name(shape, placement, source, query);
-                    check_cell(
-                        &name,
-                        query_class(query),
-                        &small[i],
-                        &large[i],
-                        &mut failures,
-                        &mut report,
-                    );
-                }
-            }
+    for (&(shape, placement, source), [small, large]) in
+        query_states().iter().zip(plain_query_runs())
+    {
+        for (i, &query) in QUERIES.iter().enumerate() {
+            let name = query_cell_name(shape, placement, source, query);
+            check_cell(
+                &name,
+                query_class(query),
+                &small[i].work,
+                &large[i].work,
+                &mut failures,
+                &mut report,
+            );
         }
     }
     finish(&report, &failures);
@@ -1832,34 +2746,20 @@ fn test_mvcc_query_cost_scaling() {
 fn test_mvcc_replay_cost_scaling() {
     let mut failures = Vec::new();
     let mut report = String::new();
-    for table in REPLAY_TABLES {
-        for index in SECONDARY_INDEXES {
-            let measure = |n: usize| {
-                let (_db, conn) = build_replay_base(table, index, n);
-                let mut work = Vec::new();
-                for &(change, _) in REPLAY_CELLS {
-                    for order in ORDERS {
-                        work.push(measure_replay(&conn, table, index, change, order, n));
-                    }
-                }
-                work
-            };
-            let small = measure(N);
-            let large = measure(4 * N);
-            let mut i = 0;
-            for &(change, class) in REPLAY_CELLS {
-                for order in ORDERS {
-                    let name = replay_cell_name(table, index, change, order);
-                    check_cell(
-                        &name,
-                        class,
-                        &small[i],
-                        &large[i],
-                        &mut failures,
-                        &mut report,
-                    );
-                    i += 1;
-                }
+    for (&(table, index), [small, large]) in replay_bases().iter().zip(plain_replay_runs()) {
+        let mut i = 0;
+        for &(change, class) in REPLAY_CELLS {
+            for order in ORDERS {
+                let name = replay_cell_name(table, index, change, order);
+                check_cell(
+                    &name,
+                    class,
+                    &small[i],
+                    &large[i],
+                    &mut failures,
+                    &mut report,
+                );
+                i += 1;
             }
         }
     }
@@ -1870,28 +2770,138 @@ fn test_mvcc_replay_cost_scaling() {
 fn test_mvcc_pull_cost_scaling() {
     let mut failures = Vec::new();
     let mut report = String::new();
-    for table in [PullTable::Indexed, PullTable::IndexedGenerated] {
-        let cells = PULL_CELLS
-            .iter()
-            .filter(|(cell_table, _, _)| *cell_table == table)
-            .flat_map(|&(_, change, prior)| ORDERS.map(|order| (change, order, prior)))
-            .collect::<Vec<_>>();
-        let measure = |n: usize| {
-            let (_db, base) = build_pull_base(table, n);
-            cells
-                .iter()
-                .map(|&(change, order, prior)| measure_pull(&base, table, change, order, prior, n))
-                .collect::<Vec<_>>()
-        };
-        let small = measure(N);
-        let large = measure(4 * N);
-        for (i, &(change, order, prior)) in cells.iter().enumerate() {
+    for (&table, [small, large]) in PULL_TABLES.iter().zip(plain_pull_runs()) {
+        for (i, (change, order, prior)) in pull_cells(table).into_iter().enumerate() {
             let name = pull_cell_name(table, change, order, prior);
             check_cell(
                 &name,
                 Class::Linear,
                 &small[i],
                 &large[i],
+                &mut failures,
+                &mut report,
+            );
+        }
+    }
+    finish(&report, &failures);
+}
+
+/// Prints the seed of an environment test. The test harness shows it when the test fails.
+fn print_seed() -> u64 {
+    let seed = seed();
+    eprintln!("MVCC cost environments: seed {seed} (set MVCC_COST_SEED to change it)");
+    seed
+}
+
+/// The query cells, each state in an environment.
+#[test]
+fn test_mvcc_query_cost_scaling_in_environments() {
+    let seed = print_seed();
+    let states = query_states();
+    let runs = on_threads(&states, |i, state| {
+        let setting = environment_setting(seed, i);
+        (setting, measure_query_state(state, setting))
+    });
+    let mut failures = Vec::new();
+    let mut report = String::new();
+    for ((&(shape, placement, source), (setting, environment)), plain) in
+        states.iter().zip(runs).zip(plain_query_runs())
+    {
+        // A state without a pause does not test its environment. A statement can have no
+        // pause: a point read in the MvStore can reach no cursor yield point and read no
+        // page.
+        for runs in &environment {
+            if runs.iter().all(|run| run.pauses == 0) {
+                failures.push(format!(
+                    "{shape:?}/{placement:?}/probes-in-{source:?}: no statement paused in \
+                     {setting:?}"
+                ));
+            }
+        }
+        for (i, &query) in QUERIES.iter().enumerate() {
+            let name = query_cell_name(shape, placement, source, query);
+            for (p, e) in plain.iter().zip(&environment) {
+                if known_reason(&name).is_some() {
+                    break;
+                }
+                // The other connections change only rows that the reader cannot see.
+                if p[i].rows != e[i].rows {
+                    failures.push(format!(
+                        "{name}: the rows in {setting:?} are not the rows of the plain run: \
+                         {:?} != {:?}",
+                        e[i].rows, p[i].rows
+                    ));
+                }
+            }
+            check_environment_cell(
+                &name,
+                setting,
+                query_class(query),
+                [&plain[0][i].work, &plain[1][i].work],
+                [&environment[0][i].work, &environment[1][i].work],
+                &mut failures,
+                &mut report,
+            );
+        }
+    }
+    finish(&report, &failures);
+}
+
+/// The replay cells, each base table in an environment.
+#[test]
+fn test_mvcc_replay_cost_scaling_in_environments() {
+    let seed = print_seed();
+    let bases = replay_bases();
+    let runs = on_threads(&bases, |i, base| {
+        let setting = environment_setting(seed, i);
+        (setting, measure_replay_base(base, setting))
+    });
+    let mut failures = Vec::new();
+    let mut report = String::new();
+    for ((&(table, index), (setting, environment)), plain) in
+        bases.iter().zip(runs).zip(plain_replay_runs())
+    {
+        let mut i = 0;
+        for &(change, class) in REPLAY_CELLS {
+            for order in ORDERS {
+                check_environment_cell(
+                    &replay_cell_name(table, index, change, order),
+                    setting,
+                    class,
+                    [&plain[0][i], &plain[1][i]],
+                    [&environment[0][i], &environment[1][i]],
+                    &mut failures,
+                    &mut report,
+                );
+                i += 1;
+            }
+        }
+    }
+    finish(&report, &failures);
+}
+
+/// The pull cells, each table in an environment.
+#[test]
+fn test_mvcc_pull_cost_scaling_in_environments() {
+    let seed = print_seed();
+    // The environments of the pull tables follow the environments of the replay bases.
+    let first = replay_bases().len();
+    let runs = on_threads(&PULL_TABLES, |i, table| {
+        let setting = environment_setting(seed, first + i);
+        (setting, measure_pull_table(table, setting))
+    });
+    let mut failures = Vec::new();
+    let mut report = String::new();
+    for ((&table, (setting, environment)), plain) in
+        PULL_TABLES.iter().zip(runs).zip(plain_pull_runs())
+    {
+        for (i, (change, order, prior)) in pull_cells(table).into_iter().enumerate() {
+            check_environment_cell(
+                &pull_cell_name(table, change, order, prior),
+                setting,
+                Class::Linear,
+                [&plain[0][i], &plain[1][i]],
+                [&environment[0][i], &environment[1][i]],
                 &mut failures,
                 &mut report,
             );
