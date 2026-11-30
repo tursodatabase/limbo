@@ -15,6 +15,7 @@ use super::integrity_check::{
 };
 use crate::function::Func;
 use crate::namespace::{mangle_name, NamespaceId, NamespaceRef};
+use crate::ops::{EmitRow, Scope, Value as RowValue};
 use crate::pragma::pragma_for;
 use crate::schema::{BTreeTable, Index, IndexColumn, Schema, Table, EXPR_INDEX_SENTINEL};
 use crate::storage::pager::AutoVacuumMode;
@@ -38,8 +39,7 @@ use strum::IntoEnumIterator;
 
 fn list_pragmas(program: &mut ProgramBuilder) {
     for x in PragmaName::iter() {
-        let register = program.emit_string8_new_reg(x.to_string());
-        program.emit_result_row(register, 1);
+        Scope::new(program).run(EmitRow::once([RowValue::Text(x.to_string())]));
     }
     program.add_pragma_result_column("pragma_list".into());
 }
@@ -420,14 +420,10 @@ fn update_pragma(
                 _ => parse_string(&value)?,
             };
 
-            let result_reg = program.alloc_register();
-            program.emit_insn(Insn::JournalMode {
+            Scope::new(program).run(EmitRow::once([RowValue::JournalMode {
                 db: database_id,
-                dest: result_reg,
                 new_mode: Some(mode_str),
-            });
-
-            program.emit_result_row(result_reg, 1);
+            }]));
             program.add_pragma_result_column("journal_mode".into());
             Ok(TransactionMode::None)
         }
@@ -514,13 +510,10 @@ fn update_pragma(
                 _ => unreachable!(),
             };
 
-            let result_reg = program.alloc_register();
-            program.emit_insn(Insn::MaxPgcnt {
+            Scope::new(program).run(EmitRow::once([RowValue::MaxPageCount {
                 db: database_id,
-                dest: result_reg,
                 new_max: max_page_count_value,
-            });
-            program.emit_result_row(result_reg, 1);
+            }]));
             program.add_pragma_result_column("max_page_count".into());
             Ok(TransactionMode::Read)
         }
@@ -873,51 +866,45 @@ fn query_pragma(
     let register = program.alloc_register();
     match pragma {
         PragmaName::ApplicationId => {
-            program.emit_insn(Insn::ReadCookie {
+            Scope::new(program).run(EmitRow::once([RowValue::Cookie {
                 db: database_id,
-                dest: register,
                 cookie: Cookie::ApplicationId,
-            });
+            }]));
             program.add_pragma_result_column(pragma.to_string());
-            program.emit_result_row(register, 1);
             Ok(TransactionMode::Read)
         }
         PragmaName::BusyTimeout => {
-            program.emit_int(connection.get_busy_timeout().as_millis() as i64, register);
-            program.emit_result_row(register, 1);
+            let timeout = connection.get_busy_timeout().as_millis() as i64;
+            Scope::new(program).run(EmitRow::once([RowValue::Int(timeout)]));
             program.add_pragma_result_column(pragma.to_string());
             Ok(TransactionMode::None)
         }
         PragmaName::CacheSize => {
-            program.emit_int(connection.get_cache_size() as i64, register);
-            program.emit_result_row(register, 1);
+            let cache_size = connection.get_cache_size() as i64;
+            Scope::new(program).run(EmitRow::once([RowValue::Int(cache_size)]));
             program.add_pragma_result_column(pragma.to_string());
             Ok(TransactionMode::None)
         }
         PragmaName::CacheSpill => {
             let spill_enabled = connection.get_pager().get_spill_enabled();
-            program.emit_int(spill_enabled as i64, register);
-            program.emit_result_row(register, 1);
+            Scope::new(program).run(EmitRow::once([RowValue::from(spill_enabled)]));
             program.add_pragma_result_column(pragma.to_string());
             Ok(TransactionMode::None)
         }
         PragmaName::DatabaseList => {
-            let base_reg = register;
-            program.alloc_registers(2);
-
-            // Get all databases (main + attached) and emit a row for each
-            let all_databases = connection.list_all_databases();
-            for (seq_number, name, file_path) in all_databases {
-                // seq (sequence number)
-                program.emit_int(seq_number as i64, base_reg);
-
-                // name (alias)
-                program.emit_string8(name, base_reg + 1);
-
-                // file path
-                program.emit_string8(file_path, base_reg + 2);
-
-                program.emit_result_row(base_reg, 3);
+            // 3 columns: seq, name (alias), file path. One row for each
+            // database (main and attached).
+            let mut cx = Scope::new(program);
+            let row = cx.declare_row(3);
+            for (seq_number, name, file_path) in connection.list_all_databases() {
+                cx.run(EmitRow::into(
+                    row,
+                    [
+                        RowValue::Int(seq_number as i64),
+                        RowValue::Text(name),
+                        RowValue::Text(file_path),
+                    ],
+                ));
             }
 
             let pragma = pragma_for(&pragma);
@@ -932,41 +919,32 @@ fn query_pragma(
                 .block(|| pager.with_header(|header| header.text_encoding))
                 .unwrap_or_default()
                 .to_string();
-            program.emit_string8(encoding, register);
-            program.emit_result_row(register, 1);
+            Scope::new(program).run(EmitRow::once([RowValue::Text(encoding)]));
             program.add_pragma_result_column(pragma.to_string());
             Ok(TransactionMode::None)
         }
         PragmaName::JournalMode => {
-            // Use the JournalMode opcode to get the current journal mode
-            program.emit_insn(Insn::JournalMode {
+            Scope::new(program).run(EmitRow::once([RowValue::JournalMode {
                 db: database_id,
-                dest: register,
                 new_mode: None,
-            });
-            program.emit_result_row(register, 1);
+            }]));
             program.add_pragma_result_column(pragma.to_string());
             Ok(TransactionMode::None)
         }
         PragmaName::LockingMode => {
-            program.emit_string8("exclusive".to_string(), register);
-            program.emit_result_row(register, 1);
+            Scope::new(program).run(EmitRow::once([RowValue::from("exclusive")]));
             program.add_pragma_result_column(pragma.to_string());
             Ok(TransactionMode::None)
         }
         PragmaName::FullColumnNames => {
             let enabled = connection.get_full_column_names();
-            let register = program.alloc_register();
-            program.emit_int(enabled as i64, register);
-            program.emit_result_row(register, 1);
+            Scope::new(program).run(EmitRow::once([RowValue::from(enabled)]));
             program.add_pragma_result_column(pragma.to_string());
             Ok(TransactionMode::None)
         }
         PragmaName::ShortColumnNames => {
             let enabled = connection.get_short_column_names();
-            let register = program.alloc_register();
-            program.emit_int(enabled as i64, register);
-            program.emit_result_row(register, 1);
+            Scope::new(program).run(EmitRow::once([RowValue::from(enabled)]));
             program.add_pragma_result_column(pragma.to_string());
             Ok(TransactionMode::None)
         }
@@ -974,8 +952,8 @@ fn query_pragma(
             Ok(TransactionMode::None)
         }
         PragmaName::WalAutocheckpoint => {
-            program.emit_int(i64::from(connection.get_wal_autocheckpoint()), register);
-            program.emit_result_row(register, 1);
+            let autocheckpoint = i64::from(connection.get_wal_autocheckpoint());
+            Scope::new(program).run(EmitRow::once([RowValue::Int(autocheckpoint)]));
             program.add_pragma_result_column(pragma.to_string());
             Ok(TransactionMode::None)
         }
@@ -1020,10 +998,10 @@ fn query_pragma(
             Ok(TransactionMode::None)
         }
         PragmaName::ModuleList => {
-            let modules = connection.get_syms_vtab_mods();
-            for module in modules {
-                program.emit_string8(module.to_string(), register);
-                program.emit_result_row(register, 1);
+            let mut cx = Scope::new(program);
+            let row = cx.declare_row(1);
+            for module in connection.get_syms_vtab_mods() {
+                cx.run(EmitRow::into(row, [RowValue::Text(module.to_string())]));
             }
 
             program.add_pragma_result_column(pragma.to_string());
@@ -1034,8 +1012,6 @@ fn query_pragma(
             // connection come first, then the built-in RTRIM, NOCASE and BINARY.
             // A registered collation with a built-in's name replaces it, so the
             // built-in is not listed a second time.
-            let base_reg = register;
-            program.alloc_register();
             let registered = connection.get_syms_collation_names();
             let builtins = ["RTRIM", "NOCASE", "BINARY"]
                 .into_iter()
@@ -1043,10 +1019,13 @@ fn query_pragma(
                 .map(str::to_string)
                 .collect::<Vec<_>>();
             let names = registered.into_iter().chain(builtins);
+            let mut cx = Scope::new(program);
+            let row = cx.declare_row(2);
             for (seq, name) in names.enumerate() {
-                program.emit_int(seq as i64, base_reg);
-                program.emit_string8(name, base_reg + 1);
-                program.emit_result_row(base_reg, 2);
+                cx.run(EmitRow::into(
+                    row,
+                    [RowValue::Int(seq as i64), RowValue::Text(name)],
+                ));
             }
             program.add_pragma_result_column("seq".to_string());
             program.add_pragma_result_column("name".to_string());
@@ -1054,8 +1033,8 @@ fn query_pragma(
         }
         PragmaName::FunctionList => {
             // 6 columns: name, builtin, type, enc, narg, flags
-            let base_reg = register;
-            program.alloc_registers(5);
+            let mut cx = Scope::new(program);
+            let row = cx.declare_row(6);
 
             const SQLITE_DETERMINISTIC: i64 = 0x800;
             const SQLITE_INNOCUOUS: i64 = 0x200000;
@@ -1068,13 +1047,17 @@ fn query_pragma(
                 }
                 flags |= SQLITE_INNOCUOUS;
 
-                program.emit_string8(entry.name, base_reg);
-                program.emit_int(1, base_reg + 1); // builtin = 1
-                program.emit_string8(entry.func_type.to_string(), base_reg + 2);
-                program.emit_string8("utf8".to_string(), base_reg + 3);
-                program.emit_int(entry.narg as i64, base_reg + 4);
-                program.emit_int(flags, base_reg + 5);
-                program.emit_result_row(base_reg, 6);
+                cx.run(EmitRow::into(
+                    row,
+                    [
+                        RowValue::Text(entry.name),
+                        RowValue::Int(1), // builtin = 1
+                        RowValue::Text(entry.func_type.to_string()),
+                        RowValue::from("utf8"),
+                        RowValue::Int(entry.narg as i64),
+                        RowValue::Int(flags),
+                    ],
+                ));
             }
 
             // External (extension) functions
@@ -1084,13 +1067,17 @@ fn query_pragma(
                 if deterministic {
                     flags |= SQLITE_DETERMINISTIC;
                 }
-                program.emit_string8(name, base_reg);
-                program.emit_int(0, base_reg + 1); // builtin = 0
-                program.emit_string8(func_type.to_string(), base_reg + 2);
-                program.emit_string8("utf8".to_string(), base_reg + 3);
-                program.emit_int(argc as i64, base_reg + 4);
-                program.emit_int(flags, base_reg + 5);
-                program.emit_result_row(base_reg, 6);
+                cx.run(EmitRow::into(
+                    row,
+                    [
+                        RowValue::Text(name),
+                        RowValue::Int(0), // builtin = 0
+                        RowValue::from(func_type),
+                        RowValue::from("utf8"),
+                        RowValue::Int(argc as i64),
+                        RowValue::Int(flags),
+                    ],
+                ));
             }
 
             let pragma_meta = pragma_for(&pragma);
@@ -1100,21 +1087,15 @@ fn query_pragma(
             Ok(TransactionMode::None)
         }
         PragmaName::PageCount => {
-            program.emit_insn(Insn::PageCount {
-                db: database_id,
-                dest: register,
-            });
-            program.emit_result_row(register, 1);
+            Scope::new(program).run(EmitRow::once([RowValue::PageCount { db: database_id }]));
             program.add_pragma_result_column(pragma.to_string());
             Ok(TransactionMode::Read)
         }
         PragmaName::MaxPageCount => {
-            program.emit_insn(Insn::MaxPgcnt {
+            Scope::new(program).run(EmitRow::once([RowValue::MaxPageCount {
                 db: database_id,
-                dest: register,
                 new_max: 0, // 0 means just return current max
-            });
-            program.emit_result_row(register, 1);
+            }]));
             program.add_pragma_result_column(pragma.to_string());
             Ok(TransactionMode::Read)
         }
@@ -1774,9 +1755,7 @@ fn query_pragma(
         }
         PragmaName::MvccGroupCommit => {
             let enabled = connection.mvcc_group_commit()?;
-            let register = program.alloc_register();
-            program.emit_int(enabled as i64, register);
-            program.emit_result_row(register, 1);
+            Scope::new(program).run(EmitRow::once([RowValue::from(enabled)]));
             program.add_pragma_result_column(pragma.to_string());
             Ok(TransactionMode::None)
         }
@@ -1790,9 +1769,7 @@ fn query_pragma(
         }
         PragmaName::ForeignKeys => {
             let enabled = connection.foreign_keys_enabled();
-            let register = program.alloc_register();
-            program.emit_int(enabled as i64, register);
-            program.emit_result_row(register, 1);
+            Scope::new(program).run(EmitRow::once([RowValue::from(enabled)]));
             program.add_pragma_result_column(pragma.to_string());
             Ok(TransactionMode::None)
         }
@@ -1814,9 +1791,7 @@ fn query_pragma(
         }
         PragmaName::DeferForeignKeys => {
             let enabled = connection.defer_foreign_keys();
-            let register = program.alloc_register();
-            program.emit_int(enabled as i64, register);
-            program.emit_result_row(register, 1);
+            Scope::new(program).run(EmitRow::once([RowValue::from(enabled)]));
             program.add_pragma_result_column(pragma.to_string());
             Ok(TransactionMode::None)
         }
@@ -1838,9 +1813,7 @@ fn query_pragma(
         #[cfg(target_vendor = "apple")]
         PragmaName::Fullfsync => {
             let enabled = connection.get_sync_type() == crate::io::FileSyncType::FullFsync;
-            let register = program.alloc_register();
-            program.emit_int(enabled as i64, register);
-            program.emit_result_row(register, 1);
+            Scope::new(program).run(EmitRow::once([RowValue::from(enabled)]));
             program.add_pragma_result_column(pragma.to_string());
             Ok(TransactionMode::None)
         }
