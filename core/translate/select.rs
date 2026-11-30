@@ -23,7 +23,8 @@ use crate::translate::expr::{
 use crate::translate::group_by::compute_group_by_sort_order;
 use crate::translate::optimizer::{optimize_plan, Optimizable};
 use crate::translate::plan::{
-    GroupBy, Plan, ResultSetColumn, SelectPlan, SubqueryState, WhereTerm,
+    resolve_unqualified_column_except, GroupBy, Plan, ResultSetColumn, SelectPlan, SubqueryState,
+    WhereTerm,
 };
 use crate::translate::planner::{
     append_vtab_predicates_to_where_clause, break_predicate_at_and_boundaries,
@@ -2279,7 +2280,7 @@ fn process_having_clause(
     // inside an aggregate function's arguments resolves to an alias whose original expression
     // has EP_Agg, SQLite reports "misuse of aliased aggregate X".
     for expr in predicates.iter() {
-        check_aliased_aggregate_misuse(expr, result_columns)?;
+        check_aliased_aggregate_misuse(expr, table_references, result_columns)?;
     }
 
     for expr in predicates.iter_mut() {
@@ -2288,7 +2289,8 @@ fn process_having_clause(
             Some(table_references),
             Some(result_columns),
             resolver,
-            BindingBehavior::TryResultColumnsFirst,
+            // Like SQLite, a name in HAVING is a column of a FROM table if one has it.
+            BindingBehavior::TryCanonicalColumnsFirst,
         )?;
         resolve_window_and_aggregate_functions(
             expr,
@@ -2306,6 +2308,7 @@ fn process_having_clause(
 /// reference aliases of aggregate result columns (SQLite ticket #2526).
 fn check_aliased_aggregate_misuse(
     expr: &ast::Expr,
+    table_references: &TableReferences,
     result_columns: &[ResultSetColumn],
 ) -> Result<()> {
     use crate::translate::expr::{walk_expr, WalkControl};
@@ -2319,7 +2322,7 @@ fn check_aliased_aggregate_misuse(
                 );
                 if is_agg {
                     for arg in args.iter() {
-                        find_aliased_aggregate_ref(arg, result_columns)?;
+                        find_aliased_aggregate_ref(arg, table_references, result_columns)?;
                     }
                     return Ok(WalkControl::SkipChildren);
                 }
@@ -2430,13 +2433,27 @@ fn is_constant_or_group_by(
 }
 
 /// Check if an expression (inside an aggregate's arguments) contains an identifier
-/// that matches an alias of an aggregate result column.
-fn find_aliased_aggregate_ref(expr: &ast::Expr, result_columns: &[ResultSetColumn]) -> Result<()> {
+/// that matches an alias of an aggregate result column. A name that is a column of a
+/// FROM table is that column, not the alias.
+fn find_aliased_aggregate_ref(
+    expr: &ast::Expr,
+    table_references: &TableReferences,
+    result_columns: &[ResultSetColumn],
+) -> Result<()> {
     use crate::translate::expr::{walk_expr, WalkControl};
 
     walk_expr(expr, &mut |e| {
         if let Expr::Id(id) = e {
             let normalized = normalize_ident(id.as_str());
+            if resolve_unqualified_column_except(
+                table_references.joined_tables(),
+                &normalized,
+                &[],
+            )?
+            .is_some()
+            {
+                return Ok(WalkControl::Continue);
+            }
             for rc in result_columns.iter() {
                 if let Some(alias) = &rc.alias {
                     if alias.eq_ignore_ascii_case(&normalized) && rc.contains_aggregates {
