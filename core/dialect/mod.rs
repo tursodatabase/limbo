@@ -689,13 +689,22 @@ pub trait Dialect: Send + Sync + 'static {
         Ok(())
     }
 
-    /// The error for an `ALTER TABLE ... DROP COLUMN` of `column` that the
-    /// engine refuses for the reason `refusal` gives, with the names that
-    /// reason's message needs. The default gives SQLite's message for each
-    /// reason. PostgreSQL drops such a column, with the constraints and
-    /// indexes on it, which the engine cannot do, so a dialect can say it is
-    /// not supported.
-    fn drop_column_refused(&self, column: &str, refusal: DropColumnRefusal<'_>) -> LimboError {
+    /// The error for an `ALTER TABLE ... DROP COLUMN` that the engine refuses.
+    /// `column` is the column as the table stores it. `refusals` holds every
+    /// reason to refuse, at least one, in the order SQLite finds them, each
+    /// with the column as SQLite's message for that reason spells it. The
+    /// default gives SQLite's message for the first. PostgreSQL drops such a
+    /// column, with the constraints and indexes on it, which the engine
+    /// cannot do, so a dialect can choose which reason to report and how.
+    fn drop_column_refused(
+        &self,
+        column: &str,
+        refusals: &[(&str, DropColumnRefusal<'_>)],
+    ) -> LimboError {
+        let _ = column;
+        let Some(&(column, refusal)) = refusals.first() else {
+            return LimboError::InternalError("DROP COLUMN refused for no reason".to_string());
+        };
         LimboError::ParseError(match refusal {
             DropColumnRefusal::PrimaryKey => {
                 format!("cannot drop PRIMARY KEY column: \"{column}\"")
@@ -704,7 +713,7 @@ pub trait Dialect: Send + Sync + 'static {
             DropColumnRefusal::OnlyColumn => {
                 format!("cannot drop column \"{column}\": no other columns exist")
             }
-            DropColumnRefusal::InTableUnique { table, column } => {
+            DropColumnRefusal::InTableUnique { table } => {
                 format!("error in table {table} after drop column: no such column: {column}")
             }
             DropColumnRefusal::InIndex { index } => {
@@ -837,10 +846,10 @@ pub fn undefined_operator_message(op: &str, operand_types: &[String]) -> String 
     }
 }
 
-/// Why `ALTER TABLE ... DROP COLUMN` refuses a column, in the order the
-/// engine checks them: SQLite's `sqlite3AlterDropColumn` order for the first
-/// four, then what SQLite finds when it rewrites the schema without the
-/// column. Each carries the names its SQLite message needs.
+/// Why `ALTER TABLE ... DROP COLUMN` refuses a column, in the order SQLite
+/// finds them: `sqlite3AlterDropColumn` checks the first three, then SQLite
+/// rewrites the table's statement without the column, then its indexes.
+/// Each carries the names its SQLite message needs besides the column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DropColumnRefusal<'a> {
     /// The column is a PRIMARY KEY column or part of one.
@@ -849,12 +858,10 @@ pub enum DropColumnRefusal<'a> {
     Unique,
     /// The column is the table's only column.
     OnlyColumn,
-    /// The column is named in a table-level UNIQUE constraint. SQLite finds
-    /// this only when it rewrites the table's CREATE statement without it,
-    /// and names the table as it was created and the column as the
-    /// constraint spells it.
-    InTableUnique { table: &'a str, column: &'a str },
-    /// The column is used in a table-level CHECK constraint.
+    /// The column is named in a table-level UNIQUE constraint.
+    InTableUnique { table: &'a str },
+    /// The column is used in a CHECK constraint of the table or of another
+    /// column.
     InTableCheck { table: &'a str },
     /// The column is a child column of a FOREIGN KEY constraint.
     InForeignKey { table: &'a str },

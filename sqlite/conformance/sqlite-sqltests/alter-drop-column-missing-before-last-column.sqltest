@@ -178,3 +178,54 @@ test drop-column-checks-generated-columns-before-indexes {
 expect error {
     (?-i)^error in table g after drop column: no such column: a$
 }
+
+test drop-column-that-a-check-of-another-column-uses {
+    CREATE TABLE k (a, b CHECK (A > 0));
+    ALTER TABLE k DROP COLUMN a;
+}
+expect error {
+    (?-i)^error in table k after drop column: no such column: A$
+}
+
+test drop-column-that-a-check-of-another-column-uses-checks-it-before-indexes {
+    CREATE TABLE k2 (a, b CHECK (a > 0));
+    CREATE INDEX ki ON k2 (a);
+    ALTER TABLE k2 DROP COLUMN a;
+}
+expect error {
+    (?-i)^error in table k2 after drop column: no such column: a$
+}
+
+test drop-column-in-a-table-check-keeps-the-table-name-in-front {
+    CREATE TABLE q (a, b, CHECK (q.a > 0));
+    ALTER TABLE q DROP COLUMN a;
+}
+expect error {
+    (?-i)^error in table q after drop column: no such column: q\.a$
+}
+
+test drop-column-checks-the-foreign-key-before-the-check {
+    CREATE TABLE f (a, b, CHECK (b > 0), FOREIGN KEY (b) REFERENCES p (x));
+    ALTER TABLE f DROP COLUMN b;
+}
+expect error {
+    (?-i)^error in table f after drop column: unknown column "b" in foreign key definition$
+}
+
+test drop-column-counts-the-columns-left-before-the-check {
+    CREATE TABLE g2 (a, b AS (a + 1), CHECK (a > 0));
+    ALTER TABLE g2 DROP COLUMN a;
+}
+expect error {
+    (?-i)^error in table g2 after drop column: must have at least one non-generated column$
+}
+
+test drop-column-whose-own-check-goes-with-it {
+    CREATE TABLE k3 (a CHECK (a > 0), b CHECK (b > 0));
+    ALTER TABLE k3 DROP COLUMN a;
+    INSERT INTO k3 VALUES (1);
+    SELECT b FROM k3;
+}
+expect {
+    1
+}

@@ -530,25 +530,38 @@ impl Dialect for PostgresDialect {
         })
     }
 
-    /// PostgreSQL drops each column that SQLite refuses, with the constraints and
-    /// indexes on it; the engine cannot, so each refusal is reported as not supported.
-    fn drop_column_refused(&self, column: &str, refusal: DropColumnRefusal<'_>) -> LimboError {
-        let what = match refusal {
-            // PostgreSQL refuses these too, as pg_depend records that the generated columns need
-            // the column, and names them in DETAIL.
-            DropColumnRefusal::InGeneratedColumn {
+    /// PostgreSQL refuses a column that generated columns use, before anything else, as
+    /// pg_depend records that they need it, and names them in DETAIL. It drops each other
+    /// column that SQLite refuses, with the constraints and indexes on it; the engine cannot,
+    /// so the first such refusal is reported as not supported.
+    fn drop_column_refused(
+        &self,
+        column: &str,
+        refusals: &[(&str, DropColumnRefusal<'_>)],
+    ) -> LimboError {
+        for (_, refusal) in refusals {
+            if let DropColumnRefusal::InGeneratedColumn {
                 dropped,
                 dependents,
                 ..
-            } => {
-                return LimboError::dependent_objects(dropped.to_string(), dependents.to_vec());
             }
-            DropColumnRefusal::LastNonGeneratedColumn {
+            | DropColumnRefusal::LastNonGeneratedColumn {
                 dropped,
                 dependents,
                 ..
-            } if !dependents.is_empty() => {
-                return LimboError::dependent_objects(dropped.to_string(), dependents.to_vec());
+            } = refusal
+            {
+                if !dependents.is_empty() {
+                    return LimboError::dependent_objects(dropped.to_string(), dependents.to_vec());
+                }
+            }
+        }
+        let Some(&(_, refusal)) = refusals.first() else {
+            return LimboError::InternalError("DROP COLUMN refused for no reason".to_string());
+        };
+        let what = match refusal {
+            DropColumnRefusal::InGeneratedColumn { .. } => {
+                "dropping a column that a generated column uses"
             }
             // FIXME(pg-empty-tables): PostgreSQL keeps a table whose columns are all generated.
             // The engine needs a column that is not generated. An engine that can store such a

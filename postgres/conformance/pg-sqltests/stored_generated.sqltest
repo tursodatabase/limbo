@@ -420,6 +420,24 @@ test stored-generated-column-drop-the-last-column-it-uses {
 @sqlstate 2BP01
 expect error {}
 
+test stored-generated-column-drop-primary-key-column-it-uses {
+    CREATE TABLE t (a int PRIMARY KEY, b int GENERATED ALWAYS AS (a + 1) STORED);
+    ALTER TABLE t DROP COLUMN a;
+}
+@sqlstate 2BP01
+expect error {
+    (?-i)^cannot drop column a of table t because other objects depend on it$
+}
+
+test stored-generated-column-drop-checked-column-it-uses {
+    CREATE TABLE t (a int, c int, b int GENERATED ALWAYS AS (c + 1) STORED, CHECK (c > 0));
+    ALTER TABLE t DROP COLUMN c;
+}
+@sqlstate 2BP01
+expect error {
+    (?-i)^cannot drop column c of table t because other objects depend on it$
+}
+
 test stored-generated-column-drop-generated-column {
     CREATE TABLE t (a int, b int GENERATED ALWAYS AS (a * 2) STORED);
     INSERT INTO t (a) VALUES (1);

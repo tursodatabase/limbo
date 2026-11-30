@@ -204,14 +204,16 @@ A column cannot be dropped if any of the following conditions are true:
 | The column has a UNIQUE constraint of its own | Cannot drop UNIQUE column |
 | The table has only one column | Cannot drop the last remaining column |
 | The column is named in a table-level UNIQUE constraint | Error in table after drop column: no such column |
-| The column is referenced in a CHECK constraint belonging to another column or the table | Error in table after drop column: no such column |
 | The column is in a FOREIGN KEY of the table | Error in table after drop column: unknown column in foreign key definition |
 | Only generated columns would be left | Error in table after drop column: must have at least one non-generated column |
+| The column is referenced in a CHECK constraint belonging to another column or the table | Error in table after drop column: no such column |
 | A generated column uses the column | Error in table after drop column: no such column |
 | An index uses the column, in its columns, an expression or its WHERE clause | Error in index after drop column: no such column |
 | The column appears in a trigger or view | Cannot drop column referenced by trigger or view |
 
-The checks run in this order. As in SQLite, the errors from the table's own definition come before those from its indexes. A CHECK constraint, an index expression or a WHERE clause gives the column as it writes it; the other errors give it as the table does.
+The checks run in this order, which is SQLite's, except that SQLite reports a table-level UNIQUE and a FOREIGN KEY in the order the table's definition writes them. A CHECK constraint, an index expression or a WHERE clause gives the column as it writes it, with any table name in front (`t.a`); the other errors give it as the table does.
+
+With the PostgreSQL dialect, a column that a generated column uses is refused with SQLSTATE 2BP01, naming the generated columns, whatever else uses it, as in PostgreSQL. The other reasons are refused with 0A000, because PostgreSQL drops the column with the constraints and indexes that use it.
 
 ### Examples
 
