@@ -1025,7 +1025,6 @@ fn use_pushed_change_hint_for_local_replay(
 
 /// Main WAL state after the PASSIVE checkpoint of its synced frames.
 struct SyncedWalCheckpoint {
-    main_wal_salt: Option<Vec<u32>>,
     /// Main WAL frames up to this one hold the last synced state.
     watermark: u64,
     /// Main WAL frames up to this one are in the DB file.
@@ -1611,12 +1610,7 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
             watermark
         );
         let main_conn = connect_untracked(&self.main_tape)?;
-        let main_wal = self.io.try_open(&self.main_db_wal_path)?;
-        let main_wal_salt = if let Some(main_wal) = main_wal {
-            read_wal_salt(coro, &main_wal).await?
-        } else {
-            None
-        };
+        let main_wal_salt = self.read_main_wal_salt(coro).await?;
 
         tracing::info!(
             "checkpoint(path={:?}): main_wal_salt={:?}",
@@ -1632,7 +1626,6 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
             })
             .await?;
             return Ok(SyncedWalCheckpoint {
-                main_wal_salt,
                 watermark: 0,
                 backfilled: 0,
             });
@@ -1664,7 +1657,6 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
             ));
         }
         Ok(SyncedWalCheckpoint {
-            main_wal_salt,
             watermark,
             backfilled: result.wal_total_backfilled,
         })
@@ -1736,7 +1728,6 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
         }
 
         let SyncedWalCheckpoint {
-            main_wal_salt,
             watermark,
             backfilled,
         } = self.checkpoint_passive(coro).await?;
@@ -1780,6 +1771,7 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
         );
 
         let main_wal_state;
+        let main_wal_salt;
         {
             let mut revert_session = WalSession::new(revert_conn.clone());
             revert_session.begin()?;
@@ -1788,10 +1780,15 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
             main_session.begin()?;
 
             main_wal_state = main_conn.wal_state()?;
+            // The metadata pairs the watermark with the salt of the WAL it counts, so read
+            // the salt under the same session as `max_frame`. Before the session begins, a
+            // local write can add frames to a WAL file that a TRUNCATE checkpoint emptied.
+            main_wal_salt = self.read_main_wal_salt(coro).await?;
             tracing::info!(
-                "checkpoint(path={:?}): main DB WAL state: {:?}",
+                "checkpoint(path={:?}): main DB WAL state: {:?}, salt: {:?}",
                 self.main_db_path,
-                main_wal_state
+                main_wal_state,
+                main_wal_salt
             );
 
             let mut revert_session = DatabaseWalSession::new(coro, revert_session).await?;
@@ -1876,6 +1873,15 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
         publish_schema_after_sync_checkpoint(&main_conn)?;
 
         Ok(())
+    }
+
+    /// Reads the salt from the header of the main WAL file. Returns `None` when the file
+    /// has no header.
+    async fn read_main_wal_salt<Ctx>(&self, coro: &Coro<Ctx>) -> Result<Option<Vec<u32>>> {
+        match self.io.try_open(&self.main_db_wal_path)? {
+            Some(main_wal) => read_wal_salt(coro, &main_wal).await,
+            None => Ok(None),
+        }
     }
 
     /// Converts the local database to MVCC journal mode when the remote
@@ -6539,6 +6545,70 @@ mod tests {
         loop {
             match gen.resume_with(Ok(())) {
                 genawaiter::GeneratorState::Yielded(..) => io.step().unwrap(),
+                genawaiter::GeneratorState::Complete(result) => break result.unwrap(),
+            }
+        }
+    }
+
+    /// A sync checkpoint ends with a TRUNCATE checkpoint, so the next one can start with
+    /// an empty WAL file. A local write that runs while that checkpoint waits for its first
+    /// read starts a new WAL. Before the fix, the checkpoint read the WAL salt before that
+    /// write and stored no salt with a watermark that counted the new frames. Its TRUNCATE
+    /// checkpoint then emptied the WAL, and every later checkpoint failed with "unable to
+    /// checkpoint synced portion of WAL".
+    #[test]
+    fn checkpoint_after_local_write_into_empty_wal_during_checkpoint() {
+        let responses = page_pull_responses(&remote_db_versions(&[
+            vec!["CREATE TABLE t(x INTEGER PRIMARY KEY, y BLOB)".to_string()],
+            vec!["INSERT INTO t VALUES (3, randomblob(4096))".to_string()],
+        ]));
+        let (_, sync_engine_io, main_path, opts, _temp_dir) = replica_setup(responses);
+        // MemoryYieldIO makes every read yield, so the test can write between two steps
+        // of the checkpoint.
+        let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::MemoryYieldIO::new());
+        let writer = Arc::new(Mutex::new(None::<Arc<turso_core::Connection>>));
+
+        let mut gen = genawaiter::sync::Gen::new({
+            let io = io.clone();
+            let writer = writer.clone();
+            move |coro| async move {
+                let coro: Coro<()> = coro.into();
+                let engine = DatabaseSyncEngine::create_db(
+                    &coro,
+                    io.clone(),
+                    sync_engine_io,
+                    &main_path,
+                    opts,
+                )
+                .await?;
+                let conn = engine.connect_rw(&coro).await?;
+                conn.execute("INSERT INTO t VALUES (1, randomblob(4096))")?;
+                engine.checkpoint(&coro).await?;
+
+                *writer.lock().unwrap() = Some(conn.clone());
+                engine.checkpoint(&coro).await?;
+                assert!(writer.lock().unwrap().is_none());
+                engine.checkpoint(&coro).await?;
+
+                // The pull reverts the local inserts with the revert WAL that the
+                // checkpoints wrote, then replays them on the remote changes.
+                pull(&coro, &engine).await?;
+                assert_eq!(
+                    select_x_and_length_of_y(&coro, &conn).await?,
+                    vec![(1, 4096), (2, 4096), (3, 4096)]
+                );
+                assert_integrity_check_ok(&coro, &conn).await
+            }
+        });
+        loop {
+            match gen.resume_with(Ok(())) {
+                genawaiter::GeneratorState::Yielded(..) => {
+                    if let Some(conn) = writer.lock().unwrap().take() {
+                        conn.execute("INSERT INTO t VALUES (2, randomblob(4096))")
+                            .unwrap();
+                    }
+                    io.step().unwrap()
+                }
                 genawaiter::GeneratorState::Complete(result) => break result.unwrap(),
             }
         }
