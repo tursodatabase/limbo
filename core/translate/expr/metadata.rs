@@ -260,6 +260,11 @@ pub(super) fn try_emit_expression_index_value(
     else {
         return Ok(false);
     };
+    // A table cursor override identifies a row from a separate table read, which
+    // the index cursor is not positioned on, so compute the expression from that row.
+    if program.has_table_cursor_override(table.internal_id) {
+        return Ok(false);
+    }
     let normalized = normalize_expr_for_index_matching(expr, table, referenced_tables);
     if !table
         .expression_index_usages
