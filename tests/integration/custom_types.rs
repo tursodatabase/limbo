@@ -155,6 +155,86 @@ mod tests {
         conn.close().unwrap();
     }
 
+    #[test]
+    fn numeric_errors_follow_the_conflict_clause_as_other_type_errors_do() {
+        const SQLITE_CONSTRAINT: i32 = 19;
+        let outcomes = |ty: &str, good: &str, bad: &str| {
+            let db = TempDatabase::builder()
+                .with_opts(turso_core::DatabaseOpts::new().with_custom_types(true))
+                .build();
+            let conn = db.connect_limbo();
+            let count = |table: &str| -> i64 {
+                let rows: Vec<(i64,)> = conn.exec_rows(&format!("SELECT count(*) FROM {table}"));
+                rows[0].0
+            };
+            let fails = |sql: &str| {
+                let error = conn.execute(sql).unwrap_err();
+                assert_eq!(error.sqlite_result_code(), SQLITE_CONSTRAINT, "{ty}: {sql}");
+            };
+            conn.execute(format!(
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, v {ty}) STRICT"
+            ))
+            .unwrap();
+            conn.execute(format!(
+                "CREATE TABLE log(id INTEGER PRIMARY KEY, v {ty}) STRICT"
+            ))
+            .unwrap();
+            conn.execute("CREATE TABLE src(id INTEGER PRIMARY KEY)")
+                .unwrap();
+            conn.execute(format!(
+                "CREATE TRIGGER tr AFTER INSERT ON src BEGIN INSERT INTO log VALUES \
+                 (NEW.id, CASE WHEN NEW.id = 2 THEN {bad} ELSE {good} END); END"
+            ))
+            .unwrap();
+            let mut counts = Vec::new();
+            fails(&format!("INSERT INTO t VALUES (1, {good}), (2, {bad})"));
+            counts.push(count("t"));
+            fails(&format!(
+                "INSERT OR FAIL INTO t VALUES (1, {good}), (2, {bad})"
+            ));
+            counts.push(count("t"));
+            fails(&format!(
+                "INSERT OR IGNORE INTO t VALUES (4, {good}), (5, {bad})"
+            ));
+            counts.push(count("t"));
+            conn.execute("BEGIN").unwrap();
+            conn.execute(format!("INSERT INTO t VALUES (10, {good})"))
+                .unwrap();
+            fails(&format!(
+                "INSERT OR ROLLBACK INTO t VALUES (11, {good}), (12, {bad})"
+            ));
+            assert!(
+                conn.get_auto_commit(),
+                "{ty}: OR ROLLBACK ends the transaction"
+            );
+            counts.push(count("t"));
+            conn.execute("BEGIN").unwrap();
+            conn.execute(format!("INSERT INTO t VALUES (20, {good})"))
+                .unwrap();
+            fails(&format!(
+                "INSERT OR FAIL INTO t VALUES (21, {good}), (22, {bad})"
+            ));
+            fails(&format!("INSERT INTO t VALUES (23, {good}), (24, {bad})"));
+            conn.execute("COMMIT").unwrap();
+            counts.push(count("t"));
+            fails("INSERT INTO src VALUES (1), (2), (3)");
+            counts.extend([count("src"), count("log")]);
+            conn.execute("INSERT OR IGNORE INTO src VALUES (1), (2), (3)")
+                .unwrap();
+            counts.extend([count("src"), count("log")]);
+            fails(&format!("UPDATE OR FAIL t SET v = {bad}"));
+            let kept: Vec<(i64,)> =
+                conn.exec_rows(&format!("SELECT count(*) FROM t WHERE v = {good}"));
+            counts.push(kept[0].0);
+            counts
+        };
+        let expected = vec![0, 1, 1, 1, 3, 0, 0, 3, 2, 3];
+        assert_eq!(outcomes("inet", "'1.2.3.4'", "'abc'"), expected);
+        assert_eq!(outcomes("numeric(5,2)", "'1.5'", "'abc'"), expected);
+        assert_eq!(outcomes("numeric(5,2)", "'1.5'", "'99999'"), expected);
+        assert_eq!(outcomes("numeric(5,2)", "'1.5'", "'Infinity'"), expected);
+    }
+
     /// Custom types must be loaded from __turso_internal_types when reopening
     /// a database. Without this, SELECT returns raw encoded values and PRAGMA
     /// list_types omits user-defined types.

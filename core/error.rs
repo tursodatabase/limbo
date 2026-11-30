@@ -175,6 +175,9 @@ pub enum LimboError {
     DivisionByZero,
     #[error("invalid input syntax for type numeric: \"{0}\"")]
     InvalidTextRepresentation(String),
+    /// A number does not fit its type, such as a numeric with too many digits.
+    #[error("{0}")]
+    NumberOutOfRange(String),
     #[error("string or blob too big")]
     TooBig,
     /// An array has a bound that does not fit its 32-bit subscripts.
@@ -293,10 +296,8 @@ impl LimboError {
     /// shell appends after a runtime error message ("... (19)").
     pub fn sqlite_result_code(&self) -> i32 {
         match self {
-            Self::Constraint(_)
-            | Self::ConstraintViolation(_)
-            | Self::ForeignKeyConstraint(_)
-            | Self::Raise(..) => 19,
+            Self::ForeignKeyConstraint(_) | Self::Raise(..) => 19,
+            error if error.is_constraint_failure() => 19,
             Self::Busy | Self::BusySnapshot | Self::StatementsInProgress(_) => 5,
             Self::TableLocked => 6,
             Self::ReadOnly => 8,
@@ -556,6 +557,19 @@ impl LimboError {
             )),
             error => error,
         }
+    }
+
+    /// Whether the error is a failed constraint or a value that a type
+    /// refuses, which the conflict clause of the statement handles.
+    pub fn is_constraint_failure(&self) -> bool {
+        matches!(
+            self,
+            Self::Constraint(_)
+                | Self::ConstraintViolation(_)
+                | Self::InvalidTextRepresentation(_)
+                | Self::NumberOutOfRange(_)
+                | Self::DivisionByZero
+        )
     }
 
     pub(crate) fn is_foreign_key_constraint(&self) -> bool {

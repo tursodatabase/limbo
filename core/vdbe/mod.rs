@@ -3193,8 +3193,7 @@ impl Program {
             {
                 Some(ProgramStep::Busy)
             }
-            err if ((matches!(err, LimboError::Constraint(_))
-                || matches!(err, LimboError::ConstraintViolation(_)))
+            err if (err.is_constraint_failure()
                 && !err.is_foreign_key_constraint()
                 && self.resolve_type == ResolveType::Fail)
                 || matches!(err, LimboError::Raise(ResolveType::Fail, _)) =>
@@ -3860,7 +3859,7 @@ impl Program {
         let keeps_prior_changes = match err {
             Some(LimboError::RaiseIgnore) => true,
             Some(LimboError::Raise(ResolveType::Fail, _)) => true,
-            Some(error @ (LimboError::Constraint(_) | LimboError::ConstraintViolation(_))) => {
+            Some(error) if error.is_constraint_failure() => {
                 !error.is_foreign_key_constraint() && self.resolve_type == ResolveType::Fail
             }
             _ => false,
@@ -3958,8 +3957,7 @@ impl Program {
                 // For ON CONFLICT FAIL, do NOT rollback the statement savepoint —
                 // changes made before the error should persist.
                 // For all other resolve types (ABORT, ROLLBACK, etc.), rollback the statement.
-                let is_fail_constraint = ((matches!(err, Some(LimboError::Constraint(_)))
-                    || matches!(err, Some(LimboError::ConstraintViolation(_))))
+                let is_fail_constraint = (err.is_some_and(LimboError::is_constraint_failure)
                     && !err.is_some_and(LimboError::is_foreign_key_constraint)
                     && self.resolve_type == ResolveType::Fail)
                     || matches!(err, Some(LimboError::Raise(ResolveType::Fail, _)));
@@ -4029,9 +4027,10 @@ impl Program {
                 // - ROLLBACK: rollback the entire transaction regardless of autocommit mode
                 // - FAIL: don't rollback anything - changes persist, transaction stays active
                 // - ABORT (default): rollback statement, rollback txn if autocommit
-                Some(LimboError::Constraint(_))
-                | Some(LimboError::ConstraintViolation(_))
-                | Some(LimboError::Raise(_, _)) => {
+                Some(error)
+                    if error.is_constraint_failure()
+                        || matches!(error, LimboError::Raise(_, _)) =>
+                {
                     let effective_resolve = match err {
                         Some(LimboError::Raise(rt, _)) => *rt,
                         _ => self.resolve_type,
@@ -4115,11 +4114,8 @@ impl Program {
                                 // delivered it before returning the error;
                                 // only the trigger RAISE(FAIL) shape reaches
                                 // the commit through this arm.
-                                let halt_already_delivered = matches!(
-                                    err,
-                                    Some(LimboError::Constraint(_))
-                                        | Some(LimboError::ConstraintViolation(_))
-                                );
+                                let halt_already_delivered =
+                                    err.is_some_and(LimboError::is_constraint_failure);
                                 if committed && !halt_already_delivered {
                                     execute::index_method_on_transaction_committed_all(
                                         state, connection,
