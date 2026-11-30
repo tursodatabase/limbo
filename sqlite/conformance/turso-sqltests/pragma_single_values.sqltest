@@ -38,3 +38,45 @@ test pragma-full-column-names-after-set {
 expect {
     1
 }
+
+test pragma-data-sync-retry {
+    PRAGMA data_sync_retry;
+}
+expect {
+    0
+}
+
+test pragma-fts-merge-threshold {
+    PRAGMA fts_merge_threshold;
+}
+expect {
+    32
+}
+
+test pragma-count-changes-default {
+    PRAGMA count_changes;
+}
+expect {
+    0
+}
+
+test pragma-ignore-check-constraints-default {
+    PRAGMA ignore_check_constraints;
+}
+expect {
+    0
+}
+
+test pragma-require-where-default {
+    PRAGMA require_where;
+}
+expect {
+    0
+}
+
+test pragma-capture-data-changes-conn-default {
+    PRAGMA capture_data_changes_conn;
+}
+expect {
+    off||
+}
