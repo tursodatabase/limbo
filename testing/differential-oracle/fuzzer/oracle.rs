@@ -599,12 +599,12 @@ pub fn check_differential(
     }
 
     // A rollback inside a transaction can undo CREATE TABLE and DROP TABLE.
-    // That is a generated ROLLBACK or ROLLBACK TO (marked as DDL), or a DML
-    // statement whose conflict resolution ROLLBACK ended the transaction.
-    // Then the tables to compare are those of the current schema, not those
-    // of the schema the statement was generated for.
-    let schema_may_have_changed =
-        transaction_was_open && (stmt.is_ddl || turso_conn.get_auto_commit());
+    // That is a generated ROLLBACK or ROLLBACK TO (marked as DDL), or a
+    // statement that ended the transaction. Then the tables to compare are
+    // those of the current schema, not those of the schema the statement was
+    // generated for.
+    let schema_may_have_changed = (transaction_was_open && stmt.is_ddl)
+        || transaction_ended(turso_conn, transaction_was_open);
     if schema_may_have_changed {
         return match SchemaIntrospector::from_turso_with_attached(turso_conn) {
             Ok(current_schema) => DifferentialOracle::verify_table_snapshots(
@@ -620,6 +620,17 @@ pub fn check_differential(
     }
 
     DifferentialOracle::verify_table_snapshots(turso_conn, sqlite_conn, schema, stmt)
+}
+
+/// Whether the last statement on `turso_conn` ended the transaction that was
+/// open before it (`transaction_was_open`). A statement can end a transaction
+/// with a rollback that its text does not show, for example a conflict
+/// resolved with ROLLBACK, and that rollback can undo DDL.
+pub fn transaction_ended(
+    turso_conn: &Arc<turso_core::Connection>,
+    transaction_was_open: bool,
+) -> bool {
+    transaction_was_open && turso_conn.get_auto_commit()
 }
 
 /// Per result column of the SELECT `sql`, how to compare the column when the
