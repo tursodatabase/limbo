@@ -2282,6 +2282,42 @@ fn test_cdc_upsert_before_image_rowid_change(db: TempDatabase) {
     );
 }
 
+/// An UPDATE that changes the rowid is recorded as a DELETE of the old rowid
+/// with the old row in `before`, then an INSERT of the new rowid with the new
+/// row in `after`. Each mode keeps only the images it captures.
+#[turso_macros::test]
+fn test_cdc_update_rowid_change(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t (k INTEGER PRIMARY KEY, v)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 'x')").unwrap();
+    let old_row = || Some(record([Value::Integer(1), Value::Text("x".to_string())]));
+    let new_row = || Some(record([Value::Integer(44), Value::Text("x".to_string())]));
+    for (mode, has_before, has_after) in [
+        ("full", true, true),
+        ("before", true, false),
+        ("after", false, true),
+    ] {
+        conn.execute(format!("PRAGMA capture_data_changes_conn('{mode}')"))
+            .unwrap();
+        conn.execute("UPDATE t SET k = 44 WHERE k = 1").unwrap();
+        let rows = normalize_cdc_v2_rows(limbo_exec_rows(&conn, "SELECT * FROM turso_cdc"));
+        assert_eq!(
+            rows,
+            vec![
+                v2_row(-1, "t", 1, old_row().filter(|_| has_before), None, None),
+                v2_row(1, "t", 44, None, new_row().filter(|_| has_after), None),
+                v2_commit(),
+            ],
+            "mode {mode}"
+        );
+        conn.execute("PRAGMA capture_data_changes_conn('off')")
+            .unwrap();
+        conn.execute("DROP TABLE turso_cdc").unwrap();
+        conn.execute("UPDATE t SET k = 1 WHERE k = 44").unwrap();
+    }
+}
+
 /// `UPDATE OR REPLACE` deletes the row whose UNIQUE value conflicts with the
 /// new row. That delete must be recorded before the UPDATE, as `INSERT OR
 /// REPLACE` does, so a consumer replaying the CDC table removes it too.
