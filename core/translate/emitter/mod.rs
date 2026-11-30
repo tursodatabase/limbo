@@ -60,6 +60,7 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use turso_macros::turso_assert;
 
 pub(crate) mod delete;
 pub(crate) mod gencol;
@@ -1521,6 +1522,14 @@ pub fn emit_cdc_insns(
     updates_record_reg: Option<usize>,
     table_name: &str,
 ) -> Result<()> {
+    turso_assert!(
+        !matches!(operation_mode, OperationMode::INSERT) || before_record_reg.is_none(),
+        "a CDC INSERT record has no before image"
+    );
+    turso_assert!(
+        !matches!(operation_mode, OperationMode::DELETE) || after_record_reg.is_none(),
+        "a CDC DELETE record has no after image"
+    );
     let cdc_info = program.capture_data_changes_info().as_ref();
     match cdc_info.map(|info| info.cdc_version()) {
         Some(crate::CdcVersion::V2) => emit_cdc_insns_v2(
