@@ -922,8 +922,11 @@ fn prepare_arm<'a>(
     depth: usize,
 ) -> PreparedArm<'a> {
     match arm {
-        // A VALUES row is an arm of its own, so a collation in any row
-        // counts; the oracle only tells rows without one.
+        // SQLite reads a VALUES clause of several rows either as a UNION ALL
+        // of one arm per row, where a collation in any row counts, or as a
+        // subquery whose columns have BINARY collation; which one depends
+        // on the statement and the rows. The oracle only tells one row
+        // without a collation.
         OneSelect::Values(rows) => {
             let scope = ArmScope::new(sqlite_conn, None, None, depth);
             let comparisons = (0..width)
@@ -935,9 +938,8 @@ fn prepare_arm<'a>(
                     else {
                         return Comparison::UNKNOWN;
                     };
-                    let undefined = exprs
-                        .iter()
-                        .all(|expr| expr_collation(expr, &scope) == ExprCollation::Undefined);
+                    let undefined = exprs.len() == 1
+                        && expr_collation(exprs[0], &scope) == ExprCollation::Undefined;
                     Comparison {
                         collation: if undefined {
                             ExprCollation::Undefined
@@ -3872,6 +3874,36 @@ mod tests {
             (
                 "SELECT 'a' UNION SELECT 'A' UNION ALL SELECT plain FROM t",
                 vec![None],
+            ),
+        ] {
+            assert_eq!(chosen_value_columns(&sqlite_conn, sql), expected, "{sql}");
+        }
+    }
+
+    /// SQLite reads a VALUES clause of several rows either as a subquery
+    /// whose columns have BINARY collation or as a UNION ALL of one SELECT
+    /// per row, whose columns have none. A compound whose collation such an
+    /// arm decides compares exactly.
+    #[test]
+    fn a_compound_with_a_values_arm_of_several_rows_compares_exactly() {
+        let sqlite_conn = nocase_table("oracle-values-union.db");
+        let sql = "VALUES ('a'), ('A') UNION SELECT n FROM t";
+        assert!(!accepts_text_rows(
+            &sqlite_conn,
+            sql,
+            &["a", "a"],
+            &["A", "a"]
+        ));
+        use ChosenValueCollation::NoCase;
+        for (sql, expected) in [
+            (sql, vec![None]),
+            (
+                "VALUES ('a') UNION SELECT n FROM t",
+                vec![chosen(NoCase, false)],
+            ),
+            (
+                "SELECT n FROM t UNION VALUES ('a'), ('A')",
+                vec![chosen(NoCase, false)],
             ),
         ] {
             assert_eq!(chosen_value_columns(&sqlite_conn, sql), expected, "{sql}");
