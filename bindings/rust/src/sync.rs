@@ -25,6 +25,9 @@ pub use turso_sync_sdk_kit::rsapi::DatabaseSyncStats;
 pub use turso_sync_sdk_kit::rsapi::PartialBootstrapStrategy;
 pub use turso_sync_sdk_kit::rsapi::PartialSyncOpts;
 
+#[cfg(not(any(feature = "tls-aws-lc", feature = "tls-ring")))]
+compile_error!("the `sync` feature needs a TLS crypto provider: enable `tls-aws-lc` or `tls-ring`");
+
 // Constants used across the sync module
 const DEFAULT_CLIENT_NAME: &str = "turso-sync-rust";
 const SYNC_BUSY_RETRY_DELAY: Duration = Duration::from_millis(10);
@@ -1142,7 +1145,7 @@ impl IoWorker {
 fn sync_tls_config() -> std::io::Result<rustls::ClientConfig> {
     use hyper_rustls::ConfigBuilderExt;
 
-    let native = rustls::ClientConfig::builder().with_native_roots();
+    let native = tls_client_builder()?.with_native_roots();
     #[cfg(target_os = "android")]
     if native.is_err()
         && std::env::var_os("SSL_CERT_FILE").is_none()
@@ -1178,9 +1181,30 @@ fn android_tls_config(cert_dir: &std::path::Path) -> std::io::Result<rustls::Cli
             ),
         ));
     }
-    Ok(rustls::ClientConfig::builder()
+    Ok(tls_client_builder()?
         .with_root_certificates(roots)
         .with_no_client_auth())
+}
+
+/// Starts a TLS client config with an explicit crypto provider. Without one,
+/// rustls panics when it finds zero or more than one provider in the build.
+fn tls_client_builder(
+) -> std::io::Result<rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier>> {
+    rustls::ClientConfig::builder_with_provider(tls_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(std::io::Error::other)
+}
+
+/// Returns the process-level crypto provider if the application installed
+/// one, else the provider that the `tls-*` features select.
+fn tls_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    if let Some(provider) = rustls::crypto::CryptoProvider::get_default() {
+        return provider.clone();
+    }
+    #[cfg(feature = "tls-aws-lc")]
+    return Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    #[cfg(all(feature = "tls-ring", not(feature = "tls-aws-lc")))]
+    return Arc::new(rustls::crypto::ring::default_provider());
 }
 
 #[cfg(test)]
@@ -1366,7 +1390,9 @@ mod tests {
         let key =
             PrivateKeyDer::from_pem_slice(include_bytes!("../tests/fixtures/tls/localhost.key"))
                 .unwrap();
-        let server_tls = rustls::ServerConfig::builder()
+        let server_tls = rustls::ServerConfig::builder_with_provider(super::tls_crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(vec![cert], key)
             .unwrap();
