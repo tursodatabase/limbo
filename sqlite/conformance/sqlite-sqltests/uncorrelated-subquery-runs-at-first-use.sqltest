@@ -287,12 +287,14 @@ test group-by-select-list-subquery-no-output-groups {
 expect {
 }
 
-# Like SQLite, the side of an AND or an OR that reads a subquery is checked
-# last, so the subquery does not run when the other side decides the result.
+# The subquery does not run when the left side of an OR or an AND decides the
+# result. The subquery is on the right side because SQLite versions disagree on
+# which side they check first when the subquery is on the left: 3.50 checks the
+# left side first, 3.54 checks the subquery side last.
 @setup overflow-subquery
-test or-subquery-side-checked-last {
+test or-subquery-not-run-when-left-side-decides {
     INSERT INTO a VALUES (1), (2);
-    SELECT x FROM a WHERE (SELECT abs(i) FROM g) OR x > 0 ORDER BY x;
+    SELECT x FROM a WHERE x > 0 OR (SELECT abs(i) FROM g) ORDER BY x;
 }
 expect {
     1
@@ -300,9 +302,9 @@ expect {
 }
 
 @setup overflow-subquery
-test and-subquery-side-checked-last {
+test and-subquery-not-run-when-left-side-decides {
     INSERT INTO a VALUES (1), (2);
-    SELECT x FROM a WHERE x > 5 OR ((SELECT abs(i) FROM g) AND x > 5);
+    SELECT x FROM a WHERE x > 5 OR (x > 5 AND (SELECT abs(i) FROM g));
 }
 expect {
 }
