@@ -149,6 +149,12 @@ pub enum LimboError {
     PermissionDenied(Box<crate::security::permission::PermissionDenied>),
     #[error("{0}")]
     Constraint(String),
+    /// A value has the wrong type for where it is used, such as a non-integer
+    /// value for an INTEGER PRIMARY KEY or a LIMIT. This is SQLITE_MISMATCH,
+    /// not a constraint violation, so a statement's conflict clause (such as
+    /// OR ROLLBACK or OR FAIL) does not apply to it.
+    #[error("datatype mismatch")]
+    DatatypeMismatch,
     #[error("{}", .0.message)]
     ConstraintViolation(Box<ConstraintViolation>),
     #[error("{0}")]
@@ -300,6 +306,7 @@ impl LimboError {
             Self::CompletionError(CompletionError::IOError(_, "open")) => 14,
             Self::SchemaUpdated | Self::SchemaConflict => 17,
             Self::TooBig => 18,
+            Self::DatatypeMismatch => 20,
             Self::PermissionDenied(_) => 23,
             Self::NotADB => 26,
             Self::BlobHandleExpired => 4,

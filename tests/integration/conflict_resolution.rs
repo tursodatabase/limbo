@@ -582,6 +582,81 @@ fn test_or_rollback_in_transaction(tmp_db: TempDatabase) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A "datatype mismatch" error (a non-integer value for an INTEGER PRIMARY
+/// KEY) is not a constraint violation, so the statement's conflict clause does
+/// not apply to it: under OR ROLLBACK, SQLite keeps the transaction open.
+///
+/// The first row that the statement writes fails, because SQLite versions
+/// before 3.54 keep the rows that an OR ROLLBACK or OR FAIL statement changed
+/// before the error, and 3.54 undoes them.
+#[turso_macros::test]
+fn test_datatype_mismatch_ignores_conflict_clause(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    drop(tmp_db);
+
+    let ddl = "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)";
+    let mut failures: Vec<String> = Vec::new();
+
+    for clause in ["ROLLBACK", "FAIL", "ABORT", "IGNORE", "REPLACE"] {
+        for failing_sql in [
+            format!("UPDATE OR {clause} t SET id = NULL"),
+            format!("INSERT OR {clause} INTO t VALUES ('abc', 'd')"),
+        ] {
+            let label = failing_sql.as_str();
+
+            let limbo_db = TempDatabase::builder()
+                .with_db_name("datatype_mismatch.db")
+                .build();
+            let limbo_conn = limbo_db.connect_limbo();
+            let sqlite_conn = rusqlite::Connection::open_in_memory().unwrap();
+
+            for sql in [
+                ddl,
+                "INSERT INTO t VALUES (1, 'a'), (2, 'b')",
+                "BEGIN",
+                "INSERT INTO t VALUES (3, 'c')",
+            ] {
+                limbo_conn.execute(sql).unwrap();
+                sqlite_conn.execute_batch(sql).unwrap();
+            }
+
+            let limbo_result = limbo_try_exec(&limbo_conn, &failing_sql);
+            let sqlite_result = sqlite_try_exec(&sqlite_conn, &failing_sql);
+            if limbo_result != sqlite_result {
+                failures.push(format!(
+                    "[{label}] result: sqlite={sqlite_result:?}, limbo={limbo_result:?}"
+                ));
+            }
+
+            let limbo_autocommit = limbo_conn.get_auto_commit();
+            let sqlite_autocommit = sqlite_conn.is_autocommit();
+            if limbo_autocommit != sqlite_autocommit {
+                failures.push(format!(
+                    "[{label}] autocommit: sqlite={sqlite_autocommit}, limbo={limbo_autocommit}"
+                ));
+            }
+
+            if let Some(e) = compare_tables(
+                label,
+                &sqlite_conn,
+                &limbo_conn,
+                "SELECT id, v FROM t ORDER BY id",
+            ) {
+                failures.push(e);
+            }
+        }
+    }
+
+    if !failures.is_empty() {
+        panic!(
+            "{} failure(s) in datatype mismatch test:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // UPDATE with table-level ON CONFLICT on rowid-alias PKs
 // ---------------------------------------------------------------------------
