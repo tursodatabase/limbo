@@ -72,6 +72,7 @@ mod info;
 mod json;
 #[cfg(not(any(feature = "fuzz", feature = "bench")))]
 mod numeric;
+mod ops;
 mod parameters;
 #[cfg(feature = "percentile")]
 mod percentile;
