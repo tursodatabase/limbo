@@ -9775,8 +9775,8 @@ pub fn op_agg_step(
         match agg {
             AggFunc::Sum | AggFunc::Total => {
                 if let Register::Value(Value::Numeric(arg)) = state.registers[data.col] {
-                    if let Register::Aggregate(AggContext::Builtin(payload)) =
-                        &mut *state.registers.write(data.acc_reg)
+                    if let Some(AggContext::Builtin(payload)) =
+                        state.registers.aggregate_mut(data.acc_reg)
                     {
                         // payload[2] is the approx flag and payload[3] the overflow flag.
                         match (arg, payload.as_mut_slice()) {
@@ -9838,8 +9838,8 @@ pub fn op_agg_step(
                         }
                         Numeric::Integer(_) => None,
                     };
-                    if let (Some(arg), Register::Aggregate(AggContext::Builtin(payload))) =
-                        (arg, &mut *state.registers.write(data.acc_reg))
+                    if let (Some(arg), Some(AggContext::Builtin(payload))) =
+                        (arg, state.registers.aggregate_mut(data.acc_reg))
                     {
                         if let [Value::Numeric(Numeric::Float(acc)), Value::Numeric(Numeric::Float(r_err)), Value::Numeric(Numeric::Integer(count)), ..] =
                             payload.as_mut_slice()
@@ -9868,8 +9868,8 @@ pub fn op_agg_step(
                         _ => None,
                     }
                 };
-                if let (Some(counts), Register::Aggregate(AggContext::Builtin(payload))) =
-                    (counts, &mut *state.registers.write(data.acc_reg))
+                if let (Some(counts), Some(AggContext::Builtin(payload))) =
+                    (counts, state.registers.aggregate_mut(data.acc_reg))
                 {
                     if let [Value::Numeric(Numeric::Integer(count))] = payload.as_mut_slice() {
                         if !counts {
@@ -9906,17 +9906,12 @@ fn op_agg_step_min_max(
     connection: &Connection,
     is_max: bool,
 ) -> InsnResult {
-    let keeps_best = {
-        let mut registers = state.registers.write_disjoint([data.col, data.acc_reg]);
-        match registers.as_mut().map(|r| &mut **r) {
-            Ok([Register::Value(arg), Register::Aggregate(AggContext::Builtin(payload))]) => {
-                match payload.first_mut() {
-                    Some(best) => Some(step_min_max(is_max, arg, best, data.collation)?),
-                    None => None,
-                }
-            }
-            _ => None,
-        }
+    let keeps_best = match state.registers.read_and_aggregate(data.col, data.acc_reg) {
+        Some((Register::Value(arg), AggContext::Builtin(payload))) => match payload.first_mut() {
+            Some(best) => Some(step_min_max(is_max, arg, best, data.collation)?),
+            None => None,
+        },
+        _ => None,
     };
     if let Some(keeps_best) = keeps_best {
         if let Some(reg) = data.minmax_keeps_best_reg {

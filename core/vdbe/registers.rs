@@ -2,7 +2,7 @@ use std::ops::{Deref, DerefMut};
 use std::slice::SliceIndex;
 
 use super::{decode_serial_type_into_register, Register, ValueIteratorExt};
-use crate::types::{NanPolicy, ValueIterator};
+use crate::types::{AggContext, NanPolicy, ValueIterator};
 use crate::Value;
 
 /// Registers visible to SQL instructions. Setters and decoders apply the
@@ -218,6 +218,33 @@ impl Registers {
     ) -> Option<(&Register, &Register, &mut crate::types::Text)> {
         match self.values.get_disjoint_mut([lhs, rhs, dest]) {
             Ok([lhs, rhs, Register::Value(Value::Text(text))]) => Some((lhs, rhs, text)),
+            _ => None,
+        }
+    }
+
+    /// The accumulator of the aggregate in register `index`, or `None` when
+    /// the register holds no aggregate. An accumulator is scratch state, and
+    /// only the value that the aggregate publishes follows the NaN rule, so
+    /// this write needs no guard.
+    #[inline]
+    pub(crate) fn aggregate_mut(&mut self, index: usize) -> Option<&mut AggContext> {
+        match &mut self.values[index] {
+            Register::Aggregate(aggregate) => Some(aggregate),
+            _ => None,
+        }
+    }
+
+    /// The register `arg` to read, and the accumulator of the aggregate in
+    /// register `acc`. Returns `None` when `acc` holds no aggregate, or when
+    /// the two registers are the same. See [Registers::aggregate_mut].
+    #[inline]
+    pub(crate) fn read_and_aggregate(
+        &mut self,
+        arg: usize,
+        acc: usize,
+    ) -> Option<(&Register, &mut AggContext)> {
+        match self.values.get_disjoint_mut([arg, acc]) {
+            Ok([arg, Register::Aggregate(aggregate)]) => Some((arg, aggregate)),
             _ => None,
         }
     }
