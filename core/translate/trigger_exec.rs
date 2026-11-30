@@ -531,9 +531,6 @@ fn execute_trigger_commands(
         return Ok(false);
     }
     let Some(depth) = program.nested_subprogram_depth() else {
-        // The parent now halts with an error at this point, after it may
-        // have written rows.
-        program.mark_may_abort();
         return Ok(true);
     };
     connection.start_trigger_compilation(trigger.clone());

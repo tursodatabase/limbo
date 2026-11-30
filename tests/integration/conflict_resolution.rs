@@ -601,7 +601,7 @@ fn test_datatype_mismatch_ignores_conflict_clause(tmp_db: TempDatabase) -> anyho
     let ddl = "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)";
     let mut failures: Vec<String> = Vec::new();
 
-    let trigger_sets: [&[&str]; 3] = [
+    let trigger_sets: [&[&str]; 6] = [
         &[],
         &[
             "CREATE TRIGGER t_au AFTER UPDATE ON t BEGIN SELECT 1; END",
@@ -612,6 +612,26 @@ fn test_datatype_mismatch_ignores_conflict_clause(tmp_db: TempDatabase) -> anyho
              SELECT RAISE(ABORT, 'never') WHERE new.v = 'never'; END",
             "CREATE TRIGGER t_ai AFTER INSERT ON t BEGIN \
              SELECT RAISE(ABORT, 'never') WHERE new.v = 'never'; END",
+        ],
+        // RAISE(FAIL), RAISE(ROLLBACK) and RAISE(IGNORE) do not undo the
+        // statement, so they do not make it may-abort.
+        &[
+            "CREATE TRIGGER t_au AFTER UPDATE ON t BEGIN \
+             SELECT RAISE(FAIL, 'never') WHERE new.v = 'never'; END",
+            "CREATE TRIGGER t_ai AFTER INSERT ON t BEGIN \
+             SELECT RAISE(FAIL, 'never') WHERE new.v = 'never'; END",
+        ],
+        &[
+            "CREATE TRIGGER t_au AFTER UPDATE ON t BEGIN \
+             SELECT RAISE(ROLLBACK, 'never') WHERE new.v = 'never'; END",
+            "CREATE TRIGGER t_ai AFTER INSERT ON t BEGIN \
+             SELECT RAISE(ROLLBACK, 'never') WHERE new.v = 'never'; END",
+        ],
+        &[
+            "CREATE TRIGGER t_au AFTER UPDATE ON t BEGIN \
+             SELECT RAISE(IGNORE) WHERE new.v = 'never'; END",
+            "CREATE TRIGGER t_ai AFTER INSERT ON t BEGIN \
+             SELECT RAISE(IGNORE) WHERE new.v = 'never'; END",
         ],
     ];
 
@@ -674,6 +694,93 @@ fn test_datatype_mismatch_ignores_conflict_clause(tmp_db: TempDatabase) -> anyho
     if !failures.is_empty() {
         panic!(
             "{} failure(s) in datatype mismatch test:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
+    Ok(())
+}
+
+/// A trigger body that halts with an error at runtime makes the firing
+/// statement may-abort, so the statement opens a savepoint and the error
+/// undoes the rows it wrote before, whatever its conflict clause. SQLite
+/// emits these halts with OE_Abort and calls sqlite3MayAbort() for them
+/// (window.c windowCheckValue). Each statement below writes rows 1 and 2 and
+/// then fails in the trigger that fires for row 3.
+#[turso_macros::test]
+fn test_trigger_body_runtime_error_undoes_statement(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    drop(tmp_db);
+
+    let triggers = [
+        // frame starting offset must be a non-negative integer
+        "CREATE TRIGGER t_au AFTER UPDATE ON t BEGIN \
+         SELECT sum(x) OVER (ROWS new.n PRECEDING) FROM s; END",
+        // second argument to nth_value must be a positive integer
+        "CREATE TRIGGER t_au AFTER UPDATE ON t BEGIN \
+         SELECT nth_value(x, new.n + 1) OVER () FROM s; END",
+        // frame starting offset must be a non-negative number
+        "CREATE TRIGGER t_au AFTER UPDATE ON t BEGIN \
+         SELECT sum(x) OVER (ORDER BY x RANGE new.n PRECEDING) FROM s; END",
+    ];
+    let mut failures: Vec<String> = Vec::new();
+
+    for trigger in triggers {
+        for clause in ["ABORT", "FAIL", "ROLLBACK", "IGNORE", "REPLACE"] {
+            let failing_sql =
+                format!("UPDATE OR {clause} t SET n = CASE WHEN id = 3 THEN -1 ELSE 1 END");
+            let label = format!("{failing_sql} with {trigger}");
+            let label = label.as_str();
+
+            let limbo_db = TempDatabase::builder()
+                .with_db_name("trigger_runtime_error.db")
+                .build();
+            let limbo_conn = limbo_db.connect_limbo();
+            let sqlite_conn = rusqlite::Connection::open_in_memory().unwrap();
+
+            for sql in [
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, n INT)",
+                "CREATE TABLE s(x INT)",
+                "INSERT INTO s VALUES (1), (2)",
+                "INSERT INTO t VALUES (1, 0), (2, 0), (3, 0)",
+                trigger,
+                "BEGIN",
+                "INSERT INTO s VALUES (3)",
+            ] {
+                limbo_conn.execute(sql).unwrap();
+                sqlite_conn.execute_batch(sql).unwrap();
+            }
+
+            let limbo_result = limbo_try_exec(&limbo_conn, &failing_sql);
+            let sqlite_result = sqlite_try_exec(&sqlite_conn, &failing_sql);
+            if limbo_result.is_ok() != sqlite_result.is_ok() {
+                failures.push(format!(
+                    "[{label}] result: sqlite={sqlite_result:?}, limbo={limbo_result:?}"
+                ));
+            }
+
+            let limbo_autocommit = limbo_conn.get_auto_commit();
+            let sqlite_autocommit = sqlite_conn.is_autocommit();
+            if limbo_autocommit != sqlite_autocommit {
+                failures.push(format!(
+                    "[{label}] autocommit: sqlite={sqlite_autocommit}, limbo={limbo_autocommit}"
+                ));
+            }
+
+            for verify_sql in [
+                "SELECT id, n FROM t ORDER BY id",
+                "SELECT x FROM s ORDER BY x",
+            ] {
+                if let Some(e) = compare_tables(label, &sqlite_conn, &limbo_conn, verify_sql) {
+                    failures.push(e);
+                }
+            }
+        }
+    }
+
+    if !failures.is_empty() {
+        panic!(
+            "{} failure(s) in trigger runtime error test:\n{}",
             failures.len(),
             failures.join("\n")
         );
