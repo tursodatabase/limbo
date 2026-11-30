@@ -309,6 +309,19 @@ test and-subquery-not-run-when-left-side-decides {
 expect {
 }
 
+# With the subquery on the left of an OR, SQLite 3.50 checks the left side
+# first, so the subquery runs and raises its error even though the right side
+# is true for every row. SQLite 3.54 checks the subquery side last and returns
+# the rows instead; this test follows 3.50, the version in sqlite/version.
+@setup overflow-subquery
+test or-subquery-on-left-side-runs-first {
+    INSERT INTO a VALUES (1), (2);
+    SELECT x FROM a WHERE (SELECT abs(i) FROM g) OR x > 0;
+}
+expect error {
+    integer overflow
+}
+
 # Each subquery runs once, however many rows read it.
 @setup small-values
 test uncorrelated-subqueries-in-select-list-run-once {

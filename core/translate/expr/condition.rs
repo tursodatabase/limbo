@@ -295,7 +295,6 @@ pub fn translate_condition_expr(
     }
     match expr {
         ast::Expr::Binary(lhs, ast::Operator::And, rhs) => {
-            let (lhs, rhs) = subquery_side_last(lhs, rhs);
             // In a binary AND, never jump to the parent 'jump_target_when_true' label on the first condition, because
             // the second condition MUST also be true. Instead we instruct the child expression to jump to a local
             // true label.
@@ -321,7 +320,6 @@ pub fn translate_condition_expr(
             )
         }
         ast::Expr::Binary(lhs, ast::Operator::Or, rhs) => {
-            let (lhs, rhs) = subquery_side_last(lhs, rhs);
             // In a binary OR, never jump to the parent 'jump_target_when_false' or
             // 'jump_target_when_null' label on the first condition, because the second
             // condition CAN also be true. Instead we instruct the child expression to
@@ -364,21 +362,6 @@ pub fn translate_condition_expr(
             condition_metadata,
             resolver,
         ),
-    }
-}
-
-/// Returns the two sides of an AND or an OR in the order to check them. Like
-/// SQLite's exprEvalRhsFirst(), a side that reads a subquery is checked last
-/// when the other side does not read one, so that the subquery does not run
-/// when the other side decides the result.
-fn subquery_side_last<'a>(
-    lhs: &'a ast::Expr,
-    rhs: &'a ast::Expr,
-) -> (&'a ast::Expr, &'a ast::Expr) {
-    if expr_references_any_subquery(lhs) && !expr_references_any_subquery(rhs) {
-        (rhs, lhs)
-    } else {
-        (lhs, rhs)
     }
 }
 
