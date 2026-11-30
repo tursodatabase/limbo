@@ -264,3 +264,42 @@ expect {
     1
     0
 }
+
+# The rows of sqlite_stat1 have the names of tables and indexes as the CREATE
+# statements wrote them, as the rows in sqlite_schema have them. A second
+# ANALYZE replaces the rows.
+test sqlite-stat1-keeps-name-case {
+    CREATE TABLE "MixedCase" (a INTEGER PRIMARY KEY, b);
+    CREATE INDEX "MyIdx" ON mixedcase (b);
+    CREATE TABLE "NoIndex" (a);
+    INSERT INTO mixedcase VALUES (1, 1), (2, 2);
+    INSERT INTO noindex VALUES (1);
+    ANALYZE;
+    SELECT m.name, s.stat FROM sqlite_schema m JOIN sqlite_stat1 s ON s.idx = m.name;
+    INSERT INTO mixedcase VALUES (3, 3);
+    ANALYZE mixedcase;
+    ANALYZE MYIDX;
+    SELECT * FROM sqlite_stat1 ORDER BY tbl;
+}
+expect {
+    MyIdx|2 1
+    MixedCase|MyIdx|3 1
+    NoIndex||1
+}
+
+# A row of sqlite_stat1 whose names differ in case from the names that the
+# CREATE statements wrote is not a row of the table. ANALYZE leaves it.
+test sqlite-stat1-keeps-rows-of-other-case {
+    CREATE TABLE "MixedCase" (a INTEGER PRIMARY KEY, b);
+    CREATE INDEX "MyIdx" ON mixedcase (b);
+    INSERT INTO mixedcase (b) VALUES (1);
+    ANALYZE;
+    INSERT INTO sqlite_stat1 VALUES ('MIXEDCASE', 'MYIDX', '9 9');
+    INSERT INTO mixedcase (b) VALUES (2);
+    ANALYZE mixedcase;
+    SELECT * FROM sqlite_stat1 ORDER BY tbl;
+}
+expect {
+    MIXEDCASE|MYIDX|9 9
+    MixedCase|MyIdx|2 1
+}

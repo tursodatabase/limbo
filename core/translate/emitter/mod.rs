@@ -2021,10 +2021,10 @@ pub fn emit_cdc_explicit_commit_insns(
 /// Emits nothing when `spelling` is the same as `other_spelling`, which the
 /// caller compares.
 ///
-/// A row of `sqlite_sequence` names a table in one of two spellings: the name
-/// as the CREATE TABLE statement wrote it, which SQLite and Turso write, or
-/// the normalized name, which older Turso versions wrote. A row with a third
-/// spelling names no table, as in SQLite.
+/// A row of `sqlite_sequence` or `sqlite_stat1` names a table or an index
+/// in one of two spellings: the name as the CREATE statement wrote it, which
+/// SQLite and Turso write, or the normalized name, which older Turso
+/// versions wrote. A row with a third spelling names no object, as in SQLite.
 pub(crate) fn emit_jump_if_other_spelling(
     program: &mut ProgramBuilder,
     name_reg: usize,

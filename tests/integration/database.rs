@@ -518,6 +518,72 @@ fn test_sequence_rows_of_file_with_lowercase_names() {
     );
 }
 
+/// SQLite keeps the case that CREATE gave the names of tables and indexes in
+/// sqlite_stat1. ANALYZE in Turso must replace these rows and write the names
+/// in the same case.
+#[test]
+fn test_stat_rows_of_sqlite_file_with_mixed_case_names() {
+    let tmp_dir = tempfile::TempDir::new().unwrap();
+    let path = tmp_dir.path().join("mixed_case_stat.db");
+    let sqlite = rusqlite::Connection::open(&path).unwrap();
+    sqlite
+        .execute_batch(
+            r#"CREATE TABLE "MixedCase"(x INTEGER PRIMARY KEY, y);
+               CREATE INDEX "MyIdx" ON mixedcase(y);
+               INSERT INTO mixedcase(y) VALUES (1), (2);
+               ANALYZE;"#,
+        )
+        .unwrap();
+    drop(sqlite);
+
+    {
+        let db = crate::common::TempDatabase::new_with_existent(&path);
+        let conn = db.connect_limbo();
+        conn.execute("INSERT INTO mixedcase(y) VALUES (3)").unwrap();
+        conn.execute("ANALYZE").unwrap();
+    }
+
+    assert_eq!(
+        sqlite_rows(&path, "SELECT tbl, idx, stat FROM sqlite_stat1"),
+        vec!["MixedCase|MyIdx|3 1"]
+    );
+    assert_eq!(sqlite_integrity_check(&path), "ok");
+}
+
+/// Older Turso versions wrote lowercase names in sqlite_stat1, as in
+/// sqlite_schema. ANALYZE replaces these rows and writes the names as the
+/// CREATE statements wrote them.
+#[test]
+fn test_stat_rows_of_file_with_lowercase_names() {
+    let tmp_dir = tempfile::TempDir::new().unwrap();
+    let path = tmp_dir.path().join("lowercase_stat.db");
+    let sqlite = rusqlite::Connection::open(&path).unwrap();
+    sqlite
+        .execute_batch(
+            r#"CREATE TABLE "MixedCase"(x INTEGER PRIMARY KEY, y);
+               CREATE INDEX "MyIdx" ON "MixedCase"(y);
+               INSERT INTO "MixedCase"(y) VALUES (1), (2);
+               ANALYZE;
+               PRAGMA writable_schema = ON;
+               UPDATE sqlite_schema SET name = lower(name), tbl_name = lower(tbl_name);
+               UPDATE sqlite_stat1 SET tbl = lower(tbl), idx = lower(idx);"#,
+        )
+        .unwrap();
+    drop(sqlite);
+
+    {
+        let db = crate::common::TempDatabase::new_with_existent(&path);
+        let conn = db.connect_limbo();
+        conn.execute("INSERT INTO mixedcase(y) VALUES (3)").unwrap();
+        conn.execute("ANALYZE").unwrap();
+    }
+
+    assert_eq!(
+        sqlite_rows(&path, "SELECT tbl, idx, stat FROM sqlite_stat1"),
+        vec!["MixedCase|MyIdx|3 1"]
+    );
+}
+
 /// Regression test: TursoConnection.close() must finalize outstanding statements
 /// so that the Statement → Arc<Connection> → Arc<Database> chain is broken.
 ///
