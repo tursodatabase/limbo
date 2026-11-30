@@ -1554,9 +1554,20 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                 let index_rows = index_rows.value();
                 let iter_box: Box<
                     dyn Iterator<Item = MvccEntry<'_, Arc<SortableIndexKey>, A>> + Send + Sync,
-                > = match dir {
-                    IterationDirection::Forwards => Box::new(index_rows.range(range)),
-                    IterationDirection::Backwards => Box::new(index_rows.range(range).rev()),
+                > = match (range, dir) {
+                    // A walk from an edge of the index has no bound. The step of an iterator
+                    // over the full map costs less than the step of a range, which checks
+                    // the bounds.
+                    ((Bound::Unbounded, Bound::Unbounded), IterationDirection::Forwards) => {
+                        Box::new(index_rows.iter())
+                    }
+                    ((Bound::Unbounded, Bound::Unbounded), IterationDirection::Backwards) => {
+                        Box::new(index_rows.iter().rev())
+                    }
+                    (range, IterationDirection::Forwards) => Box::new(index_rows.range(range)),
+                    (range, IterationDirection::Backwards) => {
+                        Box::new(index_rows.range(range).rev())
+                    }
                 };
                 self.index_iterator = Some(counted_mvcc_iterator(
                     static_iterator_hack!(iter_box, Arc<SortableIndexKey>, A),
