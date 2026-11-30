@@ -660,6 +660,12 @@ pub fn chosen_value_columns(
     chosen_columns(sqlite_conn, sql, &select, &mut Vec::new())
 }
 
+/// Each construct that chose the value of one column in some rows: the
+/// collation under which it keeps any member of a class (`None` when the
+/// oracle cannot tell it), and whether it keeps the integer 2 for the real
+/// 2.0 or the other way round.
+type Choices = Vec<(Option<ChosenValueCollation>, bool)>;
+
 /// Per result column of `select`, which SQLite prepares from `sql`: how to
 /// compare the column when `select`, or a FROM subquery or CTE whose column
 /// it reads, chose its value, otherwise `None`. `open_ctes` names the CTEs
@@ -669,10 +675,13 @@ pub fn chosen_value_columns(
 /// equal values in it: the collation of the arm's result expression for
 /// DISTINCT, of the compound for UNION, INTERSECT and EXCEPT, of the GROUP
 /// BY term for a column that shows a grouped value, and of the FROM
-/// subquery or CTE for a column that reads a value it chose. When two of these choose in the
-/// same column, each keeps any member of its class, so the column compares
-/// with the coarser collation. When the oracle cannot tell a collation, the
-/// column compares exactly. A column of a grouped query that no GROUP BY
+/// subquery or CTE for a column that reads a value it chose. When two of
+/// these choose in the same row, each keeps any member of its class, so the
+/// column compares with the coarser collation. UNION ALL appends rows that
+/// no construct of the other arms compared, so the column compares with the
+/// finest collation of each group of rows, and exactly when no construct
+/// chose the value of some group. When the oracle cannot tell a collation,
+/// the column compares exactly. A column of a grouped query that no GROUP BY
 /// term groups by shows a value of some row of the group; it is not one of
 /// several equal values, and it compares exactly.
 fn chosen_columns(
@@ -701,22 +710,10 @@ fn chosen_columns(
         .iter()
         .map(|arm| prepare_arm(sqlite_conn, select, arm, width, 0))
         .collect();
-    // Per result column, each construct that chooses its value: the
-    // collation under which it keeps any member of a class (`None` when the
-    // oracle cannot tell it), and whether it keeps the integer 2 for the
-    // real 2.0 or the other way round.
-    let mut choices: Vec<Vec<(Option<ChosenValueCollation>, bool)>> = vec![Vec::new(); width];
-    let deduplicates = select
-        .body
-        .compounds
-        .iter()
-        .any(|compound| compound.operator != CompoundOperator::UnionAll);
-    if deduplicates {
-        for (position, choices) in choices.iter_mut().enumerate() {
-            choices.push(compound_comparison(&prepared, position));
-        }
-    }
-    for (arm, prepared) in arms.iter().zip(&prepared) {
+    // Per arm, per result column, each construct that chooses the value in
+    // the arm's rows.
+    let mut arm_choices: Vec<Vec<Choices>> = vec![vec![Vec::new(); width]; arms.len()];
+    for ((arm, prepared), choices) in arms.iter().zip(&prepared).zip(&mut arm_choices) {
         let OneSelect::Select {
             distinctness,
             columns: result_columns,
@@ -788,22 +785,67 @@ fn chosen_columns(
         }
     }
 
-    choices
+    // UNION, INTERSECT and EXCEPT compare the rows of every arm to their
+    // left; UNION ALL appends the rows of its right arm without comparing
+    // them. So the rows of the arms up to the last such operator form one
+    // group, in which that operator also chooses, and each later arm forms
+    // a group of its own.
+    let compared_arms = select
+        .body
+        .compounds
         .iter()
-        .map(|choices| {
-            if choices.is_empty() {
-                return None;
+        .rposition(|compound| compound.operator != CompoundOperator::UnionAll)
+        .map_or(0, |last| last + 2);
+    let mut groups: Vec<Vec<Choices>> = Vec::new();
+    if compared_arms > 0 {
+        let mut group = vec![Vec::new(); width];
+        for (position, choices) in group.iter_mut().enumerate() {
+            choices.push(compound_comparison(&prepared, compared_arms, position));
+            for arm in &arm_choices[..compared_arms] {
+                choices.extend_from_slice(&arm[position]);
             }
-            let collations: Vec<Option<ChosenValueCollation>> =
-                choices.iter().map(|(collation, _)| *collation).collect();
+        }
+        groups.push(group);
+    }
+    groups.extend(arm_choices.into_iter().skip(compared_arms));
+
+    (0..width)
+        .map(|position| {
+            let group_values: Vec<ChosenValue> = groups
+                .iter()
+                .map(|group| group_chosen_value(&group[position]))
+                .collect::<Option<_>>()?;
+            // A value that one group chose must compare under that group's
+            // collation, so the column compares under the finest of them.
+            let collations: Vec<Option<ChosenValueCollation>> = group_values
+                .iter()
+                .map(|value| Some(value.collation))
+                .collect();
             Some(ChosenValue {
-                collation: coarsest_collation(&collations)?,
-                integer_matches_real: choices
-                    .iter()
-                    .any(|(_, integer_matches_real)| *integer_matches_real),
+                collation: finest_collation(&collations)?,
+                integer_matches_real: group_values.iter().all(|value| value.integer_matches_real),
             })
         })
         .collect()
+}
+
+/// How to compare the values of one column in a group of rows where the
+/// constructs `choices` each chose the value: under the coarsest of their
+/// collations, since each keeps any member of its class, and with the
+/// integer 2 equal to the real 2.0 when one of them keeps either. `None`
+/// when no construct chose the value or the oracle cannot tell a collation.
+fn group_chosen_value(choices: &[(Option<ChosenValueCollation>, bool)]) -> Option<ChosenValue> {
+    if choices.is_empty() {
+        return None;
+    }
+    let collations: Vec<Option<ChosenValueCollation>> =
+        choices.iter().map(|(collation, _)| *collation).collect();
+    Some(ChosenValue {
+        collation: coarsest_collation(&collations)?,
+        integer_matches_real: choices
+            .iter()
+            .any(|(_, integer_matches_real)| *integer_matches_real),
+    })
 }
 
 /// The collation under which two values are equal when each of several
@@ -968,14 +1010,17 @@ fn prepare_arm<'a>(
     }
 }
 
-/// How the compound operator of a SELECT with the arms `arms` compares the
-/// result column at `position`: with the collation of the leftmost arm
-/// whose expression in the column has one, else BINARY (`None` when the
-/// oracle cannot tell the collation of an arm that SQLite looks at); and
-/// with the integer 2 equal to the real 2.0 when some arm holds both in the
-/// column, or one arm holds the integer and another the real.
+/// How the UNION, INTERSECT and EXCEPT operators of a SELECT with the arms
+/// `arms` compare the result column at `position`, where they compare the
+/// rows of the first `compared_arms` arms: with the collation of the
+/// leftmost arm whose expression in the column has one, else BINARY
+/// (`None` when the oracle cannot tell the collation of an arm that SQLite
+/// looks at); SQLite looks also at the arms after the last such operator.
+/// And with the integer 2 equal to the real 2.0 when some compared arm
+/// holds both in the column, or one holds the integer and another the real.
 fn compound_comparison(
     arms: &[PreparedArm],
+    compared_arms: usize,
     position: usize,
 ) -> (Option<ChosenValueCollation>, bool) {
     let collation = arms
@@ -983,9 +1028,11 @@ fn compound_comparison(
         .map(|arm| arm.comparisons[position].collation)
         .find(|collation| *collation != ExprCollation::Undefined)
         .map_or(Some(ChosenValueCollation::Binary), ExprCollation::or_binary);
-    let kinds = arms.iter().try_fold(ValueKinds::NONE, |union, arm| {
-        Some(union.union(arm.comparisons[position].kinds?))
-    });
+    let kinds = arms[..compared_arms]
+        .iter()
+        .try_fold(ValueKinds::NONE, |union, arm| {
+            Some(union.union(arm.comparisons[position].kinds?))
+        });
     (
         collation,
         kinds.is_some_and(ValueKinds::integer_matches_real),
@@ -2942,7 +2989,7 @@ mod tests {
                 vec![chosen(Binary, true), chosen(NoCase, false)],
             ),
             (
-                "SELECT b FROM t UNION ALL SELECT DISTINCT b FROM u",
+                "SELECT DISTINCT b FROM t UNION ALL SELECT DISTINCT b FROM u",
                 vec![chosen(NoCase, false)],
             ),
             (
@@ -2984,13 +3031,17 @@ mod tests {
         use ChosenValueCollation::{Binary, NoCase};
         let grouped = "SELECT n FROM t GROUP BY n COLLATE BINARY UNION ALL SELECT 'z'";
         for (sql, expected) in [
-            (grouped, vec![chosen(Binary, false)]),
+            (grouped, vec![None]),
             (
-                "SELECT plain FROM t UNION ALL SELECT DISTINCT n FROM t",
-                vec![chosen(NoCase, false)],
+                "SELECT n FROM t GROUP BY n COLLATE BINARY UNION ALL SELECT DISTINCT n FROM t",
+                vec![chosen(Binary, false)],
             ),
             (
-                "SELECT DISTINCT n FROM t UNION ALL SELECT plain FROM t",
+                "SELECT DISTINCT plain FROM t UNION ALL SELECT DISTINCT n FROM t",
+                vec![chosen(Binary, false)],
+            ),
+            (
+                "SELECT DISTINCT n FROM t UNION ALL SELECT DISTINCT n FROM t",
                 vec![chosen(NoCase, false)],
             ),
         ] {
@@ -3649,6 +3700,12 @@ mod tests {
             ("SELECT a FROM ti UNION SELECT r FROM tr", true),
             ("SELECT a FROM ti UNION SELECT 2.0", true),
             ("SELECT a FROM ti INTERSECT SELECT a FROM ti2", false),
+            // The UNION compares only integers; the DISTINCT after the
+            // UNION ALL may keep 2 or 2.0, but only in its own rows.
+            (
+                "SELECT a FROM ti UNION SELECT a FROM ti2 UNION ALL SELECT DISTINCT b FROM tu",
+                false,
+            ),
             ("SELECT a FROM ti UNION SELECT s FROM tt", false),
             ("SELECT a FROM ti UNION SELECT 2", false),
             ("SELECT r FROM tr EXCEPT SELECT 2.5", false),
@@ -3763,6 +3820,58 @@ mod tests {
                 "SELECT a.w FROM (SELECT DISTINCT n AS w FROM t) a \
                  RIGHT JOIN (SELECT plain AS w FROM t) b USING (w)",
                 vec![chosen(NoCase, false)],
+            ),
+        ] {
+            assert_eq!(chosen_value_columns(&sqlite_conn, sql), expected, "{sql}");
+        }
+    }
+
+    /// UNION ALL appends the rows of its right arm without comparing them,
+    /// so the DISTINCT of one arm chooses values only in that arm's rows.
+    #[test]
+    fn distinct_in_one_arm_of_union_all_does_not_relax_the_other_arms() {
+        let sqlite_conn = nocase_table("oracle-distinct-union-all.db");
+        let sql = "SELECT DISTINCT n FROM t UNION ALL SELECT plain FROM t";
+        assert!(!accepts_text_rows(
+            &sqlite_conn,
+            sql,
+            &["a", "a", "a"],
+            &["a", "a", "A"]
+        ));
+        use ChosenValueCollation::{Binary, NoCase};
+        for (sql, expected) in [
+            (sql, vec![None]),
+            (
+                "SELECT plain FROM t UNION ALL SELECT DISTINCT n FROM t",
+                vec![None],
+            ),
+            (
+                "SELECT DISTINCT n FROM t UNION ALL SELECT DISTINCT n FROM t",
+                vec![chosen(NoCase, false)],
+            ),
+            (
+                "SELECT DISTINCT n FROM t UNION ALL SELECT DISTINCT plain FROM t",
+                vec![chosen(Binary, false)],
+            ),
+            // UNION compares the rows of every arm to its left.
+            (
+                "SELECT n FROM t UNION ALL SELECT plain FROM t UNION SELECT n FROM t",
+                vec![chosen(NoCase, false)],
+            ),
+            (
+                "SELECT n FROM t UNION SELECT plain FROM t UNION ALL SELECT plain FROM t",
+                vec![None],
+            ),
+            // UNION compares under the collation of the leftmost arm that
+            // has one, also when that arm follows a UNION ALL to its right:
+            // SQLite returns two rows here.
+            (
+                "SELECT 'a' UNION SELECT 'A' UNION ALL SELECT DISTINCT n FROM t",
+                vec![chosen(NoCase, false)],
+            ),
+            (
+                "SELECT 'a' UNION SELECT 'A' UNION ALL SELECT plain FROM t",
+                vec![None],
             ),
         ] {
             assert_eq!(chosen_value_columns(&sqlite_conn, sql), expected, "{sql}");
