@@ -1334,6 +1334,13 @@ pub fn prepare_cdc_if_necessary(
     let Some(cdc_btree) = turso_cdc_table.btree() else {
         crate::bail_parse_error!("no such table: {}", cdc_table);
     };
+    // A change to a table of an attached database writes its CDC row to the
+    // main database too, so the statement needs a write transaction there. A
+    // change to a table of the main database has recorded that write already,
+    // and a COMMIT record joins the open transaction.
+    if database_id != crate::MAIN_DB_ID {
+        program.begin_write_operation()?;
+    }
     let cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(cdc_btree.clone()));
     program.emit_insn(Insn::OpenWrite {
         cursor_id,
