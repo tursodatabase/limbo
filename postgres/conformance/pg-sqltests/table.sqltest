@@ -970,6 +970,14 @@ expect {
     {t,f}
 }
 
+test catalog-boolean-column-prints-t-and-f {
+    CREATE TABLE catalog_bool (a boolean NOT NULL);
+    SELECT attnotnull FROM pg_attribute WHERE attrelid = 'catalog_bool'::regclass AND attname = 'a';
+}
+expect {
+    t
+}
+
 test boolean-domain-prints-t-and-f {
     CREATE DOMAIN dbool AS boolean;
     CREATE TABLE dbools (id int PRIMARY KEY, d dbool, ds dbool[]);

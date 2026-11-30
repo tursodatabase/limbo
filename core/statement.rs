@@ -164,6 +164,9 @@ pub struct ColumnTypeInfo {
     /// from "the user wrote `cents`, which happens to be INTEGER underneath"
     /// (base_type: `Some("INTEGER")`).
     pub base_type: Option<String>,
+    /// How the type writes a value as text (`Type::output`), followed through
+    /// a domain to the type it is based on.
+    pub output: Option<crate::types::TextOutput>,
     /// Classification of the declared type. Distinguishes `BUILTIN` (the
     /// declared name is a primitive) from the four `CREATE TYPE`/`CREATE
     /// DOMAIN` flavours.
