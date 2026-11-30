@@ -1359,38 +1359,17 @@ impl<'a> ArmScope<'a> {
     fn column_comparison(&self, expr: &Expr) -> Comparison {
         if self.reads_only_tables {
             return self
-                .column_origin(expr)
+                .column_origin(expr, self.from.cloned())
                 .map_or(Comparison::UNKNOWN, |origin| origin.comparison());
         }
-        let Some((item, index)) = self.item_column(expr) else {
+        let Some((item, index)) = resolve_column(&self.items, expr) else {
             return Comparison::UNKNOWN;
         };
         let width = self.items[item].columns.as_ref().map_or(0, Vec::len);
         match &self.items[item].source {
-            ItemSource::Table(table) => {
-                let select = Select {
-                    with: self.with.cloned(),
-                    body: SelectBody {
-                        select: OneSelect::Select {
-                            distinctness: None,
-                            columns: vec![ResultColumn::Expr(Box::new(expr.clone()), None)],
-                            from: Some(FromClause {
-                                select: Box::new(table.clone()),
-                                joins: Vec::new(),
-                            }),
-                            where_clause: None,
-                            group_by: None,
-                            window_clause: Vec::new(),
-                        },
-                        compounds: Vec::new(),
-                    },
-                    order_by: Vec::new(),
-                    limit: None,
-                };
-                origin_columns(self.sqlite_conn, &select.to_string())
-                    .and_then(|origins| origins.into_iter().next().flatten())
-                    .map_or(Comparison::UNKNOWN, |origin| origin.comparison())
-            }
+            ItemSource::Table(table) => self
+                .column_origin(expr, Some(from_table(table)))
+                .map_or(Comparison::UNKNOWN, |origin| origin.comparison()),
             ItemSource::Subquery(select) | ItemSource::View(select) => {
                 definition_column_comparison(
                     self.sqlite_conn,
@@ -1417,12 +1396,6 @@ impl<'a> ArmScope<'a> {
         }
     }
 
-    /// The FROM item and the position in it of the column that the column
-    /// reference `expr` reads, as `resolve_column` finds it.
-    fn item_column(&self, expr: &Expr) -> Option<(usize, usize)> {
-        resolve_column(&self.items, expr)
-    }
-
     /// Whether a FROM item has a column named `name`, or `name` names the
     /// rowid of one: SQLite can prepare a SELECT of `name` from the FROM
     /// clause. When the name has a `]`, which cannot be bracket-quoted, the
@@ -1436,52 +1409,21 @@ impl<'a> ArmScope<'a> {
         }
         // A bracket-quoted name, unlike a double-quoted one, never becomes a
         // string literal when no column has the name.
-        let column = Expr::Id(Name::bracketed(name.as_str().to_string()));
-        let select = Select {
-            with: self.with.cloned(),
-            body: SelectBody {
-                select: OneSelect::Select {
-                    distinctness: None,
-                    columns: vec![ResultColumn::Expr(Box::new(column), None)],
-                    from: Some(from.clone()),
-                    where_clause: None,
-                    group_by: None,
-                    window_clause: Vec::new(),
-                },
-                compounds: Vec::new(),
-            },
-            order_by: Vec::new(),
-            limit: None,
-        };
-        self.sqlite_conn.prepare(&select.to_string()).is_ok()
+        let column = ResultColumn::Expr(
+            Box::new(Expr::Id(Name::bracketed(name.as_str().to_string()))),
+            None,
+        );
+        let sql = one_column_select(self.with, column, Some(from.clone()));
+        self.sqlite_conn.prepare(&sql).is_ok()
     }
 
-    /// The table column that the column reference `expr` reads, as SQLite
-    /// reports it; `None` when the scope does not read only tables or SQLite
+    /// The table column that the column reference `expr` reads from `from`,
+    /// which reads only tables, as SQLite reports it; `None` when SQLite
     /// cannot resolve the reference.
-    fn column_origin(&self, expr: &Expr) -> Option<OriginColumn> {
-        if !self.reads_only_tables {
-            return None;
-        }
-        let select = Select {
-            with: self.with.cloned(),
-            body: SelectBody {
-                select: OneSelect::Select {
-                    distinctness: None,
-                    columns: vec![ResultColumn::Expr(Box::new(expr.clone()), None)],
-                    from: self.from.cloned(),
-                    where_clause: None,
-                    group_by: None,
-                    window_clause: Vec::new(),
-                },
-                compounds: Vec::new(),
-            },
-            order_by: Vec::new(),
-            limit: None,
-        };
-        origin_columns(self.sqlite_conn, &select.to_string())?
-            .into_iter()
-            .next()?
+    fn column_origin(&self, expr: &Expr, from: Option<FromClause>) -> Option<OriginColumn> {
+        let column = ResultColumn::Expr(Box::new(expr.clone()), None);
+        let sql = one_column_select(self.with, column, from);
+        origin_columns(self.sqlite_conn, &sql)?.into_iter().next()?
     }
 }
 
@@ -2449,16 +2391,30 @@ fn star_columns(
     with: Option<&With>,
     table: &SelectTable,
 ) -> Option<Vec<String>> {
-    let select = Select {
+    let sql = one_column_select(with, ResultColumn::Star, Some(from_table(table)));
+    let prepared = sqlite_conn.prepare(&sql).ok()?;
+    Some(
+        prepared
+            .column_names()
+            .into_iter()
+            .map(str::to_ascii_lowercase)
+            .collect(),
+    )
+}
+
+/// The text of `SELECT column FROM from`, with the CTEs of `with` in scope.
+fn one_column_select(
+    with: Option<&With>,
+    column: ResultColumn,
+    from: Option<FromClause>,
+) -> String {
+    Select {
         with: with.cloned(),
         body: SelectBody {
             select: OneSelect::Select {
                 distinctness: None,
-                columns: vec![ResultColumn::Star],
-                from: Some(FromClause {
-                    select: Box::new(table.clone()),
-                    joins: Vec::new(),
-                }),
+                columns: vec![column],
+                from,
                 where_clause: None,
                 group_by: None,
                 window_clause: Vec::new(),
@@ -2467,15 +2423,16 @@ fn star_columns(
         },
         order_by: Vec::new(),
         limit: None,
-    };
-    let prepared = sqlite_conn.prepare(&select.to_string()).ok()?;
-    Some(
-        prepared
-            .column_names()
-            .into_iter()
-            .map(str::to_ascii_lowercase)
-            .collect(),
-    )
+    }
+    .to_string()
+}
+
+/// A FROM clause that reads `table` alone.
+fn from_table(table: &SelectTable) -> FromClause {
+    FromClause {
+        select: Box::new(table.clone()),
+        joins: Vec::new(),
+    }
 }
 
 /// Per result column of `result_columns`, which read `items`, the chosen
@@ -3014,22 +2971,15 @@ mod tests {
         );
 
         let rtrim = [chosen(RTrim, false)];
-        let rows = |values: &[&str]| {
-            QueryResult::Rows(
-                ResultSet::new(
-                    1,
-                    values
-                        .iter()
-                        .map(|value| Row(vec![QueryValue::Text(value.to_string())]))
-                        .collect(),
-                )
-                .unwrap(),
-            )
-        };
         let stmt = select_stmt("SELECT DISTINCT rtrim_key FROM p");
         assert!(
             DifferentialOracle
-                .check_with_chosen_values(&stmt, &rows(&["x", "x  "]), &rows(&["x"]), &rtrim)
+                .check_with_chosen_values(
+                    &stmt,
+                    &text_rows(&["x", "x  "]),
+                    &text_rows(&["x"]),
+                    &rtrim
+                )
                 .is_fail()
         );
     }
@@ -3159,28 +3109,16 @@ mod tests {
         ] {
             assert_eq!(chosen_value_columns(&sqlite_conn, sql), expected, "{sql}");
         }
-        let rows = |values: [&str; 3]| {
-            QueryResult::Rows(
-                ResultSet::new(
-                    1,
-                    values
-                        .into_iter()
-                        .map(|value| Row(vec![QueryValue::Text(value.to_string())]))
-                        .collect(),
-                )
-                .unwrap(),
-            )
-        };
         assert_eq!(
             DifferentialOracle::execute_sqlite(&sqlite_conn, grouped),
-            rows(["A", "a", "z"])
+            text_rows(&["A", "a", "z"])
         );
         assert!(
             DifferentialOracle
                 .check_with_chosen_values(
                     &select_stmt(grouped),
-                    &rows(["A", "A", "z"]),
-                    &rows(["A", "a", "z"]),
+                    &text_rows(&["A", "A", "z"]),
+                    &text_rows(&["A", "a", "z"]),
                     &chosen_value_columns(&sqlite_conn, grouped),
                 )
                 .is_fail()
@@ -3300,28 +3238,16 @@ mod tests {
             ),
             [chosen(NoCase, false), chosen(Binary, false)]
         );
-        let rows = |values: &[&str]| {
-            QueryResult::Rows(
-                ResultSet::new(
-                    1,
-                    values
-                        .iter()
-                        .map(|value| Row(vec![QueryValue::Text(value.to_string())]))
-                        .collect(),
-                )
-                .unwrap(),
-            )
-        };
         assert_eq!(
             DifferentialOracle::execute_sqlite(&sqlite_conn, plain_first),
-            rows(&["a", "A"])
+            text_rows(&["a", "A"])
         );
         assert!(
             DifferentialOracle
                 .check_with_chosen_values(
                     &select_stmt(plain_first),
-                    &rows(&["a", "a"]),
-                    &rows(&["a", "A"]),
+                    &text_rows(&["a", "a"]),
+                    &text_rows(&["a", "A"]),
                     &chosen_value_columns(&sqlite_conn, plain_first),
                 )
                 .is_fail()
@@ -3432,23 +3358,16 @@ mod tests {
         let stmt = select_stmt("SELECT DISTINCT coalesce(p.plain_key, '') FROM p");
         let result = check_differential(&turso_conn, &sqlite_conn, &schema, &stmt, false);
         assert!(result.is_pass(), "{result:?}");
-        let rows = |values: &[&str]| {
-            QueryResult::Rows(
-                ResultSet::new(
-                    1,
-                    values
-                        .iter()
-                        .map(|value| Row(vec![QueryValue::Text(value.to_string())]))
-                        .collect(),
-                )
-                .unwrap(),
-            )
-        };
         let chosen = chosen_value_columns(&sqlite_conn, &stmt.sql);
         for (turso, sqlite) in [(&["a"][..], &["a", "A"][..]), (&["a", "a"], &["a", "A"])] {
             assert!(
                 DifferentialOracle
-                    .check_with_chosen_values(&stmt, &rows(turso), &rows(sqlite), &chosen)
+                    .check_with_chosen_values(
+                        &stmt,
+                        &text_rows(turso),
+                        &text_rows(sqlite),
+                        &chosen
+                    )
                     .is_fail(),
                 "{turso:?} passed against {sqlite:?}"
             );
@@ -3854,27 +3773,29 @@ mod tests {
         turso: &[&str],
         sqlite: &[&str],
     ) -> bool {
-        let rows = |values: &[&str]| {
-            QueryResult::Rows(
-                ResultSet::new(
-                    1,
-                    values
-                        .iter()
-                        .map(|value| Row(vec![QueryValue::Text(value.to_string())]))
-                        .collect(),
-                )
-                .unwrap(),
-            )
-        };
         let chosen_values = chosen_value_columns(sqlite_conn, sql);
         DifferentialOracle
             .check_with_chosen_values(
                 &select_stmt(sql),
-                &rows(turso),
-                &rows(sqlite),
+                &text_rows(turso),
+                &text_rows(sqlite),
                 &chosen_values,
             )
             .is_pass()
+    }
+
+    /// Rows of one text column with the values `values`.
+    fn text_rows(values: &[&str]) -> QueryResult {
+        QueryResult::Rows(
+            ResultSet::new(
+                1,
+                values
+                    .iter()
+                    .map(|value| Row(vec![QueryValue::Text(value.to_string())]))
+                    .collect(),
+            )
+            .unwrap(),
+        )
     }
 
     /// A table `t` with a column without a COLLATE clause and a NOCASE
