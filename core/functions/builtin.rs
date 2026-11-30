@@ -15,8 +15,7 @@ use crate::info;
 use crate::json;
 use crate::namespace::{mangle_name, NamespaceId};
 use crate::numeric::decimal::{
-    bigdecimal_to_blob, blob_to_bigdecimal, check_numeric_limits, format_numeric,
-    numeric_from_value, validate_precision_scale, Decimal, MAX_FRACTION_DIGITS,
+    bigdecimal_to_blob, blob_to_bigdecimal, validate_precision_scale, Decimal,
 };
 use crate::numeric::Numeric;
 use crate::stats::StatAccum;
@@ -30,7 +29,6 @@ use crate::vdbe::array::{
 };
 use crate::vdbe::{registers_to_ref_values, Register};
 use crate::{LimboError, Value, ValueRef};
-use bigdecimal::Zero;
 use branches::{mark_unlikely, unlikely};
 use std::borrow::Cow;
 use std::sync::atomic::Ordering;
@@ -1117,31 +1115,17 @@ pub fn call_builtin_scalar(
             Ok(match (lhs_val, rhs_val) {
                 (Value::Null, _) | (_, Value::Null) => Value::Null,
                 _ => {
-                    let a = numeric_from_value(lhs_val)?;
-                    let b = numeric_from_value(rhs_val)?;
-                    let (a_scale, b_scale) =
-                        (a.fractional_digit_count(), b.fractional_digit_count());
-                    let res = match func {
-                        ScalarFunc::NumericAdd => (a + b).with_scale(a_scale.max(b_scale)),
-                        ScalarFunc::NumericSub => (a - b).with_scale(a_scale.max(b_scale)),
-                        ScalarFunc::NumericMul => (a * b).with_scale_round(
-                            (a_scale + b_scale).min(MAX_FRACTION_DIGITS),
-                            bigdecimal::RoundingMode::HalfUp,
-                        ),
-                        ScalarFunc::NumericDiv | ScalarFunc::NumericMod => {
-                            if b.is_zero() {
-                                return Err(LimboError::DivisionByZero);
-                            }
-                            if matches!(func, ScalarFunc::NumericDiv) {
-                                a / b
-                            } else {
-                                (a % b).with_scale(a_scale.max(b_scale))
-                            }
-                        }
+                    let left = Decimal::from_value(lhs_val)?;
+                    let right = Decimal::from_value(rhs_val)?;
+                    let result = match func {
+                        ScalarFunc::NumericAdd => left.add(&right),
+                        ScalarFunc::NumericSub => left.sub(&right),
+                        ScalarFunc::NumericMul => left.mul(&right),
+                        ScalarFunc::NumericDiv => left.div(&right),
+                        ScalarFunc::NumericMod => left.rem(&right),
                         _ => unreachable!(),
-                    };
-                    check_numeric_limits(&res)?;
-                    Value::build_text(format_numeric(&res))
+                    }?;
+                    Value::build_text(result.to_string())
                 }
             })
         }
@@ -1149,7 +1133,7 @@ pub fn call_builtin_scalar(
             check_arg_count(args, 1)?;
             Ok(match args[0].get_value() {
                 Value::Null => Value::Null,
-                val => Value::build_text(format_numeric(&-numeric_from_value(val)?)),
+                val => Value::build_text(Decimal::from_value(val)?.neg().to_string()),
             })
         }
         ScalarFunc::DatePlus | ScalarFunc::DateMinus | ScalarFunc::DateDiff => {
