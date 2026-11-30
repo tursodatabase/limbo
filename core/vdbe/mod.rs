@@ -29,6 +29,8 @@ pub mod array;
 pub mod array_value;
 pub mod bloom_filter;
 pub mod builder;
+#[cfg(any(test, feature = "test_helper"))]
+pub mod compare;
 pub mod execute;
 pub mod explain;
 #[allow(dead_code)]
