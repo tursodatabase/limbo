@@ -482,8 +482,15 @@ impl IvmState {
 
     /// Verify the IVM invariant for every tracked view: the materialized
     /// contents (as a user would read them) must equal a fresh evaluation of
-    /// the defining query, as multisets.
-    pub fn check_views(&self, turso_conn: &Arc<turso_core::Connection>) -> OracleResult {
+    /// the defining query, as multisets. A view whose defining query fails
+    /// while it runs on both Turso and SQLite is not checked, because the
+    /// query has no result to compare with (for example, SUM overflows on the
+    /// current rows).
+    pub fn check_views(
+        &self,
+        turso_conn: &Arc<turso_core::Connection>,
+        sqlite_conn: &rusqlite::Connection,
+    ) -> OracleResult {
         let mut failures = Vec::new();
         for view in &self.views {
             let view_sql = format!("SELECT * FROM \"{}\"", view.name);
@@ -497,6 +504,11 @@ impl IvmState {
                         "IVM check: reading materialized view {} failed: {e}\n  definition: {}",
                         view.name, view.definition
                     ));
+                    continue;
+                }
+                (_, QueryResult::Error(_))
+                    if sqlite_fails_while_running(sqlite_conn, &view.definition) =>
+                {
                     continue;
                 }
                 (_, QueryResult::Error(e)) => {
@@ -1516,6 +1528,16 @@ fn join(tables: &[&Table], rng: &mut ChaCha8Rng) -> Option<String> {
     ))
 }
 
+/// True when SQLite prepares `sql` but fails while running it. A query that
+/// SQLite cannot prepare, such as one that reads a Turso-only view, returns
+/// false: SQLite then says nothing about whether the query can succeed.
+fn sqlite_fails_while_running(sqlite_conn: &rusqlite::Connection, sql: &str) -> bool {
+    if sqlite_conn.prepare(sql).is_err() {
+        return false;
+    }
+    DifferentialOracle::execute_sqlite(sqlite_conn, sql).is_error()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1588,6 +1610,7 @@ mod tests {
     #[test]
     fn check_views_passes_after_dml_and_catches_stale_definition() {
         let conn = open_turso_with_views("ivm-check-test.db");
+        let sqlite = rusqlite::Connection::open_in_memory().unwrap();
         for sql in [
             "CREATE TABLE t(id INTEGER PRIMARY KEY, num INTEGER)",
             "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)",
@@ -1605,23 +1628,72 @@ mod tests {
             definition: "SELECT id, num FROM t WHERE num >= 20".into(),
         });
 
-        assert!(state.check_views(&conn).is_pass());
+        assert!(state.check_views(&conn, &sqlite).is_pass());
 
         // Maintenance must keep the view in sync through inserts and deletes.
         for sql in ["INSERT INTO t VALUES (4, 40)", "DELETE FROM t WHERE id = 2"] {
             assert!(!DifferentialOracle::execute_turso(&conn, sql).is_error());
         }
-        assert!(state.check_views(&conn).is_pass());
+        assert!(state.check_views(&conn, &sqlite).is_pass());
 
         // A deliberately wrong tracked definition must be reported: this
         // exercises the comparison itself.
         state.views[0].definition = "SELECT id, num FROM t WHERE num >= 40".into();
-        assert!(state.check_views(&conn).is_fail());
+        assert!(state.check_views(&conn, &sqlite).is_fail());
+    }
+
+    #[test]
+    fn check_views_skips_a_definition_that_fails_on_both_engines() {
+        let conn = open_turso_with_views("ivm-both-fail-test.db");
+        let sqlite = rusqlite::Connection::open_in_memory().unwrap();
+        let definition = "SELECT k, COUNT(*), SUM(id), MAX(id) FROM t GROUP BY k";
+        let create_view = format!("CREATE MATERIALIZED VIEW v AS {definition}");
+        for sql in [
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER)",
+            "CREATE TABLE only_in_sqlite(x INTEGER)",
+            &create_view,
+            // The view adds the rows in insertion order and its sum never
+            // leaves the i64 range. The query adds them in id order, and
+            // -9223372036854775808 + -1 overflows.
+            "INSERT INTO t VALUES (1, 1)",
+            "INSERT INTO t VALUES (-9223372036854775808, 1)",
+            "INSERT INTO t VALUES (-1, 1)",
+        ] {
+            if !sql.contains("MATERIALIZED") {
+                sqlite.execute_batch(sql).unwrap();
+            }
+            if sql.contains("only_in_sqlite") {
+                continue;
+            }
+            assert!(
+                !DifferentialOracle::execute_turso(&conn, sql).is_error(),
+                "setup failed: {sql}"
+            );
+        }
+        assert!(DifferentialOracle::execute_turso(&conn, definition).is_error());
+        assert!(DifferentialOracle::execute_sqlite(&sqlite, definition).is_error());
+
+        let mut state = IvmState::new();
+        state.views.push(IvmView {
+            name: "v".into(),
+            definition: definition.into(),
+        });
+        assert!(state.check_views(&conn, &sqlite).is_pass());
+
+        // A definition that fails on Turso but runs on SQLite is a failure.
+        state.views[0].definition = "SELECT x FROM only_in_sqlite".into();
+        assert!(state.check_views(&conn, &sqlite).is_fail());
+
+        // A definition that SQLite cannot prepare says nothing about Turso's
+        // error, so it is a failure too.
+        state.views[0].definition = "SELECT x FROM missing_everywhere".into();
+        assert!(state.check_views(&conn, &sqlite).is_fail());
     }
 
     #[test]
     fn check_views_reports_every_exact_mismatch() {
         let conn = open_turso_with_views("ivm-exact-mismatch-test.db");
+        let sqlite = rusqlite::Connection::open_in_memory().unwrap();
         for sql in [
             "CREATE TABLE t(x INTEGER)",
             "INSERT INTO t VALUES (1), (1)",
@@ -1656,7 +1728,7 @@ mod tests {
             },
         ]);
 
-        let OracleResult::Fail(failure) = state.check_views(&conn) else {
+        let OracleResult::Fail(failure) = state.check_views(&conn, &sqlite) else {
             panic!("exact mismatches unexpectedly passed");
         };
         for name in ["v_multiplicity", "v_null", "v_type", "v_arity"] {
@@ -1678,6 +1750,7 @@ mod tests {
     #[test]
     fn compositional_oracle_mutates_every_leaf() {
         let conn = open_turso_with_views("ivm-composition-test.db");
+        let sqlite = rusqlite::Connection::open_in_memory().unwrap();
         let definition = "SELECT COUNT(*) FROM a JOIN b ON a.k = b.k \
                           UNION ALL SELECT COUNT(*) FROM c";
         for sql in [
@@ -1700,7 +1773,7 @@ mod tests {
             name: "v_composed".into(),
             definition: definition.into(),
         });
-        assert!(state.check_views(&conn).is_pass());
+        assert!(state.check_views(&conn, &sqlite).is_pass());
 
         for sql in [
             "INSERT INTO a VALUES (2, 20)",
@@ -1715,7 +1788,7 @@ mod tests {
                 "mutation failed: {sql}"
             );
             assert!(
-                state.check_views(&conn).is_pass(),
+                state.check_views(&conn, &sqlite).is_pass(),
                 "IVM diverged after mutating a composition leaf: {sql}"
             );
         }
@@ -1724,6 +1797,7 @@ mod tests {
     #[test]
     fn join_to_set_op_oracle_mutates_every_leaf() {
         let conn = open_turso_with_views("ivm-join-setop-test.db");
+        let sqlite = rusqlite::Connection::open_in_memory().unwrap();
         let definition = "SELECT a.k FROM a JOIN b ON a.k = b.k UNION SELECT k FROM c";
         for sql in [
             "CREATE TABLE a(id INTEGER PRIMARY KEY, k INTEGER)",
@@ -1745,7 +1819,7 @@ mod tests {
             name: "v_join_setop".into(),
             definition: definition.into(),
         });
-        assert!(state.check_views(&conn).is_pass());
+        assert!(state.check_views(&conn, &sqlite).is_pass());
 
         for sql in [
             "INSERT INTO a VALUES (3, 40)",
@@ -1760,7 +1834,7 @@ mod tests {
                 "mutation failed: {sql}"
             );
             assert!(
-                state.check_views(&conn).is_pass(),
+                state.check_views(&conn, &sqlite).is_pass(),
                 "IVM diverged after mutating join -> set-op leaf: {sql}"
             );
         }
@@ -1769,6 +1843,7 @@ mod tests {
     #[test]
     fn set_op_to_aggregate_oracle_mutates_every_leaf() {
         let conn = open_turso_with_views("ivm-setop-aggregate-test.db");
+        let sqlite = rusqlite::Connection::open_in_memory().unwrap();
         let definition = "SELECT value, COUNT(*), SUM(value) FROM (\
                           SELECT k AS value FROM a \
                           UNION SELECT k AS value FROM b) \
@@ -1791,7 +1866,7 @@ mod tests {
             name: "v_setop_aggregate".into(),
             definition: definition.into(),
         });
-        assert!(state.check_views(&conn).is_pass());
+        assert!(state.check_views(&conn, &sqlite).is_pass());
 
         for sql in [
             "INSERT INTO a VALUES (3, 30)",
@@ -1806,7 +1881,7 @@ mod tests {
                 "mutation failed: {sql}"
             );
             assert!(
-                state.check_views(&conn).is_pass(),
+                state.check_views(&conn, &sqlite).is_pass(),
                 "IVM diverged after mutating set-op -> aggregate leaf: {sql}"
             );
         }
@@ -1815,6 +1890,7 @@ mod tests {
     #[test]
     fn mixed_set_op_to_aggregate_oracle_mutates_every_leaf() {
         let conn = open_turso_with_views("ivm-mixed-setop-aggregate-test.db");
+        let sqlite = rusqlite::Connection::open_in_memory().unwrap();
         let definition = "SELECT value, COUNT(*) FROM (\
                           SELECT k AS value FROM a \
                           UNION SELECT k AS value FROM b \
@@ -1840,7 +1916,7 @@ mod tests {
             name: "v_mixed_setop_aggregate".into(),
             definition: definition.into(),
         });
-        assert!(state.check_views(&conn).is_pass());
+        assert!(state.check_views(&conn, &sqlite).is_pass());
 
         for sql in [
             "UPDATE a SET k = 40 WHERE id = 1",
@@ -1855,7 +1931,7 @@ mod tests {
                 "mutation failed: {sql}"
             );
             assert!(
-                state.check_views(&conn).is_pass(),
+                state.check_views(&conn, &sqlite).is_pass(),
                 "IVM diverged after mutating mixed set-op -> aggregate leaf: {sql}"
             );
         }
@@ -1864,6 +1940,7 @@ mod tests {
     #[test]
     fn aggregate_to_set_op_oracle_mutates_every_leaf() {
         let conn = open_turso_with_views("ivm-aggregate-setop-test.db");
+        let sqlite = rusqlite::Connection::open_in_memory().unwrap();
         let definition = "SELECT k, COUNT(*) AS n FROM a GROUP BY k \
                           UNION \
                           SELECT k, COUNT(*) AS n FROM b GROUP BY k";
@@ -1885,7 +1962,7 @@ mod tests {
             name: "v_aggregate_setop".into(),
             definition: definition.into(),
         });
-        assert!(state.check_views(&conn).is_pass());
+        assert!(state.check_views(&conn, &sqlite).is_pass());
 
         for sql in [
             "INSERT INTO a VALUES (4, 30)",
@@ -1900,7 +1977,7 @@ mod tests {
                 "mutation failed: {sql}"
             );
             assert!(
-                state.check_views(&conn).is_pass(),
+                state.check_views(&conn, &sqlite).is_pass(),
                 "IVM diverged after mutating aggregate -> set-op leaf: {sql}"
             );
         }
@@ -1909,6 +1986,7 @@ mod tests {
     #[test]
     fn arranged_input_to_join_oracle_mutates_every_leaf() {
         let conn = open_turso_with_views("ivm-arranged-join-input-test.db");
+        let sqlite = rusqlite::Connection::open_in_memory().unwrap();
         let definition = "SELECT d.k, d.n, r.label FROM (\
                           SELECT k, COUNT(*) AS n FROM a GROUP BY k) AS d \
                           JOIN r ON d.k = r.k";
@@ -1930,7 +2008,7 @@ mod tests {
             name: "v_arranged_join".into(),
             definition: definition.into(),
         });
-        assert!(state.check_views(&conn).is_pass());
+        assert!(state.check_views(&conn, &sqlite).is_pass());
 
         for sql in [
             "INSERT INTO a VALUES (4, 30)",
@@ -1945,7 +2023,7 @@ mod tests {
                 "mutation failed: {sql}"
             );
             assert!(
-                state.check_views(&conn).is_pass(),
+                state.check_views(&conn, &sqlite).is_pass(),
                 "IVM diverged after mutating an arranged join-input leaf: {sql}"
             );
         }
