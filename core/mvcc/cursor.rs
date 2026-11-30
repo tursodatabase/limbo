@@ -1267,26 +1267,19 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                 let iter = index_iterator
                     .as_mut()
                     .expect("the MvStore iterator is positioned");
-                // The entry where the loop stops, and the copy of its row if it is visible.
-                let mut stop = None;
-                for entry in iter {
-                    let key = entry.key();
-                    let row = if comes_first(EntryKey::Index(key)) {
-                        work.visibility_check();
-                        if db
-                            .find_visible_version(snapshot, &entry.value().read())?
-                            .is_none()
-                        {
-                            continue;
-                        }
-                        Some(None)
-                    } else {
-                        None
-                    };
-                    stop = Some((RowKey::Record(key.clone()), entry.value().clone(), row));
-                    break;
+                match (eq_bound, &btree_probe) {
+                    // An index scan has no bound and a B-tree head. The loop compares each
+                    // key with the probe of the B-tree key only, so that it does not check
+                    // the bound and the B-tree key of the other cases for each entry.
+                    (None, Some(probe)) => {
+                        Self::skip_hidden_index_entries(db, iter, snapshot, work, |key| {
+                            probe.cmp(key) == btree_after
+                        })?
+                    }
+                    _ => Self::skip_hidden_index_entries(db, iter, snapshot, work, |key| {
+                        comes_first(EntryKey::Index(key))
+                    })?,
                 }
-                stop
             }
         };
         let Some((key, versions, row)) = stop else {
@@ -1351,6 +1344,40 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                 None
             };
             return Ok(Some((key.clone(), entry.value().clone(), row)));
+        }
+        Ok(None)
+    }
+
+    /// The loop of [`Self::skip_hidden_mvcc_entries`] over the entries of an index. See
+    /// [`Self::skip_hidden_table_entries`]. An index cursor takes no copy of a row.
+    #[allow(clippy::type_complexity)]
+    #[inline(always)]
+    fn skip_hidden_index_entries(
+        db: &MvStore<Clock, A>,
+        iter: &mut MvccIterator<'static, Arc<SortableIndexKey>, A>,
+        snapshot: MvccReadSnapshot,
+        work: CursorWorkRef<'_>,
+        comes_first: impl Fn(&SortableIndexKey) -> bool,
+    ) -> Result<Option<(RowKey, RowVersions<A>, Option<Option<Row>>)>> {
+        for entry in iter {
+            let key = entry.key();
+            let row = if comes_first(key) {
+                work.visibility_check();
+                if db
+                    .find_visible_version(snapshot, &entry.value().read())?
+                    .is_none()
+                {
+                    continue;
+                }
+                Some(None)
+            } else {
+                None
+            };
+            return Ok(Some((
+                RowKey::Record(key.clone()),
+                entry.value().clone(),
+                row,
+            )));
         }
         Ok(None)
     }
