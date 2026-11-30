@@ -27,7 +27,7 @@ the local `@napi-rs/cli` makes small changes to them. Restore them with
 
 ```bash
 cargo build --bin tursodb --bin synctest
-target/debug/synctest run --runner js testing/synctest/tests/sdk-js.synctest
+target/debug/synctest run --runner js testing/synctest/tests
 ```
 
 ## Limits

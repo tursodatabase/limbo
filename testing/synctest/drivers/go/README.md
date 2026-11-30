@@ -8,7 +8,7 @@ Build it from the repository root:
 ```bash
 cargo build -p turso_sync_sdk_kit -p turso_cli -p synctest
 go -C testing/synctest/drivers/go build -o ../../../../target/synctest-go-driver .
-cargo run -p synctest -- run --runner go testing/synctest/tests/sdk-go.synctest
+cargo run -p synctest -- run --runner go testing/synctest/tests
 ```
 
 The Go SDK loads the native library `libturso_sync_sdk_kit` (`.dylib` on macOS, `.so` on
