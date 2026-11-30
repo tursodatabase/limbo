@@ -293,7 +293,7 @@ pub fn translate_create_index(
             index_method = Some(index_module.attach(
                 connection.dialect().as_ref(),
                 &IndexMethodConfiguration {
-                    table_name: tbl.name.clone(),
+                    table_name: tbl.name.to_ascii_lowercase(),
                     index_name: idx_name.clone(),
                     columns: columns.try_clone()?,
                     parameters,
@@ -303,7 +303,7 @@ pub fn translate_create_index(
     }
     let idx = Arc::new(Index {
         name: idx_name.clone(),
-        table_name: tbl.name.clone(),
+        table_name: tbl.name.to_ascii_lowercase(),
         root_page: 0, //  we dont have access till its created, after we parse the schema table
         columns,
         unique,
@@ -450,7 +450,7 @@ pub(crate) fn emit_refill_index(
         column_count: tbl.columns().len(),
     }));
     let columns = &idx.columns;
-    let tbl_name = normalize_ident(tbl.name.as_str());
+    let tbl_name = tbl.name.to_ascii_lowercase();
 
     let mut table_references = TableReferences::new(
         vec![JoinedTable {
@@ -954,7 +954,7 @@ fn find_reindex_table_in_namespace(
         };
         Some(
             schema
-                .indices_including_backing(namespace.id, table.name.as_str())
+                .indices_including_backing(namespace.id, &table.name.to_ascii_lowercase())
                 .cloned()
                 .map(|index| (namespace, table.clone(), index))
                 .collect(),
@@ -1177,7 +1177,7 @@ fn has_qualified_columns(
             _ => return Ok(WalkControl::Continue),
         };
         let resolves = db_qualifier.is_none_or(|db| names_index_namespace(db.as_str()))
-            && table_qualifier.as_str().eq_ignore_ascii_case(&table.name)
+            && table.name.eq_ignore_ascii_case(table_qualifier.as_str())
             && table.get_column(column.as_str()).is_some();
         if !resolves {
             let table_column = format!("{}.{}", table_qualifier.as_str(), column.as_str());
@@ -1296,7 +1296,7 @@ fn validate_index_expression(expr: &Expr, table: &BTreeTable) -> bool {
         return false;
     }
 
-    let tbl_norm = normalize_ident(table.name.as_str());
+    let tbl_norm = table.name.to_ascii_lowercase();
     let has_col = |name: &str| {
         let n = normalize_ident(name);
         table

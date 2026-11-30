@@ -1538,8 +1538,8 @@ pub fn try_hash_join_access_method(
         }),
     );
     tracing::debug!(
-        build_table = build_table.table.get_name(),
-        probe_table = probe_table.table.get_name(),
+        build_table = build_table.table.name(),
+        probe_table = probe_table.table.name(),
         join_key_count = join_keys.len(),
         "hash-join equi-join keys"
     );
@@ -2096,7 +2096,7 @@ fn find_best_access_method_for_subquery(
     let has_search_constraints = !usable_constraint_refs.is_empty();
     if !has_search_constraints {
         tracing::trace!(
-            table = rhs_table.table.get_name(),
+            table = rhs_table.table.name(),
             cost = ?scan_cost,
             "using coroutine subquery access because no usable seek constraints remain"
         );

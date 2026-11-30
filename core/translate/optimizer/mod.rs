@@ -109,7 +109,7 @@ impl AvailableIndexes {
                 let indexes: VecDeque<_> =
                     resolver.with_schema(jt.namespace.database_id, |schema| {
                         schema
-                            .indices_including_backing(jt.namespace.id, jt.table.get_name())
+                            .indices_including_backing(jt.namespace.id, &jt.table.legacy_name())
                             .cloned()
                             .collect()
                     });
@@ -169,7 +169,7 @@ impl AvailableIndexes {
     ) {
         let table_ref = joined_tables
             .iter()
-            .find(|table_ref| table_ref.table.get_name() == table_name)
+            .find(|table_ref| table_ref.table.name().eq_ignore_ascii_case(table_name))
             .expect("test table should exist");
         self.indexes_by_table_id
             .insert(table_ref.internal_id, indexes);
@@ -184,7 +184,7 @@ impl AvailableIndexes {
     ) {
         let table_ref = joined_tables
             .iter()
-            .find(|table_ref| table_ref.table.get_name() == table_name)
+            .find(|table_ref| table_ref.table.name().eq_ignore_ascii_case(table_name))
             .expect("test table should exist");
         self.indexes_by_table_id
             .entry(table_ref.internal_id)
@@ -368,7 +368,7 @@ fn try_match_index_method_pattern(
         }
     }
 
-    if name.name.as_str() != table.table.get_name() {
+    if name.name.as_str() != table.table.legacy_name() {
         return None;
     }
 
@@ -792,7 +792,7 @@ fn transform_match_to_fts_match(
             .and_then(|t| {
                 if let Table::BTree(btree) = &t.table {
                     Some(resolver.with_schema(t.namespace.database_id, |schema| {
-                        schema.has_fts_index(t.namespace.id, &btree.name)
+                        schema.has_fts_index(t.namespace.id, btree.name.as_str())
                     }))
                 } else {
                     None
@@ -1215,7 +1215,7 @@ fn distinct_is_redundant(plan: &SelectPlan, resolver: &Resolver) -> Result<bool>
     }
     Ok(resolver.with_schema(table.namespace.database_id, |schema| {
         schema
-            .indices_including_backing(table.namespace.id, table.table.get_name())
+            .indices_including_backing(table.namespace.id, &table.table.legacy_name())
             .any(|index| {
                 index.unique
                     && index.where_clause.is_none()
@@ -1750,7 +1750,7 @@ fn update_write_set_reason(
         // target during the scan. Materialize target rowids first to keep
         // the write set stable. (See issue #6460.)
         let referencing_fks = resolver.with_schema(table_ref.namespace.database_id, |s| {
-            s.resolved_fks_referencing(table_ref.namespace.id, &btree_table.name)
+            s.resolved_fks_referencing(table_ref.namespace.id, btree_table.name.as_str())
         })?;
         for fk in &referencing_fks {
             if matches!(fk.fk.on_update, RefAct::NoAction | RefAct::Restrict) {
@@ -2367,7 +2367,7 @@ fn base_row_estimate(
         Table::BTree(btree) => {
             if let Some(stats) = schema
                 .analyze_stats
-                .table_stats(table.namespace.id, &btree.name)
+                .table_stats(table.namespace.id, btree.name.as_str())
             {
                 if let Some(rows) = stats.row_count.or_else(|| {
                     stats
@@ -2451,13 +2451,13 @@ fn group_count_from_analyze(plan: &SelectPlan, group_by: &GroupBy, schema: &Sche
     let btree = table.btree()?;
     let table_stats = schema
         .analyze_stats
-        .table_stats(table.namespace.id, &btree.name)?;
+        .table_stats(table.namespace.id, btree.name.as_str())?;
 
     table_stats
         .index_stats
         .iter()
         .filter_map(|(index_name, index_stats)| {
-            let index = schema.get_index(table.namespace.id, &btree.name, index_name)?;
+            let index = schema.get_index(table.namespace.id, btree.name.as_str(), index_name)?;
             if index.where_clause.is_some() || index.columns.len() < columns.len() {
                 return None;
             }
@@ -4562,7 +4562,7 @@ fn ephemeral_index_build(
             let (pos, column) = btree.get_column(pk_name).ok_or_else(|| {
                 LimboError::InternalError(format!(
                     "PRIMARY KEY column {pk_name} not found in table {}",
-                    btree.name
+                    btree.name.to_ascii_lowercase()
                 ))
             })?;
             if ephemeral_columns.iter().all(|c| c.pos_in_table != pos) {
@@ -4573,13 +4573,13 @@ fn ephemeral_index_build(
     let ephemeral_index = Index {
         name: format!(
             "ephemeral_{}_{}",
-            table_reference.table.get_name(),
+            table_reference.table.legacy_name(),
             table_reference.internal_id
         ),
         columns: ephemeral_columns,
         unique: false,
         ephemeral: true,
-        table_name: table_reference.table.get_name().to_string(),
+        table_name: table_reference.table.legacy_name(),
         root_page: 0,
         where_clause: autoindex_prefilter(
             table_reference,

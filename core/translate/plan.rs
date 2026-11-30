@@ -2185,7 +2185,7 @@ impl OuterQueryReference {
 
     pub fn is_cte_name_in_scope(&self) -> bool {
         (self.cte_id.is_some() || matches!(self.table, Table::RecursiveCteInput(_)))
-            && self.identifier == self.table.get_name()
+            && self.identifier == self.table.legacy_name()
     }
 
     /// Marks a column as used; used means that the column is referenced in the query.
@@ -2501,12 +2501,12 @@ impl TableReferences {
     pub fn find_table_by_table_name(&self, name: &str) -> Option<&Table> {
         self.joined_tables
             .iter()
-            .find(|t| t.table.get_name() == name)
+            .find(|t| t.table.legacy_name() == name)
             .map(|t| &t.table)
             .or_else(|| {
                 self.outer_query_refs
                     .iter()
-                    .find(|t| t.table.get_name() == name)
+                    .find(|t| t.table.legacy_name() == name)
                     .map(|t| &t.table)
             })
     }
@@ -3583,7 +3583,7 @@ impl JoinedTable {
     fn matches(&self, namespace: NamespaceRef, table_name: &str) -> bool {
         self.namespace == namespace
             && matches!(self.table, Table::BTree(_) | Table::Virtual(_))
-            && self.table.get_name().eq_ignore_ascii_case(table_name)
+            && self.table.name().eq_ignore_ascii_case(table_name)
     }
 
     /// Creates a new TableReference for a subquery from a SelectPlan.
@@ -3882,7 +3882,7 @@ impl JoinedTable {
                     // attached database can share a name with a materialized
                     // view in a different database.
                     let cursor_type = match resolver.with_schema(self.namespace.database_id, |s| {
-                        s.get_materialized_view(self.namespace.id, &btree.name)
+                        s.get_materialized_view(self.namespace.id, btree.name.as_str())
                     }) {
                         Some(view_mutex) => CursorType::MaterializedView(btree.clone(), view_mutex),
                         None => CursorType::BTreeTable(btree.clone()),

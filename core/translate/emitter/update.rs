@@ -120,7 +120,7 @@ pub fn emit_program_for_update(
     let returning_buffer = match plan.returning.as_deref() {
         Some(returning) if !returning.is_empty() => Some(ReturningBufferCtx::open(
             program,
-            plan.target_table.table.get_name(),
+            &plan.target_table.table.legacy_name(),
             returning,
             &target_tables,
         )?),
@@ -390,9 +390,8 @@ pub fn emit_program_for_update(
         plan.indexes_to_update.iter().map(|idx| idx.on_conflict),
     );
     let all_index_cursors = if any_replace {
-        let table_name = target_table.table.get_name();
         let all_indexes: Vec<_> = resolver.with_schema(target_database_id, |s| {
-            s.get_indices(target_table.namespace.id, table_name)
+            s.get_indices(target_table.namespace.id, target_table.table.name())
                 .cloned()
                 .collect()
         });
@@ -515,6 +514,8 @@ pub fn emit_program_for_update(
 struct UpdateColumnCtx<'a> {
     cdc_update_alter_statement: Option<&'a str>,
     target_table: &'a Arc<JoinedTable>,
+    /// The name of the target table, in lowercase, for error messages.
+    table_name: &'a str,
     target_table_cursor_id: usize,
     start: usize,
     updates_rowid: bool,
@@ -540,10 +541,6 @@ impl UpdateColumnCtx<'_> {
             change_flag: start + offset,
             new_value: start + stored_col_count + offset,
         })
-    }
-
-    fn table_name(&self) -> &str {
-        self.target_table.table.get_name()
     }
 }
 
@@ -685,16 +682,16 @@ fn emit_replace_delete<'a>(
     t_ctx: &mut TranslateCtx<'a>,
 ) -> crate::Result<()> {
     let update_database_id = update_namespace.database_id;
-    let table_name = target_table.table.get_name();
+    let table_name = target_table.table.legacy_name();
     let internal_id = target_table.internal_id;
     let prepared_fk_actions = if connection.foreign_keys_enabled() {
         let prepared = if t_ctx.resolver.with_schema(update_database_id, |s| {
-            s.any_resolved_fks_referencing(update_namespace.id, table_name)
+            s.any_resolved_fks_referencing(update_namespace.id, &table_name)
         }) {
             ForeignKeyActions::prepare_fk_delete_actions(
                 program,
                 &mut t_ctx.resolver,
-                table_name,
+                &table_name,
                 target_table_cursor_id,
                 conflicting_rowid_reg,
                 new_row_registers,
@@ -704,7 +701,7 @@ fn emit_replace_delete<'a>(
             ForeignKeyActions::default()
         };
         if t_ctx.resolver.with_schema(update_database_id, |s| {
-            s.has_child_fks(update_namespace.id, table_name)
+            s.has_child_fks(update_namespace.id, &table_name)
         }) {
             emit_fk_child_decrement_on_delete(
                 program,
@@ -712,7 +709,7 @@ fn emit_replace_delete<'a>(
                     .table
                     .btree()
                     .expect("UPDATE target must be a BTree table"),
-                table_name,
+                &table_name,
                 target_table_cursor_id,
                 conflicting_rowid_reg,
                 update_namespace,
@@ -795,7 +792,7 @@ fn emit_replace_delete<'a>(
             before_record_reg,
             None,
             None,
-            table_name,
+            &table_name,
         )?;
     }
 
@@ -903,7 +900,7 @@ fn emit_update_column_values<'a>(
                             table_references,
                             rowid_set_clause_reg,
                             table_column,
-                            column_ctx.table_name(),
+                            column_ctx.table_name,
                             notnull_conflict_resolution(program, table_column),
                             skip_row_label,
                             &t_ctx.resolver,
@@ -971,7 +968,7 @@ fn emit_update_column_values<'a>(
                             table_references,
                             target_reg,
                             table_column,
-                            column_ctx.table_name(),
+                            column_ctx.table_name,
                             notnull_conflict_resolution(program, table_column),
                             skip_row_label,
                             &t_ctx.resolver,
@@ -1108,7 +1105,7 @@ fn emit_deferred_notnull_checks<'a>(
             table_references,
             target_reg,
             table_column,
-            column_ctx.table_name(),
+            column_ctx.table_name,
             notnull_conflict_resolution(program, table_column),
             skip_row_label,
             &t_ctx.resolver,
@@ -1365,7 +1362,7 @@ fn emit_update_insns<'a>(
         } else {
             None
         };
-    let table_name = target_table.table.get_name();
+    let table_name = target_table.table.legacy_name();
     let start = if is_virtual_table { beg + 2 } else { beg + 1 };
     let target_btree = target_table.table.btree();
     let affected_columns = match target_btree.as_deref() {
@@ -1395,6 +1392,7 @@ fn emit_update_insns<'a>(
     let column_ctx = UpdateColumnCtx {
         cdc_update_alter_statement,
         target_table: &target_table,
+        table_name: &table_name,
         target_table_cursor_id,
         start,
         updates_rowid,
@@ -1847,7 +1845,7 @@ fn emit_update_insns<'a>(
                 btree_table.columns(),
                 start,
                 Some(&user_value_columns),
-                table_name,
+                &table_name,
                 &layout,
             )?;
 
@@ -2000,8 +1998,8 @@ fn emit_update_insns<'a>(
     let recheck_after_replace_reg = (any_replace
         && connection.foreign_keys_enabled()
         && t_ctx.resolver.with_schema(update_database_id, |s| {
-            s.has_child_fks(update_namespace.id, table_name)
-                || s.any_resolved_fks_referencing(update_namespace.id, table_name)
+            s.has_child_fks(update_namespace.id, &table_name)
+                || s.any_resolved_fks_referencing(update_namespace.id, &table_name)
         }))
     .then(|| {
         let reg = program.alloc_register();
@@ -2447,12 +2445,12 @@ fn emit_update_insns<'a>(
     if connection.foreign_keys_enabled() {
         if let Some(table_btree) = target_table.table.btree() {
             if t_ctx.resolver.with_schema(update_database_id, |s| {
-                s.has_child_fks(update_namespace.id, table_name)
+                s.has_child_fks(update_namespace.id, &table_name)
             }) {
                 emit_fk_child_update_counters(
                     program,
                     &table_btree,
-                    table_name,
+                    &table_name,
                     target_table_cursor_id,
                     start,
                     effective_rowid_reg,
@@ -2673,7 +2671,7 @@ fn emit_update_insns<'a>(
                         cdc_before_reg,
                         None,
                         None,
-                        table_name,
+                        &table_name,
                     )?;
                     emit_cdc_insns(
                         program,
@@ -2684,7 +2682,7 @@ fn emit_update_insns<'a>(
                         cdc_after_reg,
                         None,
                         None,
-                        table_name,
+                        &table_name,
                     )?;
                 } else {
                     emit_cdc_insns(
@@ -2703,7 +2701,7 @@ fn emit_update_insns<'a>(
                         cdc_before_reg,
                         cdc_after_reg,
                         cdc_updates_record,
-                        table_name,
+                        &table_name,
                     )?;
                 }
             }
@@ -2732,7 +2730,9 @@ fn emit_update_insns<'a>(
                 && connection.mv_store_for_db(update_database_id).is_some()
             {
                 let seq_name = crate::schema::autoincrement_sequence_name(
-                    &t_ctx.resolver.mangle_name(update_namespace, &table.name),
+                    &t_ctx
+                        .resolver
+                        .mangle_name(update_namespace, &table.name.to_ascii_lowercase()),
                 );
                 let seq = t_ctx
                     .resolver
@@ -2773,7 +2773,7 @@ fn emit_update_insns<'a>(
                 fire_fk_update_actions(
                     program,
                     &mut t_ctx.resolver,
-                    table_name,
+                    &table_name,
                     beg, // old_rowid_reg
                     old_values_start,
                     &ColumnLayout::Identity {
@@ -2811,8 +2811,8 @@ fn emit_update_insns<'a>(
                         .iter_mut()
                         .filter(|s| !s.has_been_evaluated() && s.is_post_write_returning())
                     {
-                        let rerun_for_target_scan = subquery
-                            .reads_table(target_table.namespace, target_table.table.get_name());
+                        let rerun_for_target_scan =
+                            subquery.reads_table(target_table.namespace, target_table.table.name());
                         let subquery_plan = subquery.consume_plan(EvalAt::Loop(0));
                         emit_non_from_clause_subquery(
                             program,
@@ -2978,9 +2978,9 @@ fn emit_rowid_conflict_halt(
     target_reg: usize,
     on_conflict: ResolveType,
 ) {
-    let table_name = target_table.table.get_name();
+    let table_name = target_table.table.legacy_name();
     let raw_desc = if let Some(idx) = rowid_alias_index {
-        String::from(table_name)
+        table_name.clone()
             + "."
             + target_table
                 .table
@@ -2991,11 +2991,11 @@ fn emit_rowid_conflict_halt(
                 .as_ref()
                 .map_or("", |v| v)
     } else {
-        String::from(table_name) + ".rowid"
+        table_name.clone() + ".rowid"
     };
     program.emit_insn(Insn::Halt {
         constraint_info: Some(Box::new(ConstraintInfo::primary_key(
-            table_name,
+            &table_name,
             target_table
                 .table
                 .btree()
