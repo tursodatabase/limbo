@@ -122,3 +122,59 @@ test drop-the-last-non-generated-column-that-a-generated-column-uses {
 expect error {
     (?-i)^error in table T after drop column: must have at least one non-generated column$
 }
+
+# SQLite checks the table's own statement before its indexes, and spells the
+# column as the object that uses it writes it.
+
+test drop-column-of-an-index {
+    CREATE TABLE x1 (a, b, c);
+    CREATE INDEX idx ON x1 (a);
+    ALTER TABLE x1 DROP COLUMN a;
+}
+expect error {
+    (?-i)^error in index idx after drop column: no such column: a$
+}
+
+test drop-column-in-a-partial-index-where-clause {
+    CREATE TABLE x2 (A, b);
+    CREATE INDEX idx2 ON x2 (b) WHERE A > 0;
+    ALTER TABLE x2 DROP COLUMN a;
+}
+expect error {
+    (?-i)^error in index idx2 after drop column: no such column: A$
+}
+
+test drop-column-in-an-index-expression {
+    CREATE TABLE x3 (A, b);
+    CREATE INDEX i3 ON x3 (A + 1);
+    ALTER TABLE x3 DROP COLUMN a;
+}
+expect error {
+    (?-i)^error in index i3 after drop column: no such column: A$
+}
+
+test drop-column-checks-the-table-check-before-its-indexes {
+    CREATE TABLE y (a, b, CHECK (a > 0));
+    CREATE INDEX iy ON y (a);
+    ALTER TABLE y DROP COLUMN a;
+}
+expect error {
+    (?-i)^error in table y after drop column: no such column: a$
+}
+
+test drop-column-in-a-table-check-spells-it-as-the-check-does {
+    CREATE TABLE Y2 (A, b, CHECK (A > 0));
+    ALTER TABLE y2 DROP COLUMN a;
+}
+expect error {
+    (?-i)^error in table Y2 after drop column: no such column: A$
+}
+
+test drop-column-checks-generated-columns-before-indexes {
+    CREATE TABLE g (a, c, b AS (a + 1));
+    CREATE INDEX ig ON g (a);
+    ALTER TABLE g DROP COLUMN a;
+}
+expect error {
+    (?-i)^error in table g after drop column: no such column: a$
+}

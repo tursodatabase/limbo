@@ -43,7 +43,7 @@ use crate::{
         },
         trigger::create_trigger_to_sql,
     },
-    util::{check_expr_references_column, normalize_ident, parse_numeric_literal},
+    util::{column_reference_spelling, normalize_ident, parse_numeric_literal},
     vdbe::{
         affinity::Affinity,
         builder::{CursorType, DmlColumnContext, DmlRowForm, ProgramBuilder},
@@ -754,11 +754,13 @@ pub fn translate_alter_table(
                 .iter()
                 .flat_map(|set| &set.columns)
                 .find(|key| normalize_ident(&key.name) == col_normalized);
-            let refuse = |refusal: DropColumnRefusal<'_>| {
+            // Each refusal names the column as SQLite's message for it does: as the statement
+            // typed it, or as the object that uses it wrote it.
+            let refuse = |column: &str, refusal: DropColumnRefusal<'_>| {
                 resolver
                     .catalog
                     .dialect
-                    .drop_column_refused(column_name, refusal)
+                    .drop_column_refused(column, refusal)
             };
             let refusal = if column.primary_key() {
                 Some(DropColumnRefusal::PrimaryKey)
@@ -773,30 +775,134 @@ pub fn translate_alter_table(
                 })
             };
             if let Some(refusal) = refusal {
-                return Err(refuse(refusal));
+                return Err(refuse(column_name, refusal));
             }
 
+            // Handle CHECK constraints:
+            // - Column-level CHECK constraints for the dropped column are silently removed
+            // - Table-level CHECK constraints referencing the dropped column cause an error
+            for check in &btree.check_constraints {
+                if check.column.is_some() {
+                    // Column-level constraint: will be removed below
+                    continue;
+                }
+                // Table-level constraint: check if it references the dropped column
+                if let Some(written) = column_reference_spelling(&check.expr, &col_normalized) {
+                    return Err(refuse(
+                        &written,
+                        DropColumnRefusal::InTableCheck {
+                            table: btree.name.as_str(),
+                        },
+                    ));
+                }
+            }
+            // Remove column-level CHECK constraints for the dropped column
+            btree.check_constraints.retain(|c| {
+                c.column
+                    .as_ref()
+                    .is_none_or(|col| normalize_ident(col) != normalize_ident(column_name))
+            });
+
+            // Check if column is used in a foreign key constraint (child side).
+            // SQLite refuses a column that a table-level FOREIGN KEY names; the engine also
+            // refuses a column with its own REFERENCES, which SQLite drops with the column.
+            for fk in &btree.foreign_keys {
+                if fk.child_columns.contains(&col_normalized) {
+                    // The foreign key keeps no spelling of its columns, so the table's is used.
+                    return Err(refuse(
+                        &column_stored_name,
+                        DropColumnRefusal::InForeignKey {
+                            table: btree.name.as_str(),
+                        },
+                    ));
+                }
+            }
+
+            // The generated columns that use the dropped column, as dependency messages name
+            // them ("column b of table t depends on column a of table t").
+            let mut generated_users = Vec::new();
+            for idx in &btree.columns_affected_by_update([dropped_index])? {
+                if idx != dropped_index && btree.columns()[idx].is_generated() {
+                    generated_users.push(idx);
+                }
+            }
+            let relation = resolver.with_schema(database_id, |schema| {
+                connection.dialect().relation_name_in_messages(
+                    connection,
+                    schema,
+                    namespace.id,
+                    &normalize_ident(table_name),
+                )
+            });
+            let dropped = format!("column {column_stored_name} of table {relation}");
+            let dependents = {
+                let dependents = generated_users
+                    .iter()
+                    .map(|&idx| {
+                        let name = btree.columns()[idx].name.as_deref().unwrap_or_default();
+                        format!("column {name} of table {relation} depends on {dropped}")
+                    })
+                    .collect::<Vec<_>>();
+                dependents
+            };
+
+            // Must have at least one non-generated column after the drop, which SQLite checks
+            // before the generated columns that use the dropped one.
+            let remaining_non_generated = btree
+                .columns()
+                .iter()
+                .enumerate()
+                .filter(|(idx, col)| *idx != dropped_index && !col.is_generated())
+                .count();
+            if remaining_non_generated == 0 {
+                return Err(refuse(
+                    &column_stored_name,
+                    DropColumnRefusal::LastNonGeneratedColumn {
+                        table: btree.name.as_str(),
+                        dropped: &dropped,
+                        dependents: &dependents,
+                    },
+                ));
+            }
+            if !dependents.is_empty() {
+                // A generated column's expression keeps no spelling of the columns it uses, so
+                // the table's is used.
+                return Err(refuse(
+                    &column_stored_name,
+                    DropColumnRefusal::InGeneratedColumn {
+                        table: btree.name.as_str(),
+                        dropped: &dropped,
+                        dependents: &dependents,
+                    },
+                ));
+            }
+
+            // SQLite checks the indexes after the table's own statement.
             for index in table_indexes.iter() {
                 // Referenced in regular index
                 let maybe_indexed_col = index
                     .columns
                     .iter()
-                    .enumerate()
-                    .find(|(_, col)| col.pos_in_table == dropped_index);
-                if let Some((pos_in_index, indexed_col)) = maybe_indexed_col {
-                    return Err(refuse(DropColumnRefusal::Indexed {
-                        index: index.name.as_str(),
-                        position_in_index: pos_in_index,
-                        position_in_table: indexed_col.pos_in_table,
-                    }));
+                    .find(|col| col.pos_in_table == dropped_index);
+                if maybe_indexed_col.is_some() {
+                    // The index keeps no spelling of its columns, so the table's is used.
+                    return Err(refuse(
+                        &column_stored_name,
+                        DropColumnRefusal::InIndex {
+                            index: index.name.as_str(),
+                        },
+                    ));
                 }
                 // Referenced in expression index
                 for idx_col in &index.columns {
                     if let Some(expr) = &idx_col.expr {
-                        if check_expr_references_column(expr, &col_normalized) {
-                            return Err(refuse(DropColumnRefusal::InIndexExpression {
-                                index: index.name.as_str(),
-                            }));
+                        if let Some(written) = column_reference_spelling(expr, &col_normalized) {
+                            return Err(refuse(
+                                &written,
+                                DropColumnRefusal::InIndex {
+                                    index: index.name.as_str(),
+                                },
+                            ));
                         }
                     }
                 }
@@ -849,95 +955,19 @@ pub fn translate_alter_table(
                         },
                     )?;
                     if column_referenced {
-                        return Err(refuse(DropColumnRefusal::InPartialIndex));
+                        let written = index
+                            .where_clause
+                            .as_deref()
+                            .and_then(|expr| column_reference_spelling(expr, &col_normalized))
+                            .unwrap_or_else(|| column_stored_name.clone());
+                        return Err(refuse(
+                            &written,
+                            DropColumnRefusal::InIndex {
+                                index: index.name.as_str(),
+                            },
+                        ));
                     }
                 }
-            }
-
-            // Handle CHECK constraints:
-            // - Column-level CHECK constraints for the dropped column are silently removed
-            // - Table-level CHECK constraints referencing the dropped column cause an error
-            for check in &btree.check_constraints {
-                if check.column.is_some() {
-                    // Column-level constraint: will be removed below
-                    continue;
-                }
-                // Table-level constraint: check if it references the dropped column
-                if check_expr_references_column(&check.expr, &col_normalized) {
-                    return Err(refuse(DropColumnRefusal::InTableCheck {
-                        table: btree.name.as_str(),
-                    }));
-                }
-            }
-            // Remove column-level CHECK constraints for the dropped column
-            btree.check_constraints.retain(|c| {
-                c.column
-                    .as_ref()
-                    .is_none_or(|col| normalize_ident(col) != normalize_ident(column_name))
-            });
-
-            // Check if column is used in a foreign key constraint (child side).
-            // SQLite refuses a column that a table-level FOREIGN KEY names; the engine also
-            // refuses a column with its own REFERENCES, which SQLite drops with the column.
-            for fk in &btree.foreign_keys {
-                if fk.child_columns.contains(&col_normalized) {
-                    return Err(refuse(DropColumnRefusal::InForeignKey {
-                        table: btree.name.as_str(),
-                    }));
-                }
-            }
-
-            // The generated columns that use the dropped column, as dependency messages name
-            // them ("column b of table t depends on column a of table t").
-            let mut generated_users = Vec::new();
-            for idx in &btree.columns_affected_by_update([dropped_index])? {
-                if idx != dropped_index && btree.columns()[idx].is_generated() {
-                    generated_users.push(idx);
-                }
-            }
-            let (dropped, dependents) = if generated_users.is_empty() {
-                (String::new(), Vec::new())
-            } else {
-                let relation = resolver.with_schema(database_id, |schema| {
-                    connection.dialect().relation_name_in_messages(
-                        connection,
-                        schema,
-                        namespace.id,
-                        &normalize_ident(table_name),
-                    )
-                });
-                let dropped = format!("column {column_stored_name} of table {relation}");
-                let dependents = generated_users
-                    .iter()
-                    .map(|&idx| {
-                        let name = btree.columns()[idx].name.as_deref().unwrap_or_default();
-                        format!("column {name} of table {relation} depends on {dropped}")
-                    })
-                    .collect();
-                (dropped, dependents)
-            };
-
-            // Must have at least one non-generated column after the drop, which SQLite checks
-            // before the generated columns that use the dropped one.
-            let remaining_non_generated = btree
-                .columns()
-                .iter()
-                .enumerate()
-                .filter(|(idx, col)| *idx != dropped_index && !col.is_generated())
-                .count();
-            if remaining_non_generated == 0 {
-                return Err(refuse(DropColumnRefusal::LastNonGeneratedColumn {
-                    table: btree.name.as_str(),
-                    dropped: &dropped,
-                    dependents: &dependents,
-                }));
-            }
-            if !dependents.is_empty() {
-                return Err(refuse(DropColumnRefusal::InGeneratedColumn {
-                    table: btree.name.as_str(),
-                    dropped: &dropped,
-                    dependents: &dependents,
-                }));
             }
 
             // References in VIEWs are checked in the VDBE layer op_drop_column instruction.
@@ -1036,20 +1066,7 @@ pub fn translate_alter_table(
                     column: &col_normalized,
                 },
             )? {
-                return Err(LimboError::dependent_objects(
-                    format!(
-                        "column {column_stored_name} of table {}",
-                        resolver.with_schema(database_id, |schema| {
-                            connection.dialect().relation_name_in_messages(
-                                connection,
-                                schema,
-                                namespace.id,
-                                &table_name_norm,
-                            )
-                        })
-                    ),
-                    vec![usage],
-                ));
+                return Err(LimboError::dependent_objects(dropped.clone(), vec![usage]));
             }
             let cmd_context = CmdContext::new(connection, resolver, database_id);
             resolver.catalog.dialect.catalog().emit(

@@ -430,6 +430,18 @@ fn drop_column_that_a_generated_column_uses_names_it() {
         ]
     );
 
+    // PostgreSQL drops an index with its column, so a generated column that uses an
+    // indexed column decides the error.
+    conn.execute("CREATE TABLE gi (a int, c int, b int GENERATED ALWAYS AS (a + 1) STORED)")
+        .unwrap();
+    conn.execute("CREATE INDEX gia ON gi (a)").unwrap();
+    let error = conn.execute("ALTER TABLE gi DROP COLUMN a").unwrap_err();
+    assert_eq!(error.sqlstate, "2BP01");
+    assert_eq!(
+        error.detail.as_deref(),
+        Some("column b of table gi depends on column a of table gi")
+    );
+
     // The last column that is not generated: PostgreSQL still names the dependents.
     conn.execute("CREATE TABLE g (a int, b int GENERATED ALWAYS AS (a * 2) STORED)")
         .unwrap();

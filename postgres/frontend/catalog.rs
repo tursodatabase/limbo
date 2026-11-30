@@ -564,9 +564,7 @@ impl Dialect for PostgresDialect {
             DropColumnRefusal::Unique | DropColumnRefusal::InTableUnique { .. } => {
                 "dropping a column with a UNIQUE constraint"
             }
-            DropColumnRefusal::Indexed { .. }
-            | DropColumnRefusal::InIndexExpression { .. }
-            | DropColumnRefusal::InPartialIndex => "dropping a column that an index uses",
+            DropColumnRefusal::InIndex { .. } => "dropping a column that an index uses",
             DropColumnRefusal::InTableCheck { .. } => {
                 "dropping a column that a CHECK constraint uses"
             }

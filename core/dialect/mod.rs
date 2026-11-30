@@ -707,18 +707,8 @@ pub trait Dialect: Send + Sync + 'static {
             DropColumnRefusal::InTableUnique { table, column } => {
                 format!("error in table {table} after drop column: no such column: {column}")
             }
-            DropColumnRefusal::Indexed {
-                index,
-                position_in_index,
-                position_in_table,
-            } => format!(
-                "cannot drop column \"{column}\": it is referenced in the index {index}; position in index is {position_in_index}, position in table is {position_in_table}"
-            ),
-            DropColumnRefusal::InIndexExpression { index } => {
+            DropColumnRefusal::InIndex { index } => {
                 format!("error in index {index} after drop column: no such column: {column}")
-            }
-            DropColumnRefusal::InPartialIndex => {
-                format!("cannot drop column \"{column}\": indexed")
             }
             DropColumnRefusal::InTableCheck { table } => {
                 format!("error in table {table} after drop column: no such column: {column}")
@@ -864,16 +854,6 @@ pub enum DropColumnRefusal<'a> {
     /// and names the table as it was created and the column as the
     /// constraint spells it.
     InTableUnique { table: &'a str, column: &'a str },
-    /// The column is a column of an index.
-    Indexed {
-        index: &'a str,
-        position_in_index: usize,
-        position_in_table: usize,
-    },
-    /// The column is used in an index's expression.
-    InIndexExpression { index: &'a str },
-    /// The column is used in a partial index's WHERE clause.
-    InPartialIndex,
     /// The column is used in a table-level CHECK constraint.
     InTableCheck { table: &'a str },
     /// The column is a child column of a FOREIGN KEY constraint.
@@ -893,6 +873,9 @@ pub enum DropColumnRefusal<'a> {
         dropped: &'a str,
         dependents: &'a [String],
     },
+    /// An index uses the column: as one of its columns, in an expression or in its
+    /// WHERE clause. SQLite finds it after the table's own statement.
+    InIndex { index: &'a str },
 }
 
 /// What a dialect decided for an operator.

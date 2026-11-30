@@ -2165,26 +2165,26 @@ fn reject_cross_db_qualified_name(
 /// Returns true if the expression tree references a column whose normalized
 /// name equals `col_name_normalized`.
 pub fn check_expr_references_column(expr: &ast::Expr, col_name_normalized: &str) -> bool {
-    let mut found = false;
+    column_reference_spelling(expr, col_name_normalized).is_some()
+}
+
+/// The first reference in `expr` to the column `col_name_normalized`, spelled as
+/// `expr` writes it, or `None` when `expr` does not name the column.
+pub fn column_reference_spelling(expr: &ast::Expr, col_name_normalized: &str) -> Option<String> {
+    let mut found = None;
     // The closure is infallible, so walk_expr cannot fail.
     let _ = walk_expr(expr, &mut |e| {
-        if found {
+        if found.is_some() {
             return Ok(WalkControl::SkipChildren);
         }
-        match e {
-            ast::Expr::Id(name) | ast::Expr::Name(name) => {
-                if name.as_str().eq_ignore_ascii_case(col_name_normalized) {
-                    found = true;
-                    return Ok(WalkControl::SkipChildren);
-                }
-            }
-            ast::Expr::Qualified(_, col) | ast::Expr::DoublyQualified(_, _, col) => {
-                if col.as_str().eq_ignore_ascii_case(col_name_normalized) {
-                    found = true;
-                    return Ok(WalkControl::SkipChildren);
-                }
-            }
-            _ => {}
+        let name = match e {
+            ast::Expr::Id(name) | ast::Expr::Name(name) => name,
+            ast::Expr::Qualified(_, col) | ast::Expr::DoublyQualified(_, _, col) => col,
+            _ => return Ok(WalkControl::Continue),
+        };
+        if name.as_str().eq_ignore_ascii_case(col_name_normalized) {
+            found = Some(name.as_str().to_string());
+            return Ok(WalkControl::SkipChildren);
         }
         Ok(WalkControl::Continue)
     });
