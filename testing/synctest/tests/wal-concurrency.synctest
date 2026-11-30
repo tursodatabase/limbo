@@ -1,0 +1,103 @@
+# Pulls and pushes while other connections of the same client have transactions open
+# (WAL mode). A step runs only after the step before it ends, so these tests check the
+# state between operations, not interleavings inside one operation.
+
+test read-transaction-keeps-its-snapshot-across-pull {
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    server exec INSERT INTO t VALUES (1, 'old');
+    a init
+    a.reader exec BEGIN;
+    a.reader exec SELECT * FROM t;
+    expect {
+        1|old
+    }
+    server exec INSERT INTO t VALUES (2, 'new');
+    a pull
+    a.reader exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|old
+    }
+    a.reader exec COMMIT;
+    a.reader exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|old
+        2|new
+    }
+}
+
+test pull-fails-while-a-write-transaction-is-open {
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    a init
+    a.writer exec BEGIN IMMEDIATE;
+    a.writer exec INSERT INTO t VALUES (1, 'local');
+    server exec INSERT INTO t VALUES (2, 'remote');
+    a pull
+    expect error {
+        busy|locked
+    }
+    a.writer exec COMMIT;
+    a pull
+    a exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|local
+        2|remote
+    }
+    a push
+    server exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|local
+        2|remote
+    }
+}
+
+test rolled-back-transaction-is-not-pushed {
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    a init
+    a.writer exec BEGIN;
+    a.writer exec INSERT INTO t VALUES (1, 'rolled back');
+    a.writer exec ROLLBACK;
+    a exec INSERT INTO t VALUES (2, 'committed');
+    a push
+    server exec SELECT * FROM t;
+    expect {
+        2|committed
+    }
+}
+
+test multi-statement-transaction-is-pushed-whole {
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    a init
+    b init
+    a exec BEGIN;
+    a exec INSERT INTO t VALUES (1, 'one');
+    a exec INSERT INTO t VALUES (2, 'two');
+    a exec UPDATE t SET y = 'ONE' WHERE x = 1;
+    a exec COMMIT;
+    a push
+    b pull
+    b exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|ONE
+        2|two
+    }
+}
+
+test conflicting-updates-last-push-wins {
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    server exec INSERT INTO t VALUES (1, 'base');
+    a init
+    b init
+    a exec UPDATE t SET y = 'a' WHERE x = 1;
+    b exec UPDATE t SET y = 'b' WHERE x = 1;
+    a push
+    b push
+    a pull
+    a exec SELECT * FROM t;
+    expect {
+        1|b
+    }
+    server exec SELECT * FROM t;
+    expect {
+        1|b
+    }
+}

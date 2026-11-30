@@ -64,7 +64,8 @@ members = [
     "testing/query-result-oracle",
     "testing/sqltest",
     "testing/sqltest-sqlite",
-    "testing/sqltest-pg"
+    "testing/sqltest-pg",
+    "testing/synctest"
 ]
 
 default-members = [
@@ -112,7 +113,8 @@ default-members = [
     "testing/query-result-oracle",
     "testing/sqltest",
     "testing/sqltest-sqlite",
-    "testing/sqltest-pg"
+    "testing/sqltest-pg",
+    "testing/synctest"
 ]
 
 [workspace.package]

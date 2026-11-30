@@ -1,0 +1,121 @@
+# Basic push and pull between clients and the sync server (WAL mode).
+
+test pull-bootstraps-server-data {
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    server exec INSERT INTO t VALUES (1, 'server');
+    a init
+    a exec SELECT * FROM t;
+    expect {
+        1|server
+    }
+}
+
+test push-then-pull-on-other-client {
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    a init
+    b init
+    a exec INSERT INTO t VALUES (1, 'a');
+    a push
+    server exec SELECT * FROM t;
+    expect {
+        1|a
+    }
+    b exec SELECT * FROM t;
+    expect {
+    }
+    b pull
+    expect {
+        true
+    }
+    b exec SELECT * FROM t;
+    expect {
+        1|a
+    }
+}
+
+test pull-without-changes-returns-false {
+    server exec CREATE TABLE t(x);
+    a init
+    a pull
+    expect {
+        false
+    }
+}
+
+test local-changes-survive-pull {
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    a init
+    a exec INSERT INTO t VALUES (1, 'local');
+    server exec INSERT INTO t VALUES (2, 'remote');
+    a pull
+    a exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|local
+        2|remote
+    }
+    a push
+    server exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|local
+        2|remote
+    }
+}
+
+test sync-pushes-and-pulls {
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    a init
+    b init
+    a exec INSERT INTO t VALUES (1, 'a');
+    b exec INSERT INTO t VALUES (2, 'b');
+    a sync
+    b sync
+    a sync
+    a exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|a
+        2|b
+    }
+    b exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|a
+        2|b
+    }
+}
+
+test remote-schema-change-reaches-client {
+    server exec CREATE TABLE t(x);
+    a init
+    server exec CREATE TABLE u(y);
+    server exec INSERT INTO u VALUES (42);
+    a pull
+    a exec SELECT y FROM u;
+    expect {
+        42
+    }
+}
+
+test changes-persist-after-reopen {
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    a init
+    a exec INSERT INTO t VALUES (1, 'kept');
+    a checkpoint
+    a reopen
+    a exec SELECT * FROM t;
+    expect {
+        1|kept
+    }
+    a push
+    server exec SELECT * FROM t;
+    expect {
+        1|kept
+    }
+}
+
+test syntax-error-is-reported {
+    server exec CREATE TABLE t(x);
+    a init
+    a exec SELEC 1;
+    expect error {
+        syntax|near
+    }
+}
