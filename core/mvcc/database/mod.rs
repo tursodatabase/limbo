@@ -10492,9 +10492,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                             // staged to pager page-1 during checkpoint.
                             self.global_header.write().replace(header);
                         }
-                        StreamingResult::Eof => {
-                            unreachable!("next_frame does not return EOF records");
-                        }
                     }
                 }
             }
