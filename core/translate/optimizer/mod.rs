@@ -1334,7 +1334,7 @@ fn has_unique_index_with_columns(
             .any(|index| {
                 index.unique
                     && index.where_clause.is_none()
-                    && only_index.map_or(true, |name| index.name.eq_ignore_ascii_case(name))
+                    && only_index.is_none_or(|name| index.name.eq_ignore_ascii_case(name))
                     && index.columns.iter().all(&column_ok)
             })
     })
