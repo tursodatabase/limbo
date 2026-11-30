@@ -98,18 +98,28 @@ static STORED_VECTOR_DEF: OrderingDef = OrderingDef {
 };
 
 impl TypeOrdering {
-    pub const NUMERIC: Self = Self(&NUMERIC_DEF);
+    pub const fn numeric() -> Self {
+        Self(&NUMERIC_DEF)
+    }
     /// Arrays whose elements are not texts, such as `integer[]`. An array in
     /// text form is read with numbers for its elements.
-    pub const ARRAY: Self = Self(&ARRAY_DEF);
+    pub const fn array() -> Self {
+        Self(&ARRAY_DEF)
+    }
     /// Arrays whose elements are texts, such as `text[]`. An array in text
     /// form is read with texts for its elements, so `{1}` and `{1.0}` differ.
-    pub const TEXT_ARRAY: Self = Self(&TEXT_ARRAY_DEF);
+    pub const fn text_array() -> Self {
+        Self(&TEXT_ARRAY_DEF)
+    }
     /// Arrays whose type reads text itself, such as `int2vector`.
-    pub const STORED_ARRAY: Self = Self(&STORED_ARRAY_DEF);
-    /// Like [Self::STORED_ARRAY], but a shorter array is less than a longer one,
+    pub const fn stored_array() -> Self {
+        Self(&STORED_ARRAY_DEF)
+    }
+    /// Like [Self::stored_array], but a shorter array is less than a longer one,
     /// as for `oidvector`.
-    pub const STORED_VECTOR: Self = Self(&STORED_VECTOR_DEF);
+    pub const fn stored_vector() -> Self {
+        Self(&STORED_VECTOR_DEF)
+    }
 
     pub const fn new(def: &'static OrderingDef) -> Self {
         Self(def)
@@ -349,7 +359,7 @@ mod tests {
     #[test]
     fn array_order_compares_elements_then_length() {
         assert_order(
-            TypeOrdering::ARRAY,
+            TypeOrdering::array(),
             &[
                 &[Value::Null],
                 &[Value::from_text("{}")],
@@ -379,7 +389,7 @@ mod tests {
     #[test]
     fn array_order_compares_the_lower_bound_after_the_elements() {
         assert_order(
-            TypeOrdering::ARRAY,
+            TypeOrdering::array(),
             &[
                 &[array_with_bound(0, &[1, 2])],
                 &[array_with_bound(1, &[1, 2]), Value::from_text("{1, 2}")],
@@ -392,7 +402,7 @@ mod tests {
     #[test]
     fn stored_array_order_does_not_read_text() {
         assert_order(
-            TypeOrdering::STORED_ARRAY,
+            TypeOrdering::stored_array(),
             &[
                 &[Value::Null],
                 &[array_with_bound(0, &[-1])],
@@ -402,13 +412,13 @@ mod tests {
                 &[Value::from_text("1 2")],
             ],
         );
-        assert!(!TypeOrdering::STORED_ARRAY.reads_text_operands());
+        assert!(!TypeOrdering::stored_array().reads_text_operands());
     }
 
     #[test]
     fn stored_vector_order_compares_the_length_first() {
         assert_order(
-            TypeOrdering::STORED_VECTOR,
+            TypeOrdering::stored_vector(),
             &[
                 &[Value::Null],
                 &[array_with_bound(0, &[300])],
@@ -418,13 +428,13 @@ mod tests {
                 &[Value::from_text("1 2")],
             ],
         );
-        assert!(!TypeOrdering::STORED_VECTOR.reads_text_operands());
+        assert!(!TypeOrdering::stored_vector().reads_text_operands());
     }
 
     #[test]
     fn numeric_order_is_the_numeric_types_order() {
         assert_order(
-            TypeOrdering::NUMERIC,
+            TypeOrdering::numeric(),
             &[
                 &[Value::Null],
                 &[int(-1)],
@@ -458,7 +468,7 @@ mod tests {
     fn an_order_made_from_a_definition_compares_and_hashes_with_it() {
         let ordering = TypeOrdering::new(&BY_SIZE);
         assert_eq!(ordering.name(), "by_size");
-        assert_ne!(ordering, TypeOrdering::NUMERIC);
+        assert_ne!(ordering, TypeOrdering::numeric());
         assert_eq!(ordering, TypeOrdering::new(&BY_SIZE));
         assert_order(
             ordering,
