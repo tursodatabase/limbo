@@ -3860,6 +3860,30 @@ fn apply_table_access_plan(
         }
     }
 
+    // A hash build whose input is not materialized reads every row of the build
+    // table's b-tree with its own cursor, so the access method chosen for the
+    // build table never runs. Replace it with a table scan. Otherwise the cursor
+    // of that access method is opened but never positioned, and an expression
+    // that an index of the access method stores is read from it as NULL.
+    let scanned_build_tables: Vec<usize> = table_references
+        .joined_tables()
+        .iter()
+        .filter_map(|table| match &table.op {
+            Operation::HashJoin(hash_join_op) if !hash_join_op.materialize_build_input => {
+                Some(hash_join_op.build_table_idx)
+            }
+            _ => None,
+        })
+        .collect();
+    for build_table_idx in scanned_build_tables {
+        let build_table = &mut table_references.joined_tables_mut()[build_table_idx];
+        turso_assert!(
+            !matches!(build_table.op, Operation::HashJoin(_)),
+            "a hash join probe table cannot be a build table whose input is not materialized"
+        );
+        build_table.op = Operation::default_scan_for(&build_table.table);
+    }
+
     Ok(best_join_order)
 }
 
