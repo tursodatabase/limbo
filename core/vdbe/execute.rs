@@ -17345,7 +17345,9 @@ pub fn op_rename_table(
             // An automatic index is named after the table's mangled name, the
             // name its schema row has.
             let mangled_from = crate::namespace::mangle_name(*namespace, &normalized_from);
-            let mangled_to = crate::namespace::mangle_name(*namespace, &normalized_to);
+            // The name of an automatic index has the new table name as the
+            // statement wrote it.
+            let mangled_to = crate::namespace::mangle_name(*namespace, to.as_str());
             indexes.iter_mut().for_each(|index| {
                 let index = Arc::make_mut(index);
                 normalized_to.clone_into(&mut index.table_name);

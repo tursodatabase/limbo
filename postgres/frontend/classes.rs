@@ -595,7 +595,7 @@ impl RelationSchemas {
                     .filter(move |index| !is_stored_catalog_table(ns, &index.table_name))
                     .map(move |index| {
                         (
-                            (ns, index.name.as_str().to_string()),
+                            (ns, index.name.to_ascii_lowercase()),
                             (index.table_name.clone(), index.columns.len()),
                         )
                     })

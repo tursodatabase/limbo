@@ -1778,7 +1778,9 @@ impl Schema {
                     }
                     relations.push((
                         *namespace,
-                        index.name.as_str().to_string(),
+                        // The name that code looks the index up by, as for
+                        // the other relations.
+                        index.name.to_ascii_lowercase(),
                         RelationKind::Index,
                     ));
                 }
@@ -2710,7 +2712,7 @@ impl Schema {
         !objects
             .indexes
             .iter()
-            .any(|idx| idx.1.iter().any(|i| i.name.as_str() == name))
+            .any(|idx| idx.1.iter().any(|i| i.name.eq_ignore_ascii_case(name)))
     }
 
     pub fn add_materialized_view(
@@ -3403,7 +3405,7 @@ impl Schema {
             .indexes
             .get(&name)?
             .iter()
-            .find(|index| index.name.as_str() == index_name)
+            .find(|index| index.name.eq_ignore_ascii_case(index_name))
     }
 
     pub fn remove_indices_for_table(&mut self, namespace: NamespaceId, table_name: &str) {
@@ -9101,9 +9103,9 @@ pub fn sqlite_schema_table() -> Result<BTreeTable> {
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct Index {
-    /// The name of the index. It is not yet the name as written in each
-    /// case: the code that makes an index from a statement puts the name in
-    /// lowercase.
+    /// The name of the index, as the CREATE INDEX statement wrote it. An
+    /// automatic index has the name that SQLite gives it, which has the
+    /// table name as the CREATE TABLE statement wrote it.
     pub name: Ident,
     pub table_name: String,
     pub root_page: i64,
@@ -9235,6 +9237,19 @@ impl IndexColumn {
     }
 }
 
+/// The name that SQLite gives automatic index `name` of `table`: the name
+/// with the table name as the CREATE TABLE statement wrote it. A row of
+/// sqlite_schema that an older Turso version wrote has the name with the
+/// table name in lowercase.
+fn written_automatic_index_name(name: &str, table: &BTreeTable) -> String {
+    crate::util::renamed_automatic_index_name(
+        name,
+        &table.name.to_ascii_lowercase(),
+        table.name.as_str(),
+    )
+    .unwrap_or_else(|| name.to_string())
+}
+
 impl Index {
     pub fn from_sql(
         dialect: &dyn crate::dialect::Dialect,
@@ -9271,13 +9286,13 @@ impl Index {
                     };
                     let configuration = IndexMethodConfiguration {
                         table_name: table.name.to_ascii_lowercase(),
-                        index_name: index_name.clone(),
+                        index_name,
                         columns: index_columns.try_clone()?,
                         parameters,
                     };
                     let descriptor = module.attach(dialect, &configuration)?;
                     Ok(Index {
-                        name: Ident::new(index_name),
+                        name: Ident::new(idx_name.name.as_str().to_string()),
                         table_name: normalize_ident(tbl_name.as_str()),
                         root_page,
                         columns: index_columns,
@@ -9291,7 +9306,7 @@ impl Index {
                     })
                 } else {
                     Ok(Index {
-                        name: Ident::new(index_name),
+                        name: Ident::new(idx_name.name.as_str().to_string()),
                         table_name: normalize_ident(tbl_name.as_str()),
                         root_page,
                         columns: index_columns,
@@ -9368,7 +9383,7 @@ impl Index {
         assert!(primary_keys.len() == column_count);
 
         Ok(Index {
-            name: Ident::new(normalize_ident(index_name.as_str())),
+            name: Ident::new(written_automatic_index_name(index_name.as_str(), table)),
             table_name: table.name.to_ascii_lowercase(),
             root_page,
             columns: primary_keys,
@@ -9422,7 +9437,7 @@ impl Index {
         }
 
         Ok(Index {
-            name: Ident::new(normalize_ident(index_name.as_str())),
+            name: Ident::new(written_automatic_index_name(index_name.as_str(), table)),
             table_name: table.name.to_ascii_lowercase(),
             root_page,
             columns: unique_cols,

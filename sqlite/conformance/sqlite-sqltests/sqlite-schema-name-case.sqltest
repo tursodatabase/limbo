@@ -194,3 +194,73 @@ expect {
     MIXEDCASE|500
     MixedCase|1
 }
+
+# PRAGMA index_list gives the name of an index as the CREATE statement wrote
+# it, so that a lookup of the name in sqlite_schema finds the row. An
+# automatic index has the table name as CREATE TABLE wrote it.
+test pragma-index-list-keeps-name-case {
+    CREATE TABLE "MixedCase" (a PRIMARY KEY, b UNIQUE, c);
+    CREATE INDEX "MyIdx" ON mixedcase (c);
+    SELECT il.name, m.name FROM pragma_index_list('mixedcase') il
+        LEFT JOIN sqlite_schema m ON m.name = il.name ORDER BY il.name;
+}
+expect {
+    MyIdx|MyIdx
+    sqlite_autoindex_MixedCase_1|sqlite_autoindex_MixedCase_1
+    sqlite_autoindex_MixedCase_2|sqlite_autoindex_MixedCase_2
+}
+
+# Regression test for https://github.com/tursodatabase/turso/issues/10553
+test pragma-index-list-keeps-table-name-case-in-automatic-index {
+    CREATE TABLE MyR (x TEXT PRIMARY KEY);
+    PRAGMA index_list(MyR);
+}
+expect {
+    0|sqlite_autoindex_MyR_1|1|pk|0
+}
+
+test pragma-index-list-keeps-name-case-after-rename-and-rollback {
+    CREATE TABLE "MixedCase" (a UNIQUE, b);
+    CREATE INDEX "MyIdx" ON mixedcase (b);
+    BEGIN;
+    ALTER TABLE mixedcase RENAME TO "Other";
+    ROLLBACK;
+    SELECT name FROM pragma_index_list('mixedcase') ORDER BY name;
+    ALTER TABLE mixedcase RENAME TO "NewName";
+    ALTER TABLE newname ADD COLUMN c;
+    SELECT name FROM pragma_index_list('newname') ORDER BY name;
+    DROP INDEX myidx;
+    CREATE INDEX myidx ON newname (b);
+    SELECT name FROM pragma_index_list('newname') ORDER BY name;
+}
+expect {
+    MyIdx
+    sqlite_autoindex_MixedCase_1
+    MyIdx
+    sqlite_autoindex_NewName_1
+    myidx
+    sqlite_autoindex_NewName_1
+}
+
+# A statement finds an index by its name in any case.
+test index-is-found-by-name-in-any-case {
+    CREATE TABLE t (a, b);
+    CREATE INDEX "MyIdx" ON t (a);
+    CREATE INDEX myidx ON t (b);
+}
+expect error {
+    index myidx already exists
+}
+
+test drop-index-finds-name-in-any-case {
+    CREATE TABLE t (a, b);
+    CREATE INDEX "MyIdx" ON t (a);
+    INSERT INTO t VALUES (1, 2);
+    SELECT a FROM t INDEXED BY MYIDX WHERE a = 1;
+    DROP INDEX MYIDX;
+    SELECT count(*) FROM sqlite_schema WHERE type = 'index';
+}
+expect {
+    1
+    0
+}
