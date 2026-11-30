@@ -2186,7 +2186,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
         };
         let mut index = next_index;
         let mut processed = 0;
-        let drop_current_if_in_btree = true;
         let total = self.write_set.len() + self.unwritten_table_rows.len();
         while index < total {
             let current = index;
@@ -2216,13 +2215,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                         snapshot_ts,
                     );
                 }
-                let dropped = self.mvstore.gc_chain_now(
-                    &mut versions,
-                    lwm,
-                    ckpt_max,
-                    min_reader_mark,
-                    drop_current_if_in_btree,
-                );
+                let dropped =
+                    self.mvstore
+                        .gc_chain_now(&mut versions, lwm, ckpt_max, min_reader_mark);
                 self.mvstore.dec_live_version_count_approx(dropped);
             } else {
                 // The MVCC metadata table row (persistent_tx_ts_max) is staged
@@ -2262,7 +2257,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
         };
         let mut index = next_index;
         let mut processed = 0;
-        let drop_current_if_in_btree = true;
         let total = self.index_write_set.len() + self.unwritten_index_rows.len();
         while index < total {
             let current = index;
@@ -2300,13 +2294,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                         snapshot_ts,
                     );
                 }
-                let dropped = self.mvstore.gc_chain_now(
-                    &mut versions,
-                    lwm,
-                    ckpt_max,
-                    min_reader_mark,
-                    drop_current_if_in_btree,
-                );
+                let dropped =
+                    self.mvstore
+                        .gc_chain_now(&mut versions, lwm, ckpt_max, min_reader_mark);
                 self.mvstore.dec_live_version_count_approx(dropped);
             }
             processed += 1;
@@ -3468,7 +3458,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                 if self.lock_states.blocking_checkpoint_lock_held {
                     // Truncate: under the blocking lock, drop last SkipMap copies and empty slots.
                     // That lock waits out open MVCC txs, so no old reader can see a later rewrite.
-                    self.mvstore.drop_unused_row_versions_and_slots();
+                    self.mvstore
+                        .drop_unused_row_versions_unlink_empty_at(WalPos::STAGED);
                 } else {
                     // Passive: drop superseded history and empty slots. Rule 3 also
                     // drops last currents when idle (`lwm == MAX`); with open

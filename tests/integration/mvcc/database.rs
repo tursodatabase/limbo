@@ -8866,20 +8866,7 @@ fn test_mvcc_encrypted_restart_without_key_fails_before_recovery() {
 
 #[cfg(feature = "conn_raw_api")]
 fn collect_mvcc_portable_change_bytes(conn: &Arc<Connection>) -> Vec<u8> {
-    let mv_store = conn
-        .mv_store()
-        .as_ref()
-        .expect("test database must be in MVCC mode")
-        .clone();
-    let io = conn.get_pager().io.clone();
-    let mut reader = StreamingLogicalLogReader::new(mv_store.get_logical_log_file(), None);
-    reader.read_header(&io).unwrap();
-
-    let mut portable_changes = Vec::new();
-    while let Some(frame) = io.block(|| reader.next_portable_changes()).unwrap() {
-        portable_changes.extend_from_slice(&frame.payload);
-    }
-    portable_changes
+    read_mvcc_portable_change_bytes(conn, None)
 }
 
 #[cfg(feature = "conn_raw_api")]
@@ -8887,19 +8874,70 @@ fn collect_mvcc_portable_change_bytes_with_encryption(
     conn: &Arc<Connection>,
     encryption_ctx: turso_core::EncryptionContext,
 ) -> Vec<u8> {
+    read_mvcc_portable_change_bytes(conn, Some(&encryption_ctx))
+}
+
+/// Concatenates the portable-change payloads of every complete frame in the
+/// connection's logical log.
+#[cfg(feature = "conn_raw_api")]
+fn read_mvcc_portable_change_bytes(
+    conn: &Arc<Connection>,
+    crypto: Option<&turso_core::EncryptionContext>,
+) -> Vec<u8> {
+    use turso_core::mvcc::persistent_storage::logical_log::frame_codec;
+    use turso_core::{Buffer, Completion};
+    const EXTENSION_TYPE_PORTABLE_CHANGES: u16 = 1;
+    const EXTENSION_RECORD_HEADER_SIZE: usize = 8;
+
     let mv_store = conn
         .mv_store()
         .as_ref()
         .expect("test database must be in MVCC mode")
         .clone();
     let io = conn.get_pager().io.clone();
-    let mut reader =
-        StreamingLogicalLogReader::new(mv_store.get_logical_log_file(), Some(encryption_ctx));
-    reader.read_header(&io).unwrap();
+    let file = mv_store.get_logical_log_file();
+    let size = file.size().unwrap() as usize;
+    if size < LOG_HDR_SIZE {
+        return Vec::new();
+    }
+    let buffer = Arc::new(Buffer::new_temporary(size));
+    let completion = Completion::new_read(buffer.clone(), |_| None);
+    io.wait_for_completion(file.pread(0, completion).unwrap())
+        .unwrap();
+    let log = &buffer.as_slice()[..size];
 
+    let header = frame_codec::validate_log_header(&log[..LOG_HDR_SIZE]).unwrap();
+    let mut source_crc = header.initial_crc();
+    let mut offset = LOG_HDR_SIZE;
+    let mut plaintext = Vec::new();
     let mut portable_changes = Vec::new();
-    while let Some(frame) = io.block(|| reader.next_portable_changes()).unwrap() {
-        portable_changes.extend_from_slice(&frame.payload);
+    while let Some(layout) = frame_codec::inspect_frame_prefix(&log[offset..], crypto).unwrap() {
+        let end = offset + layout.stored_size();
+        if end > log.len() {
+            break;
+        }
+        let frame = frame_codec::validate_frame_into(
+            &header,
+            offset as u64,
+            &log[offset..end],
+            source_crc,
+            crypto,
+            &mut plaintext,
+        )
+        .unwrap();
+        source_crc = frame.source_crc();
+        let mut records = frame.extension();
+        for _ in 0..layout.extension_records() {
+            let record_type = u16::from_le_bytes([records[0], records[1]]);
+            let len = u32::from_le_bytes(records[4..8].try_into().unwrap()) as usize;
+            let record_end = EXTENSION_RECORD_HEADER_SIZE + len;
+            if record_type == EXTENSION_TYPE_PORTABLE_CHANGES {
+                portable_changes
+                    .extend_from_slice(&records[EXTENSION_RECORD_HEADER_SIZE..record_end]);
+            }
+            records = &records[record_end..];
+        }
+        offset = end;
     }
     portable_changes
 }
