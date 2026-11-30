@@ -39,7 +39,7 @@ snapshot unused-left-join-with-distinct {
 
 @setup schema
 snapshot unused-left-join-with-distinct-and-order-by {
-    SELECT DISTINCT t.c FROM t LEFT JOIN a ON a.w = t.x ORDER BY t.c;
+    SELECT DISTINCT t.c FROM t LEFT JOIN a ON a.w = t.x ORDER BY t.c DESC;
 }
 
 @setup schema

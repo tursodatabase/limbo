@@ -1,6 +1,6 @@
 ---
 source: left-join-removal.sqltest
-expression: SELECT DISTINCT t.c FROM t LEFT JOIN a ON a.w = t.x ORDER BY t.c;
+expression: SELECT DISTINCT t.c FROM t LEFT JOIN a ON a.w = t.x ORDER BY t.c DESC;
 info:
   statement_type: SELECT
   tables:
@@ -19,7 +19,7 @@ QUERY PLAN
 BYTECODE
 addr  opcode                  p1  p2  p3  p4          p5  comment
    0  Init                     0  17   0               0  Start at 17
-   1  SorterOpen               0   1   0  k(1,B)       0  cursor=0
+   1  SorterOpen               0   1   0  k(1,-B)      0  cursor=0
    2  HashClear       1073741824   0   0               0
    3  OpenRead                 1   2   0  k(3,B,B,B)   0  table=t, root=2, iDb=0
    4  Rewind                   1  10   0               0  Rewind table t

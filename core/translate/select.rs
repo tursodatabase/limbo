@@ -421,7 +421,7 @@ fn push_compound_arm(
 /// LIMIT, OFFSET and ORDER BY.
 #[inline(never)]
 fn finish_compound_select_plan(
-    left: Vec<(SelectPlan, ast::CompoundOperator)>,
+    mut left: Vec<(SelectPlan, ast::CompoundOperator)>,
     mut last: Box<SelectPlan>,
     order_by: Vec<ast::SortedColumn>,
     limit: Option<ast::Limit>,
@@ -461,6 +461,19 @@ fn finish_compound_select_plan(
         .chain(std::iter::once(&*last))
         .collect();
     let order_by = resolve_compound_order_by(&order_by, &all_plans, resolver)?;
+
+    let arm_count = left.len() + 1;
+    for arm in 0..arm_count {
+        let first_operator = arm.saturating_sub(1);
+        let removes_duplicates = left[first_operator..]
+            .iter()
+            .any(|(_, operator)| !matches!(operator, ast::CompoundOperator::UnionAll));
+        if arm < left.len() {
+            left[arm].0.compound_removes_duplicates = removes_duplicates;
+        } else {
+            last.compound_removes_duplicates = removes_duplicates;
+        }
+    }
 
     Ok(Plan::CompoundSelect {
         left,
@@ -658,6 +671,7 @@ fn finish_select_plan(
         },
         values: vec![],
         window: None,
+        compound_removes_duplicates: false,
         non_from_clause_subqueries: vec![],
         input_cardinality_hint: None,
         estimated_output_rows: None,
@@ -1244,6 +1258,7 @@ fn prepare_values_plan(
         distinctness: Distinctness::NonDistinct,
         values,
         window: None,
+        compound_removes_duplicates: false,
         non_from_clause_subqueries,
         input_cardinality_hint: None,
         estimated_output_rows: None,

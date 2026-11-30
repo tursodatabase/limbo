@@ -325,3 +325,137 @@ test left-join-kept-with-indexed-by-index-on-implicit-rowid-match {
 expect error {
     integer overflow
 }
+
+@cross-check-integrity
+test left-join-kept-with-distinct-order-by-select-list-on-unique {
+    CREATE TABLE t1 (a INTEGER, d INTEGER);
+    CREATE TABLE t2 (b INTEGER UNIQUE, c INTEGER);
+    INSERT INTO t1 VALUES (1, 5);
+    INSERT INTO t2 VALUES (1, -9223372036854775808);
+    SELECT DISTINCT t1.a FROM t1 LEFT JOIN t2 ON t2.b = t1.a AND abs(t2.c) > 0 ORDER BY t1.a;
+}
+expect error {
+    integer overflow
+}
+
+@cross-check-integrity
+test left-join-removed-with-distinct-order-by-nulls-last {
+    CREATE TABLE t1 (a INTEGER, d INTEGER);
+    CREATE TABLE t2 (b INTEGER, c INTEGER);
+    INSERT INTO t1 VALUES (1, 5);
+    INSERT INTO t2 VALUES (1, -9223372036854775808);
+    SELECT DISTINCT t1.a FROM t1 LEFT JOIN t2 ON t2.b = t1.a AND abs(t2.c) > 0 ORDER BY t1.a NULLS LAST;
+}
+expect {
+    1
+}
+
+@cross-check-integrity
+test left-join-removed-with-distinct-order-by-other-column {
+    CREATE TABLE t1 (a INTEGER, d INTEGER);
+    CREATE TABLE t2 (b INTEGER, c INTEGER);
+    INSERT INTO t1 VALUES (1, 5);
+    INSERT INTO t2 VALUES (1, -9223372036854775808);
+    SELECT DISTINCT t1.a FROM t1 LEFT JOIN t2 ON t2.b = t1.a AND abs(t2.c) > 0 ORDER BY t1.d;
+}
+expect {
+    1
+}
+
+@cross-check-integrity
+test left-join-removed-with-distinct-order-by-extra-term {
+    CREATE TABLE t1 (a INTEGER, d INTEGER);
+    CREATE TABLE t2 (b INTEGER, c INTEGER);
+    INSERT INTO t1 VALUES (1, 5);
+    INSERT INTO t2 VALUES (1, -9223372036854775808);
+    SELECT DISTINCT t1.a FROM t1 LEFT JOIN t2 ON t2.b = t1.a AND abs(t2.c) > 0 ORDER BY t1.a, t1.d;
+}
+expect {
+    1
+}
+
+@cross-check-integrity
+test left-join-kept-in-distinct-right-arm-of-union {
+    CREATE TABLE t1 (a INTEGER, d INTEGER);
+    CREATE TABLE t2 (b INTEGER, c INTEGER);
+    INSERT INTO t1 VALUES (1, 5);
+    INSERT INTO t2 VALUES (1, -9223372036854775808);
+    SELECT 2 UNION SELECT DISTINCT t1.a FROM t1 LEFT JOIN t2 ON t2.b = t1.a AND abs(t2.c) > 0;
+}
+expect error {
+    integer overflow
+}
+
+@cross-check-integrity
+test left-join-kept-in-distinct-arm-before-later-union {
+    CREATE TABLE t1 (a INTEGER, d INTEGER);
+    CREATE TABLE t2 (b INTEGER, c INTEGER);
+    INSERT INTO t1 VALUES (1, 5);
+    INSERT INTO t2 VALUES (1, -9223372036854775808);
+    SELECT DISTINCT t1.a FROM t1 LEFT JOIN t2 ON t2.b = t1.a AND abs(t2.c) > 0 UNION ALL SELECT 2 UNION SELECT 3;
+}
+expect error {
+    integer overflow
+}
+
+@cross-check-integrity
+test left-join-removed-in-distinct-arm-after-last-union {
+    CREATE TABLE t1 (a INTEGER, d INTEGER);
+    CREATE TABLE t2 (b INTEGER, c INTEGER);
+    INSERT INTO t1 VALUES (1, 5);
+    INSERT INTO t2 VALUES (1, -9223372036854775808);
+    SELECT 2 UNION SELECT 3 UNION ALL SELECT DISTINCT t1.a FROM t1 LEFT JOIN t2 ON t2.b = t1.a AND abs(t2.c) > 0;
+}
+expect {
+    2
+    3
+    1
+}
+
+@cross-check-integrity
+test left-join-kept-with-64-order-by-terms {
+    CREATE TABLE t1 (a INTEGER, d INTEGER);
+    CREATE TABLE t2 (b INTEGER UNIQUE, c INTEGER);
+    INSERT INTO t1 VALUES (1, 5);
+    INSERT INTO t2 VALUES (1, -9223372036854775808);
+    SELECT t1.a FROM t1 LEFT JOIN t2 ON t2.b = t1.a AND abs(t2.c) > 0 ORDER BY t1.a + 0, t1.a + 1, t1.a + 2, t1.a + 3, t1.a + 4, t1.a + 5, t1.a + 6, t1.a + 7, t1.a + 8, t1.a + 9, t1.a + 10, t1.a + 11, t1.a + 12, t1.a + 13, t1.a + 14, t1.a + 15, t1.a + 16, t1.a + 17, t1.a + 18, t1.a + 19, t1.a + 20, t1.a + 21, t1.a + 22, t1.a + 23, t1.a + 24, t1.a + 25, t1.a + 26, t1.a + 27, t1.a + 28, t1.a + 29, t1.a + 30, t1.a + 31, t1.a + 32, t1.a + 33, t1.a + 34, t1.a + 35, t1.a + 36, t1.a + 37, t1.a + 38, t1.a + 39, t1.a + 40, t1.a + 41, t1.a + 42, t1.a + 43, t1.a + 44, t1.a + 45, t1.a + 46, t1.a + 47, t1.a + 48, t1.a + 49, t1.a + 50, t1.a + 51, t1.a + 52, t1.a + 53, t1.a + 54, t1.a + 55, t1.a + 56, t1.a + 57, t1.a + 58, t1.a + 59, t1.a + 60, t1.a + 61, t1.a + 62, t1.a + 63;
+}
+expect error {
+    integer overflow
+}
+
+@cross-check-integrity
+test left-join-removed-with-63-order-by-terms {
+    CREATE TABLE t1 (a INTEGER, d INTEGER);
+    CREATE TABLE t2 (b INTEGER UNIQUE, c INTEGER);
+    INSERT INTO t1 VALUES (1, 5);
+    INSERT INTO t2 VALUES (1, -9223372036854775808);
+    SELECT t1.a FROM t1 LEFT JOIN t2 ON t2.b = t1.a AND abs(t2.c) > 0 ORDER BY t1.a + 0, t1.a + 1, t1.a + 2, t1.a + 3, t1.a + 4, t1.a + 5, t1.a + 6, t1.a + 7, t1.a + 8, t1.a + 9, t1.a + 10, t1.a + 11, t1.a + 12, t1.a + 13, t1.a + 14, t1.a + 15, t1.a + 16, t1.a + 17, t1.a + 18, t1.a + 19, t1.a + 20, t1.a + 21, t1.a + 22, t1.a + 23, t1.a + 24, t1.a + 25, t1.a + 26, t1.a + 27, t1.a + 28, t1.a + 29, t1.a + 30, t1.a + 31, t1.a + 32, t1.a + 33, t1.a + 34, t1.a + 35, t1.a + 36, t1.a + 37, t1.a + 38, t1.a + 39, t1.a + 40, t1.a + 41, t1.a + 42, t1.a + 43, t1.a + 44, t1.a + 45, t1.a + 46, t1.a + 47, t1.a + 48, t1.a + 49, t1.a + 50, t1.a + 51, t1.a + 52, t1.a + 53, t1.a + 54, t1.a + 55, t1.a + 56, t1.a + 57, t1.a + 58, t1.a + 59, t1.a + 60, t1.a + 61, t1.a + 62;
+}
+expect {
+    1
+}
+
+@cross-check-integrity
+test left-join-kept-in-distinct-middle-arm-before-union-all {
+    CREATE TABLE t1 (a INTEGER, d INTEGER);
+    CREATE TABLE t2 (b INTEGER, c INTEGER);
+    INSERT INTO t1 VALUES (1, 5);
+    INSERT INTO t2 VALUES (1, -9223372036854775808);
+    SELECT 2 UNION SELECT DISTINCT t1.a FROM t1 LEFT JOIN t2 ON t2.b = t1.a AND abs(t2.c) > 0 UNION ALL SELECT 3;
+}
+expect error {
+    integer overflow
+}
+
+@cross-check-integrity
+test left-join-kept-with-distinct-order-by-nulls-first {
+    CREATE TABLE t1 (a INTEGER, d INTEGER);
+    CREATE TABLE t2 (b INTEGER, c INTEGER);
+    INSERT INTO t1 VALUES (1, 5);
+    INSERT INTO t2 VALUES (1, -9223372036854775808);
+    SELECT DISTINCT t1.a FROM t1 LEFT JOIN t2 ON t2.b = t1.a AND abs(t2.c) > 0 ORDER BY t1.a NULLS FIRST;
+}
+expect error {
+    integer overflow
+}

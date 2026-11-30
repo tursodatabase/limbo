@@ -52,8 +52,8 @@ use crate::{
     },
     types::SeekOp,
     util::{
-        count_fts_column_args, exprs_are_equivalent, simple_bind_expr, try_capture_parameters,
-        try_capture_parameters_column_agnostic,
+        count_fts_column_args, exprs_are_equivalent, exprs_are_equivalent_as_written,
+        simple_bind_expr, try_capture_parameters, try_capture_parameters_column_agnostic,
     },
     vdbe::{
         affinity::Affinity,
@@ -1180,7 +1180,11 @@ fn remove_unused_left_joins(plan: &mut SelectPlan, resolver: &Resolver) -> Resul
     {
         return Ok(());
     }
-    let query_is_distinct = matches!(plan.distinctness, Distinctness::Distinct { .. });
+    let is_distinct = matches!(plan.distinctness, Distinctness::Distinct { .. });
+    if plan.order_by.len() >= 64 || (is_distinct && order_by_is_select_list(plan)) {
+        return Ok(());
+    }
+    let query_is_distinct = is_distinct && !plan.compound_removes_duplicates;
     for index in (1..plan.table_references.joined_tables().len()).rev() {
         let table = &plan.table_references.joined_tables()[index];
         let table_id = table.internal_id;
@@ -1206,6 +1210,19 @@ fn remove_unused_left_joins(plan: &mut SelectPlan, resolver: &Resolver) -> Resul
         }
     }
     Ok(())
+}
+
+fn order_by_is_select_list(plan: &SelectPlan) -> bool {
+    plan.order_by.len() == plan.result_columns.len()
+        && plan
+            .order_by
+            .iter()
+            .zip(&plan.result_columns)
+            .all(|((expr, order, nulls), column)| {
+                *order == SortOrder::Asc
+                    && *nulls != Some(ast::NullsOrder::Last)
+                    && exprs_are_equivalent_as_written(expr, &column.expr)
+            })
 }
 
 fn left_join_table_is_used(plan: &SelectPlan, index: usize) -> Result<bool> {
@@ -2119,6 +2136,7 @@ fn build_update_write_set_plan(
         distinctness: super::plan::Distinctness::NonDistinct,
         values: vec![],
         window: None,
+        compound_removes_duplicates: false,
         input_cardinality_hint: None,
         estimated_output_rows: None,
         estimated_cost: None,

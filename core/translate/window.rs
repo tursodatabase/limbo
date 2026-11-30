@@ -303,6 +303,7 @@ fn split_window_layer(
         distinctness: Distinctness::NonDistinct,
         values: vec![],
         window: None,
+        compound_removes_duplicates: false,
         non_from_clause_subqueries: vec![],
         input_cardinality_hint: None,
         estimated_output_rows: None,

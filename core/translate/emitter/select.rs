@@ -1184,6 +1184,7 @@ fn build_materialized_build_input_plan(
         distinctness: Distinctness::NonDistinct,
         values: vec![],
         window: None,
+        compound_removes_duplicates: false,
         non_from_clause_subqueries,
         input_cardinality_hint: None,
         estimated_output_rows: None,

@@ -1103,6 +1103,7 @@ pub struct SelectPlan {
     pub query_destination: QueryDestination,
     /// whether the query is DISTINCT
     pub distinctness: Distinctness,
+    pub compound_removes_duplicates: bool,
     /// values: https://sqlite.org/syntax/select-core.html
     // The parser gives these expressions boxed. Unboxing them copies each one.
     #[allow(clippy::vec_box)]
