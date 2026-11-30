@@ -1,0 +1,46 @@
+@database :memory:
+
+# LIKE and GLOB read a BLOB operand as UTF-8 text the way SQLite's
+# sqlite3Utf8Read does: a lead byte at or above 0xC0 takes every continuation
+# byte that follows it and is one character, and a lone continuation byte is
+# one character.
+
+@cross-check-integrity
+test like-glob-blob-lead-byte-takes-continuation-bytes {
+    SELECT x'ff80' GLOB '?', x'ff80' LIKE '_', x'ff80ff80' LIKE '__', x'41ff8042' LIKE 'a_b', x'41ff8042' GLOB 'A?B';
+}
+expect {
+    1|1|1|1|1
+}
+
+@cross-check-integrity
+test like-glob-blob-truncated-sequence-is-one-character {
+    SELECT x'e282' LIKE '_', x'c3' GLOB '?', x'f09f98' LIKE '_';
+}
+expect {
+    1|1|1
+}
+
+@cross-check-integrity
+test like-glob-blob-invalid-sequences-compare-equal {
+    SELECT x'ff80' LIKE x'fe80', x'ff' LIKE x'ff80', x'e08181' LIKE 'A', x'ff80' LIKE 'a';
+}
+expect {
+    1|1|0|0
+}
+
+@cross-check-integrity
+test like-glob-blob-lone-continuation-byte-is-its-code-point {
+    SELECT x'80' LIKE x'c280', x'80' GLOB x'5bc2802dc3bf5d', x'80' GLOB '[^a]';
+}
+expect {
+    1|1|1
+}
+
+@cross-check-integrity
+test like-blob-escape-is-one-character {
+    SELECT x'ff80' LIKE '_' ESCAPE x'ff80', 'a%' LIKE x'61ff8025' ESCAPE x'ff80', 'ab' LIKE x'61ff8025' ESCAPE x'ff80';
+}
+expect {
+    1|1|0
+}

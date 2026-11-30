@@ -1379,14 +1379,70 @@ pub(crate) fn exec_numeric_decode(value: &Value) -> crate::Result<Value> {
     })
 }
 
+/// The text that LIKE and GLOB match for an operand. A BLOB is read with
+/// SQLite's character rules (see `blob_to_like_text`), not with CAST, because
+/// CAST makes one U+FFFD for each byte of an invalid sequence and so changes
+/// how many characters `_` and `?` see.
 fn text_or_cast_to_text(value: &Value) -> crate::Result<Cow<'_, str>> {
     match value {
         Value::Text(s) => Ok(Cow::Borrowed(s.as_str())),
+        Value::Blob(b) => Ok(match std::str::from_utf8(b) {
+            Ok(s) => Cow::Borrowed(s),
+            Err(_) => Cow::Owned(blob_to_like_text(b)),
+        }),
         v => match v.exec_cast("TEXT")? {
             Value::Text(s) => Ok(Cow::Owned(s.to_string())),
             _ => unreachable!("Cast to TEXT should yield Text"),
         },
     }
+}
+
+/// Decodes blob bytes into characters the way SQLite's sqlite3Utf8Read does,
+/// which is how SQLite's LIKE and GLOB read a blob operand:
+/// - a byte below 0xC0 is one character with that code point, so a lone
+///   continuation byte 0x80..0xBF is U+0080..U+00BF;
+/// - a byte at or above 0xC0 starts a character that takes every
+///   continuation byte after it, and the character is U+FFFD when the value
+///   is below 0x80, a surrogate, or U+FFFE/U+FFFF.
+///
+/// A value above U+10FFFF, which SQLite keeps as is, cannot be a Rust `char`
+/// and becomes U+FFFD. Such a character still counts as one character, but it
+/// compares equal to U+FFFD, where in SQLite it does not.
+fn blob_to_like_text(bytes: &[u8]) -> String {
+    /// The value bits of a lead byte at or above 0xC0 (SQLite's
+    /// sqlite3Utf8Trans1).
+    const LEAD_BITS: [u8; 64] = [
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+        0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d,
+        0x1e, 0x1f, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
+        0x0d, 0x0e, 0x0f, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x00, 0x01, 0x02, 0x03,
+        0x00, 0x01, 0x00, 0x00,
+    ];
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let lead = bytes[i];
+        i += 1;
+        if lead < 0xC0 {
+            out.push(char::from(lead));
+            continue;
+        }
+        let mut c = u32::from(LEAD_BITS[usize::from(lead - 0xC0)]);
+        while i < bytes.len() && bytes[i] & 0xC0 == 0x80 {
+            // SQLite's u32 drops the high bits of a long run of continuation bytes too.
+            c = (c << 6).wrapping_add(u32::from(bytes[i] & 0x3F));
+            i += 1;
+        }
+        let ch = if c < 0x80 || c & 0xFFFF_FFFE == 0xFFFE {
+            char::REPLACEMENT_CHARACTER
+        } else {
+            // `from_u32` refuses surrogates, which SQLite also makes U+FFFD,
+            // and values above U+10FFFF.
+            char::from_u32(c).unwrap_or(char::REPLACEMENT_CHARACTER)
+        };
+        out.push(ch);
+    }
+    out
 }
 
 /// LIKE with an operand that is not TEXT: both are converted to TEXT first.
