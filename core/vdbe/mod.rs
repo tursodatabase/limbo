@@ -29,16 +29,22 @@ pub mod array;
 pub mod array_value;
 pub mod bloom_filter;
 pub mod builder;
+#[cfg(any(test, feature = "test_helper"))]
+pub mod compare;
 pub mod execute;
 pub mod explain;
 #[allow(dead_code)]
 pub mod hash_table;
 pub mod insn;
 pub mod metrics;
+#[cfg(any(test, feature = "test_helper"))]
+pub mod operands;
 pub mod rowset;
 pub mod sorter;
 pub mod vacuum;
 pub mod value;
+#[cfg(any(test, feature = "test_helper"))]
+pub mod verify;
 #[allow(unused_imports)] // for benchmarks
 pub use crate::translate::collate::CollationSeq;
 use crate::{

@@ -1,0 +1,40 @@
+@database :memory:
+
+# Each of these pragmas returns one row with one value that the translator
+# knows when it compiles the statement.
+
+test pragma-encoding {
+    PRAGMA encoding;
+}
+expect {
+    UTF-8
+}
+
+test pragma-locking-mode {
+    PRAGMA locking_mode;
+}
+expect {
+    exclusive
+}
+
+test pragma-full-column-names-default {
+    PRAGMA full_column_names;
+}
+expect {
+    0
+}
+
+test pragma-short-column-names-default {
+    PRAGMA short_column_names;
+}
+expect {
+    1
+}
+
+test pragma-full-column-names-after-set {
+    PRAGMA full_column_names = 1;
+    PRAGMA full_column_names;
+}
+expect {
+    1
+}

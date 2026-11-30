@@ -2773,6 +2773,9 @@ impl ProgramBuilder {
 
         self.parameters.list.dedup();
 
+        #[cfg(feature = "test_helper")]
+        crate::vdbe::compare::dump_if_requested(sql, &self.insns);
+
         self.explain.build_ephemeral_cursors(&self.insns);
         let destroys_btree = self.insns.iter().any(|(insn, _)| {
             matches!(insn, Insn::Destroy { .. } | Insn::IndexMethodDestroy { .. })
