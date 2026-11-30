@@ -2661,13 +2661,14 @@ fn parse_view_table(
     maybe_alias: Option<&As>,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
+    let view_name = view.name.to_ascii_lowercase();
     roles::check_privilege(
         resolver,
         connection,
         namespace,
-        &view.name,
+        &view_name,
         ast::Privilege::Select,
-        Object::View(view.name.clone()),
+        Object::View(view_name.clone()),
     )?;
     // Views are essentially query aliases, so just Expand the view as a subquery.
 
@@ -2678,8 +2679,8 @@ fn parse_view_table(
     // sqlite3FixSelect/sqlite3FixSrcList): a view's unqualified names are
     // fixed to the database it was created in, not resolved TEMP-first
     // like an ordinary top-level query.
-    let view_plan = resolver.with_view_scope(namespace, view.name.clone(), || {
-        program.with_view_expansion(namespace.database_id, &view.name, |program| {
+    let view_plan = resolver.with_view_scope(namespace, view_name.clone(), || {
+        program.with_view_expansion(namespace.database_id, &view_name, |program| {
             prepare_select_plan(
                 view.select_stmt.clone(),
                 resolver,

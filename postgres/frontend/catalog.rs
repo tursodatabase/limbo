@@ -454,8 +454,8 @@ impl Dialect for PostgresDialect {
                 None,
             ));
         }
-        // A table keeps the letter case of its name in `name`. The engine
-        // keeps the name of a view in lower case only.
+        // The check compares with the name of a table in its letter case,
+        // but with the name of a view in lower case.
         let row_type_name = match schema.relation_kind(namespace.id, name) {
             Some(RelationKind::Table | RelationKind::MaterializedView) => Some(
                 schema
@@ -470,7 +470,7 @@ impl Dialect for PostgresDialect {
                     .get_view(namespace.id, name)
                     .expect("relation_kind found a view of this name")
                     .name
-                    .clone(),
+                    .to_ascii_lowercase(),
             ),
             Some(RelationKind::Sequence | RelationKind::Index) | None => None,
         };
