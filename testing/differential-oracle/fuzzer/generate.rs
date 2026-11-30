@@ -160,6 +160,7 @@ impl WeightProfile {
             config.join_config.join_type_weights.right = 25;
             config.join_config.join_type_weights.full = 25;
             config.join_config.join_type_weights.cross = 5;
+            config.join_config.join_type_weights.comma = 10;
             config.join_config.natural_join_probability = 0.2;
             config.join_config.join_constraint_probability = 0.85;
             config.join_config.using_probability = 0.35;
@@ -476,6 +477,8 @@ fn to_prop_schema(schema: &sql_gen::Schema) -> sql_gen_prop::Schema {
                     sql_gen::DataType::Text => sql_gen_prop::DataType::Text,
                     sql_gen::DataType::Blob => sql_gen_prop::DataType::Blob,
                     sql_gen::DataType::Null => sql_gen_prop::DataType::Null,
+                    sql_gen::DataType::Numeric => sql_gen_prop::DataType::Real,
+                    sql_gen::DataType::Any => sql_gen_prop::DataType::Blob,
                     // Array types have no prop equivalent — map to Blob
                     sql_gen::DataType::IntegerArray
                     | sql_gen::DataType::RealArray

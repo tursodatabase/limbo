@@ -696,6 +696,8 @@ pub enum JoinType {
     Right,
     Full,
     Cross,
+    /// A comma in the FROM list (`FROM a, b`).
+    Comma,
 }
 
 impl fmt::Display for JoinType {
@@ -706,6 +708,7 @@ impl fmt::Display for JoinType {
             JoinType::Right => write!(f, "RIGHT JOIN"),
             JoinType::Full => write!(f, "FULL JOIN"),
             JoinType::Cross => write!(f, "CROSS JOIN"),
+            JoinType::Comma => write!(f, ","),
         }
     }
 }
@@ -838,7 +841,11 @@ impl fmt::Display for SelectStmt {
             if join.natural {
                 write!(f, " NATURAL")?;
             }
-            write!(f, " {} {}", join.join_type, join.table)?;
+            if join.join_type == JoinType::Comma {
+                write!(f, ", {}", join.table)?;
+            } else {
+                write!(f, " {} {}", join.join_type, join.table)?;
+            }
             if let Some(alias) = &join.alias {
                 write!(f, " AS {alias}")?;
             }
@@ -1099,7 +1106,11 @@ impl fmt::Display for UpdateStmt {
             if join.natural {
                 write!(f, " NATURAL")?;
             }
-            write!(f, " {} {}", join.join_type, join.table)?;
+            if join.join_type == JoinType::Comma {
+                write!(f, ", {}", join.table)?;
+            } else {
+                write!(f, " {} {}", join.join_type, join.table)?;
+            }
             if let Some(alias) = &join.alias {
                 write!(f, " AS {alias}")?;
             }
@@ -1225,6 +1236,10 @@ impl fmt::Display for TemporaryKeyword {
 pub struct ColumnDefStmt {
     pub name: String,
     pub data_type: DataType,
+    /// The type name to write in place of the name of `data_type`, such as
+    /// DECIMAL(10,2) for a NUMERIC column or ANY for an untyped column of a
+    /// STRICT table.
+    pub type_name: Option<&'static str>,
     pub primary_key: bool,
     pub not_null: bool,
     pub unique: bool,
@@ -1237,7 +1252,11 @@ pub struct ColumnDefStmt {
 
 impl fmt::Display for ColumnDefStmt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} {}", self.name, self.data_type)?;
+        match self.type_name {
+            Some(type_name) => write!(f, "{} {type_name}", self.name)?,
+            None if self.data_type == DataType::Any => write!(f, "{}", self.name)?,
+            None => write!(f, "{} {}", self.name, self.data_type)?,
+        }
 
         if self.primary_key {
             write!(f, " PRIMARY KEY")?;
@@ -1620,7 +1639,32 @@ impl Expr {
     /// Create a binary operation (records to context).
     pub fn binary_op(ctx: &mut Context, left: Expr, op: BinOp, right: Expr) -> Self {
         ctx.record(ExprKind::BinaryOp);
-        Expr::BinaryOp(Box::new(BinaryOpExpr { left, op, right }))
+        Expr::BinaryOp(Box::new(BinaryOpExpr {
+            left,
+            op,
+            right,
+            escape: None,
+        }))
+    }
+
+    /// Create `left LIKE right [ESCAPE escape]` or `left GLOB right` (records
+    /// to context).
+    pub fn pattern_match(
+        ctx: &mut Context,
+        left: Expr,
+        op: BinOp,
+        right: Expr,
+        escape: Option<char>,
+    ) -> Self {
+        assert!(matches!(op, BinOp::Like | BinOp::Glob));
+        assert!(escape.is_none() || matches!(op, BinOp::Like));
+        ctx.record(ExprKind::BinaryOp);
+        Expr::BinaryOp(Box::new(BinaryOpExpr {
+            left,
+            op,
+            right,
+            escape,
+        }))
     }
 
     /// Create a unary operation (records to context).
@@ -1635,6 +1679,20 @@ impl Expr {
         Expr::FunctionCall(FunctionCallExpr {
             name,
             args,
+            star: false,
+            distinct: false,
+            order_by: Vec::new(),
+            filter: None,
+        })
+    }
+
+    /// Create a `COUNT(*)` call (records to context).
+    pub fn count_star(ctx: &mut Context) -> Self {
+        ctx.record(ExprKind::FunctionCall);
+        Expr::FunctionCall(FunctionCallExpr {
+            name: "COUNT".to_string(),
+            args: Vec::new(),
+            star: true,
             distinct: false,
             order_by: Vec::new(),
             filter: None,
@@ -1652,6 +1710,7 @@ impl Expr {
         Expr::FunctionCall(FunctionCallExpr {
             name,
             args,
+            star: false,
             distinct: false,
             order_by: Vec::new(),
             filter: Some(Box::new(filter)),
@@ -1842,10 +1901,19 @@ pub struct BinaryOpExpr {
     pub left: Expr,
     pub op: BinOp,
     pub right: Expr,
+    /// The ESCAPE character of a LIKE expression.
+    pub escape: Option<char>,
 }
 
 impl fmt::Display for BinaryOpExpr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The ESCAPE operand extends over a following binary operator
+        // (`a LIKE b ESCAPE '!' + c` escapes with `'!' + c`), and an enclosing
+        // unary operator does not parenthesize its operand, so a LIKE with
+        // ESCAPE is always parenthesized.
+        if self.escape.is_some() {
+            write!(f, "(")?;
+        }
         if matches!(self.left, Expr::BinaryOp(_)) {
             write!(f, "({})", self.left)?;
         } else {
@@ -1853,9 +1921,14 @@ impl fmt::Display for BinaryOpExpr {
         }
         write!(f, " {} ", self.op)?;
         if matches!(self.right, Expr::BinaryOp(_)) {
-            write!(f, "({})", self.right)
+            write!(f, "({})", self.right)?;
         } else {
-            write!(f, "{}", self.right)
+            write!(f, "{}", self.right)?;
+        }
+        match self.escape {
+            Some('\'') => write!(f, " ESCAPE '''')"),
+            Some(c) => write!(f, " ESCAPE '{c}')"),
+            None => Ok(()),
         }
     }
 }
@@ -2035,6 +2108,9 @@ pub enum UnaryOp {
 pub struct FunctionCallExpr {
     pub name: String,
     pub args: Vec<Expr>,
+    /// True for a call written with `*` in place of arguments, as in `COUNT(*)`.
+    /// `args` is empty when this is true.
+    pub star: bool,
     pub distinct: bool,
     pub order_by: Vec<OrderByItem>,
     pub filter: Option<Box<Expr>>,
@@ -2043,6 +2119,9 @@ pub struct FunctionCallExpr {
 impl fmt::Display for FunctionCallExpr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}(", self.name)?;
+        if self.star {
+            write!(f, "*")?;
+        }
         if self.distinct {
             write!(f, "DISTINCT ")?;
         }
@@ -2433,12 +2512,69 @@ mod tests {
             left: Expr::BinaryOp(Box::new(BinaryOpExpr {
                 left: Expr::Literal(Literal::Integer(1)),
                 op: BinOp::Add,
+                escape: None,
                 right: Expr::Literal(Literal::Integer(2)),
             })),
             op: BinOp::Mul,
+            escape: None,
             right: Expr::Literal(Literal::Integer(3)),
         };
         assert_eq!(expr.to_string(), "(1 + 2) * 3");
+    }
+
+    #[test]
+    fn column_display_writes_the_type_name() {
+        let column = |data_type, type_name| ColumnDefStmt {
+            name: "c".to_string(),
+            data_type,
+            type_name,
+            primary_key: false,
+            not_null: true,
+            unique: false,
+            default: None,
+            check: None,
+            generated: None,
+        };
+        assert_eq!(column(DataType::Any, None).to_string(), "c NOT NULL");
+        assert_eq!(
+            column(DataType::Any, Some("ANY")).to_string(),
+            "c ANY NOT NULL"
+        );
+        assert_eq!(
+            column(DataType::Numeric, Some("DECIMAL(10,2)")).to_string(),
+            "c DECIMAL(10,2) NOT NULL"
+        );
+    }
+
+    #[test]
+    fn like_display_writes_the_escape_clause() {
+        let expr = BinaryOpExpr {
+            left: Expr::Literal(Literal::Text("a%".to_string())),
+            op: BinOp::Like,
+            right: Expr::Literal(Literal::Text("a!%".to_string())),
+            escape: Some('!'),
+        };
+        assert_eq!(expr.to_string(), "('a%' LIKE 'a!%' ESCAPE '!')");
+    }
+
+    #[test]
+    fn like_with_escape_under_unary_operator_keeps_its_escape_operand() {
+        let like = Expr::BinaryOp(Box::new(BinaryOpExpr {
+            left: Expr::Literal(Literal::Text("a".to_string())),
+            op: BinOp::Like,
+            right: Expr::Literal(Literal::Text("a".to_string())),
+            escape: Some('#'),
+        }));
+        let expr = BinaryOpExpr {
+            left: Expr::UnaryOp(Box::new(UnaryOpExpr {
+                op: UnaryOp::Neg,
+                operand: like,
+            })),
+            op: BinOp::Add,
+            right: Expr::Literal(Literal::Integer(1)),
+            escape: None,
+        };
+        assert_eq!(expr.to_string(), "- ('a' LIKE 'a' ESCAPE '#') + 1");
     }
 
     #[test]
@@ -2446,9 +2582,11 @@ mod tests {
         let expr = BinaryOpExpr {
             left: Expr::Literal(Literal::Integer(9)),
             op: BinOp::Sub,
+            escape: None,
             right: Expr::BinaryOp(Box::new(BinaryOpExpr {
                 left: Expr::Literal(Literal::Integer(3)),
                 op: BinOp::Sub,
+                escape: None,
                 right: Expr::Literal(Literal::Integer(1)),
             })),
         };
@@ -2801,6 +2939,7 @@ mod tests {
                         column: "id".to_string(),
                     }),
                     op: BinOp::Or,
+                    escape: None,
                     right: Expr::Subquery(Box::new(SelectStmt {
                         with_clause: None,
                         distinct: false,
@@ -3258,6 +3397,7 @@ mod tests {
             columns: vec![ColumnDefStmt {
                 name: "id".to_string(),
                 data_type: DataType::Integer,
+                type_name: None,
                 primary_key: true,
                 not_null: true,
                 unique: false,

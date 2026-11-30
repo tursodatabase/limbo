@@ -188,6 +188,8 @@ impl Context {
             Origin::RightJoin => "right_join",
             Origin::FullJoin => "full_join",
             Origin::CrossJoin => "cross_join",
+            Origin::CommaJoin => "comma_join",
+            Origin::CountStar => "count_star",
             Origin::NaturalJoin => "natural_join",
             Origin::ParenthesizedJoin => "parenthesized_join",
             Origin::CompoundUnion => "compound_union",

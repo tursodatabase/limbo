@@ -803,6 +803,23 @@ fn compatible_pair<'a>(
 struct ComposedRelation {
     sql: String,
     data_type: DataType,
+    /// The NOCASE or RTRIM collation of the value column, when the value
+    /// comes from a column of the collation probe table declared with one.
+    /// `None` means BINARY.
+    collation: Option<ChosenValueCollation>,
+}
+
+/// The NOCASE or RTRIM collation that `column` of `table` declares. Only the
+/// collation probe table declares one.
+fn declared_collation(table: &Table, column: &ColumnDef) -> Option<ChosenValueCollation> {
+    if table.name != COLLATION_PROBE_TABLE {
+        return None;
+    }
+    match column.name.as_str() {
+        "nocase_key" => Some(ChosenValueCollation::NoCase),
+        "rtrim_key" => Some(ChosenValueCollation::RTrim),
+        _ => None,
+    }
 }
 
 fn compositional_definition(
@@ -855,6 +872,7 @@ fn compose_relation(
                 quoted(&table.name)
             ),
             data_type,
+            collation: declared_collation(table, column),
         })
     };
 
@@ -879,6 +897,7 @@ fn compose_relation(
                     quoted(&child_alias)
                 ),
                 data_type: child.data_type,
+                collation: child.collation,
             })
         }
         2 => {
@@ -891,6 +910,7 @@ fn compose_relation(
                     quoted(&child_alias)
                 ),
                 data_type: child.data_type,
+                collation: child.collation,
             })
         }
         3 if data_type == DataType::Integer => {
@@ -915,14 +935,36 @@ fn compose_relation(
                     quoted(&child_alias)
                 ),
                 data_type: DataType::Integer,
+                collation: None,
             })
         }
         3..=5 => {
-            let left = compose_relation(tables, rng, data_type, depth - 1, next_alias)?;
-            let right = compose_relation(tables, rng, data_type, depth - 1, next_alias)?;
+            let mut left = compose_relation(tables, rng, data_type, depth - 1, next_alias)?;
+            let mut right = compose_relation(tables, rng, data_type, depth - 1, next_alias)?;
+            // The view checker compares the value column under the one
+            // collation that the view reports for it (see `check_views`). A
+            // value that an arm chose among equal values under NOCASE or
+            // RTRIM ('x' or 'x  ') must be compared under that collation.
+            // UNION, INTERSECT and EXCEPT report the first arm's collation,
+            // so a collated arm goes first and the arms never have two
+            // different collations. UNION ALL reports the collation of the
+            // first arm that chose a value, which can be BINARY for a
+            // DISTINCT over a derived table, so it never has a collated arm.
+            if left.collation.is_none() {
+                std::mem::swap(&mut left, &mut right);
+            }
+            if right.collation.is_some() && right.collation != left.collation {
+                return Some(left);
+            }
+            let operators: &[&str] = if left.collation.is_some() {
+                &["UNION", "INTERSECT", "EXCEPT"]
+            } else {
+                &["UNION ALL", "UNION", "INTERSECT", "EXCEPT"]
+            };
+            let operator = operators[rng.random_range(0..operators.len())];
+            let collation = left.collation;
             let left_alias = alias(next_alias, "s");
             let right_alias = alias(next_alias, "s");
-            let operator = ["UNION ALL", "UNION", "INTERSECT", "EXCEPT"][rng.random_range(0..4)];
             Some(ComposedRelation {
                 sql: format!(
                     "SELECT value FROM ({}) AS {} {operator} \
@@ -933,17 +975,33 @@ fn compose_relation(
                     quoted(&right_alias)
                 ),
                 data_type,
+                collation,
             })
         }
         6 | 7 => {
             let left = compose_relation(tables, rng, data_type, depth - 1, next_alias)?;
             let right = compose_relation(tables, rng, data_type, depth - 1, next_alias)?;
+            // A side may hold a value chosen among values equal under its
+            // NOCASE or RTRIM collation ('B' or 'b'). A comparison under
+            // another collation can match one choice and not the other
+            // ('B' >= 'B' but not 'b' >= 'B'), so the view and the query
+            // could keep different rows, and both would be right.
+            if left.collation != right.collation {
+                return Some(left);
+            }
             // The value column comes from a side the join never pads.
-            let (join, value) = match rng.random_range(0..9u8) {
-                0..=2 => ("JOIN", "l.value"),
-                3 => ("LEFT JOIN", "l.value"),
-                4 => ("RIGHT JOIN", "r.value"),
-                5 => ("FULL JOIN", "COALESCE(l.value, r.value)"),
+            let (join, value, collation) = match rng.random_range(0..9u8) {
+                0..=2 => ("JOIN", "l.value", left.collation),
+                3 => ("LEFT JOIN", "l.value", left.collation),
+                4 => ("RIGHT JOIN", "r.value", right.collation),
+                // COALESCE has no collation, so the view reports no chosen
+                // value for it, but it passes on a value that a side chose
+                // among equal values under NOCASE or RTRIM. The view checker
+                // would compare that value exactly.
+                5 if left.collation.is_some() || right.collation.is_some() => {
+                    ("JOIN", "l.value", left.collation)
+                }
+                5 => ("FULL JOIN", "COALESCE(l.value, r.value)", None),
                 // EXISTS, IN, and NOT EXISTS: the planner turns these into
                 // semi and anti joins.
                 kind => {
@@ -965,6 +1023,7 @@ fn compose_relation(
                             left.sql
                         ),
                         data_type,
+                        collation: left.collation,
                     });
                 }
             };
@@ -975,6 +1034,7 @@ fn compose_relation(
                     left.sql, right.sql
                 ),
                 data_type,
+                collation,
             })
         }
         _ => unreachable!(),
@@ -2028,6 +2088,63 @@ mod tests {
                 state.check_views(&conn, &sqlite).is_pass(),
                 "IVM diverged after mutating an arranged join-input leaf: {sql}"
             );
+        }
+    }
+
+    /// Composed views over the collation probe table must pass the view
+    /// check through every collation mutation. A composed view may choose a
+    /// value among equal values under NOCASE or RTRIM ('x' or 'x  ') and
+    /// then pass it through an operator whose reported collation is another
+    /// one (COALESCE, or a UNION ALL whose first arm reports BINARY). The
+    /// checker would then compare a legal choice exactly and fail.
+    #[test]
+    fn composed_views_over_collated_columns_pass_every_collation_mutation() {
+        let conn = open_turso_with_views("ivm-composed-collation-test.db");
+        let sqlite = rusqlite::Connection::open_in_memory().unwrap();
+        let (create, insert) = collation_probe_bootstrap_sql();
+        for sql in create.iter().chain(&insert) {
+            assert!(
+                !DifferentialOracle::execute_turso(&conn, sql).is_error(),
+                "setup failed: {sql}"
+            );
+            sqlite.execute_batch(sql).unwrap();
+        }
+        let schema = crate::schema::SchemaIntrospector::from_sqlite(&sqlite).unwrap();
+        let tables: Vec<&Table> = schema.tables.iter().collect();
+
+        let mut state = IvmState::new();
+        for seed in 0..300 {
+            let mut rng = ChaCha8Rng::seed_from_u64(seed);
+            let Some(relation) = compositional_definition(&tables, &mut rng, 3) else {
+                continue;
+            };
+            if !relation.sql.contains("nocase_key") && !relation.sql.contains("rtrim_key") {
+                continue;
+            }
+            let name = format!("v_composed_{seed}");
+            let create_view = format!("CREATE MATERIALIZED VIEW {name} AS {}", relation.sql);
+            if DifferentialOracle::execute_turso(&conn, &create_view).is_error() {
+                continue;
+            }
+            state.views.push(IvmView {
+                name,
+                definition: relation.sql,
+            });
+        }
+        assert!(state.views.len() > 20, "too few composed views to test");
+
+        let check = |after: &str| {
+            if let OracleResult::Fail(failure) = state.check_views(&conn, &sqlite) {
+                panic!("view check failed after {after}:\n{failure}");
+            }
+        };
+        check("creating the views");
+        for sql in COLLATION_MUTATIONS {
+            assert!(
+                !DifferentialOracle::execute_turso(&conn, sql).is_error(),
+                "mutation failed: {sql}"
+            );
+            check(sql);
         }
     }
 }
