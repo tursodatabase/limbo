@@ -39,7 +39,17 @@ pub(super) fn translate_like_base(
     }
     match op {
         ast::LikeOperator::Like | ast::LikeOperator::Glob => {
+            let (func, name) = match op {
+                ast::LikeOperator::Like => (ScalarFunc::Like, "LIKE"),
+                ast::LikeOperator::Glob => (ScalarFunc::Glob, "GLOB"),
+                _ => unreachable!(),
+            };
             let arg_count = if escape.is_some() { 3 } else { 2 };
+            // As in SQLite, `x GLOB y ESCAPE z` is the call glob(y, x, z), so it has
+            // the same argument count check as the function.
+            if !func.arities().contains(&(arg_count as i32)) {
+                crate::bail_parse_error!("wrong number of arguments to function {name}()");
+            }
             let start_reg = program.alloc_registers(arg_count);
             translate_expr(program, referenced_tables, lhs, start_reg + 1, resolver)?;
             // translate_expr moves a literal pattern to the init block itself.
@@ -48,11 +58,6 @@ pub(super) fn translate_like_base(
                 translate_expr(program, referenced_tables, escape, start_reg + 2, resolver)?;
             }
             let constant_mask = i32::from(matches!(rhs.as_ref(), ast::Expr::Literal(_)));
-            let func = match op {
-                ast::LikeOperator::Like => ScalarFunc::Like,
-                ast::LikeOperator::Glob => ScalarFunc::Glob,
-                _ => unreachable!(),
-            };
             program.emit_insn(Insn::Function {
                 constant_mask,
                 start_reg,

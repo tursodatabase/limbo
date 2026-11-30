@@ -88,3 +88,21 @@ test not-like-column-pattern-subquery-escape {
 expect {
     0
 }
+
+# As in SQLite, GLOB takes no ESCAPE: `x GLOB y ESCAPE z` is the call
+# glob(y, x, z), and glob() takes 2 arguments.
+@setup schema
+test glob-column-escape-error {
+    SELECT s GLOB 'a' ESCAPE e FROM t;
+}
+expect error {
+    wrong number of arguments to function GLOB()
+}
+
+@setup schema
+test glob-literal-escape-error {
+    SELECT s GLOB 'a' ESCAPE '#' FROM t;
+}
+expect error {
+    wrong number of arguments to function GLOB()
+}
