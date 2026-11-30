@@ -2089,6 +2089,7 @@ fn build_fk_match_where_clause(
                 .expect("fk parameter index must fit into NonZeroU32"),
             None,
             Some(&collation.name()),
+            false,
         );
         let cond = Expr::Binary(
             Box::new(Expr::Variable(parent_key)),

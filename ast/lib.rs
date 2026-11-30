@@ -730,6 +730,11 @@ pub struct Variable {
     /// they use a column's collation.
     #[cfg_attr(feature = "serde", serde(default))]
     pub col_collation: Option<Box<str>>,
+    /// True if the variable holds a rowid, such as a trigger's OLD.rowid, or
+    /// NEW.id when id is the INTEGER PRIMARY KEY. Like a rowid column, it has
+    /// INTEGER affinity.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub is_rowid: bool,
     /// True for an explicit `?N` marker. Numbered markers carry no allocated
     /// name; their "?N" spelling is derived from the index on demand.
     #[cfg_attr(feature = "serde", serde(default))]
@@ -743,6 +748,7 @@ impl Variable {
             name: None,
             custom_type: None,
             col_collation: None,
+            is_rowid: false,
             numbered: false,
         }
     }
@@ -754,22 +760,25 @@ impl Variable {
             name: None,
             custom_type: None,
             col_collation: None,
+            is_rowid: false,
             numbered: true,
         }
     }
 
     /// A variable that stands for a column with the given custom type and
-    /// collation.
+    /// collation, or for the rowid when `is_rowid` is true.
     pub fn for_column(
         index: NonZeroU32,
         custom_type: Option<Type>,
         col_collation: Option<&str>,
+        is_rowid: bool,
     ) -> Self {
         Self {
             index,
             name: None,
             custom_type: custom_type.map(Box::new),
             col_collation: col_collation.map(Into::into),
+            is_rowid,
             numbered: false,
         }
     }
@@ -780,6 +789,7 @@ impl Variable {
             name: Some(name.into()),
             custom_type: None,
             col_collation: None,
+            is_rowid: false,
             numbered: false,
         }
     }
