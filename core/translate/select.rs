@@ -2,8 +2,7 @@ use super::emitter::{emit_program, TranslateCtx};
 use super::expr_context::ExprContext;
 use super::plan::{
     expand_star, expand_table_star, Distinctness, InSeekSource, JoinOrderMember, NamedWindowBound,
-    NamedWindowDef, Operation, OuterQueryReference, QueryDestination, Search, TableReferences,
-    Window,
+    NamedWindowDef, Operation, OuterQueryScopes, QueryDestination, Search, TableReferences, Window,
 };
 use crate::ast::ResultColumn;
 use crate::ast::SortOrder;
@@ -101,7 +100,7 @@ fn translate_select_with_source(
         select.limit,
         resolver,
         program,
-        &[],
+        &OuterQueryScopes::default(),
         query_destination,
         connection,
         insert_value_columns.is_some(),
@@ -276,7 +275,7 @@ pub fn prepare_select_plan(
     select: ast::Select,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
-    outer_query_refs: &[OuterQueryReference],
+    outer_scopes: &OuterQueryScopes,
     query_destination: QueryDestination,
     connection: &Arc<crate::Connection>,
 ) -> Result<Plan> {
@@ -288,7 +287,7 @@ pub fn prepare_select_plan(
         select.limit,
         resolver,
         program,
-        outer_query_refs,
+        outer_scopes,
         query_destination,
         connection,
         false,
@@ -309,7 +308,7 @@ pub(crate) fn prepare_select_plan_from_arms(
     limit: Option<ast::Limit>,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
-    outer_query_refs: &[OuterQueryReference],
+    outer_scopes: &OuterQueryScopes,
     query_destination: QueryDestination,
     connection: &Arc<crate::Connection>,
     is_insert_source: bool,
@@ -327,7 +326,7 @@ pub(crate) fn prepare_select_plan_from_arms(
             limit,
             order_by,
             with,
-            outer_query_refs,
+            outer_scopes,
             query_destination,
             connection,
             is_insert_source,
@@ -341,7 +340,7 @@ pub(crate) fn prepare_select_plan_from_arms(
         limit,
         resolver,
         program,
-        outer_query_refs,
+        outer_scopes,
         query_destination,
         connection,
     )
@@ -362,7 +361,7 @@ fn prepare_compound_select_plan(
     limit: Option<ast::Limit>,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
-    outer_query_refs: &[OuterQueryReference],
+    outer_scopes: &OuterQueryScopes,
     query_destination: QueryDestination,
     connection: &Arc<crate::Connection>,
 ) -> Result<Plan> {
@@ -375,7 +374,7 @@ fn prepare_compound_select_plan(
         None,
         vec![],
         with.clone(),
-        outer_query_refs,
+        outer_scopes,
         query_destination.clone(),
         connection,
         false,
@@ -395,7 +394,7 @@ fn prepare_compound_select_plan(
             None,
             vec![],
             with.clone(),
-            outer_query_refs,
+            outer_scopes,
             query_destination.clone(),
             connection,
             false,
@@ -481,7 +480,7 @@ fn prepare_one_select_plan(
     limit: Option<ast::Limit>,
     order_by: Vec<ast::SortedColumn>,
     with: Option<ast::With>,
-    outer_query_refs: &[OuterQueryReference],
+    outer_scopes: &OuterQueryScopes,
     query_destination: QueryDestination,
     connection: &Arc<crate::Connection>,
     is_insert_source: bool,
@@ -503,7 +502,7 @@ fn prepare_one_select_plan(
             let mut where_predicates = vec![];
             let mut vtab_predicates = vec![];
 
-            let mut table_references = TableReferences::new(vec![], outer_query_refs.to_vec());
+            let mut table_references = TableReferences::inside(outer_scopes.clone());
 
             if from.is_none() {
                 for column in &columns {
@@ -560,7 +559,7 @@ fn prepare_one_select_plan(
             limit,
             order_by,
             with,
-            outer_query_refs,
+            outer_scopes,
             query_destination,
             resolver,
             program,
@@ -1144,7 +1143,7 @@ fn prepare_values_plan(
     limit: Option<ast::Limit>,
     order_by: Vec<ast::SortedColumn>,
     with: Option<ast::With>,
-    outer_query_refs: &[OuterQueryReference],
+    outer_scopes: &OuterQueryScopes,
     query_destination: QueryDestination,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
@@ -1173,7 +1172,7 @@ fn prepare_values_plan(
         });
     }
 
-    let mut table_references = TableReferences::new(vec![], outer_query_refs.to_vec());
+    let mut table_references = TableReferences::inside(outer_scopes.clone());
 
     // Plan CTEs from WITH clause so they're available for subqueries in VALUES
     let mut subquery_table_refs = Vec::new();

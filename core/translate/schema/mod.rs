@@ -37,7 +37,7 @@ use crate::translate::expr::expr_type::{
 };
 use crate::translate::expr::{takes_input_of_type, walk_expr, WalkControl};
 use crate::translate::fkeys::{emit_fk_drop_child_table_check, emit_fk_drop_table_check};
-use crate::translate::plan::{compound_column_affinity, Plan, QueryDestination};
+use crate::translate::plan::{compound_column_affinity, OuterQueryScopes, Plan, QueryDestination};
 use crate::translate::planner::ROWID_STRS;
 use crate::translate::select::{emit_select_plan, prepare_select_plan};
 use crate::translate::{ProgramBuilder, ProgramBuilderOpts};
@@ -938,7 +938,7 @@ fn derive_ctas_schema(
         select,
         resolver,
         program,
-        &[],
+        &OuterQueryScopes::default(),
         QueryDestination::ResultRows,
         connection,
     )?;

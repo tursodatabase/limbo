@@ -9,8 +9,8 @@ use super::{
         alias_or_stored_name, left_using_column_sources, merge_columns, query_output_columns,
         resolve_unqualified_column, Aggregate, ColumnUsedMask, Distinctness, EvalAt,
         IterationDirection, JoinInfo, JoinOrderMember, JoinOrigin, JoinType as PlanJoinType,
-        JoinedTable, Operation, OuterQueryReference, Plan, QueryDestination, ResolvedColumn,
-        ResultSetColumn, Scan, TableReferences, WhereTerm, WhereTermOrigin,
+        JoinedTable, Operation, OuterQueryReference, OuterQueryScopes, Plan, QueryDestination,
+        ResolvedColumn, ResultSetColumn, Scan, TableReferences, WhereTerm, WhereTermOrigin,
     },
     select::{prepare_select_plan, prepare_select_plan_from_arms},
 };
@@ -1265,16 +1265,13 @@ fn plan_cte(
         connection,
     );
     program.pop_cte_being_defined();
-    let outer_query_refs = outer_query_refs?;
+    let outer_scopes = OuterQueryScopes {
+        tables: outer_query_refs?,
+        ..Default::default()
+    };
 
     let cte_query_plan = if cte_definition.references_itself {
-        prepare_recursive_cte_plan(
-            cte_definition,
-            resolver,
-            program,
-            &outer_query_refs,
-            connection,
-        )?
+        prepare_recursive_cte_plan(cte_definition, resolver, program, &outer_scopes, connection)?
     } else {
         // A non-recursive CTE cannot read a table or view with the same name.
         // Keep that name hidden while planning so the lookup reports a circular reference.
@@ -1283,7 +1280,7 @@ fn plan_cte(
             cte_definition.select.clone(),
             resolver,
             program,
-            &outer_query_refs,
+            &outer_scopes,
             QueryDestination::placeholder_for_subquery(),
             connection,
         );
@@ -1438,7 +1435,7 @@ fn prepare_recursive_cte_plan(
     cte_definition: &CteDefinition,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
-    outer_query_refs: &[OuterQueryReference],
+    outer_scopes: &OuterQueryScopes,
     connection: &Arc<crate::Connection>,
 ) -> Result<Plan> {
     let select = &cte_definition.select;
@@ -1455,7 +1452,7 @@ fn prepare_recursive_cte_plan(
         None,
         resolver,
         program,
-        outer_query_refs,
+        outer_scopes,
         QueryDestination::placeholder_for_subquery(),
         connection,
         false,
@@ -1464,7 +1461,7 @@ fn prepare_recursive_cte_plan(
     let (input_table_id, recursive_query_outer_refs) = recursive_query_outer_refs(
         cte_definition,
         &initial_query,
-        outer_query_refs,
+        &outer_scopes.tables,
         resolver,
         program,
     )?;
@@ -1484,7 +1481,10 @@ fn prepare_recursive_cte_plan(
         None,
         resolver,
         program,
-        &recursive_query_outer_refs,
+        &OuterQueryScopes {
+            tables: recursive_query_outer_refs,
+            ..Default::default()
+        },
         QueryDestination::placeholder_for_subquery(),
         connection,
         false,
@@ -1839,7 +1839,7 @@ fn parse_subquery_table(
         unreachable!("the table is a subquery");
     };
     let lateral = lateral && !table_references.joined_tables().is_empty();
-    let outer_query_refs_for_subquery = subquery_outer_query_refs(
+    let outer_scopes_for_subquery = subquery_outer_query_refs(
         &subselect,
         lateral,
         table_references,
@@ -1853,7 +1853,7 @@ fn parse_subquery_table(
             subselect,
             resolver,
             program,
-            &outer_query_refs_for_subquery,
+            &outer_scopes_for_subquery,
             connection,
         )?
     } else {
@@ -1861,7 +1861,7 @@ fn parse_subquery_table(
             subselect,
             resolver,
             program,
-            &outer_query_refs_for_subquery,
+            &outer_scopes_for_subquery,
             QueryDestination::placeholder_for_subquery(),
             connection,
         )?
@@ -1869,9 +1869,11 @@ fn parse_subquery_table(
     add_subquery_table(subplan, maybe_alias, table_references, resolver, program)
 }
 
-/// Returns the outer query references of a subquery in a FROM clause. It also
-/// plans the CTEs of the enclosing query that the subquery reads, so that
-/// their names are visible in the subquery. This function is not inlined, so
+/// Returns what a subquery in a FROM clause can name from the queries around it.
+/// A FROM clause cannot name the result columns of its own query, only those
+/// of the queries around it. It also plans the CTEs
+/// of the enclosing query that the subquery reads, so that their names are
+/// visible in the subquery. This function is not inlined, so
 /// that its values are not in the frame of [parse_subquery_table] while the
 /// subquery is planned.
 #[inline(never)]
@@ -1883,13 +1885,11 @@ fn subquery_outer_query_refs(
     resolver: &Resolver,
     program: &mut ProgramBuilder,
     connection: &Arc<crate::Connection>,
-) -> Result<Vec<OuterQueryReference>> {
-    let mut outer_query_refs_for_subquery: Vec<OuterQueryReference> = if lateral {
-        outer_query_refs_for_correlated_subquery(table_references)?
-            .into_iter()
-            .collect()
+) -> Result<OuterQueryScopes> {
+    let mut outer_scopes_for_subquery = if lateral {
+        outer_query_refs_for_correlated_subquery(table_references, None)?
     } else {
-        table_references.outer_query_refs().to_vec()
+        table_references.outer_scopes().clone()
     };
     // Make the parent's CTEs visible while planning this inline subquery.
     let base_outer_query_refs_for_subquery =
@@ -1901,7 +1901,7 @@ fn subquery_outer_query_refs(
         if !ctes_read[cte_definition_index] {
             continue;
         }
-        let already_visible = outer_query_refs_for_subquery.iter().any(|reference| {
+        let already_visible = outer_scopes_for_subquery.tables.iter().any(|reference| {
             reference.identifier == cte_definition.name
                 && reference.cte_id == Some(cte_definition.cte_id)
         });
@@ -1919,7 +1919,7 @@ fn subquery_outer_query_refs(
             connection,
             false,
         )?;
-        outer_query_refs_for_subquery.push(OuterQueryReference {
+        outer_scopes_for_subquery.tables.push(OuterQueryReference {
             identifier: cte_definition.name.clone(),
             has_alias: false,
             internal_id: cte_table.internal_id,
@@ -1938,7 +1938,7 @@ fn subquery_outer_query_refs(
         });
     }
 
-    Ok(outer_query_refs_for_subquery)
+    Ok(outer_scopes_for_subquery)
 }
 
 /// Adds the plan of a subquery in a FROM clause to `table_references`. This
@@ -2225,7 +2225,7 @@ fn prepare_lateral_subquery_plan(
     select: Select,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
-    outer_query_refs: &[OuterQueryReference],
+    outer_scopes: &OuterQueryScopes,
     connection: &Arc<crate::Connection>,
 ) -> Result<Plan> {
     resolver.begin_collecting_aggregates_from_subqueries();
@@ -2233,7 +2233,7 @@ fn prepare_lateral_subquery_plan(
         select,
         resolver,
         program,
-        outer_query_refs,
+        outer_scopes,
         QueryDestination::placeholder_for_subquery(),
         connection,
     );
@@ -2449,7 +2449,10 @@ fn parse_outer_cte_table(
         ast::Select::clone(&cte_select),
         resolver,
         program,
-        table_references.outer_query_refs(),
+        &OuterQueryScopes {
+            tables: table_references.outer_query_refs().to_vec(),
+            ..Default::default()
+        },
         QueryDestination::placeholder_for_subquery(),
         connection,
     )?;
@@ -2684,7 +2687,10 @@ fn parse_view_table(
                 view.select_stmt.clone(),
                 resolver,
                 program,
-                table_references.outer_query_refs(),
+                &OuterQueryScopes {
+                    tables: table_references.outer_query_refs().to_vec(),
+                    ..Default::default()
+                },
                 QueryDestination::placeholder_for_subquery(),
                 connection,
             )

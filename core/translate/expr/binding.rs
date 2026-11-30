@@ -158,16 +158,16 @@ pub fn bind_and_rewrite_expr_except<'a>(
                     };
                     let normalized_id = normalize_ident(id.as_str());
 
+                    let own_aliased_column = || {
+                        find_result_column_by_alias(
+                            result_columns.unwrap_or_default(),
+                            &normalized_id,
+                        )
+                    };
                     if binding_behavior == BindingBehavior::TryResultColumnsFirst {
-                        if let Some(result_columns) = result_columns {
-                            for result_column in result_columns.iter() {
-                                if let Some(alias) = &result_column.alias {
-                                    if alias.eq_ignore_ascii_case(&normalized_id) {
-                                        *expr = result_column.expr.clone();
-                                        return Ok(WalkControl::Continue);
-                                    }
-                                }
-                            }
+                        if let Some(result_column) = own_aliased_column() {
+                            *expr = result_column.expr.clone();
+                            return Ok(WalkControl::Continue);
                         }
                     }
                     let joined_tables = referenced_tables.joined_tables();
@@ -209,6 +209,14 @@ pub fn bind_and_rewrite_expr_except<'a>(
                         }
                     }
 
+                    // Like SQLite, this query's own aliases come before the enclosing queries.
+                    if binding_behavior == BindingBehavior::TryCanonicalColumnsFirst {
+                        if let Some(result_column) = own_aliased_column() {
+                            *expr = result_column.expr.clone();
+                            return Ok(WalkControl::Continue);
+                        }
+                    }
+
                     // Then check outer query references, if we still didn't find something.
                     // Normally finding multiple matches for a non-qualified column is an error (column x is ambiguous)
                     // but in the case of subqueries, the inner query takes precedence.
@@ -227,20 +235,14 @@ pub fn bind_and_rewrite_expr_except<'a>(
                         for (table_id, column_index) in resolved_column.source_columns {
                             referenced_tables.mark_column_used(table_id, column_index);
                         }
-                        return Ok(WalkControl::Continue);
-                    }
-
-                    if binding_behavior == BindingBehavior::TryCanonicalColumnsFirst {
-                        if let Some(result_columns) = result_columns {
-                            for result_column in result_columns.iter() {
-                                if let Some(alias) = &result_column.alias {
-                                    if alias.eq_ignore_ascii_case(&normalized_id) {
-                                        *expr = result_column.expr.clone();
-                                        return Ok(WalkControl::Continue);
-                                    }
-                                }
+                        // An alias of an enclosing query can stand for that query's rowid.
+                        walk_expr(expr, &mut |read: &Expr| {
+                            if let Expr::RowId { table, .. } = read {
+                                referenced_tables.mark_rowid_referenced(*table);
                             }
-                        }
+                            Ok(WalkControl::Continue)
+                        })?;
+                        return Ok(WalkControl::Continue);
                     }
 
                     // SQLite DQS misfeature: double-quoted identifiers fall back to string literals
@@ -721,7 +723,12 @@ fn resolve_unqualified_outer_column(
         .iter()
         .filter(|outer_ref| !outer_ref.cte_definition_only)
         .collect();
-    let mut scope_depths: Vec<usize> = outer_refs.iter().map(|r| r.scope_depth).collect();
+    let outer_result_columns = &table_references.outer_scopes().result_columns;
+    let mut scope_depths: Vec<usize> = outer_refs
+        .iter()
+        .map(|r| r.scope_depth)
+        .chain(outer_result_columns.iter().map(|c| c.scope_depth))
+        .collect();
     scope_depths.sort_unstable();
     scope_depths.dedup();
     let is_rowid_name = crate::translate::planner::ROWID_STRS
@@ -751,17 +758,93 @@ fn resolve_unqualified_outer_column(
         if found.ambiguous {
             crate::bail_parse_error!("ambiguous column name: {}", column_name);
         }
-        if found.sources.is_empty() {
-            continue;
+        if !found.sources.is_empty() {
+            return Ok(Some(merge_columns(found.sources.into_iter().map(
+                |(scope_index, column_index)| {
+                    let outer_ref = scope[scope_index];
+                    (outer_ref.internal_id, &outer_ref.table, column_index)
+                },
+            ))));
         }
-        return Ok(Some(merge_columns(found.sources.into_iter().map(
-            |(scope_index, column_index)| {
-                let outer_ref = scope[scope_index];
-                (outer_ref.internal_id, &outer_ref.table, column_index)
-            },
-        ))));
+        let aliased_column = find_result_column_by_alias(
+            outer_result_columns
+                .iter()
+                .filter(|c| c.scope_depth == scope_depth)
+                .map(|c| &c.column),
+            column_name,
+        );
+        if let Some(result_column) = aliased_column {
+            return outer_result_column_value(table_references, result_column, column_name)
+                .map(Some);
+        }
     }
     Ok(None)
+}
+
+/// The value of an enclosing query's result column, computed inside a subquery.
+///
+/// The subquery copies the column's expression. It fails with "no such column"
+/// when the copy cannot be computed there: aggregates, window functions and
+/// subqueries belong to the enclosing query's own loop.
+fn outer_result_column_value(
+    table_references: &TableReferences,
+    result_column: &ResultSetColumn,
+    column_name: &str,
+) -> Result<ResolvedColumn> {
+    let mut source_columns = smallvec::SmallVec::new();
+    let mut can_compute = !result_column.contains_aggregates;
+    walk_expr(&result_column.expr, &mut |read: &Expr| {
+        match read {
+            Expr::Column { table, column, .. } => {
+                if table_references
+                    .find_outer_query_ref_by_internal_id(*table)
+                    .is_none()
+                {
+                    can_compute = false;
+                }
+                source_columns.push((*table, *column));
+            }
+            Expr::RowId { table, .. } => {
+                if table_references
+                    .find_outer_query_ref_by_internal_id(*table)
+                    .is_none()
+                {
+                    can_compute = false;
+                }
+            }
+            Expr::FunctionCall { filter_over, .. } | Expr::FunctionCallStar { filter_over, .. }
+                if filter_over.over_clause.is_some() =>
+            {
+                can_compute = false;
+            }
+            Expr::Subquery(_)
+            | Expr::InSelect { .. }
+            | Expr::Exists(_)
+            | Expr::SubqueryResult { .. } => can_compute = false,
+            _ => {}
+        }
+        Ok(WalkControl::Continue)
+    })?;
+    if !can_compute {
+        crate::bail_parse_error!("no such column: {}", column_name);
+    }
+    Ok(ResolvedColumn {
+        expr: result_column.expr.clone(),
+        source_columns,
+    })
+}
+
+/// The first result column whose alias is `name`.
+fn find_result_column_by_alias<'a>(
+    result_columns: impl IntoIterator<Item = &'a ResultSetColumn>,
+    name: &str,
+) -> Option<&'a ResultSetColumn> {
+    result_columns.into_iter().find(|result_column| {
+        result_column
+            .alias
+            .as_ref()
+            .is_some_and(|alias| alias.eq_ignore_ascii_case(name))
+    })
 }
 
 /// Find one column by its unqualified name.

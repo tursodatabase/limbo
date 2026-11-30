@@ -2125,6 +2125,27 @@ pub struct TablePlanEstimate {
     pub total_cost: f64,
 }
 
+/// What the queries around a query let it name: their tables and their aliased
+/// result columns.
+#[derive(Debug, Clone, Default)]
+pub struct OuterQueryScopes {
+    /// Tables of the enclosing queries.
+    pub tables: Vec<OuterQueryReference>,
+    /// Result columns of the enclosing queries that have an alias.
+    pub result_columns: Vec<OuterQueryResultColumn>,
+}
+
+/// A result column of an enclosing query, which a subquery can name by its alias.
+/// Example: in `SELECT a AS x FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.b = x)`,
+/// the subquery reads `x`, which is `t.a`.
+#[derive(Debug, Clone)]
+pub struct OuterQueryResultColumn {
+    /// The result column, with an alias and with its names already bound.
+    pub column: ResultSetColumn,
+    /// Same numbering as [OuterQueryReference::scope_depth].
+    pub scope_depth: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct OuterQueryReference {
     /// The name of the table as referred to in the query, either the literal name or an alias e.g. "users" or "u"
@@ -2219,8 +2240,8 @@ impl OuterQueryReference {
 pub struct TableReferences {
     /// Tables that are joined together in this query scope.
     joined_tables: Vec<JoinedTable>,
-    /// Tables from outer scopes that are referenced in this query scope.
-    outer_query_refs: Vec<OuterQueryReference>,
+    /// Tables and aliased result columns of outer scopes that this query scope can name.
+    outer_scopes: OuterQueryScopes,
     /// The affinity of each single-column scalar subquery in this query scope.
     scalar_subquery_affinities: Vec<(TableInternalId, Affinity)>,
     /// The right table of each join whose ON condition cannot name some joined
@@ -2245,9 +2266,20 @@ impl TableReferences {
     ) -> Self {
         Self {
             joined_tables,
-            outer_query_refs,
+            outer_scopes: OuterQueryScopes {
+                tables: outer_query_refs,
+                result_columns: Vec::new(),
+            },
             scalar_subquery_affinities: Vec::new(),
             join_condition_hidden_tables: Vec::new(),
+        }
+    }
+
+    /// A query scope with no tables yet, inside `outer_scopes`.
+    pub(crate) fn inside(outer_scopes: OuterQueryScopes) -> Self {
+        Self {
+            outer_scopes,
+            ..Self::new_empty()
         }
     }
 
@@ -2259,7 +2291,7 @@ impl TableReferences {
     ) -> Self {
         Self {
             joined_tables: vec![target_table],
-            outer_query_refs: from_tables.outer_query_refs.to_vec(),
+            outer_scopes: from_tables.outer_scopes.clone(),
             scalar_subquery_affinities: from_tables.scalar_subquery_affinities.clone(),
             join_condition_hidden_tables: Vec::new(),
         }
@@ -2268,14 +2300,17 @@ impl TableReferences {
     pub const fn new_empty() -> Self {
         Self {
             joined_tables: Vec::new(),
-            outer_query_refs: Vec::new(),
+            outer_scopes: OuterQueryScopes {
+                tables: Vec::new(),
+                result_columns: Vec::new(),
+            },
             scalar_subquery_affinities: Vec::new(),
             join_condition_hidden_tables: Vec::new(),
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.joined_tables.is_empty() && self.outer_query_refs.is_empty()
+        self.joined_tables.is_empty() && self.outer_scopes.tables.is_empty()
     }
 
     /// Add a new [JoinedTable] to the query plan.
@@ -2285,7 +2320,7 @@ impl TableReferences {
 
     /// Add a new [OuterQueryReference] to the query plan.
     pub fn add_outer_query_reference(&mut self, outer_query_reference: OuterQueryReference) {
-        self.outer_query_refs.push(outer_query_reference);
+        self.outer_scopes.tables.push(outer_query_reference);
     }
 
     /// Record the affinity of the column that a single-column scalar subquery selects.
@@ -2457,13 +2492,18 @@ impl TableReferences {
 
     /// Returns an immutable reference to the [OuterQueryReference]s in the query plan.
     pub fn outer_query_refs(&self) -> &[OuterQueryReference] {
-        &self.outer_query_refs
+        &self.outer_scopes.tables
+    }
+
+    /// Tables and aliased result columns of outer scopes that this query scope can name.
+    pub fn outer_scopes(&self) -> &OuterQueryScopes {
+        &self.outer_scopes
     }
 
     /// Remove outer references after an optimizer rewrite has removed every
     /// expression that uses them.
     pub(crate) fn clear_outer_query_refs(&mut self) {
-        self.outer_query_refs.clear();
+        self.outer_scopes.tables.clear();
     }
 
     /// Returns an immutable reference to the [OuterQueryReference] with the given internal ID.
@@ -2471,7 +2511,8 @@ impl TableReferences {
         &self,
         internal_id: TableInternalId,
     ) -> Option<&OuterQueryReference> {
-        self.outer_query_refs
+        self.outer_scopes
+            .tables
             .iter()
             .find(|t| t.internal_id == internal_id)
     }
@@ -2481,7 +2522,8 @@ impl TableReferences {
         &mut self,
         internal_id: TableInternalId,
     ) -> Option<&mut OuterQueryReference> {
-        self.outer_query_refs
+        self.outer_scopes
+            .tables
             .iter_mut()
             .find(|t| t.internal_id == internal_id)
     }
@@ -2498,7 +2540,8 @@ impl TableReferences {
             .find(|t| t.internal_id == internal_id)
             .map(|t| (false, &t.table))
             .or_else(|| {
-                self.outer_query_refs
+                self.outer_scopes
+                    .tables
                     .iter()
                     .find(|t| t.internal_id == internal_id)
                     .map(|t| (true, &t.table))
@@ -2513,7 +2556,8 @@ impl TableReferences {
             .find(|t| t.identifier == identifier)
             .map(|t| &t.table)
             .or_else(|| {
-                self.outer_query_refs
+                self.outer_scopes
+                    .tables
                     .iter()
                     .find(|t| t.identifier == identifier)
                     .map(|t| &t.table)
@@ -2532,7 +2576,8 @@ impl TableReferences {
             .find(|t| t.table.legacy_name() == name)
             .map(|t| &t.table)
             .or_else(|| {
-                self.outer_query_refs
+                self.outer_scopes
+                    .tables
                     .iter()
                     .find(|t| t.table.legacy_name() == name)
                     .map(|t| &t.table)
@@ -2545,7 +2590,8 @@ impl TableReferences {
         &self,
         identifier: &str,
     ) -> Option<&OuterQueryReference> {
-        self.outer_query_refs
+        self.outer_scopes
+            .tables
             .iter()
             .find(|t| t.identifier == identifier)
     }
@@ -2557,7 +2603,8 @@ impl TableReferences {
         &self,
         identifier: &str,
     ) -> Option<&OuterQueryReference> {
-        self.outer_query_refs
+        self.outer_scopes
+            .tables
             .iter()
             .rev()
             .filter(|t| t.identifier == identifier && t.is_cte_name_in_scope())
@@ -2571,7 +2618,8 @@ impl TableReferences {
     /// resolution is then handled by the joined_table entry instead.
     pub fn mark_outer_query_ref_cte_definition_only(&mut self, identifier: &str) {
         if let Some(outer_ref) = self
-            .outer_query_refs
+            .outer_scopes
+            .tables
             .iter_mut()
             .find(|t| t.identifier == identifier)
         {
@@ -2591,7 +2639,8 @@ impl TableReferences {
             .find(|t| t.identifier == identifier)
             .map(|t| (t.internal_id, &t.table))
             .or_else(|| {
-                self.outer_query_refs
+                self.outer_scopes
+                    .tables
                     .iter()
                     .find(|t| t.identifier == identifier && !t.cte_definition_only)
                     .map(|t| (t.internal_id, &t.table))
@@ -2658,7 +2707,7 @@ impl TableReferences {
         self.joined_tables
             .iter()
             .map(|t| &t.table)
-            .chain(self.outer_query_refs.iter().map(|t| &t.table))
+            .chain(self.outer_scopes.tables.iter().map(|t| &t.table))
             .any(|t| match t {
                 Table::FromClauseSubquery(subquery_table) => {
                     subquery_table.plan.select_contains_table(table)
@@ -2678,7 +2727,7 @@ impl TableReferences {
 
         let TableReferences {
             joined_tables,
-            outer_query_refs,
+            outer_scopes,
             scalar_subquery_affinities,
             join_condition_hidden_tables,
         } = other;
@@ -2688,7 +2737,11 @@ impl TableReferences {
         // source vectors lets us reuse their allocation instead of reallocating
         // and copying every element into a fresh buffer.
         take_or_append(&mut self.joined_tables, joined_tables);
-        take_or_append(&mut self.outer_query_refs, outer_query_refs);
+        take_or_append(&mut self.outer_scopes.tables, outer_scopes.tables);
+        take_or_append(
+            &mut self.outer_scopes.result_columns,
+            outer_scopes.result_columns,
+        );
         take_or_append(
             &mut self.scalar_subquery_affinities,
             scalar_subquery_affinities,

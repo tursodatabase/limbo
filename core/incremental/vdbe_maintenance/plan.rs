@@ -16,7 +16,8 @@ use crate::translate::new_program_builder;
 use crate::translate::optimizer::optimize_plan;
 use crate::translate::optimizer::unnest::rewrite_correlated_subqueries;
 use crate::translate::plan::{
-    Aggregate, JoinType, Plan, QueryDestination, SelectPlan, SubqueryState, TableReferences,
+    Aggregate, JoinType, OuterQueryScopes, Plan, QueryDestination, SelectPlan, SubqueryState,
+    TableReferences,
 };
 use crate::translate::planner::resolve_window_and_aggregate_functions;
 use crate::translate::select::prepare_select_plan;
@@ -1000,7 +1001,7 @@ pub(crate) fn plan_view(
         select.clone(),
         resolver,
         &mut planner_program,
-        &[],
+        &OuterQueryScopes::default(),
         QueryDestination::ResultRows,
         connection,
     )?;
