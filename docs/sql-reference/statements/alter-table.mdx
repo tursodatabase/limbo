@@ -45,6 +45,11 @@ Renaming a table updates all references to the table in:
 - CHECK constraints
 - Views that reference the table
 
+The `CREATE TABLE` statement stored in the `sql` column of `sqlite_schema`
+keeps the letter case of the new name, so `ALTER TABLE t RENAME TO "Clients"`
+stores `CREATE TABLE Clients (...)`. The `name` and `tbl_name` columns hold the
+new name in lowercase (`clients`), but SQLite keeps the letter case there too.
+
 <Info>
 The new table name must not collide with an existing table, view, or index name in the same database.
 </Info>

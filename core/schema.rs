@@ -33,7 +33,7 @@ use smallvec::SmallVec;
 /// Simple view structure for non-materialized views
 #[derive(Debug, Clone)]
 pub struct View {
-    pub name: String,
+    pub name: Ident,
     pub sql: String,
     pub select_stmt: ast::Select,
     pub columns: Vec<Column>,
@@ -42,7 +42,7 @@ pub struct View {
 
 impl View {
     fn new(
-        name: String,
+        name: Ident,
         sql: String,
         select_stmt: ast::Select,
         columns: Vec<Column>,
@@ -2538,7 +2538,13 @@ impl Schema {
             Ok(Some(Cmd::Stmt(Stmt::CreateType {
                 type_name, body, ..
             }))) => {
-                let type_def = TypeDef::from_create_type(&type_name, &body, sql.to_string())?;
+                // The parser keeps the quotes of the name token, and a type's
+                // name is the name without them.
+                let type_def = TypeDef::from_create_type(
+                    &crate::util::dequote(&type_name),
+                    &body,
+                    sql.to_string(),
+                )?;
                 self.type_registry
                     .insert(type_registry_key(&type_name), Arc::new(type_def));
             }
@@ -2551,7 +2557,7 @@ impl Schema {
                 ..
             }))) => {
                 let type_def = TypeDef::from_domain(
-                    &domain_name,
+                    &crate::util::dequote(&domain_name),
                     &base_type,
                     not_null,
                     &constraints,
@@ -3021,8 +3027,8 @@ impl Schema {
 
     /// Add a regular (non-materialized) view
     pub fn add_view(&mut self, namespace: NamespaceId, view: View) -> Result<()> {
-        self.check_object_name_conflict(namespace, &view.name, SchemaObjectType::View)?;
-        let name = normalize_ident(&view.name);
+        self.check_object_name_conflict(namespace, view.name.as_str(), SchemaObjectType::View)?;
+        let name = normalize_ident(view.name.as_str());
         self.namespace_mut(namespace)
             .views
             .insert(name, Arc::new(view));
@@ -4014,10 +4020,13 @@ impl Schema {
         {
             let view_name = self.demangle_name(&view_key).1.to_string();
             if let Some(Cmd::Stmt(Stmt::CreateView {
-                columns, select, ..
+                view_name: written_name,
+                columns,
+                select,
+                ..
             })) = crate::dialect::parse_statement(dialect, &sql)?
             {
-                self.populate_view(namespace, view_name, sql, &columns, select)?;
+                self.populate_view(namespace, written_name.name.as_str(), sql, &columns, select)?;
                 continue;
             }
 
@@ -4161,16 +4170,18 @@ impl Schema {
     }
 
     /// Builds an ordinary view after its source relations and namespaces are known.
+    /// `name` is the name as the stored CREATE VIEW statement writes it.
     fn populate_view(
         &mut self,
         namespace: NamespaceId,
-        name: String,
+        name: &str,
         sql: String,
         column_names: &[ast::IndexedColumn],
         select: ast::Select,
     ) -> Result<()> {
         let mut columns = view::extract_view_columns(namespace, &select, self)?;
         columns.rename_columns(column_names);
+        let name = Ident::new(self.demangle_name(name).1.to_string());
         let view = View::new(
             name,
             sql,
@@ -4656,7 +4667,7 @@ impl Schema {
                                 .insert(name.to_string(), (namespace, sql.to_string(), root_page));
                         }
                         Stmt::CreateView {
-                            view_name: _,
+                            view_name: written_name,
                             columns: column_names,
                             select,
                             ..
@@ -4669,7 +4680,7 @@ impl Schema {
                             } else {
                                 self.populate_view(
                                     namespace,
-                                    view_name,
+                                    written_name.name.as_str(),
                                     sql.to_string(),
                                     &column_names,
                                     select,

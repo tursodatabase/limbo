@@ -1162,11 +1162,11 @@ fn refuse_changed_view_width(
                 SQLSTATE_FEATURE_NOT_SUPPORTED,
                 format!(
                     "cannot alter table \"{name}\" because it would change the number of columns returned by view \"{}\"",
-                    view.name
+                    view.name.as_str()
                 ),
                 format!(
                     "Drop view \"{}\", alter table \"{name}\", and then recreate the view.",
-                    view.name
+                    view.name.as_str()
                 ),
             ));
         }

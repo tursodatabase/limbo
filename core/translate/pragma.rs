@@ -193,7 +193,7 @@ fn emit_table_list_rows_for_schema(
         } else if let Some(view) = schema.get_view(namespace, &lookup_name) {
             emit_table_row(
                 program,
-                &view.name,
+                &view.name.to_ascii_lowercase(),
                 "view",
                 view.columns.len(),
                 false,
@@ -219,7 +219,7 @@ fn emit_table_list_rows_for_schema(
     for (_, view) in schema.views(namespace) {
         emit_table_row(
             program,
-            &view.name,
+            &view.name.to_ascii_lowercase(),
             "view",
             view.columns.len(),
             false,
