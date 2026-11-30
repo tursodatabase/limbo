@@ -1,10 +1,12 @@
 //! Generation context with RNG and coverage.
 
+use std::collections::{HashMap, VecDeque};
+
 use anarchist_readable_name_generator_lib::readable_name_custom;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
-use crate::ast::Stmt;
+use crate::ast::{Literal, Stmt};
 use crate::schema::Table;
 use crate::trace::{Coverage, ExprKind, Origin, OriginPath, StmtKind};
 
@@ -120,7 +122,15 @@ pub struct Context {
     alias_counter: usize,
     generated_correlated_subquery: bool,
     transaction: TransactionState,
+    /// The most recent literals that INSERT values and UPDATE SET clauses
+    /// wrote to each column, keyed by table name and column name, newest
+    /// last, at most `STORED_LITERALS_PER_COLUMN` per column. A condition that
+    /// compares a column with one of them can match existing rows.
+    stored_literals: HashMap<(String, String), VecDeque<Literal>>,
 }
+
+/// How many stored literals the context keeps for each column.
+const STORED_LITERALS_PER_COLUMN: usize = 16;
 
 impl Context {
     /// Create a new context with a random seed.
@@ -140,6 +150,7 @@ impl Context {
             alias_counter: 0,
             generated_correlated_subquery: false,
             transaction: TransactionState::default(),
+            stored_literals: HashMap::new(),
         }
     }
 
@@ -353,6 +364,34 @@ impl Context {
     /// Generate a random boolean.
     pub fn gen_bool(&mut self) -> bool {
         self.rng.random()
+    }
+
+    /// Record a literal that an INSERT or UPDATE writes to `column` of
+    /// `table`. Recording does not use the RNG, so it does not change which
+    /// statements a seed generates.
+    pub fn remember_stored_literal(&mut self, table: &str, column: &str, literal: &Literal) {
+        if matches!(literal, Literal::Null) {
+            return;
+        }
+        let stored = self
+            .stored_literals
+            .entry((table.to_string(), column.to_string()))
+            .or_default();
+        if stored.len() == STORED_LITERALS_PER_COLUMN {
+            stored.pop_front();
+        }
+        stored.push_back(literal.clone());
+    }
+
+    /// Pick one of the recent literals written to `column` of `table`, if any.
+    pub fn choose_stored_literal(&mut self, table: &str, column: &str) -> Option<Literal> {
+        let key = (table.to_string(), column.to_string());
+        let count = self.stored_literals.get(&key).map_or(0, VecDeque::len);
+        if count == 0 {
+            return None;
+        }
+        let index = self.gen_range(count);
+        self.stored_literals[&key].get(index).cloned()
     }
 
     /// Generate a random boolean with the given probability of being true.

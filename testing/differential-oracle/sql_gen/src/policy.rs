@@ -2012,6 +2012,11 @@ pub struct ExprConfig {
     /// Weights for compound condition operators (AND vs OR).
     pub compound_op_weights: CompoundOpWeights,
 
+    /// Probability that a WHERE condition compares indexed columns with
+    /// literals (`col = lit AND col2 > lit`, BETWEEN, IN list, IS NULL)
+    /// instead of being a random expression, so that index seeks are tested.
+    pub indexed_column_condition_probability: f64,
+
     // Stubs (not yet implemented, probability 0.0)
     /// Probability of LIKE ... ESCAPE.
     pub like_escape_probability: f64,
@@ -2037,6 +2042,7 @@ impl Default for ExprConfig {
             max_compound_condition_depth: 3,
             binop_category_weights: BinOpCategoryWeights::default(),
             compound_op_weights: CompoundOpWeights::default(),
+            indexed_column_condition_probability: 0.25,
             // Stubs
             like_escape_probability: 0.0,
             aggregate_distinct_probability: 0.2,
