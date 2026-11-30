@@ -356,7 +356,7 @@ pub fn is_memory_like(path: &str) -> bool {
     path.starts_with(":memory:") || path.starts_with("file::memory:") || path.is_empty()
 }
 
-/// Creates a read completion for database header reads that checks for short reads.
+/// Creates a read completion for a read of page 1 that fails on a short read.
 /// The header is always on page 1, so this function hardcodes that page index.
 fn new_header_read_completion(buf: Arc<Buffer>) -> Completion {
     let expected = buf.len();
@@ -440,6 +440,9 @@ pub(crate) enum DbHeaderReadState {
     Reading {
         buf: Arc<Buffer>,
         completion: Completion,
+        /// The number of bytes that the read got from the file. It is set
+        /// when the read completes.
+        bytes_read: Arc<AtomicUsize>,
     },
 }
 
@@ -3151,30 +3154,55 @@ impl Database {
                         "header read must be a multiple of 512 for O_DIRECT"
                     );
                     let buf = Arc::new(Buffer::new_temporary(PageSize::MIN as usize));
-                    let c = new_header_read_completion(buf.clone());
+                    let bytes_read = Arc::new(AtomicUsize::new(0));
+                    // A short read is not an error of the completion here. An
+                    // I/O back end that completes the read later, such as
+                    // io_uring, gives the error of the completion to the caller
+                    // that waits for it, and then this state machine does not
+                    // run again to return `DbHeaderRead::Short`.
+                    let c = {
+                        let bytes_read = bytes_read.clone();
+                        Completion::new_read(buf.clone(), move |res| {
+                            if let Ok((_buf, n)) = res {
+                                bytes_read.store(n as usize, Ordering::Release);
+                            }
+                            None
+                        })
+                    };
                     let c = self.db_file.read_header(c)?;
-                    *st = DbHeaderReadState::Reading { buf, completion: c };
+                    *st = DbHeaderReadState::Reading {
+                        buf,
+                        completion: c,
+                        bytes_read,
+                    };
                 }
                 DbHeaderReadState::Reading { completion, .. } => {
-                    let err = completion.get_error();
-                    if err.is_none() && !completion.succeeded() {
-                        let c = completion.clone();
-                        io_yield_one!(c);
+                    if let Some(err) = completion.get_error() {
+                        return Err(err.into());
                     }
-                    let DbHeaderReadState::Reading { buf, .. } = std::mem::take(st) else {
+                    if !completion.succeeded() {
+                        io_yield_one!(completion.clone());
+                    }
+                    let DbHeaderReadState::Reading {
+                        buf, bytes_read, ..
+                    } = std::mem::take(st)
+                    else {
                         unreachable!("header read state must be Reading here");
                     };
-                    return match err {
-                        None => Ok(IOResult::Done(DbHeaderRead::Full(buf))),
-                        Some(err @ CompletionError::ShortRead { actual, .. }) => {
-                            Ok(IOResult::Done(DbHeaderRead::Short {
-                                buf,
-                                len: actual,
-                                err,
-                            }))
-                        }
-                        Some(err) => Err(err.into()),
-                    };
+                    let expected = buf.len();
+                    let actual = bytes_read.load(Ordering::Acquire);
+                    if actual >= expected {
+                        return Ok(IOResult::Done(DbHeaderRead::Full(buf)));
+                    }
+                    return Ok(IOResult::Done(DbHeaderRead::Short {
+                        buf,
+                        len: actual,
+                        err: CompletionError::ShortRead {
+                            page_idx: 1, // header is on page 1
+                            expected,
+                            actual,
+                        },
+                    }));
                 }
             }
         }
