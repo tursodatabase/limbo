@@ -2106,27 +2106,20 @@ fn translate_function_call_expr(
                         );
                     }
 
-                    if let ast::Expr::Literal(ast::Literal::Numeric(ref value)) = args[1].as_ref() {
-                        if let Ok(probability) = value.parse::<f64>() {
-                            if !(0.0..=1.0).contains(&probability) {
-                                crate::bail_parse_error!(
-                                            "second argument to likelihood() must be a constant between 0.0 and 1.0",
-                                        );
-                            }
-                            if !value.contains('.') {
-                                crate::bail_parse_error!(
-                                            "second argument to likelihood() must be a floating point number with decimal point",
-                                        );
-                            }
-                        } else {
-                            crate::bail_parse_error!(
-                                "second argument to likelihood() must be a floating point constant",
-                            );
-                        }
-                    } else {
+                    // SQLite accepts only a floating point literal here, not an integer
+                    // (exprProbability in resolve.c).
+                    let is_probability = match unwrap_parens(&args[1])? {
+                        ast::Expr::Literal(ast::Literal::Numeric(value)) => matches!(
+                            parse_numeric_literal(value),
+                            Ok(Value::Numeric(Numeric::Float(probability)))
+                                if (0.0..=1.0).contains(&f64::from(probability))
+                        ),
+                        _ => false,
+                    };
+                    if !is_probability {
                         crate::bail_parse_error!(
-                                    "second argument to likelihood() must be a constant between 0.0 and 1.0",
-                                );
+                            "second argument to likelihood() must be a constant between 0.0 and 1.0",
+                        );
                     }
                     translate_expr(
                         program,
