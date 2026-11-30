@@ -30,6 +30,7 @@ use crate::ivm::{IvmCreateOutcome, IvmState, collation_probe_bootstrap_sql};
 use crate::memory::{MemorySimIO, SimIO};
 use crate::oracle::{
     DifferentialOracle, OracleResult, QueryResult, QueryValue, check_differential,
+    transaction_ended,
 };
 use crate::schema::SchemaIntrospector;
 pub use sql_gen::TreeMode;
@@ -929,16 +930,13 @@ impl Fuzzer {
                 }
             }
 
-            // A statement inside a transaction can end it with a rollback that
-            // the statement text does not show, for example through a conflict
-            // resolved with ROLLBACK, and that rollback can undo DDL.
-            let transaction_ended = in_transaction && self.turso_conn.get_auto_commit();
-            unchecked_write |= stmt.is_ddl || stmt.mutates_data || transaction_ended;
+            let rollback_ended_transaction = transaction_ended(&self.turso_conn, in_transaction);
+            unchecked_write |= stmt.is_ddl || stmt.mutates_data || rollback_ended_transaction;
             if unchecked_write && self.turso_conn.get_auto_commit() {
                 unchecked_write = false;
                 self.run_integrity_check(stats, executed_sql, &format!("statement {i}"))?;
             }
-            if stmt.is_ddl || transaction_ended {
+            if stmt.is_ddl || rollback_ended_transaction {
                 schema = self.introspect_and_verify_schemas().map_err(|e| {
                     anyhow::anyhow!(
                         "Schema mismatch after DDL statement {i} ({}): {e}",
