@@ -91,7 +91,9 @@ impl Registers {
     }
 
     /// Decode one column.
-    #[inline]
+    // Column runs this for each row. With only a hint, the compiler kept it
+    // out of line, and each call saved and restored six registers.
+    #[inline(always)]
     pub(crate) fn decode_column(
         &mut self,
         payload: &[u8],
@@ -127,6 +129,9 @@ impl Registers {
     }
 
     /// Decode a record held in a register into a distinct range of registers.
+    // Column and ColumnRange on a pseudo cursor, such as the rows of a
+    // sorter, run this for each row. See decode_column.
+    #[inline(always)]
     pub(crate) fn decode_record_columns(
         &mut self,
         source: usize,
@@ -145,6 +150,8 @@ impl Registers {
     }
 
     /// Decode a field from a blob register, or write NULL for a missing field.
+    // StructField and UnionExtract run this for each row. See decode_column.
+    #[inline(always)]
     pub(crate) fn decode_blob_column(
         &mut self,
         source: usize,
@@ -174,6 +181,7 @@ impl Registers {
 
     // Only the decoders above can borrow unguarded outputs. Each applies this
     // register file's rule to them, including when decoding stops with an error.
+    #[inline(always)]
     fn read_and_write(
         &mut self,
         source: usize,
