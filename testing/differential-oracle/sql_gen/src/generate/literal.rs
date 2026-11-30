@@ -2,6 +2,7 @@
 
 use crate::ast::Literal;
 use crate::context::Context;
+use crate::edge_values;
 use crate::policy::{LiteralConfig, Policy, StringCharset};
 use crate::schema::DataType;
 
@@ -21,6 +22,10 @@ pub fn generate_literal_with_config(
         return Literal::Null;
     }
 
+    if let Some(edge) = generate_edge_literal(ctx, &data_type, config) {
+        return edge;
+    }
+
     match data_type {
         DataType::Integer => generate_integer(ctx, config),
         DataType::Real => generate_real(ctx, config),
@@ -31,6 +36,41 @@ pub fn generate_literal_with_config(
             generate_array_literal(ctx, data_type, config)
         }
     }
+}
+
+/// Pick a boundary value from `crate::edge_values` for `data_type` with
+/// probability `config.edge_probability`. Random blobs stay valid UTF-8 for the
+/// reason given on `generate_blob`, so the edge blobs are the only invalid
+/// UTF-8 that the generator writes.
+fn generate_edge_literal(
+    ctx: &mut Context,
+    data_type: &DataType,
+    config: &LiteralConfig,
+) -> Option<Literal> {
+    if !ctx.gen_bool_with_prob(config.edge_probability) {
+        return None;
+    }
+    let candidates: Vec<Literal> = match data_type {
+        DataType::Integer => edge_values::INTEGERS
+            .iter()
+            .map(|&value| Literal::Integer(value))
+            .collect(),
+        DataType::Real => edge_values::REALS
+            .iter()
+            .map(|&value| Literal::Real(value))
+            .collect(),
+        DataType::Text => edge_values::TEXTS
+            .iter()
+            .map(|value| Literal::Text(value.to_string()))
+            .collect(),
+        DataType::Blob => edge_values::BLOBS
+            .iter()
+            .map(|value| Literal::Blob(value.to_vec()))
+            .collect(),
+        _ => return None,
+    };
+    let idx = ctx.gen_range(candidates.len());
+    Some(candidates[idx].clone())
 }
 
 /// Generate an integer literal.

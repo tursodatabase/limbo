@@ -19,7 +19,7 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use query_result_oracle::{ChosenValueCollation, diff_result_sets_with_chosen_values};
+use query_result_oracle::{ChosenValue, ChosenValueCollation, diff_result_sets_with_chosen_values};
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
 use sql_gen::{ColumnDef, DataType, Schema, Table};
@@ -572,7 +572,7 @@ impl IvmState {
 fn chosen_value_collations(
     turso_conn: &Arc<turso_core::Connection>,
     view_name: &str,
-) -> Result<Vec<Option<ChosenValueCollation>>, String> {
+) -> Result<Vec<Option<ChosenValue>>, String> {
     turso_conn
         .materialized_view_chosen_value_collations(view_name)
         .map_err(|error| {
@@ -582,9 +582,11 @@ fn chosen_value_collations(
         .map(|collation| {
             collation
                 .map(|name| {
-                    ChosenValueCollation::from_name(&name).ok_or_else(|| {
-                        format!("{view_name} chose a value under unknown collation {name}")
-                    })
+                    ChosenValueCollation::from_name(&name)
+                        .map(ChosenValue::from)
+                        .ok_or_else(|| {
+                            format!("{view_name} chose a value under unknown collation {name}")
+                        })
                 })
                 .transpose()
         })

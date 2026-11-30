@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use query_result_oracle::{
-    ChosenValueCollation, ResultSet, Row as TypedRow, Value as TypedValue,
+    ChosenValue, ChosenValueCollation, ResultSet, Row as TypedRow, Value as TypedValue,
     diff_result_sets_with_chosen_values,
 };
 use sqltest::format_real::format_real;
@@ -182,7 +182,7 @@ struct MaterializedViewComparison {
     /// `Connection::materialized_view_chosen_value_collations`). SQL leaves
     /// that choice open, so such a column accepts any value equal under the
     /// collation; every other column compares exactly.
-    chosen: Vec<Option<ChosenValueCollation>>,
+    chosen: Vec<Option<ChosenValue>>,
 }
 
 fn materialized_view_mismatches(
@@ -338,14 +338,14 @@ impl RustDatabaseInstance {
     fn chosen_value_collations(
         &self,
         view_name: &str,
-    ) -> Result<Vec<Option<ChosenValueCollation>>, turso::Error> {
+    ) -> Result<Vec<Option<ChosenValue>>, turso::Error> {
         self.conn
             .materialized_view_chosen_value_collations(view_name)?
             .into_iter()
             .map(|collation| {
                 collation
                     .map(|name| {
-                        ChosenValueCollation::from_name(&name).ok_or_else(|| {
+                        ChosenValueCollation::from_name(&name).map(ChosenValue::from).ok_or_else(|| {
                             turso::Error::Error(format!(
                                 "materialized view {view_name} chose a value under collation {name}, which the verifier does not know"
                             ))

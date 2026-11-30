@@ -383,7 +383,10 @@ pub struct StmtWeights {
     // Transactions
     pub begin: u32,
     pub commit: u32,
+    /// Covers both ROLLBACK and ROLLBACK TO.
     pub rollback: u32,
+    pub savepoint: u32,
+    pub release: u32,
 
     // Stubs (not yet implemented, weight 0)
     pub create_view: u32,
@@ -391,8 +394,6 @@ pub struct StmtWeights {
     pub vacuum: u32,
     pub reindex: u32,
     pub analyze: u32,
-    pub savepoint: u32,
-    pub release: u32,
 }
 
 impl Default for StmtWeights {
@@ -412,18 +413,20 @@ impl Default for StmtWeights {
             pragma_foreign_key_list: 1,
             create_trigger: 1,
             drop_trigger: 1,
-            // Transactions (disabled by default)
-            begin: 0,
-            commit: 0,
-            rollback: 0,
+            // Transactions. The generator emits only the ones that are valid
+            // in the current transaction state, so these weights apply among
+            // the valid ones.
+            begin: 2,
+            commit: 1,
+            rollback: 1,
+            savepoint: 1,
+            release: 1,
             // Stubs (not yet implemented)
             create_view: 0,
             drop_view: 0,
             vacuum: 0,
             reindex: 0,
             analyze: 0,
-            savepoint: 0,
-            release: 0,
         }
     }
 }
@@ -870,6 +873,10 @@ pub struct LiteralConfig {
 
     /// Maximum array size for array literal generation.
     pub array_max_size: usize,
+
+    /// Probability [0.0, 1.0] of generating a boundary value (empty string,
+    /// 1e308, -0.0, multibyte text, ...) instead of a random one.
+    pub edge_probability: f64,
 }
 
 impl Default for LiteralConfig {
@@ -888,6 +895,7 @@ impl Default for LiteralConfig {
             type_weights: LiteralTypeWeights::default(),
             array_min_size: 0,
             array_max_size: 10,
+            edge_probability: 0.1,
         }
     }
 }
@@ -2004,6 +2012,11 @@ pub struct ExprConfig {
     /// Weights for compound condition operators (AND vs OR).
     pub compound_op_weights: CompoundOpWeights,
 
+    /// Probability that a WHERE condition compares indexed columns with
+    /// literals (`col = lit AND col2 > lit`, BETWEEN, IN list, IS NULL)
+    /// instead of being a random expression, so that index seeks are tested.
+    pub indexed_column_condition_probability: f64,
+
     // Stubs (not yet implemented, probability 0.0)
     /// Probability of LIKE ... ESCAPE.
     pub like_escape_probability: f64,
@@ -2029,6 +2042,7 @@ impl Default for ExprConfig {
             max_compound_condition_depth: 3,
             binop_category_weights: BinOpCategoryWeights::default(),
             compound_op_weights: CompoundOpWeights::default(),
+            indexed_column_condition_probability: 0.25,
             // Stubs
             like_escape_probability: 0.0,
             aggregate_distinct_probability: 0.2,

@@ -30,6 +30,7 @@ use crate::ivm::{IvmCreateOutcome, IvmState, collation_probe_bootstrap_sql};
 use crate::memory::{MemorySimIO, SimIO};
 use crate::oracle::{
     DifferentialOracle, OracleResult, QueryResult, QueryValue, check_differential,
+    transaction_ended,
 };
 use crate::schema::SchemaIntrospector;
 pub use sql_gen::TreeMode;
@@ -214,6 +215,9 @@ pub struct SimConfig {
     /// verify after every statement that each view equals a fresh evaluation
     /// of its defining query.
     pub ivm: bool,
+    /// Run each SELECT again on Turso after stepping part of it and resetting
+    /// it, and compare the rows with the first run.
+    pub reexecution_check: bool,
 }
 
 impl Default for SimConfig {
@@ -233,6 +237,7 @@ impl Default for SimConfig {
             recursive_cte_focus: false,
             weight_profile: WeightProfile::default(),
             ivm: false,
+            reexecution_check: true,
         }
     }
 }
@@ -584,7 +589,13 @@ impl Fuzzer {
             unordered_limit_reason: None,
             check_unnesting_invariant: false,
         };
-        match check_differential(&self.turso_conn, &self.sqlite_conn, schema, &stmt) {
+        match check_differential(
+            &self.turso_conn,
+            &self.sqlite_conn,
+            schema,
+            &stmt,
+            self.config.reexecution_check,
+        ) {
             OracleResult::Fail(reason) => {
                 stats.oracle_failures += 1;
                 executed_sql.push(format!("-- {label} FAILED: {sql}"));
@@ -785,6 +796,8 @@ impl Fuzzer {
                 }
             }
 
+            let in_transaction = !self.turso_conn.get_auto_commit();
+            generator.set_transaction_open(in_transaction);
             let stmt = generator.generate(&schema)?;
 
             // A generated expression can branch into several subqueries at
@@ -821,8 +834,13 @@ impl Fuzzer {
 
             let ivm_ref = ivm_state.as_ref();
             let oracle_result = std::panic::catch_unwind(|| {
-                let result =
-                    check_differential(&self.turso_conn, &self.sqlite_conn, &schema, &stmt);
+                let result = check_differential(
+                    &self.turso_conn,
+                    &self.sqlite_conn,
+                    &schema,
+                    &stmt,
+                    self.config.reexecution_check,
+                );
                 if result.is_fail() {
                     return result;
                 }
@@ -898,7 +916,7 @@ impl Fuzzer {
                 }
             }
 
-            if stmt.is_ddl {
+            if stmt.is_ddl || transaction_ended(&self.turso_conn, in_transaction) {
                 schema = self.introspect_and_verify_schemas().map_err(|e| {
                     anyhow::anyhow!(
                         "Schema mismatch after DDL statement {i} ({}): {e}",
@@ -1162,6 +1180,7 @@ mod tests {
             recursive_cte_focus: false,
             weight_profile: WeightProfile::default(),
             ivm: false,
+            reexecution_check: true,
         };
         let sim = Fuzzer::new(config);
         assert!(sim.is_ok());
