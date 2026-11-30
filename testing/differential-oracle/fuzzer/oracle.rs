@@ -1033,7 +1033,7 @@ fn is_result_column_name(scope: &ArmScope, term: &Expr, result_column: &ResultCo
 /// SQLite looks a GROUP BY name up in the FROM items first, and uses a result
 /// column alias only when no FROM item has a column with that name.
 fn names_alias(scope: &ArmScope, name: &Name, alias: &Name) -> bool {
-    name.as_str().eq_ignore_ascii_case(alias.as_str()) && !scope.from_has_column(name)
+    name.as_str().eq_ignore_ascii_case(alias.as_str()) && !scope.has_from_column(name)
 }
 
 /// `expr` without the parentheses around it.
@@ -1310,7 +1310,7 @@ impl<'a> ArmScope<'a> {
     /// rowid of one: SQLite can prepare a SELECT of `name` from the FROM
     /// clause. When the name has a `]`, which cannot be bracket-quoted, the
     /// oracle cannot tell and answers true.
-    fn from_has_column(&self, name: &Name) -> bool {
+    fn has_from_column(&self, name: &Name) -> bool {
         let Some(from) = self.from else {
             return false;
         };
@@ -1721,7 +1721,8 @@ fn literal_kinds(literal: &Literal) -> Option<ValueKinds> {
 /// Whether the real `real` equals some 64-bit integer.
 fn real_equals_an_integer(real: f64) -> bool {
     real.fract() == 0.0
-        && (-9.223_372_036_854_775_808e18..9.223_372_036_854_775_808e18).contains(&real)
+        // -2^63 and 2^63, which f64 holds exactly.
+        && (i64::MIN as f64..-(i64::MIN as f64)).contains(&real)
 }
 
 /// The kinds of value of `left operator right` for the arithmetic operators
