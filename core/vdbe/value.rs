@@ -1425,19 +1425,15 @@ impl Value {
             }
         }
 
-        // SQLite reads U+FFFE and U+FFFF as U+FFFD, so the byte comparisons
-        // below and str::chars would give other answers.
-        if has_noncharacter(pattern) || has_noncharacter(text) {
-            return Ok(pattern_compare(
-                SqliteUtf8Chars::new(pattern.as_bytes()),
-                SqliteUtf8Chars::new(text.as_bytes()),
-                &LIKE_INFO,
-                escape.map(u32::from),
-            ) == CompareResult::Match);
-        }
+        // SQLite reads U+FFFE and U+FFFF as U+FFFD. The byte comparisons of
+        // the fast paths below keep them, so a fast path is taken only when
+        // neither operand has them. The scan for them runs only when a fast
+        // path applies, so a pattern that needs pattern_compare does not pay
+        // for it.
+        let no_noncharacter = || !has_noncharacter(pattern) && !has_noncharacter(text);
 
         // 1. Exact match (no wildcards)
-        if !has_escape && !pattern.contains(['%', '_']) {
+        if !has_escape && !pattern.contains(['%', '_']) && no_noncharacter() {
             return Ok(pattern.eq_ignore_ascii_case(text));
         }
 
@@ -1445,6 +1441,7 @@ impl Value {
         if !has_escape
             && pattern.ends_with('%')
             && !pattern[..pattern.len() - 1].contains(['%', '_'])
+            && no_noncharacter()
         {
             let prefix = &pattern[..pattern.len() - 1];
             if text.len() >= prefix.len() && text.is_char_boundary(prefix.len()) {
@@ -1454,7 +1451,11 @@ impl Value {
         }
 
         // 3. Fast Path: '%abc' (Suffix)
-        if !has_escape && pattern.starts_with('%') && !pattern[1..].contains(['%', '_']) {
+        if !has_escape
+            && pattern.starts_with('%')
+            && !pattern[1..].contains(['%', '_'])
+            && no_noncharacter()
+        {
             let suffix = &pattern[1..];
             let start = text.len().wrapping_sub(suffix.len());
             if text.len() >= suffix.len() && text.is_char_boundary(start) {
@@ -1463,9 +1464,11 @@ impl Value {
             // Fall through to pattern_compare if boundary check fails (multi-byte UTF-8)
         }
 
+        // For valid UTF-8, SqliteUtf8Chars gives the characters of str::chars,
+        // except that it reads U+FFFE and U+FFFF as U+FFFD, as SQLite does.
         Ok(pattern_compare(
-            pattern.chars().map(u32::from),
-            text.chars().map(u32::from),
+            SqliteUtf8Chars::new(pattern.as_bytes()),
+            SqliteUtf8Chars::new(text.as_bytes()),
             &LIKE_INFO,
             escape.map(u32::from),
         ) == CompareResult::Match)
@@ -1519,24 +1522,20 @@ impl Value {
             return Ok(glob_ascii(pattern.as_bytes(), text.as_bytes()));
         }
 
-        // SQLite reads U+FFFE and U+FFFF as U+FFFD, so the byte comparisons
-        // below and str::chars would give other answers.
-        if has_noncharacter(pattern) || has_noncharacter(text) {
-            return Ok(pattern_compare(
-                SqliteUtf8Chars::new(pattern.as_bytes()),
-                SqliteUtf8Chars::new(text.as_bytes()),
-                &GLOB_INFO,
-                None,
-            ) == CompareResult::Match);
-        }
+        // The fast paths below compare bytes, so they are taken only when
+        // neither operand has U+FFFE or U+FFFF (see exec_like).
+        let no_noncharacter = || !has_noncharacter(pattern) && !has_noncharacter(text);
 
         // 1. Exact match (no wildcards)
-        if !pattern.contains(GLOB_CHARS) {
+        if !pattern.contains(GLOB_CHARS) && no_noncharacter() {
             return Ok(pattern == text);
         }
 
         // 2. Fast Path: 'abc*' (Prefix)
-        if pattern.ends_with('*') && !pattern[..pattern.len() - 1].contains(GLOB_CHARS) {
+        if pattern.ends_with('*')
+            && !pattern[..pattern.len() - 1].contains(GLOB_CHARS)
+            && no_noncharacter()
+        {
             let prefix = &pattern[..pattern.len() - 1];
             if text.len() >= prefix.len() && text.is_char_boundary(prefix.len()) {
                 return Ok(&text[..prefix.len()] == prefix);
@@ -1545,7 +1544,7 @@ impl Value {
         }
 
         // 3. Fast Path: '*abc' (Suffix)
-        if pattern.starts_with('*') && !pattern[1..].contains(GLOB_CHARS) {
+        if pattern.starts_with('*') && !pattern[1..].contains(GLOB_CHARS) && no_noncharacter() {
             let suffix = &pattern[1..];
             let start = text.len().wrapping_sub(suffix.len());
             if text.len() >= suffix.len() && text.is_char_boundary(start) {
@@ -1554,9 +1553,10 @@ impl Value {
             // Fall through to pattern_compare if boundary check fails (multi-byte UTF-8)
         }
 
+        // See the end of exec_like.
         Ok(pattern_compare(
-            pattern.chars().map(u32::from),
-            text.chars().map(u32::from),
+            SqliteUtf8Chars::new(pattern.as_bytes()),
+            SqliteUtf8Chars::new(text.as_bytes()),
             &GLOB_INFO,
             None,
         ) == CompareResult::Match)
