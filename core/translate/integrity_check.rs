@@ -18,6 +18,7 @@ use crate::{
     vdbe::{
         builder::{CursorKey, CursorType, ProgramBuilder},
         insn::{CmpInsFlags, Insn, IntegrityCkData},
+        BranchOffset, CursorID,
     },
     HashSet,
 };
@@ -393,7 +394,29 @@ fn translate_integrity_check_for_schema(
             )?;
 
             let col_name = col.name.as_deref().unwrap_or("");
+            // As in SQLite, a NULL in a NOT NULL column is reported once and
+            // skips the type check: a stored NaN reads as NULL but has the
+            // REAL serial type, so the type check would report it again.
+            let column_checked = program.allocate_label();
+            if col.notnull() {
+                emit_notnull_check(
+                    program,
+                    &registers,
+                    btree_table,
+                    col_name,
+                    col_reg,
+                    btree_table.is_strict.then_some(column_checked),
+                );
+            }
             if btree_table.is_strict {
+                // A stored column is checked by its serial type, as SQLite
+                // does: a NaN REAL reads into the register as NULL.
+                let stored_column = (!col.is_virtual_generated()).then(|| {
+                    (
+                        table_cursor_id,
+                        btree_table.logical_to_physical_column(*idx),
+                    )
+                });
                 emit_strict_type_check(
                     program,
                     &registers,
@@ -401,11 +424,10 @@ fn translate_integrity_check_for_schema(
                     type_check_col,
                     col_name,
                     col_reg,
+                    stored_column,
                 )?;
             }
-            if col.notnull() {
-                emit_notnull_check(program, &registers, btree_table, col_name, col_reg);
-            }
+            program.preassign_label_to_next_insn(column_checked);
         }
 
         for check_expr in &bound_checks {
@@ -734,6 +756,7 @@ fn emit_strict_type_check(
     type_check_col: &Column,
     col_name: &str,
     col_reg: usize,
+    stored_column: Option<(CursorID, usize)>,
 ) -> Result<()> {
     let value_type = match type_check_col.strict_type(&btree_table.name)? {
         StrictType::Stores(storage_class) => storage_class.value_type(),
@@ -743,6 +766,7 @@ fn emit_strict_type_check(
     let type_ok = program.allocate_label();
     program.emit_insn(Insn::IsType {
         reg: col_reg,
+        column: stored_column,
         target_pc: type_ok,
         value_type,
     });
@@ -760,12 +784,15 @@ fn emit_strict_type_check(
     Ok(())
 }
 
+/// Reports a NULL in `col_reg`. After the report, jumps to `after_type_check`
+/// when it is given, so the column's type check does not run.
 fn emit_notnull_check(
     program: &mut ProgramBuilder,
     registers: &Registers,
     btree_table: &Arc<BTreeTable>,
     col_name: &str,
     col_reg: usize,
+    after_type_check: Option<BranchOffset>,
 ) {
     let not_null_ok = program.allocate_label();
     program.emit_insn(Insn::NotNull {
@@ -781,6 +808,11 @@ fn emit_notnull_check(
         registers.message,
     );
     emit_integrity_result_row(program, registers);
+    if let Some(after_type_check) = after_type_check {
+        program.emit_insn(Insn::Goto {
+            target_pc: after_type_check,
+        });
+    }
     program.preassign_label_to_next_insn(not_null_ok);
 }
 

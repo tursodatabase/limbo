@@ -481,6 +481,7 @@ fn emit_column_constraints_validation(
             let type_passed = program.allocate_label();
             program.emit_insn(Insn::IsType {
                 reg: result_reg,
+                column: None,
                 target_pc: type_passed,
                 value_type,
             });

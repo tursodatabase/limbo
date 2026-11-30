@@ -730,11 +730,11 @@ pub fn insn_to_row(
                     cursor_id, column, target_pc.as_debug_int()
                 ),
             ),
-            Insn::IsType { reg, target_pc, value_type } => (
+            Insn::IsType { reg, column, target_pc, value_type } => (
                 "IsType",
-                *reg as i64,
+                column.map_or(-1, |(cursor_id, _)| cursor_id as i64),
                 target_pc.as_debug_int() as i64,
-                0,
+                column.map_or(*reg, |(_, column)| column) as i64,
                 Value::build_text(value_type.to_string()),
                 0,
                 String::new(),

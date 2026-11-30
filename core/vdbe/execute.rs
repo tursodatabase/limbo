@@ -60,8 +60,8 @@ use crate::vdbe::metrics::{HashJoinMetrics, StatementMetrics};
 use crate::vdbe::vacuum::VacuumInPlaceOpContext;
 use crate::vdbe::value::ComparisonOp;
 use crate::vdbe::{
-    registers_to_ref_values, DeferredSeekState, EndStatement, OpHashBuildState, OpHashProbeState,
-    StepResult, TxnCleanup, VacuumOpState, WriteBaseline,
+    record_column_type, registers_to_ref_values, DeferredSeekState, EndStatement, OpHashBuildState,
+    OpHashProbeState, StepResult, TxnCleanup, VacuumOpState, WriteBaseline,
 };
 use crate::vector::{
     vector1bit, vector32, vector32_sparse, vector64, vector8, vector_concat, vector_distance_cos,
@@ -2798,7 +2798,7 @@ fn raised_in_trigger(error: LimboError) -> LimboError {
 }
 
 pub fn op_is_type(
-    _program: &Program,
+    program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
     _connection: &Arc<Connection>,
@@ -2807,12 +2807,25 @@ pub fn op_is_type(
     load_insn!(
         IsType {
             reg,
+            column,
             target_pc,
             value_type
         },
         insn
     );
-    let actual = state.registers[*reg].get_value().value_type();
+    let stored = match column {
+        Some((cursor_id, column)) => {
+            let cursor = must_be_btree_cursor!(*cursor_id, program.cursor_ref, state, "IsType")
+                .as_btree_mut();
+            match return_if_io!(state, cursor.record()) {
+                Some(record) => record_column_type(record.get_payload(), *column)?,
+                None => None,
+            }
+        }
+        None => None,
+    };
+    // A short record does not store the column; `reg` holds its default.
+    let actual = stored.unwrap_or_else(|| state.registers[*reg].get_value().value_type());
     // REAL columns can store integral values using integer serial types.
     if actual == ValueType::Null
         || actual == *value_type
