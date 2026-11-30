@@ -786,7 +786,12 @@ fn generate_cast<C: Capabilities>(
     ctx: &mut Context,
     depth: usize,
 ) -> Result<Expr, GenError> {
-    let types = [DataType::Integer, DataType::Real, DataType::Text];
+    let types = [
+        DataType::Integer,
+        DataType::Real,
+        DataType::Text,
+        DataType::Numeric,
+    ];
     let target_type = *ctx.choose(&types).unwrap();
 
     let expr = generate_expr(generator, ctx, depth + 1)?;

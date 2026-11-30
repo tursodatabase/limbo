@@ -824,6 +824,7 @@ pub fn generate_create_table<C: Capabilities>(
     columns.push(ColumnDefStmt {
         name: pk_name,
         data_type: DataType::Integer,
+        type_name: None,
         primary_key: true,
         not_null: true,
         unique: false,
@@ -851,9 +852,12 @@ pub fn generate_create_table<C: Capabilities>(
                 DataType::Real,
                 DataType::Text,
                 DataType::Blob,
+                DataType::Numeric,
+                DataType::Any,
             ];
             *ctx.choose(&base_types).unwrap()
         };
+        let type_name = choose_type_name(ctx, data_type);
         let mut not_null = ctx.gen_bool_with_prob(create_table_config.not_null_probability);
         let mut unique = ctx.gen_bool_with_prob(create_table_config.unique_probability);
         let default = if ctx.gen_bool_with_prob(create_table_config.default_probability) {
@@ -895,6 +899,7 @@ pub fn generate_create_table<C: Capabilities>(
         columns.push(ColumnDefStmt {
             name,
             data_type,
+            type_name,
             primary_key: false,
             not_null,
             unique,
@@ -932,12 +937,17 @@ pub fn generate_create_table<C: Capabilities>(
     let has_array_column = columns.iter().any(|c| c.data_type.is_array());
     let strict = has_array_column || ctx.gen_bool_with_prob(create_table_config.strict_probability);
 
-    // STRICT tables don't allow untyped (Null) columns — convert to Integer.
+    // STRICT tables allow only INT, INTEGER, REAL, TEXT, BLOB and ANY:
+    // convert the other types to Integer and declare an untyped column ANY.
     // The bundled SQLite does not type-check generated columns in STRICT tables, so drop them.
     if strict {
         for col in &mut columns {
-            if col.data_type == DataType::Null {
+            if matches!(col.data_type, DataType::Null | DataType::Numeric) {
                 col.data_type = DataType::Integer;
+                col.type_name = None;
+            }
+            if col.data_type == DataType::Any {
+                col.type_name = Some("ANY");
             }
             col.generated = None;
         }
@@ -950,6 +960,23 @@ pub fn generate_create_table<C: Capabilities>(
         strict,
         temporary,
     }))
+}
+
+/// Pick the type name to declare a column of type `data_type` with, when it
+/// is not the name of the type itself. A NUMERIC column is declared with one
+/// of several type names that SQLite gives NUMERIC affinity.
+fn choose_type_name(ctx: &mut Context, data_type: DataType) -> Option<&'static str> {
+    const NUMERIC_NAMES: [&str; 5] = [
+        "NUMERIC",
+        "DECIMAL(10,2)",
+        "BOOLEAN",
+        "DATETIME",
+        "NUMERIC(5)",
+    ];
+    match data_type {
+        DataType::Numeric => Some(NUMERIC_NAMES[ctx.gen_range(NUMERIC_NAMES.len())]),
+        _ => None,
+    }
 }
 
 /// Generate a DROP TABLE statement.
@@ -1054,13 +1081,21 @@ fn generate_alter_table_action<C: Capabilities>(
                 DataType::Real,
                 DataType::Text,
                 DataType::Blob,
+                DataType::Numeric,
+                DataType::Any,
             ];
             let data_type = *ctx.choose(&types).unwrap();
+            let type_name = match data_type {
+                DataType::Any if table.strict => Some("ANY"),
+                DataType::Numeric if table.strict => Some("INTEGER"),
+                _ => choose_type_name(ctx, data_type),
+            };
             let not_null = ctx.gen_bool_with_prob(config.not_null_probability);
 
             Ok(AlterTableAction::AddColumn(Box::new(ColumnDefStmt {
                 name: col_name,
                 data_type,
+                type_name,
                 primary_key: false,
                 not_null,
                 unique: false,
@@ -1706,9 +1741,11 @@ fn generate_check_constraint<C: Capabilities>(
             };
             Ok(Some(expr))
         }
-        // Blob, Null, and array types don't have useful check constraints
+        // Blob, Null, Numeric, Any and array types don't have useful check constraints
         DataType::Blob
         | DataType::Null
+        | DataType::Numeric
+        | DataType::Any
         | DataType::IntegerArray
         | DataType::RealArray
         | DataType::TextArray => Ok(None),

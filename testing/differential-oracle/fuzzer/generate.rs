@@ -476,6 +476,8 @@ fn to_prop_schema(schema: &sql_gen::Schema) -> sql_gen_prop::Schema {
                     sql_gen::DataType::Text => sql_gen_prop::DataType::Text,
                     sql_gen::DataType::Blob => sql_gen_prop::DataType::Blob,
                     sql_gen::DataType::Null => sql_gen_prop::DataType::Null,
+                    sql_gen::DataType::Numeric => sql_gen_prop::DataType::Real,
+                    sql_gen::DataType::Any => sql_gen_prop::DataType::Blob,
                     // Array types have no prop equivalent — map to Blob
                     sql_gen::DataType::IntegerArray
                     | sql_gen::DataType::RealArray

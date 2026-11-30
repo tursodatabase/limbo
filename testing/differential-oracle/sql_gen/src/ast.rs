@@ -1225,6 +1225,10 @@ impl fmt::Display for TemporaryKeyword {
 pub struct ColumnDefStmt {
     pub name: String,
     pub data_type: DataType,
+    /// The type name to write in place of the name of `data_type`, such as
+    /// DECIMAL(10,2) for a NUMERIC column or ANY for an untyped column of a
+    /// STRICT table.
+    pub type_name: Option<&'static str>,
     pub primary_key: bool,
     pub not_null: bool,
     pub unique: bool,
@@ -1237,7 +1241,11 @@ pub struct ColumnDefStmt {
 
 impl fmt::Display for ColumnDefStmt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} {}", self.name, self.data_type)?;
+        match self.type_name {
+            Some(type_name) => write!(f, "{} {type_name}", self.name)?,
+            None if self.data_type == DataType::Any => write!(f, "{}", self.name)?,
+            None => write!(f, "{} {}", self.name, self.data_type)?,
+        }
 
         if self.primary_key {
             write!(f, " PRIMARY KEY")?;
@@ -2476,6 +2484,30 @@ mod tests {
     }
 
     #[test]
+    fn column_display_writes_the_type_name() {
+        let column = |data_type, type_name| ColumnDefStmt {
+            name: "c".to_string(),
+            data_type,
+            type_name,
+            primary_key: false,
+            not_null: true,
+            unique: false,
+            default: None,
+            check: None,
+            generated: None,
+        };
+        assert_eq!(column(DataType::Any, None).to_string(), "c NOT NULL");
+        assert_eq!(
+            column(DataType::Any, Some("ANY")).to_string(),
+            "c ANY NOT NULL"
+        );
+        assert_eq!(
+            column(DataType::Numeric, Some("DECIMAL(10,2)")).to_string(),
+            "c DECIMAL(10,2) NOT NULL"
+        );
+    }
+
+    #[test]
     fn like_display_writes_the_escape_clause() {
         let expr = BinaryOpExpr {
             left: Expr::Literal(Literal::Text("a%".to_string())),
@@ -3306,6 +3338,7 @@ mod tests {
             columns: vec![ColumnDefStmt {
                 name: "id".to_string(),
                 data_type: DataType::Integer,
+                type_name: None,
                 primary_key: true,
                 not_null: true,
                 unique: false,
