@@ -16,7 +16,11 @@
 //!
 //! - **mayAbort**: the statement may fail mid-execution with an ABORT (e.g.
 //!   constraint violation, FK violation, RAISE(ABORT) in a trigger). If a
-//!   multi-write statement can never abort, partial rollback is moot.
+//!   multi-write statement can never abort, partial rollback is moot. The
+//!   analysis here covers the statement's own constraints; the program
+//!   builder adds function calls, halts that raise an ABORT error (such as
+//!   RAISE(ABORT) or a window frame offset check) and trigger bodies that
+//!   may abort as it emits them (`ProgramBuilder::may_abort`).
 //!
 //! Both flags default to `true` (conservative). Each DML translate path calls
 //! into this module to set them to `false` when safe.
@@ -203,8 +207,9 @@ pub(crate) fn set_insert_stmt_journal_flags(
     // expression error strikes mid-statement; the statement needs a savepoint
     // to undo the row. SQLite gets the same effect because it implements
     // RETURNING as an internal trigger.
-    let may_abort = has_triggers
-        || has_returning
+    // A trigger body that may abort marks the builder when it is compiled
+    // (see ProgramBuilder::mark_may_abort), so triggers are not listed here.
+    let may_abort = has_returning
         || has_materialized_views
         || has_index_method
         || has_fks
@@ -322,9 +327,9 @@ pub(crate) fn set_update_stmt_journal_flags(
         || !btree_table.unique_sets.is_empty()
         || plan.indexes_to_update.iter().any(|idx| idx.unique);
 
-    // RETURNING evaluates after the row write; see set_insert_stmt_journal_flags.
-    let may_abort = has_triggers
-        || has_returning
+    // RETURNING evaluates after the row write, and triggers mark the builder
+    // themselves; see set_insert_stmt_journal_flags.
+    let may_abort = has_returning
         || has_materialized_views
         || has_index_method
         || has_fks
@@ -382,10 +387,10 @@ pub(crate) fn set_delete_stmt_journal_flags(
     }
 
     // DELETE has no ON CONFLICT clause, so NOT NULL/CHECK/UNIQUE don't apply —
-    // only triggers (RAISE(ABORT)), FK violations, a RETURNING expression, or
-    // materialized-view maintenance (both evaluated after the row is deleted)
-    // can abort.
-    if !has_triggers && !has_returning && !has_materialized_views && !has_index_method && !has_fks {
+    // only FK violations, a RETURNING expression, or materialized-view
+    // maintenance (both evaluated after the row is deleted) can abort. A
+    // trigger body that may abort marks the builder itself.
+    if !has_returning && !has_materialized_views && !has_index_method && !has_fks {
         program.set_may_abort(false);
     }
     Ok(())

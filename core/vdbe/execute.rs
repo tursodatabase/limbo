@@ -7580,7 +7580,7 @@ pub fn op_decr_jump_zero<C, P>(
             }
         }
         Register::Value(_) | Register::Record(_) => {
-            bail_constraint_error!("datatype mismatch");
+            return crate::error::cold_return(Err(LimboError::DatatypeMismatch.into()));
         }
         Register::Aggregate(_) => {
             mark_unlikely();
@@ -13631,7 +13631,7 @@ pub fn op_must_be_int(
             state.pc = target_pc.as_offset_int();
             return Ok(InsnFunctionStepResult::Step);
         }
-        bail_constraint_error!("datatype mismatch");
+        return crate::error::cold_return(Err(LimboError::DatatypeMismatch.into()));
     }
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
@@ -20744,7 +20744,7 @@ mod tests {
             Ok(_) => panic!("non-integer register must fail"),
             Err(err) => err,
         };
-        assert!(matches!(*err, LimboError::Constraint(message) if message == "datatype mismatch"));
+        assert!(matches!(*err, LimboError::DatatypeMismatch));
         assert_eq!(state.pc, 0);
     }
 

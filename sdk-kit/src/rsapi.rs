@@ -647,6 +647,9 @@ pub enum TursoError {
     NotAdb(String),
     Corrupt(String),
     IoError(std::io::ErrorKind, &'static str),
+    /// A value has the wrong type for the operation, as SQLITE_MISMATCH reports.
+    /// For example, an INTEGER PRIMARY KEY column set to a value that is not an integer.
+    Mismatch(String),
 }
 
 impl TursoStatusCode {
@@ -693,6 +696,7 @@ impl TursoError {
             TursoError::NotAdb(_) => capi::c::turso_status_code_t::TURSO_NOTADB,
             TursoError::Corrupt(_) => capi::c::turso_status_code_t::TURSO_CORRUPT,
             TursoError::IoError(..) => capi::c::turso_status_code_t::TURSO_IOERR,
+            TursoError::Mismatch(_) => capi::c::turso_status_code_t::TURSO_MISMATCH,
         }
     }
 }
@@ -709,7 +713,8 @@ impl Display for TursoError {
             | TursoError::Readonly(s)
             | TursoError::DatabaseFull(s)
             | TursoError::NotAdb(s)
-            | TursoError::Corrupt(s) => f.write_str(s),
+            | TursoError::Corrupt(s)
+            | TursoError::Mismatch(s) => f.write_str(s),
             TursoError::IoError(kind, op) => write!(f, "I/O error ({op}): {kind}"),
         }
     }
@@ -743,6 +748,7 @@ impl From<LimboError> for TursoError {
             LimboError::Raise(_, e) => TursoError::Constraint(e.to_string()),
             LimboError::ConstraintViolation(violation) => TursoError::Constraint(violation.message),
             LimboError::Corrupt(e) => TursoError::Corrupt(e),
+            e @ LimboError::DatatypeMismatch => TursoError::Mismatch(e.to_string()),
             LimboError::NotADB => TursoError::NotAdb("file is not a database".to_string()),
             e @ (LimboError::DatabaseFull | LimboError::SequenceExhausted { .. }) => {
                 TursoError::DatabaseFull(e.to_string())
@@ -1919,6 +1925,16 @@ mod tests {
                 c::turso_status_code_t::TURSO_CONSTRAINT
             ));
         }
+    }
+
+    #[test]
+    fn datatype_mismatch_has_its_own_status_code() {
+        let error = TursoError::from(LimboError::DatatypeMismatch);
+        assert!(
+            matches!(&error, TursoError::Mismatch(message) if message == "datatype mismatch"),
+            "{error:?}"
+        );
+        assert_eq!(error.to_capi_code(), c::turso_status_code_t::TURSO_MISMATCH);
     }
 
     #[test]

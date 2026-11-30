@@ -348,9 +348,9 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
             SQLSTATE_INVALID_TEXT_REPRESENTATION
         }
         LimboError::NullValue => SQLSTATE_NULL_VALUE_NOT_ALLOWED,
-        LimboError::InvalidColumnType | LimboError::InvalidBlobSize(_) => {
-            SQLSTATE_DATATYPE_MISMATCH
-        }
+        LimboError::InvalidColumnType
+        | LimboError::InvalidBlobSize(_)
+        | LimboError::DatatypeMismatch => SQLSTATE_DATATYPE_MISMATCH,
         LimboError::SequenceExhausted { .. } => SQLSTATE_SEQUENCE_LIMIT_EXCEEDED,
         LimboError::TxError(msg) => tx_error_sqlstate(msg),
         LimboError::NoActiveTransaction { .. } => SQLSTATE_NO_ACTIVE_SQL_TRANSACTION,
