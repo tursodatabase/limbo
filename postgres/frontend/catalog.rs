@@ -454,8 +454,8 @@ impl Dialect for PostgresDialect {
                 None,
             ));
         }
-        // The check compares with the name of a table in its letter case,
-        // but with the name of a view in lower case.
+        // The engine looks relations up by the lower-case name. The row type
+        // has the name in the letter case that CREATE gave it.
         let row_type_name = match schema.relation_kind(namespace.id, name) {
             Some(RelationKind::Table | RelationKind::MaterializedView) => Some(
                 schema
@@ -470,7 +470,8 @@ impl Dialect for PostgresDialect {
                     .get_view(namespace.id, name)
                     .expect("relation_kind found a view of this name")
                     .name
-                    .to_ascii_lowercase(),
+                    .as_str()
+                    .to_string(),
             ),
             Some(RelationKind::Sequence | RelationKind::Index) | None => None,
         };
