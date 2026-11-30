@@ -38,9 +38,9 @@ QUERY PLAN
 
 BYTECODE
 addr  opcode             p1   p2   p3  p4            p5  comment
-   0  Init                0  177    0                 0  Start at 177
-   1  Once               55    0    0                 0  goto 55
-   2  BeginSubrtn         3    0    0                 0  r[3]=NULL
+   0  Init                0  179    0                 0  Start at 179
+   1  Goto                0   55    0                 0
+   2  Once               54    0    0                 0  goto 54
    3  Null                0    1    0                 0  r[1]=NULL
    4  InitCoroutine       4   42    5                 0
    5  Null                0   12    0                 0  r[12]=NULL
@@ -92,9 +92,9 @@ addr  opcode             p1   p2   p3  p4            p5  comment
   51  Copy               18   17    0                 0  r[17]=r[18]
   52  Copy               17    1    0                 0  r[1]=r[17]
   53  DecrJumpZero       19   54    0                 0  if (--r[19]==0) goto 54
-  54  Return              3    0    1                 0
-  55  Once              109    0    0                 0  goto 109
-  56  BeginSubrtn        21    0    0                 0  r[21]=NULL
+  54  Return              3    0    0                 0
+  55  Goto                0  109    0                 0
+  56  Once              108    0    0                 0  goto 108
   57  Null                0    2    0                 0  r[2]=NULL
   58  InitCoroutine      22   96   59                 0
   59  Null                0   30    0                 0  r[30]=NULL
@@ -146,7 +146,7 @@ addr  opcode             p1   p2   p3  p4            p5  comment
  105  Copy               36   35    0                 0  r[35]=r[36]
  106  Copy               35    2    0                 0  r[2]=r[35]
  107  DecrJumpZero       37  108    0                 0  if (--r[37]==0) goto 108
- 108  Return             21    0    1                 0
+ 108  Return             21    0    0                 0
  109  Gosub              41  111    0                 0
  110  Goto                0  152    0                 0
  111  Once              151    0    0                 0  goto 151
@@ -192,7 +192,7 @@ addr  opcode             p1   p2   p3  p4            p5  comment
  151  Return             41    0    0                 0
  152  Gosub              41  111    0                 0
  153  OpenRead            7    6    0  k(4,B,B,B,B)   0  table=customers, root=6, iDb=0
- 154  Rewind              7  176    0                 0  Rewind table customers
+ 154  Rewind              7  178    0                 0  Rewind table customers
  155    Once            163    0    0                 0  goto 163
  156    OpenAutoindex     8    0    0                 0  cursor=8
  157    Rewind            4  163    0                 0  Rewind  ephemeral()
@@ -202,18 +202,20 @@ addr  opcode             p1   p2   p3  p4            p5  comment
  161      IdxInsert       8   62   59                 0  key=r[62]
  162    Next              4  158    0                 0
  163    RowId             7   63    0                 0  r[63]=customers.rowid
- 164    Copy              1   64    0                 0  r[64]=r[1]
- 165    IsNull           64  175    0                 0  if (r[64]==NULL) goto 175
- 166    SeekGT            8  175   63                 0  key=[63..64]
- 167      IdxGT           8  175   63                 0  key=[63..63]
- 168      DeferredSeek    8    4    0                 0
- 169      ColumnRange     4    0   39  2              0  r[39..40]=ephemeral().customer_id..total
- 170      Column          7    1   56                 0  r[56]=customers.name
- 171      Column          8    1   57                 0  r[57]=ephemeral(ephemeral_subquery_t5).total
- 172      Copy            2   58    0                 0  r[58]=r[2]
- 173      ResultRow      56    3    0                 0  output=r[56..58]
- 174    Next              8  167    0                 0
- 175  Next                7  155    0                 1
- 176  Halt                0    0    0                 0
- 177  Transaction         0    1   11                 0  iDb=0 tx_mode=Read
- 178  Goto                0    1    0                 0
+ 164    Gosub             3    2    0                 0
+ 165    Copy              1   64    0                 0  r[64]=r[1]
+ 166    IsNull           64  177    0                 0  if (r[64]==NULL) goto 177
+ 167    SeekGT            8  177   63                 0  key=[63..64]
+ 168      IdxGT           8  177   63                 0  key=[63..63]
+ 169      DeferredSeek    8    4    0                 0
+ 170      ColumnRange     4    0   39  2              0  r[39..40]=ephemeral().customer_id..total
+ 171      Column          7    1   56                 0  r[56]=customers.name
+ 172      Column          8    1   57                 0  r[57]=ephemeral(ephemeral_subquery_t5).total
+ 173      Gosub          21   56    0                 0
+ 174      Copy            2   58    0                 0  r[58]=r[2]
+ 175      ResultRow      56    3    0                 0  output=r[56..58]
+ 176    Next              8  168    0                 0
+ 177  Next                7  155    0                 1
+ 178  Halt                0    0    0                 0
+ 179  Transaction         0    1   11                 0  iDb=0 tx_mode=Read
+ 180  Goto                0    1    0                 0

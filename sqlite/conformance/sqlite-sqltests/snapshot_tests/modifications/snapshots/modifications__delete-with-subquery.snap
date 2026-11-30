@@ -21,49 +21,52 @@ QUERY PLAN
 
 BYTECODE
 addr  opcode            p1  p2  p3  p4            p5  comment
-   0  Init               0  43   0                 0  Start at 43
+   0  Init               0  46   0                 0  Start at 46
    1  OpenWrite          1   5   0                 0  root=5; iDb=0
    2  OpenWrite          2  13   0                 0  root=13; iDb=0
    3  OpenWrite          3  12   0                 0  root=12; iDb=0
    4  Null               0   1   0                 0  r[1]=NULL
-   5  Once              15   0   0                 0  goto 15
-   6  OpenEphemeral      0   0   0                 0  cursor=0 is_table=false
-   7  OpenRead           4   3   0  k(4,B,B,B,B)   0  table=users, root=3, iDb=0
-   8  Rewind             4  15   0                 0  Rewind table users
-   9    Column           4   3   4  active         0  r[4]=users.status
-  10    Ne               4   5  14  Binary         0  if r[4]!=r[5] goto 14
-  11    RowId            4   2   0                 0  r[2]=users.rowid
-  12    MakeRecord       2   1   6                 0  r[6]=mkrec(r[2..2]); for ephemeral_index_where_sub_t2
-  13    IdxInsert        0   6   0                 8  key=r[6]
-  14  Next               4   9   0                 1
-  15  OpenRead           3  12   0  k(2,B)         0  index=idx_orders_user_id, root=12, iDb=0
-  16  NullRow            0   0   0                 0  Set cursor 0 to a (pseudo) NULL row
-  17  Rewind             0  27   0                 0  Rewind  ephemeral(ephemeral_index_where_sub_t2)
-  18    Column           0   0   8                 0  r[8]=ephemeral(ephemeral_index_where_sub_t2).id
-  19    IsNull           8  26   0                 0  if (r[8]==NULL) goto 26
-  20    SeekGE           3  26   8                 0  key=[8..8]
-  21      IdxGT          3  26   8                 0  key=[8..8]
-  22      DeferredSeek   3   1   0                 0
-  23      IdxRowId       3   7   0                 0  r[7]=cursor 3 for index idx_orders_user_id.rowid
-  24      RowSetAdd      1   7   0                 0
-  25    Next             3  21   0                 0
-  26  Next               0  18   0                 0
-  27  Close              1   0   0                 0
-  28  OpenWrite          1   5   0                 0  root=5; iDb=0
-  29  OpenWrite          5  13   0                 0  root=13; iDb=0
-  30  OpenWrite          6  12   0                 0  root=12; iDb=0
-  31    RowSetRead       1  42   9                 0
-  32    NotExists        1  41   9                 0
-  33    NotExists        1  41   9                 0
-  34    Column           1   2  10                 0  r[10]=orders.product_id
-  35    RowId            1  11   0                 0  r[11]=orders.rowid
-  36    IdxDelete        2  10   2                 1
-  37    Column           1   1  12                 0  r[12]=orders.user_id
-  38    RowId            1  13   0                 0  r[13]=orders.rowid
-  39    IdxDelete        3  12   2                 1
-  40    Delete           1   0   0  orders         0
-  41  Goto               0  31   0                 0
-  42  Halt               0   0   0                 0
-  43  Transaction        0   2  10                 0  iDb=0 tx_mode=Write
-  44  String8            0   5   0  inactive       0  r[5]='inactive'
-  45  Goto               0   1   0                 0
+   5  Goto               0  17   0                 0
+   6  Once              16   0   0                 0  goto 16
+   7  OpenEphemeral      0   0   0                 0  cursor=0 is_table=false
+   8  OpenRead           4   3   0  k(4,B,B,B,B)   0  table=users, root=3, iDb=0
+   9  Rewind             4  16   0                 0  Rewind table users
+  10    Column           4   3   5  active         0  r[5]=users.status
+  11    Ne               5   6  15  Binary         0  if r[5]!=r[6] goto 15
+  12    RowId            4   3   0                 0  r[3]=users.rowid
+  13    MakeRecord       3   1   7                 0  r[7]=mkrec(r[3..3]); for ephemeral_index_where_sub_t2
+  14    IdxInsert        0   7   0                 8  key=r[7]
+  15  Next               4  10   0                 1
+  16  Return             2   0   0                 0
+  17  OpenRead           3  12   0  k(2,B)         0  index=idx_orders_user_id, root=12, iDb=0
+  18  Gosub              2   6   0                 0
+  19  NullRow            0   0   0                 0  Set cursor 0 to a (pseudo) NULL row
+  20  Rewind             0  30   0                 0  Rewind  ephemeral(ephemeral_index_where_sub_t2)
+  21    Column           0   0   9                 0  r[9]=ephemeral(ephemeral_index_where_sub_t2).id
+  22    IsNull           9  29   0                 0  if (r[9]==NULL) goto 29
+  23    SeekGE           3  29   9                 0  key=[9..9]
+  24      IdxGT          3  29   9                 0  key=[9..9]
+  25      DeferredSeek   3   1   0                 0
+  26      IdxRowId       3   8   0                 0  r[8]=cursor 3 for index idx_orders_user_id.rowid
+  27      RowSetAdd      1   8   0                 0
+  28    Next             3  24   0                 0
+  29  Next               0  21   0                 0
+  30  Close              1   0   0                 0
+  31  OpenWrite          1   5   0                 0  root=5; iDb=0
+  32  OpenWrite          5  13   0                 0  root=13; iDb=0
+  33  OpenWrite          6  12   0                 0  root=12; iDb=0
+  34    RowSetRead       1  45  10                 0
+  35    NotExists        1  44  10                 0
+  36    NotExists        1  44  10                 0
+  37    Column           1   2  11                 0  r[11]=orders.product_id
+  38    RowId            1  12   0                 0  r[12]=orders.rowid
+  39    IdxDelete        2  11   2                 1
+  40    Column           1   1  13                 0  r[13]=orders.user_id
+  41    RowId            1  14   0                 0  r[14]=orders.rowid
+  42    IdxDelete        3  13   2                 1
+  43    Delete           1   0   0  orders         0
+  44  Goto               0  34   0                 0
+  45  Halt               0   0   0                 0
+  46  Transaction        0   2  10                 0  iDb=0 tx_mode=Write
+  47  String8            0   6   0  inactive       0  r[6]='inactive'
+  48  Goto               0   1   0                 0
