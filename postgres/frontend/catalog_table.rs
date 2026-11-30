@@ -38,13 +38,16 @@ use turso_core::{
 use turso_ext::{
     ConstraintInfo, ConstraintOp, ConstraintUsage, IndexInfo, OrderByInfo, ResultCode,
 };
-use turso_pg_catalog::{BuiltinRows, CatalogTable, PgDescription};
+use turso_pg_catalog::{BuiltinRows, CatalogTable, PgAttribute, PgDescription};
 use turso_sqlite::SqliteDialect;
 
 /// Each catalog that the frontend serves from its built-in rows and its
 /// stored table.
-static CATALOG_TABLES: LazyLock<[Catalog; 1]> = LazyLock::new(|| {
+static CATALOG_TABLES: LazyLock<[Catalog; 2]> = LazyLock::new(|| {
     [
+        // The statements that create, change and drop a relation write it.
+        // Its built-in rows come from the frontend (see crate::attributes).
+        Catalog::with_rows::<PgAttribute>(crate::attributes::catalog_attributes()),
         // COMMENT ON and the statements that drop an object with a comment
         // write it.
         Catalog::of::<PgDescription>(),
@@ -117,13 +120,26 @@ pub(crate) struct Catalog {
 
 impl Catalog {
     fn of<C: CatalogTable>() -> Self {
+        Self::with_rows::<C>(C::ROWS)
+    }
+
+    /// The catalog `C` with the built-in rows `rows` in place of those of
+    /// `C`, for a catalog whose rows `postgres.bki` does not have. `rows`
+    /// has the key of the rows of `C`.
+    fn with_rows<C: CatalogTable>(rows: &'static dyn BuiltinRows) -> Self {
+        assert_eq!(
+            rows.key_columns(),
+            C::ROWS.key_columns(),
+            "the built-in rows of {} have its key",
+            C::NAME
+        );
         // FIXME(registered-types): see parse_catalog_sql.
         let table = BTreeTable::from_stored_sql(&SqliteDialect, C::CREATE_SQL, 0, false)
             .unwrap_or_else(|error| {
                 panic!("the CREATE TABLE of {} is malformed: {error}", C::NAME)
             });
         let columns = column_names(&table);
-        let key = C::ROWS.key_columns();
+        let key = rows.key_columns();
         let create_sql = std::iter::once(table.to_sql_as(C::NAME))
             .chain(C::INDEX_SQL.iter().map(|sql| index_sql(sql, C::NAME)))
             .collect();
@@ -150,7 +166,7 @@ impl Catalog {
         Self {
             table,
             table_oid: i64::from(C::OID),
-            rows: C::ROWS,
+            rows,
             create_sql,
             select_sql,
             key_index,

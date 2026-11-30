@@ -1273,7 +1273,9 @@ fn catalog_class_rows_match_the_exposed_attributes(db: TempDatabase) {
         .run_collect_rows()
         .unwrap();
     assert_eq!(rows, vec![vec![Value::from_i64(1259), Value::from_i64(11)]]);
-    let rows = conn.prepare_engine_schema_statement("SELECT c.relname, c.relnatts, count(a.attnum) FROM main.pg_class c LEFT JOIN pg_attribute a ON a.attrelid=c.oid AND a.attnum>0 WHERE c.oid<16384 GROUP BY c.oid, c.relname, c.relnatts HAVING c.relnatts<>count(a.attnum)").unwrap().run_collect_rows().unwrap();
+    // A statement of the engine reads the stored rows of pg_attribute,
+    // without the built-in rows, so the user's statement reads it.
+    let rows = pg.prepare("SELECT c.relname, c.relnatts, count(a.attnum) FROM pg_class c LEFT JOIN pg_attribute a ON a.attrelid=c.oid AND a.attnum>0 WHERE c.oid<16384 GROUP BY c.oid, c.relname, c.relnatts HAVING c.relnatts<>count(a.attnum)").unwrap().run_collect_rows().unwrap();
     assert!(rows.is_empty(), "{rows:?}");
 }
 

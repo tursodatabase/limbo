@@ -90,6 +90,24 @@ and only a superuser comments on a schema. A new database has the built-in
 empty `COMMENT ON SCHEMA` statement for it. Every role reads `pg_description`,
 and no statement of a user writes it other than `COMMENT ON`.
 
+`pg_catalog.pg_attribute` has the columns of PostgreSQL 18. Its rows for the
+catalog relations that `pg_class` lists come from the running binary and are
+not stored in the database file. Its rows for the tables, indexes, views,
+materialized views and sequences that statements create are stored in the
+file, in the transaction of the statement that creates, changes or drops the
+relation. Every role reads `pg_attribute`, and no statement of a user writes
+it directly. Some values differ from PostgreSQL:
+
+- After `ALTER TABLE ... DROP COLUMN`, the columns after the dropped column get
+  the numbers before theirs. PostgreSQL keeps the numbers, and keeps a row for
+  the dropped column with `attisdropped` true.
+- After `ALTER TABLE ... RENAME COLUMN`, a view that selects the column gets
+  the new name of the column, as `SELECT * FROM` the view does. PostgreSQL
+  keeps the old name. An index keeps the name of its column, as in PostgreSQL.
+- `attlen`, `attbyval`, `attalign` and `attcollation` are not those of the
+  type of the column.
+- The system columns, such as `ctid` and `xmin`, have no rows.
+
 The public schema reports `pg_database_owner` as its owner, with `CREATE` and
 `USAGE` for that role and `USAGE` for `PUBLIC`, matching PostgreSQL's defaults.
 The catalogs and role-name lookup expose this built-in role alongside `turso`.

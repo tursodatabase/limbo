@@ -36,8 +36,8 @@ use turso_core::{
     emit_sqlite_sequence_row_read, emit_sqlite_sequence_row_write, to_u32, AccessStatement,
     Catalog, CatalogApply, CatalogCmd, CmdContext, CmdOrigin, CmpInsFlags, CollationSeq,
     Connection, CreateTable, CursorType, DropColumn, InsertFlags, Insn, LimboError, LoadStep,
-    NewOwner, Numeric, OwnerColumn, ProgramBuilder, RegisterOrLiteral, RelationName, SqliteCatalog,
-    Value,
+    NewOwner, Numeric, OwnerColumn, ProgramBuilder, RegisterOrLiteral, RelationName, RenameColumn,
+    SqliteCatalog, Value,
 };
 
 use turso_core::MAIN_DB_ID;
@@ -48,6 +48,7 @@ use turso_pg_parser::sqlstate::{
 };
 
 use crate::acl::{Acl, Privileges, PUBLIC_OID};
+use crate::attributes::{self, Attribute, AttributeWriter};
 use crate::auth_members::role_does_not_exist;
 use crate::catalog::{engine_role_by_name, role_oid, role_oid_by_name};
 use crate::descriptions::{emit_delete_comments, Dropped};
@@ -269,16 +270,16 @@ impl ClassCatalog {
             catalog.relation_metadata(schema, &relations, class)?;
         }
         // The file stores only user relations. Built-in identities belong to the binary.
-        for &(oid, name, kind, _) in crate::catalog::BUILTIN_CATALOGS {
+        for relation in crate::catalog::BUILTIN_CATALOGS {
             catalog.add(RelationClass {
-                oid,
-                relname: name.to_string(),
+                oid: relation.oid,
+                relname: relation.name.to_string(),
                 relnamespace: NamespaceId::ROOT,
-                relkind: kind,
+                relkind: relation.kind,
                 relowner: RoleId::SUPERUSER,
                 relownedby: 0,
                 relownedbycolumn: None,
-                engine_name: Some(name.to_string()),
+                engine_name: Some(relation.name.to_string()),
                 relindrelid: 0,
                 relacl: None,
                 relrowsecurity: false,
@@ -427,17 +428,17 @@ impl ClassCatalog {
             })
             .map(|class| {
                 let (natts, has_index, checks, shared) = if class.oid < FIRST_NORMAL_OBJECT_ID {
-                    let &(_, name, _, shared) = crate::catalog::BUILTIN_CATALOGS
+                    let relation = crate::catalog::BUILTIN_CATALOGS
                         .iter()
-                        .find(|&&(oid, _, _, _)| oid == class.oid)
+                        .find(|relation| relation.oid == class.oid)
                         .expect("built-in identity");
                     (
-                        crate::catalog::builtin_catalog_columns(schema, name).len(),
+                        crate::catalog::builtin_catalog_columns(relation.name).len(),
                         // FIXME(pg-catalog): Catalog indexes are not implemented.
                         // Derive this flag from their identities when they are.
                         false,
                         0,
-                        shared,
+                        relation.shared,
                     )
                 } else {
                     let (natts, has_index, checks) = self
@@ -917,7 +918,23 @@ impl Catalog for PostgresCatalog {
             CatalogCmd::CreateIndex(index) => {
                 if let Some(rows) = ClassRowWriter::open(program, ctx, true)? {
                     let table_oid = rows.oid_of(index.namespace, index.table);
-                    rows.new_relation(
+                    let table = ctx
+                        .schema
+                        .get_btree_table(index.namespace, index.table)
+                        .ok_or_else(|| {
+                            LimboError::InternalError(format!(
+                                "the table {} of a new index is not in the schema",
+                                index.table
+                            ))
+                        })?;
+                    let attributes = attributes::index_attributes(
+                        ctx.connection,
+                        ctx.schema,
+                        index.namespace,
+                        &table,
+                        index.index,
+                    )?;
+                    let oid_reg = rows.new_relation(
                         program,
                         NewRelation {
                             namespace: index.namespace,
@@ -928,6 +945,7 @@ impl Catalog for PostgresCatalog {
                             indexed_table: IndexedTable::Oid(table_oid),
                         },
                     )?;
+                    rows.new_attributes(program, oid_reg, &attributes);
                 }
             }
             CatalogCmd::DropIndex(index) => {
@@ -937,7 +955,7 @@ impl Catalog for PostgresCatalog {
             }
             CatalogCmd::CreateSequence(sequence) => {
                 if let Some(rows) = ClassRowWriter::open(program, ctx, true)? {
-                    rows.new_relation(
+                    let oid_reg = rows.new_relation(
                         program,
                         NewRelation::of_relation(
                             sequence.namespace,
@@ -945,6 +963,11 @@ impl Catalog for PostgresCatalog {
                             RelationKind::Sequence,
                         ),
                     )?;
+                    rows.new_attributes(
+                        program,
+                        oid_reg,
+                        &attributes::sequence_attributes(ctx.schema),
+                    );
                 }
             }
             CatalogCmd::DropSequence(sequence) => {
@@ -970,7 +993,13 @@ impl Catalog for PostgresCatalog {
             }
             CatalogCmd::CreateView(view) => {
                 if let Some(rows) = ClassRowWriter::open(program, ctx, true)? {
-                    rows.new_relation(
+                    let attributes = attributes::view_attributes(
+                        ctx.schema,
+                        view.namespace,
+                        view.columns,
+                        view.select,
+                    )?;
+                    let oid_reg = rows.new_relation(
                         program,
                         NewRelation {
                             name: view.written_name.as_str(),
@@ -981,11 +1010,18 @@ impl Catalog for PostgresCatalog {
                             )
                         },
                     )?;
+                    rows.new_attributes(program, oid_reg, &attributes);
                 }
             }
             CatalogCmd::CreateMaterializedView(view) => {
                 if let Some(rows) = ClassRowWriter::open(program, ctx, true)? {
-                    rows.new_relation(
+                    let attributes = attributes::view_attributes(
+                        ctx.schema,
+                        view.namespace,
+                        view.columns,
+                        view.select,
+                    )?;
+                    let oid_reg = rows.new_relation(
                         program,
                         NewRelation {
                             name: view.written_name.as_str(),
@@ -996,6 +1032,7 @@ impl Catalog for PostgresCatalog {
                             )
                         },
                     )?;
+                    rows.new_attributes(program, oid_reg, &attributes);
                 }
             }
             CatalogCmd::DropView(view) => {
@@ -1030,6 +1067,7 @@ impl Catalog for PostgresCatalog {
                     column.old_name,
                     column.new_name.as_str(),
                 )?;
+                emit_renamed_column_attributes(program, ctx, column)?;
             }
             CatalogCmd::AlterColumn(column) => {
                 rename_owner_column(
@@ -1040,8 +1078,16 @@ impl Catalog for PostgresCatalog {
                     column.old_name,
                     column.definition.col_name.as_str(),
                 )?;
+                emit_changed_attributes(
+                    program,
+                    ctx,
+                    &[ChangedColumns {
+                        namespace: column.namespace,
+                        name: column.table,
+                        attributes: attributes::table_attributes(ctx.schema, column.altered_table),
+                    }],
+                )?;
             }
-            // Column metadata is derived from the schema by the virtual catalog.
             CatalogCmd::AddColumn(column) => {
                 if ctx.database_id == MAIN_DB_ID {
                     refuse_changed_view_width(
@@ -1051,6 +1097,15 @@ impl Catalog for PostgresCatalog {
                         column.table,
                     )?;
                 }
+                emit_changed_attributes(
+                    program,
+                    ctx,
+                    &[ChangedColumns {
+                        namespace: column.namespace,
+                        name: column.name,
+                        attributes: attributes::table_attributes(ctx.schema, column.table),
+                    }],
+                )?;
             }
             // The statement drops the sequences that the column owns
             // itself, each with its class row.
@@ -1062,6 +1117,15 @@ impl Catalog for PostgresCatalog {
                 if ctx.origin != CmdOrigin::Engine && ctx.database_id == MAIN_DB_ID {
                     emit_dropped_column_comments(program, ctx, column)?;
                 }
+                emit_changed_attributes(
+                    program,
+                    ctx,
+                    &[ChangedColumns {
+                        namespace: column.namespace,
+                        name: column.name,
+                        attributes: attributes::table_attributes(ctx.schema, column.table),
+                    }],
+                )?;
             }
             // A trigger has no class row, and neither has a virtual table,
             // a type, a domain or a schema.
@@ -1233,15 +1297,23 @@ fn emit_new_table_rows(
         return Ok(());
     };
     let btree = table.table;
+    rows.new_attributes(
+        program,
+        Some(table_oid_reg),
+        &attributes::table_attributes(rows.schema, btree),
+    );
     let mut automatic_indexes = table.automatic_indexes.iter();
     let mut chosen_names = vec![table.written_name.as_str().to_string()];
+    // `positions` are the positions of the columns of the index in the
+    // table.
     let mut new_index = |program: &mut ProgramBuilder,
                          key: ConstraintKey<'_>,
-                         engine_name: Option<&str>|
+                         engine_name: Option<&str>,
+                         positions: Vec<usize>|
      -> turso_core::Result<()> {
         let name = constraint_index_name(rows.schema, table, key, &chosen_names)?;
         chosen_names.push(name.clone());
-        rows.new_relation(
+        let oid_reg = rows.new_relation(
             program,
             NewRelation {
                 namespace: table.namespace,
@@ -1252,10 +1324,15 @@ fn emit_new_table_rows(
                 indexed_table: IndexedTable::Register(table_oid_reg),
             },
         )?;
+        rows.new_attributes(
+            program,
+            oid_reg,
+            &attributes::key_attributes(rows.schema, btree, positions),
+        );
         Ok(())
     };
-    if btree.get_rowid_alias_column().is_some() {
-        new_index(program, ConstraintKey::PrimaryKey, None)?;
+    if let Some((position, _)) = btree.get_rowid_alias_column() {
+        new_index(program, ConstraintKey::PrimaryKey, None, vec![position])?;
     }
     for set in &btree.unique_sets {
         if btree.get_rowid_alias_column().is_some() && set.is_primary_key {
@@ -1269,7 +1346,22 @@ fn emit_new_table_rows(
         } else {
             ConstraintKey::Unique(set)
         };
-        new_index(program, key, Some(&index.name))?;
+        let positions = set
+            .columns
+            .iter()
+            .map(|column| {
+                btree
+                    .get_column(&column.name)
+                    .map(|(position, _)| position)
+                    .ok_or_else(|| {
+                        LimboError::InternalError(format!(
+                            "a key of {} has no column {}",
+                            table.name, column.name
+                        ))
+                    })
+            })
+            .collect::<turso_core::Result<_>>()?;
+        new_index(program, key, Some(&index.name), positions)?;
     }
     Ok(())
 }
@@ -1391,12 +1483,92 @@ fn rename_owner_column(
     Ok(())
 }
 
+/// The columns that a statement gives the relation `name` of `namespace`.
+struct ChangedColumns<'a> {
+    namespace: NamespaceId,
+    name: &'a str,
+    attributes: Vec<Attribute>,
+}
+
+/// Replaces the rows of `pg_attribute` of each relation of `changed`, whose
+/// columns the statement changes. A relation without a class row, such as
+/// one of the engine, has no rows.
+fn emit_changed_attributes(
+    program: &mut ProgramBuilder,
+    ctx: &CmdContext<'_>,
+    changed: &[ChangedColumns<'_>],
+) -> turso_core::Result<()> {
+    if !writes_class_rows(ctx)? {
+        return Ok(());
+    }
+    let oids: Vec<(i64, &[Attribute])> = changed
+        .iter()
+        .filter_map(|relation| {
+            let class =
+                class_catalog(ctx.schema)?.get_by_name(relation.namespace, relation.name)?;
+            Some((class.oid, relation.attributes.as_slice()))
+        })
+        .collect();
+    if oids.is_empty() {
+        return Ok(());
+    }
+    let Some(writer) = AttributeWriter::open(program, ctx.schema)? else {
+        return Ok(());
+    };
+    for (oid, attributes) in oids {
+        writer.replace(program, oid, attributes);
+    }
+    Ok(())
+}
+
+/// Replaces the rows of `pg_attribute` of the table whose column the
+/// statement renames, and of the views of the main database that get new
+/// column names with it.
+///
+/// PostgreSQL does not rename the column of an index or of a view with the
+/// column of the table. An index here keeps its name too, but a view that
+/// selects the column gets its new name, as the schema gives it.
+fn emit_renamed_column_attributes(
+    program: &mut ProgramBuilder,
+    ctx: &CmdContext<'_>,
+    column: &RenameColumn<'_>,
+) -> turso_core::Result<()> {
+    let Some(table) = ctx.schema.get_btree_table(column.namespace, column.table) else {
+        return Ok(());
+    };
+    let mut table_attributes = attributes::table_attributes(ctx.schema, &table);
+    for attribute in &mut table_attributes {
+        if attribute.name.eq_ignore_ascii_case(column.old_name) {
+            attribute.name = column.new_name.as_str().to_string();
+        }
+    }
+    let mut changed = vec![ChangedColumns {
+        namespace: column.namespace,
+        name: column.table,
+        attributes: table_attributes,
+    }];
+    for view in column.views {
+        if view.namespace.database_id != MAIN_DB_ID {
+            continue;
+        }
+        changed.push(ChangedColumns {
+            namespace: view.namespace.id,
+            name: &view.name,
+            attributes: attributes::columns_attributes(ctx.schema, &view.columns),
+        });
+    }
+    emit_changed_attributes(program, ctx, &changed)
+}
+
 /// Writes the class rows that one statement changes, with cursors that it
 /// opens once.
 struct ClassRowWriter<'a> {
     schema: &'a Schema,
     connection: &'a Arc<Connection>,
     cursors: ClassTableCursors,
+    /// The writer of the rows of `pg_attribute` of the relations. None when
+    /// the database has no stored `pg_attribute`.
+    attributes: Option<AttributeWriter>,
 }
 
 impl<'a> ClassRowWriter<'a> {
@@ -1412,12 +1584,30 @@ impl<'a> ClassRowWriter<'a> {
         if !writes_class_rows(ctx)? {
             return Ok(None);
         }
-        let cursors = open_class_table_for_writing(program, ctx.schema, allocates_oids)?;
-        Ok(cursors.map(|cursors| Self {
+        let Some(cursors) = open_class_table_for_writing(program, ctx.schema, allocates_oids)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
             schema: ctx.schema,
             connection: ctx.connection,
             cursors,
+            attributes: AttributeWriter::open(program, ctx.schema)?,
         }))
+    }
+
+    /// Inserts the rows of `pg_attribute` of a relation that the statement
+    /// creates, whose oid is in `oid_reg`. An engine relation has no oid
+    /// and no rows.
+    fn new_attributes(
+        &self,
+        program: &mut ProgramBuilder,
+        oid_reg: Option<usize>,
+        attributes: &[Attribute],
+    ) {
+        if let (Some(writer), Some(oid_reg)) = (&self.attributes, oid_reg) {
+            writer.insert(program, oid_reg, attributes);
+        }
     }
 
     /// Inserts the class row of a relation that the statement creates, and
@@ -1472,6 +1662,9 @@ impl<'a> ClassRowWriter<'a> {
             return Ok(());
         };
         emit_delete_comments(program, self.schema, class.oid, Dropped::Relation)?;
+        if let Some(writer) = &self.attributes {
+            writer.delete(program, class.oid);
+        }
         emit_class_row_delete(program, &self.cursors, namespace, name);
         Ok(())
     }
@@ -1492,6 +1685,9 @@ impl<'a> ClassRowWriter<'a> {
             return Ok(());
         };
         emit_delete_comments(program, self.schema, class.oid, Dropped::Relation)?;
+        if let Some(writer) = &self.attributes {
+            writer.delete(program, class.oid);
+        }
         emit_class_row_delete_rowid_primary_key_index(program, &self.cursors, namespace, table_oid);
         Ok(())
     }

@@ -118,6 +118,16 @@ built-in comments. One of them is the `standard public schema` comment of
 0A000, so a built-in comment cannot be changed or removed. A built-in comment names its object by the
 oid of PostgreSQL, and `pg_proc` has other oids, so `obj_description(oid)`
 without a catalog name can return the built-in comment of another object.
+`pg_attribute` has the columns of PostgreSQL 18. Its rows for the catalog
+relations come from the running binary. Its rows for the relations of users
+are stored, and the statements that create, change or drop a relation write
+them in their own transaction. After `DROP COLUMN` the columns after the
+dropped column get the numbers before theirs, where PostgreSQL keeps the
+numbers and a row with `attisdropped`. After `RENAME COLUMN` a view that
+selects the column gets the new name, where PostgreSQL keeps the old name; an
+index keeps the old name, as in PostgreSQL. `attlen`, `attbyval`, `attalign`
+and `attcollation` are not those of the type, and the system columns, such
+as `ctid`, have no rows.
 The catalog does not have the comments that PostgreSQL's `initdb` adds after
 `postgres.bki`, such as those of the system views. Dropping a relation, a
 column or a schema deletes its comments. The public schema reports
