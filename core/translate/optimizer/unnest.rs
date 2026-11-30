@@ -137,8 +137,8 @@ use crate::translate::{
     },
     plan::{
         plan_is_correlated, Distinctness, GroupBy, JoinInfo, JoinOrigin, JoinType, JoinedTable,
-        QueryDestination, ResultSetColumn, SelectPlan, SubqueryState, TableReferences, WhereTerm,
-        WhereTermOrigin,
+        NonFromClauseSubquery, QueryDestination, ResultSetColumn, SelectPlan, SubqueryState,
+        TableReferences, WhereTerm, WhereTermOrigin,
     },
 };
 use crate::util::exprs_are_equivalent;
@@ -307,8 +307,9 @@ fn try_rewrite_in(
     //
     // A subquery in the result expression or the inner WHERE runs the first
     // time its result is read, so its error is raised on the first inner row
-    // that reads it, which can come after the match. EXISTS stops at its first
-    // row as a semi-join does, so it does not need this check.
+    // that reads it, which can come after the match. So keep IN as a subquery
+    // when such a nested subquery can fail. EXISTS stops at its first row as a
+    // semi-join does, so it does not need this check.
     if inner_plan.result_columns.len() != 1
         || expression_can_fail_on_input(
             &left,
@@ -318,11 +319,11 @@ fn try_rewrite_in(
             &right,
             &TypeEnv::new(Some(&inner_plan.table_references), resolver),
         )
-        || expr_references_any_subquery(&right)
+        || reads_subquery_that_can_fail(&right, inner_plan, resolver)
         || inner_plan
             .where_clause
             .iter()
-            .any(|term| expr_references_any_subquery(&term.expr))
+            .any(|term| reads_subquery_that_can_fail(&term.expr, inner_plan, resolver))
     {
         return Ok(false);
     }
@@ -340,6 +341,109 @@ fn try_rewrite_in(
         Some(extra_term),
         resolver,
     )
+}
+
+/// Return whether `expr` reads the result of a subquery of `plan` that can
+/// raise an error when it runs. A subquery that is not found counts as one
+/// that can fail.
+fn reads_subquery_that_can_fail(expr: &Expr, plan: &SelectPlan, resolver: &Resolver<'_>) -> bool {
+    let mut can_fail = false;
+    walk_expr(expr, &mut |e: &Expr| -> Result<WalkControl> {
+        if let Expr::SubqueryResult { subquery_id, .. } = e {
+            can_fail |= plan
+                .non_from_clause_subqueries
+                .iter()
+                .find(|subquery| subquery.internal_id == *subquery_id)
+                .is_none_or(|subquery| subquery_can_fail(subquery, resolver));
+        }
+        Ok(if can_fail {
+            WalkControl::SkipChildren
+        } else {
+            WalkControl::Continue
+        })
+    })
+    .expect("walking an expression cannot fail");
+    can_fail
+}
+
+/// Return whether running a subquery can raise an error. Anything this
+/// function does not check counts as able to fail.
+fn subquery_can_fail(subquery: &NonFromClauseSubquery, resolver: &Resolver<'_>) -> bool {
+    if subquery.correlated {
+        return true;
+    }
+    // The PostgreSQL dialect raises an error when a scalar subquery returns
+    // more than one row.
+    if matches!(subquery.query_type, ast::SubqueryType::RowValue { .. })
+        && resolver
+            .catalog
+            .dialect
+            .rejects_scalar_subquery_with_several_rows()
+    {
+        return true;
+    }
+    let SubqueryState::Unevaluated { plan: Some(plan) } = &subquery.state else {
+        return true;
+    };
+    let Plan::Select(plan) = plan.as_ref() else {
+        return true;
+    };
+    select_plan_can_fail(plan, resolver)
+}
+
+/// Return whether running a SELECT that does not read the outer query can
+/// raise an error. Anything this function does not check counts as able to
+/// fail.
+fn select_plan_can_fail(plan: &SelectPlan, resolver: &Resolver<'_>) -> bool {
+    if plan.window.is_some()
+        || !plan.aggregates.is_empty()
+        || plan
+            .table_references
+            .joined_tables()
+            .iter()
+            .any(|table| !matches!(table.table, Table::BTree(_)))
+    {
+        return true;
+    }
+    // SQLite raises "datatype mismatch" for a LIMIT or OFFSET that is not an
+    // integer, so only an integer literal cannot fail.
+    if plan
+        .limit
+        .as_deref()
+        .is_some_and(|e| !is_integer_literal(e))
+        || plan
+            .offset
+            .as_deref()
+            .is_some_and(|e| !is_integer_literal(e))
+    {
+        return true;
+    }
+    let group_by_exprs = plan.group_by.iter().flat_map(|group_by| {
+        group_by
+            .exprs
+            .iter()
+            .chain(group_by.having.iter().flatten())
+    });
+    let env = TypeEnv::new(Some(&plan.table_references), resolver);
+    let can_fail = plan
+        .result_columns
+        .iter()
+        .map(|column| &column.expr)
+        .chain(plan.where_clause.iter().map(|term| &term.expr))
+        .chain(group_by_exprs)
+        .chain(plan.order_by.iter().map(|(expr, _, _)| expr.as_ref()))
+        .chain(plan.values.iter().flatten().map(|expr| expr.as_ref()))
+        .any(|expr| expression_can_fail_on_input(expr, &env));
+    can_fail
+        || plan
+            .non_from_clause_subqueries
+            .iter()
+            .any(|subquery| subquery_can_fail(subquery, resolver))
+}
+
+/// Return whether `expr` is an integer literal.
+fn is_integer_literal(expr: &Expr) -> bool {
+    matches!(expr, Expr::Literal(ast::Literal::Numeric(n)) if n.parse::<i64>().is_ok())
 }
 
 /// Move one simple subquery into the outer query as a semi-join or anti-join.

@@ -366,3 +366,34 @@ expect {
     2
     3
 }
+
+# An IN whose inner WHERE reads an uncorrelated subquery that cannot fail still
+# becomes a semi-join. The subquery runs at its first use, but it cannot raise
+# an error after the match, so stopping at the match hides nothing.
+setup in-with-nested-subquery {
+    CREATE TABLE ob(id INTEGER, y INTEGER);
+    CREATE TABLE ic(o INTEGER, k INTEGER, d INTEGER);
+    CREATE TABLE gg(i INTEGER);
+    INSERT INTO ob VALUES (1, 1001), (2, 1002), (3, 9);
+    INSERT INTO ic VALUES (1, 1001, 5), (2, 1002, 50), (3, 1003, 500);
+    INSERT INTO gg VALUES (10);
+}
+
+@setup in-with-nested-subquery
+@skip-if sqlite "query plan explanation output is different in sqlite"
+test in-with-nested-uncorrelated-subquery-is-semi-join {
+    EXPLAIN QUERY PLAN
+    SELECT id FROM ob WHERE ob.y IN (SELECT k FROM ic WHERE ic.o = ob.id AND d > (SELECT i FROM gg));
+}
+expect pattern {
+    (?s)SCAN ob.*SEARCH ic USING COVERING INDEX \S+ \(o=\? AND k=\? AND d>\?\)
+}
+
+@setup in-with-nested-subquery
+test in-with-nested-uncorrelated-subquery-result {
+    SELECT id FROM ob WHERE ob.y IN (SELECT k FROM ic WHERE ic.o = ob.id AND d > (SELECT i FROM gg))
+    ORDER BY id;
+}
+expect {
+    2
+}
