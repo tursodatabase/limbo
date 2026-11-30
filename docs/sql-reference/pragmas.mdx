@@ -200,7 +200,8 @@ PRAGMA index_xinfo(index-name);
 
 Returns one row per parent key column of each foreign key constraint on a table. `id`
 numbers the constraints, `seq` is the position of the column within that constraint, and
-`from` and `to` are the child and parent columns. `on_update` and `on_delete` are
+`from` and `to` are the child and parent columns. `to` is NULL when the constraint names
+no parent column and so refers to the primary key of the parent. `on_update` and `on_delete` are
 `NO ACTION` unless the constraint declares an action, and `match` is always `NONE`.
 Constraints are reported newest declaration first, so a table-level `FOREIGN KEY` clause
 written last has `id` 0.
