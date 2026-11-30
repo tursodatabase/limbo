@@ -5,13 +5,14 @@ use crate::casts::{resolve, wraps_negative_integers, CastType};
 use crate::catalog::{pg_type_category, pg_type_name, pg_type_oid};
 use crate::error::sqlstate_error;
 use crate::functions::{built_in_input_error, format_type, undefined_operator_of};
-use crate::pg_type::{built_in_type, type_input, IntegerOperator, IntegerType};
+use crate::pg_type::{built_in_type, type_input, IntegerOperator};
+use crate::procs::PROCS;
 use turso_core::ast;
 use turso_core::dialect::{
     CastContext, ChosenOperator, EngineType, OperandType, OperatorChoice, OperatorFunction,
 };
-use turso_core::types::Type as _;
 use turso_core::Result;
+use turso_pg_catalog::{PgOperator, PgProc};
 use turso_pg_parser::sqlstate::{
     SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_TEXT_REPRESENTATION,
     SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
@@ -113,7 +114,9 @@ pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<Oper
         id: row.oid,
         operands: vec![ty.cast_to.clone(), ty.cast_to.clone()],
         cast_operands: vec![],
-        function: integer_operator_function(op, &[ty, ty]),
+        function: Some(ty)
+            .filter(|ty| ty.engine.is_none())
+            .and(row_function(row)),
     }))
 }
 
@@ -213,26 +216,11 @@ fn bytea_row_choice(row: &Operator) -> OperatorChoice {
         size: None,
         array_dimensions: 0,
     };
-    let boolean = ast::Type {
-        name: "boolean".to_string(),
-        size: None,
-        array_dimensions: 0,
-    };
-    // FIXME(pg-catalog): This hand-codes the oprcode of the rows of bytea that need a function of the frontend. The comparisons run in the engine, which compares blobs as `byteaeq` and its kin do. The function a row names, once pg_proc has the functions of every row, replaces this.
-    let function = match row.name {
-        "||" => Some(("byteacat", &bytea)),
-        "~~" => Some(("bytealike", &boolean)),
-        _ => None,
-    }
-    .map(|(name, result)| OperatorFunction {
-        name: name.to_string(),
-        result: result.clone(),
-    });
     OperatorChoice::Chosen(ChosenOperator {
         id: row.oid,
         operands: vec![bytea.clone(), bytea],
         cast_operands: vec![],
-        function,
+        function: row_function(row),
     })
 }
 
@@ -294,19 +282,23 @@ fn integer_operator_choice(op: &str, types: &[Option<Checked>]) -> OperatorChoic
     let Some(types) = types.iter().map(Option::as_ref).collect::<Option<Vec<_>>>() else {
         return OperatorChoice::LeftToTheEngine;
     };
-    let Some(function) = integer_operator_function(op, &types) else {
+    if types.iter().all(|ty| ty.engine.is_some()) {
         return OperatorChoice::LeftToTheEngine;
-    };
+    }
     let oids: Vec<i64> = types.iter().map(|ty| ty.oid).collect();
     let takes_these = |row: &&Operator| match oids[..] {
         [right] => row.name == op && row.left == NONE && row.right == right,
         [left, right] => row.name == op && row.left == left && row.right == right,
         _ => false,
     };
-    let row = OPERATORS
+    // FIXME(pg-catalog): Only a row that takes exactly the types of the operands is found. For another pair, such as `smallint % integer`, `integer << bigint` or `integer + numeric`, PostgreSQL picks a row after an implicit cast of an operand, and here the engine runs its own operator, without a range check. The implicit casts of pg_cast, applied to the operands of the chosen row, replace this.
+    let Some((row, function)) = OPERATORS
         .iter()
         .find(takes_these)
-        .expect("an integer operator function is the oprcode of a row");
+        .and_then(|row| Some((row, row_function(row)?)))
+    else {
+        return OperatorChoice::LeftToTheEngine;
+    };
     OperatorChoice::Chosen(ChosenOperator {
         id: row.oid,
         operands: types.iter().map(|ty| ty.cast_to.clone()).collect(),
@@ -315,36 +307,25 @@ fn integer_operator_choice(op: &str, types: &[Option<Checked>]) -> OperatorChoic
     })
 }
 
-fn integer_operator_function(op: &str, types: &[&Checked]) -> Option<OperatorFunction> {
-    if types.iter().all(|ty| ty.engine.is_some()) {
-        return None;
-    }
-    let integer_types = types
+/// The function that the pg_operator row of `row` names (`oprcode`), when the
+/// frontend has that function. The engine runs the operator of another row.
+fn row_function(row: &Operator) -> Option<OperatorFunction> {
+    let oprcode = PgOperator::by_oid(u32::try_from(row.oid).ok()?)?.oprcode;
+    let name = PgProc::by_oid(oprcode)?.proname;
+    let is_a_frontend_function = PROCS
         .iter()
-        .map(|ty| integer_type(ty.oid))
-        .collect::<Option<Vec<_>>>()?;
-    let operator = match integer_types[..] {
-        [right] => IntegerOperator::find(op, None, right),
-        [left, right] => IntegerOperator::find(op, Some(left), right),
-        _ => None,
-    }?;
-    Some(OperatorFunction {
-        name: operator.function_name(),
+        .any(|function| function.oid == i64::from(oprcode))
+        || IntegerOperator::named(name).is_some();
+    is_a_frontend_function.then(|| OperatorFunction {
+        name: name.to_string(),
         result: ast::Type {
-            name: operator.result().name().to_string(),
+            name: pg_type_name(row.result)
+                .expect("a row names types of pg_type")
+                .to_string(),
             size: None,
             array_dimensions: 0,
         },
     })
-}
-
-fn integer_type(oid: i64) -> Option<IntegerType> {
-    match oid {
-        INT2 => Some(IntegerType::Int2),
-        INT4 => Some(IntegerType::Int4),
-        INT8 => Some(IntegerType::Int8),
-        _ => None,
-    }
 }
 
 /// PostgreSQL's choice of the `=` (`<>` for NOT IN) of `x IN (a, b, ...)` for
@@ -1238,6 +1219,34 @@ mod tests {
             "*",
             &[engine(EngineType::Decimal), registered("uuid")]
         ));
+    }
+
+    #[test]
+    fn a_row_has_a_function_only_when_the_frontend_has_its_oprcode() {
+        let function = |oid| {
+            let row = OPERATORS.iter().find(|row| row.oid == oid).unwrap();
+            row_function(row).map(|function| (function.name, function.result.name))
+        };
+        let named = |name: &str, result: &str| Some((name.to_string(), result.to_string()));
+        assert_eq!(function(551), named("int4pl", "int4"));
+        assert_eq!(function(692), named("int48pl", "int8"));
+        assert_eq!(function(2018), named("byteacat", "bytea"));
+        assert_eq!(function(2016), named("bytealike", "bool"));
+        assert_eq!(function(96), None);
+        assert_eq!(function(1955), None);
+        let others: Vec<_> = OPERATORS
+            .iter()
+            .filter_map(|row| Some((row.name, row_function(row)?.name)))
+            .filter(|(_, function)| !function.starts_with("int"))
+            .collect();
+        assert_eq!(
+            others,
+            [
+                ("~~", "bytealike".to_string()),
+                ("!~~", "byteanlike".to_string()),
+                ("||", "byteacat".to_string())
+            ]
+        );
     }
 
     #[test]
