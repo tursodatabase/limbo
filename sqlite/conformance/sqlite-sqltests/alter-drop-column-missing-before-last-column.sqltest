@@ -229,3 +229,37 @@ test drop-column-whose-own-check-goes-with-it {
 expect {
     1
 }
+
+test drop-column-keeps-the-check-of-another-column {
+    CREATE TABLE k4 (a CHECK (a > 0), b CHECK (b > 0));
+    ALTER TABLE k4 DROP COLUMN a;
+    INSERT INTO k4 VALUES (0);
+}
+expect error {
+    CHECK constraint failed
+}
+
+test drop-column-checks-the-columns-checks-before-the-tables {
+    CREATE TABLE k5 (a, b CHECK (a > 1), CHECK (A > 0));
+    ALTER TABLE k5 DROP COLUMN a;
+}
+expect error {
+    (?-i)^error in table k5 after drop column: no such column: a$
+}
+
+test drop-column-of-an-index-gives-its-first-use-in-the-index {
+    CREATE TABLE i4 (a, b);
+    CREATE INDEX ii4 ON i4 ((A + 1), a);
+    ALTER TABLE i4 DROP COLUMN a;
+}
+expect error {
+    (?-i)^error in index ii4 after drop column: no such column: A$
+}
+
+test drop-column-in-a-table-unique-spells-it-as-the-unique-does {
+    CREATE TABLE u2 (a, b, c, UNIQUE (b, A));
+    ALTER TABLE u2 DROP COLUMN a;
+}
+expect error {
+    (?-i)^error in table u2 after drop column: no such column: A$
+}

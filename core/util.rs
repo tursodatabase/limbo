@@ -2169,9 +2169,9 @@ pub fn check_expr_references_column(expr: &ast::Expr, col_name_normalized: &str)
 }
 
 /// The first reference in `expr` to the column `col_name_normalized`, spelled as
-/// `expr` writes it with any table and schema in front (`q.a`), as SQLite's
-/// "no such column" message gives it, or `None` when `expr` does not name the
-/// column.
+/// `expr` writes it, with the table in front when `expr` writes one (`q.a`,
+/// also for `main.q.a`), as SQLite's "no such column" message gives it, or
+/// `None` when `expr` does not name the column.
 pub fn column_reference_spelling(expr: &ast::Expr, col_name_normalized: &str) -> Option<String> {
     let mut found = None;
     // The closure is infallible, so walk_expr cannot fail.
@@ -2179,20 +2179,18 @@ pub fn column_reference_spelling(expr: &ast::Expr, col_name_normalized: &str) ->
         if found.is_some() {
             return Ok(WalkControl::SkipChildren);
         }
-        let (qualifiers, name) = match e {
-            ast::Expr::Id(name) | ast::Expr::Name(name) => (vec![], name),
-            ast::Expr::Qualified(table, col) => (vec![table], col),
-            ast::Expr::DoublyQualified(schema, table, col) => (vec![schema, table], col),
+        let (table, name) = match e {
+            ast::Expr::Id(name) | ast::Expr::Name(name) => (None, name),
+            ast::Expr::Qualified(table, col) => (Some(table), col),
+            // SQLite's message leaves out the schema.
+            ast::Expr::DoublyQualified(_, table, col) => (Some(table), col),
             _ => return Ok(WalkControl::Continue),
         };
         if name.as_str().eq_ignore_ascii_case(col_name_normalized) {
-            let mut written = String::new();
-            for qualifier in qualifiers {
-                written.push_str(qualifier.as_str());
-                written.push('.');
-            }
-            written.push_str(name.as_str());
-            found = Some(written);
+            found = Some(match table {
+                Some(table) => format!("{}.{}", table.as_str(), name.as_str()),
+                None => name.as_str().to_string(),
+            });
             return Ok(WalkControl::SkipChildren);
         }
         Ok(WalkControl::Continue)

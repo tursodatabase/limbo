@@ -211,7 +211,7 @@ A column cannot be dropped if any of the following conditions are true:
 | An index uses the column, in its columns, an expression or its WHERE clause | Error in index after drop column: no such column |
 | The column appears in a trigger or view | Cannot drop column referenced by trigger or view |
 
-The checks run in this order, which is SQLite's, except that SQLite reports a table-level UNIQUE and a FOREIGN KEY in the order the table's definition writes them. A CHECK constraint, an index expression or a WHERE clause gives the column as it writes it, with any table name in front (`t.a`); the other errors give it as the table does.
+The checks run in this order, which is SQLite's, except that SQLite reports a table-level UNIQUE and a FOREIGN KEY in the order the table's definition writes them. A table-level UNIQUE, a CHECK constraint, an index expression or a WHERE clause gives the column as it writes it, with the table name in front when it writes one (`t.a`); the other errors give it as the table does. Of the CHECK constraints, those of the columns come before the table's, and within an index, its columns come in order and then its WHERE clause.
 
 With the PostgreSQL dialect, a column that a generated column uses is refused with SQLSTATE 2BP01, naming the generated columns, whatever else uses it, as in PostgreSQL. The other reasons are refused with 0A000, because PostgreSQL drops the column with the constraints and indexes that use it.
 

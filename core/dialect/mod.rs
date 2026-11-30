@@ -698,10 +698,9 @@ pub trait Dialect: Send + Sync + 'static {
     /// cannot do, so a dialect can choose which reason to report and how.
     fn drop_column_refused(
         &self,
-        column: &str,
+        _column: &str,
         refusals: &[(&str, DropColumnRefusal<'_>)],
     ) -> LimboError {
-        let _ = column;
         let Some(&(column, refusal)) = refusals.first() else {
             return LimboError::InternalError("DROP COLUMN refused for no reason".to_string());
         };

@@ -560,6 +560,8 @@ impl Dialect for PostgresDialect {
             return LimboError::InternalError("DROP COLUMN refused for no reason".to_string());
         };
         let what = match refusal {
+            // Not reached: the engine gives this refusal only with the generated columns,
+            // which the loop above reports.
             DropColumnRefusal::InGeneratedColumn { .. } => {
                 "dropping a column that a generated column uses"
             }

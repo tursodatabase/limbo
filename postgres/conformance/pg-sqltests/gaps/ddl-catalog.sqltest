@@ -1335,3 +1335,14 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {}
+
+# E-127: DROP COLUMN of a column that a CHECK of another column uses
+@compat-gap "syntax:alter-table"
+test drop-column-used-by-a-check-of-another-column {
+    CREATE TABLE t_other_check (a int, b int CHECK (a > 0));
+    ALTER TABLE t_other_check DROP a;
+}
+expect {
+}
+@sqlstate 0A000
+expect @tursopg error {}

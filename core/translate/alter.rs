@@ -825,9 +825,18 @@ pub fn translate_alter_table(
                     },
                 ));
             }
-            // A CHECK of the dropped column goes with it. Any other CHECK, of the table or of
-            // another column, must not use the column.
-            for check in &btree.check_constraints {
+            // A CHECK of the dropped column goes with it. Any other CHECK, of another column or
+            // of the table, must not use the column. SQLite reads the columns' CHECKs first, as
+            // the statement writes them before the table's.
+            let column_checks = btree
+                .check_constraints
+                .iter()
+                .filter(|c| c.column.is_some());
+            let table_checks = btree
+                .check_constraints
+                .iter()
+                .filter(|c| c.column.is_none());
+            for check in column_checks.chain(table_checks) {
                 if check
                     .column
                     .as_ref()
@@ -854,20 +863,19 @@ pub fn translate_alter_table(
             }
             // SQLite checks the indexes after the table's statement, in the order they were made.
             for index in table_indexes.iter() {
-                let written = if index
+                // The first of the index's columns that uses the column, then its WHERE clause.
+                let written = index
                     .columns
                     .iter()
-                    .any(|col| col.pos_in_table == dropped_index)
-                {
-                    // The index keeps no spelling of its columns, so the table's is used.
-                    Some(column_stored_name.clone())
-                } else if let Some(written) = index
-                    .columns
-                    .iter()
-                    .filter_map(|col| col.expr.as_deref())
-                    .find_map(|expr| column_reference_spelling(expr, &col_normalized))
-                {
-                    Some(written)
+                    .find_map(|col| match col.expr.as_deref() {
+                        Some(expr) => column_reference_spelling(expr, &col_normalized),
+                        // The index keeps no spelling of its plain columns, so the table's is used.
+                        None => {
+                            (col.pos_in_table == dropped_index).then(|| column_stored_name.clone())
+                        }
+                    });
+                let written = if written.is_some() {
+                    written
                 } else if let Some(where_clause) = index.where_clause.as_deref() {
                     let mut table_references = TableReferences::new(
                         vec![],
