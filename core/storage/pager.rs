@@ -6474,8 +6474,7 @@ impl Pager {
 pub fn allocate_new_page(page_id: i64, buffer_pool: &Arc<BufferPool>) -> PageRef {
     let page = Arc::new(Page::new(page_id));
     {
-        let buffer = buffer_pool.get_page();
-        buffer.as_mut_slice().fill(0);
+        let buffer = buffer_pool.get_zeroed_page();
         let inner = page.get();
         inner.set_buffer(Arc::new(buffer));
         page.set_loaded();
