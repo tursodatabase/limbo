@@ -15,6 +15,7 @@ use query_result_oracle::diff_result_sets;
 pub use query_result_oracle::{ResultSet, Row, Value as QueryValue};
 use sql_gen::Schema;
 use turso_core::SubqueryUnnestingMode;
+use turso_core::ast::{Cmd, Expr, Literal, OneSelect, ResultColumn, Select, Stmt};
 use turso_core::{Numeric, Value};
 
 use crate::generate::GeneratedStatement;
@@ -486,11 +487,14 @@ fn check_subquery_unnesting_invariant(
 }
 
 /// Execute a statement on both databases and check the differential oracle.
+/// With `reexecution_check`, a SELECT that both engines answered is also run
+/// again on Turso by `check_reexecution`.
 pub fn check_differential(
     turso_conn: &Arc<turso_core::Connection>,
     sqlite_conn: &rusqlite::Connection,
     schema: &Schema,
     stmt: &GeneratedStatement,
+    reexecution_check: bool,
 ) -> OracleResult {
     // Generated SQL can contain an error in a branch that never runs. SQLite
     // may remove that branch before checking it, while Turso may reject it.
@@ -527,6 +531,15 @@ pub fn check_differential(
         return direct_result;
     }
 
+    if reexecution_check && !stmt.mutates_data && !stmt.is_ddl && !stmt.has_unordered_limit {
+        if let QueryResult::Rows(turso_rows) = &turso_result {
+            let result = check_reexecution(turso_conn, stmt, turso_rows);
+            if !result.is_pass() {
+                return result;
+            }
+        }
+    }
+
     if stmt.check_unnesting_invariant
         && !stmt.is_ddl
         && !stmt.mutates_data
@@ -545,6 +558,162 @@ pub fn check_differential(
     }
 
     DifferentialOracle::verify_table_snapshots(turso_conn, sqlite_conn, schema, stmt)
+}
+
+/// Substrings of SQL whose result can differ between two runs of the same
+/// statement, so `check_reexecution` skips it.
+const NONDETERMINISTIC_MARKERS: &[&str] = &[
+    "random(",
+    "randomblob(",
+    "changes(",
+    "last_insert_rowid(",
+    "current_",
+    "'now'",
+];
+
+/// Run a SELECT on one prepared statement, stop after a few rows, reset the
+/// statement and run it to the end again. Do this twice. Every complete run must
+/// return the rows of the first run: the same sequence when the ORDER BY covers
+/// every result column, otherwise the same multiset.
+fn check_reexecution(
+    turso_conn: &Arc<turso_core::Connection>,
+    stmt: &GeneratedStatement,
+    first_run: &ResultSet,
+) -> OracleResult {
+    if is_nondeterministic(&stmt.sql) {
+        return OracleResult::Pass;
+    }
+    let ordered = parse_select(&stmt.sql).is_some_and(|select| order_by_is_total(&select));
+    let mut prepared = match turso_conn.prepare(&stmt.sql) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            return OracleResult::Fail(format!(
+                "Turso prepared the statement once but not again:\n  SQL: {stmt}\n  Error: {error}"
+            ));
+        }
+    };
+    let column_count = prepared.num_columns();
+    for attempt in 0..2u64 {
+        // The number of rows read before the reset is derived from the
+        // statement text, so that a failing seed reproduces.
+        let rows_before_reset =
+            (sql_hash(&format!("{attempt}:{}", stmt.sql)) % (first_run.len() as u64 + 2)) as usize;
+        let rerun = match run_partially_then_fully(&mut prepared, rows_before_reset, column_count) {
+            Ok(rerun) => rerun,
+            Err(error) => {
+                return OracleResult::Fail(format!(
+                    "Re-executing after a reset failed (attempt {attempt}, reset after {rows_before_reset} rows):\n  SQL: {stmt}\n  Error: {error}"
+                ));
+            }
+        };
+        let same = if ordered {
+            rerun.rows() == first_run.rows()
+        } else {
+            diff_result_sets(&rerun, first_run).is_empty()
+        };
+        if !same {
+            let compared = if ordered {
+                "sequence compared"
+            } else {
+                "multiset compared"
+            };
+            return OracleResult::Fail(format!(
+                "Re-execution after a reset returned different rows (attempt {attempt}, reset after {rows_before_reset} rows, {compared}):\n  SQL: {stmt}\n  First run: {} rows\n  Rerun: {} rows\n{}",
+                first_run.len(),
+                rerun.len(),
+                diff_result_sets(&rerun, first_run).describe("Rerun", "First run", 20),
+            ));
+        }
+    }
+    OracleResult::Pass
+}
+
+fn is_nondeterministic(sql: &str) -> bool {
+    let lower = sql.to_ascii_lowercase();
+    NONDETERMINISTIC_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
+fn parse_select(sql: &str) -> Option<Select> {
+    let mut parser = turso_parser::parser::Parser::new(sql.as_bytes());
+    match parser.next()?.ok()? {
+        Cmd::Stmt(Stmt::Select(select)) => Some(select),
+        _ => None,
+    }
+}
+
+/// Whether the ORDER BY fixes the order of the result completely. That holds
+/// when every result column appears as an ORDER BY term (by position or by
+/// identical text). Two rows can still tie and differ, for example 'a' and 'A'
+/// under NOCASE, or 1 and 1.0. Their order is not fixed by SQL, but the same
+/// prepared statement runs the same plan each time, so `check_reexecution`
+/// still compares such results as sequences.
+/// A `*` column, a compound SELECT, or a missing ORDER BY is not total.
+fn order_by_is_total(select: &Select) -> bool {
+    if select.order_by.is_empty() || !select.body.compounds.is_empty() {
+        return false;
+    }
+    let OneSelect::Select { columns, .. } = &select.body.select else {
+        return false;
+    };
+    let mut result_columns = Vec::new();
+    for column in columns {
+        match column {
+            ResultColumn::Expr(expr, _) => result_columns.push(expr.to_string()),
+            _ => return false,
+        }
+    }
+    let mut covered = vec![false; result_columns.len()];
+    for term in &select.order_by {
+        match term.expr.as_ref() {
+            Expr::Literal(Literal::Numeric(n)) => {
+                if let Ok(position) = n.parse::<usize>() {
+                    if (1..=covered.len()).contains(&position) {
+                        covered[position - 1] = true;
+                    }
+                }
+            }
+            expr => {
+                let text = expr.to_string();
+                for (i, column) in result_columns.iter().enumerate() {
+                    if *column == text {
+                        covered[i] = true;
+                    }
+                }
+            }
+        }
+    }
+    covered.iter().all(|c| *c)
+}
+
+/// Read up to `rows_before_reset` rows, reset the statement, and return every
+/// row of a complete run.
+fn run_partially_then_fully(
+    prepared: &mut turso_core::Statement,
+    rows_before_reset: usize,
+    column_count: usize,
+) -> Result<ResultSet, String> {
+    for _ in 0..rows_before_reset {
+        let row = prepared
+            .run_one_step_blocking(|| Ok(()), || Ok(()))
+            .map_err(|error| error.to_string())?;
+        if row.is_none() {
+            break;
+        }
+    }
+    prepared.reset().map_err(|error| error.to_string())?;
+    let mut rows = Vec::new();
+    prepared
+        .run_with_row_callback(|row| {
+            rows.push(Row(row
+                .get_values()
+                .map(|value| DifferentialOracle::convert_turso_value(value.clone()))
+                .collect()));
+            Ok(())
+        })
+        .map_err(|error| error.to_string())?;
+    ResultSet::new(column_count, rows).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -719,7 +888,7 @@ mod tests {
             check_unnesting_invariant: false,
         };
 
-        let result = check_differential(&turso_conn, &sqlite_conn, &schema, &stmt);
+        let result = check_differential(&turso_conn, &sqlite_conn, &schema, &stmt, true);
         assert!(
             result.is_fail(),
             "post-DML state verification should catch hidden row mismatches"
@@ -771,7 +940,7 @@ mod tests {
             check_unnesting_invariant: false,
         };
 
-        let result = check_differential(&turso_conn, &sqlite_conn, &schema, &stmt);
+        let result = check_differential(&turso_conn, &sqlite_conn, &schema, &stmt, true);
         match result {
             OracleResult::Skipped(reason) => {
                 assert!(reason.contains("Statement skipped because EXPLAIN failed"));
@@ -883,5 +1052,64 @@ mod tests {
             check_subquery_unnesting_invariant(&conn, &non_equality).is_none(),
             "an unsupported correlation must not count as a rewrite invariant"
         );
+    }
+
+    #[test]
+    fn order_by_is_total_only_when_every_result_column_is_ordered() {
+        let total = |sql: &str| order_by_is_total(&parse_select(sql).unwrap());
+        assert!(total("SELECT a, b FROM t ORDER BY a, b"));
+        assert!(total("SELECT a, b FROM t ORDER BY 2, 1"));
+        assert!(!total("SELECT a, b FROM t ORDER BY a"));
+        assert!(!total("SELECT * FROM t ORDER BY id"));
+        assert!(!total("SELECT a FROM t"));
+    }
+
+    #[test]
+    fn reexecution_check_passes_on_a_correct_select() {
+        let io = Arc::new(MemorySimIO::new(7));
+        let db = Database::open_file_with_flags(
+            io,
+            "oracle-reexecution.db",
+            turso_core::OpenFlags::default(),
+            turso_core::DatabaseOpts::new(),
+            None,
+            Arc::new(SqliteDialect),
+        )
+        .unwrap();
+        let turso_conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        let sqlite_conn = rusqlite::Connection::open_in_memory().unwrap();
+        let schema = SchemaBuilder::new()
+            .table(Table::new(
+                "t",
+                vec![
+                    ColumnDef::new("id", DataType::Integer).primary_key(),
+                    ColumnDef::new("a", DataType::Integer),
+                ],
+            ))
+            .build();
+        for sql in [
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER)",
+            "INSERT INTO t VALUES (1, 10), (2, 20), (3, 10)",
+        ] {
+            DifferentialOracle::execute_turso(&turso_conn, sql);
+            DifferentialOracle::execute_sqlite(&sqlite_conn, sql);
+        }
+        for sql in [
+            "SELECT id, a FROM t ORDER BY a, id",
+            "SELECT a FROM t WHERE a = 10",
+        ] {
+            let stmt = GeneratedStatement {
+                sql: sql.to_string(),
+                is_ddl: false,
+                mutates_data: false,
+                has_unordered_limit: false,
+                unordered_limit_reason: None,
+                check_unnesting_invariant: false,
+            };
+            let result = check_differential(&turso_conn, &sqlite_conn, &schema, &stmt, true);
+            assert!(result.is_pass(), "{result:?}");
+        }
     }
 }
