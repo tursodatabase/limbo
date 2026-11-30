@@ -1907,6 +1907,13 @@ pub struct BinaryOpExpr {
 
 impl fmt::Display for BinaryOpExpr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The ESCAPE operand extends over a following binary operator
+        // (`a LIKE b ESCAPE '!' + c` escapes with `'!' + c`), and an enclosing
+        // unary operator does not parenthesize its operand, so a LIKE with
+        // ESCAPE is always parenthesized.
+        if self.escape.is_some() {
+            write!(f, "(")?;
+        }
         if matches!(self.left, Expr::BinaryOp(_)) {
             write!(f, "({})", self.left)?;
         } else {
@@ -1919,8 +1926,8 @@ impl fmt::Display for BinaryOpExpr {
             write!(f, "{}", self.right)?;
         }
         match self.escape {
-            Some('\'') => write!(f, " ESCAPE ''''"),
-            Some(c) => write!(f, " ESCAPE '{c}'"),
+            Some('\'') => write!(f, " ESCAPE '''')"),
+            Some(c) => write!(f, " ESCAPE '{c}')"),
             None => Ok(()),
         }
     }
@@ -2547,7 +2554,27 @@ mod tests {
             right: Expr::Literal(Literal::Text("a!%".to_string())),
             escape: Some('!'),
         };
-        assert_eq!(expr.to_string(), "'a%' LIKE 'a!%' ESCAPE '!'");
+        assert_eq!(expr.to_string(), "('a%' LIKE 'a!%' ESCAPE '!')");
+    }
+
+    #[test]
+    fn like_with_escape_under_unary_operator_keeps_its_escape_operand() {
+        let like = Expr::BinaryOp(Box::new(BinaryOpExpr {
+            left: Expr::Literal(Literal::Text("a".to_string())),
+            op: BinOp::Like,
+            right: Expr::Literal(Literal::Text("a".to_string())),
+            escape: Some('#'),
+        }));
+        let expr = BinaryOpExpr {
+            left: Expr::UnaryOp(Box::new(UnaryOpExpr {
+                op: UnaryOp::Neg,
+                operand: like,
+            })),
+            op: BinOp::Add,
+            right: Expr::Literal(Literal::Integer(1)),
+            escape: None,
+        };
+        assert_eq!(expr.to_string(), "- ('a' LIKE 'a' ESCAPE '#') + 1");
     }
 
     #[test]
