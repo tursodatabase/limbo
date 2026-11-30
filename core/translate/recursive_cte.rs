@@ -242,8 +242,8 @@ fn open_recursive_cte_cursors(
                     })?;
                 }
                 let collation = match explicit_collation {
-                    Some(collation) => *collation,
-                    None => collations[*result_column_index],
+                    Some(collation) => collation.clone(),
+                    None => collations[*result_column_index].clone(),
                 };
                 queue_index_columns.try_push(IndexColumn {
                     name: format!("priority-{}", queue_sort_keys.len()),
@@ -309,7 +309,7 @@ fn open_recursive_cte_cursors(
                 order: SortOrder::Asc,
                 nulls_order: None,
                 pos_in_table: result_column_index,
-                collation: *collation,
+                collation: collation.clone(),
                 explicit_collation: None,
                 default: None,
                 expr: None,

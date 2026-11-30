@@ -18,7 +18,7 @@ use crate::vdbe::array_value::ArrayValue;
 use crate::{Value, ValueRef};
 
 /// One order of a type. Two handles are equal when they refer to the same definition.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct TypeOrdering(&'static OrderingDef);
 
 /// How a type compares and hashes its values.
@@ -126,16 +126,16 @@ impl TypeOrdering {
     }
 
     /// The name EXPLAIN shows for the order.
-    pub const fn name(self) -> &'static str {
+    pub const fn name(&self) -> &'static str {
         self.0.name
     }
 
     /// Whether the order reads a text operand itself.
-    pub const fn reads_text_operands(self) -> bool {
+    pub const fn reads_text_operands(&self) -> bool {
         self.0.reads_text_operands
     }
 
-    pub fn compare(self, left: ValueRef, right: ValueRef) -> Ordering {
+    pub fn compare(&self, left: ValueRef, right: ValueRef) -> Ordering {
         (self.0.compare)(left, right)
     }
 
@@ -143,14 +143,14 @@ impl TypeOrdering {
     /// Unlike [Self::compare], it fails when a numeric is compared with a
     /// value that is not a number, as in PostgreSQL. The other orders never
     /// fail.
-    pub fn compare_operands(self, left: ValueRef, right: ValueRef) -> crate::Result<Ordering> {
+    pub fn compare_operands(&self, left: ValueRef, right: ValueRef) -> crate::Result<Ordering> {
         match self.0.compare_operands {
             Some(compare) => compare(left, right),
             None => Ok(self.compare(left, right)),
         }
     }
 
-    pub fn hash<H: Hasher>(self, value: ValueRef, mut state: &mut H) {
+    pub fn hash<H: Hasher>(&self, value: ValueRef, mut state: &mut H) {
         (self.0.hash)(value, &mut state)
     }
 }
@@ -323,7 +323,7 @@ mod tests {
 
     /// Checks that `ordering` sorts `groups` in the order given, that values in
     /// one group are equal, and that equal values hash alike.
-    fn assert_order(ordering: TypeOrdering, groups: &[&[Value]]) {
+    fn assert_order(ordering: &TypeOrdering, groups: &[&[Value]]) {
         for (i, left_group) in groups.iter().enumerate() {
             for (j, right_group) in groups.iter().enumerate() {
                 for l in left_group.iter() {
@@ -346,7 +346,7 @@ mod tests {
         }
     }
 
-    fn hash_of(ordering: TypeOrdering, value: &Value) -> u64 {
+    fn hash_of(ordering: &TypeOrdering, value: &Value) -> u64 {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         ordering.hash(value.as_value_ref(), &mut hasher);
         hasher.finish()
@@ -359,7 +359,7 @@ mod tests {
     #[test]
     fn array_order_compares_elements_then_length() {
         assert_order(
-            TypeOrdering::array(),
+            &TypeOrdering::array(),
             &[
                 &[Value::Null],
                 &[Value::from_text("{}")],
@@ -389,7 +389,7 @@ mod tests {
     #[test]
     fn array_order_compares_the_lower_bound_after_the_elements() {
         assert_order(
-            TypeOrdering::array(),
+            &TypeOrdering::array(),
             &[
                 &[array_with_bound(0, &[1, 2])],
                 &[array_with_bound(1, &[1, 2]), Value::from_text("{1, 2}")],
@@ -402,7 +402,7 @@ mod tests {
     #[test]
     fn stored_array_order_does_not_read_text() {
         assert_order(
-            TypeOrdering::stored_array(),
+            &TypeOrdering::stored_array(),
             &[
                 &[Value::Null],
                 &[array_with_bound(0, &[-1])],
@@ -418,7 +418,7 @@ mod tests {
     #[test]
     fn stored_vector_order_compares_the_length_first() {
         assert_order(
-            TypeOrdering::stored_vector(),
+            &TypeOrdering::stored_vector(),
             &[
                 &[Value::Null],
                 &[array_with_bound(0, &[300])],
@@ -434,7 +434,7 @@ mod tests {
     #[test]
     fn numeric_order_is_the_numeric_types_order() {
         assert_order(
-            TypeOrdering::numeric(),
+            &TypeOrdering::numeric(),
             &[
                 &[Value::Null],
                 &[int(-1)],
@@ -471,7 +471,7 @@ mod tests {
         assert_ne!(ordering, TypeOrdering::numeric());
         assert_eq!(ordering, TypeOrdering::new(&BY_SIZE));
         assert_order(
-            ordering,
+            &ordering,
             &[
                 &[Value::Null, int(7)],
                 &[Value::from_text("a"), Value::from_text("b")],

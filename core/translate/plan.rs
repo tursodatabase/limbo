@@ -1032,7 +1032,7 @@ impl DistinctCtx {
                         rhs: start_reg + i,
                         target_pc: new_key,
                         flags: CmpInsFlags::default().null_eq(),
-                        collation: *collation,
+                        collation: collation.clone(),
                     });
                 }
                 program.emit_insn(Insn::Goto {

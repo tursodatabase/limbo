@@ -441,7 +441,7 @@ impl Statement {
                 index.columns.iter().map(move |column| {
                     (
                         format!("key {} of index {}", column.name, index.name.as_str()),
-                        column.collation,
+                        column.collation.clone(),
                     )
                 })
             });

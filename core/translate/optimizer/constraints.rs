@@ -245,6 +245,7 @@ impl Constraint {
             unreachable!("constraint table_col_pos {pos} out of bounds for {columns:?}")
         });
         self.collation
+            .clone()
             .is_none_or(|collation| collation == col.collation())
             && self.satisfies_index_affinity(col.comparison_affinity())
     }
@@ -254,6 +255,7 @@ impl Constraint {
     /// compares with (SQLite's `azColl` check in `whereScanNext`).
     pub fn index_column_can_serve(&self, index_column: &IndexColumn) -> bool {
         self.collation
+            .clone()
             .is_none_or(|collation| collation == index_column.collation)
     }
 }
@@ -937,7 +939,7 @@ pub fn table_constraints_from_where_clause(
                             is_rowid: false,
                             comparison_affinity: cmp_aff,
                             null_matching: null_matching(rhs),
-                            collation: cmp_collation,
+                            collation: cmp_collation.clone(),
                             constraining_expr_changes_within_statement: changes_within_statement(
                                 rhs,
                             )?,
@@ -973,7 +975,7 @@ pub fn table_constraints_from_where_clause(
                             is_rowid: true,
                             comparison_affinity: cmp_aff,
                             null_matching: null_matching(rhs),
-                            collation: cmp_collation,
+                            collation: cmp_collation.clone(),
                             constraining_expr_changes_within_statement: changes_within_statement(
                                 rhs,
                             )?,
@@ -1018,7 +1020,7 @@ pub fn table_constraints_from_where_clause(
                         is_rowid: false,
                         comparison_affinity: cmp_aff,
                         null_matching: null_matching(rhs),
-                        collation: cmp_collation,
+                        collation: cmp_collation.clone(),
                         constraining_expr_changes_within_statement: changes_within_statement(rhs)?,
                     });
                 }
@@ -1455,11 +1457,11 @@ fn decide_once(
     slot: &mut Option<CollationSeq>,
     decide: impl FnOnce() -> Result<CollationSeq>,
 ) -> Result<CollationSeq> {
-    if let Some(collation) = *slot {
+    if let Some(collation) = slot.clone() {
         return Ok(collation);
     }
     let collation = decide()?;
-    *slot = Some(collation);
+    *slot = Some(collation.clone());
     Ok(collation)
 }
 
@@ -1472,7 +1474,9 @@ fn in_subquery_collation(subquery: &NonFromClauseSubquery) -> Result<CollationSe
         ));
     };
     match plan.select_query_destination() {
-        Some(QueryDestination::EphemeralIndex { index, .. }) => Ok(index.columns[0].collation),
+        Some(QueryDestination::EphemeralIndex { index, .. }) => {
+            Ok(index.columns[0].collation.clone())
+        }
         _ => Err(crate::LimboError::InternalError(
             "an IN subquery must write to an ephemeral index".into(),
         )),
@@ -2386,7 +2390,7 @@ pub(crate) fn analyze_binary_term_for_index(
     let (best_index, constraint_refs) = find_best_index_for_constraint(
         table_col_pos,
         operator,
-        comparison_collation,
+        comparison_collation.clone(),
         indexes,
         rowid_alias_column,
         is_rowid,

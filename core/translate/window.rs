@@ -2728,7 +2728,7 @@ fn emit_window_range_test(
             reg2,
             target_pc,
             crate::vdbe::insn::CmpInsFlags::default(),
-            collation,
+            collation.clone(),
         );
     }
     if let Some(call) = &type_arithmetic {

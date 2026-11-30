@@ -575,7 +575,7 @@ pub(crate) fn emit_refill_index(
         let order_collations_nulls = idx
             .columns
             .iter()
-            .map(|c| (c.order, c.collation, c.nulls_order))
+            .map(|c| (c.order, c.collation.clone(), c.nulls_order))
             .try_collect()?;
         program.emit_insn(Insn::SorterOpen {
             data: Box::new(SorterOpenData {
@@ -825,7 +825,7 @@ fn resolve_reindex_targets(
     let normalized_name = normalize_ident(name.name.as_str());
     if name.namespace.is_none() {
         let collation = CollationSeq::new(&normalized_name).ok();
-        if let Some(collation) = collation {
+        if let Some(collation) = &collation {
             let targets = collect_reindex_targets_by_collation(resolver, connection, collation);
             if !targets.is_empty()
                 || !matches!(collation, CollationSeq::Text(TextCollation::Locale(_)))
@@ -873,7 +873,7 @@ fn collect_all_reindex_targets(
 fn collect_reindex_targets_by_collation(
     resolver: &CatalogContext,
     connection: &Arc<crate::Connection>,
-    collation: CollationSeq,
+    collation: &CollationSeq,
 ) -> Vec<ReindexTarget> {
     let mut targets = Vec::new();
     for (database_id, _, _) in connection.list_all_databases() {
@@ -1027,11 +1027,11 @@ fn reindex_unqualified_search_database_ids(connection: &Arc<crate::Connection>) 
 }
 
 /// Returns whether any indexed term explicitly uses `collation`.
-fn index_matches_collation(index: &Index, collation: CollationSeq) -> bool {
+fn index_matches_collation(index: &Index, collation: &CollationSeq) -> bool {
     index
         .columns
         .iter()
-        .any(|column| column.collation == collation)
+        .any(|column| column.collation == *collation)
 }
 
 pub fn resolve_sorted_columns(

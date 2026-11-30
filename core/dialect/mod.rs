@@ -59,7 +59,7 @@ pub struct ScalarFuncContext<'a> {
     /// Set by the first call of `statement_times` in the statement.
     pub statement_times: &'a Cell<Option<StatementTimes>>,
     /// The collation of the call site, for functions that compare arguments.
-    pub collation: CollationSeq,
+    pub collation: &'a CollationSeq,
 }
 
 impl ScalarFuncContext<'_> {

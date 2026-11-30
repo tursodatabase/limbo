@@ -126,7 +126,7 @@ pub fn simple_aggregate_order_target(
     else {
         return Ok(None);
     };
-    target.columns[0].collation = min_max.collation;
+    target.columns[0].collation = min_max.collation.clone();
     Ok(Some(target))
 }
 
@@ -689,7 +689,7 @@ fn finalized_scan_subquery_order_consumed(
             &result_col.expr,
             target_col.order,
             target_col.nulls_order,
-            target_col.collation,
+            target_col.collation.clone(),
             &select_plan.table_references,
         ) else {
             return 0;
@@ -790,7 +790,7 @@ fn expr_to_column_order(
 }
 
 /// The index column values needed to check its row order.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct IndexOrderColumn<'a> {
     pos_in_table: usize,
     order: SortOrder,
@@ -954,7 +954,7 @@ pub(super) fn btree_access_order_consumed(
                 pos_in_table: column.pos_in_table,
                 order: column.order,
                 nulls_order: column.nulls_order,
-                collation: column.collation,
+                collation: column.collation.clone(),
                 expr: column.expr.as_deref(),
             }),
             index.columns.len(),
@@ -1085,7 +1085,7 @@ fn index_columns_order_consumed<'a>(
             }) {
                 key_is_unique = false;
             }
-            if target_matches_order_column(target_col, idx_col, table_ref) {
+            if target_matches_order_column(target_col, idx_col.clone(), table_ref) {
                 if target_col.collation != idx_col.collation {
                     break;
                 }
@@ -1095,7 +1095,7 @@ fn index_columns_order_consumed<'a>(
             continue;
         }
 
-        if !target_matches_order_column(target_col, idx_col, table_ref) {
+        if !target_matches_order_column(target_col, idx_col.clone(), table_ref) {
             // An index column that a WHERE equality outside the seek key fixes
             // holds one value in every row the scan returns, so the next index
             // column can supply the order of this order term. A unique key
@@ -1103,7 +1103,7 @@ fn index_columns_order_consumed<'a>(
             if idx_col.expr.is_none()
                 && column_fixed_by_equality(
                     &ColumnTarget::Column(idx_col.pos_in_table),
-                    idx_col.collation,
+                    &idx_col.collation,
                     table_ref,
                     constraints,
                     rowid_alias_col,
@@ -1192,7 +1192,7 @@ fn skip_fixed_order_terms(
         target_col.table_id == table_ref.internal_id
             && column_fixed_by_equality(
                 &target_col.target,
-                target_col.collation,
+                &target_col.collation,
                 table_ref,
                 constraints,
                 rowid_alias_col,
@@ -1222,7 +1222,7 @@ fn skip_fixed_order_terms(
 /// matches can hold the different stored values '2' and '2.0'.
 fn column_fixed_by_equality(
     target: &ColumnTarget,
-    collation: CollationSeq,
+    collation: &CollationSeq,
     table_ref: &JoinedTable,
     constraints: &[Constraint],
     rowid_alias_col: Option<usize>,
@@ -1254,7 +1254,7 @@ fn column_fixed_by_equality(
             )
             && constraint.lhs_mask.is_empty()
             && !constraint.constraining_expr_changes_within_statement
-            && constraint.collation == Some(collation)
+            && constraint.collation.as_ref() == Some(collation)
             && constraint.satisfies_index_affinity(column_affinity)
     })
 }

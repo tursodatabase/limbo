@@ -1699,11 +1699,11 @@ mod tests {
     #[test]
     fn nan_representations_have_one_sort_prefix() {
         for sort_order in [SortOrder::Asc, SortOrder::Desc] {
-            let keys = [KeyInfo {
+            let keys: [KeyInfo; 2] = std::array::from_fn(|_| KeyInfo {
                 sort_order,
                 collation: CollationSeq::BINARY,
                 nulls_order: None,
-            }; 2];
+            });
             let canonical = [ValueRef::from_f64(f64::NAN), ValueRef::from_i64(1)];
             let expected = normalized_first_key(&canonical, &keys);
             assert!(!expected.1, "NaNs must fall back to the secondary column");

@@ -720,8 +720,8 @@ fn destination_index_for_dedupe(
             && index
                 .columns
                 .iter()
-                .map(|c| c.collation)
-                .eq(collations.iter().copied()) =>
+                .map(|c| &c.collation)
+                .eq(collations.iter()) =>
         {
             Some((*cursor_id, index.clone()))
         }
@@ -742,7 +742,7 @@ fn create_dedupe_index(
             .name(&right_select.table_references)
             .map(|n| n.to_string())
             .unwrap_or_default();
-        dedupe_columns.try_push(IndexColumn::new(name, i, collations[i]))?;
+        dedupe_columns.try_push(IndexColumn::new(name, i, collations[i].clone()))?;
     }
 
     let dedupe_index = Arc::new(Index {
@@ -945,7 +945,7 @@ fn create_collection_index(
             .name(&right_select.table_references)
             .map(|n| n.to_string())
             .unwrap_or_default();
-        columns.try_push(IndexColumn::new(name, i, collations[i]))?;
+        columns.try_push(IndexColumn::new(name, i, collations[i].clone()))?;
     }
 
     let index = Arc::new(Index {
@@ -1017,8 +1017,9 @@ fn emit_compound_order_by(
     )> = order_by
         .iter()
         .map(|(col_idx, order, nulls, explicit_collation)| {
-            let collation =
-                explicit_collation.unwrap_or(collection_index.columns[*col_idx].collation);
+            let collation = explicit_collation
+                .clone()
+                .unwrap_or_else(|| collection_index.columns[*col_idx].collation.clone());
             (*order, collation, *nulls)
         })
         // Sequence tie-breaker: preserves insertion order for rows with equal ORDER BY keys
