@@ -200,6 +200,24 @@ impl Registers {
         }
     }
 
+    /// The registers `lhs` and `rhs` to read, and the text that register
+    /// `dest` holds to change in place. Returns `None` when `dest` does not
+    /// hold text, or when the three registers are not distinct. A text is
+    /// never NaN, and a change to it cannot make the register hold another
+    /// type, so this write needs no guard.
+    #[inline]
+    pub(crate) fn read_two_and_text(
+        &mut self,
+        lhs: usize,
+        rhs: usize,
+        dest: usize,
+    ) -> Option<(&Register, &Register, &mut crate::types::Text)> {
+        match self.values.get_disjoint_mut([lhs, rhs, dest]) {
+            Ok([lhs, rhs, Register::Value(Value::Text(text))]) => Some((lhs, rhs, text)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn write_disjoint<const N: usize>(
         &mut self,
         indices: [usize; N],
