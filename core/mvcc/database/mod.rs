@@ -30,8 +30,8 @@ use crate::sync::Arc;
 use crate::sync::{Mutex, RwLock};
 use crate::translate::collate::CollationSeq;
 use crate::translate::plan::IterationDirection;
-use crate::types::cmp_in_column;
 use crate::types::compare_immutable;
+use crate::types::try_cmp_in_column;
 use crate::types::IOCompletions;
 use crate::types::IOResult;
 use crate::types::IOResultOr;
@@ -202,18 +202,36 @@ pub struct SortableIndexKey {
 }
 
 impl SortableIndexKey {
+    /// Fails for a key that holds a stored value its column type cannot order, so that
+    /// the skip list never compares such a key.
     pub fn new_from_payload_in<A: ConcurrentAllocator>(
         payload: impl AsRef<[u8]>,
         metadata: Arc<IndexInfo>,
         alloc: A,
-    ) -> Result<Self, TryReserveError> {
-        Ok(Self {
+    ) -> Result<Self> {
+        let key = Self {
             key: ImmutableRecordRef::from_shared_record(crate::alloc::try_arc_slice_from_slice_in(
                 payload.as_ref(),
                 alloc,
             )?),
             metadata,
-        })
+        };
+        key.check_stored()?;
+        Ok(key)
+    }
+
+    fn check_stored(&self) -> Result<()> {
+        let key_info = &self.metadata.key_info;
+        if !key_info
+            .iter()
+            .any(|info| matches!(info.collation, CollationSeq::Type(_)))
+        {
+            return Ok(());
+        }
+        for (info, value) in key_info.iter().zip(self.key.iter()?) {
+            info.collation.check_stored(value?)?;
+        }
+        Ok(())
     }
 
     /// Always inlined, so that the skip list loops compare two keys whose
@@ -344,7 +362,7 @@ impl SortableIndexKey {
             let lhs_value = lhs.next().expect("we already checked length")?;
             let rhs_value = rhs.next().expect("we already checked length")?;
 
-            let cmp = cmp_in_column(&lhs_value, &rhs_value, &self.metadata.key_info[i]);
+            let cmp = try_cmp_in_column(&lhs_value, &rhs_value, &self.metadata.key_info[i])?;
 
             if cmp != std::cmp::Ordering::Equal {
                 return Ok(cmp);

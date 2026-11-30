@@ -155,6 +155,78 @@ mod tests {
         conn.close().unwrap();
     }
 
+    /// A database with the numerics 1.5 and 2.5 in the stored form of
+    /// version 1, in the column `n` of `t`. SQLite writes the blobs, because
+    /// the numeric type does not take a blob.
+    fn database_with_version_1_numerics(n_constraint: &str) -> (TempDatabase, TempDir) {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("version1.db");
+        let sqlite = rusqlite::Connection::open(&path).unwrap();
+        sqlite.pragma_update(None, "journal_mode", "wal").unwrap();
+        sqlite
+            .execute_batch(&format!(
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, n BLOB {n_constraint}) STRICT;
+                 INSERT INTO t VALUES (1, x'01000100000000000000010000000F000000');
+                 INSERT INTO t VALUES (2, x'010001000000000000000100000019000000');
+                 PRAGMA writable_schema = ON;
+                 UPDATE sqlite_schema SET sql = replace(sql, 'n BLOB', 'n numeric(10,2)');"
+            ))
+            .unwrap();
+        drop(sqlite);
+        let db = TempDatabase::new_with_existent_with_opts(
+            &path,
+            turso_core::DatabaseOpts::new().with_custom_types(true),
+        );
+        (db, dir)
+    }
+
+    #[test]
+    fn numerics_stored_in_version_1_fail_and_are_not_ordered_as_blobs() {
+        const SQLITE_CORRUPT: i32 = 11;
+        let statements = |indexed: bool| {
+            let mut statements = vec![
+                "SELECT n FROM t",
+                "SELECT id FROM t WHERE n = '1.5'",
+                "SELECT id FROM t WHERE n > 1",
+                "SELECT count(*) FROM t GROUP BY n",
+                "SELECT DISTINCT n FROM t",
+                "SELECT max(n) FROM t",
+                "SELECT a.id FROM t a JOIN t b ON a.n = b.n",
+                "CREATE INDEX t_n_id ON t(n, id)",
+            ];
+            if indexed {
+                statements.extend([
+                    "INSERT INTO t VALUES (3, '1.5')",
+                    "INSERT INTO t VALUES (3, '7')",
+                    "UPDATE t SET n = 9 WHERE id = 1",
+                    "DELETE FROM t WHERE id = 1",
+                    "PRAGMA integrity_check",
+                ]);
+            } else {
+                statements.extend([
+                    "SELECT id FROM t ORDER BY n",
+                    "SELECT id FROM t ORDER BY n DESC LIMIT 1",
+                ]);
+            }
+            statements
+        };
+        for (n_constraint, indexed) in [("", false), ("UNIQUE", true)] {
+            let (db, _dir) = database_with_version_1_numerics(n_constraint);
+            let conn = db.connect_limbo();
+            for sql in statements(indexed) {
+                let error = conn.execute(sql).expect_err(sql);
+                assert_eq!(
+                    error.to_string(),
+                    "Corrupt database: unsupported numeric blob version: 1",
+                    "{n_constraint}: {sql}"
+                );
+                assert_eq!(error.sqlite_result_code(), SQLITE_CORRUPT, "{sql}");
+            }
+            let ids: Vec<(i64,)> = conn.exec_rows("SELECT id FROM t ORDER BY id");
+            assert_eq!(ids, vec![(1,), (2,)], "{n_constraint}");
+        }
+    }
+
     #[test]
     fn numeric_errors_follow_the_conflict_clause_as_other_type_errors_do() {
         const SQLITE_CONSTRAINT: i32 = 19;
