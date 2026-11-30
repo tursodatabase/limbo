@@ -1362,8 +1362,7 @@ expect {
     2
 }
 
-# ARRAY subqueries cannot yet read aggregates computed by an outer query.
-@compat-gap "syntax:array-subquery"
+# Each arm of a compound ARRAY subquery reads an aggregate the outer query computes.
 test array-subquery-compound-outer-aggregate {
     CREATE TABLE t(g INTEGER, x INTEGER);
     INSERT INTO t VALUES (1,10), (1,20), (2,7);
@@ -1375,9 +1374,6 @@ expect {
     1|{30,0}
     2|{7,0}
     {37,0}
-}
-@sqlstate 42803
-expect @tursopg error {
 }
 
 setup having_t {

@@ -206,3 +206,278 @@ expect {
     1|0
     3|1
 }
+
+# An aggregate can be written more than one level below the query that owns
+# it: it belongs to the nearest query whose columns it reads, at any depth.
+# The queries in between read the value the owner computes.
+setup two-levels {
+    CREATE TABLE t(a INT, b INT);
+    INSERT INTO t VALUES (1, 1), (2, 1), (3, 2), (4, 2), (5, 3);
+    CREATE TABLE u(a INT);
+    INSERT INTO u VALUES (10), (20);
+    CREATE TABLE v(a INT);
+    INSERT INTO v VALUES (100);
+}
+
+# sum(t.a) reads only t, two levels out, so the outermost query is an
+# aggregate query and returns one row.
+@setup two-levels
+@cross-check-integrity
+test aggregate-two-levels-below-its-query {
+    SELECT (SELECT (SELECT sum(t.a))) FROM t;
+}
+expect {
+    15
+}
+
+@setup two-levels
+@cross-check-integrity
+test aggregate-three-levels-below-its-query {
+    SELECT (SELECT (SELECT (SELECT sum(t.a)))) FROM t;
+}
+expect {
+    15
+}
+
+# The queries in between have FROM clauses of their own.
+@setup two-levels
+@cross-check-integrity
+test aggregate-two-levels-below-its-query-through-queries-with-tables {
+    SELECT (SELECT (SELECT sum(t.a) FROM v) FROM u) FROM t;
+}
+expect {
+    15
+}
+
+# sum(t.a + u.a) reads t two levels out and u one level out. The nearest is u,
+# so the middle query computes it, once per row of t.
+@setup two-levels
+@cross-check-integrity
+test aggregate-reading-two-levels-belongs-to-the-nearer-one {
+    SELECT (SELECT (SELECT sum(t.a + u.a)) FROM u) FROM t;
+}
+expect {
+    32
+    34
+    36
+    38
+    40
+}
+
+@setup two-levels
+@cross-check-integrity
+test aggregate-two-levels-below-is-computed-per-group {
+    SELECT b, (SELECT (SELECT sum(t.a))) FROM t GROUP BY b;
+}
+expect {
+    1|3
+    2|7
+    3|5
+}
+
+@setup two-levels
+@cross-check-integrity
+test aggregate-two-levels-below-next-to-the-queries-own-aggregates {
+    SELECT count(*), max(a), (SELECT (SELECT sum(t.a))) FROM t;
+}
+expect {
+    5|5|15
+}
+
+# The middle query computes sum(u.a) itself and reads sum(t.a) from the outer
+# query.
+@setup two-levels
+@cross-check-integrity
+test middle-query-with-its-own-aggregate-reads-an-outer-aggregate {
+    SELECT (SELECT sum(u.a) + (SELECT sum(t.a)) FROM u) FROM t;
+}
+expect {
+    45
+}
+
+# count(*) reads no column, so it stays in the innermost query; sum(t.a)
+# belongs to the outermost one.
+@setup two-levels
+@cross-check-integrity
+test aggregate-two-levels-below-next-to-an-aggregate-of-the-subquery {
+    SELECT (SELECT (SELECT sum(t.a) + count(*))) FROM t;
+}
+expect {
+    16
+}
+
+@setup two-levels
+@cross-check-integrity
+test outer-aggregate-next-to-an-aggregate-of-the-subquery {
+    SELECT (SELECT sum(t.a) + count(*)) FROM t;
+}
+expect {
+    16
+}
+
+# The aggregate is in the WHERE clause of the middle query, not of the query
+# that computes it, so it is allowed.
+@setup two-levels
+@cross-check-integrity
+test aggregate-two-levels-below-in-a-where-clause-of-the-middle-query {
+    SELECT (SELECT 1 FROM u WHERE (SELECT sum(t.a)) > 0) FROM t;
+}
+expect {
+    1
+}
+
+@setup two-levels
+@cross-check-integrity
+test aggregate-two-levels-below-in-having {
+    SELECT b FROM t GROUP BY b HAVING (SELECT (SELECT sum(t.a))) > 3;
+}
+expect {
+    2
+    3
+}
+
+@setup two-levels
+@cross-check-integrity
+test aggregate-two-levels-below-in-order-by {
+    SELECT b FROM t GROUP BY b ORDER BY (SELECT (SELECT sum(t.a))) DESC;
+}
+expect {
+    2
+    3
+    1
+}
+
+# FILTER and ORDER BY inside the call count as columns the aggregate reads.
+@setup two-levels
+@cross-check-integrity
+test aggregate-filter-reading-the-middle-query {
+    SELECT (SELECT (SELECT sum(t.a) FILTER (WHERE u.a > 10)) FROM u) FROM t;
+}
+expect {
+    1
+    2
+    3
+    4
+    5
+}
+
+@setup two-levels
+@cross-check-integrity
+test aggregate-filter-reading-the-outer-query {
+    SELECT (SELECT (SELECT sum(t.a) FILTER (WHERE t.b > 1))) FROM t;
+}
+expect {
+    12
+}
+
+@setup two-levels
+@cross-check-integrity
+test aggregate-order-by-reading-the-middle-query {
+    SELECT (SELECT (SELECT group_concat(t.a ORDER BY u.a DESC)) FROM u) FROM t;
+}
+expect {
+    1,1
+    2,2
+    3,3
+    4,4
+    5,5
+}
+
+@setup two-levels
+@cross-check-integrity
+test aggregate-order-by-reading-the-outer-query {
+    SELECT (SELECT (SELECT group_concat(t.a, '-' ORDER BY t.a DESC))) FROM t;
+}
+expect {
+    5-4-3-2-1
+}
+
+@setup two-levels
+@cross-check-integrity
+test distinct-aggregate-two-levels-below-its-query {
+    SELECT (SELECT (SELECT sum(DISTINCT t.b) FROM v) FROM u) FROM t;
+}
+expect {
+    6
+}
+
+# The aggregate can also be inside a FROM-clause subquery, a CTE, an arm of a
+# compound SELECT or a VALUES clause of the middle query.
+@setup two-levels
+@cross-check-integrity
+test aggregate-two-levels-below-in-a-from-clause-subquery {
+    SELECT (SELECT x FROM (SELECT (SELECT sum(t.a)) AS x)) FROM t;
+}
+expect {
+    15
+}
+
+@setup two-levels
+@cross-check-integrity
+test aggregate-two-levels-below-in-a-cte {
+    SELECT (WITH c AS (SELECT (SELECT sum(t.a)) AS x) SELECT x FROM c) FROM t;
+}
+expect {
+    15
+}
+
+@setup two-levels
+@cross-check-integrity
+test aggregate-two-levels-below-in-a-compound-select {
+    SELECT (SELECT (SELECT sum(t.a)) UNION ALL SELECT 0) FROM t;
+}
+expect {
+    15
+}
+
+@setup two-levels
+@cross-check-integrity
+test aggregate-two-levels-below-in-values {
+    SELECT (VALUES((SELECT sum(t.a)))) FROM t;
+}
+expect {
+    15
+}
+
+# The middle query's aggregate reads u, and its argument reads the outer
+# aggregate, which the outer query has computed before the middle query runs.
+@setup two-levels
+@cross-check-integrity
+test outer-aggregate-in-the-argument-of-a-middle-query-aggregate {
+    SELECT (SELECT max(u.a + (SELECT sum(t.a))) FROM u) FROM t;
+}
+expect {
+    35
+}
+
+@setup two-levels
+test aggregate-two-levels-below-in-a-where-clause-is-an-error {
+    SELECT a FROM t WHERE (SELECT (SELECT sum(t.a))) > 0;
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+@setup two-levels
+test aggregate-two-levels-below-in-an-on-clause-is-an-error {
+    SELECT * FROM t JOIN u ON (SELECT (SELECT sum(t.a))) > 0;
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+@setup two-levels
+test aggregate-two-levels-below-in-an-aggregate-argument-is-an-error {
+    SELECT sum((SELECT (SELECT sum(t.a)))) FROM t;
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+@setup two-levels
+test aggregate-of-an-aggregate-two-levels-below-is-an-error {
+    SELECT (SELECT (SELECT sum(sum(t.a)))) FROM t;
+}
+expect error {
+    misuse of aggregate function sum()
+}

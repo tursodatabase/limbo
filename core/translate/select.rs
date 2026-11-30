@@ -911,16 +911,16 @@ fn finish_select_plan(
 
     plan.aggregates = aggregate_expressions;
 
-    // An aggregate whose argument columns belong to the enclosing query
+    // An aggregate whose argument columns belong to an enclosing query
     // is computed by that query, not by this subquery (SQLite binds an
     // aggregate to the nearest query that supplies a referenced column).
     // Move those up so this subquery never computes them; the enclosing
-    // query collects them once its subqueries are planned. When there is
-    // no enclosing query the move fails and the aggregate stays here.
+    // query collects them once its subqueries are planned. When that query
+    // is not collecting the move fails and the aggregate stays here.
     let tables = &plan.table_references;
     plan.aggregates.retain(|agg| {
-        !(aggregate_belongs_to_enclosing_query(agg, tables)
-            && resolver.move_aggregate_to_enclosing_query(agg.clone()))
+        !enclosing_query_table_read_by_aggregate(agg, tables)
+            .is_some_and(|table| resolver.move_aggregate_to_enclosing_query(agg.clone(), table))
     });
 
     // HAVING without GROUP BY requires aggregates in the SELECT
@@ -1118,7 +1118,12 @@ fn finish_select_plan(
     // this query. Collection starts before the subqueries are planned
     // and ends after; the collected aggregates become this query's,
     // making it an aggregate query.
-    resolver.begin_collecting_aggregates_from_subqueries();
+    resolver.begin_collecting_aggregates_from_subqueries(
+        plan.table_references
+            .joined_tables()
+            .iter()
+            .map(|table| table.internal_id),
+    );
     plan_subqueries_from_select_plan(program, &mut plan, resolver, connection)?;
     let aggregates_from_subqueries = resolver.take_aggregates_from_subqueries();
     plan.aggregates.extend(aggregates_from_subqueries);
@@ -2228,18 +2233,18 @@ pub fn emit_simple_count(
     Ok(true)
 }
 
-/// True when this aggregate belongs to the immediate enclosing query rather
-/// than the subquery it is written in: every argument column is a reference to
-/// the enclosing query (scope depth 0), and none is this query's own column.
-/// SQLite binds an aggregate to the nearest query that supplies a referenced
-/// column; an argument column referencing a further ancestor (scope depth > 0)
-/// is not handled here, so the aggregate stays with this query.
-fn aggregate_belongs_to_enclosing_query(
+/// A table of the enclosing query that computes this aggregate, or `None`
+/// when this query computes it. SQLite binds an aggregate to the nearest query
+/// that supplies a column its arguments read: this query when any argument
+/// column is one of its own, else the enclosing query with the smallest scope
+/// depth among the argument columns. An aggregate whose arguments read no
+/// column belongs to this query.
+pub(crate) fn enclosing_query_table_read_by_aggregate(
     agg: &super::plan::Aggregate,
     tables: &TableReferences,
-) -> bool {
-    let mut belongs = false;
-    let mut disqualified = false;
+) -> Option<ast::TableInternalId> {
+    let mut nearest_outer_table: Option<&super::plan::OuterQueryReference> = None;
+    let mut reads_own_table = false;
     for arg in agg.input_exprs() {
         let _ = walk_expr(arg, &mut |e: &ast::Expr| -> Result<WalkControl> {
             if let ast::Expr::Column { table, .. } | ast::Expr::RowId { table, .. } = e {
@@ -2248,19 +2253,20 @@ fn aggregate_belongs_to_enclosing_query(
                     .iter()
                     .any(|t| t.internal_id == *table)
                 {
-                    disqualified = true;
+                    reads_own_table = true;
                 } else if let Some(outer) = tables.find_outer_query_ref_by_internal_id(*table) {
-                    if outer.scope_depth == 0 {
-                        belongs = true;
-                    } else {
-                        disqualified = true;
+                    if nearest_outer_table.is_none_or(|n| outer.scope_depth < n.scope_depth) {
+                        nearest_outer_table = Some(outer);
                     }
                 }
             }
             Ok(WalkControl::Continue)
         });
     }
-    belongs && !disqualified
+    if reads_own_table {
+        return None;
+    }
+    nearest_outer_table.map(|outer| outer.internal_id)
 }
 
 fn process_having_clause(

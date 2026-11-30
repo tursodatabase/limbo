@@ -2228,7 +2228,15 @@ fn prepare_lateral_subquery_plan(
     outer_scopes: &OuterQueryScopes,
     connection: &Arc<crate::Connection>,
 ) -> Result<Plan> {
-    resolver.begin_collecting_aggregates_from_subqueries();
+    // The tables at scope depth 0 are those of the FROM clause that holds
+    // this LATERAL subquery.
+    resolver.begin_collecting_aggregates_from_subqueries(
+        outer_scopes
+            .tables
+            .iter()
+            .filter(|table| table.scope_depth == 0)
+            .map(|table| table.internal_id),
+    );
     let plan = prepare_select_plan(
         select,
         resolver,

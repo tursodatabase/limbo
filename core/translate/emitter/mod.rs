@@ -162,16 +162,16 @@ pub struct Resolver<'a> {
     /// Context and metadata for resolving Expr::Column values that use
     /// [TableInternalId::SELF_TABLE] as a placeholder.
     self_table_scope: RefCell<Option<SelfTableScope>>,
-    /// One list per enclosing query, mirroring SQLite's NameContext chain
+    /// One entry per enclosing query, mirroring SQLite's NameContext chain
     /// (resolve.c `resolveExprStep`). An aggregate whose argument columns
     /// belong to an enclosing query is computed by that query, not by the
     /// subquery it is written in. When a subquery resolves such an aggregate it
-    /// adds it to the enclosing query's list here (the last entry) instead of
+    /// adds it to the entry of the query that owns the columns instead of
     /// keeping it, so the outer query never has to reach in and take it out
-    /// later. Each query adds an empty list before planning its subqueries and
+    /// later. Each query adds an empty entry before planning its subqueries and
     /// removes it — folding the collected aggregates into its own aggregate
     /// list — afterwards.
-    enclosing_query_aggregates: RefCell<Vec<Vec<Aggregate>>>,
+    enclosing_query_aggregates: RefCell<Vec<AggregatesMovedToQuery>>,
     /// Controls whether unresolved double-quoted identifiers fall back to string
     /// literals (SQLite's DQS misfeature) in DML statements.
     pub dqs_dml: DoubleQuotedDml,
@@ -323,6 +323,13 @@ impl RowValueSubquery {
         self.columns
             .get(result_reg.checked_sub(self.result_reg_start)?)
     }
+}
+
+/// The aggregates that subqueries moved up to a query while it plans them.
+struct AggregatesMovedToQuery {
+    /// The tables of the query's FROM clause.
+    tables: Vec<TableInternalId>,
+    aggregates: Vec<Aggregate>,
 }
 
 #[derive(Clone)]
@@ -693,12 +700,20 @@ impl<'a> Resolver<'a> {
     }
 
     /// Start collecting aggregates that this query's subqueries find to belong
-    /// to this query, before planning those subqueries.
+    /// to this query, before planning those subqueries. `tables` are the
+    /// tables of this query's FROM clause: an aggregate belongs to this query
+    /// when the nearest query whose columns it reads has one of them.
     /// [`Self::take_aggregates_from_subqueries`] retrieves them afterwards.
-    pub(crate) fn begin_collecting_aggregates_from_subqueries(&self) {
+    pub(crate) fn begin_collecting_aggregates_from_subqueries(
+        &self,
+        tables: impl IntoIterator<Item = TableInternalId>,
+    ) {
         self.enclosing_query_aggregates
             .borrow_mut()
-            .push(Vec::new());
+            .push(AggregatesMovedToQuery {
+                tables: tables.into_iter().collect(),
+                aggregates: Vec::new(),
+            });
     }
 
     /// Stop collecting and return the aggregates this query's subqueries moved
@@ -707,6 +722,7 @@ impl<'a> Resolver<'a> {
         self.enclosing_query_aggregates
             .borrow_mut()
             .pop()
+            .map(|query| query.aggregates)
             .unwrap_or_default()
     }
 
@@ -715,7 +731,7 @@ impl<'a> Resolver<'a> {
         self.enclosing_query_aggregates
             .borrow()
             .last()
-            .map_or(0, Vec::len)
+            .map_or(0, |query| query.aggregates.len())
     }
 
     /// The function name of the aggregate at `index` among those moved up to
@@ -724,21 +740,40 @@ impl<'a> Resolver<'a> {
         self.enclosing_query_aggregates
             .borrow()
             .last()
-            .and_then(|collected| collected.get(index))
+            .and_then(|query| query.aggregates.get(index))
             .map(|agg| agg.func.to_string())
     }
 
-    /// Move an aggregate up to the innermost enclosing query that is
-    /// collecting. Returns false when there is none — the aggregate then stays
-    /// with the query that resolved it.
-    pub(crate) fn move_aggregate_to_enclosing_query(&self, agg: Aggregate) -> bool {
-        match self.enclosing_query_aggregates.borrow_mut().last_mut() {
-            Some(collected) => {
-                collected.push(agg);
+    /// Move an aggregate up to the enclosing query whose FROM clause has
+    /// `owner_table`. Returns false when that query is not collecting — the
+    /// aggregate then stays with the query that resolved it.
+    pub(crate) fn move_aggregate_to_enclosing_query(
+        &self,
+        agg: Aggregate,
+        owner_table: TableInternalId,
+    ) -> bool {
+        let mut queries = self.enclosing_query_aggregates.borrow_mut();
+        match queries
+            .iter_mut()
+            .rev()
+            .find(|query| query.tables.contains(&owner_table))
+        {
+            Some(owner) => {
+                owner.aggregates.push(agg);
                 true
             }
             None => false,
         }
+    }
+
+    /// True when the enclosing query whose FROM clause has `owner_table` is
+    /// collecting aggregates, so an aggregate that reads `owner_table` was
+    /// moved to it.
+    pub(crate) fn enclosing_query_collects_aggregates(&self, owner_table: TableInternalId) -> bool {
+        self.enclosing_query_aggregates
+            .borrow()
+            .iter()
+            .any(|query| query.tables.contains(&owner_table))
     }
 
     pub fn cache_expr_reg(&mut self, expr: Cow<'a, ast::Expr>, reg: usize, needs_decode: bool) {
