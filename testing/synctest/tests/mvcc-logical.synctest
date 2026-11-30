@@ -148,7 +148,7 @@ test reopen-keeps-mvcc-and-data {
 # starts its transaction before the pull, the gate then fails the insert, and the pull's
 # commit depended on the transaction of the insert. The error is not busy, so an app cannot
 # know that a retry is safe. Only the shuttle orders show this bug; no `step` order found it.
-@skip "fails on main: the pull fails with Commit dependency aborted"
+@skip [rust] "fails on main: the pull fails with Commit dependency aborted"
 test pull-and-local-insert {
     server exec PRAGMA journal_mode = 'mvcc';
     server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
