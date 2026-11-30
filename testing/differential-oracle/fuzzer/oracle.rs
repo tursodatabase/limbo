@@ -699,7 +699,7 @@ fn chosen_columns(
     // each `*` listed, and how SQLite compares each of its result columns.
     let prepared: Vec<PreparedArm> = arms
         .iter()
-        .map(|arm| prepare_arm(sqlite_conn, select, arm, width))
+        .map(|arm| prepare_arm(sqlite_conn, select, arm, width, 0))
         .collect();
     // Per result column, each construct that chooses its value: the
     // collation under which it keeps any member of a class (`None` when the
@@ -870,18 +870,20 @@ impl Comparison {
 }
 
 /// The arm `arm` of `select`, whose result has `width` columns, prepared
-/// once for every rule that reads it.
+/// once for every rule that reads it. `depth` counts the subqueries, CTEs
+/// and views that the oracle went into to reach `select`.
 fn prepare_arm<'a>(
     sqlite_conn: &'a rusqlite::Connection,
     select: &'a Select,
     arm: &'a OneSelect,
     width: usize,
+    depth: usize,
 ) -> PreparedArm<'a> {
     match arm {
         // A VALUES row is an arm of its own, so a collation in any row
         // counts; the oracle only tells rows without one.
         OneSelect::Values(rows) => {
-            let scope = ArmScope::new(sqlite_conn, None, None);
+            let scope = ArmScope::new(sqlite_conn, None, None, depth);
             let comparisons = (0..width)
                 .map(|position| {
                     let Some(exprs) = rows
@@ -917,13 +919,18 @@ fn prepare_arm<'a>(
             from,
             ..
         } => {
-            let scope = ArmScope::new(sqlite_conn, select.with.as_ref(), from.as_ref());
+            let scope = ArmScope::new(sqlite_conn, select.with.as_ref(), from.as_ref(), depth);
             let expanded = expand_result_columns(result_columns, &scope.items);
             // SQLite reports the table column behind a column reference,
             // also one through a view, CTE or subquery, and behind a scalar
             // subquery, which has no collation; so only a column reference
-            // takes the column's collation and type.
-            let origins = origin_columns(sqlite_conn, &arm_select(select, arm).to_string());
+            // takes the column's collation and type, and only when the arm
+            // reads tables alone. Reading all columns with one prepare is
+            // faster than reading each reference alone.
+            let origins = scope
+                .reads_only_tables
+                .then(|| origin_columns(sqlite_conn, &arm_select(select, arm).to_string()))
+                .flatten();
             let comparisons = (0..width)
                 .map(|position| {
                     let expr = match expanded
@@ -942,6 +949,9 @@ fn prepare_arm<'a>(
                             collation: origin.collation,
                             kinds: Some(declared_type_kinds(&origin.declared_type)),
                         },
+                        _ if is_column_reference(expr) && !scope.reads_only_tables => {
+                            scope.column_comparison(without_parentheses(expr))
+                        }
                         _ => Comparison {
                             collation: expr_collation(expr, &scope),
                             kinds: expr_kinds(expr, &scope),
@@ -1168,20 +1178,29 @@ struct ArmScope<'a> {
     with: Option<&'a With>,
     from: Option<&'a FromClause>,
     /// Whether every item of `from` is a table, not a view, a CTE, a
-    /// subquery or a table function. A column of a view, CTE or subquery
-    /// has the collation of the expression that defines it, which SQLite's
-    /// column metadata does not report, so the oracle reads only columns of
-    /// tables.
+    /// subquery or a table function. Then SQLite's column metadata tells
+    /// the column behind each reference. A column of a view, CTE or
+    /// subquery has the collation of the expression that defines it, which
+    /// the column metadata does not report, so the oracle reads its
+    /// definition.
     reads_only_tables: bool,
     /// The items of `from`.
     items: Vec<FromItem>,
+    /// How many subqueries, CTEs and views the oracle went into to reach
+    /// this SELECT.
+    depth: usize,
 }
+
+/// How many subqueries, CTEs and views deep the oracle reads a column. A
+/// recursive CTE reads itself without end.
+const MAX_DEFINITION_DEPTH: usize = 6;
 
 impl<'a> ArmScope<'a> {
     fn new(
         sqlite_conn: &'a rusqlite::Connection,
         with: Option<&'a With>,
         from: Option<&'a FromClause>,
+        depth: usize,
     ) -> Self {
         let reads_only_tables = from.is_none_or(|from| {
             std::iter::once(from.select.as_ref())
@@ -1196,6 +1215,94 @@ impl<'a> ArmScope<'a> {
             items: from
                 .map(|from| from_items(sqlite_conn, with, from))
                 .unwrap_or_default(),
+            depth,
+        }
+    }
+
+    /// How SQLite compares the column that the column reference `expr`
+    /// reads. A table column has its collation, or none for the rowid, and
+    /// holds what its type affinity stores. A column of a view, CTE or
+    /// subquery has the collation of its expression in the leftmost arm,
+    /// and holds what any arm gives it. `Comparison::UNKNOWN` when the oracle
+    /// cannot find the column, or when the name of an unqualified reference
+    /// is a column of more than one item.
+    fn column_comparison(&self, expr: &Expr) -> Comparison {
+        let from_origin = |origin: Option<OriginColumn>| match origin {
+            Some(origin) => Comparison {
+                collation: origin.collation,
+                kinds: Some(declared_type_kinds(&origin.declared_type)),
+            },
+            None => Comparison::UNKNOWN,
+        };
+        if self.reads_only_tables {
+            return from_origin(self.column_origin(expr));
+        }
+        let Some((item, index)) = self.item_column(expr) else {
+            return Comparison::UNKNOWN;
+        };
+        match &self.items[item].source {
+            ItemSource::Table(table) => {
+                let select = Select {
+                    with: self.with.cloned(),
+                    body: SelectBody {
+                        select: OneSelect::Select {
+                            distinctness: None,
+                            columns: vec![ResultColumn::Expr(Box::new(expr.clone()), None)],
+                            from: Some(FromClause {
+                                select: Box::new(table.clone()),
+                                joins: Vec::new(),
+                            }),
+                            where_clause: None,
+                            group_by: None,
+                            window_clause: Vec::new(),
+                        },
+                        compounds: Vec::new(),
+                    },
+                    order_by: Vec::new(),
+                    limit: None,
+                };
+                from_origin(
+                    origin_columns(self.sqlite_conn, &select.to_string())
+                        .and_then(|origins| origins.into_iter().next().flatten()),
+                )
+            }
+            ItemSource::Subquery(select)
+            | ItemSource::Cte { select, .. }
+            | ItemSource::View(select)
+                if self.depth < MAX_DEFINITION_DEPTH =>
+            {
+                let width = self.items[item].columns.as_ref().map_or(0, Vec::len);
+                definition_column_comparison(self.sqlite_conn, select, index, width, self.depth + 1)
+            }
+            _ => Comparison::UNKNOWN,
+        }
+    }
+
+    /// The FROM item and the position in it of the column that the column
+    /// reference `expr` reads: for a qualified reference, the item with that
+    /// name; for an unqualified one, the only item that has the column.
+    fn item_column(&self, expr: &Expr) -> Option<(usize, usize)> {
+        let column_index = |item: &FromItem, column: &Name| {
+            item.columns
+                .as_ref()?
+                .iter()
+                .position(|own| own.eq_ignore_ascii_case(column.as_str()))
+        };
+        match expr {
+            Expr::Id(column) | Expr::Name(column) => {
+                let mut found = self
+                    .items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(position, item)| Some((position, column_index(item, column)?)));
+                let first = found.next()?;
+                found.next().is_none().then_some(first)
+            }
+            Expr::Qualified(table, column) => {
+                let position = self.items.iter().position(|item| item.is_named(table))?;
+                Some((position, column_index(&self.items[position], column)?))
+            }
+            _ => None,
         }
     }
 
@@ -1261,6 +1368,45 @@ impl<'a> ArmScope<'a> {
     }
 }
 
+/// How SQLite compares a reference to the column at `index` of the view,
+/// CTE or subquery defined by `select`, which has `width` columns: with the
+/// collation of the column's expression in the leftmost arm, which SQLite
+/// gives the column, or BINARY when that expression has none, as for a
+/// table column without a COLLATE clause; and with the kinds of value of
+/// every arm.
+fn definition_column_comparison(
+    sqlite_conn: &rusqlite::Connection,
+    select: &Select,
+    index: usize,
+    width: usize,
+    depth: usize,
+) -> Comparison {
+    if index >= width {
+        return Comparison::UNKNOWN;
+    }
+    let arms = std::iter::once(&select.body.select).chain(
+        select
+            .body
+            .compounds
+            .iter()
+            .map(|compound| &compound.select),
+    );
+    let comparisons: Vec<Comparison> = arms
+        .map(|arm| prepare_arm(sqlite_conn, select, arm, width, depth).comparisons[index])
+        .collect();
+    Comparison {
+        collation: match comparisons[0].collation {
+            ExprCollation::Undefined => ExprCollation::Defined(ChosenValueCollation::Binary),
+            collation => collation,
+        },
+        kinds: comparisons
+            .iter()
+            .try_fold(ValueKinds::NONE, |union, comparison| {
+                Some(union.union(comparison.kinds?))
+            }),
+    }
+}
+
 /// Whether the FROM item `table` is a table: not a CTE of `with`, a view, a
 /// subquery or a table function.
 fn is_plain_table(
@@ -1297,16 +1443,17 @@ fn is_plain_table(
 /// reference, also under CAST or a unary `+`, gives the column's collation;
 /// another expression with a COLLATE operator in an operand takes the
 /// collation from its leftmost such operand; any other expression has none.
-/// A scalar subquery has none. The oracle cannot tell the collation of an
-/// expression with an IN subquery, a FILTER, OVER or ORDER BY clause, or a
-/// column of a view, CTE or subquery.
+/// A scalar subquery has none. A column of a view, CTE or subquery has the
+/// collation of its expression in the leftmost arm. The oracle cannot tell
+/// the collation of an expression with an IN subquery or a FILTER, OVER or
+/// ORDER BY clause.
 fn expr_collation(expr: &Expr, scope: &ArmScope) -> ExprCollation {
     match expr {
         Expr::Collate(_, name) => ChosenValueCollation::from_name(name.as_str())
             .map_or(ExprCollation::Unknown, ExprCollation::Defined),
-        Expr::Id(_) | Expr::Name(_) | Expr::Qualified(..) | Expr::DoublyQualified(..) => scope
-            .column_origin(expr)
-            .map_or(ExprCollation::Unknown, |origin| origin.collation),
+        Expr::Id(_) | Expr::Name(_) | Expr::Qualified(..) | Expr::DoublyQualified(..) => {
+            scope.column_comparison(expr).collation
+        }
         Expr::Cast { expr, .. } | Expr::Unary(UnaryOperator::Positive, expr) => {
             expr_collation(expr, scope)
         }
@@ -1427,7 +1574,7 @@ fn expr_kinds(expr: &Expr, scope: &ArmScope) -> Option<ValueKinds> {
     Some(match expr {
         Expr::Literal(literal) => literal_kinds(literal)?,
         Expr::Id(_) | Expr::Name(_) | Expr::Qualified(..) | Expr::DoublyQualified(..) => {
-            declared_type_kinds(&scope.column_origin(expr)?.declared_type)
+            scope.column_comparison(expr).kinds?
         }
         Expr::Parenthesized(exprs) if exprs.len() == 1 => kinds(&exprs[0])?,
         // A unary `+` and COLLATE keep the value.
@@ -1984,7 +2131,11 @@ enum ItemSource {
     /// The CTE `name`, defined by `select`, with the CTEs of the outer SELECT
     /// in scope.
     Cte { name: String, select: Select },
-    /// A table, a view, a table function or a parenthesized join.
+    /// A view, defined by `select`.
+    View(Select),
+    /// A table.
+    Table(SelectTable),
+    /// A table function or a parenthesized join.
     Other,
 }
 
@@ -2030,7 +2181,11 @@ fn from_items(
                         name: table_name.clone(),
                         select: with_scope(&cte.select, with),
                     },
-                    None => ItemSource::Other,
+                    None if is_plain_table(sqlite_conn, with, table) => {
+                        ItemSource::Table(table.clone())
+                    }
+                    None => view_definition(sqlite_conn, &qualified.name)
+                        .map_or(ItemSource::Other, ItemSource::View),
                 };
                 (alias(as_).or(Some(table_name)), source)
             }
@@ -2057,8 +2212,37 @@ fn from_items(
     items
 }
 
+/// The SELECT that defines the view `name`; `None` when no view or more
+/// than one object of any schema has that name.
+fn view_definition(sqlite_conn: &rusqlite::Connection, name: &Name) -> Option<Select> {
+    let schema: String = sqlite_conn
+        .query_row(
+            "SELECT schema FROM pragma_table_list WHERE name = ?1 COLLATE NOCASE \
+             GROUP BY name HAVING count(*) = 1 AND type = 'view'",
+            [name.as_str()],
+            |row| row.get(0),
+        )
+        .ok()?;
+    let sql: String = sqlite_conn
+        .query_row(
+            &format!(
+                "SELECT sql FROM \"{}\".sqlite_schema WHERE type = 'view' \
+                 AND name = ?1 COLLATE NOCASE",
+                schema.replace('"', "\"\"")
+            ),
+            [name.as_str()],
+            |row| row.get(0),
+        )
+        .ok()?;
+    let mut parser = turso_parser::parser::Parser::new(sql.as_bytes());
+    match parser.next()?.ok()? {
+        Cmd::Stmt(Stmt::CreateView { select, .. }) => Some(select),
+        _ => None,
+    }
+}
+
 /// Per column of the FROM item `item`, how to compare it when the FROM
-/// subquery or CTE chose its value; empty for another item. `open_ctes`
+/// subquery, CTE or view chose its value; empty for another item. `open_ctes`
 /// names the CTEs whose definitions are being read, so that a recursive CTE
 /// is read once.
 fn chosen_item_columns(
@@ -2067,7 +2251,7 @@ fn chosen_item_columns(
     open_ctes: &mut Vec<String>,
 ) -> Vec<Option<ChosenValue>> {
     match &item.source {
-        ItemSource::Subquery(select) => {
+        ItemSource::Subquery(select) | ItemSource::View(select) => {
             chosen_columns(sqlite_conn, &select.to_string(), select, open_ctes)
         }
         ItemSource::Cte { name, select } if !open_ctes.contains(name) => {
@@ -2839,6 +3023,102 @@ mod tests {
         }
     }
 
+    /// A column of a compound view, CTE or subquery has the collation of its
+    /// expression in the leftmost arm only, or BINARY when that expression
+    /// has none, whatever the later arms give. Here plain comes first, so
+    /// DISTINCT compares with BINARY and keeps both 'a' and 'A'.
+    #[test]
+    fn a_column_of_a_compound_definition_has_the_leftmost_arms_collation() {
+        let (_, sqlite_conn) = engine_pair("oracle-compound-definition-collation.db");
+        sqlite_conn
+            .execute_batch(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, n TEXT COLLATE NOCASE, plain TEXT);\
+                 INSERT INTO t VALUES (1, 'a', 'a'), (2, 'A', 'A');\
+                 CREATE VIEW vp AS SELECT plain AS p FROM t UNION ALL SELECT n FROM t;\
+                 CREATE VIEW vn AS SELECT n AS p FROM t UNION ALL SELECT plain FROM t;\
+                 CREATE VIEW vl AS SELECT 'a' AS p UNION ALL SELECT n FROM t;",
+            )
+            .unwrap();
+        use ChosenValueCollation::{Binary, NoCase};
+        let plain_first = "SELECT DISTINCT p FROM \
+             (SELECT plain AS p FROM t UNION ALL SELECT n FROM t)";
+        for (sql, expected) in [
+            (plain_first, chosen(Binary, false)),
+            (
+                "SELECT DISTINCT p FROM (SELECT n AS p FROM t UNION ALL SELECT plain FROM t)",
+                chosen(NoCase, false),
+            ),
+            (
+                "SELECT DISTINCT p FROM (SELECT 'a' AS p UNION ALL SELECT n FROM t)",
+                chosen(Binary, false),
+            ),
+            ("SELECT DISTINCT p FROM vp", chosen(Binary, false)),
+            ("SELECT DISTINCT p FROM vn", chosen(NoCase, false)),
+            ("SELECT DISTINCT p FROM vl", chosen(Binary, false)),
+            (
+                "WITH c(p) AS (SELECT plain FROM t UNION ALL SELECT n FROM t) \
+                 SELECT DISTINCT p FROM c",
+                chosen(Binary, false),
+            ),
+            (
+                "WITH c(p) AS (SELECT n FROM t UNION ALL SELECT plain FROM t) \
+                 SELECT DISTINCT p FROM c",
+                chosen(NoCase, false),
+            ),
+            // A reference to a subquery column whose leftmost expression has
+            // no collation compares with BINARY, so an outer compound does
+            // not take NOCASE from a later arm.
+            (
+                "SELECT p FROM (SELECT 'a' AS p UNION ALL SELECT n FROM t) \
+                 UNION SELECT n FROM t",
+                chosen(Binary, false),
+            ),
+            // A table column next to a subquery keeps its collation.
+            (
+                "SELECT DISTINCT t.n, s.p FROM t JOIN \
+                 (SELECT plain AS p FROM t UNION ALL SELECT n FROM t) AS s",
+                chosen(NoCase, false),
+            ),
+        ] {
+            let columns = chosen_value_columns(&sqlite_conn, sql);
+            assert_eq!(columns[0], expected, "{sql}");
+        }
+        assert_eq!(
+            chosen_value_columns(
+                &sqlite_conn,
+                "SELECT DISTINCT t.n, s.p FROM t JOIN \
+                 (SELECT plain AS p FROM t UNION ALL SELECT n FROM t) AS s",
+            ),
+            [chosen(NoCase, false), chosen(Binary, false)]
+        );
+        let rows = |values: &[&str]| {
+            QueryResult::Rows(
+                ResultSet::new(
+                    1,
+                    values
+                        .iter()
+                        .map(|value| Row(vec![QueryValue::Text(value.to_string())]))
+                        .collect(),
+                )
+                .unwrap(),
+            )
+        };
+        assert_eq!(
+            DifferentialOracle::execute_sqlite(&sqlite_conn, plain_first),
+            rows(&["a", "A"])
+        );
+        assert!(
+            DifferentialOracle
+                .check_with_chosen_values(
+                    &select_stmt(plain_first),
+                    &rows(&["a", "a"]),
+                    &rows(&["a", "A"]),
+                    &chosen_value_columns(&sqlite_conn, plain_first),
+                )
+                .is_fail()
+        );
+    }
+
     /// SQLite looks a GROUP BY name up in the FROM items before the result
     /// column aliases, so a name that is both an alias and a FROM column
     /// groups by the FROM column. Here GROUP BY plain groups by the column
@@ -3080,16 +3360,15 @@ mod tests {
             // UNION ALL chooses nothing.
             ("SELECT x + 0 FROM t UNION ALL SELECT n FROM t", vec![None]),
             // A column of a view, CTE or subquery has the collation of the
-            // expression that defines it, which the oracle does not read, so
-            // an expression over it compares exactly.
-            ("SELECT DISTINCT +w FROM v", vec![None]),
+            // expression that defines it.
+            ("SELECT DISTINCT +w FROM v", vec![chosen(NoCase, false)]),
             (
                 "SELECT DISTINCT +w FROM (SELECT plain COLLATE NOCASE AS w FROM t)",
-                vec![None],
+                vec![chosen(NoCase, false)],
             ),
             (
                 "WITH c AS (SELECT n AS w FROM t) SELECT DISTINCT +w FROM c",
-                vec![None],
+                vec![chosen(NoCase, false)],
             ),
             // SQLite names the column behind a scalar subquery, but gives
             // the subquery no collation, so it compares with BINARY.
