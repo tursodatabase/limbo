@@ -214,6 +214,9 @@ pub struct SimConfig {
     /// verify after every statement that each view equals a fresh evaluation
     /// of its defining query.
     pub ivm: bool,
+    /// Run each SELECT again on Turso after stepping part of it and resetting
+    /// it, and compare the rows with the first run.
+    pub reexecution_check: bool,
 }
 
 impl Default for SimConfig {
@@ -233,6 +236,7 @@ impl Default for SimConfig {
             recursive_cte_focus: false,
             weight_profile: WeightProfile::default(),
             ivm: false,
+            reexecution_check: true,
         }
     }
 }
@@ -584,7 +588,13 @@ impl Fuzzer {
             unordered_limit_reason: None,
             check_unnesting_invariant: false,
         };
-        match check_differential(&self.turso_conn, &self.sqlite_conn, schema, &stmt) {
+        match check_differential(
+            &self.turso_conn,
+            &self.sqlite_conn,
+            schema,
+            &stmt,
+            self.config.reexecution_check,
+        ) {
             OracleResult::Fail(reason) => {
                 stats.oracle_failures += 1;
                 executed_sql.push(format!("-- {label} FAILED: {sql}"));
@@ -821,8 +831,13 @@ impl Fuzzer {
 
             let ivm_ref = ivm_state.as_ref();
             let oracle_result = std::panic::catch_unwind(|| {
-                let result =
-                    check_differential(&self.turso_conn, &self.sqlite_conn, &schema, &stmt);
+                let result = check_differential(
+                    &self.turso_conn,
+                    &self.sqlite_conn,
+                    &schema,
+                    &stmt,
+                    self.config.reexecution_check,
+                );
                 if result.is_fail() {
                     return result;
                 }
@@ -1162,6 +1177,7 @@ mod tests {
             recursive_cte_focus: false,
             weight_profile: WeightProfile::default(),
             ivm: false,
+            reexecution_check: true,
         };
         let sim = Fuzzer::new(config);
         assert!(sim.is_ok());
