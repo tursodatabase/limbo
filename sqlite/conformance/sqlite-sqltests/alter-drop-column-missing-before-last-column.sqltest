@@ -113,3 +113,12 @@ test drop-the-last-non-generated-column-names-the-table-as-declared {
 expect error {
     (?-i)^error in table T after drop column: must have at least one non-generated column$
 }
+
+# SQLite checks the count before the generated columns that use the column.
+test drop-the-last-non-generated-column-that-a-generated-column-uses {
+    CREATE TABLE T (a, b AS (a + 1));
+    ALTER TABLE t DROP COLUMN a;
+}
+expect error {
+    (?-i)^error in table T after drop column: must have at least one non-generated column$
+}

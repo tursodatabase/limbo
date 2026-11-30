@@ -726,6 +726,12 @@ pub trait Dialect: Send + Sync + 'static {
             DropColumnRefusal::InForeignKey { table } => format!(
                 "error in table {table} after drop column: unknown column \"{column}\" in foreign key definition"
             ),
+            DropColumnRefusal::LastNonGeneratedColumn { table, .. } => format!(
+                "error in table {table} after drop column: must have at least one non-generated column"
+            ),
+            DropColumnRefusal::InGeneratedColumn { table, .. } => {
+                format!("error in table {table} after drop column: no such column: {column}")
+            }
         })
     }
 
@@ -872,6 +878,21 @@ pub enum DropColumnRefusal<'a> {
     InTableCheck { table: &'a str },
     /// The column is a child column of a FOREIGN KEY constraint.
     InForeignKey { table: &'a str },
+    /// No column that is not generated would be left. `dropped` is the column as
+    /// dependency messages name it ("column a of table t"), and `dependents` says, one line
+    /// each, which generated columns use it; it is empty when none does.
+    LastNonGeneratedColumn {
+        table: &'a str,
+        dropped: &'a str,
+        dependents: &'a [String],
+    },
+    /// Generated columns use the column; `dropped` and `dependents` as for
+    /// `LastNonGeneratedColumn`.
+    InGeneratedColumn {
+        table: &'a str,
+        dropped: &'a str,
+        dependents: &'a [String],
+    },
 }
 
 /// What a dialect decided for an operator.

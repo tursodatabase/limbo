@@ -1324,3 +1324,14 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {}
+
+# E-126: DROP COLUMN of the last column that is not generated
+@compat-gap "syntax:alter-table"
+test drop-column-the-last-column-that-is-not-generated {
+    CREATE TABLE t_only_generated (a int, b int GENERATED ALWAYS AS (1) STORED);
+    ALTER TABLE t_only_generated DROP a;
+}
+expect {
+}
+@sqlstate 0A000
+expect @tursopg error {}

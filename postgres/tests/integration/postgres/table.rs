@@ -388,6 +388,60 @@ fn refused_drop_names_the_view_that_reads_the_relation() {
 }
 
 #[test]
+fn drop_column_that_a_generated_column_uses_names_it() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute(r#"CREATE TABLE "T" (a int, b int GENERATED ALWAYS AS (a + 1) STORED, c int)"#)
+        .unwrap();
+    let error = conn
+        .execute(r#"ALTER TABLE "T" DROP COLUMN a"#)
+        .unwrap_err();
+    assert_eq!(error.sqlstate, "2BP01");
+    assert_eq!(
+        error.message,
+        r#"cannot drop column a of table "T" because other objects depend on it"#
+    );
+    assert_eq!(
+        error.detail.as_deref(),
+        Some(r#"column b of table "T" depends on column a of table "T""#)
+    );
+
+    // Names are printed as stored, and each generated column that uses the column is named.
+    conn.execute(
+        r#"CREATE TABLE m ("A" int, "B" int GENERATED ALWAYS AS ("A" + 1) STORED, c int GENERATED ALWAYS AS ("A" * 2) STORED, d int)"#,
+    )
+    .unwrap();
+    let error = conn
+        .execute(r#"ALTER TABLE m DROP COLUMN "A""#)
+        .unwrap_err();
+    assert_eq!(error.sqlstate, "2BP01");
+    assert_eq!(
+        error.message,
+        "cannot drop column A of table m because other objects depend on it"
+    );
+    let detail = error.detail.as_deref().unwrap_or_default();
+    let mut lines: Vec<&str> = detail.lines().collect();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        [
+            "column B of table m depends on column A of table m",
+            "column c of table m depends on column A of table m"
+        ]
+    );
+
+    // The last column that is not generated: PostgreSQL still names the dependents.
+    conn.execute("CREATE TABLE g (a int, b int GENERATED ALWAYS AS (a * 2) STORED)")
+        .unwrap();
+    let error = conn.execute("ALTER TABLE g DROP COLUMN a").unwrap_err();
+    assert_eq!(error.sqlstate, "2BP01");
+    assert_eq!(
+        error.detail.as_deref(),
+        Some("column b of table g depends on column a of table g")
+    );
+}
+
+#[test]
 fn refused_drop_quotes_names_and_names_the_schema_the_search_path_lacks() {
     let db = TempDatabase::builder().build();
     let conn = db.connect_postgres();

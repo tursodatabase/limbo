@@ -743,6 +743,12 @@ pub fn translate_alter_table(
             // SQLite's message for a table-level UNIQUE names the table as it was created and
             // the column as the constraint spells it.
             let col_normalized = normalize_ident(column_name);
+            // The column as dependency messages name it: as stored, which is how PostgreSQL
+            // prints it.
+            let column_stored_name = column
+                .name
+                .clone()
+                .unwrap_or_else(|| col_normalized.clone());
             let in_table_unique = btree
                 .unique_sets
                 .iter()
@@ -881,33 +887,57 @@ pub fn translate_alter_table(
                 }
             }
 
-            // Must have at least one non-generated column after the drop
-            {
-                let remaining_non_generated = btree
-                    .columns()
-                    .iter()
-                    .enumerate()
-                    .filter(|(idx, col)| *idx != dropped_index && !col.is_generated())
-                    .count();
-                if remaining_non_generated == 0 {
-                    return Err(LimboError::ParseError(format!(
-                        "error in table {} after drop column: must have at least one non-generated column",
-                        btree.name.as_str()
-                    )));
+            // The generated columns that use the dropped column, as dependency messages name
+            // them ("column b of table t depends on column a of table t").
+            let mut generated_users = Vec::new();
+            for idx in &btree.columns_affected_by_update([dropped_index])? {
+                if idx != dropped_index && btree.columns()[idx].is_generated() {
+                    generated_users.push(idx);
                 }
             }
+            let (dropped, dependents) = if generated_users.is_empty() {
+                (String::new(), Vec::new())
+            } else {
+                let relation = resolver.with_schema(database_id, |schema| {
+                    connection.dialect().relation_name_in_messages(
+                        connection,
+                        schema,
+                        namespace.id,
+                        &normalize_ident(table_name),
+                    )
+                });
+                let dropped = format!("column {column_stored_name} of table {relation}");
+                let dependents = generated_users
+                    .iter()
+                    .map(|&idx| {
+                        let name = btree.columns()[idx].name.as_deref().unwrap_or_default();
+                        format!("column {name} of table {relation} depends on {dropped}")
+                    })
+                    .collect();
+                (dropped, dependents)
+            };
 
-            // Check if any generated column depends on the dropped column
-            {
-                let affected = btree.columns_affected_by_update([dropped_index])?;
-                for idx in &affected {
-                    if idx != dropped_index && btree.columns()[idx].is_generated() {
-                        return Err(LimboError::ParseError(format!(
-                            "error in table {} after drop column: no such column: {column_name}",
-                            btree.name.as_str()
-                        )));
-                    }
-                }
+            // Must have at least one non-generated column after the drop, which SQLite checks
+            // before the generated columns that use the dropped one.
+            let remaining_non_generated = btree
+                .columns()
+                .iter()
+                .enumerate()
+                .filter(|(idx, col)| *idx != dropped_index && !col.is_generated())
+                .count();
+            if remaining_non_generated == 0 {
+                return Err(refuse(DropColumnRefusal::LastNonGeneratedColumn {
+                    table: btree.name.as_str(),
+                    dropped: &dropped,
+                    dependents: &dependents,
+                }));
+            }
+            if !dependents.is_empty() {
+                return Err(refuse(DropColumnRefusal::InGeneratedColumn {
+                    table: btree.name.as_str(),
+                    dropped: &dropped,
+                    dependents: &dependents,
+                }));
             }
 
             // References in VIEWs are checked in the VDBE layer op_drop_column instruction.
@@ -1008,7 +1038,7 @@ pub fn translate_alter_table(
             )? {
                 return Err(LimboError::dependent_objects(
                     format!(
-                        "column {col_normalized} of table {}",
+                        "column {column_stored_name} of table {}",
                         resolver.with_schema(database_id, |schema| {
                             connection.dialect().relation_name_in_messages(
                                 connection,

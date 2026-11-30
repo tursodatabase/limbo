@@ -413,6 +413,13 @@ test stored-generated-column-drop-referenced-column {
 @sqlstate 2BP01
 expect error {}
 
+test stored-generated-column-drop-the-last-column-it-uses {
+    CREATE TABLE t (a int, b int GENERATED ALWAYS AS (a + 1) STORED);
+    ALTER TABLE t DROP COLUMN a;
+}
+@sqlstate 2BP01
+expect error {}
+
 test stored-generated-column-drop-generated-column {
     CREATE TABLE t (a int, b int GENERATED ALWAYS AS (a * 2) STORED);
     INSERT INTO t (a) VALUES (1);

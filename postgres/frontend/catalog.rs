@@ -534,6 +534,28 @@ impl Dialect for PostgresDialect {
     /// indexes on it; the engine cannot, so each refusal is reported as not supported.
     fn drop_column_refused(&self, column: &str, refusal: DropColumnRefusal<'_>) -> LimboError {
         let what = match refusal {
+            // PostgreSQL refuses these too, as pg_depend records that the generated columns need
+            // the column, and names them in DETAIL.
+            DropColumnRefusal::InGeneratedColumn {
+                dropped,
+                dependents,
+                ..
+            } => {
+                return LimboError::dependent_objects(dropped.to_string(), dependents.to_vec());
+            }
+            DropColumnRefusal::LastNonGeneratedColumn {
+                dropped,
+                dependents,
+                ..
+            } if !dependents.is_empty() => {
+                return LimboError::dependent_objects(dropped.to_string(), dependents.to_vec());
+            }
+            // FIXME(pg-empty-tables): PostgreSQL keeps a table whose columns are all generated.
+            // The engine needs a column that is not generated. An engine that can store such a
+            // table replaces this arm.
+            DropColumnRefusal::LastNonGeneratedColumn { .. } => {
+                "dropping the last column that is not generated"
+            }
             // FIXME(pg-depend): PostgreSQL drops the indexes and the table's own constraints
             // (PRIMARY KEY, UNIQUE, CHECK, FOREIGN KEY) that use a column with the column, as
             // pg_depend records. The engine refuses to drop a column that one of them uses. An

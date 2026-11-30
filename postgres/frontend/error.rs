@@ -382,8 +382,8 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
 /// The SQLSTATE of a parse error that the engine raised. The rules that look
 /// at the start of the message cannot match a name in the message, for
 /// example a column named "no such object". The checks for dependent objects
-/// come first, because their messages end with the error that the dependent
-/// object gives, for example "no such column". A duplicate object is checked
+/// come first, because a message can end with the error that the dependent
+/// object gives. A duplicate object is checked
 /// before the "no such ..." rules, because its name sits inside the message, for
 /// example a table named "no such table". A role is not a relation, so a
 /// duplicate role has its own SQLSTATE.
@@ -391,8 +391,6 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
     if (msg.starts_with("cannot drop column") && msg.contains(": referenced in VIEW "))
         || msg.starts_with("cannot drop type")
         || (msg.starts_with("cannot change column \"") && msg.contains("\" because policy \""))
-        || (msg.starts_with("error in table ")
-            && msg.contains(" after drop column: no such column"))
     {
         SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST
     } else if msg.starts_with("cannot INSERT into generated column ")
@@ -812,10 +810,6 @@ mod tests {
                 SQLSTATE_UNDEFINED_COLUMN,
             ),
             ("malformed JSON", SQLSTATE_INVALID_TEXT_REPRESENTATION),
-            (
-                "error in table t after drop column: no such column: a",
-                SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST,
-            ),
             (
                 "cannot INSERT into generated column \"b\"",
                 SQLSTATE_GENERATED_ALWAYS,
