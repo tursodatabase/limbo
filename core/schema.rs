@@ -209,6 +209,7 @@ use crate::util::quote_identifier as quote_ident;
 
 pub mod alter_table;
 pub mod builtin;
+pub mod ident;
 pub(crate) mod load;
 pub mod view;
 
