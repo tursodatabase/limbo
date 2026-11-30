@@ -939,8 +939,7 @@ fn prepare_arm<'a>(
                         .and_then(Option::as_ref);
                     match origin {
                         Some(origin) if is_column_reference(expr) => Comparison {
-                            collation: ChosenValueCollation::from_name(&origin.collation)
-                                .map_or(ExprCollation::Unknown, ExprCollation::Defined),
+                            collation: origin.collation,
                             kinds: Some(declared_type_kinds(&origin.declared_type)),
                         },
                         _ => Comparison {
@@ -1307,8 +1306,7 @@ fn expr_collation(expr: &Expr, scope: &ArmScope) -> ExprCollation {
             .map_or(ExprCollation::Unknown, ExprCollation::Defined),
         Expr::Id(_) | Expr::Name(_) | Expr::Qualified(..) | Expr::DoublyQualified(..) => scope
             .column_origin(expr)
-            .and_then(|origin| ChosenValueCollation::from_name(&origin.collation))
-            .map_or(ExprCollation::Unknown, ExprCollation::Defined),
+            .map_or(ExprCollation::Unknown, |origin| origin.collation),
         Expr::Cast { expr, .. } | Expr::Unary(UnaryOperator::Positive, expr) => {
             expr_collation(expr, scope)
         }
@@ -1636,17 +1634,25 @@ fn origin_columns(
     Some(
         (0..prepared.column_count())
             .map(|column| {
-                let (_, table, origin, declared_type, collation, not_null, primary_key, _) =
+                let (database, table, origin, declared_type, collation, not_null, primary_key, _) =
                     prepared.column_metadata(column).ok()??;
+                let is_rowid = primary_key
+                    && declared_type_is_integer(declared_type)
+                    && reads_rowid(sqlite_conn, database, table, origin)?;
                 Some(OriginColumn {
                     table: table.to_str().ok()?.to_ascii_lowercase(),
                     declared_type: declared_type
                         .and_then(|declared_type| declared_type.to_str().ok())
                         .unwrap_or("")
                         .to_ascii_uppercase(),
-                    collation: collation
-                        .and_then(|collation| collation.to_str().ok())?
-                        .to_string(),
+                    collation: if is_rowid {
+                        ExprCollation::Undefined
+                    } else {
+                        ChosenValueCollation::from_name(
+                            collation.and_then(|collation| collation.to_str().ok())?,
+                        )
+                        .map_or(ExprCollation::Unknown, ExprCollation::Defined)
+                    },
                     unique: !origin.is_empty()
                         && primary_key
                         && (not_null || declared_type_is_integer(declared_type)),
@@ -1656,13 +1662,49 @@ fn origin_columns(
     )
 }
 
+/// Whether the column `column` of the table `table` in the schema `database`
+/// is the rowid: the rowid itself or an INTEGER PRIMARY KEY, which SQLite
+/// reads with the Rowid opcode instead of the Column opcode. A reference to
+/// the rowid has no collation, also when the column declares one. `None`
+/// when SQLite cannot prepare the read.
+fn reads_rowid(
+    sqlite_conn: &rusqlite::Connection,
+    database: &std::ffi::CStr,
+    table: &std::ffi::CStr,
+    column: &std::ffi::CStr,
+) -> Option<bool> {
+    let quoted = |name: &std::ffi::CStr| -> Option<String> {
+        Some(format!("\"{}\"", name.to_str().ok()?.replace('"', "\"\"")))
+    };
+    let sql = format!(
+        "EXPLAIN SELECT {} FROM {}.{}",
+        quoted(column)?,
+        quoted(database)?,
+        quoted(table)?
+    );
+    let mut explain = sqlite_conn.prepare(&sql).ok()?;
+    let opcodes: Vec<String> = explain
+        .query_map([], |row| row.get::<_, String>(1))
+        .ok()?
+        .collect::<Result<_, _>>()
+        .ok()?;
+    Some(
+        opcodes
+            .iter()
+            .any(|opcode| opcode == "Rowid" || opcode == "IdxRowid")
+            && !opcodes.iter().any(|opcode| opcode == "Column"),
+    )
+}
+
 /// The table column behind a result column, as SQLite reports it.
 struct OriginColumn {
     /// Table name, in lowercase.
     table: String,
     /// Declared type, in uppercase; empty when the column has none.
     declared_type: String,
-    collation: String,
+    /// The collation of a reference to the column: the column's, or none
+    /// for the rowid and an INTEGER PRIMARY KEY.
+    collation: ExprCollation,
     /// Whether the column alone is a primary key that holds no NULL, so no
     /// two rows of the table share its value.
     unique: bool,
@@ -2750,6 +2792,51 @@ mod tests {
                 )
                 .is_fail()
         );
+    }
+
+    /// A reference to the rowid or to an INTEGER PRIMARY KEY has no
+    /// collation, also when the column declares one, so a compound takes the
+    /// collation of a later arm.
+    #[test]
+    fn a_rowid_reference_has_no_collation() {
+        let (_, sqlite_conn) = engine_pair("oracle-rowid-collation.db");
+        sqlite_conn
+            .execute_batch(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, n TEXT COLLATE NOCASE);\
+                 CREATE TABLE w (id INTEGER PRIMARY KEY COLLATE NOCASE, k INT COLLATE NOCASE);\
+                 CREATE TABLE p (id TEXT PRIMARY KEY);",
+            )
+            .unwrap();
+        use ChosenValueCollation::{Binary, NoCase};
+        for (sql, expected) in [
+            (
+                "SELECT id FROM t WHERE 0 UNION SELECT n FROM t",
+                vec![chosen(NoCase, false)],
+            ),
+            (
+                "SELECT rowid FROM t WHERE 0 UNION SELECT n FROM t",
+                vec![chosen(NoCase, false)],
+            ),
+            (
+                "SELECT t.id FROM t WHERE 0 UNION SELECT n FROM t",
+                vec![chosen(NoCase, false)],
+            ),
+            (
+                "SELECT id FROM w UNION SELECT 'x'",
+                vec![chosen(Binary, false)],
+            ),
+            // A column that is not the rowid keeps its collation.
+            (
+                "SELECT k FROM w WHERE 0 UNION SELECT n FROM t",
+                vec![chosen(NoCase, false)],
+            ),
+            (
+                "SELECT id FROM p WHERE 0 UNION SELECT n FROM t",
+                vec![chosen(Binary, false)],
+            ),
+        ] {
+            assert_eq!(chosen_value_columns(&sqlite_conn, sql), expected, "{sql}");
+        }
     }
 
     /// SQLite looks a GROUP BY name up in the FROM items before the result
