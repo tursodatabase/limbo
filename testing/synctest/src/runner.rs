@@ -2,7 +2,10 @@
 //! own client directories. A test with an `interleave` block runs once per schedule.
 
 use crate::driver::{Client, IoKind, Output, Poll, SyncStep, Task};
-use crate::parser::{Command, DEFAULT_CONNECTION, Expect, Item, Step, Target, Test, command_name};
+use crate::parser::{
+    Command, DEFAULT_CONNECTION, Expect, Item, Runner, Step, Target, Test, command_name,
+    skip_reason,
+};
 use crate::server::SyncServer;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -26,6 +29,10 @@ pub struct RunOptions {
     /// Run only this schedule, as shuttle printed it for a failed run.
     pub replay: Option<String>,
     pub io: IoKind,
+    /// The program that runs the client steps.
+    pub runner: Runner,
+    /// The command of the driver process, for a runner other than `rust`.
+    pub driver: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -40,11 +47,11 @@ pub enum Outcome {
 /// failure, so that nobody forgets to remove the `@skip` after a fix.
 pub fn run_test(test: &Test, options: &RunOptions) -> Outcome {
     let outcome = run_test_body(test, options);
-    let Some(reason) = &test.skip else {
+    let Some(reason) = skip_reason(&test.skips, options.runner) else {
         return outcome;
     };
     match outcome {
-        Outcome::Failed(_) | Outcome::Skipped(_) => Outcome::Skipped(reason.clone()),
+        Outcome::Failed(_) | Outcome::Skipped(_) => Outcome::Skipped(reason.to_string()),
         Outcome::Passed(_) => {
             Outcome::Failed(format!("the test passes now: remove `@skip \"{reason}\"`"))
         }
@@ -56,6 +63,22 @@ fn run_test_body(test: &Test, options: &RunOptions) -> Outcome {
         .items
         .iter()
         .any(|item| matches!(item, Item::Interleave { .. }));
+    if options.runner != Runner::Rust {
+        if test
+            .items
+            .iter()
+            .any(|item| matches!(item, Item::Advance { .. }))
+        {
+            return Outcome::Skipped("step needs the rust runner".to_string());
+        }
+        // The driver picks the order of the tasks: a second run is not a new schedule.
+        return match run_in_new_dir(test, options) {
+            Ok(()) => {
+                Outcome::Passed(interleaves.then(|| "1 run, order of the driver".to_string()))
+            }
+            Err(message) => Outcome::Failed(message),
+        };
+    }
     if !interleaves {
         return match run_in_new_dir(test, options) {
             Ok(()) => Outcome::Passed(None),
@@ -113,7 +136,11 @@ fn run_in_new_dir(test: &Test, options: &RunOptions) -> Result<(), String> {
         .prefix("synctest-")
         .tempdir()
         .map_err(|error| format!("failed to create a directory: {error}"))?;
-    match run_once(test, options, dir.path()) {
+    let result = match options.runner {
+        Runner::Rust => run_once(test, options, dir.path()),
+        Runner::Js | Runner::Go => crate::external::run_once(test, options, dir.path()),
+    };
+    match result {
         Err(message) if options.keep_failed => {
             let path = dir.keep();
             Err(format!(
@@ -228,7 +255,7 @@ impl Env {
                 None => {
                     tracing::info!("synctest: line {}: {}", step.line, describe_step(step));
                     let output = self.run_step(step);
-                    check(&step.expect, output)
+                    check(Runner::Rust, &step.expect, output)
                         .map_err(|message| step_error(step.line, &describe_step(step), message))
                 }
                 Some(name) => {
@@ -257,7 +284,7 @@ impl Env {
                     state.poll();
                 }
                 let output = self.tasks.remove(task).unwrap().result.unwrap();
-                check(expect, output)
+                check(Runner::Rust, expect, output)
                     .map_err(|message| step_error(*line, &format!("wait {task}"), message))
             }
             Item::Interleave { line, steps } => {
@@ -462,15 +489,20 @@ impl Env {
     }
 }
 
-fn step_error(line: usize, description: &str, message: String) -> String {
+pub(crate) fn step_error(line: usize, description: &str, message: String) -> String {
     format!("line {line}: {description}\n{message}")
 }
 
-fn check(expect: &Option<Expect>, output: Output) -> Result<(), String> {
+/// Checks the result of a step against the alternatives of `expect` that apply to the runner.
+pub(crate) fn check(runner: Runner, expect: &Option<Expect>, output: Output) -> Result<(), String> {
+    check_resolved(&expect.as_ref().and_then(|e| e.for_runner(runner)), output)
+}
+
+fn check_resolved(expect: &Option<Expect>, output: Output) -> Result<(), String> {
     if let Some(Expect::AnyOf(all)) = expect {
         let mut failures = Vec::new();
         for alternative in all {
-            match check(&Some(alternative.clone()), output.clone()) {
+            match check_resolved(&Some(alternative.clone()), output.clone()) {
                 Ok(()) => return Ok(()),
                 Err(message) => failures.push(message),
             }
@@ -482,6 +514,7 @@ fn check(expect: &Option<Expect>, output: Output) -> Result<(), String> {
     }
     match (expect, output) {
         (Some(Expect::AnyOf(_)), _) => unreachable!("handled above"),
+        (Some(Expect::Only { .. }), _) => unreachable!("`for_runner` removes the runner tags"),
         (None, Ok(_)) => Ok(()),
         (None, Err(error)) => Err(format!("  unexpected error: {error}")),
         (Some(Expect::Error(_)), Ok(rows)) => Err(format!(
@@ -529,7 +562,7 @@ fn format_rows(rows: &[String]) -> String {
     rows.iter().map(|row| format!("\n    {row}")).collect()
 }
 
-fn describe_step(step: &Step) -> String {
+pub(crate) fn describe_step(step: &Step) -> String {
     let target = match &step.target {
         Target::Server => "server".to_string(),
         Target::Client { client, connection } if connection == DEFAULT_CONNECTION => client.clone(),

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use synctest::driver::IoKind;
-use synctest::parser::{self, TestFile};
+use synctest::parser::{self, Runner, TestFile, skip_reason};
 use synctest::runner::{Outcome, RunOptions, run_test};
 
 #[derive(Parser)]
@@ -52,9 +52,40 @@ enum CliCommand {
         /// `platform` (files on disk).
         #[arg(long, default_value = "yield", value_parser = parse_io)]
         io: IoKind,
+        /// The program that runs the client steps: `rust` (sync/sdk-kit in process), `js` or
+        /// `go` (a driver process for each client, see drivers/PROTOCOL.md).
+        #[arg(long, default_value = "rust", value_parser = parse_runner)]
+        runner: Runner,
+        /// The command of the driver process (split at whitespace). Default: the driver of
+        /// the runner in this repository.
+        #[arg(long)]
+        driver: Option<String>,
     },
     /// Parse the given files or directories and report syntax errors.
-    Check { paths: Vec<PathBuf> },
+    Check {
+        paths: Vec<PathBuf>,
+        /// Print each place that has a runner tag, as `file:line: [runners] kind`.
+        #[arg(long)]
+        list_runner_tags: bool,
+    },
+}
+
+fn parse_runner(value: &str) -> Result<Runner, String> {
+    Runner::parse(value)
+        .ok_or_else(|| format!("unknown runner `{value}`: expected `rust`, `js` or `go`"))
+}
+
+/// The driver command of a runner, in this repository.
+fn default_driver(runner: Runner) -> Vec<String> {
+    let repo = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    match runner {
+        Runner::Rust => Vec::new(),
+        Runner::Js => vec![
+            "node".to_string(),
+            format!("{repo}/testing/synctest/drivers/js/driver.mjs"),
+        ],
+        Runner::Go => vec![format!("{repo}/target/synctest-go-driver")],
+    }
 }
 
 fn parse_io(value: &str) -> Result<IoKind, String> {
@@ -80,8 +111,25 @@ fn main() -> Result<()> {
             .init();
     }
     match cli.command {
-        CliCommand::Check { paths } => {
+        CliCommand::Check {
+            paths,
+            list_runner_tags,
+        } => {
             let files = load_files(&paths)?;
+            if list_runner_tags {
+                for (path, file) in &files {
+                    for tag in &file.runner_tags {
+                        let runners: Vec<&str> = tag.runners.iter().map(|r| r.name()).collect();
+                        println!(
+                            "{}:{}: [{}] {}",
+                            path.display(),
+                            tag.line,
+                            runners.join(","),
+                            tag.kind
+                        );
+                    }
+                }
+            }
             let tests: usize = files.iter().map(|(_, file)| file.tests.len()).sum();
             println!("{} file(s), {tests} test(s): OK", files.len());
             Ok(())
@@ -98,6 +146,8 @@ fn main() -> Result<()> {
             pct_depth,
             replay,
             io,
+            runner,
+            driver,
         } => {
             if !tursodb.exists() {
                 bail!(
@@ -114,6 +164,11 @@ fn main() -> Result<()> {
                 pct_depth,
                 replay,
                 io,
+                runner,
+                driver: match driver {
+                    Some(command) => command.split_whitespace().map(str::to_string).collect(),
+                    None => default_driver(runner),
+                },
             };
             let jobs =
                 jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
@@ -145,7 +200,7 @@ fn run_all(
                 continue;
             }
             let label = format!("{}::{}", path.display(), test.name);
-            if let Some(reason) = &file.skip {
+            if let Some(reason) = skip_reason(&file.skips, options.runner) {
                 println!("SKIP {label}: {reason}");
                 skipped += 1;
                 continue;

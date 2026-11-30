@@ -5,8 +5,67 @@ use anyhow::{Result, anyhow, bail};
 /// A parsed `.synctest` file.
 #[derive(Debug, Clone)]
 pub struct TestFile {
-    pub skip: Option<String>,
+    /// `@skip-file` lines.
+    pub skips: Vec<Skip>,
     pub tests: Vec<Test>,
+    /// The places that have a runner tag, in file order.
+    pub runner_tags: Vec<RunnerTag>,
+}
+
+/// The program that runs the client steps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Runner {
+    /// `sync/sdk-kit`, in process.
+    Rust,
+    /// The driver of the JavaScript SDK.
+    Js,
+    /// The driver of the Go SDK.
+    Go,
+}
+
+impl Runner {
+    pub fn parse(name: &str) -> Option<Runner> {
+        match name {
+            "rust" => Some(Runner::Rust),
+            "js" => Some(Runner::Js),
+            "go" => Some(Runner::Go),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Runner::Rust => "rust",
+            Runner::Js => "js",
+            Runner::Go => "go",
+        }
+    }
+}
+
+/// `@skip [runners] "reason"` or `@skip-file [runners] "reason"`. Without runners, the skip
+/// applies to all runners.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Skip {
+    pub runners: Option<Vec<Runner>>,
+    pub reason: String,
+}
+
+/// Returns the reason of the last skip that applies to the runner.
+pub fn skip_reason(skips: &[Skip], runner: Runner) -> Option<&str> {
+    skips
+        .iter()
+        .rev()
+        .find(|skip| skip.runners.as_ref().is_none_or(|r| r.contains(&runner)))
+        .map(|skip| skip.reason.as_str())
+}
+
+/// A place in a file that has a runner tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunnerTag {
+    pub line: usize,
+    pub runners: Vec<Runner>,
+    /// The tagged item: `@skip`, `@skip-file`, `expect`, `or error` and so on.
+    pub kind: String,
 }
 
 #[derive(Debug, Clone)]
@@ -14,7 +73,8 @@ pub struct Test {
     pub name: String,
     /// Line of the `test` keyword (1-based).
     pub line: usize,
-    pub skip: Option<String>,
+    /// `@skip` lines before the test.
+    pub skips: Vec<Skip>,
     pub items: Vec<Item>,
 }
 
@@ -95,16 +155,48 @@ pub enum Expect {
     Error(Option<String>),
     /// `expect ... or ...`: one of the expectations must hold.
     AnyOf(Vec<Expect>),
+    /// `expect [runners] ...`: the expectation applies only to these runners.
+    Only {
+        runners: Vec<Runner>,
+        expect: Box<Expect>,
+    },
+}
+
+impl Expect {
+    /// Removes the alternatives that do not apply to the runner. `None` when no alternative
+    /// applies: then the step must succeed, as a step without `expect`.
+    pub fn for_runner(&self, runner: Runner) -> Option<Expect> {
+        match self {
+            Expect::Only { runners, expect } => {
+                if runners.contains(&runner) {
+                    expect.for_runner(runner)
+                } else {
+                    None
+                }
+            }
+            Expect::AnyOf(all) => {
+                let mut all: Vec<Expect> =
+                    all.iter().filter_map(|e| e.for_runner(runner)).collect();
+                match all.len() {
+                    0 => None,
+                    1 => all.pop(),
+                    _ => Some(Expect::AnyOf(all)),
+                }
+            }
+            other => Some(other.clone()),
+        }
+    }
 }
 
 pub fn parse(source: &str) -> Result<TestFile> {
     let lines: Vec<&str> = source.lines().collect();
     let mut pos = 0;
     let mut file = TestFile {
-        skip: None,
+        skips: Vec::new(),
         tests: Vec::new(),
+        runner_tags: Vec::new(),
     };
-    let mut pending_skip = None;
+    let mut pending_skips = Vec::new();
     while pos < lines.len() {
         let line_no = pos + 1;
         let line = lines[pos].trim();
@@ -112,10 +204,12 @@ pub fn parse(source: &str) -> Result<TestFile> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if let Some(reason) = line.strip_prefix("@skip-file") {
-            file.skip = Some(parse_reason(reason, line_no)?);
-        } else if let Some(reason) = line.strip_prefix("@skip") {
-            pending_skip = Some(parse_reason(reason, line_no)?);
+        if let Some(rest) = line.strip_prefix("@skip-file") {
+            let skip = parse_skip(rest, line_no, "@skip-file", &mut file.runner_tags)?;
+            file.skips.push(skip);
+        } else if let Some(rest) = line.strip_prefix("@skip") {
+            let skip = parse_skip(rest, line_no, "@skip", &mut file.runner_tags)?;
+            pending_skips.push(skip);
         } else if let Some(rest) = line.strip_prefix("test ") {
             let Some(name) = rest.trim().strip_suffix('{') else {
                 bail!("line {line_no}: expected `test <name> {{`");
@@ -127,7 +221,7 @@ pub fn parse(source: &str) -> Result<TestFile> {
             if file.tests.iter().any(|test| test.name == name) {
                 bail!("line {line_no}: duplicate test name `{name}`");
             }
-            let items = parse_items(&lines, &mut pos, None)?;
+            let items = parse_items(&lines, &mut pos, None, &mut file.runner_tags)?;
             let interleaves = items
                 .iter()
                 .filter(|item| matches!(item, Item::Interleave { .. }))
@@ -138,30 +232,46 @@ pub fn parse(source: &str) -> Result<TestFile> {
             file.tests.push(Test {
                 name: name.to_string(),
                 line: line_no,
-                skip: pending_skip.take(),
+                skips: std::mem::take(&mut pending_skips),
                 items,
             });
         } else {
             bail!("line {line_no}: unexpected `{line}`");
         }
     }
-    if pending_skip.is_some() {
+    if !pending_skips.is_empty() {
         bail!("`@skip` at the end of the file has no test");
     }
     Ok(file)
 }
 
-fn parse_reason(rest: &str, line_no: usize) -> Result<String> {
+fn parse_skip(rest: &str, line_no: usize, kind: &str, tags: &mut Vec<RunnerTag>) -> Result<Skip> {
+    let (rest, runners) = take_runner_tags(rest, line_no)?;
     let rest = rest.trim();
-    match rest.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
-        Some(reason) => Ok(reason.to_string()),
-        None => bail!("line {line_no}: expected a quoted reason"),
+    let Some(reason) = rest.strip_prefix('"').and_then(|r| r.strip_suffix('"')) else {
+        bail!("line {line_no}: expected `{kind} [runners] \"reason\"`");
+    };
+    if let Some(runners) = &runners {
+        tags.push(RunnerTag {
+            line: line_no,
+            runners: runners.clone(),
+            kind: kind.to_string(),
+        });
     }
+    Ok(Skip {
+        runners,
+        reason: reason.to_string(),
+    })
 }
 
 /// Parses the items of a test body (or of an `interleave` block, when `block_line` is set)
 /// up to and including its closing `}`.
-fn parse_items(lines: &[&str], pos: &mut usize, block_line: Option<usize>) -> Result<Vec<Item>> {
+fn parse_items(
+    lines: &[&str],
+    pos: &mut usize,
+    block_line: Option<usize>,
+    tags: &mut Vec<RunnerTag>,
+) -> Result<Vec<Item>> {
     let mut items: Vec<Item> = Vec::new();
     while *pos < lines.len() {
         let line_no = *pos + 1;
@@ -177,15 +287,21 @@ fn parse_items(lines: &[&str], pos: &mut usize, block_line: Option<usize>) -> Re
             bail!("line {line_no}: `or` must follow an `expect` block");
         }
         if line.starts_with("expect") {
-            let mut expect = parse_expect(line, line_no, lines, pos)?;
+            let mut expect = parse_expect(line, line_no, lines, pos, "expect", tags)?;
             // `or <expect>` blocks after it give alternatives.
             while let Some(next) = lines.get(*pos).map(|l| l.trim())
                 && let Some(alternative) = next.strip_prefix("or ")
             {
                 let or_line = *pos + 1;
                 *pos += 1;
-                let alternative =
-                    parse_expect(&format!("expect {alternative}"), or_line, lines, pos)?;
+                let alternative = parse_expect(
+                    &format!("expect {alternative}"),
+                    or_line,
+                    lines,
+                    pos,
+                    "or",
+                    tags,
+                )?;
                 expect = match expect {
                     Expect::AnyOf(mut all) => {
                         all.push(alternative);
@@ -251,7 +367,7 @@ fn parse_items(lines: &[&str], pos: &mut usize, block_line: Option<usize>) -> Re
                     bail!("line {line_no}: expected `interleave {{`");
                 }
                 let mut steps = Vec::new();
-                for item in parse_items(lines, pos, Some(line_no))? {
+                for item in parse_items(lines, pos, Some(line_no), tags)? {
                     match item {
                         Item::Step(step) if step.task.is_some() => steps.push(step),
                         _ => bail!(
@@ -397,15 +513,45 @@ fn parse_target(word: &str, line_no: usize) -> Result<Target> {
     })
 }
 
-fn parse_expect(line: &str, line_no: usize, lines: &[&str], pos: &mut usize) -> Result<Expect> {
+/// Parses an `expect` block. `word` is `expect`, or `or` for an alternative.
+fn parse_expect(
+    line: &str,
+    line_no: usize,
+    lines: &[&str],
+    pos: &mut usize,
+    word: &str,
+    tags: &mut Vec<RunnerTag>,
+) -> Result<Expect> {
     let Some(header) = line.strip_suffix('{') else {
-        bail!("line {line_no}: expected `expect [unordered|error] {{`");
+        bail!("line {line_no}: expected `{word} [runners] [unordered|error] {{`");
     };
+    let (header, runners) = take_runner_tags(header, line_no)?;
     let modifier = header
         .trim()
         .strip_prefix("expect")
         .unwrap_or_default()
         .trim();
+    let expect = parse_expect_body(modifier, line_no, lines, pos)?;
+    let Some(runners) = runners else {
+        return Ok(expect);
+    };
+    tags.push(RunnerTag {
+        line: line_no,
+        runners: runners.clone(),
+        kind: format!("{word} {modifier}").trim().to_string(),
+    });
+    Ok(Expect::Only {
+        runners,
+        expect: Box::new(expect),
+    })
+}
+
+fn parse_expect_body(
+    modifier: &str,
+    line_no: usize,
+    lines: &[&str],
+    pos: &mut usize,
+) -> Result<Expect> {
     let mut body = Vec::new();
     loop {
         if *pos >= lines.len() {
@@ -432,6 +578,33 @@ fn parse_expect(line: &str, line_no: usize, lines: &[&str], pos: &mut usize) -> 
         "error" => Ok(Expect::Error((!body.is_empty()).then(|| body.join("\n")))),
         other => bail!("line {line_no}: unknown `expect` modifier `{other}`"),
     }
+}
+
+/// Removes a `[rust,js,go]` group from `text`. Returns the text without the group, and the
+/// runners of the group.
+fn take_runner_tags(text: &str, line_no: usize) -> Result<(String, Option<Vec<Runner>>)> {
+    let Some(start) = text.find('[') else {
+        return Ok((text.to_string(), None));
+    };
+    // The group must come before the reason of a skip.
+    if text.find('"').is_some_and(|quote| quote < start) {
+        return Ok((text.to_string(), None));
+    }
+    let Some(len) = text[start..].find(']') else {
+        bail!("line {line_no}: runner tag is not closed with `]`");
+    };
+    let mut runners = Vec::new();
+    for name in text[start + 1..start + len].split(',') {
+        let name = name.trim();
+        let Some(runner) = Runner::parse(name) else {
+            bail!("line {line_no}: unknown runner `{name}` in tag: expected `rust`, `js` or `go`");
+        };
+        if !runners.contains(&runner) {
+            runners.push(runner);
+        }
+    }
+    let rest = format!("{} {}", &text[..start], &text[start + len + 1..]);
+    Ok((rest, Some(runners)))
 }
 
 pub fn command_name(command: &Command) -> &'static str {
@@ -512,7 +685,7 @@ test push-pull {
         let test = &file.tests[0];
         let steps = steps(test);
         assert_eq!(test.name, "push-pull");
-        assert_eq!(test.skip.as_deref(), Some("not yet"));
+        assert_eq!(skip_reason(&test.skips, Runner::Rust), Some("not yet"));
         assert_eq!(steps.len(), 6);
         assert_eq!(steps[0].target, Target::Server);
         assert_eq!(
@@ -583,6 +756,74 @@ test t {
     }
 
     #[test]
+    fn parses_runner_tags() {
+        let file = parse(
+            r#"
+@skip-file [js] "no js driver"
+@skip [go, js] "busy differs"
+test t {
+    a pull
+    expect {
+        true
+    }
+    or [js] {
+        false
+    }
+    or error [js,go] {
+        busy
+    }
+    a push
+    expect [go] unordered {
+    }
+}
+"#,
+        )
+        .unwrap();
+        assert_eq!(skip_reason(&file.skips, Runner::Js), Some("no js driver"));
+        assert_eq!(skip_reason(&file.skips, Runner::Rust), None);
+        let test = &file.tests[0];
+        assert_eq!(skip_reason(&test.skips, Runner::Go), Some("busy differs"));
+        assert_eq!(skip_reason(&test.skips, Runner::Rust), None);
+        let tags: Vec<(usize, &str)> = file
+            .runner_tags
+            .iter()
+            .map(|tag| (tag.line, tag.kind.as_str()))
+            .collect();
+        assert_eq!(
+            tags,
+            vec![
+                (2, "@skip-file"),
+                (3, "@skip"),
+                (9, "or"),
+                (12, "or error"),
+                (16, "expect unordered")
+            ]
+        );
+        assert_eq!(file.runner_tags[3].runners, vec![Runner::Js, Runner::Go]);
+        let steps = steps(test);
+        let pull = steps[0].expect.as_ref().unwrap();
+        let rows = |rows: &[&str]| Expect::Rows {
+            rows: rows.iter().map(|r| r.to_string()).collect(),
+            unordered: false,
+        };
+        assert_eq!(pull.for_runner(Runner::Rust), Some(rows(&["true"])));
+        assert_eq!(
+            pull.for_runner(Runner::Go),
+            Some(Expect::AnyOf(vec![
+                rows(&["true"]),
+                Expect::Error(Some("busy".into()))
+            ]))
+        );
+        let Some(Expect::AnyOf(js)) = pull.for_runner(Runner::Js) else {
+            panic!()
+        };
+        assert_eq!(js.len(), 3);
+        let push = steps[1].expect.as_ref().unwrap();
+        assert_eq!(push.for_runner(Runner::Rust), None);
+        assert!(push.for_runner(Runner::Go).is_some());
+    }
+
+    #[test]
     fn rejects_bad_input() {
         for (source, message) in [
             ("test t {\n a exec SELECT 1\n}", "must end with `;`"),
@@ -601,6 +842,11 @@ test t {
                 "test t {\n interleave {\n a pull\n b pull &q\n }\n}",
                 "contains only tasks",
             ),
+            (
+                "test t {\n a pull\n expect [py] {\n }\n}",
+                "unknown runner `py`",
+            ),
+            ("@skip [js \"x\"\ntest t {\n}", "not closed with `]`"),
         ] {
             let error = parse(source).unwrap_err().to_string();
             assert!(error.contains(message), "{source:?}: {error}");

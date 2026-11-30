@@ -29,8 +29,27 @@ Options of `run`:
 | `--max-schedules N` | Runs of a test with an `interleave` block. Default: 200. |
 | `--seed N`, `--pct-depth N` | Seed and depth of the PCT scheduler of shuttle. Default: 0 and 3. |
 | `--replay FILE` | Run only the schedule that a failed test wrote to `FILE`. Use with `--filter`. |
+| `--runner rust\|js\|go` | The program that runs the client steps. `rust` (default): `sync/sdk-kit` in process. `js`, `go`: a driver process for each client, which uses that SDK. See [drivers/PROTOCOL.md](drivers/PROTOCOL.md). |
+| `--driver CMD` | The command of the driver process, split at spaces. Default: `node testing/synctest/drivers/js/driver.mjs` for `js`, `target/synctest-go-driver` for `go`. |
 
 `RUST_LOG=info` prints each step, each poll of a task and the log of the sync engine.
+With a driver, it also prints each request and response.
+
+`synctest check --list-runner-tags PATHS` prints each place that has a runner tag, as
+`file:line: [runners] kind`.
+
+### Driver runners
+
+With `--runner js` or `--runner go`, the driver of the SDK runs the client steps. The
+runner keeps the `server` steps and the checks. These rules are different:
+
+- A test with `step` is skipped: the runner cannot advance a task in a driver by yields.
+- A task is a request that the driver runs in the background until `wait`. The driver
+  picks the order of the tasks. Thus a test with `interleave` runs one time, not
+  `--max-schedules` times: a second run is not a new schedule. At the end of the block,
+  the runner waits for all its tasks, as the `rust` runner does.
+- A failure of the driver (exit, bad response, no response in `--step-timeout`) fails the
+  test. The message shows the end of the stderr of the driver.
 
 ## Format
 
@@ -110,7 +129,7 @@ expect error {         # an empty block accepts any error
 Values are shown as in `.sqltest` files: `NULL` is an empty string, a whole REAL keeps
 `.0` (`1.0`), and a BLOB is shown as its bytes.
 
-`expect ... or ...` accepts one of several results:
+`expect ... or ...` accepts one of several results.
 
 ```
 expect {
@@ -120,6 +139,12 @@ or error {
     busy|locked
 }
 ```
+
+A runner tag limits an `expect` or `or` block to some runners: `expect [js] {`,
+`or [go] {`, `or error [js,go] {`. A block without a tag applies to all runners. When no
+block applies to the runner, the step must succeed. Tags are `rust`, `js` and `go`.
+
+`@skip [go] "reason"` and `@skip-file [js] "reason"` apply only to the runners in the tag.
 
 ### Tasks
 
