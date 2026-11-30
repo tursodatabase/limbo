@@ -745,11 +745,11 @@ impl Default for BinOpWeights {
             mul: 4,
             div: 3,
             modulo: 2,
-            // Bitwise (disabled by default)
-            bit_and: 0,
-            bit_or: 0,
-            left_shift: 0,
-            right_shift: 0,
+            // Bitwise
+            bit_and: 3,
+            bit_or: 3,
+            left_shift: 2,
+            right_shift: 2,
             // String
             concat: 5,
             like: 8,
@@ -2017,9 +2017,13 @@ pub struct ExprConfig {
     /// instead of being a random expression, so that index seeks are tested.
     pub indexed_column_condition_probability: f64,
 
-    // Stubs (not yet implemented, probability 0.0)
-    /// Probability of LIKE ... ESCAPE.
+    /// Probability that a LIKE expression has an ESCAPE clause.
     pub like_escape_probability: f64,
+
+    /// Probability that a LIKE or GLOB expression compares a column in scope
+    /// with a pattern built from a value stored in that column, instead of
+    /// comparing two random expressions.
+    pub pattern_from_column_probability: f64,
 
     /// Probability of COUNT(DISTINCT ...).
     pub aggregate_distinct_probability: f64,
@@ -2043,8 +2047,8 @@ impl Default for ExprConfig {
             binop_category_weights: BinOpCategoryWeights::default(),
             compound_op_weights: CompoundOpWeights::default(),
             indexed_column_condition_probability: 0.25,
-            // Stubs
-            like_escape_probability: 0.0,
+            like_escape_probability: 0.25,
+            pattern_from_column_probability: 0.7,
             aggregate_distinct_probability: 0.2,
             aggregate_filter_probability: 0.3,
             aggregate_order_by_probability: 0.3,
@@ -2080,6 +2084,10 @@ pub struct BinOpCategoryWeights {
     pub comparison: u32,
     pub logical: u32,
     pub arithmetic: u32,
+    /// `||`, LIKE and GLOB; `BinOpWeights` picks among them.
+    pub string: u32,
+    /// `&`, `|`, `<<` and `>>`; `BinOpWeights` picks among them.
+    pub bitwise: u32,
     pub array: u32,
 }
 
@@ -2089,6 +2097,8 @@ impl Default for BinOpCategoryWeights {
             comparison: 40,
             logical: 30,
             arithmetic: 30,
+            string: 15,
+            bitwise: 6,
             array: 0,
         }
     }
@@ -2101,6 +2111,8 @@ impl BinOpCategoryWeights {
             comparison: 100,
             logical: 0,
             arithmetic: 0,
+            string: 0,
+            bitwise: 0,
             array: 0,
         }
     }

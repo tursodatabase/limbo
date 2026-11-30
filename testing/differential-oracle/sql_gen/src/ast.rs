@@ -1620,7 +1620,32 @@ impl Expr {
     /// Create a binary operation (records to context).
     pub fn binary_op(ctx: &mut Context, left: Expr, op: BinOp, right: Expr) -> Self {
         ctx.record(ExprKind::BinaryOp);
-        Expr::BinaryOp(Box::new(BinaryOpExpr { left, op, right }))
+        Expr::BinaryOp(Box::new(BinaryOpExpr {
+            left,
+            op,
+            right,
+            escape: None,
+        }))
+    }
+
+    /// Create `left LIKE right [ESCAPE escape]` or `left GLOB right` (records
+    /// to context).
+    pub fn pattern_match(
+        ctx: &mut Context,
+        left: Expr,
+        op: BinOp,
+        right: Expr,
+        escape: Option<char>,
+    ) -> Self {
+        assert!(matches!(op, BinOp::Like | BinOp::Glob));
+        assert!(escape.is_none() || matches!(op, BinOp::Like));
+        ctx.record(ExprKind::BinaryOp);
+        Expr::BinaryOp(Box::new(BinaryOpExpr {
+            left,
+            op,
+            right,
+            escape,
+        }))
     }
 
     /// Create a unary operation (records to context).
@@ -1842,6 +1867,8 @@ pub struct BinaryOpExpr {
     pub left: Expr,
     pub op: BinOp,
     pub right: Expr,
+    /// The ESCAPE character of a LIKE expression.
+    pub escape: Option<char>,
 }
 
 impl fmt::Display for BinaryOpExpr {
@@ -1853,9 +1880,14 @@ impl fmt::Display for BinaryOpExpr {
         }
         write!(f, " {} ", self.op)?;
         if matches!(self.right, Expr::BinaryOp(_)) {
-            write!(f, "({})", self.right)
+            write!(f, "({})", self.right)?;
         } else {
-            write!(f, "{}", self.right)
+            write!(f, "{}", self.right)?;
+        }
+        match self.escape {
+            Some('\'') => write!(f, " ESCAPE ''''"),
+            Some(c) => write!(f, " ESCAPE '{c}'"),
+            None => Ok(()),
         }
     }
 }
@@ -2433,12 +2465,25 @@ mod tests {
             left: Expr::BinaryOp(Box::new(BinaryOpExpr {
                 left: Expr::Literal(Literal::Integer(1)),
                 op: BinOp::Add,
+                escape: None,
                 right: Expr::Literal(Literal::Integer(2)),
             })),
             op: BinOp::Mul,
+            escape: None,
             right: Expr::Literal(Literal::Integer(3)),
         };
         assert_eq!(expr.to_string(), "(1 + 2) * 3");
+    }
+
+    #[test]
+    fn like_display_writes_the_escape_clause() {
+        let expr = BinaryOpExpr {
+            left: Expr::Literal(Literal::Text("a%".to_string())),
+            op: BinOp::Like,
+            right: Expr::Literal(Literal::Text("a!%".to_string())),
+            escape: Some('!'),
+        };
+        assert_eq!(expr.to_string(), "'a%' LIKE 'a!%' ESCAPE '!'");
     }
 
     #[test]
@@ -2446,9 +2491,11 @@ mod tests {
         let expr = BinaryOpExpr {
             left: Expr::Literal(Literal::Integer(9)),
             op: BinOp::Sub,
+            escape: None,
             right: Expr::BinaryOp(Box::new(BinaryOpExpr {
                 left: Expr::Literal(Literal::Integer(3)),
                 op: BinOp::Sub,
+                escape: None,
                 right: Expr::Literal(Literal::Integer(1)),
             })),
         };
@@ -2801,6 +2848,7 @@ mod tests {
                         column: "id".to_string(),
                     }),
                     op: BinOp::Or,
+                    escape: None,
                     right: Expr::Subquery(Box::new(SelectStmt {
                         with_clause: None,
                         distinct: false,
