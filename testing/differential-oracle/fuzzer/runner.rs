@@ -217,6 +217,9 @@ pub struct SimConfig {
     /// Run each SELECT again on Turso after stepping part of it and resetting
     /// it, and compare the rows with the first run.
     pub reexecution_check: bool,
+    /// Run `PRAGMA integrity_check` on both engines after each committed
+    /// write and at the end of the run, and require "ok".
+    pub integrity_check: bool,
 }
 
 impl Default for SimConfig {
@@ -237,6 +240,7 @@ impl Default for SimConfig {
             weight_profile: WeightProfile::default(),
             ivm: false,
             reexecution_check: true,
+            integrity_check: true,
         }
     }
 }
@@ -690,6 +694,11 @@ impl Fuzzer {
             }
         }
 
+        // Whether a statement wrote to either database since the last
+        // integrity check. The check runs only in autocommit, so it sees
+        // committed state and never runs inside a generated transaction.
+        let mut unchecked_write = ivm_state.is_some();
+
         for i in 0..self.config.num_statements {
             // In IVM mode, periodically create a materialized view over the
             // current schema. Turso-only: SQLite has no materialized views.
@@ -708,6 +717,7 @@ impl Fuzzer {
                             extra_setup,
                         }) => {
                             tracing::info!("IVM: created view: {sql}");
+                            unchecked_write = true;
                             executed_sql.push("-- IVM (turso-only)".to_string());
                             for extra in &extra_setup {
                                 executed_sql.push(extra.clone());
@@ -768,6 +778,7 @@ impl Fuzzer {
                         ivm.fail_mode_transaction(&self.turso_conn, &schema, &mut rng)
                     };
                     for sql in script.iter().flatten() {
+                        unchecked_write = true;
                         self.run_ivm_statement(
                             ivm,
                             &schema,
@@ -784,6 +795,7 @@ impl Fuzzer {
                 // reason as the other IVM-driven statements above.
                 if ivm.wants_collation_mutation(i) && self.turso_conn.get_auto_commit() {
                     let sql = ivm.next_collation_mutation();
+                    unchecked_write = true;
                     self.run_ivm_statement(
                         ivm,
                         &schema,
@@ -919,6 +931,11 @@ impl Fuzzer {
             // the statement text does not show, for example through a conflict
             // resolved with ROLLBACK, and that rollback can undo DDL.
             let transaction_ended = in_transaction && self.turso_conn.get_auto_commit();
+            unchecked_write |= stmt.is_ddl || stmt.mutates_data || transaction_ended;
+            if unchecked_write && self.turso_conn.get_auto_commit() {
+                unchecked_write = false;
+                self.run_integrity_check(stats, executed_sql, &format!("statement {i}"))?;
+            }
             if stmt.is_ddl || transaction_ended {
                 schema = self.introspect_and_verify_schemas().map_err(|e| {
                     anyhow::anyhow!(
@@ -934,27 +951,28 @@ impl Fuzzer {
             }
         }
 
-        self.run_integrity_check(stats, executed_sql)?;
+        self.run_integrity_check(stats, executed_sql, "the last statement")?;
 
         *coverage_out = generator.take_coverage();
 
         Ok(())
     }
 
-    /// Run `PRAGMA integrity_check` on both databases and fail if either reports corruption.
+    /// Run `PRAGMA integrity_check` on both databases and fail if either
+    /// reports corruption. `after` names the statement the check follows, for
+    /// the failure message.
     fn run_integrity_check(
         &self,
         stats: &mut SimStats,
         executed_sql: &mut Vec<String>,
+        after: &str,
     ) -> Result<()> {
-        if self.config.mvcc {
-            tracing::info!("Skipping integrity check (not supported with MVCC)");
+        if !self.config.integrity_check || self.config.mvcc {
             return Ok(());
         }
-        tracing::info!("Running integrity check on both databases...");
+        tracing::debug!("Running integrity check after {after}");
 
         let sql = "PRAGMA integrity_check";
-        executed_sql.push(sql.to_string());
 
         let turso_result = DifferentialOracle::execute_turso(&self.turso_conn, sql);
         let sqlite_result = DifferentialOracle::execute_sqlite(&self.sqlite_conn, sql);
@@ -982,21 +1000,16 @@ impl Fuzzer {
             }
         };
 
-        if let Err(e) = check_ok(&turso_result, "Turso") {
-            stats.oracle_failures += 1;
-            executed_sql.push(format!("-- FAILED: {sql} ({e})"));
-            tracing::error!("{e}");
-            return Err(e);
+        for (result, db_name) in [(&turso_result, "Turso"), (&sqlite_result, "SQLite")] {
+            if let Err(e) = check_ok(result, db_name) {
+                let e = e.context(format!("integrity check after {after}"));
+                stats.oracle_failures += 1;
+                executed_sql.push(format!("-- FAILED: {sql} after {after} ({e:#})"));
+                executed_sql.push(sql.to_string());
+                tracing::error!("{e:#}");
+                return Err(e);
+            }
         }
-
-        if let Err(e) = check_ok(&sqlite_result, "SQLite") {
-            stats.oracle_failures += 1;
-            executed_sql.push(format!("-- FAILED: {sql} ({e})"));
-            tracing::error!("{e}");
-            return Err(e);
-        }
-
-        tracing::info!("Integrity check passed on both databases");
         Ok(())
     }
 
@@ -1184,6 +1197,7 @@ mod tests {
             weight_profile: WeightProfile::default(),
             ivm: false,
             reexecution_check: true,
+            integrity_check: true,
         };
         let sim = Fuzzer::new(config);
         assert!(sim.is_ok());
