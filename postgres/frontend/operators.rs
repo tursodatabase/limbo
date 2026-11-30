@@ -5,7 +5,9 @@ use crate::casts::{resolve, wraps_negative_integers, CastType};
 use crate::catalog::{pg_type_category, pg_type_name, pg_type_oid};
 use crate::error::sqlstate_error;
 use crate::functions::{built_in_input_error, format_type, undefined_operator_of};
-use crate::pg_type::{built_in_type, type_input, IntegerOperator, IntegerType};
+use crate::pg_type::{
+    built_in_type, type_input, FloatOperator, FloatType, IntegerOperator, IntegerType,
+};
 use turso_core::ast;
 use turso_core::dialect::{
     CastContext, ChosenOperator, EngineType, OperandType, OperatorChoice, OperatorFunction,
@@ -92,7 +94,7 @@ pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<Oper
         | ([_, OperandType::StringLiteral(literal)], [Some(ty), _]) => (literal, ty),
         _ => {
             let choice = implicit_cast_choice(op, &types);
-            return Ok(choice.unwrap_or_else(|| integer_operator_choice(op, &types)));
+            return Ok(choice.unwrap_or_else(|| operator_function_choice(op, &types)));
         }
     };
     let as_oid;
@@ -127,7 +129,7 @@ pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<Oper
         id: row.oid,
         operands: vec![ty.cast_to.clone(), ty.cast_to.clone()],
         cast_operands: vec![],
-        function: integer_operator_function(op, &[ty, ty]),
+        function: operator_function(op, &[ty, ty]),
     }))
 }
 
@@ -411,13 +413,15 @@ fn bytea_row_choice(row: &Operator) -> OperatorChoice {
     })
 }
 
-/// FIXME(registered-types): The engine casts an operand that is not a string literal only when the choice says so (`cast_operands`), and this says so only for a cast that wraps a negative integer, which is the cast of an integer to oid. The cast of any other operand to the type of the row is left to the engine, which compares the stored numbers. Once the operand casts come from the operator that `id` names, the choice of any operator says so.
+/// FIXME(registered-types): The engine casts an operand that is not a string literal only when the choice says so (`cast_operands`), and this says so for a cast that wraps a negative integer, which is the cast of an integer to oid, and for the cast of a number to a float in the arithmetic of a registered float. The cast of any other operand to the type of the row is left to the engine, which compares the stored numbers. Once the operand casts come from the operator that `id` names, the choice of any operator says so.
 /// PostgreSQL's choice of an operator for operands that no row takes as they
 /// are (`oper_select_candidate` in parse_oper.c): of the rows named `op` that
-/// every operand converts to with an implicit cast, the one that most operands
-/// have the type of. An operand of unknown type is taken to have the type of
-/// the other. A choice is only given when a cast wraps a negative integer,
-/// as an integer next to an oid does, and the operands that it casts are those.
+/// every operand converts to with an implicit cast, the ones that most
+/// operands have the type of, and of those the ones that most operands have
+/// the type of or the preferred type of its category, which is float8 for
+/// numbers. An operand of unknown type is taken to have the type of the
+/// other. A choice is only given when a cast changes an operand, and the
+/// operands that it casts are those.
 fn implicit_cast_choice(op: &str, types: &[Option<Checked>]) -> Option<OperatorChoice> {
     let [left, right] = types else {
         return None;
@@ -429,6 +433,12 @@ fn implicit_cast_choice(op: &str, types: &[Option<Checked>]) -> Option<OperatorC
     };
     let exact_matches =
         |row: &Operator| usize::from(row.left == left_oid) + usize::from(row.right == right_oid);
+    let preferred_matches = |row: &Operator| {
+        [(row.left, left_oid), (row.right, right_oid)]
+            .into_iter()
+            .filter(|(wanted, given)| wanted == given || is_preferred_type(*wanted))
+            .count()
+    };
     let candidates = || {
         OPERATORS.iter().filter(|row| {
             row.name == op
@@ -438,11 +448,21 @@ fn implicit_cast_choice(op: &str, types: &[Option<Checked>]) -> Option<OperatorC
         })
     };
     let most = candidates().map(exact_matches).max()?;
-    let mut best = candidates().filter(|row| exact_matches(row) == most);
+    let tied: Vec<&Operator> = candidates()
+        .filter(|row| exact_matches(row) == most)
+        .collect();
+    let most_preferred = tied.iter().map(|row| preferred_matches(row)).max()?;
+    let mut best = tied
+        .into_iter()
+        .filter(|row| preferred_matches(row) == most_preferred);
     let row = best.next().filter(|_| best.next().is_none())?;
+    let float_arithmetic = is_float_arithmetic(op, types);
+    let casts = |operand: Option<&Checked>, wanted: i64| {
+        casts_wrapping(operand, wanted) || (float_arithmetic && casts_to_float(operand, wanted))
+    };
     let cast_operands = vec![
-        casts_wrapping(left.as_ref(), row.left),
-        casts_wrapping(right.as_ref(), row.right),
+        casts(left.as_ref(), row.left),
+        casts(right.as_ref(), row.right),
     ];
     if !cast_operands.contains(&true) {
         return None;
@@ -462,14 +482,36 @@ fn implicit_cast_choice(op: &str, types: &[Option<Checked>]) -> Option<OperatorC
     }))
 }
 
+/// Whether `op` is an arithmetic operator and an operand is of a registered
+/// float type: the operator then runs a function of the frontend, which takes
+/// operands of the types of its row.
+fn is_float_arithmetic(op: &str, types: &[Option<Checked>]) -> bool {
+    ["+", "-", "*", "/"].contains(&op)
+        && types
+            .iter()
+            .flatten()
+            .any(|ty| ty.engine.is_none() && float_type(ty.oid).is_some())
+}
+
+/// Whether casting the operand to the float type `wanted` gives it the type
+/// that the function of the row takes: an integer or a number that has no
+/// registered type is a float of the engine, and becomes a float4 or a
+/// float8.
+fn casts_to_float(operand: Option<&Checked>, wanted: i64) -> bool {
+    float_type(wanted).is_some()
+        && operand
+            .is_some_and(|operand| operand.engine.is_some() || integer_type(operand.oid).is_some())
+}
+
 /// FIXME(registered-types): Two integers that have no registered type, such as two integers written in the statement or count(*), are left to the engine, because one engine type stands for integer and bigint (see `engine_type_oid`). So `2147483647 + 1` gives 2147483648, where PostgreSQL fails with 22003. A type for an integer literal by its value, and for a function result from prorettype of its pg_proc row, replace this.
 /// The choice of the operator that runs `op` on operands that are all
-/// integers, one of them at least of a registered integer type.
-fn integer_operator_choice(op: &str, types: &[Option<Checked>]) -> OperatorChoice {
+/// integers, one of them at least of a registered integer type, or that are
+/// all of registered float types.
+fn operator_function_choice(op: &str, types: &[Option<Checked>]) -> OperatorChoice {
     let Some(types) = types.iter().map(Option::as_ref).collect::<Option<Vec<_>>>() else {
         return OperatorChoice::LeftToTheEngine;
     };
-    let Some(function) = integer_operator_function(op, &types) else {
+    let Some(function) = operator_function(op, &types) else {
         return OperatorChoice::LeftToTheEngine;
     };
     let oids: Vec<i64> = types.iter().map(|ty| ty.oid).collect();
@@ -481,7 +523,7 @@ fn integer_operator_choice(op: &str, types: &[Option<Checked>]) -> OperatorChoic
     let row = OPERATORS
         .iter()
         .find(takes_these)
-        .expect("an integer operator function is the oprcode of a row");
+        .expect("an operator function is the oprcode of a row");
     OperatorChoice::Chosen(ChosenOperator {
         id: row.oid,
         operands: types.iter().map(|ty| ty.cast_to.clone()).collect(),
@@ -490,27 +532,75 @@ fn integer_operator_choice(op: &str, types: &[Option<Checked>]) -> OperatorChoic
     })
 }
 
+/// The function that runs `op` on operands of exactly these types.
+fn operator_function(op: &str, types: &[&Checked]) -> Option<OperatorFunction> {
+    integer_operator_function(op, types).or_else(|| float_operator_function(op, types))
+}
+
+/// FIXME(registered-types): A float that has no registered type, such as a decimal written in the statement or the result of a function, is left to the engine, because the engine type REAL stands for double precision and numeric. A type for each value replaces this.
+fn float_operator_function(op: &str, types: &[&Checked]) -> Option<OperatorFunction> {
+    if types.iter().any(|ty| ty.engine.is_some()) {
+        return None;
+    }
+    typed_operator_function(types, float_type, |left, right| {
+        let operator = FloatOperator::find(op, left, right)?;
+        Some((
+            operator.function_name(),
+            operator.result().name().to_string(),
+        ))
+    })
+}
+
 fn integer_operator_function(op: &str, types: &[&Checked]) -> Option<OperatorFunction> {
     if types.iter().all(|ty| ty.engine.is_some()) {
         return None;
     }
-    let integer_types = types
+    typed_operator_function(types, integer_type, |left, right| {
+        let operator = IntegerOperator::find(op, left, right)?;
+        Some((
+            operator.function_name(),
+            operator.result().name().to_string(),
+        ))
+    })
+}
+
+/// The function of the row whose operands are the types that
+/// `type_of` finds for `types`. `find` gives the name of the function and the
+/// name of its result type for the left operand (none for a prefix operator)
+/// and the right operand.
+fn typed_operator_function<T>(
+    types: &[&Checked],
+    type_of: fn(i64) -> Option<T>,
+    find: impl Fn(Option<T>, T) -> Option<(String, String)>,
+) -> Option<OperatorFunction>
+where
+    T: Copy,
+{
+    let operand_types = types
         .iter()
-        .map(|ty| integer_type(ty.oid))
+        .map(|ty| type_of(ty.oid))
         .collect::<Option<Vec<_>>>()?;
-    let operator = match integer_types[..] {
-        [right] => IntegerOperator::find(op, None, right),
-        [left, right] => IntegerOperator::find(op, Some(left), right),
+    let (name, result) = match operand_types[..] {
+        [right] => find(None, right),
+        [left, right] => find(Some(left), right),
         _ => None,
     }?;
     Some(OperatorFunction {
-        name: operator.function_name(),
+        name,
         result: ast::Type {
-            name: operator.result().name().to_string(),
+            name: result,
             size: None,
             array_dimensions: 0,
         },
     })
+}
+
+fn float_type(oid: i64) -> Option<FloatType> {
+    match oid {
+        FLOAT4 => Some(FloatType::Float4),
+        FLOAT8 => Some(FloatType::Float8),
+        _ => None,
+    }
 }
 
 fn integer_type(oid: i64) -> Option<IntegerType> {
@@ -964,6 +1054,12 @@ fn casts_wrapping(operand: Option<&Checked>, wanted: i64) -> bool {
         None => None,
     };
     cast_type_of(wanted).is_some_and(|target| wraps_negative_integers(source, target))
+}
+
+/// Whether the type `oid` is the preferred type of its category (`typispreferred`
+/// of its pg_type row).
+fn is_preferred_type(oid: i64) -> bool {
+    crate::pg_type::built_in_type(oid).is_some_and(|ty| ty.is_preferred)
 }
 
 fn cast_type_of(oid: i64) -> Option<CastType> {
