@@ -614,7 +614,7 @@ impl Fuzzer {
         }
         executed_sql.push(format!("-- {label}"));
         executed_sql.push(sql.to_string());
-        if let OracleResult::Fail(reason) = ivm.check_views(&self.turso_conn) {
+        if let OracleResult::Fail(reason) = ivm.check_views(&self.turso_conn, &self.sqlite_conn) {
             stats.oracle_failures += 1;
             executed_sql.push(format!("-- IVM FAILED after {label}: {sql}"));
             return Err(anyhow::anyhow!(
@@ -725,7 +725,9 @@ impl Fuzzer {
                             executed_sql.push(sql.clone());
                             // Check immediately so an initial-population bug is
                             // attributed to the creation, not to the next statement.
-                            if let OracleResult::Fail(reason) = ivm.check_views(&self.turso_conn) {
+                            if let OracleResult::Fail(reason) =
+                                ivm.check_views(&self.turso_conn, &self.sqlite_conn)
+                            {
                                 stats.oracle_failures += 1;
                                 executed_sql
                                     .push(format!("-- IVM FAILED (initial population): {sql}"));
@@ -859,7 +861,7 @@ impl Fuzzer {
                 // maintenance runs at commit, but mid-transaction reads must
                 // also agree with the defining query (same uncommitted snapshot).
                 if let Some(ivm) = ivm_ref {
-                    let ivm_result = ivm.check_views(&self.turso_conn);
+                    let ivm_result = ivm.check_views(&self.turso_conn, &self.sqlite_conn);
                     if ivm_result.is_fail() {
                         return ivm_result;
                     }
