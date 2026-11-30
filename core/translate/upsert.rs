@@ -1266,7 +1266,7 @@ pub fn emit_upsert(
             err_code: SQLITE_CONSTRAINT_PRIMARYKEY,
             description: format!(
                 "{}.{}",
-                table_name,
+                table.name(),
                 table
                     .columns()
                     .iter()
@@ -1973,7 +1973,7 @@ fn emit_set_value_notnull_check(
             constraint_info: None,
             target_reg: set_value_reg,
             err_code: SQLITE_CONSTRAINT_NOTNULL,
-            description: table.legacy_name() + "." + column.name.as_ref().unwrap(),
+            description: table.name().to_string() + "." + column.name.as_ref().unwrap(),
             on_error,
         });
     }
@@ -2025,7 +2025,7 @@ fn emit_generated_column_notnull_checks(
             err_code: SQLITE_CONSTRAINT_NOTNULL,
             description: format!(
                 "{}.{}",
-                ctx.table.name.to_ascii_lowercase(),
+                ctx.table.name.as_str(),
                 column.name.as_deref().expect("table columns have names")
             ),
             on_error,

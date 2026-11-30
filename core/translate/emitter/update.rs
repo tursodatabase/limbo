@@ -516,7 +516,7 @@ pub fn emit_program_for_update(
 struct UpdateColumnCtx<'a> {
     cdc_update_alter_statement: Option<&'a str>,
     target_table: &'a Arc<JoinedTable>,
-    /// The name of the target table, in lowercase, for error messages.
+    /// The name of the target table, for error messages.
     table_name: &'a str,
     target_table_cursor_id: usize,
     start: usize,
@@ -1394,7 +1394,7 @@ fn emit_update_insns<'a>(
     let column_ctx = UpdateColumnCtx {
         cdc_update_alter_statement,
         target_table: &target_table,
-        table_name: &table_name,
+        table_name: target_table.table.name(),
         target_table_cursor_id,
         start,
         updates_rowid,
@@ -2980,9 +2980,9 @@ fn emit_rowid_conflict_halt(
     target_reg: usize,
     on_conflict: ResolveType,
 ) {
-    let table_name = target_table.table.legacy_name();
+    let table_name = target_table.table.name();
     let raw_desc = if let Some(idx) = rowid_alias_index {
-        table_name.clone()
+        table_name.to_string()
             + "."
             + target_table
                 .table
@@ -2993,11 +2993,11 @@ fn emit_rowid_conflict_halt(
                 .as_ref()
                 .map_or("", |v| v)
     } else {
-        table_name.clone() + ".rowid"
+        table_name.to_string() + ".rowid"
     };
     program.emit_insn(Insn::Halt {
         constraint_info: Some(Box::new(ConstraintInfo::primary_key(
-            &table_name,
+            table_name,
             target_table
                 .table
                 .btree()

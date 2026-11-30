@@ -2045,7 +2045,7 @@ fn emit_notnulls(
                 kind: crate::ConstraintKind::NotNull,
                 constraint_name: None,
                 index_name: None,
-                table_name: ctx.table.name.to_ascii_lowercase(),
+                table_name: ctx.table.name.as_str().to_string(),
                 column_names: vec![col_name],
                 violation_regs: all_regs,
                 row_col_names: all_names,
@@ -2084,7 +2084,7 @@ fn emit_notnulls(
                                 .len()
                             + 2,
                     );
-                    description.push_str(&ctx.table.name.to_ascii_lowercase());
+                    description.push_str(ctx.table.name.as_str());
                     description.push('.');
                     description.push_str(
                         column_mapping
@@ -3165,11 +3165,11 @@ fn emit_pk_uniqueness_check(
                 .table
                 .primary_key_columns
                 .iter()
-                .map(|(name, _)| format!("{}.{}", ctx.table.name.to_ascii_lowercase(), name))
+                .map(|(name, _)| format!("{}.{}", ctx.table.name.as_str(), name))
                 .collect::<Vec<_>>()
                 .join(", ");
             let mut constraint_info = ConstraintInfo::primary_key(
-                &ctx.table.name.to_ascii_lowercase(),
+                ctx.table.name.as_str(),
                 ctx.table.primary_key_constraint_name.clone(),
                 ctx.table
                     .primary_key_columns
@@ -3237,14 +3237,10 @@ fn emit_pk_uniqueness_check(
             });
             break 'emit_halt;
         }
-        let raw_desc = format!(
-            "{}.{}",
-            ctx.table.name.to_ascii_lowercase(),
-            rowid_column_name
-        );
+        let raw_desc = format!("{}.{}", ctx.table.name.as_str(), rowid_column_name);
         program.emit_insn(Insn::Halt {
             constraint_info: Some(Box::new(ConstraintInfo::primary_key(
-                &ctx.table.name.to_ascii_lowercase(),
+                ctx.table.name.as_str(),
                 ctx.table.primary_key_constraint_name.clone(),
                 vec![rowid_column_name.to_string()],
                 vec![insertion.key_register()],
@@ -4064,7 +4060,7 @@ pub fn format_unique_violation_desc(table: &BTreeTable, index: &Index) -> String
                 .name
                 .as_deref()
                 .expect("index column must name a table column");
-            format!("{}.{column}", table.name.to_ascii_lowercase())
+            format!("{}.{column}", table.name.as_str())
         })
         .collect::<Vec<_>>()
         .join(", ")

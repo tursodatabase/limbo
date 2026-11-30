@@ -2703,7 +2703,7 @@ pub fn op_type_check(
                             "cannot store {} value in {} column {}.{}",
                             value_type,
                             col.ty_str,
-                            table_reference.name.to_ascii_lowercase(),
+                            table_reference.name.as_str(),
                             col.name.as_deref().unwrap_or("")
                         )));
                     }
