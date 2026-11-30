@@ -136,6 +136,30 @@ impl Registers {
         decode_serial_type_into_register(serial_type, data, &mut self.values[dest], nan_policy)
     }
 
+    /// Decode one column of a record held in a register into a distinct
+    /// register. Returns `false`, and leaves `dest` unchanged, when the record
+    /// has no such column.
+    // Column on a pseudo cursor, such as the rows of a sorter, runs this for
+    // each row. The decoder of one column does less work than the decoder of
+    // a range, also for a range of one register.
+    #[inline(always)]
+    pub(crate) fn decode_record_column(
+        &mut self,
+        source: usize,
+        column: usize,
+        dest: usize,
+    ) -> crate::Result<bool> {
+        let nan_policy = self.nan_policy;
+        let (source, dests) = self.read_and_write(source, dest..dest + 1);
+        let Register::Record(record) = source else {
+            crate::bail_parse_error!("non-register register in pseudo-record ({source:?})");
+        };
+        Ok(ValueIterator::new(record.get_payload())?
+            .nth_into_register(column, &mut dests[0], nan_policy)
+            .transpose()?
+            .is_some())
+    }
+
     /// Decode a record held in a register into a distinct range of registers.
     // Column and ColumnRange on a pseudo cursor, such as the rows of a
     // sorter, run this for each row. See decode_column.

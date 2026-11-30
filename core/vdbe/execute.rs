@@ -2201,10 +2201,9 @@ fn op_column_fetch_pseudo(
         )).into());
     }
     if matches!(state.registers[content_reg], Register::Record(_)) {
-        if state
+        if !state
             .registers
-            .decode_record_columns(content_reg, column, dest..dest + 1)?
-            == 0
+            .decode_record_column(content_reg, column, dest)?
         {
             turso_debug_assert!(
                 false,
