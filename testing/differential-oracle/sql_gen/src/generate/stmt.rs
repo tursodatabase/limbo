@@ -382,6 +382,7 @@ fn generate_insert_values<C: Capabilities>(
 
     // Read table columns from scope
     let table_columns = ctx.tables_in_scope()[0].table.columns.clone();
+    let table_name = ctx.tables_in_scope()[0].table.name.clone();
 
     for _ in 0..num_rows {
         let mut row = Vec::with_capacity(columns.len());
@@ -396,6 +397,7 @@ fn generate_insert_values<C: Capabilities>(
                 }
             }
             let lit = generate_literal(ctx, col.data_type, generator.policy());
+            ctx.remember_stored_literal(&table_name, &col.name, &lit);
             row.push(Expr::literal(ctx, lit));
         }
         values.push(row);
@@ -546,6 +548,7 @@ fn generate_update_sets<C: Capabilities>(
 
     // Read table columns from scope
     let table_columns = ctx.tables_in_scope()[0].table.columns.clone();
+    let table_name = ctx.tables_in_scope()[0].table.name.clone();
 
     // Collect FROM-side tables for cross-table references
     let from_tables: Vec<_> = if ctx.tables_in_scope().len() > 1 {
@@ -643,6 +646,7 @@ fn generate_update_sets<C: Capabilities>(
             }
         }
         let lit = generate_literal(ctx, col.data_type, generator.policy());
+        ctx.remember_stored_literal(&table_name, &col.name, &lit);
         sets.push((col.name.clone(), Expr::literal(ctx, lit)));
     }
 

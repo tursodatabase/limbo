@@ -8,7 +8,7 @@ use crate::error::GenError;
 use crate::functions::{FunctionCategory, FunctionDef};
 use crate::generate::literal::generate_literal;
 use crate::generate::select::{generate_exists_select, generate_in_select, generate_simple_select};
-use crate::schema::DataType;
+use crate::schema::{ColumnDef, DataType};
 use crate::trace::{ExprKind, Origin};
 use sql_gen_macros::trace_gen;
 
@@ -681,7 +681,155 @@ pub fn generate_condition<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<Expr, GenError> {
+    let probability = generator
+        .policy()
+        .expr_config
+        .indexed_column_condition_probability;
+    if ctx.gen_bool_with_prob(probability) {
+        if let Some(condition) = generate_indexed_column_condition(generator, ctx) {
+            return Ok(condition);
+        }
+    }
     generate_expr(generator, ctx, 0)
+}
+
+/// Generate a condition that an index on a table in scope can serve: equality
+/// terms on a prefix of the index columns, AND-ed with one comparison, BETWEEN,
+/// IN list or IS NULL term on the next index column. The random expressions
+/// from `generate_expr` rarely compare an indexed column with a constant, so
+/// without this the index seek and range-scan code is seldom tested.
+///
+/// Returns `None` when no table in scope has an index, a PRIMARY KEY or a
+/// UNIQUE column, or when the policy disables the needed expression kinds.
+fn generate_indexed_column_condition<C: Capabilities>(
+    generator: &SqlGen<C>,
+    ctx: &mut Context,
+) -> Option<Expr> {
+    let weights = &generator.policy().expr_weights;
+    if weights.weight_for(ExprKind::BinaryOp) == 0 || weights.weight_for(ExprKind::Literal) == 0 {
+        return None;
+    }
+    let key_columns = indexed_column_lists(generator, ctx);
+    let (table_name, qualifier, columns) = ctx.choose(&key_columns)?.clone();
+    let prefix_len = ctx.gen_range_inclusive(1, columns.len());
+
+    let mut condition: Option<Expr> = None;
+    for (position, column) in columns[..prefix_len].iter().enumerate() {
+        let column_ref = Expr::column_ref(ctx, qualifier.clone(), column.name.clone());
+        let term = if position + 1 < prefix_len {
+            let value = generate_column_literal(generator, ctx, &table_name, column);
+            Expr::binary_op(ctx, column_ref, BinOp::Eq, value)
+        } else {
+            generate_indexed_column_term(generator, ctx, column_ref, &table_name, column)
+        };
+        condition = Some(match condition {
+            Some(left) => Expr::binary_op(ctx, left, BinOp::And, term),
+            None => term,
+        });
+    }
+    condition
+}
+
+/// Returns, for each table in scope, the column lists that an index can seek
+/// on: the leading columns of each index, and each PRIMARY KEY or UNIQUE
+/// column. Each entry carries the table name and the qualifier to put in
+/// front of the columns.
+fn indexed_column_lists<C: Capabilities>(
+    generator: &SqlGen<C>,
+    ctx: &Context,
+) -> Vec<(String, Option<String>, Vec<ColumnDef>)> {
+    let scope = ctx.tables_in_scope();
+    let mut lists = Vec::new();
+    for scoped in scope {
+        let table = &scoped.table;
+        // Qualify the columns when another table is in scope, so that a
+        // column name that two tables share is not ambiguous.
+        let qualifier =
+            (scope.len() > 1 || scoped.qualifier != table.name).then(|| scoped.qualifier.clone());
+        let usable_column = |name: &str| {
+            table
+                .columns
+                .iter()
+                .find(|c| c.name == name && !c.data_type.is_array())
+                .cloned()
+        };
+        for index in generator
+            .schema()
+            .indexes_for_table_in_database(&table.name, table.database.as_deref())
+        {
+            // An expression index lists no column name, so stop at the
+            // first entry that is not a column of the table.
+            let columns: Vec<ColumnDef> = index
+                .columns
+                .iter()
+                .map_while(|name| usable_column(name))
+                .collect();
+            if !columns.is_empty() {
+                lists.push((table.name.clone(), qualifier.clone(), columns));
+            }
+        }
+        for column in &table.columns {
+            if (column.primary_key || column.unique) && !column.data_type.is_array() {
+                lists.push((table.name.clone(), qualifier.clone(), vec![column.clone()]));
+            }
+        }
+    }
+    lists
+}
+
+/// Generate the last term of an indexed-column condition: a comparison, a
+/// BETWEEN, an IN list or an IS NULL test on `column_ref`. A form whose
+/// expression kind has weight 0 in the policy falls back to a comparison.
+fn generate_indexed_column_term<C: Capabilities>(
+    generator: &SqlGen<C>,
+    ctx: &mut Context,
+    column_ref: Expr,
+    table_name: &str,
+    column: &ColumnDef,
+) -> Expr {
+    let weights = &generator.policy().expr_weights;
+    match ctx.gen_range(4) {
+        0 if weights.weight_for(ExprKind::Between) > 0 => {
+            let low = generate_column_literal(generator, ctx, table_name, column);
+            let high = generate_column_literal(generator, ctx, table_name, column);
+            Expr::between(ctx, column_ref, low, high, false)
+        }
+        1 if weights.weight_for(ExprKind::InList) > 0 => {
+            let count = ctx.gen_range_inclusive(1, 4);
+            let values = (0..count)
+                .map(|_| generate_column_literal(generator, ctx, table_name, column))
+                .collect();
+            Expr::in_list(ctx, column_ref, values, false)
+        }
+        2 if weights.weight_for(ExprKind::IsNull) > 0 => Expr::is_null(ctx, column_ref, false),
+        _ => {
+            const OPERATORS: [BinOp; 5] = [BinOp::Eq, BinOp::Lt, BinOp::Le, BinOp::Gt, BinOp::Ge];
+            let op = OPERATORS[ctx.gen_range(OPERATORS.len())];
+            let value = generate_column_literal(generator, ctx, table_name, column);
+            Expr::binary_op(ctx, column_ref, op, value)
+        }
+    }
+}
+
+/// Generate a literal of the type of `column`, edge values included, as an
+/// expression. Half of the time it reuses a value that an INSERT or UPDATE
+/// wrote to that column instead. A fresh random value almost never equals a
+/// stored one, and the index seek code handles a key equal to the bound
+/// differently from other keys.
+fn generate_column_literal<C: Capabilities>(
+    generator: &SqlGen<C>,
+    ctx: &mut Context,
+    table_name: &str,
+    column: &ColumnDef,
+) -> Expr {
+    let stored = if ctx.gen_bool_with_prob(0.5) {
+        ctx.choose_stored_literal(table_name, &column.name)
+    } else {
+        None
+    };
+    let literal =
+        stored.unwrap_or_else(|| generate_literal(ctx, column.data_type, generator.policy()));
+    Expr::literal(ctx, literal)
 }
 
 /// Generate a LIKE ... ESCAPE expression (stub).
@@ -768,6 +916,46 @@ mod tests {
 
         let cond = ctx.with_table_scope([(table, None)], |ctx| generate_condition(&generator, ctx));
         assert!(cond.is_ok());
+    }
+
+    #[test]
+    fn indexed_column_conditions_use_index_prefixes() {
+        use crate::schema::Index;
+
+        let schema = SchemaBuilder::new()
+            .table(Table::new(
+                "orders",
+                vec![
+                    ColumnDef::new("id", DataType::Integer).primary_key(),
+                    ColumnDef::new("customer", DataType::Integer),
+                    ColumnDef::new("placed", DataType::Text),
+                    ColumnDef::new("note", DataType::Text),
+                ],
+            ))
+            .index(Index::new(
+                "orders_customer_placed",
+                "orders",
+                vec!["customer".to_string(), "placed".to_string()],
+            ))
+            .build();
+        let generator: SqlGen<Full> = SqlGen::new(schema, Policy::default());
+        let table = generator.schema().tables[0].clone();
+        let mut ctx = Context::new_with_seed(7);
+
+        let mut saw_two_column_prefix = false;
+        for _ in 0..200 {
+            let condition = ctx
+                .with_table_scope([(table.clone(), None)], |ctx| {
+                    generate_indexed_column_condition(&generator, ctx)
+                })
+                .expect("the table has an index");
+            let sql = condition.to_string();
+            assert!(!sql.contains("note"), "an unindexed column was used: {sql}");
+            if sql.starts_with("(customer = ") && sql.contains(" AND placed ") {
+                saw_two_column_prefix = true;
+            }
+        }
+        assert!(saw_two_column_prefix);
     }
 
     #[test]
