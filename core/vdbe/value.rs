@@ -1425,6 +1425,17 @@ impl Value {
             }
         }
 
+        // SQLite reads U+FFFE and U+FFFF as U+FFFD, so the byte comparisons
+        // below and str::chars would give other answers.
+        if has_noncharacter(pattern) || has_noncharacter(text) {
+            return Ok(pattern_compare(
+                SqliteUtf8Chars::new(pattern.as_bytes()),
+                SqliteUtf8Chars::new(text.as_bytes()),
+                &LIKE_INFO,
+                escape.map(u32::from),
+            ) == CompareResult::Match);
+        }
+
         // 1. Exact match (no wildcards)
         if !has_escape && !pattern.contains(['%', '_']) {
             return Ok(pattern.eq_ignore_ascii_case(text));
@@ -1506,6 +1517,17 @@ impl Value {
             && crate::types::is_ascii(text.as_bytes())
         {
             return Ok(glob_ascii(pattern.as_bytes(), text.as_bytes()));
+        }
+
+        // SQLite reads U+FFFE and U+FFFF as U+FFFD, so the byte comparisons
+        // below and str::chars would give other answers.
+        if has_noncharacter(pattern) || has_noncharacter(text) {
+            return Ok(pattern_compare(
+                SqliteUtf8Chars::new(pattern.as_bytes()),
+                SqliteUtf8Chars::new(text.as_bytes()),
+                &GLOB_INFO,
+                None,
+            ) == CompareResult::Match);
         }
 
         // 1. Exact match (no wildcards)
@@ -1908,8 +1930,20 @@ fn parse_n_hex(bytes: &[u8], n: usize) -> Result<u32> {
     Ok(v)
 }
 
+/// Whether `s` has U+FFFE or U+FFFF, which SQLite's LIKE and GLOB read as
+/// U+FFFD (see `SqliteUtf8Chars`).
+fn has_noncharacter(s: &str) -> bool {
+    // U+FFFE and U+FFFF are the bytes EF BF BE and EF BF BF. The search for
+    // EF alone is fast and is enough for most text.
+    let bytes = s.as_bytes();
+    bytes.contains(&0xEF)
+        && bytes
+            .windows(3)
+            .any(|w| w[0] == 0xEF && w[1] == 0xBF && w[2] & 0xFE == 0xBE)
+}
+
 /// The bytes before the first NUL, which ends a LIKE or GLOB operand in SQLite.
-fn sqlite_bytes_prefix(bytes: &[u8]) -> &[u8] {
+pub(crate) fn sqlite_bytes_prefix(bytes: &[u8]) -> &[u8] {
     &bytes[..first_nul(bytes).unwrap_or(bytes.len())]
 }
 

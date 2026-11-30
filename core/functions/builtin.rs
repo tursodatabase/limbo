@@ -28,7 +28,7 @@ use crate::vdbe::array::{
     exec_array_contains_all, exec_array_overlap, exec_array_position, exec_array_prepend,
     exec_array_remove, exec_array_slice, exec_array_to_string, exec_string_to_array,
 };
-use crate::vdbe::value::SqliteUtf8Chars;
+use crate::vdbe::value::{sqlite_bytes_prefix, SqliteUtf8Chars};
 use crate::vdbe::{registers_to_ref_values, Register};
 use crate::{LimboError, Value, ValueRef};
 use bigdecimal::Zero;
@@ -533,8 +533,9 @@ pub fn call_builtin_scalar(
                 if matches!(escape_value, Value::Null) {
                     return Ok(Value::Null);
                 }
+                // Like SQLite, count the characters before the first NUL only.
                 let escape_bytes = like_operand_bytes(escape_value)?;
-                let mut chars = SqliteUtf8Chars::new(&escape_bytes);
+                let mut chars = SqliteUtf8Chars::new(sqlite_bytes_prefix(&escape_bytes));
                 let c = chars.next();
                 if c.is_none() || chars.next().is_some() {
                     return Err(LimboError::SqlError(
