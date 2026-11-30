@@ -292,8 +292,8 @@ the regular expression operators, `= ANY(array)`, `@>`, `<@`, `&&` and the
 functions that answer a condition are boolean: they print as `t` or `f` and are
 described with OID 16. The type is kept through a subquery in FROM, a CTE, a
 view, a VALUES list, a UNION, a CASE and a coalesce. Still different from
-PostgreSQL: a boolean in an array prints
-as `1` or `0`, CREATE
+PostgreSQL: a boolean in an array prints as `t` or `f` in a result, but
+`array_to_string` still writes `1` and `0`, CREATE
 TABLE AS of a condition fails with 0A000, and `pg_is_in_recovery()` is true
 where a primary gives false. A subquery in FROM and a VALUES list in FROM keep only this type
 and the types of table columns: any other column, such as `1` or `now()`, is

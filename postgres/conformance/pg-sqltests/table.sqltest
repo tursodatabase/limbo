@@ -951,6 +951,35 @@ expect {
     1
 }
 
+test boolean-array-with-null-prints-t-and-f {
+    SELECT ARRAY[true, NULL, false];
+}
+expect {
+    {t,NULL,f}
+}
+
+test boolean-array-column-prints-t-and-f {
+    CREATE TABLE bool_arrays (id int PRIMARY KEY, bs boolean[]);
+    INSERT INTO bool_arrays VALUES (1, '{t,f,NULL}'), (2, ARRAY[false]);
+    SELECT bs FROM bool_arrays ORDER BY id;
+    SELECT array_agg(bs[1] ORDER BY id) FROM bool_arrays;
+}
+expect {
+    {t,f,NULL}
+    {f}
+    {t,f}
+}
+
+test boolean-domain-prints-t-and-f {
+    CREATE DOMAIN dbool AS boolean;
+    CREATE TABLE dbools (id int PRIMARY KEY, d dbool, ds dbool[]);
+    INSERT INTO dbools VALUES (1, true, ARRAY[true, false]);
+    SELECT d, ds, ARRAY[d] FROM dbools;
+}
+expect {
+    t|{t,f}|{t}
+}
+
 test table-insert-values-shorter-row-with-column-list {
     CREATE TABLE u (id int, a int, b int);
     INSERT INTO u (id, a) VALUES (1, 2), (3);
