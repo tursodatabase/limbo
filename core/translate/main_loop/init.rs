@@ -62,7 +62,7 @@ impl InitLoop {
                 program,
                 t_ctx.resolver.schema(),
                 changed_table.namespace.database_id,
-                Some(changed_table.table.get_name()),
+                Some(&changed_table.table.legacy_name()),
             )?;
             if let Some((cdc_cursor_id, _)) = prepared {
                 t_ctx.cdc_cursor_id = Some(cdc_cursor_id);
@@ -210,7 +210,7 @@ impl InitLoop {
                             t_ctx
                                 .resolver
                                 .with_schema(table.namespace.database_id, |s| {
-                                    s.get_indices(table.namespace.id, table.table.get_name())
+                                    s.get_indices(table.namespace.id, table.table.name())
                                         .cloned()
                                         .collect()
                                 });
@@ -330,12 +330,9 @@ impl InitLoop {
                                     t_ctx
                                         .resolver
                                         .with_schema(table.namespace.database_id, |s| {
-                                            s.get_indices(
-                                                table.namespace.id,
-                                                table.table.get_name(),
-                                            )
-                                            .cloned()
-                                            .collect()
+                                            s.get_indices(table.namespace.id, table.table.name())
+                                                .cloned()
+                                                .collect()
                                         });
                                 for index in &indices {
                                     if table
@@ -439,7 +436,7 @@ impl InitLoop {
                             t_ctx
                                 .resolver
                                 .with_schema(table.namespace.database_id, |s| {
-                                    s.get_indices(table.namespace.id, table.table.get_name())
+                                    s.get_indices(table.namespace.id, table.table.name())
                                         .cloned()
                                         .collect()
                                 });
@@ -612,7 +609,7 @@ fn right_join_metadata(
     let key_len = key_columns.len();
     let matched_rows_index = Arc::new(Index {
         name: format!("right_join_matches_{}", usize::from(table.internal_id)),
-        table_name: table.table.get_name().to_string(),
+        table_name: table.table.legacy_name(),
         root_page: 0,
         columns: key_columns,
         unique: true,

@@ -287,7 +287,7 @@ pub fn emit_columns_to_destination(
                             start_reg: to_u32(start_reg),
                             count: to_u32(1),
                             dest_reg: to_u32(record_reg),
-                            index_name: Some(table.name.clone()),
+                            index_name: Some(table.name.to_ascii_lowercase()),
                             affinity_str: None,
                         });
                     } else if num_columns > 1 {
@@ -295,7 +295,7 @@ pub fn emit_columns_to_destination(
                             start_reg: to_u32(start_reg),
                             count: to_u32(num_columns - 1),
                             dest_reg: to_u32(record_reg),
-                            index_name: Some(table.name.clone()),
+                            index_name: Some(table.name.to_ascii_lowercase()),
                             affinity_str: None,
                         });
                     }
@@ -306,7 +306,7 @@ pub fn emit_columns_to_destination(
                         flag: InsertFlags::new()
                             .require_seek()
                             .is_ephemeral_table_insert(),
-                        table_name: table.name.clone(),
+                        table_name: table.name.to_ascii_lowercase(),
                     });
                 }
                 super::plan::EphemeralRowidMode::Auto => {
@@ -315,7 +315,7 @@ pub fn emit_columns_to_destination(
                             start_reg: to_u32(start_reg),
                             count: to_u32(num_columns),
                             dest_reg: to_u32(record_reg),
-                            index_name: Some(table.name.clone()),
+                            index_name: Some(table.name.to_ascii_lowercase()),
                             affinity_str: None,
                         });
                     }
@@ -330,7 +330,7 @@ pub fn emit_columns_to_destination(
                         key_reg: rowid_reg,
                         record_reg,
                         flag: InsertFlags::new().is_ephemeral_table_insert(),
-                        table_name: table.name.clone(),
+                        table_name: table.name.to_ascii_lowercase(),
                     });
                 }
             }
@@ -381,7 +381,7 @@ pub fn emit_columns_to_destination(
                                 start_reg: to_u32(start_reg),
                                 count: to_u32(num_columns),
                                 dest_reg: to_u32(record_reg),
-                                index_name: Some(table.name.clone()),
+                                index_name: Some(table.name.to_ascii_lowercase()),
                                 affinity_str: None,
                             });
                             record_reg
@@ -398,7 +398,7 @@ pub fn emit_columns_to_destination(
                         key_reg: rowid_reg,
                         record_reg,
                         flag: InsertFlags::new().is_ephemeral_table_insert(),
-                        table_name: table.name.clone(),
+                        table_name: table.name.to_ascii_lowercase(),
                     });
                 }
                 RecursiveCteQueue::Ordered { index, sort_keys } => {

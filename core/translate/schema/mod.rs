@@ -1791,7 +1791,10 @@ fn collect_autoindexes(
         }
         let col_name = &us.columns.first().unwrap().name;
         let Some((_pos, col)) = table.get_column(col_name) else {
-            bail_parse_error!("Column {col_name} not found in table {}", table.name);
+            bail_parse_error!(
+                "Column {col_name} not found in table {}",
+                table.name.to_ascii_lowercase()
+            );
         };
 
         let needs_index = if us.is_primary_key {
@@ -2600,15 +2603,15 @@ pub(crate) fn find_object_using_sequence(
         }
         match owner {
             SchemaExprOwner::ColumnDefault { table, column } => {
-                is_dropped_table(owner_namespace, table.get_name())
+                is_dropped_table(owner_namespace, &table.legacy_name())
                     || column.name.as_deref().is_some_and(|column| {
-                        is_dropped_column(owner_namespace, table.get_name(), column)
+                        is_dropped_column(owner_namespace, &table.legacy_name(), column)
                     })
             }
             SchemaExprOwner::CheckConstraint { table, constraint } => {
-                is_dropped_table(owner_namespace, table.get_name())
+                is_dropped_table(owner_namespace, &table.legacy_name())
                     || constraint.column.as_deref().is_some_and(|column| {
-                        is_dropped_column(owner_namespace, table.get_name(), column)
+                        is_dropped_column(owner_namespace, &table.legacy_name(), column)
                             && check_expr_references_column(
                                 &constraint.expr,
                                 &normalize_ident(column),
@@ -2617,7 +2620,7 @@ pub(crate) fn find_object_using_sequence(
             }
             SchemaExprOwner::GeneratedColumn { table, .. }
             | SchemaExprOwner::Policy { table, .. } => {
-                is_dropped_table(owner_namespace, table.get_name())
+                is_dropped_table(owner_namespace, &table.legacy_name())
             }
             SchemaExprOwner::Index(index) => is_dropped_table(owner_namespace, &index.table_name),
             SchemaExprOwner::Trigger(trigger) => {
@@ -3220,7 +3223,7 @@ fn find_type_use(
                     return Ok(Some(format!(
                         "column {} in table {}",
                         column.name.as_deref().unwrap_or("?"),
-                        table.get_name()
+                        table.legacy_name()
                     )));
                 }
             }

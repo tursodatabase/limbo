@@ -85,8 +85,9 @@ progress so that another run can continue it.
 Topic guides are in `.claude/skills/<name>/SKILL.md`: testing, debugging, async-io-model,
 transaction-correctness, mvcc, yield-injections, cdc, differential-fuzzer, memory-benchmark.
 
-In PR descriptions, explain what the bug was in the past tense, and the solution in the present tense.
-If you identified the bug while working on a project other than Turso, please name it. When addressing
+A PR description has the four sections of `.github/pull_request_template.md`: Background, Problem,
+Solution and Results. Read the comment at the top of the template before you write the description. The
+comment says what each section contains. Do not copy the comment into the description. When addressing
 PR comments, indicate clearly in a footer that you're an agent.
 
 Address comments from Autofixer, our review bot, and iterate with it. Often, maintainers will only

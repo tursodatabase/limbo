@@ -2570,7 +2570,7 @@ pub(crate) fn emit_check_constraints<'a>(
                 halt_on_error,
                 skip_row_label,
                 referenced_tables,
-                table.name.as_str(),
+                &table.name.to_ascii_lowercase(),
                 stored_column_mappings,
             )
         },
@@ -2594,7 +2594,7 @@ pub(crate) fn with_columns_in_registers<'a>(
     is_read: impl Fn(&str) -> bool,
     emit: impl FnOnce(&mut ProgramBuilder, &mut Resolver, &[(&'a str, usize)]) -> Result<()>,
 ) -> Result<()> {
-    let table_name = table.name.as_str();
+    let table_name = table.name.to_ascii_lowercase();
     let mut stored_column_mappings = Vec::new();
     // An expression sees the values a SELECT reads, so it reads a custom-type
     // column after DECODE, as `ceil(n)` on a numeric must compute from 4.50,

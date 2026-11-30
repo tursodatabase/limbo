@@ -79,19 +79,19 @@ pub fn insn_to_row(
     let get_table_or_index_name = |cursor_id: usize| -> String {
         let cursor_type = &program.cursor_ref[cursor_id].1;
         let name = match cursor_type {
-            CursorType::BTreeTable(table) => table.name.as_str(),
-            CursorType::BTreeIndex(index) => index.name.as_str(),
-            CursorType::IndexMethod(descriptor) => descriptor.definition().index_name,
-            CursorType::Pseudo(_) => "pseudo",
-            CursorType::VirtualTable(virtual_table) => virtual_table.name.as_str(),
-            CursorType::MaterializedView(table, _) => table.name.as_str(),
-            CursorType::ViewDelta { view_name, .. } => view_name.as_str(),
-            CursorType::Sorter => "sorter",
+            CursorType::BTreeTable(table) => table.name.to_ascii_lowercase(),
+            CursorType::BTreeIndex(index) => index.name.clone(),
+            CursorType::IndexMethod(descriptor) => descriptor.definition().index_name.to_string(),
+            CursorType::Pseudo(_) => "pseudo".to_string(),
+            CursorType::VirtualTable(virtual_table) => virtual_table.name.clone(),
+            CursorType::MaterializedView(table, _) => table.name.to_ascii_lowercase(),
+            CursorType::ViewDelta { view_name, .. } => view_name.clone(),
+            CursorType::Sorter => "sorter".to_string(),
         };
         if ephemeral_cursors.contains(&cursor_id) {
             format!("ephemeral({name})")
         } else {
-            name.to_string()
+            name
         }
     };
     match insn {
@@ -730,11 +730,11 @@ pub fn insn_to_row(
                     cursor_id, column, target_pc.as_debug_int()
                 ),
             ),
-            Insn::IsType { reg, target_pc, value_type } => (
+            Insn::IsType { reg, column, target_pc, value_type } => (
                 "IsType",
-                *reg as i64,
+                column.map_or(-1, |(cursor_id, _)| cursor_id as i64),
                 target_pc.as_debug_int() as i64,
-                0,
+                column.map_or(*reg, |(_, column)| column) as i64,
                 Value::build_text(value_type.to_string()),
                 0,
                 String::new(),

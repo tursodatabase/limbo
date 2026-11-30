@@ -507,7 +507,7 @@ impl ConstraintInfo {
             kind,
             constraint_name: index.constraint_name.clone(),
             index_name: Some(index.name.clone()),
-            table_name: table.name.clone(),
+            table_name: table.name.to_ascii_lowercase(),
             column_names: index.columns.iter().map(|col| col.name.clone()).collect(),
             violation_regs: regs,
             row_col_names: vec![],
@@ -993,9 +993,14 @@ pub enum Insn {
         target_pc: BranchOffset,
     },
 
-    /// Jump if the register is NULL or has type `value_type`.
+    /// Jump if the value is NULL or has type `value_type`. The value is the
+    /// one in `reg`, except when `column` names a cursor and a record column
+    /// that the cursor's current row stores: then the serial type in the
+    /// record header gives the type, as in SQLite's OP_IsType. A NaN REAL
+    /// reads into a register as NULL, so only the header shows it is a REAL.
     IsType {
         reg: usize,
+        column: Option<(CursorID, usize)>,
         target_pc: BranchOffset,
         value_type: crate::types::ValueType,
     },

@@ -1413,7 +1413,7 @@ impl EmitWindow {
             },
             src_column_count,
             expressions_referencing_subquery,
-            buffer_table_name: buffer_table.name.clone(),
+            buffer_table_name: buffer_table.name.to_ascii_lowercase(),
             minmax,
         }));
 

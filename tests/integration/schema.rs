@@ -374,7 +374,7 @@ fn a_foreign_key_finds_its_parent_in_the_parent_namespace() {
         .unwrap();
     assert_eq!(children.len(), 1);
     assert_eq!(children[0].child_namespace, other);
-    assert_eq!(children[0].child_table.name, "c");
+    assert_eq!(children[0].child_table.name.to_ascii_lowercase(), "c");
     assert!(schema.any_resolved_fks_referencing(NamespaceId::ROOT, "p"));
 
     assert!(schema
@@ -414,7 +414,7 @@ fn schema_wide_scans_see_every_namespace() {
         )
         .unwrap();
 
-    assert!(schema.all_tables().any(|table| table.get_name() == "t"));
+    assert!(schema.all_tables().any(|table| table.name() == "t"));
     assert!(schema.all_indexes().any(|index| index.name == "i"));
     assert!(schema
         .all_tables_mut()

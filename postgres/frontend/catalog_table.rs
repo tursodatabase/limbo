@@ -160,7 +160,7 @@ impl Catalog {
     /// The name of the catalog, such as `pg_description`, which is also the
     /// name of its stored table.
     pub(crate) fn name(&self) -> &str {
-        &self.table.name
+        self.table.name.as_str()
     }
 
     /// The names of the columns, in order.
