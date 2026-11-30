@@ -35,6 +35,8 @@ pub mod explain;
 pub mod hash_table;
 pub mod insn;
 pub mod metrics;
+#[cfg(any(test, feature = "test_helper"))]
+pub mod operands;
 pub mod rowset;
 pub mod sorter;
 pub mod vacuum;
