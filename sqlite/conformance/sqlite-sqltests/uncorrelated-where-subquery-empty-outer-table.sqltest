@@ -109,3 +109,36 @@ expect {
     11
     12
 }
+
+# The pass that adds the unmatched rows of a FULL or RIGHT JOIN must also check
+# a WHERE term whose subquery runs inside the loops.
+setup full-join-tables {
+    CREATE TABLE a(x INTEGER);
+    CREATE TABLE c(w INTEGER);
+    CREATE TABLE e(z INTEGER);
+    INSERT INTO a VALUES (1);
+}
+
+@setup full-join-tables
+test full-join-unmatched-rows-check-where-subquery {
+    SELECT 1 FROM a FULL JOIN a AS a2 ON 1 FULL JOIN c ON 1 WHERE EXISTS (SELECT 1 FROM e);
+}
+expect {
+}
+
+@setup full-join-tables
+test right-join-unmatched-rows-check-where-subquery {
+    SELECT 1 FROM a RIGHT JOIN a AS a2 ON 0 FULL JOIN c ON 1 WHERE (SELECT z FROM e) IS NOT NULL;
+}
+expect {
+}
+
+@setup full-join-tables
+test full-join-unmatched-rows-pass-where-subquery {
+    SELECT a.x, a2.x FROM a FULL JOIN a AS a2 ON 0 FULL JOIN c ON 1 WHERE NOT EXISTS (SELECT 1 FROM e)
+    ORDER BY 1, 2;
+}
+expect {
+    |1
+    1|
+}
