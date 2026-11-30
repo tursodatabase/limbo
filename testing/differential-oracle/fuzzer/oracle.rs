@@ -1065,13 +1065,18 @@ enum ListedColumn<'a> {
     Expr(&'a ResultColumn),
     /// The column at `index` of the FROM item at `item`, which a `*` lists.
     ItemColumn { item: usize, index: usize },
+    /// The column `name`, in lowercase, that a RIGHT or FULL JOIN merges
+    /// and a `*` lists. SQLite reads it from the right item or as the
+    /// coalesce of both items, not from one column of the leftmost item.
+    RightJoinColumn(String),
 }
 
 /// `result_columns`, which read `items`, with each `*` replaced by the
 /// columns it lists. `*` lists every column of every item, except the column
 /// of the right item of a USING or NATURAL join that the join merges with a
-/// column to its left; `table.*` lists every column of that item. `None`
-/// where SQLite could not list the columns of a `*`.
+/// column to its left, which SQLite lists in place of the left column;
+/// `table.*` lists every column of that item. `None` where SQLite could not
+/// list the columns of a `*`.
 fn list_result_columns<'a>(
     result_columns: &'a [ResultColumn],
     items: &[FromItem],
@@ -1087,17 +1092,25 @@ fn list_result_columns<'a>(
                     .collect::<Option<Vec<_>>>()?;
                 for (position, (item, columns)) in items.iter().zip(&item_columns).enumerate() {
                     for (index, column) in columns.iter().enumerate() {
-                        let merged = item.using.contains(column)
-                            || (item.natural
-                                && item_columns[..position]
-                                    .iter()
-                                    .any(|left| left.contains(column)));
-                        if !merged {
-                            listed.push(ListedColumn::ItemColumn {
+                        if item.merges(column, &item_columns[..position]) {
+                            continue;
+                        }
+                        let right_join_merges =
+                            items
+                                .iter()
+                                .enumerate()
+                                .skip(position + 1)
+                                .any(|(right, item)| {
+                                    item.right && item.merges(column, &item_columns[..right])
+                                });
+                        listed.push(if right_join_merges {
+                            ListedColumn::RightJoinColumn(column.clone())
+                        } else {
+                            ListedColumn::ItemColumn {
                                 item: position,
                                 index,
-                            });
-                        }
+                            }
+                        });
                     }
                 }
             }
@@ -1139,6 +1152,9 @@ fn expand_result_columns(
                         None => Expr::Id(column),
                     };
                     ResultColumn::Expr(Box::new(expr), None)
+                }
+                ListedColumn::RightJoinColumn(column) => {
+                    ResultColumn::Expr(Box::new(Expr::Id(Name::from_string(&column))), None)
                 }
             })
             .collect(),
@@ -1279,31 +1295,9 @@ impl<'a> ArmScope<'a> {
     }
 
     /// The FROM item and the position in it of the column that the column
-    /// reference `expr` reads: for a qualified reference, the item with that
-    /// name; for an unqualified one, the only item that has the column.
+    /// reference `expr` reads, as `resolve_column` finds it.
     fn item_column(&self, expr: &Expr) -> Option<(usize, usize)> {
-        let column_index = |item: &FromItem, column: &Name| {
-            item.columns
-                .as_ref()?
-                .iter()
-                .position(|own| own.eq_ignore_ascii_case(column.as_str()))
-        };
-        match expr {
-            Expr::Id(column) | Expr::Name(column) => {
-                let mut found = self
-                    .items
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(position, item)| Some((position, column_index(item, column)?)));
-                let first = found.next()?;
-                found.next().is_none().then_some(first)
-            }
-            Expr::Qualified(table, column) => {
-                let position = self.items.iter().position(|item| item.is_named(table))?;
-                Some((position, column_index(&self.items[position], column)?))
-            }
-            _ => None,
-        }
+        resolve_column(&self.items, expr)
     }
 
     /// Whether a FROM item has a column named `name`, or `name` names the
@@ -2130,6 +2124,8 @@ struct FromItem {
     using: Vec<String>,
     /// Whether its join is NATURAL.
     natural: bool,
+    /// Whether its join is a RIGHT or FULL JOIN.
+    right: bool,
 }
 
 /// What a FROM item reads.
@@ -2152,6 +2148,17 @@ impl FromItem {
         self.name
             .as_deref()
             .is_some_and(|own| own.eq_ignore_ascii_case(name.as_str()))
+    }
+
+    /// Whether its join merges its column `column` with the column of that
+    /// name of an item to its left, where `left` holds the columns of each
+    /// item to its left.
+    fn merges(&self, column: &str, left: &[&Vec<String>]) -> bool {
+        self.using.iter().any(|own| own == column)
+            || (self.natural
+                && left
+                    .iter()
+                    .any(|columns| columns.iter().any(|own| own == column)))
     }
 }
 
@@ -2214,6 +2221,10 @@ fn from_items(
             natural: join.is_some_and(|join| {
                 matches!(join.operator, JoinOperator::TypedJoin(Some(join_type))
                     if join_type.contains(JoinType::NATURAL))
+            }),
+            right: join.is_some_and(|join| {
+                matches!(join.operator, JoinOperator::TypedJoin(Some(join_type))
+                    if join_type.contains(JoinType::RIGHT))
             }),
         });
     }
@@ -2325,41 +2336,68 @@ fn read_columns(
             ListedColumn::Expr(ResultColumn::Expr(expr, _)) => read_column(expr, items, &chosen_at),
             ListedColumn::Expr(_) => None,
             ListedColumn::ItemColumn { item, index } => chosen_at(item, index),
+            ListedColumn::RightJoinColumn(_) => None,
         })
         .collect()
 }
 
 /// The chosen value, as `chosen_at` gives it by item and column position,
 /// of the subquery or CTE column of `items` that the result column `expr`
-/// reads. A qualified column reads the item with that name; an unqualified
-/// one reads the leftmost item that has the column.
+/// reads, as `resolve_column` finds it.
 fn read_column(
     expr: &Expr,
     items: &[FromItem],
     chosen_at: &impl Fn(usize, usize) -> Option<ChosenValue>,
 ) -> Option<ChosenValue> {
+    match expr {
+        Expr::Parenthesized(exprs) if exprs.len() == 1 => read_column(&exprs[0], items, chosen_at),
+        _ => {
+            let (item, index) = resolve_column(items, expr)?;
+            chosen_at(item, index)
+        }
+    }
+}
+
+/// The FROM item of `items` and the position in it of the column that the
+/// column reference `expr` reads. A qualified reference reads the item with
+/// that name. An unqualified one reads the only item that has the column,
+/// or, when USING or NATURAL joins merge the column of every other such
+/// item into it, the leftmost such item, as SQLite does for an INNER or
+/// LEFT JOIN. `None` when the oracle cannot find the column, when the name
+/// is a column of several items that no join merges, and when a RIGHT or
+/// FULL JOIN merges the column: SQLite then reads the right item or the
+/// coalesce of both items.
+fn resolve_column(items: &[FromItem], expr: &Expr) -> Option<(usize, usize)> {
     let column_index = |item: &FromItem, column: &Name| {
-        item.columns.as_ref().map(|columns| {
-            columns
-                .iter()
-                .position(|own| own.eq_ignore_ascii_case(column.as_str()))
-        })
+        item.columns
+            .as_ref()?
+            .iter()
+            .position(|own| own.eq_ignore_ascii_case(column.as_str()))
     };
     match expr {
         Expr::Id(column) | Expr::Name(column) => {
-            for (position, item) in items.iter().enumerate() {
-                if let Some(index) = column_index(item, column)? {
-                    return chosen_at(position, index);
+            let item_columns = items
+                .iter()
+                .map(|item| item.columns.as_ref())
+                .collect::<Option<Vec<_>>>()?;
+            let lowercase = column.as_str().to_ascii_lowercase();
+            let mut found = items
+                .iter()
+                .enumerate()
+                .filter_map(|(position, item)| Some((position, column_index(item, column)?)));
+            let first = found.next()?;
+            for (position, _) in found {
+                let item = &items[position];
+                if item.right || !item.merges(&lowercase, &item_columns[..position]) {
+                    return None;
                 }
             }
-            None
+            Some(first)
         }
         Expr::Qualified(table, column) => {
             let position = items.iter().position(|item| item.is_named(table))?;
-            let index = column_index(&items[position], column)??;
-            chosen_at(position, index)
+            Some((position, column_index(&items[position], column)?))
         }
-        Expr::Parenthesized(exprs) if exprs.len() == 1 => read_column(&exprs[0], items, chosen_at),
         _ => None,
     }
 }
@@ -3637,6 +3675,98 @@ mod tests {
                 )
                 .is_pass()
         );
+    }
+
+    /// Whether the oracle accepts `turso` for the single-column rows that
+    /// SQLite returns as `sqlite` for `sql`.
+    fn accepts_text_rows(
+        sqlite_conn: &rusqlite::Connection,
+        sql: &str,
+        turso: &[&str],
+        sqlite: &[&str],
+    ) -> bool {
+        let rows = |values: &[&str]| {
+            QueryResult::Rows(
+                ResultSet::new(
+                    1,
+                    values
+                        .iter()
+                        .map(|value| Row(vec![QueryValue::Text(value.to_string())]))
+                        .collect(),
+                )
+                .unwrap(),
+            )
+        };
+        let chosen_values = chosen_value_columns(sqlite_conn, sql);
+        DifferentialOracle
+            .check_with_chosen_values(
+                &select_stmt(sql),
+                &rows(turso),
+                &rows(sqlite),
+                &chosen_values,
+            )
+            .is_pass()
+    }
+
+    /// A table `t` with a column without a COLLATE clause and a NOCASE
+    /// column, and the rows 'a' and 'A'.
+    fn nocase_table(name: &str) -> rusqlite::Connection {
+        let (_, sqlite_conn) = engine_pair(name);
+        sqlite_conn
+            .execute_batch(
+                "CREATE TABLE t (plain TEXT, n TEXT COLLATE NOCASE);\
+                 INSERT INTO t VALUES ('a', 'a'), ('A', 'A');",
+            )
+            .unwrap();
+        sqlite_conn
+    }
+
+    /// An unqualified USING or NATURAL column of a RIGHT or FULL JOIN does
+    /// not read the left item: SQLite reads the right item for a RIGHT JOIN
+    /// and the coalesce of both for a FULL JOIN. So a value that a subquery
+    /// on the left chose does not show in it.
+    #[test]
+    fn a_using_column_of_a_right_or_full_join_compares_exactly() {
+        let sqlite_conn = nocase_table("oracle-right-join-using.db");
+        let sql = "SELECT w FROM (SELECT DISTINCT n AS w FROM t) a \
+                   RIGHT JOIN (SELECT plain AS w FROM t) b USING (w)";
+        assert!(!accepts_text_rows(
+            &sqlite_conn,
+            sql,
+            &["a", "a"],
+            &["a", "A"]
+        ));
+        use ChosenValueCollation::NoCase;
+        for (sql, expected) in [
+            (sql, vec![None]),
+            (
+                "SELECT * FROM (SELECT DISTINCT n AS w FROM t) a \
+                 RIGHT JOIN (SELECT plain AS w FROM t) b USING (w)",
+                vec![None],
+            ),
+            (
+                "SELECT w FROM (SELECT DISTINCT n AS w FROM t) a \
+                 FULL JOIN (SELECT plain AS w FROM t) b USING (w)",
+                vec![None],
+            ),
+            (
+                "SELECT * FROM (SELECT DISTINCT n AS w FROM t) a \
+                 NATURAL FULL JOIN (SELECT plain AS w FROM t) b",
+                vec![None],
+            ),
+            (
+                "SELECT w FROM (SELECT DISTINCT n AS w FROM t) a \
+                 LEFT JOIN (SELECT plain AS w FROM t) b USING (w)",
+                vec![chosen(NoCase, false)],
+            ),
+            (
+                "SELECT a.w FROM (SELECT DISTINCT n AS w FROM t) a \
+                 RIGHT JOIN (SELECT plain AS w FROM t) b USING (w)",
+                vec![chosen(NoCase, false)],
+            ),
+        ] {
+            assert_eq!(chosen_value_columns(&sqlite_conn, sql), expected, "{sql}");
+        }
     }
 
     #[test]
