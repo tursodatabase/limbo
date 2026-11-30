@@ -11,7 +11,9 @@ use std::{
 };
 
 use anyhow::Result;
-use query_result_oracle::diff_result_sets;
+use query_result_oracle::{
+    ChosenValueCollation, diff_result_sets, diff_result_sets_with_chosen_values,
+};
 pub use query_result_oracle::{ResultSet, Row, Value as QueryValue};
 use sql_gen::Schema;
 use turso_core::SubqueryUnnestingMode;
@@ -101,11 +103,26 @@ impl Oracle for DifferentialOracle {
         turso_result: &QueryResult,
         sqlite_result: &QueryResult,
     ) -> OracleResult {
+        self.check_with_chosen_values(stmt, turso_result, sqlite_result, &[])
+    }
+}
+
+impl DifferentialOracle {
+    /// Like `Oracle::check`, but in each result column `i` with
+    /// `chosen[i] == Some(collation)` any two values equal under `collation`
+    /// match. See `chosen_value_collations`.
+    pub fn check_with_chosen_values(
+        &self,
+        stmt: &GeneratedStatement,
+        turso_result: &QueryResult,
+        sqlite_result: &QueryResult,
+        chosen: &[Option<ChosenValueCollation>],
+    ) -> OracleResult {
         let has_unordered_limit = stmt.has_unordered_limit;
 
         match (turso_result, sqlite_result) {
             (QueryResult::Rows(turso_rows), QueryResult::Rows(sqlite_rows)) => {
-                let diff = diff_result_sets(turso_rows, sqlite_rows);
+                let diff = diff_result_sets_with_chosen_values(turso_rows, sqlite_rows, chosen);
                 if !diff.is_empty() {
                     // For non-deterministic LIMIT queries, the result set may legitimately differ
                     // since the chosen rows are not stable across engines. Return a warning instead
@@ -527,8 +544,14 @@ pub fn check_differential(
     let turso_result = DifferentialOracle::execute_turso(turso_conn, &stmt.sql);
     let sqlite_result = DifferentialOracle::execute_sqlite(sqlite_conn, &stmt.sql);
 
-    let oracle = DifferentialOracle;
-    let direct_result = oracle.check(stmt, &turso_result, &sqlite_result);
+    let chosen = match (&turso_result, &sqlite_result) {
+        (QueryResult::Rows(_), QueryResult::Rows(_)) => {
+            chosen_value_collations(sqlite_conn, &stmt.sql)
+        }
+        _ => Vec::new(),
+    };
+    let direct_result =
+        DifferentialOracle.check_with_chosen_values(stmt, &turso_result, &sqlite_result, &chosen);
     if !direct_result.is_pass() {
         return direct_result;
     }
@@ -593,6 +616,38 @@ pub fn check_differential(
     }
 
     DifferentialOracle::verify_table_snapshots(turso_conn, sqlite_conn, schema, stmt)
+}
+
+/// Per result column of the SELECT `sql`, the declared collation of the
+/// table column it reads, when the statement may show in that column one value
+/// chosen from several that compare equal; `None` when the value is exact.
+///
+/// DISTINCT, GROUP BY and a compound SELECT keep one member of each class of
+/// equal values, and SQL leaves open which one: under RTRIM 'x' or 'x  ', and
+/// under any collation the integer 0 or the real 0.0. Two engines whose plans
+/// read the rows in different orders keep different members. SQLite, the
+/// reference engine, names the table column behind each result column. An
+/// expression has none, so it still compares exactly.
+pub fn chosen_value_collations(
+    sqlite_conn: &rusqlite::Connection,
+    sql: &str,
+) -> Vec<Option<ChosenValueCollation>> {
+    let upper = sql.to_ascii_uppercase();
+    let may_choose = ["DISTINCT", "GROUP BY", "UNION", "INTERSECT", "EXCEPT"]
+        .iter()
+        .any(|keyword| upper.contains(keyword));
+    if !may_choose || parse_select(sql).is_none() {
+        return Vec::new();
+    }
+    let Ok(prepared) = sqlite_conn.prepare(sql) else {
+        return Vec::new();
+    };
+    (0..prepared.column_count())
+        .map(|column| {
+            let (_, _, _, _, collation, ..) = prepared.column_metadata(column).ok()??;
+            ChosenValueCollation::from_name(collation?.to_str().ok()?)
+        })
+        .collect()
 }
 
 /// Substrings of SQL whose result can differ between two runs of the same
@@ -927,6 +982,99 @@ mod tests {
         assert!(
             result.is_fail(),
             "post-DML state verification should catch hidden row mismatches"
+        );
+    }
+
+    /// DISTINCT keeps one member of each class of equal values and SQL leaves
+    /// open which one. Here Turso reads the rows through an ephemeral index
+    /// and SQLite in rowid order, so they keep different members of the RTRIM
+    /// class {'x', 'x  '} and of the BINARY class {2, 2.0}. That is not a
+    /// mismatch, but keeping one row too many still is.
+    #[test]
+    fn distinct_may_keep_any_member_of_a_class_of_equal_values() {
+        let io = Arc::new(MemorySimIO::new(123));
+        let turso_db = Database::open_file_with_flags(
+            io,
+            "oracle-chosen-values.db",
+            turso_core::OpenFlags::default(),
+            turso_core::DatabaseOpts::new(),
+            None,
+            Arc::new(SqliteDialect),
+        )
+        .unwrap();
+        let turso_conn = turso_db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        let sqlite_conn = rusqlite::Connection::open_in_memory().unwrap();
+        for sql in [
+            "CREATE TABLE p (id INTEGER PRIMARY KEY, rtrim_key TEXT COLLATE RTRIM, \
+             plain_key TEXT, mix_num BLOB)",
+            "CREATE TABLE q (id INTEGER PRIMARY KEY)",
+            "INSERT INTO p VALUES (1, 'x', 'a', 2), (2, 'x  ', 'A', 2.0)",
+            "INSERT INTO q VALUES (1)",
+        ] {
+            assert!(!DifferentialOracle::execute_turso(&turso_conn, sql).is_error());
+            assert!(!DifferentialOracle::execute_sqlite(&sqlite_conn, sql).is_error());
+        }
+        let select = |sql: &str| GeneratedStatement {
+            sql: sql.to_string(),
+            is_ddl: false,
+            mutates_data: false,
+            has_unordered_limit: false,
+            unordered_limit_reason: None,
+            check_unnesting_invariant: false,
+        };
+        let schema = SchemaBuilder::new().build();
+
+        let stmt =
+            select("SELECT DISTINCT p.rtrim_key, p.mix_num FROM q LEFT JOIN p ON 1 <= p.plain_key");
+        let turso_rows = DifferentialOracle::execute_turso(&turso_conn, &stmt.sql);
+        let sqlite_rows = DifferentialOracle::execute_sqlite(&sqlite_conn, &stmt.sql);
+        assert!(
+            DifferentialOracle
+                .check(&stmt, &turso_rows, &sqlite_rows)
+                .is_fail(),
+            "the engines should keep different members, or this test checks nothing: \
+             Turso {turso_rows:?}, SQLite {sqlite_rows:?}"
+        );
+        let result = check_differential(&turso_conn, &sqlite_conn, &schema, &stmt, false);
+        assert!(result.is_pass(), "{result:?}");
+
+        assert_eq!(
+            chosen_value_collations(
+                &sqlite_conn,
+                "SELECT DISTINCT rtrim_key, plain_key, mix_num, rtrim_key || '' FROM p"
+            ),
+            [
+                Some(ChosenValueCollation::RTrim),
+                Some(ChosenValueCollation::Binary),
+                Some(ChosenValueCollation::Binary),
+                None,
+            ]
+        );
+        assert_eq!(
+            chosen_value_collations(&sqlite_conn, "SELECT rtrim_key FROM p"),
+            []
+        );
+
+        let rtrim = [Some(ChosenValueCollation::RTrim)];
+        let rows = |values: &[&str]| {
+            QueryResult::Rows(
+                ResultSet::new(
+                    1,
+                    values
+                        .iter()
+                        .map(|value| Row(vec![QueryValue::Text(value.to_string())]))
+                        .collect(),
+                )
+                .unwrap(),
+            )
+        };
+        let stmt = select("SELECT DISTINCT rtrim_key FROM p");
+        assert!(
+            DifferentialOracle
+                .check_with_chosen_values(&stmt, &rows(&["x", "x  "]), &rows(&["x"]), &rtrim)
+                .is_fail()
         );
     }
 
