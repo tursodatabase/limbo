@@ -214,6 +214,8 @@ pub struct GroupBy {
     /// per group. The table scan has moved on by then, so each group saves
     /// these values, like the columns of its result row.
     pub columns_read_by_group_subqueries: Vec<ast::Expr>,
+    /// True when the optimizer added this GROUP BY while unnesting a subquery.
+    pub synthesized: bool,
 }
 
 /// The JOIN that supplied a term and whether that JOIN keeps unmatched rows.

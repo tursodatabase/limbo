@@ -1,0 +1,22 @@
+# A join to a grouped subquery seeks the outer table by rowid instead of scanning it.
+
+@database :memory:
+
+setup schema {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, d REAL);
+    CREATE TABLE w(id INTEGER PRIMARY KEY, t_id INTEGER);
+}
+
+@setup schema
+@skip-if sqlite "Turso prints query plan rows in a different format"
+test grouped-subquery-scans-before-rowid-seek {
+    EXPLAIN QUERY PLAN
+    SELECT count(*) FROM t
+    JOIN (SELECT t_id, count(*) n FROM w WHERE id <= 100 GROUP BY t_id) g ON g.t_id = t.id;
+}
+expect {
+    1|0|0|SCAN g
+    3|1|0|SEARCH w USING INTEGER PRIMARY KEY (rowid<=?)
+    6|1|0|USE SORTER FOR GROUP BY
+    49|0|0|SEARCH t USING INTEGER PRIMARY KEY (rowid=?)
+}
