@@ -1866,9 +1866,16 @@ fn open_autoincrement_state(
         db: ctx.namespace.database_id,
     });
 
-    let table_name_reg = program.emit_string8_new_reg(
-        resolver.mangle_name(ctx.namespace, &ctx.table.name.to_ascii_lowercase()),
-    );
+    // A new row of sqlite_sequence gets the table name as the CREATE TABLE
+    // statement wrote it, as in SQLite. The read of an existing row replaces
+    // this name with the name that the row has.
+    let table_name = resolver.mangle_name(ctx.namespace, ctx.table.name.as_str());
+    let normalized_table_name =
+        resolver.mangle_name(ctx.namespace, &ctx.table.name.to_ascii_lowercase());
+    let table_name_reg = program.emit_string8_new_reg(table_name.clone());
+    // An older Turso version wrote the row with the normalized name.
+    let normalized_table_name_reg = (normalized_table_name != table_name)
+        .then(|| program.emit_string8_new_reg(normalized_table_name));
     let r_seq = program.alloc_register();
     let r_seq_rowid = program.alloc_register();
 
@@ -1877,6 +1884,7 @@ fn open_autoincrement_state(
         r_seq,
         r_seq_rowid,
         table_name_reg,
+        normalized_table_name_reg,
         r_max_rowid: program.alloc_register(),
         trigger_inserts_into_table: any_trigger_inserts_into(
             resolver,
@@ -1902,12 +1910,14 @@ fn reload_autoincrement_state(program: &mut ProgramBuilder, meta: AutoincMeta) {
         r_seq,
         r_seq_rowid,
         table_name_reg,
+        normalized_table_name_reg,
         ..
     } = meta;
     crate::translate::sequence::emit_sqlite_sequence_row_read(
         program,
         seq_cursor_id,
         table_name_reg,
+        normalized_table_name_reg,
         r_seq,
         r_seq_rowid,
     );
@@ -2045,7 +2055,7 @@ fn emit_notnulls(
                 kind: crate::ConstraintKind::NotNull,
                 constraint_name: None,
                 index_name: None,
-                table_name: ctx.table.name.to_ascii_lowercase(),
+                table_name: ctx.table.name.as_str().to_string(),
                 column_names: vec![col_name],
                 violation_regs: all_regs,
                 row_col_names: all_names,
@@ -2084,7 +2094,7 @@ fn emit_notnulls(
                                 .len()
                             + 2,
                     );
-                    description.push_str(&ctx.table.name.to_ascii_lowercase());
+                    description.push_str(ctx.table.name.as_str());
                     description.push('.');
                     description.push_str(
                         column_mapping
@@ -2610,7 +2620,11 @@ pub struct AutoincMeta {
     seq_cursor_id: usize,
     r_seq: usize,
     r_seq_rowid: usize,
+    /// The table name as CREATE TABLE wrote it, or the name that the row of
+    /// sqlite_sequence has, when the statement has read the row.
     table_name_reg: usize,
+    /// The normalized table name, when it differs from the name as written.
+    normalized_table_name_reg: Option<usize>,
     r_max_rowid: usize,
     /// A trigger inserts into this table. Such an INSERT runs as its own
     /// program and moves sqlite_sequence on disk, so this statement has to
@@ -3165,11 +3179,11 @@ fn emit_pk_uniqueness_check(
                 .table
                 .primary_key_columns
                 .iter()
-                .map(|(name, _)| format!("{}.{}", ctx.table.name.to_ascii_lowercase(), name))
+                .map(|(name, _)| format!("{}.{}", ctx.table.name.as_str(), name))
                 .collect::<Vec<_>>()
                 .join(", ");
             let mut constraint_info = ConstraintInfo::primary_key(
-                &ctx.table.name.to_ascii_lowercase(),
+                ctx.table.name.as_str(),
                 ctx.table.primary_key_constraint_name.clone(),
                 ctx.table
                     .primary_key_columns
@@ -3237,14 +3251,10 @@ fn emit_pk_uniqueness_check(
             });
             break 'emit_halt;
         }
-        let raw_desc = format!(
-            "{}.{}",
-            ctx.table.name.to_ascii_lowercase(),
-            rowid_column_name
-        );
+        let raw_desc = format!("{}.{}", ctx.table.name.as_str(), rowid_column_name);
         program.emit_insn(Insn::Halt {
             constraint_info: Some(Box::new(ConstraintInfo::primary_key(
-                &ctx.table.name.to_ascii_lowercase(),
+                ctx.table.name.as_str(),
                 ctx.table.primary_key_constraint_name.clone(),
                 vec![rowid_column_name.to_string()],
                 vec![insertion.key_register()],
@@ -4064,7 +4074,7 @@ pub fn format_unique_violation_desc(table: &BTreeTable, index: &Index) -> String
                 .name
                 .as_deref()
                 .expect("index column must name a table column");
-            format!("{}.{column}", table.name.to_ascii_lowercase())
+            format!("{}.{column}", table.name.as_str())
         })
         .collect::<Vec<_>>()
         .join(", ")
@@ -4515,7 +4525,9 @@ pub fn emit_fk_child_insert_checks(
         s.resolved_fks_for_child(namespace.id, child_tbl.name.as_str(), None)
     })? {
         let is_self_ref = fk_ref.fk.parent_namespace == namespace.id
-            && child_tbl.name.eq_ignore_ascii_case(&fk_ref.fk.parent_table);
+            && child_tbl
+                .name
+                .eq_ignore_ascii_case(fk_ref.fk.parent_table.as_str());
         let is_deferred = resolver.fk_is_deferred(&fk_ref.fk);
 
         // Short-circuit if any NEW component is NULL
@@ -4534,7 +4546,7 @@ pub fn emit_fk_child_insert_checks(
         }
         let parent_tbl = resolver
             .with_schema(database_id, |s| {
-                s.get_btree_table(fk_ref.fk.parent_namespace, &fk_ref.fk.parent_table)
+                s.get_btree_table(fk_ref.fk.parent_namespace, fk_ref.fk.parent_table.as_str())
             })
             .expect("parent btree");
         if fk_ref.parent_uses_rowid {

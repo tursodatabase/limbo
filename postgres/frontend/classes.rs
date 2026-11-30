@@ -595,7 +595,7 @@ impl RelationSchemas {
                     .filter(move |index| !is_stored_catalog_table(ns, &index.table_name))
                     .map(move |index| {
                         (
-                            (ns, index.name.as_str().to_string()),
+                            (ns, index.name.to_ascii_lowercase()),
                             (index.table_name.clone(), index.columns.len()),
                         )
                     })
@@ -3252,7 +3252,15 @@ fn emit_read_oid_watermark(program: &mut ProgramBuilder, seq_cursor_id: usize) -
     let name_reg = program.emit_string8_new_reg(CLASSES_TABLE_NAME.to_string());
     let watermark_reg = program.alloc_register();
     let rowid_reg = program.alloc_register();
-    emit_sqlite_sequence_row_read(program, seq_cursor_id, name_reg, watermark_reg, rowid_reg);
+    // The name of the classes table is in lowercase, so it has one spelling.
+    emit_sqlite_sequence_row_read(
+        program,
+        seq_cursor_id,
+        name_reg,
+        None,
+        watermark_reg,
+        rowid_reg,
+    );
     watermark_reg
 }
 

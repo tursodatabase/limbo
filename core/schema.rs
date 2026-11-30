@@ -1778,7 +1778,9 @@ impl Schema {
                     }
                     relations.push((
                         *namespace,
-                        index.name.as_str().to_string(),
+                        // The name that code looks the index up by, as for
+                        // the other relations.
+                        index.name.to_ascii_lowercase(),
                         RelationKind::Index,
                     ));
                 }
@@ -1930,6 +1932,15 @@ impl Schema {
 
     pub fn is_broken_view(&self, namespace: NamespaceId, name: &str) -> bool {
         self.namespace(namespace).broken_views.contains(name)
+    }
+
+    /// The name of a B-tree table as the CREATE TABLE statement wrote it,
+    /// with the prefix of its namespace. `row_name` is the normalized form
+    /// of that name. None when the schema has no such table.
+    pub fn written_table_row_name(&self, row_name: &str) -> Option<String> {
+        let (namespace, name) = self.demangle_name(row_name);
+        let table = self.get_btree_table(namespace, name)?;
+        Some(mangle_name(namespace, table.name.as_str()))
     }
 
     pub fn remove_broken_view(&mut self, namespace: NamespaceId, name: &str) -> bool {
@@ -2701,7 +2712,7 @@ impl Schema {
         !objects
             .indexes
             .iter()
-            .any(|idx| idx.1.iter().any(|i| i.name.as_str() == name))
+            .any(|idx| idx.1.iter().any(|i| i.name.eq_ignore_ascii_case(name)))
     }
 
     pub fn add_materialized_view(
@@ -3394,7 +3405,7 @@ impl Schema {
             .indexes
             .get(&name)?
             .iter()
-            .find(|index| index.name.as_str() == index_name)
+            .find(|index| index.name.eq_ignore_ascii_case(index_name))
     }
 
     pub fn remove_indices_for_table(&mut self, namespace: NamespaceId, table_name: &str) {
@@ -4651,9 +4662,13 @@ impl Schema {
                         Stmt::CreateMaterializedView { .. } => {
                             // The view is built in a later pass, when the
                             // root pages of its hidden state tables are known.
-                            // Its key is the row's name, namespace and all.
-                            view_info
-                                .insert(name.to_string(), (namespace, sql.to_string(), root_page));
+                            // Its key is the row's name, namespace and all,
+                            // normalized as the keys of its state tables are:
+                            // the row keeps the case that CREATE gave the name.
+                            view_info.insert(
+                                normalize_ident(name),
+                                (namespace, sql.to_string(), root_page),
+                            );
                         }
                         Stmt::CreateView {
                             view_name: _,
@@ -4662,8 +4677,10 @@ impl Schema {
                             ..
                         } => {
                             if !self.namespace_names_loaded {
+                                // Normalized like the key of a materialized
+                                // view, so the dependencies of views match.
                                 view_info.insert(
-                                    name.to_string(),
+                                    normalize_ident(name),
                                     (namespace, sql.to_string(), root_page),
                                 );
                             } else {
@@ -4685,7 +4702,9 @@ impl Schema {
 
                 let sql = maybe_sql.expect("sql should be present for trigger");
                 let (namespace, trigger_name) = self.demangle_name(name);
-                let trigger_name = trigger_name.to_string();
+                // The schema row keeps the case that CREATE TRIGGER gave the
+                // name. The schema looks up triggers by normalized name.
+                let trigger_name = normalize_ident(trigger_name);
                 if !namespace.is_root() {
                     self.add_namespace_of_object(namespace);
                 }
@@ -4811,7 +4830,7 @@ impl Schema {
         for fk in &child.foreign_keys {
             if let Some(updated_cols) = updated_cols {
                 let is_self_ref = fk.parent_namespace == namespace
-                    && child.name.eq_ignore_ascii_case(&fk.parent_table);
+                    && child.name.eq_ignore_ascii_case(fk.parent_table.as_str());
                 if !is_self_ref && !fk.child_key_assigned(&child, updated_cols) {
                     continue;
                 }
@@ -4821,7 +4840,7 @@ impl Schema {
                 .ok_or_else(|| {
                     fk_mismatch_err(
                         &child.name.to_ascii_lowercase(),
-                        &normalize_ident(&fk.parent_table),
+                        &normalize_ident(fk.parent_table.as_str()),
                     )
                 })?;
             out.push_within_capacity(resolved)
@@ -4839,7 +4858,7 @@ impl Schema {
         fk: &Arc<ForeignKey>,
         child: &Arc<BTreeTable>,
     ) -> crate::Result<Option<(ResolvedFkRef, Arc<BTreeTable>)>> {
-        let parent_name = normalize_ident(&fk.parent_table);
+        let parent_name = normalize_ident(fk.parent_table.as_str());
         let Some(parent_tbl) = self.get_btree_table(fk.parent_namespace, &parent_name) else {
             if self.get_table(fk.parent_namespace, &parent_name).is_some()
                 || self.get_view(fk.parent_namespace, &parent_name).is_some()
@@ -4875,7 +4894,7 @@ impl Schema {
         let mut out = Vec::try_with_capacity_ext(foreign_keys.len())?;
         for (fkid, fk) in foreign_keys.into_iter().enumerate() {
             let Some((resolved, parent_tbl)) = self.resolve_child_fk(namespace, fk, child)? else {
-                let parent_name = normalize_ident(&fk.parent_table);
+                let parent_name = normalize_ident(fk.parent_table.as_str());
                 let mut child_pos = Vec::try_with_capacity_ext(fk.child_columns.len())?;
                 for column_name in fk.child_columns.iter() {
                     let (pos, _) = child.get_column(column_name).ok_or_else(|| {
@@ -4885,7 +4904,7 @@ impl Schema {
                 }
                 out.try_push(FkCheckItem {
                     fkid,
-                    parent_table: fk.parent_table.clone(),
+                    parent_table: fk.parent_table.as_str().to_string(),
                     child_pos: child_pos.into_boxed_slice(),
                     parent: FkCheckParent::Missing,
                 })?;
@@ -4897,7 +4916,7 @@ impl Schema {
             };
             out.try_push(FkCheckItem {
                 fkid,
-                parent_table: fk.parent_table.clone(),
+                parent_table: fk.parent_table.as_str().to_string(),
                 child_pos: resolved.child_pos,
                 parent,
             })?;
@@ -5060,9 +5079,10 @@ impl Schema {
                 let Some(bt) = t.btree() else {
                     return false;
                 };
-                bt.foreign_keys
-                    .iter()
-                    .any(|fk| fk.parent_namespace == namespace && fk.parent_table == table_name)
+                bt.foreign_keys.iter().any(|fk| {
+                    fk.parent_namespace == namespace
+                        && fk.parent_table.eq_ignore_ascii_case(table_name)
+                })
             })
         })
     }
@@ -6571,7 +6591,7 @@ impl BTreeTable {
                 sql.push_str(&quote_ident(col));
             }
             sql.push_str(") REFERENCES ");
-            sql.push_str(&quote_ident(&fk.parent_table));
+            sql.push_str(&quote_ident(fk.parent_table.as_str()));
             if !fk.parent_columns.is_empty() {
                 sql.push('(');
                 for (i, col) in fk.parent_columns.iter().enumerate() {
@@ -7629,9 +7649,15 @@ pub fn create_table(
                         .try_collect()?;
                     // derive parent columns: explicit or default to parent PK
                     let mangled_parent_table = normalize_ident(clause.tbl_name.as_str());
-                    let (parent_namespace, parent_table) =
+                    let (parent_namespace, _) =
                         demangle_name(supports_namespaces, &mangled_parent_table);
-                    let parent_table = parent_table.to_string();
+                    // The foreign key keeps the name of the parent table as
+                    // the REFERENCES clause wrote it, as in SQLite.
+                    let parent_table = Ident::new(
+                        demangle_name(supports_namespaces, clause.tbl_name.as_str())
+                            .1
+                            .to_string(),
+                    );
                     let parent_columns: Box<[String]> = clause
                         .columns
                         .iter()
@@ -8155,8 +8181,9 @@ pub struct ForeignKey {
     pub constraint_name: Option<String>,
     /// Columns in this table (child side). Never empty (validated at parse time).
     pub child_columns: Box<[String]>,
-    /// Referenced (parent) table
-    pub parent_table: String,
+    /// The referenced (parent) table, as the REFERENCES clause wrote its
+    /// name.
+    pub parent_table: Ident,
     /// The namespace of the parent table, within the child's database.
     pub parent_namespace: NamespaceId,
     /// Parent-side referenced columns. Empty means "use parent's PRIMARY KEY".
@@ -8202,8 +8229,7 @@ impl ForeignKey {
             );
         }
         let mangled_parent_table = normalize_ident(clause.tbl_name.as_str());
-        let (parent_namespace, parent_table) =
-            demangle_name(supports_namespaces, &mangled_parent_table);
+        let (parent_namespace, _) = demangle_name(supports_namespaces, &mangled_parent_table);
         let find_action = |on_delete: bool| {
             clause
                 .args
@@ -8217,7 +8243,13 @@ impl ForeignKey {
         };
         Ok(ForeignKey {
             constraint_name: constraint.name.as_ref().map(|n| n.as_str().to_owned()),
-            parent_table: parent_table.to_string(),
+            // The foreign key keeps the name of the parent table as the
+            // REFERENCES clause wrote it, as in SQLite.
+            parent_table: Ident::new(
+                demangle_name(supports_namespaces, clause.tbl_name.as_str())
+                    .1
+                    .to_string(),
+            ),
             parent_namespace,
             parent_columns: clause
                 .columns
@@ -8250,7 +8282,7 @@ impl ForeignKey {
         {
             return Err(crate::LimboError::ForeignKeyConstraint(format!(
                 "foreign key mismatch referencing \"{}\"",
-                self.parent_table
+                self.parent_table.as_str()
             )));
         }
         Ok(())
@@ -9084,9 +9116,9 @@ pub fn sqlite_schema_table() -> Result<BTreeTable> {
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct Index {
-    /// The name of the index. It is not yet the name as written in each
-    /// case: the code that makes an index from a statement puts the name in
-    /// lowercase.
+    /// The name of the index, as the CREATE INDEX statement wrote it. An
+    /// automatic index has the name that SQLite gives it, which has the
+    /// table name as the CREATE TABLE statement wrote it.
     pub name: Ident,
     pub table_name: String,
     pub root_page: i64,
@@ -9218,6 +9250,19 @@ impl IndexColumn {
     }
 }
 
+/// The name that SQLite gives automatic index `name` of `table`: the name
+/// with the table name as the CREATE TABLE statement wrote it. A row of
+/// sqlite_schema that an older Turso version wrote has the name with the
+/// table name in lowercase.
+fn written_automatic_index_name(name: &str, table: &BTreeTable) -> String {
+    crate::util::renamed_automatic_index_name(
+        name,
+        &table.name.to_ascii_lowercase(),
+        table.name.as_str(),
+    )
+    .unwrap_or_else(|| name.to_string())
+}
+
 impl Index {
     pub fn from_sql(
         dialect: &dyn crate::dialect::Dialect,
@@ -9254,13 +9299,13 @@ impl Index {
                     };
                     let configuration = IndexMethodConfiguration {
                         table_name: table.name.to_ascii_lowercase(),
-                        index_name: index_name.clone(),
+                        index_name,
                         columns: index_columns.try_clone()?,
                         parameters,
                     };
                     let descriptor = module.attach(dialect, &configuration)?;
                     Ok(Index {
-                        name: Ident::new(index_name),
+                        name: Ident::new(idx_name.name.as_str().to_string()),
                         table_name: normalize_ident(tbl_name.as_str()),
                         root_page,
                         columns: index_columns,
@@ -9274,7 +9319,7 @@ impl Index {
                     })
                 } else {
                     Ok(Index {
-                        name: Ident::new(index_name),
+                        name: Ident::new(idx_name.name.as_str().to_string()),
                         table_name: normalize_ident(tbl_name.as_str()),
                         root_page,
                         columns: index_columns,
@@ -9351,7 +9396,7 @@ impl Index {
         assert!(primary_keys.len() == column_count);
 
         Ok(Index {
-            name: Ident::new(normalize_ident(index_name.as_str())),
+            name: Ident::new(written_automatic_index_name(index_name.as_str(), table)),
             table_name: table.name.to_ascii_lowercase(),
             root_page,
             columns: primary_keys,
@@ -9405,7 +9450,7 @@ impl Index {
         }
 
         Ok(Index {
-            name: Ident::new(normalize_ident(index_name.as_str())),
+            name: Ident::new(written_automatic_index_name(index_name.as_str(), table)),
             table_name: table.name.to_ascii_lowercase(),
             root_page,
             columns: unique_cols,

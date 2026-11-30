@@ -1191,7 +1191,10 @@ pub fn emit_fk_child_update_counters(
                     // Parent key is rowid: probe parent table by rowid
                     let parent_tbl = resolver
                         .with_schema(database_id, |s| {
-                            s.get_btree_table(fk_ref.fk.parent_namespace, &fk_ref.fk.parent_table)
+                            s.get_btree_table(
+                                fk_ref.fk.parent_namespace,
+                                fk_ref.fk.parent_table.as_str(),
+                            )
                         })
                         .expect("parent btree");
                     let pcur = open_read_table(program, &parent_tbl, database_id);
@@ -1232,7 +1235,10 @@ pub fn emit_fk_child_update_counters(
                     // Parent key is a unique index: use index probe
                     let parent_tbl = resolver
                         .with_schema(database_id, |s| {
-                            s.get_btree_table(fk_ref.fk.parent_namespace, &fk_ref.fk.parent_table)
+                            s.get_btree_table(
+                                fk_ref.fk.parent_namespace,
+                                fk_ref.fk.parent_table.as_str(),
+                            )
                         })
                         .expect("parent btree");
                     let idx = fk_ref
@@ -1275,7 +1281,7 @@ pub fn emit_fk_child_update_counters(
             && fk_ref
                 .child_table
                 .name
-                .eq_ignore_ascii_case(&fk_ref.fk.parent_table);
+                .eq_ignore_ascii_case(fk_ref.fk.parent_table.as_str());
         for cname in &fk_ref.fk.child_columns {
             let (i, col) = child_tbl.get_column(cname).unwrap();
             let src = if col.is_rowid_alias() {
@@ -1332,7 +1338,7 @@ pub fn emit_fk_child_update_counters(
         if fk_ref.parent_uses_rowid {
             let parent_tbl = resolver
                 .with_schema(database_id, |s| {
-                    s.get_btree_table(fk_ref.fk.parent_namespace, &fk_ref.fk.parent_table)
+                    s.get_btree_table(fk_ref.fk.parent_namespace, fk_ref.fk.parent_table.as_str())
                 })
                 .expect("parent btree");
             let pcur = open_read_table(program, &parent_tbl, database_id);
@@ -1407,7 +1413,7 @@ pub fn emit_fk_child_update_counters(
         } else {
             let parent_tbl = resolver
                 .with_schema(database_id, |s| {
-                    s.get_btree_table(fk_ref.fk.parent_namespace, &fk_ref.fk.parent_table)
+                    s.get_btree_table(fk_ref.fk.parent_namespace, fk_ref.fk.parent_table.as_str())
                 })
                 .expect("parent btree");
             let idx = fk_ref
@@ -1500,7 +1506,7 @@ pub(crate) fn fk_constraint_info(
         name,
         columns,
         regs,
-        fk.parent_table.clone(),
+        fk.parent_table.as_str().to_string(),
     );
     emit_constraint_values_decode(program, resolver, child_table, &mut info)?;
     Ok(info)

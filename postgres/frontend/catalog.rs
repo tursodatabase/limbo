@@ -3113,7 +3113,7 @@ impl SnapshotRows for PgConstraintTable {
                     .join(" ");
 
                 let confrelid = tbl_oid_map
-                    .get(&(fk.parent_namespace, fk.parent_table.clone()))
+                    .get(&(fk.parent_namespace, fk.parent_table.to_ascii_lowercase()))
                     .copied()
                     .unwrap_or(0);
 
@@ -3122,7 +3122,7 @@ impl SnapshotRows for PgConstraintTable {
                     .iter()
                     .map(|name| {
                         schema
-                            .get_btree_table(fk.parent_namespace, &fk.parent_table)
+                            .get_btree_table(fk.parent_namespace, fk.parent_table.as_str())
                             .and_then(|parent_bt| {
                                 parent_bt
                                     .get_column(name)
@@ -4951,7 +4951,9 @@ impl VirtualTableCursor for PgGetTableDefCursor {
             .run_with_row_callback_nonblock(|row| {
                 if let (Value::Text(name), Value::Text(sql)) = (row.get_value(0), row.get_value(1))
                 {
-                    sql_map.insert(name.as_str().to_string(), sql.as_str().to_string());
+                    // The row keeps the case that CREATE TABLE gave the
+                    // name. The lookup uses the normalized name.
+                    sql_map.insert(name.as_str().to_ascii_lowercase(), sql.as_str().to_string());
                 }
                 Ok(())
             })?
@@ -5069,7 +5071,7 @@ pub(crate) fn pg_get_constraintdef(conn: &Connection, target_oid: i64) -> Option
         // FK constraints
         for fk in &btree.foreign_keys {
             if constraint_oid == target_oid {
-                let parent = schema.get_btree_table(fk.parent_namespace, &fk.parent_table);
+                let parent = schema.get_btree_table(fk.parent_namespace, fk.parent_table.as_str());
                 let child_cols = constraint_column_list(
                     Some(btree),
                     fk.child_columns.iter().map(String::as_str),
@@ -5090,8 +5092,12 @@ pub(crate) fn pg_get_constraintdef(conn: &Connection, target_oid: i64) -> Option
                         fk.parent_columns.iter().map(String::as_str),
                     )
                 };
-                let parent_name =
-                    relation_name(conn, &schema, fk.parent_namespace, &fk.parent_table);
+                let parent_name = relation_name(
+                    conn,
+                    &schema,
+                    fk.parent_namespace,
+                    &fk.parent_table.to_ascii_lowercase(),
+                );
                 let mut def =
                     format!("FOREIGN KEY ({child_cols}) REFERENCES {parent_name}({parent_cols})");
                 let on_update = ref_act_to_char(&fk.on_update);
