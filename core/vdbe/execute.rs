@@ -819,17 +819,20 @@ pub fn op_compare(
         return Err(LimboError::InternalError("Compare registers overlap".to_string()).into());
     }
 
-    // One integer against another needs no collation and no NULL order:
-    // the case of every GROUP BY on an integer key.
+    // One integer against another needs no text collation and no NULL order:
+    // the case of every GROUP BY on an integer key. The order of a type
+    // applies to integers too, so it takes the slow path.
     if key_info.len() == 1 {
-        if let Some((a, b)) = integer_operands(state, start_reg_a, start_reg_b) {
-            let cmp = a.cmp(&b);
-            state.last_compare = Some(match key_info[0].sort_order {
-                crate::ast::SortOrder::Asc => cmp,
-                crate::ast::SortOrder::Desc => cmp.reverse(),
-            });
-            state.pc += 1;
-            return Ok(InsnFunctionStepResult::Step);
+        if matches!(key_info[0].collation, CollationSeq::Text(_)) {
+            if let Some((a, b)) = integer_operands(state, start_reg_a, start_reg_b) {
+                let cmp = a.cmp(&b);
+                state.last_compare = Some(match key_info[0].sort_order {
+                    crate::ast::SortOrder::Asc => cmp,
+                    crate::ast::SortOrder::Desc => cmp.reverse(),
+                });
+                state.pc += 1;
+                return Ok(InsnFunctionStepResult::Step);
+            }
         }
         // Two texts under BINARY compare byte by byte, and NULL order does
         // not apply to them: the case of every GROUP BY on a text key.
@@ -1052,9 +1055,38 @@ macro_rules! comparison_opcode {
                     return Ok(InsnFunctionStepResult::Step);
                 }
             }
+            // Two numbers, such as a REAL column and an integer constant,
+            // compare by their numeric order. Only TEXT affinity converts a
+            // number, and a type's order can place numbers differently.
+            // Otherwise op_comparison_slow converts nothing and gives this
+            // order too. The test is here and not in op_comparison_slow,
+            // because that function saves and restores on each call the
+            // registers that its other paths need.
+            if let (Register::Value(Value::Numeric(l)), Register::Value(Value::Numeric(r))) =
+                (&state.registers[*lhs], &state.registers[*rhs])
+            {
+                if flags.get_affinity() != Affinity::Text
+                    && matches!(collation, CollationSeq::Text(_))
+                {
+                    state.pc = if comparison_matches_order($op, numeric_order(l, r)) {
+                        target_pc
+                    } else {
+                        state.pc + 1
+                    };
+                    return Ok(InsnFunctionStepResult::Step);
+                }
+            }
             op_comparison_slow(state, *lhs, *rhs, target_pc, *flags, *collation, $op)
         }
     };
+}
+
+/// The order of two numbers, for the comparison opcodes. Not inlined, so that
+/// the comparison of an integer with a REAL does not add its code to each
+/// comparison opcode of the dispatch loop.
+#[inline(never)]
+fn numeric_order(lhs: &Numeric, rhs: &Numeric) -> std::cmp::Ordering {
+    lhs.cmp(rhs)
 }
 
 comparison_opcode!(op_eq, Eq, ComparisonOp::Eq, |l: i64, r: i64| l == r);
@@ -1079,9 +1111,25 @@ fn texts_compare_as_bytes(
             && apply_numeric_affinity(rhs.as_value_ref(), false).is_none())
 }
 
-/// The comparison opcodes for every operand pair that is not two integers or
-/// two texts compared by their bytes: NULLs, affinity conversions, text
-/// collations and array comparison.
+/// Whether the affinity of a comparison leaves two texts as they are. Only a
+/// numeric affinity converts a text, and only a text that looks like a number.
+/// This is the test of [texts_compare_as_bytes] without its collation test.
+/// The comparison opcodes inline [texts_compare_as_bytes], and this function
+/// is separate so that their code does not change.
+#[inline]
+fn texts_keep_their_values(
+    lhs: &Value,
+    rhs: &Value,
+    flags: crate::vdbe::insn::CmpInsFlags,
+) -> bool {
+    !flags.get_affinity().is_numeric()
+        || (apply_numeric_affinity(lhs.as_value_ref(), false).is_none()
+            && apply_numeric_affinity(rhs.as_value_ref(), false).is_none())
+}
+
+/// The comparison opcodes for every operand pair that is not two integers, two
+/// texts compared by their bytes or two numbers compared by their numeric
+/// order: NULLs, affinity conversions, text collations and array comparison.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn op_comparison_slow(
@@ -1111,14 +1159,15 @@ fn op_comparison_slow(
         };
     }
 
-    // Two numbers, such as a REAL column and an integer constant, compare by
-    // their numeric order. Only TEXT affinity converts a number, and a type's
-    // order can place numbers differently. Otherwise the general comparison
-    // below converts nothing and gives this order too.
-    if let (Value::Numeric(l), Value::Numeric(r)) = (lhs_value, rhs_value) {
-        if affinity != Affinity::Text && matches!(collation, CollationSeq::Text(_)) {
-            take_jump_if!(comparison_matches_order(op, l.cmp(r)));
-        }
+    // Two texts that the affinity leaves as they are, for example with a
+    // NOCASE collation, compare with the collation. The general comparison
+    // at the end gives the same order, after conversions that change nothing.
+    if matches!((lhs_value, rhs_value), (Value::Text(_), Value::Text(_)))
+        && texts_keep_their_values(lhs_value, rhs_value, flags)
+    {
+        let order =
+            collation.compare_operands(lhs_value.as_value_ref(), rhs_value.as_value_ref())?;
+        take_jump_if!(comparison_matches_order(op, order));
     }
 
     match (lhs_value, rhs_value) {
@@ -7340,9 +7389,9 @@ pub fn op_idx_ge(
     }
 
     let pc = {
-        let (cursor, index_info) = get_cursor!(state, *cursor_id).as_index_cursor_mut();
+        let (idx_payload, index_info) = get_cursor!(state, *cursor_id).index_record_payload();
 
-        let pc = if let Some(idx_payload) = return_if_io!(state, cursor.record_payload()) {
+        let pc = if let Some(idx_payload) = return_if_io!(state, idx_payload) {
             let tie_breaker = get_tie_breaker_from_idx_comp_op(insn);
             let ord = compare_record(
                 idx_payload,
@@ -7406,9 +7455,9 @@ pub fn op_idx_le(
     }
 
     let pc = {
-        let (cursor, index_info) = get_cursor!(state, *cursor_id).as_index_cursor_mut();
+        let (idx_payload, index_info) = get_cursor!(state, *cursor_id).index_record_payload();
 
-        let pc = if let Some(idx_payload) = return_if_io!(state, cursor.record_payload()) {
+        let pc = if let Some(idx_payload) = return_if_io!(state, idx_payload) {
             let tie_breaker = get_tie_breaker_from_idx_comp_op(insn);
             let ord = compare_record(
                 idx_payload,
@@ -7455,9 +7504,9 @@ pub fn op_idx_gt(
     }
 
     let pc = {
-        let (cursor, index_info) = get_cursor!(state, *cursor_id).as_index_cursor_mut();
+        let (idx_payload, index_info) = get_cursor!(state, *cursor_id).index_record_payload();
 
-        let pc = if let Some(idx_payload) = return_if_io!(state, cursor.record_payload()) {
+        let pc = if let Some(idx_payload) = return_if_io!(state, idx_payload) {
             let tie_breaker = get_tie_breaker_from_idx_comp_op(insn);
             let ord = compare_record(
                 idx_payload,
@@ -7504,9 +7553,9 @@ pub fn op_idx_lt(
     }
 
     let pc = {
-        let (cursor, index_info) = get_cursor!(state, *cursor_id).as_index_cursor_mut();
+        let (idx_payload, index_info) = get_cursor!(state, *cursor_id).index_record_payload();
 
-        let pc = if let Some(idx_payload) = return_if_io!(state, cursor.record_payload()) {
+        let pc = if let Some(idx_payload) = return_if_io!(state, idx_payload) {
             let tie_breaker = get_tie_breaker_from_idx_comp_op(insn);
             let ord = compare_record(
                 idx_payload,
@@ -7699,15 +7748,13 @@ fn init_agg_payload(func: &AggFunc, payload: &mut crate::alloc::Vec<Value>) -> R
             payload.push(Value::from_i64(0));
         }
         AggFunc::Mode => {
-            payload.try_reserve_exact(2)?;
-            // [0] = collation bits, [1] = count, [2..] = buffered values.
-            payload.push(Value::from_i64(0));
+            payload.try_reserve_exact(1)?;
+            // [0] = count, [1..] = buffered values.
             payload.push(Value::from_i64(0));
         }
         AggFunc::PercentileCont | AggFunc::PercentileDisc => {
-            payload.try_reserve_exact(3)?;
-            // [0] = collation bits, [1] = count, [2] = fraction, [3..] = buffered values.
-            payload.push(Value::from_i64(0));
+            payload.try_reserve_exact(2)?;
+            // [0] = count, [1] = fraction, [2..] = buffered values.
             payload.push(Value::from_i64(0));
             payload.push(Value::Null);
         }
@@ -8102,24 +8149,21 @@ fn update_agg_payload(
             payload.try_push(arg.try_clone()?)?;
         }
         AggFunc::Mode => {
-            // Record the value's collation (constant per group) for finalize-time sorting, then
-            // buffer the value. Ordered-set aggregates ignore NULL inputs.
-            payload[0] = Value::from_i64(collation.to_bits() as i64);
+            // Ordered-set aggregates ignore NULL inputs.
             if !matches!(arg, Value::Null) {
-                let count = payload[1].as_int().unwrap_or(0) as usize;
-                payload[1] = Value::from_i64((count + 1) as i64);
+                let count = payload[0].as_int().unwrap_or(0) as usize;
+                payload[0] = Value::from_i64((count + 1) as i64);
                 payload.try_push(arg.try_clone()?)?;
             }
         }
         AggFunc::PercentileCont | AggFunc::PercentileDisc => {
-            payload[0] = Value::from_i64(collation.to_bits() as i64);
             // The fraction is a per-group constant; record it on every step.
             if let Some(fraction) = maybe_arg2 {
-                payload[2].try_clone_from(fraction)?;
+                payload[1].try_clone_from(fraction)?;
             }
             if !matches!(arg, Value::Null) {
-                let count = payload[1].as_int().unwrap_or(0) as usize;
-                payload[1] = Value::from_i64((count + 1) as i64);
+                let count = payload[0].as_int().unwrap_or(0) as usize;
+                payload[0] = Value::from_i64((count + 1) as i64);
                 payload.try_push(arg.try_clone()?)?;
             }
         }
@@ -8470,7 +8514,12 @@ pub(crate) fn agg_payload_width(func: &AggFunc) -> Option<usize> {
 /// that is the first payload value, as for MIN, MAX, group_concat and
 /// string_agg, moves out of the payload instead of being copied. A copy of a
 /// group_concat result copies each byte of the concatenation.
-fn finalize_agg_payload(func: &AggFunc, payload: &mut [Value], take_first: bool) -> Result<Value> {
+fn finalize_agg_payload(
+    func: &AggFunc,
+    payload: &mut [Value],
+    take_first: bool,
+    collation: Option<CollationSeq>,
+) -> Result<Value> {
     let val = match func {
         AggFunc::Count | AggFunc::Count0 => payload[0].clone(),
         AggFunc::Avg => {
@@ -8570,36 +8619,41 @@ fn finalize_agg_payload(func: &AggFunc, payload: &mut [Value], take_first: bool)
             }
         }
         AggFunc::Mode => {
-            // payload: [0]=collation bits, [1]=count, [2..]=buffered values.
-            let collation = CollationSeq::from_bits(payload[0].as_int().unwrap_or(0) as u16)?;
-            let count = payload[1].as_int().unwrap_or(0) as usize;
-            if count == 0 || 2 + count > payload.len() {
+            // payload: [0]=count, [1..]=buffered values.
+            let count = payload[0].as_int().unwrap_or(0) as usize;
+            if count == 0 || 1 + count > payload.len() {
                 Value::Null
             } else {
-                ordered_set_mode(&payload[2..2 + count], collation)
+                ordered_set_mode(
+                    &payload[1..1 + count],
+                    ordered_set_collation(func, collation)?,
+                )
             }
         }
         AggFunc::PercentileCont | AggFunc::PercentileDisc => {
-            // payload: [0]=collation bits, [1]=count, [2]=fraction, [3..]=buffered values.
+            // payload: [0]=count, [1]=fraction, [2..]=buffered values.
             // The fraction was range-checked in translate (pre-loop), so it is
             // here either NULL (→ NULL output, matching PG) or a valid number.
-            if matches!(payload[2], Value::Null) {
+            if matches!(payload[1], Value::Null) {
                 return Ok(Value::Null);
             }
-            let collation = CollationSeq::from_bits(payload[0].as_int().unwrap_or(0) as u16)?;
-            let count = payload[1].as_int().unwrap_or(0) as usize;
-            let fraction = payload[2].as_float();
+            let count = payload[0].as_int().unwrap_or(0) as usize;
+            let fraction = payload[1].as_float();
             if count == 0 {
                 Value::Null
-            } else if 3 + count > payload.len() {
+            } else if 2 + count > payload.len() {
                 return Err(LimboError::InternalError(format!(
                     "percentile: count ({count}) exceeds payload length ({})",
                     payload.len()
                 )));
             } else {
-                let values = &payload[3..3 + count];
+                let values = &payload[2..2 + count];
                 if matches!(func, AggFunc::PercentileDisc) {
-                    ordered_set_percentile_disc(values, fraction, collation)
+                    ordered_set_percentile_disc(
+                        values,
+                        fraction,
+                        ordered_set_collation(func, collation)?,
+                    )
                 } else {
                     ordered_set_percentile_cont(values, fraction)
                 }
@@ -8659,6 +8713,12 @@ fn first_payload_value(payload: &mut [Value], take: bool) -> Value {
 /// Most frequent value of an ordered set (`mode() WITHIN GROUP (ORDER BY x)`).
 /// Ties are broken by the smallest value, matching PostgreSQL (the first value the
 /// ascending ordering would return).
+fn ordered_set_collation(func: &AggFunc, collation: Option<CollationSeq>) -> Result<CollationSeq> {
+    collation.ok_or_else(|| {
+        LimboError::InternalError(format!("{func}() was finalized without a collation"))
+    })
+}
+
 fn ordered_set_mode(values: &[Value], collation: CollationSeq) -> Value {
     // NULLs were already dropped at step time.
     let mut sorted: Vec<Value> = values.to_vec();
@@ -10103,13 +10163,18 @@ pub fn op_agg_final(
     _connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
-    let (acc_reg, dest_reg, func) = match insn {
-        Insn::AggFinal { register, func } => (*register, *register, func),
+    let (acc_reg, dest_reg, func, collation) = match insn {
+        Insn::AggFinal {
+            register,
+            func,
+            collation,
+        } => (*register, *register, func, *collation),
         Insn::AggValue {
             acc_reg,
             dest_reg,
             func,
-        } => (*acc_reg, *dest_reg, func),
+            collation,
+        } => (*acc_reg, *dest_reg, func, *collation),
         _ => unreachable!("unexpected Insn {:?}", insn),
     };
 
@@ -10145,7 +10210,7 @@ pub fn op_agg_final(
                     }
                     // A result that replaces the accumulator can take the
                     // first payload value: the payload is not used again.
-                    _ => finalize_agg_payload(func, payload, acc_reg == dest_reg)?,
+                    _ => finalize_agg_payload(func, payload, acc_reg == dest_reg, collation)?,
                 },
             };
             value.check_length_limit()?;
@@ -17238,8 +17303,12 @@ pub fn op_cast(
 }
 
 /// Regenerate trigger SQL from its in-memory fields to keep trigger.sql
-/// in sync after table/column renames.
-fn regenerate_trigger_sql(trigger: &crate::schema::Trigger) -> String {
+/// in sync after table/column renames. `table_qualifier` is the `db.` of the
+/// trigger's `ON db.t` as its SQL wrote it, which the new SQL has to keep.
+fn regenerate_trigger_sql(
+    trigger: &crate::schema::Trigger,
+    table_qualifier: Option<Name>,
+) -> String {
     use crate::translate::trigger::create_trigger_to_sql;
 
     let trigger_name = QualifiedName {
@@ -17248,7 +17317,7 @@ fn regenerate_trigger_sql(trigger: &crate::schema::Trigger) -> String {
         alias: None,
     };
     let tbl_name = QualifiedName {
-        namespace: None,
+        namespace: table_qualifier,
         name: Name::from_string(&trigger.table_name),
         alias: None,
     };
@@ -17277,18 +17346,21 @@ fn sql_might_reference_identifier(sql: &str, ident: &str) -> bool {
 }
 
 fn rewrite_trigger_for_table_rename(
+    conn: &Connection,
     trigger: &mut crate::schema::Trigger,
     normalized_from: &str,
     normalized_to: &str,
 ) {
     let old_sql = trigger.sql.clone();
+    // Keep `ON aux.t` qualified and `ON t` unqualified, as written.
+    let table_qualifier = trigger.written_table_qualifier(conn.dialect().as_ref());
     for cmd in &mut trigger.commands {
         rewrite_trigger_cmd_table_refs(cmd, normalized_from, normalized_to);
     }
     if let Some(ref mut when) = trigger.when_clause {
         rewrite_check_expr_table_refs(when, normalized_from, normalized_to);
     }
-    let new_sql = regenerate_trigger_sql(trigger);
+    let new_sql = regenerate_trigger_sql(trigger, table_qualifier);
     if new_sql != old_sql {
         trigger.sql = new_sql;
     }
@@ -17412,7 +17484,7 @@ pub fn op_rename_table(
             for trigger_arc in &mut triggers {
                 let trigger = Arc::make_mut(trigger_arc);
                 normalized_to.clone_into(&mut trigger.table_name);
-                rewrite_trigger_for_table_rename(trigger, &normalized_from, &normalized_to);
+                rewrite_trigger_for_table_rename(&conn, trigger, &normalized_from, &normalized_to);
             }
             schema.insert_triggers(*namespace, normalized_to.to_owned(), triggers);
         }
@@ -17467,7 +17539,7 @@ pub fn op_rename_table(
                 continue;
             }
             let trigger = Arc::make_mut(trigger_arc);
-            rewrite_trigger_for_table_rename(trigger, &normalized_from, &normalized_to);
+            rewrite_trigger_for_table_rename(&conn, trigger, &normalized_from, &normalized_to);
         }
 
         let qualifiers = table_qualifiers(schema, *namespace);
@@ -17524,7 +17596,12 @@ pub fn op_rename_table(
                     if targets_renamed_database {
                         let trigger = Arc::make_mut(&mut trigger_arc);
                         normalized_to.clone_into(&mut trigger.table_name);
-                        rewrite_trigger_for_table_rename(trigger, &normalized_from, &normalized_to);
+                        rewrite_trigger_for_table_rename(
+                            &conn,
+                            trigger,
+                            &normalized_from,
+                            &normalized_to,
+                        );
                         triggers_to_rename.push_back(trigger_arc);
                     } else {
                         triggers_to_keep.push_back(trigger_arc);
@@ -17549,7 +17626,7 @@ pub fn op_rename_table(
                     continue;
                 }
                 let trigger = Arc::make_mut(trigger_arc);
-                rewrite_trigger_for_table_rename(trigger, &normalized_from, &normalized_to);
+                rewrite_trigger_for_table_rename(&conn, trigger, &normalized_from, &normalized_to);
             }
             Ok(())
         })??;
@@ -21154,7 +21231,7 @@ mod tests {
     #[test]
     fn test_finalize_count() {
         let mut payload = vec![Value::from_i64(42)];
-        let result = finalize_agg_payload(&AggFunc::Count, &mut payload, false).unwrap();
+        let result = finalize_agg_payload(&AggFunc::Count, &mut payload, false, None).unwrap();
         assert_eq!(result, Value::from_i64(42));
     }
 
@@ -21168,7 +21245,7 @@ mod tests {
             Value::from_i64(0),
             Value::from_i64(0),
         ];
-        let result = finalize_agg_payload(&AggFunc::Avg, &mut payload, false).unwrap();
+        let result = finalize_agg_payload(&AggFunc::Avg, &mut payload, false, None).unwrap();
         assert_eq!(result, Value::from_f64(10.0));
     }
 
@@ -21182,7 +21259,7 @@ mod tests {
             Value::from_i64(0),
             Value::from_i64(0),
         ];
-        let result = finalize_agg_payload(&AggFunc::Avg, &mut payload, false).unwrap();
+        let result = finalize_agg_payload(&AggFunc::Avg, &mut payload, false, None).unwrap();
         assert_eq!(result, Value::Null);
     }
 
@@ -21215,7 +21292,7 @@ mod tests {
         )
         .unwrap();
 
-        let result = finalize_agg_payload(&AggFunc::Avg, &mut payload, false).unwrap();
+        let result = finalize_agg_payload(&AggFunc::Avg, &mut payload, false, None).unwrap();
         assert_eq!(result, Value::from_f64(0.5));
     }
 
@@ -21233,7 +21310,7 @@ mod tests {
             payload.push(Value::from_i64(i));
         }
 
-        let result = finalize_agg_payload(&AggFunc::ArrayAgg, &mut payload, false).unwrap();
+        let result = finalize_agg_payload(&AggFunc::ArrayAgg, &mut payload, false, None).unwrap();
         let blob = match &result {
             Value::Blob(b) => b,
             _ => panic!("Expected Blob, got {result:?}"),
@@ -21252,7 +21329,7 @@ mod tests {
         let mut payload = crate::alloc::vec![];
         init_agg_payload(&AggFunc::ArrayAgg, &mut payload).unwrap();
         // No values accumulated — count stays 0.
-        let result = finalize_agg_payload(&AggFunc::ArrayAgg, &mut payload, false).unwrap();
+        let result = finalize_agg_payload(&AggFunc::ArrayAgg, &mut payload, false, None).unwrap();
         assert_eq!(result, Value::Null);
     }
 
@@ -21261,7 +21338,7 @@ mod tests {
         // If payload[0] count is larger than the actual payload length,
         // finalize should return an error rather than panicking.
         let mut payload = vec![Value::from_i64(999)]; // claims 999 elements but has none
-        let result = finalize_agg_payload(&AggFunc::ArrayAgg, &mut payload, false);
+        let result = finalize_agg_payload(&AggFunc::ArrayAgg, &mut payload, false, None);
         assert!(
             result.is_err(),
             "Should error on count exceeding payload length"

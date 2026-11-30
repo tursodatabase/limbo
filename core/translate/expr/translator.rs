@@ -32,9 +32,6 @@ pub enum NoConstantOptReason {
     /// Each value reuses the same register, so hoisting would collapse
     /// all values into the last one.
     InListEphemeral,
-    /// The SELECT has a constant-false WHERE clause, so result expressions
-    /// must stay after the jump that skips producing rows.
-    FilteredResultRow,
 }
 
 /// Controls how binary expressions are emitted.
@@ -121,16 +118,34 @@ pub fn translate_expr(
     target_register: usize,
     resolver: &Resolver,
 ) -> Result<usize> {
-    let constant_span = if expr.is_constant(resolver) {
-        if !program.constant_span_is_open() {
-            Some(program.constant_span_start())
+    let mut constant_span = None;
+    let mut run_once = None;
+    if expr.is_constant(resolver) {
+        if program.constant_span_is_open() {
+            // The parent expression is already hoisted together with this one.
+        } else if resolver
+            .catalog
+            .dialect
+            .evaluates_failing_constants_when_reached()
+            && expression_can_fail_on_input(expr, &TypeEnv::new(referenced_tables, resolver))
+        {
+            // Like SQLite's sqlite3ExprCodeRunJustOnce(): a constant that can raise an
+            // error must not run before the code that uses it is reached, e.g.
+            // `SELECT abs(-9223372036854775808) FROM t` returns no rows when t is empty.
+            // Evaluate it in place, only the first time it is reached.
+            if !program.constants_in_place() {
+                let skip = program.allocate_label();
+                program.emit_insn(Insn::Once {
+                    target_pc_when_reentered: skip,
+                });
+                run_once = Some((skip, program.constants_in_place_start()));
+            }
         } else {
-            None
+            constant_span = Some(program.constant_span_start());
         }
     } else {
         program.constant_span_end_all();
-        None
-    };
+    }
 
     if let Some(cached) = resolver.resolve_cached_expr_reg(expr) {
         copy_cached_expr_reg(
@@ -153,6 +168,10 @@ pub fn translate_expr(
 
     if let Some(span) = constant_span {
         program.constant_span_end(span);
+    }
+    if let Some((skip, span_idx)) = run_once {
+        program.constant_spans_invalidate_after(span_idx);
+        program.preassign_label_to_next_insn(skip);
     }
 
     Ok(target_register)
@@ -2106,27 +2125,20 @@ fn translate_function_call_expr(
                         );
                     }
 
-                    if let ast::Expr::Literal(ast::Literal::Numeric(ref value)) = args[1].as_ref() {
-                        if let Ok(probability) = value.parse::<f64>() {
-                            if !(0.0..=1.0).contains(&probability) {
-                                crate::bail_parse_error!(
-                                            "second argument to likelihood() must be a constant between 0.0 and 1.0",
-                                        );
-                            }
-                            if !value.contains('.') {
-                                crate::bail_parse_error!(
-                                            "second argument to likelihood() must be a floating point number with decimal point",
-                                        );
-                            }
-                        } else {
-                            crate::bail_parse_error!(
-                                "second argument to likelihood() must be a floating point constant",
-                            );
-                        }
-                    } else {
+                    // SQLite accepts only a floating point literal here, not an integer
+                    // (exprProbability in resolve.c).
+                    let is_probability = match unwrap_parens(&args[1])? {
+                        ast::Expr::Literal(ast::Literal::Numeric(value)) => matches!(
+                            parse_numeric_literal(value),
+                            Ok(Value::Numeric(Numeric::Float(probability)))
+                                if (0.0..=1.0).contains(&f64::from(probability))
+                        ),
+                        _ => false,
+                    };
+                    if !is_probability {
                         crate::bail_parse_error!(
-                                    "second argument to likelihood() must be a constant between 0.0 and 1.0",
-                                );
+                            "second argument to likelihood() must be a constant between 0.0 and 1.0",
+                        );
                     }
                     translate_expr(
                         program,
