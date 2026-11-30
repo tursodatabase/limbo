@@ -1867,12 +1867,19 @@ fn origin_columns(
                 let is_rowid = primary_key
                     && declared_type_is_integer(declared_type)
                     && reads_rowid(sqlite_conn, database, table, origin)?;
+                let declared_type = declared_type
+                    .and_then(|declared_type| declared_type.to_str().ok())
+                    .unwrap_or("")
+                    .to_ascii_uppercase();
                 Some(OriginColumn {
                     table: table.to_str().ok()?.to_ascii_lowercase(),
-                    declared_type: declared_type
-                        .and_then(|declared_type| declared_type.to_str().ok())
-                        .unwrap_or("")
-                        .to_ascii_uppercase(),
+                    kinds: if is_rowid {
+                        ValueKinds::INTEGER
+                    } else if is_strict(sqlite_conn, database, table)? {
+                        strict_declared_type_kinds(&declared_type)
+                    } else {
+                        declared_type_kinds(&declared_type)
+                    },
                     collation: if is_rowid {
                         ExprCollation::Undefined
                     } else {
@@ -1883,11 +1890,27 @@ fn origin_columns(
                     },
                     unique: !origin.is_empty()
                         && primary_key
-                        && (not_null || declared_type_is_integer(declared_type)),
+                        && (not_null || declared_type == "INTEGER"),
                 })
             })
             .collect(),
     )
+}
+
+/// Whether the table `table` in the schema `database` is a STRICT table;
+/// `None` when SQLite does not list it.
+fn is_strict(
+    sqlite_conn: &rusqlite::Connection,
+    database: &std::ffi::CStr,
+    table: &std::ffi::CStr,
+) -> Option<bool> {
+    sqlite_conn
+        .query_row(
+            "SELECT strict FROM pragma_table_list WHERE schema = ?1 AND name = ?2",
+            [database.to_str().ok()?, table.to_str().ok()?],
+            |row| row.get(0),
+        )
+        .ok()
 }
 
 /// Whether the column `column` of the table `table` in the schema `database`
@@ -1928,8 +1951,8 @@ fn reads_rowid(
 struct OriginColumn {
     /// Table name, in lowercase.
     table: String,
-    /// Declared type, in uppercase; empty when the column has none.
-    declared_type: String,
+    /// The kinds of value that the column holds.
+    kinds: ValueKinds,
     /// The collation of a reference to the column: the column's, or none
     /// for the rowid and an INTEGER PRIMARY KEY.
     collation: ExprCollation,
@@ -1943,7 +1966,7 @@ impl OriginColumn {
     fn comparison(&self) -> Comparison {
         Comparison {
             collation: self.collation,
-            kinds: Some(declared_type_kinds(&self.declared_type)),
+            kinds: Some(self.kinds),
         }
     }
 }
@@ -2047,16 +2070,22 @@ fn affinity(declared_type: &str) -> Affinity {
 }
 
 /// The kinds of value that a column with the declared type `declared_type`
-/// (in uppercase) holds. INTEGER and NUMERIC affinity store a real that
-/// equals an integer as that integer and keep other reals; REAL affinity
-/// stores an integer as a real; TEXT affinity stores numbers as text; BLOB
-/// affinity keeps each value as it is. Text that a column of numeric
-/// affinity keeps because it does not look like a number is left out, and
-/// so is the real -9223372036854775808.0, which INTEGER and NUMERIC
-/// affinity keep a real although it equals an integer.
+/// (in uppercase) of a table that is not STRICT holds. INTEGER and NUMERIC
+/// affinity store a real that equals an integer as that integer and keep
+/// other reals; REAL affinity stores an integer as a real; TEXT affinity
+/// stores numbers as text; BLOB affinity keeps each value as it is. The
+/// three numeric affinities keep text that does not look like a number,
+/// which arithmetic turns into an integer or a real. The real
+/// -9223372036854775808.0, which INTEGER and NUMERIC affinity keep a real
+/// although it equals an integer, is left out.
 fn declared_type_kinds(declared_type: &str) -> ValueKinds {
     match affinity(declared_type) {
-        Affinity::Integer | Affinity::Numeric => ValueKinds::INTEGER.union(ValueKinds::FRACTION),
+        Affinity::Integer | Affinity::Numeric => ValueKinds::INTEGER
+            .union(ValueKinds::FRACTION)
+            .union(ValueKinds::TEXT),
+        Affinity::Real => ValueKinds::REAL
+            .union(ValueKinds::FRACTION)
+            .union(ValueKinds::TEXT),
         Affinity::Text => ValueKinds::TEXT,
         Affinity::Blob => ValueKinds {
             integer: true,
@@ -2064,7 +2093,24 @@ fn declared_type_kinds(declared_type: &str) -> ValueKinds {
             fraction: true,
             text: true,
         },
-        Affinity::Real => ValueKinds::REAL.union(ValueKinds::FRACTION),
+    }
+}
+
+/// The kinds of value that a column with the declared type `declared_type`
+/// (in uppercase) of a STRICT table holds: values of that type alone, which
+/// is one of INT, INTEGER, REAL, TEXT, BLOB and ANY. A REAL column stores
+/// an integer as a real. An ANY column keeps each value as it is.
+fn strict_declared_type_kinds(declared_type: &str) -> ValueKinds {
+    match declared_type {
+        "INT" | "INTEGER" => ValueKinds::INTEGER,
+        "REAL" => ValueKinds::REAL.union(ValueKinds::FRACTION),
+        "TEXT" | "BLOB" => ValueKinds::TEXT,
+        _ => ValueKinds {
+            integer: true,
+            real: true,
+            fraction: true,
+            text: true,
+        },
     }
 }
 
@@ -3362,12 +3408,7 @@ mod tests {
         for (turso, sqlite) in [(&["a"][..], &["a", "A"][..]), (&["a", "a"], &["a", "A"])] {
             assert!(
                 DifferentialOracle
-                    .check_with_chosen_values(
-                        &stmt,
-                        &text_rows(turso),
-                        &text_rows(sqlite),
-                        &chosen
-                    )
+                    .check_with_chosen_values(&stmt, &text_rows(turso), &text_rows(sqlite), &chosen)
                     .is_fail(),
                 "{turso:?} passed against {sqlite:?}"
             );
@@ -3400,7 +3441,8 @@ mod tests {
             ),
             ("SELECT DISTINCT -x FROM t", vec![chosen(Binary, true)]),
             ("SELECT DISTINCT x + 0 FROM t", vec![chosen(Binary, true)]),
-            ("SELECT DISTINCT -r FROM t", vec![chosen(Binary, false)]),
+            // A REAL column can hold text, which `-` turns into an integer.
+            ("SELECT DISTINCT -r FROM t", vec![chosen(Binary, true)]),
             (
                 "SELECT DISTINCT n || 'z' FROM t",
                 vec![chosen(Binary, false)],
@@ -3523,17 +3565,19 @@ mod tests {
         sqlite_conn
             .execute_batch(
                 "CREATE TABLE t (id INTEGER PRIMARY KEY, x, i INTEGER, r REAL, \
-                 plain TEXT, n TEXT COLLATE NOCASE, rt TEXT COLLATE RTRIM);",
+                 plain TEXT, n TEXT COLLATE NOCASE, rt TEXT COLLATE RTRIM);\
+                 CREATE TABLE s (id INTEGER PRIMARY KEY, i INTEGER, r REAL) STRICT;",
             )
             .unwrap();
         for (sql, integer_matches_real) in [
-            // typeof gives one kind for every row.
-            ("SELECT DISTINCT -r FROM t", false),
+            // typeof gives one kind for every row. A column of a STRICT
+            // table holds no text that arithmetic could turn into a number.
+            ("SELECT DISTINCT -r FROM s", false),
             ("SELECT DISTINCT length(plain) FROM t", false),
-            ("SELECT DISTINCT r + 0 FROM t", false),
+            ("SELECT DISTINCT r + 0 FROM s", false),
             ("SELECT DISTINCT CAST(x AS REAL) FROM t", false),
-            ("SELECT DISTINCT abs(i) FROM t", false),
-            ("SELECT DISTINCT i + 0 FROM t", false),
+            ("SELECT DISTINCT abs(i) FROM s", false),
+            ("SELECT DISTINCT i + 0 FROM s", false),
             ("SELECT DISTINCT CAST(plain AS NUMERIC) FROM t", false),
             ("SELECT DISTINCT round(i) FROM t", false),
             ("SELECT DISTINCT i, r FROM t", false),
@@ -3577,7 +3621,7 @@ mod tests {
         };
         for (sql, turso, sqlite) in [
             (
-                "SELECT DISTINCT -r FROM t",
+                "SELECT DISTINCT -r FROM s",
                 QueryValue::Integer(-2),
                 QueryValue::Real(-2.0),
             ),
@@ -3596,6 +3640,76 @@ mod tests {
                 "{sql}"
             );
         }
+    }
+
+    /// A column of numeric affinity in a table that is not STRICT keeps text
+    /// that does not look like a number, and arithmetic turns such text into
+    /// the integer or the real it starts with: 'x' into 0, '2.0x' into 2.0.
+    /// So arithmetic on a REAL column can give the integer 2 in one row and
+    /// on an INTEGER column the real 2.0, and DISTINCT may keep either. A
+    /// STRICT table holds only values of the column's type, except in an ANY
+    /// column, which keeps each value as it is.
+    #[test]
+    fn arithmetic_on_a_numeric_column_may_give_an_integer_or_a_real() {
+        let (_, sqlite_conn) = engine_pair("oracle-numeric-column-text.db");
+        sqlite_conn
+            .execute_batch(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, e INT, f REAL, n NUMERIC);\
+                 INSERT INTO t VALUES (1, 2, 'x', '2.0x'), (2, 1, 1.0, 2);\
+                 CREATE TABLE s (id INTEGER PRIMARY KEY, e INT, f REAL, a ANY) STRICT;",
+            )
+            .unwrap();
+        for (sql, integer_matches_real) in [
+            ("SELECT DISTINCT e + f FROM t", true),
+            ("SELECT DISTINCT f * 1 FROM t", true),
+            ("SELECT DISTINCT f + 0 FROM t", true),
+            ("SELECT DISTINCT -f FROM t", true),
+            ("SELECT DISTINCT f + f FROM t", true),
+            ("SELECT DISTINCT f - e FROM t", true),
+            ("SELECT DISTINCT e * f FROM t", true),
+            ("SELECT DISTINCT e + 0 FROM t", true),
+            ("SELECT DISTINCT n + 0 FROM t", true),
+            ("SELECT DISTINCT abs(e) FROM t", true),
+            // A column of numeric affinity does not keep text that equals
+            // a number.
+            ("SELECT DISTINCT f FROM t", false),
+            ("SELECT DISTINCT e FROM t", false),
+            // The rowid is always an integer.
+            ("SELECT DISTINCT id + 0 FROM t", false),
+            ("SELECT DISTINCT e + f FROM s", false),
+            ("SELECT DISTINCT -f FROM s", false),
+            ("SELECT DISTINCT e + 0 FROM s", false),
+            ("SELECT DISTINCT a FROM s", true),
+        ] {
+            assert_eq!(
+                chosen_value_columns(&sqlite_conn, sql),
+                [chosen(ChosenValueCollation::Binary, integer_matches_real)],
+                "{sql}"
+            );
+        }
+
+        let rows = |value: QueryValue| {
+            QueryResult::Rows(ResultSet::new(1, vec![Row(vec![value])]).unwrap())
+        };
+        let sql = "SELECT DISTINCT e + f FROM t";
+        assert_eq!(
+            DifferentialOracle::execute_sqlite(&sqlite_conn, sql),
+            rows(QueryValue::Integer(2))
+        );
+        assert_eq!(
+            DifferentialOracle::execute_sqlite(&sqlite_conn, &format!("{sql} ORDER BY id DESC")),
+            rows(QueryValue::Real(2.0))
+        );
+        assert!(
+            DifferentialOracle
+                .check_with_chosen_values(
+                    &select_stmt(sql),
+                    &rows(QueryValue::Real(2.0)),
+                    &rows(QueryValue::Integer(2)),
+                    &chosen_value_columns(&sqlite_conn, sql),
+                )
+                .is_pass()
+        );
     }
 
     /// In a REAL column both engines must return the real 2.0. Only a column
