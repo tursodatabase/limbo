@@ -1407,15 +1407,22 @@ fn definition_column_comparison(
     }
 }
 
-/// Whether the FROM item `table` is a table: not a CTE of `with`, a view, a
-/// subquery or a table function.
+/// Whether the FROM item `table` is a table, or a parenthesized join of
+/// tables: not a CTE of `with`, a view, a subquery or a table function.
 fn is_plain_table(
     sqlite_conn: &rusqlite::Connection,
     with: Option<&With>,
     table: &SelectTable,
 ) -> bool {
-    let SelectTable::Table(qualified, ..) = table else {
-        return false;
+    let qualified = match table {
+        SelectTable::Table(qualified, ..) => qualified,
+        // A parenthesized join reads tables when each of its items does.
+        SelectTable::Sub(from, _) => {
+            return std::iter::once(from.select.as_ref())
+                .chain(from.joins.iter().map(|join| join.table.as_ref()))
+                .all(|table| is_plain_table(sqlite_conn, with, table));
+        }
+        _ => return false,
     };
     let name = qualified.name.as_str();
     let is_cte = with.is_some_and(|with| {
@@ -3422,6 +3429,11 @@ mod tests {
             ("SELECT DISTINCT iif(id > 1, i, r) FROM t", true),
             ("SELECT DISTINCT max(i, r) FROM t", true),
             ("SELECT DISTINCT x FROM t", true),
+            // A parenthesized join of tables reads the table columns.
+            (
+                "SELECT t.x FROM (t JOIN t AS k ON t.id = k.id) AS j GROUP BY t.x",
+                true,
+            ),
             ("SELECT DISTINCT -x FROM t", true),
             ("SELECT DISTINCT abs(x) FROM t", true),
             // Text converts to the integer 2 or the real 2.0.
