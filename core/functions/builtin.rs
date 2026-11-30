@@ -16,7 +16,7 @@ use crate::json;
 use crate::namespace::{mangle_name, NamespaceId};
 use crate::numeric::decimal::{
     bigdecimal_to_blob, blob_to_bigdecimal, check_numeric_limits, format_numeric,
-    numeric_from_value, validate_precision_scale, MAX_FRACTION_DIGITS,
+    numeric_from_value, validate_precision_scale, Decimal, MAX_FRACTION_DIGITS,
 };
 use crate::numeric::Numeric;
 use crate::stats::StatAccum;
@@ -1327,10 +1327,7 @@ pub(crate) fn exec_validate_ipaddr(value: &Value) -> crate::Result<Value> {
 pub(crate) fn exec_numeric_encode(value: &Value) -> crate::Result<Value> {
     Ok(match value {
         Value::Null => Value::Null,
-        other => {
-            let bd = numeric_from_value(other)?;
-            Value::from_blob(bigdecimal_to_blob(&bd))
-        }
+        other => Value::from_blob(Decimal::from_value(other)?.to_blob()),
     })
 }
 
@@ -1355,7 +1352,7 @@ pub(crate) fn exec_numeric_fit(
                 ));
             };
             let fitted = validate_precision_scale(&bd, *precision, *scale)?;
-            Value::from_blob(bigdecimal_to_blob(&fitted))
+            Value::from_blob(bigdecimal_to_blob(&fitted)?)
         }
         other => {
             return Err(LimboError::InternalError(format!(
@@ -1370,7 +1367,7 @@ pub(crate) fn exec_numeric_fit(
 pub(crate) fn exec_numeric_decode(value: &Value) -> crate::Result<Value> {
     Ok(match value {
         Value::Null => Value::Null,
-        Value::Blob(b) => Value::build_text(format_numeric(&blob_to_bigdecimal(b)?)),
+        Value::Blob(b) => Value::build_text(Decimal::from_blob(b)?.to_string()),
         other => {
             return Err(LimboError::Constraint(format!(
                 "numeric_decode: expected blob, got \"{other}\""

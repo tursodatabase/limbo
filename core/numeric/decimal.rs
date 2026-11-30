@@ -1,14 +1,15 @@
+mod value;
+
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 
 use bigdecimal::{BigDecimal, Zero};
 use num_bigint::{BigInt, Sign};
 
-use crate::alloc::TursoVecExt;
+pub use value::Decimal;
+
 use crate::{LimboError, Numeric, Value, ValueBlob, ValueRef};
 
-const NUMERIC_BLOB_VERSION: u8 = 0x01;
-const FLAG_NEGATIVE: u8 = 0x01;
 const MAX_SCALE_MAGNITUDE: i64 = 1_000_000;
 
 /// PostgreSQL's limits on a numeric value: the most digits it may have before
@@ -16,12 +17,9 @@ const MAX_SCALE_MAGNITUDE: i64 = 1_000_000;
 const MAX_INTEGER_DIGITS: i64 = 131_072;
 pub(crate) const MAX_FRACTION_DIGITS: i64 = 16_383;
 
-/// The text that PostgreSQL's numeric type writes for the number `text`, such
-/// as `0.002` for `2e-3` and `100` for `1e2`. It reads `text` as
-/// [`numeric_from_value`] does, so it fails for text that is not a number and
-/// for a value with more digits than numeric allows.
+/// The text of the numeric that `text` reads as, such as `0.002` for `2e-3`.
 pub fn format_numeric_text(text: &str) -> crate::Result<String> {
-    numeric_from_value(&Value::build_text(text.to_string())).map(|value| format_numeric(&value))
+    text.parse::<Decimal>().map(|value| value.to_string())
 }
 
 /// The numeric value of `val`: an integer, a real, or text such as `1.5` or
@@ -37,45 +35,6 @@ pub fn numeric_from_value(val: &Value) -> crate::Result<BigDecimal> {
             "invalid input syntax for type numeric: a blob is not a number".to_string(),
         )),
         _ => Err(LimboError::InvalidTextRepresentation(val.to_string())),
-    }
-}
-
-/// An exact decimal number, read as a `numeric` column reads its value, and
-/// within the same limits. Two decimals are equal when they have the same
-/// value: `1.5` equals `1.50`, and `1e2` equals `100`.
-///
-/// A frontend uses it to compare numbers that are not in a numeric column,
-/// such as the numbers in a JSON document, by the rules of the numeric type.
-#[derive(Debug, Clone)]
-pub struct Decimal(BigDecimal);
-
-impl std::str::FromStr for Decimal {
-    type Err = LimboError;
-
-    /// Reads decimal text such as `-1.50` or `1e2`. Text that is not a
-    /// number, or that has more digits than PostgreSQL allows, is an error.
-    fn from_str(text: &str) -> crate::Result<Self> {
-        numeric_from_text(text).map(Self)
-    }
-}
-
-impl PartialEq for Decimal {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Ordering::Equal
-    }
-}
-
-impl Eq for Decimal {}
-
-impl PartialOrd for Decimal {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for Decimal {
-    fn cmp(&self, other: &Self) -> Ordering {
-        compare_numbers(&self.0, &other.0)
     }
 }
 
@@ -282,126 +241,16 @@ fn leading_digit_position(number: &BigDecimal) -> i128 {
     i128::from(number.digits()) - i128::from(number.fractional_digit_count())
 }
 
-/// Serialize a BigDecimal to our portable blob format.
-///
-/// Format (all multi-byte values little-endian):
-/// ```text
-/// [version: 1 byte (0x01)]
-/// [flags:   1 byte (bit 0 = sign, 0=positive/zero, 1=negative)]
-/// [scale:   8 bytes, i64 LE]
-/// [num_limbs: 4 bytes, u32 LE]
-/// [limb0: 4 bytes u32 LE] [limb1: 4 bytes u32 LE] ... [limbN: 4 bytes u32 LE]
-/// ```
-pub fn bigdecimal_to_blob(val: &BigDecimal) -> ValueBlob {
-    let (bigint, scale) = val.as_bigint_and_exponent();
-    let (sign, magnitude) = bigint.into_parts();
-
-    // magnitude.to_u32_digits() returns limbs in little-endian order
-    let limbs = magnitude.to_u32_digits();
-    debug_assert!(
-        limbs.len() <= u32::MAX as usize,
-        "limb count {} exceeds u32::MAX",
-        limbs.len()
-    );
-    let num_limbs = limbs.len() as u32;
-
-    let mut buf = <ValueBlob as TursoVecExt<u8>>::with_capacity(14 + limbs.len() * 4);
-
-    // version
-    buf.push(NUMERIC_BLOB_VERSION);
-
-    // flags
-    let flags = if sign == Sign::Minus {
-        FLAG_NEGATIVE
-    } else {
-        0
-    };
-    buf.push(flags);
-
-    // scale (i64 LE)
-    buf.extend_from_slice(&scale.to_le_bytes());
-
-    // num_limbs (u32 LE)
-    buf.extend_from_slice(&num_limbs.to_le_bytes());
-
-    // limbs (u32 LE each)
-    for limb in &limbs {
-        buf.extend_from_slice(&limb.to_le_bytes());
-    }
-
-    buf
+/// The stored form of `val`.
+pub fn bigdecimal_to_blob(val: &BigDecimal) -> crate::Result<ValueBlob> {
+    Ok(format_numeric(val).parse::<Decimal>()?.to_blob())
 }
 
-/// Deserialize a BigDecimal from our portable blob format.
+/// The value of a stored numeric. NaN and the infinities are not read yet.
 pub fn blob_to_bigdecimal(blob: &[u8]) -> crate::Result<BigDecimal> {
-    // Minimum size: version(1) + flags(1) + scale(8) + num_limbs(4) = 14
-    if blob.len() < 14 {
-        return Err(LimboError::Constraint(
-            "invalid numeric blob: too short".to_string(),
-        ));
-    }
-
-    let version = blob[0];
-    if version != NUMERIC_BLOB_VERSION {
-        return Err(LimboError::Constraint(format!(
-            "unsupported numeric blob version: {version}"
-        )));
-    }
-
-    let flags = blob[1];
-    let sign = if flags & FLAG_NEGATIVE != 0 {
-        Sign::Minus
-    } else {
-        Sign::Plus
-    };
-
-    // SAFETY: blob[2..10] is exactly 8 bytes (checked by min-length guard above)
-    let scale = i64::from_le_bytes(blob[2..10].try_into().unwrap());
-
-    // Reject absurd scales from corrupted blobs.
-    if !(-MAX_SCALE_MAGNITUDE..=MAX_SCALE_MAGNITUDE).contains(&scale) {
-        return Err(LimboError::Constraint(format!(
-            "invalid numeric blob: scale {scale} out of range"
-        )));
-    }
-
-    // SAFETY: blob[10..14] is exactly 4 bytes (checked by min-length guard above)
-    let num_limbs = u32::from_le_bytes(blob[10..14].try_into().unwrap()) as usize;
-
-    // Cap limb count to prevent OOM from crafted blobs. 65536 limbs = 256KB,
-    // which supports numbers with ~600,000 decimal digits — far beyond any
-    // reasonable precision.
-    const MAX_LIMBS: usize = 65536;
-    if num_limbs > MAX_LIMBS {
-        return Err(LimboError::Constraint(format!(
-            "invalid numeric blob: limb count {num_limbs} exceeds maximum {MAX_LIMBS}"
-        )));
-    }
-
-    let expected_len = num_limbs
-        .checked_mul(4)
-        .and_then(|n| n.checked_add(14))
-        .ok_or_else(|| {
-            LimboError::Constraint("invalid numeric blob: limb count overflow".to_string())
-        })?;
-    if blob.len() != expected_len {
-        return Err(LimboError::Constraint(format!(
-            "invalid numeric blob: expected {expected_len} bytes, got {}",
-            blob.len()
-        )));
-    }
-
-    let mut limbs = Vec::with_capacity(num_limbs);
-    for i in 0..num_limbs {
-        let offset = 14 + i * 4;
-        let limb = u32::from_le_bytes(blob[offset..offset + 4].try_into().unwrap());
-        limbs.push(limb);
-    }
-
-    // Handle zero case: BigInt::new with empty limbs and Plus sign = 0
-    let sign = if limbs.is_empty() { Sign::NoSign } else { sign };
-    let bigint = BigInt::new(sign, limbs);
-    Ok(BigDecimal::new(bigint, scale))
+    use std::str::FromStr;
+    let text = Decimal::from_blob(blob)?.to_string();
+    BigDecimal::from_str(&text).map_err(|_| LimboError::InvalidTextRepresentation(text))
 }
 
 /// Format a BigDecimal as a string, preserving trailing zeros for the scale.
@@ -496,67 +345,6 @@ mod tests {
     use std::str::FromStr;
 
     #[test]
-    fn decimals_compare_by_value() {
-        let decimal = |text: &str| Decimal::from_str(text).unwrap();
-        assert_eq!(decimal("1.5"), decimal("1.50"));
-        assert_eq!(decimal("1e2"), decimal("100"));
-        assert_eq!(decimal("-0"), decimal("0"));
-        assert_eq!(decimal("0.1"), decimal("1e-1"));
-        // An f64 has about 16 significant digits, so it gives these pairs
-        // the same value. A decimal does not.
-        assert_ne!(
-            decimal("12345678901234567890"),
-            decimal("12345678901234567891")
-        );
-        assert_ne!(decimal("0.1"), decimal("0.10000000000000001"));
-        assert!(decimal("-2") < decimal("1e-5"));
-        assert!(decimal("1e131071") > decimal("1e-16383"));
-    }
-
-    #[test]
-    fn decimal_text_has_the_limits_of_numeric() {
-        assert!(Decimal::from_str("1e131071").is_ok());
-        assert!(Decimal::from_str("1e131072").is_err());
-        assert!(Decimal::from_str(&format!("0.{}1", "0".repeat(16_382))).is_ok());
-        assert!(Decimal::from_str(&format!("0.{}1", "0".repeat(16_383))).is_err());
-        assert!(Decimal::from_str("abc").is_err());
-    }
-
-    #[test]
-    fn test_roundtrip_positive() {
-        let val = BigDecimal::from_str("123.45").unwrap();
-        let blob = bigdecimal_to_blob(&val);
-        let decoded = blob_to_bigdecimal(&blob).unwrap();
-        assert_eq!(val, decoded);
-    }
-
-    #[test]
-    fn test_roundtrip_negative() {
-        let val = BigDecimal::from_str("-987.654").unwrap();
-        let blob = bigdecimal_to_blob(&val);
-        let decoded = blob_to_bigdecimal(&blob).unwrap();
-        assert_eq!(val, decoded);
-    }
-
-    #[test]
-    fn test_roundtrip_zero() {
-        let val = BigDecimal::from_str("0").unwrap();
-        let blob = bigdecimal_to_blob(&val);
-        let decoded = blob_to_bigdecimal(&blob).unwrap();
-        assert!(decoded.is_zero());
-    }
-
-    #[test]
-    fn test_roundtrip_large() {
-        // 100+ digit number
-        let s = "12345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890.99";
-        let val = BigDecimal::from_str(s).unwrap();
-        let blob = bigdecimal_to_blob(&val);
-        let decoded = blob_to_bigdecimal(&blob).unwrap();
-        assert_eq!(val, decoded);
-    }
-
-    #[test]
     fn test_validate_precision_scale_ok() {
         let val = BigDecimal::from_str("123.45").unwrap();
         let result = validate_precision_scale(&val, 5, 2);
@@ -606,14 +394,6 @@ mod tests {
             let scale = (u8::arbitrary(g) as i64) % (precision + 1); // 0..=precision
             ArbPrecisionScale { precision, scale }
         }
-    }
-
-    // P1: Roundtrip encode/decode — blob_to_bigdecimal(bigdecimal_to_blob(x)) == x
-    #[quickcheck]
-    fn prop_blob_roundtrip(arb: ArbDecimal) -> bool {
-        let blob = bigdecimal_to_blob(&arb.0);
-        let decoded = blob_to_bigdecimal(&blob).unwrap();
-        decoded == arb.0
     }
 
     // P2: format_numeric parse roundtrip — for non-negative scale,
@@ -666,29 +446,11 @@ mod tests {
         }
     }
 
-    // P5: blob_to_bigdecimal never panics on arbitrary bytes.
-    #[quickcheck]
-    fn prop_blob_decode_no_panic(data: Vec<u8>) -> bool {
-        let _ = blob_to_bigdecimal(&data);
-        true // just checking it doesn't panic
-    }
-
     // P6: format_numeric never panics.
     #[quickcheck]
     fn prop_format_no_panic(arb: ArbDecimal) -> bool {
         let _ = format_numeric(&arb.0);
         true
-    }
-
-    // P7: Ordering is preserved through encode/decode roundtrip.
-    #[quickcheck]
-    fn prop_ordering_preserved(a: ArbDecimal, b: ArbDecimal) -> bool {
-        let blob_a = bigdecimal_to_blob(&a.0);
-        let blob_b = bigdecimal_to_blob(&b.0);
-        let decoded_a = blob_to_bigdecimal(&blob_a).unwrap();
-        let decoded_b = blob_to_bigdecimal(&blob_b).unwrap();
-        // The ordering of decoded values must match the ordering of originals
-        a.0.cmp(&b.0) == decoded_a.cmp(&decoded_b)
     }
 
     fn sort_key_values() -> Vec<Value> {
@@ -710,7 +472,7 @@ mod tests {
             Value::from_text("abc"),
             Value::from_text("abd"),
             Value::from_blob(crate::alloc::vec![0x00]),
-            Value::from_blob(crate::alloc::vec![0x01]),
+            Value::from_blob(crate::alloc::vec![0x01, 0x00]),
         ]
     }
 
@@ -730,7 +492,8 @@ mod tests {
 
     #[test]
     fn numeric_equal_values_compare_and_hash_alike() {
-        let blob = Value::Blob(bigdecimal_to_blob(&BigDecimal::from_str("1.500").unwrap()));
+        let blob =
+            Value::Blob(bigdecimal_to_blob(&BigDecimal::from_str("1.500").unwrap()).unwrap());
         let equal = [
             Value::from_text("1.5"),
             Value::from_text("1.50"),

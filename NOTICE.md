@@ -127,6 +127,12 @@ postgres/catalog/src/generated.rs is generated from that file:
 * License: licenses/postgres-license.md (PostgreSQL License)
 * Homepage: https://www.postgresql.org/
 
+The numeric type in core/numeric/decimal.rs and core/numeric/decimal/ is a
+port to Rust of parts of src/backend/utils/adt/numeric.c of PostgreSQL:
+
+* License: licenses/postgres-license.md (PostgreSQL License)
+* Homepage: https://www.postgresql.org/
+
 The PostgreSQL frontend vendors the default bool, integer, float, and bytea
 text-formatting routines from pgwire 0.36.3 in
 postgres/frontend/copy/pgwire_text.rs, with local buffer and API adaptations:
