@@ -4996,6 +4996,12 @@ impl Connection {
             self.auto_commit.store(true, Ordering::SeqCst);
         }
         self.rollback_attached_wal_txns();
+        // The temp pager was rolled back with the attached pagers above, so
+        // its schema cookie is back at the committed value. The in-memory temp
+        // schema must go back to the committed snapshot too; otherwise it keeps
+        // DDL from this transaction and every later temp read reports a schema
+        // change.
+        self.rollback_temp_schema();
         self.index_methods_on_transaction_rolled_back();
         self.set_tx_state(TransactionState::None);
         self.set_tx_read_only(false);
@@ -5030,6 +5036,7 @@ impl Connection {
                 self.rollback_attached_mvcc_txs(clear_attached_schemas);
             }
             self.rollback_attached_wal_txns();
+            self.rollback_temp_schema();
             self.index_methods_on_transaction_rolled_back();
             self.set_tx_state(TransactionState::None);
             self.auto_commit.store(true, Ordering::SeqCst);
@@ -5037,7 +5044,6 @@ impl Connection {
             self.set_defer_foreign_keys(false);
         }
 
-        self.rollback_temp_schema();
         self.clear_tx_poison();
         self.set_cdc_transaction_id(-1);
         self.clear_named_savepoints();
