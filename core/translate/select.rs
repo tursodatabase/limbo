@@ -494,65 +494,34 @@ fn prepare_one_select_plan(
             distinctness,
             window_clause,
         } => {
-            let col_count = columns.len();
-            if col_count == 0 {
-                crate::bail_parse_error!("SELECT without columns is not allowed");
-            }
-
-            let mut where_predicates = vec![];
-            let mut vtab_predicates = vec![];
-
-            let mut table_references = TableReferences::new(vec![], outer_query_refs.to_vec());
-
-            if from.is_none() {
-                for column in &columns {
-                    if matches!(column, ResultColumn::Star) {
-                        crate::bail_parse_error!("no tables specified");
-                    }
-                }
-            }
-
-            // Parse the FROM clause into a vec of TableReferences. Fold all the join conditions expressions into the WHERE clause.
-            let table_refs_outside_from = if with.is_some() {
-                collect_table_refs_outside_from(
-                    &columns,
-                    where_clause.as_deref(),
-                    group_by.as_ref(),
-                    &window_clause,
-                    &order_by,
-                    limit.as_ref(),
-                )
-            } else {
-                Vec::new()
-            };
-            parse_from(
-                from,
-                resolver,
-                program,
-                with,
-                &table_refs_outside_from,
-                &mut where_predicates,
-                &mut vtab_predicates,
-                &mut table_references,
-                connection,
-            )?;
-
-            finish_select_plan(
+            let mut head = prepare_select_head(
                 columns,
                 where_clause,
                 group_by,
                 distinctness,
                 window_clause,
-                where_predicates,
-                vtab_predicates,
-                table_references,
                 limit,
                 order_by,
                 query_destination,
+                from.is_none(),
+                with.is_some(),
+                outer_query_refs,
+            )?;
+
+            // Parse the FROM clause into a vec of TableReferences. Fold all the join conditions expressions into the WHERE clause.
+            parse_from(
+                from,
                 resolver,
                 program,
+                with,
+                &head.table_refs_outside_from,
+                &mut head.where_predicates,
+                &mut head.vtab_predicates,
+                &mut head.table_references,
                 connection,
-            )
+            )?;
+
+            finish_select_plan(head, resolver, program, connection)
         }
         ast::OneSelect::Values(values) => prepare_values_plan(
             values,
@@ -569,6 +538,84 @@ fn prepare_one_select_plan(
     }
 }
 
+/// The values of a SELECT core that are alive while its FROM clause is planned.
+struct SelectHead {
+    columns: Vec<ResultColumn>,
+    where_clause: Option<Box<ast::Expr>>,
+    group_by: Option<ast::GroupBy>,
+    distinctness: Option<ast::SelectDistinctness>,
+    window_clause: Vec<ast::WindowDef>,
+    where_predicates: Vec<WhereTerm>,
+    vtab_predicates: Vec<ast::Expr>,
+    table_references: TableReferences,
+    table_refs_outside_from: Vec<String>,
+    limit: Option<ast::Limit>,
+    order_by: Vec<ast::SortedColumn>,
+    query_destination: QueryDestination,
+}
+
+/// Checks the columns of a SELECT core and makes the [SelectHead] that its
+/// FROM clause is planned into.
+///
+/// [prepare_one_select_plan] is on the stack one time for each level of
+/// nested FROM subqueries. This function is not inlined, so that its values
+/// are not in that frame while the nested subqueries are planned. The head is
+/// in a [Box] for the same reason.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn prepare_select_head(
+    columns: Vec<ResultColumn>,
+    where_clause: Option<Box<ast::Expr>>,
+    group_by: Option<ast::GroupBy>,
+    distinctness: Option<ast::SelectDistinctness>,
+    window_clause: Vec<ast::WindowDef>,
+    limit: Option<ast::Limit>,
+    order_by: Vec<ast::SortedColumn>,
+    query_destination: QueryDestination,
+    no_from: bool,
+    has_with: bool,
+    outer_query_refs: &[OuterQueryReference],
+) -> Result<Box<SelectHead>> {
+    if columns.is_empty() {
+        crate::bail_parse_error!("SELECT without columns is not allowed");
+    }
+
+    if no_from {
+        for column in &columns {
+            if matches!(column, ResultColumn::Star) {
+                crate::bail_parse_error!("no tables specified");
+            }
+        }
+    }
+
+    let table_refs_outside_from = if has_with {
+        collect_table_refs_outside_from(
+            &columns,
+            where_clause.as_deref(),
+            group_by.as_ref(),
+            &window_clause,
+            &order_by,
+            limit.as_ref(),
+        )
+    } else {
+        Vec::new()
+    };
+    Ok(Box::new(SelectHead {
+        columns,
+        where_clause,
+        group_by,
+        distinctness,
+        window_clause,
+        where_predicates: vec![],
+        vtab_predicates: vec![],
+        table_references: TableReferences::new(vec![], outer_query_refs.to_vec()),
+        table_refs_outside_from,
+        limit,
+        order_by,
+        query_destination,
+    }))
+}
+
 /// Adds the row security filters of the tables in the FROM clause, plans the
 /// part of a SELECT core that comes after its FROM clause, and returns the
 /// plan of the SELECT core.
@@ -577,24 +624,27 @@ fn prepare_one_select_plan(
 /// nested FROM subqueries. This function is not inlined, so that its large
 /// values, for example the [SelectPlan], are on the stack only while it runs,
 /// and not while the nested subqueries are planned.
-#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn finish_select_plan(
-    columns: Vec<ResultColumn>,
-    where_clause: Option<Box<ast::Expr>>,
-    group_by: Option<ast::GroupBy>,
-    distinctness: Option<ast::SelectDistinctness>,
-    window_clause: Vec<ast::WindowDef>,
-    mut where_predicates: Vec<WhereTerm>,
-    mut vtab_predicates: Vec<ast::Expr>,
-    mut table_references: TableReferences,
-    limit: Option<ast::Limit>,
-    order_by: Vec<ast::SortedColumn>,
-    query_destination: QueryDestination,
+    head: Box<SelectHead>,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
     connection: &Arc<crate::Connection>,
 ) -> Result<Box<SelectPlan>> {
+    let SelectHead {
+        columns,
+        where_clause,
+        group_by,
+        distinctness,
+        window_clause,
+        mut where_predicates,
+        mut vtab_predicates,
+        mut table_references,
+        table_refs_outside_from: _,
+        limit,
+        order_by,
+        query_destination,
+    } = *head;
     row_security::filter_rows(
         &[Command::Select],
         &mut table_references,
