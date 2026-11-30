@@ -36,10 +36,22 @@ pub enum Outcome {
     Failed(String),
 }
 
+/// Runs the test. A test with `@skip` runs too: it must fail. When it passes, the outcome is a
+/// failure, so that nobody forgets to remove the `@skip` after a fix.
 pub fn run_test(test: &Test, options: &RunOptions) -> Outcome {
-    if let Some(reason) = &test.skip {
-        return Outcome::Skipped(reason.clone());
+    let outcome = run_test_body(test, options);
+    let Some(reason) = &test.skip else {
+        return outcome;
+    };
+    match outcome {
+        Outcome::Failed(_) | Outcome::Skipped(_) => Outcome::Skipped(reason.clone()),
+        Outcome::Passed(_) => {
+            Outcome::Failed(format!("the test passes now: remove `@skip \"{reason}\"`"))
+        }
     }
+}
+
+fn run_test_body(test: &Test, options: &RunOptions) -> Outcome {
     let interleaves = test
         .items
         .iter()

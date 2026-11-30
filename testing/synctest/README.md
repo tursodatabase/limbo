@@ -36,9 +36,9 @@ Options of `run`:
 
 ```
 # A comment.
-@skip-file "reason"          # optional: skip all tests in the file
+@skip-file "reason"          # optional: do not run the tests in the file
 
-@skip "reason"               # optional: skip the next test
+@skip "reason"               # optional: the next test must fail; it fails the run when it passes
 test push-then-pull {
     server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
     a init

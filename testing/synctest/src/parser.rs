@@ -348,10 +348,7 @@ fn parse_step(line: &str, line_no: usize, lines: &[&str], pos: &mut usize) -> Re
         }
         let can_run_as_task = match (&target, &command) {
             (Target::Server, _) => false,
-            (_, command) => !matches!(
-                command,
-                Command::Init | Command::Reopen | Command::Close
-            ),
+            (_, command) => !matches!(command, Command::Init | Command::Reopen | Command::Close),
         };
         if !can_run_as_task {
             bail!(
