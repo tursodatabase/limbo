@@ -876,10 +876,15 @@ pub fn generate_create_table<C: Capabilities>(
         };
 
         // Generated columns cannot have DEFAULT, NOT NULL, or UNIQUE.
+        // A generated column without a declared type is not generated: the
+        // bundled SQLite 3.50.2 stores an integral REAL that such a column
+        // copies from a REAL column as an INTEGER, while Turso and SQLite 3.54
+        // keep the REAL.
         let generated = if default.is_none()
             && !matches!(
                 data_type,
-                DataType::Blob
+                DataType::Any
+                    | DataType::Blob
                     | DataType::Null
                     | DataType::IntegerArray
                     | DataType::RealArray
