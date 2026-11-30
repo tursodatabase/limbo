@@ -1610,7 +1610,12 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
             watermark
         );
         let main_conn = connect_untracked(&self.main_tape)?;
-        let main_wal_salt = self.read_main_wal_salt(coro).await?;
+        let main_wal = self.io.try_open(&self.main_db_wal_path)?;
+        let main_wal_salt = if let Some(main_wal) = main_wal {
+            read_wal_salt(coro, &main_wal).await?
+        } else {
+            None
+        };
 
         tracing::info!(
             "checkpoint(path={:?}): main_wal_salt={:?}",
@@ -1783,7 +1788,10 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
             // The metadata pairs the watermark with the salt of the WAL it counts, so read
             // the salt under the same session as `max_frame`. Before the session begins, a
             // local write can add frames to a WAL file that a TRUNCATE checkpoint emptied.
-            main_wal_salt = self.read_main_wal_salt(coro).await?;
+            main_wal_salt = match self.io.try_open(&self.main_db_wal_path)? {
+                Some(main_wal) => read_wal_salt(coro, &main_wal).await?,
+                None => None,
+            };
             tracing::info!(
                 "checkpoint(path={:?}): main DB WAL state: {:?}, salt: {:?}",
                 self.main_db_path,
@@ -1873,15 +1881,6 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
         publish_schema_after_sync_checkpoint(&main_conn)?;
 
         Ok(())
-    }
-
-    /// Reads the salt from the header of the main WAL file. Returns `None` when the file
-    /// has no header.
-    async fn read_main_wal_salt<Ctx>(&self, coro: &Coro<Ctx>) -> Result<Option<Vec<u32>>> {
-        match self.io.try_open(&self.main_db_wal_path)? {
-            Some(main_wal) => read_wal_salt(coro, &main_wal).await,
-            None => Ok(None),
-        }
     }
 
     /// Converts the local database to MVCC journal mode when the remote
