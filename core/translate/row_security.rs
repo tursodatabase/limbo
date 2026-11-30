@@ -74,7 +74,7 @@ pub(crate) fn filter_rows(
         };
         let mut conditions = Vec::new();
         for command in commands {
-            match policy(resolver, table.namespace, &btree.declared_name, *command) {
+            match policy(resolver, table.namespace, btree.name.as_str(), *command) {
                 Policy::Allow => break,
                 Policy::Apply(policies) => {
                     conditions.extend(conditions_of(&policies, using_condition));
@@ -259,7 +259,7 @@ pub(crate) fn emit_row_checks<'a>(
                 });
                 program.emit_insn(Insn::RowSecurityViolation {
                     denial: Box::new(PermissionDenied::policy(
-                        Object::Table(btree.declared_name.clone()),
+                        Object::Table(btree.name.as_str().to_string()),
                         check.condition.policy.clone(),
                         check.using_condition,
                     )),
@@ -482,7 +482,7 @@ fn bind_policy_expr(
     program: &mut ProgramBuilder,
 ) -> Result<ast::Expr> {
     let mut policy_table = table.clone();
-    policy_table.identifier = normalize_ident(&btree.declared_name);
+    policy_table.identifier = btree.name.to_ascii_lowercase();
     policy_table.has_alias = false;
     policy_table.join_info = None;
     let mut table_references = TableReferences::new(vec![policy_table], Vec::new());
@@ -594,7 +594,7 @@ pub(crate) fn translate_set_row_security(
     translate_access_statement(
         &AccessStatement::SetRowSecurity {
             namespace: namespace.id,
-            name: &normalize_ident(&table.declared_name),
+            name: &table.name.to_ascii_lowercase(),
             enabled,
         },
         resolver,
@@ -644,7 +644,7 @@ pub(crate) fn translate_create_policy(
     translate_access_statement(
         &AccessStatement::CreatePolicy {
             namespace: namespace.id,
-            name: &normalize_ident(&table.declared_name),
+            name: &table.name.to_ascii_lowercase(),
             policy: &stored,
         },
         resolver,
@@ -679,7 +679,7 @@ pub(crate) fn translate_drop_policy(
     translate_access_statement(
         &AccessStatement::DropPolicy {
             namespace: namespace.id,
-            name: &normalize_ident(&table.declared_name),
+            name: &table.name.to_ascii_lowercase(),
             policy_name: policy_name.as_str(),
             if_exists,
         },
@@ -793,7 +793,7 @@ fn prepare_policy_expr(
     table: &BTreeTable,
     resolver: &Resolver,
 ) -> Result<()> {
-    let table_name = normalize_ident(&table.declared_name);
+    let table_name = table.name.to_ascii_lowercase();
     walk_expr_mut(expr, &mut |expr: &mut ast::Expr| {
         match expr {
             ast::Expr::Subquery(select) => {

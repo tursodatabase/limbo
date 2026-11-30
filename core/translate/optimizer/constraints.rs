@@ -400,10 +400,9 @@ fn estimate_selectivity(
     is_rowid: bool,
 ) -> f64 {
     // Get ANALYZE stats for this table if available
-    let table_stats = schema.analyze_stats.table_stats(
-        table_reference.namespace.id,
-        table_reference.table.get_name(),
-    );
+    let table_stats = schema
+        .analyze_stats
+        .table_stats(table_reference.namespace.id, table_reference.table.name());
     let row_count = table_stats.and_then(|s| s.row_count).unwrap_or(0);
 
     match op {
@@ -510,10 +509,9 @@ fn selectivity_index_for_column<'a>(
     available_indexes: &'a AvailableIndexes,
     column_pos: usize,
 ) -> Option<&'a Index> {
-    let table_stats = schema.analyze_stats.table_stats(
-        table_reference.namespace.id,
-        table_reference.table.get_name(),
-    );
+    let table_stats = schema
+        .analyze_stats
+        .table_stats(table_reference.namespace.id, table_reference.table.name());
     available_indexes
         .btree_indexes_for_column(table_reference.internal_id, column_pos)
         .find(|index| {
@@ -987,7 +985,7 @@ pub fn table_constraints_from_where_clause(
                         false,
                     );
                     tracing::debug!(
-                        table = table_reference.table.get_name(),
+                        table = table_reference.table.name(),
                         where_clause_pos = i,
                         operator = ?operator,
                         lhs_mask = ?table_mask_from_expr(rhs, table_references, subqueries)?,
@@ -1093,7 +1091,7 @@ pub fn table_constraints_from_where_clause(
                         false,
                     );
                     tracing::debug!(
-                        table = table_reference.table.get_name(),
+                        table = table_reference.table.name(),
                         where_clause_pos = i,
                         operator = ?operator,
                         lhs_mask = ?table_mask_from_expr(lhs, table_references, subqueries)?,
@@ -1136,10 +1134,9 @@ pub fn table_constraints_from_where_clause(
                     subqueries,
                 )?)?;
             }
-            let table_stats = schema.analyze_stats.table_stats(
-                table_reference.namespace.id,
-                table_reference.table.get_name(),
-            );
+            let table_stats = schema
+                .analyze_stats
+                .table_stats(table_reference.namespace.id, table_reference.table.name());
             let row_count = table_stats
                 .and_then(|s| s.row_count)
                 .unwrap_or(params.rows_per_table_fallback as u64)
@@ -1222,10 +1219,9 @@ pub fn table_constraints_from_where_clause(
                 .expect("subquery not found");
             // Only use as constraint if NOT correlated
             if !subquery.correlated {
-                let table_stats = schema.analyze_stats.table_stats(
-                    table_reference.namespace.id,
-                    table_reference.table.get_name(),
-                );
+                let table_stats = schema
+                    .analyze_stats
+                    .table_stats(table_reference.namespace.id, table_reference.table.name());
                 let row_count = table_stats
                     .and_then(|s| s.row_count)
                     .unwrap_or(params.rows_per_table_fallback as u64)
@@ -1864,7 +1860,7 @@ fn bind_partial_index_columns(expr: &mut ast::Expr, table_reference: &JoinedTabl
     let is_rowid_keyword = |name: &str| ROWID_STRS.iter().any(|s| s.eq_ignore_ascii_case(name));
     let qualifier_matches = |ns: &str| -> bool {
         ns.eq_ignore_ascii_case(&table_reference.identifier)
-            || ns.eq_ignore_ascii_case(table_reference.table.get_name())
+            || ns.eq_ignore_ascii_case(table_reference.table.name())
     };
     let make_column = |col_idx: usize| -> ast::Expr {
         let col = &table_reference.columns()[col_idx];

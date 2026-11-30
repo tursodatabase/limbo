@@ -1438,7 +1438,7 @@ mod tests {
         join_info: Option<JoinInfo>,
         internal_id: TableInternalId,
     ) -> JoinedTable {
-        let name = table.name.clone();
+        let name = table.name.to_ascii_lowercase();
         let table = Table::BTree(table);
         JoinedTable {
             op: Operation::default_scan_for(&table),

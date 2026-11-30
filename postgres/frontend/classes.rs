@@ -362,7 +362,7 @@ impl ClassCatalog {
                             .index_columns
                             .get(&(class.relnamespace, name.clone()))
                             .ok_or_else(invalid)?;
-                        if table_name != &table.name {
+                        if table_name.as_str() != table.name.to_ascii_lowercase() {
                             return Err(invalid());
                         }
                         *count

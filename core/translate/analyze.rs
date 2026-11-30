@@ -107,11 +107,11 @@ fn collect_all_tables_in_db(
         schema
             .tables(namespace.id)
             .filter_map(|table| {
-                let name = table.get_name();
-                if RESERVED_TABLE_PREFIXES
-                    .iter()
-                    .any(|prefix| name.starts_with(prefix))
-                {
+                let name = table.name();
+                if RESERVED_TABLE_PREFIXES.iter().any(|prefix| {
+                    name.get(..prefix.len())
+                        .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+                }) {
                     return None;
                 }
                 table.btree().map(|bt| (bt, None))
@@ -287,7 +287,8 @@ pub fn translate_analyze(
             dest: tbl_col_reg,
             default: None,
         });
-        let mangled_table_name = resolver.mangle_name(namespace, &target_table.name);
+        let mangled_table_name =
+            resolver.mangle_name(namespace, &target_table.name.to_ascii_lowercase());
         let target_tbl_reg = program.alloc_register();
         program.emit_insn(Insn::String8 {
             value: mangled_table_name.clone(),
@@ -386,7 +387,7 @@ pub fn translate_analyze(
         let indexes: Vec<Arc<Index>> = match target_index {
             Some(idx) => vec![idx],
             None => resolver.with_schema(database_id, |s| {
-                s.get_indices(namespace.id, &target_table.name)
+                s.get_indices(namespace.id, target_table.name.as_str())
                     .filter(|idx| idx.index_method.is_none()) // skip custom for now
                     .cloned()
                     .collect()

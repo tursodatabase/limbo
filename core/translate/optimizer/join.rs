@@ -890,8 +890,8 @@ fn join_lhs_and_rhs<'a, 'w>(
                 && rhs_table_reference.row_filter.is_none();
 
             tracing::debug!(
-                lhs_table = build_table.table.get_name(),
-                rhs_table = rhs_table_reference.table.get_name(),
+                lhs_table = build_table.table.name(),
+                rhs_table = rhs_table_reference.table.name(),
                 allow_hash_join,
                 rhs_has_selective_seek,
                 rhs_builds_index,
@@ -1047,8 +1047,8 @@ fn join_lhs_and_rhs<'a, 'w>(
                                 *materialize_build_input = false;
                             }
                             tracing::debug!(
-                                lhs_table = build_table.table.get_name(),
-                                rhs_table = rhs_table_reference.table.get_name(),
+                                lhs_table = build_table.table.name(),
+                                rhs_table = rhs_table_reference.table.name(),
                                 materialize_build_input = *materialize_build_input,
                                 needs_materialization,
                                 estimated_materialized_rows,
@@ -4577,7 +4577,7 @@ mod tests {
         join_info: Option<JoinInfo>,
         internal_id: TableInternalId,
     ) -> JoinedTable {
-        let name = table.name.clone();
+        let name = table.name.to_ascii_lowercase();
         let table = Table::BTree(table);
         JoinedTable {
             op: Operation::default_scan_for(&table),

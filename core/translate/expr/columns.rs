@@ -142,7 +142,7 @@ pub fn emit_stored_column(
         program,
         column,
         default_expr,
-        &table.name,
+        &table.name.to_ascii_lowercase(),
         target_register,
         resolver,
     )?;

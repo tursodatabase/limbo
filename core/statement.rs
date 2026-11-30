@@ -1280,7 +1280,7 @@ impl Statement {
                                     .unwrap_or("?");
                                 return Cow::Owned(format!(
                                     "{}.{}",
-                                    table_ref.get_name(),
+                                    table_ref.legacy_name(),
                                     col_name
                                 ));
                             }
@@ -1426,7 +1426,7 @@ impl Statement {
         };
         Some(ColumnOrigin {
             database: self.connection.namespace_name(database_id)?,
-            table: table.get_name().to_string(),
+            table: table.legacy_name(),
             column,
             declared_type,
         })

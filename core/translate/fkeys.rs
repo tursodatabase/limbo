@@ -187,7 +187,7 @@ pub fn affected_parent_fks_for_update(
     namespace: NamespaceRef,
 ) -> Result<crate::alloc::Vec<ResolvedFkRef>> {
     let mut affected_fks = resolver.with_schema(namespace.database_id, |s| {
-        s.resolved_fks_referencing(namespace.id, &table_btree.name)
+        s.resolved_fks_referencing(namespace.id, table_btree.name.as_str())
     })?;
     let affected_positions = if affected_fks.iter().any(|fk| !fk.parent_uses_rowid) {
         table_btree.columns_affected_by_update(updated_positions)?
@@ -859,7 +859,7 @@ pub fn emit_fk_parent_pk_change_counters(
             && fk_ref
                 .child_table
                 .name
-                .eq_ignore_ascii_case(&parent_table.name)
+                .eq_ignore_ascii_case(parent_table.name.as_str())
             && fk_ref.child_key_changed(updated_positions, parent_table)
         {
             Some(current_rowid_reg)
@@ -1029,7 +1029,7 @@ pub(super) fn child_index_for_fk(
 ) -> Option<Arc<Index>> {
     let child_cols = &fk_ref.fk.child_columns;
     resolver.with_schema(database_id, |s| {
-        s.get_indices(fk_ref.child_namespace, &fk_ref.child_table.name)
+        s.get_indices(fk_ref.child_namespace, fk_ref.child_table.name.as_str())
             .find(|ix| {
                 ix.where_clause.is_none()
                     && ix.columns.len() == child_cols.len()
@@ -1496,7 +1496,7 @@ pub(crate) fn fk_constraint_info(
     let columns = fk.child_columns.to_vec();
     let name = fk.constraint_name.clone();
     let mut info = ConstraintInfo::fk(
-        &child_table.name,
+        &child_table.name.to_ascii_lowercase(),
         name,
         columns,
         regs,
@@ -2012,7 +2012,7 @@ fn generate_set_default_stmt(
     ast::Stmt::Update(ast::Update {
         with: None,
         or_conflict: None,
-        tbl_name: qualified_table_name(&child_table.name, db_name),
+        tbl_name: qualified_table_name(&child_table.name.to_ascii_lowercase(), db_name),
         indexed: None,
         sets,
         from: None,
@@ -2136,7 +2136,7 @@ fn fire_fk_cascade_delete(
     let child_cols = &fk_ref.fk.child_columns;
     let subprog_ctx = FkSubprogramContext::new(child_cols.len(), false);
     let stmt = generate_cascade_delete_stmt(
-        &fk_ref.child_table.name,
+        &fk_ref.child_table.name.to_ascii_lowercase(),
         child_cols,
         &fk_ref.parent_collations,
         &subprog_ctx,
@@ -2167,7 +2167,7 @@ fn fire_fk_set_null(
     let child_cols = &fk_ref.fk.child_columns;
     let subprog_ctx = FkSubprogramContext::new(child_cols.len(), false);
     let stmt = generate_set_null_stmt(
-        &fk_ref.child_table.name,
+        &fk_ref.child_table.name.to_ascii_lowercase(),
         child_cols,
         &fk_ref.parent_collations,
         &subprog_ctx,
@@ -2230,7 +2230,7 @@ fn fire_fk_cascade_update(
     // CASCADE UPDATE needs new params for the SET clause
     let subprog_ctx = FkSubprogramContext::new(child_cols.len(), true);
     let stmt = generate_cascade_update_stmt(
-        &fk_ref.child_table.name,
+        &fk_ref.child_table.name.to_ascii_lowercase(),
         child_cols,
         &fk_ref.parent_collations,
         &subprog_ctx,
@@ -2675,7 +2675,7 @@ pub fn emit_fk_drop_table_check(
             && fk_ref
                 .child_table
                 .name
-                .eq_ignore_ascii_case(&parent_tbl.name)
+                .eq_ignore_ascii_case(parent_tbl.name.as_str())
     };
     // Get all FK references to this parent table. SQLite's
     // `sqlite3FkDropTable` deletes the rows in rowid order, so the child rows

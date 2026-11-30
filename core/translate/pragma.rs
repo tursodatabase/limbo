@@ -184,7 +184,7 @@ fn emit_table_list_rows_for_schema(
             };
             emit_table_row(
                 program,
-                table.get_name(),
+                &table.legacy_name(),
                 "table",
                 table.columns().len(),
                 wr,
@@ -209,7 +209,7 @@ fn emit_table_list_rows_for_schema(
         };
         emit_table_row(
             program,
-            &bt.name,
+            &bt.name.to_ascii_lowercase(),
             "table",
             bt.columns().len(),
             !bt.has_rowid,
@@ -1973,7 +1973,10 @@ fn without_rowid_primary_key_index(table: &BTreeTable) -> Result<Option<Index>> 
     let index = Index::automatic_from_primary_key(
         table,
         (
-            format!("{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{}_1", table.name),
+            format!(
+                "{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{}_1",
+                table.name.to_ascii_lowercase()
+            ),
             table.root_page,
         ),
         table.primary_key_columns.len(),

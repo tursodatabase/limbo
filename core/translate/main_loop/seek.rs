@@ -131,7 +131,7 @@ fn index_column_value_type(
             let btree = table.btree().ok_or_else(|| {
                 crate::LimboError::InternalError(format!(
                     "expression index on {}, which is not a B-tree table",
-                    table.get_name()
+                    table.name()
                 ))
             })?;
             crate::translate::index::expression_type(
@@ -154,7 +154,7 @@ fn index_table_column<'a>(table: &'a Table, idx_col: &IndexColumn) -> crate::Res
         crate::LimboError::InternalError(format!(
             "index column {} is not a column of table {}",
             idx_col.pos_in_table,
-            table.get_name()
+            table.legacy_name()
         ))
     })
 }

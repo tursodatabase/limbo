@@ -26,10 +26,10 @@ pub struct EqpTable {
 
 impl EqpTable {
     pub(crate) fn from_joined(table: &JoinedTable) -> Self {
-        let name = table.table.get_name();
+        let name = table.table.legacy_name();
         Self {
-            name: name.to_string(),
             alias: (name != table.identifier).then(|| table.identifier.clone()),
+            name,
         }
     }
 

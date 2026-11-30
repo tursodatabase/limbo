@@ -2591,11 +2591,11 @@ fn add_schema_table(
             resolver,
             connection,
             namespace,
-            &table.name,
+            &table.name.to_ascii_lowercase(),
             ast::Privilege::Select,
-            Object::Table(table.name.clone()),
+            Object::Table(table.name.to_ascii_lowercase()),
         )?;
-        match resolver.table_overlay(namespace, &table.name) {
+        match resolver.table_overlay(namespace, table.name.as_str()) {
             Some(overlay) => {
                 // The statement reads the overlay, and its cursor reads the
                 // stored table and its indexes with a statement of its own,
@@ -2904,7 +2904,7 @@ fn transform_args_into_where_terms(
     if args_iter.next().is_some() {
         return Err(crate::LimboError::ParseError(format!(
             "Too many arguments for {}: expected at most {}, got {}",
-            table.get_name(),
+            table.legacy_name(),
             hidden_count,
             hidden_count + 1 + args_iter.count()
         )));

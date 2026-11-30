@@ -22,6 +22,7 @@ use crate::schema::alter_table::{
     rewrite_select_table_refs, rewrite_trigger_cmd_table_refs, rewrite_view_sql_for_column_rename,
     RewrittenView,
 };
+use crate::schema::ident::Ident;
 use crate::schema::{
     render_gencol_expr_sql_with_new_names, ForeignKey, Schema, Table, EXPR_INDEX_SENTINEL,
     SCHEMA_TABLE_NAME,
@@ -2702,7 +2703,7 @@ pub fn op_type_check(
                             "cannot store {} value in {} column {}.{}",
                             value_type,
                             col.ty_str,
-                            &table_reference.name,
+                            table_reference.name.to_ascii_lowercase(),
                             col.name.as_deref().unwrap_or("")
                         )));
                     }
@@ -12212,11 +12213,12 @@ fn change_log_route(
         return Ok(None);
     }
     let Some((namespace, _)) =
-        schema.btree_table_with_root(&cursor_table.name, cursor_table.root_page)
+        schema.btree_table_with_root(cursor_table.name.as_str(), cursor_table.root_page)
     else {
         return Ok(None);
     };
-    let dependent_views = schema.get_dependent_materialized_views(namespace, &cursor_table.name);
+    let dependent_views =
+        schema.get_dependent_materialized_views(namespace, cursor_table.name.as_str());
     if dependent_views.is_empty() {
         return Ok(None);
     }
@@ -12224,10 +12226,10 @@ fn change_log_route(
     // descriptor that includes the trailing weight column. Resolve the bound
     // cursor back to the schema-owned descriptor so change capture always
     // deals in the relation's logical row shape.
-    let Some(table) = schema.get_btree_table(namespace, &cursor_table.name) else {
+    let Some(table) = schema.get_btree_table(namespace, cursor_table.name.as_str()) else {
         return Ok(None);
     };
-    let is_materialized_view = schema.is_materialized_view(namespace, &table.name);
+    let is_materialized_view = schema.is_materialized_view(namespace, table.name.as_str());
     Ok(Some(ChangeLogRoute {
         table,
         dependent_views,
@@ -12272,7 +12274,6 @@ pub enum OpInsertSubState {
 }
 
 fn materialized_view_record_change(
-    table_name: &str,
     table: &crate::schema::BTreeTable,
     mut physical_values: crate::alloc::Vec<Value>,
     direction: isize,
@@ -12282,30 +12283,35 @@ fn materialized_view_record_change(
         return Err(LimboError::Corrupt(format!(
             "materialized view {table_name} record has {} fields, expected {} logical fields and one weight",
             physical_values.len(),
-            logical_width
+            logical_width,
+            table_name = table.name.to_ascii_lowercase()
         )));
     }
     let stored_weight = match physical_values.pop() {
         Some(Value::Numeric(Numeric::Integer(weight))) => weight,
         _ => {
             return Err(LimboError::Corrupt(format!(
-                "materialized view {table_name} record has a non-integer weight"
+                "materialized view {} record has a non-integer weight",
+                table.name.to_ascii_lowercase()
             )));
         }
     };
     if stored_weight <= 0 {
         return Err(LimboError::Corrupt(format!(
-            "materialized view {table_name} record has non-positive weight {stored_weight}"
+            "materialized view {} record has non-positive weight {stored_weight}",
+            table.name.to_ascii_lowercase()
         )));
     }
     let stored_weight = isize::try_from(stored_weight).map_err(|_| {
         LimboError::Corrupt(format!(
-            "materialized view {table_name} weight does not fit the maintenance weight type"
+            "materialized view {} weight does not fit the maintenance weight type",
+            table.name.to_ascii_lowercase()
         ))
     })?;
     let weight = stored_weight.checked_mul(direction).ok_or_else(|| {
         LimboError::Corrupt(format!(
-            "materialized view {table_name} maintenance weight overflow"
+            "materialized view {} maintenance weight overflow",
+            table.name.to_ascii_lowercase()
         ))
     })?;
     Ok((physical_values, weight))
@@ -12319,7 +12325,7 @@ fn normalize_table_change_record(
     if values.len() > table.columns().len() {
         return Err(LimboError::Corrupt(format!(
             "table {} record has {} fields, but the schema has {} columns",
-            table.name,
+            table.name.to_ascii_lowercase(),
             values.len(),
             table.columns().len()
         )));
@@ -12700,12 +12706,8 @@ pub fn op_insert(
                 assert!(!route.dependent_views.is_empty());
 
                 let spill_started = if route.is_materialized_view {
-                    let (values, weight) = materialized_view_record_change(
-                        &route.table.name,
-                        &route.table,
-                        values,
-                        -1,
-                    )?;
+                    let (values, weight) =
+                        materialized_view_record_change(&route.table, values, -1)?;
                     connection.transaction_changes.change(
                         &route.table,
                         &route.dependent_views,
@@ -12774,12 +12776,8 @@ pub fn op_insert(
                 };
 
                 let spill_started = if route.is_materialized_view {
-                    let (values, weight) = materialized_view_record_change(
-                        &route.table.name,
-                        &route.table,
-                        values,
-                        1,
-                    )?;
+                    let (values, weight) =
+                        materialized_view_record_change(&route.table, values, 1)?;
                     connection.transaction_changes.change(
                         &route.table,
                         &route.dependent_views,
@@ -12956,12 +12954,8 @@ pub fn op_delete(
                 })?;
                 assert!(!route.dependent_views.is_empty());
                 let spill_started = if route.is_materialized_view {
-                    let (values, weight) = materialized_view_record_change(
-                        &route.table.name,
-                        &route.table,
-                        values,
-                        -1,
-                    )?;
+                    let (values, weight) =
+                        materialized_view_record_change(&route.table, values, -1)?;
                     connection.transaction_changes.change(
                         &route.table,
                         &route.dependent_views,
@@ -17368,8 +17362,7 @@ pub fn op_rename_table(
                     check.source = None;
                 }
 
-                normalized_to.clone_into(&mut btree.name);
-                normalized_to.clone_into(&mut btree.declared_name);
+                btree.name = Ident::new(normalized_to.clone());
             }
             Table::Virtual(vtab) => {
                 Arc::make_mut(vtab).name.clone_from(&normalized_to);
@@ -17454,8 +17447,7 @@ pub fn op_rename_table(
             {
                 if let Table::BTree(btree_arc) = Arc::make_mut(&mut backing_arc) {
                     let btree = Arc::make_mut(btree_arc);
-                    btree.name.clone_from(&new_backing_table);
-                    btree.declared_name.clone_from(&new_backing_table);
+                    btree.name = Ident::new(new_backing_table.clone());
                 }
                 schema.insert_table(NamespaceId::ROOT, new_backing_table, backing_arc);
             }
