@@ -18,8 +18,9 @@ pub use query_result_oracle::{ResultSet, Row, Value as QueryValue};
 use sql_gen::Schema;
 use turso_core::SubqueryUnnestingMode;
 use turso_core::ast::{
-    Cmd, CompoundOperator, Expr, FromClause, Literal, OneSelect, ResultColumn, Select,
-    SelectDistinctness, SelectTable, Stmt, With,
+    As, Cmd, CompoundOperator, Expr, FromClause, JoinConstraint, JoinOperator, JoinType, Literal,
+    Name, OneSelect, ResultColumn, Select, SelectBody, SelectDistinctness, SelectTable, Stmt,
+    UnaryOperator, With,
 };
 use turso_core::{Numeric, Value};
 
@@ -630,11 +631,14 @@ pub fn check_differential(
 /// one: under RTRIM 'x' or 'x  ', and in a column without type affinity the
 /// integer 2 or the real 2.0. Two engines whose plans read the rows in
 /// different orders keep different members. Such a construct chooses values
-/// in the result columns of the top-level SELECT, and in the columns that the
-/// top-level SELECT reads from a FROM subquery or CTE that has one. SQLite,
-/// the reference engine, names the table column behind each result column,
-/// with its declared type and collation. An expression has none, so it
-/// compares exactly.
+/// in the result columns of the top-level SELECT, and in the columns of a
+/// FROM subquery or CTE that has one. A top-level result column shows such a
+/// value only when it reads that column of the subquery or CTE, by its name
+/// or through `*`; a column that reads a table directly shows the table's
+/// value, also when a subquery reads the same table. SQLite, the reference
+/// engine, names the table column behind each result column, with its
+/// declared type and collation. An expression has none, so it compares
+/// exactly.
 pub fn chosen_value_columns(
     sqlite_conn: &rusqlite::Connection,
     sql: &str,
@@ -643,59 +647,32 @@ pub fn chosen_value_columns(
         return Vec::new();
     };
     chosen_columns(sqlite_conn, sql, &select, &mut Vec::new())
-        .into_iter()
-        .map(|column| column.map(|column| column.value))
-        .collect()
 }
 
-/// A result column whose value a query chose among several that compare
-/// equal, with the table column it reads.
-struct ChosenColumn {
-    table: String,
-    column: String,
-    value: ChosenValue,
-}
-
-/// Per result column of `select`, which SQLite prepares from `sql`: the
-/// column when `select` or a FROM subquery or CTE it reads chose its value,
-/// otherwise `None`. `open_ctes` names the CTEs whose definitions are being
-/// read, so that a recursive CTE is read once.
+/// Per result column of `select`, which SQLite prepares from `sql`: how to
+/// compare the column when `select`, or a FROM subquery or CTE whose column
+/// it reads, chose its value, otherwise `None`. `open_ctes` names the CTEs
+/// whose definitions are being read, so that a recursive CTE is read once.
 fn chosen_columns(
     sqlite_conn: &rusqlite::Connection,
     sql: &str,
     select: &Select,
     open_ctes: &mut Vec<String>,
-) -> Vec<Option<ChosenColumn>> {
-    let Ok(prepared) = sqlite_conn.prepare(sql) else {
+) -> Vec<Option<ChosenValue>> {
+    let Some(columns) = origin_columns(sqlite_conn, sql) else {
         return Vec::new();
     };
-    let columns: Vec<_> = (0..prepared.column_count())
-        .map(|column| {
-            let (_, table, origin, declared_type, collation, not_null, primary_key, _) =
-                prepared.column_metadata(column).ok()??;
-            Some(OriginColumn {
-                table: table.to_str().ok()?.to_ascii_lowercase(),
-                column: origin.to_str().ok()?.to_ascii_lowercase(),
-                declared_type: declared_type
-                    .and_then(|declared_type| declared_type.to_str().ok())
-                    .unwrap_or("")
-                    .to_ascii_uppercase(),
-                collation: collation
-                    .and_then(|collation| collation.to_str().ok())?
-                    .to_string(),
-                unique: primary_key && (not_null || declared_type_is_integer(declared_type)),
-            })
-        })
-        .collect();
 
     let mut chosen = vec![false; columns.len()];
-    let arms = std::iter::once(&select.body.select).chain(
-        select
-            .body
-            .compounds
-            .iter()
-            .map(|compound| &compound.select),
-    );
+    let arms: Vec<&OneSelect> = std::iter::once(&select.body.select)
+        .chain(
+            select
+                .body
+                .compounds
+                .iter()
+                .map(|compound| &compound.select),
+        )
+        .collect();
     if select
         .body
         .compounds
@@ -704,7 +681,10 @@ fn chosen_columns(
     {
         chosen.fill(true);
     }
-    for arm in arms.clone() {
+    // A FROM subquery or CTE that chose a value passes it on in the result
+    // columns that read that column of it.
+    let mut fed: Vec<Option<ChosenValue>> = vec![None; columns.len()];
+    for arm in &arms {
         let OneSelect::Select {
             distinctness,
             columns: result_columns,
@@ -716,7 +696,13 @@ fn chosen_columns(
             continue;
         };
         if distinctness == &Some(SelectDistinctness::Distinct)
-            && !distinct_reads_a_unique_key(sqlite_conn, select, from.as_ref(), &columns)
+            && !distinct_reads_a_unique_key(
+                sqlite_conn,
+                select,
+                from.as_ref(),
+                result_columns,
+                &columns,
+            )
         {
             chosen.fill(true);
         }
@@ -728,50 +714,84 @@ fn chosen_columns(
                     .any(|term| groups_by_result_column(term, result_columns, position));
             }
         }
-    }
-
-    // A FROM subquery or CTE that chose a value passes it on in the result
-    // columns that read the same table column.
-    let mut fed = Vec::new();
-    for arm in arms {
-        if let OneSelect::Select {
-            from: Some(from), ..
-        } = arm
-        {
-            collect_chosen_from(sqlite_conn, select.with.as_ref(), from, open_ctes, &mut fed);
+        if let Some(from) = from {
+            let items = from_items(sqlite_conn, select.with.as_ref(), from, open_ctes);
+            for (fed, read) in fed.iter_mut().zip(read_columns(result_columns, &items)) {
+                if let Some(read) = read {
+                    let fed = fed.get_or_insert(read);
+                    fed.integer_matches_real |= read.integer_matches_real;
+                }
+            }
         }
     }
+
+    let integer_matches_real = if select.body.compounds.is_empty() {
+        columns
+            .iter()
+            .map(|column| {
+                column.as_ref().is_some_and(|column| {
+                    declared_type_numbers(&column.declared_type) == Numbers::BOTH
+                })
+            })
+            .collect()
+    } else {
+        compound_integer_matches_real(sqlite_conn, select, &arms, columns.len())
+    };
 
     columns
         .into_iter()
         .zip(chosen)
-        .map(|(column, chosen)| {
-            let column = column?;
-            let chosen = chosen
-                || fed.iter().any(|fed: &ChosenColumn| {
-                    fed.table == column.table && fed.column == column.column
-                });
-            if !chosen {
+        .zip(fed)
+        .zip(integer_matches_real)
+        .map(|(((column, chosen), fed), integer_matches_real)| {
+            if !chosen && fed.is_none() {
                 return None;
             }
-            Some(ChosenColumn {
-                value: ChosenValue {
-                    collation: ChosenValueCollation::from_name(&column.collation)?,
-                    integer_matches_real: declared_type_has_blob_affinity(&column.declared_type),
-                },
-                table: column.table,
-                column: column.column,
+            let column = column?;
+            Some(ChosenValue {
+                collation: ChosenValueCollation::from_name(&column.collation)?,
+                integer_matches_real: integer_matches_real
+                    || fed.is_some_and(|fed| fed.integer_matches_real),
             })
         })
         .collect()
+}
+
+/// Per result column of the SELECT `sql`, the table column behind it as
+/// SQLite reports it, or `None` for an expression; `None` in all when SQLite
+/// cannot prepare `sql`.
+fn origin_columns(
+    sqlite_conn: &rusqlite::Connection,
+    sql: &str,
+) -> Option<Vec<Option<OriginColumn>>> {
+    let prepared = sqlite_conn.prepare(sql).ok()?;
+    Some(
+        (0..prepared.column_count())
+            .map(|column| {
+                let (_, table, origin, declared_type, collation, not_null, primary_key, _) =
+                    prepared.column_metadata(column).ok()??;
+                Some(OriginColumn {
+                    table: table.to_str().ok()?.to_ascii_lowercase(),
+                    declared_type: declared_type
+                        .and_then(|declared_type| declared_type.to_str().ok())
+                        .unwrap_or("")
+                        .to_ascii_uppercase(),
+                    collation: collation
+                        .and_then(|collation| collation.to_str().ok())?
+                        .to_string(),
+                    unique: !origin.is_empty()
+                        && primary_key
+                        && (not_null || declared_type_is_integer(declared_type)),
+                })
+            })
+            .collect(),
+    )
 }
 
 /// The table column behind a result column, as SQLite reports it.
 struct OriginColumn {
     /// Table name, in lowercase.
     table: String,
-    /// Column name, in lowercase.
-    column: String,
     /// Declared type, in uppercase; empty when the column has none.
     declared_type: String,
     collation: String,
@@ -786,27 +806,160 @@ fn declared_type_is_integer(declared_type: Option<&std::ffi::CStr>) -> bool {
         .is_some_and(|declared_type| declared_type.eq_ignore_ascii_case("INTEGER"))
 }
 
-/// Whether a column with `declared_type` (in uppercase) has BLOB affinity,
-/// by the rules in <https://sqlite.org/datatype3.html#determination_of_column_affinity>.
-/// Only such a column stores the integer 2 and the real 2.0 as different
-/// values. INTEGER, REAL and NUMERIC affinity convert one into the other, and
-/// TEXT affinity stores both as text.
-fn declared_type_has_blob_affinity(declared_type: &str) -> bool {
+/// Which kinds of number with an integer value a result column can hold: the
+/// integer 2, the real 2.0, or both.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Numbers {
+    integer: bool,
+    real: bool,
+}
+
+impl Numbers {
+    const NONE: Numbers = Numbers {
+        integer: false,
+        real: false,
+    };
+    const INTEGER: Numbers = Numbers {
+        integer: true,
+        real: false,
+    };
+    const REAL: Numbers = Numbers {
+        integer: false,
+        real: true,
+    };
+    const BOTH: Numbers = Numbers {
+        integer: true,
+        real: true,
+    };
+
+    fn union(self, other: Numbers) -> Numbers {
+        Numbers {
+            integer: self.integer || other.integer,
+            real: self.real || other.real,
+        }
+    }
+}
+
+/// Which numbers with an integer value a column with `declared_type` (in
+/// uppercase) holds, by its affinity, determined by the rules in
+/// <https://sqlite.org/datatype3.html#determination_of_column_affinity>.
+/// INTEGER and NUMERIC affinity store the real 2.0 as the integer 2, REAL
+/// affinity stores the integer 2 as the real 2.0, TEXT affinity stores both
+/// as text, and only BLOB affinity keeps each value's storage class.
+fn declared_type_numbers(declared_type: &str) -> Numbers {
     let has = |part| declared_type.contains(part);
-    !has("INT")
-        && !has("CHAR")
-        && !has("CLOB")
-        && !has("TEXT")
-        && (declared_type.is_empty() || has("BLOB"))
+    if has("INT") {
+        Numbers::INTEGER
+    } else if has("CHAR") || has("CLOB") || has("TEXT") {
+        Numbers::NONE
+    } else if declared_type.is_empty() || has("BLOB") {
+        Numbers::BOTH
+    } else if has("REAL") || has("FLOA") || has("DOUB") {
+        Numbers::REAL
+    } else {
+        Numbers::INTEGER
+    }
+}
+
+/// Which numbers with an integer value the result column `expr` without a
+/// table column behind it can hold. A numeric literal holds its own kind; a
+/// text, blob or NULL literal holds none; any other expression may hold both.
+fn expression_numbers(expr: &Expr) -> Numbers {
+    match expr {
+        Expr::Literal(Literal::Numeric(number)) => {
+            let is_hex = number.starts_with("0x") || number.starts_with("0X");
+            if !is_hex && number.contains(['.', 'e', 'E']) {
+                Numbers::REAL
+            } else {
+                Numbers::INTEGER
+            }
+        }
+        Expr::Literal(Literal::True | Literal::False) => Numbers::INTEGER,
+        Expr::Literal(Literal::String(_) | Literal::Blob(_) | Literal::Null) => Numbers::NONE,
+        Expr::Unary(UnaryOperator::Negative | UnaryOperator::Positive, operand) => {
+            expression_numbers(operand)
+        }
+        Expr::Parenthesized(exprs) if exprs.len() == 1 => expression_numbers(&exprs[0]),
+        _ => Numbers::BOTH,
+    }
+}
+
+/// Per result column of the compound SELECT `select` with the arms `arms`,
+/// whether the operator may compare an integer and a real with the same
+/// value as equal: some arm holds both in the column, or one arm holds an
+/// integer and another a real.
+fn compound_integer_matches_real(
+    sqlite_conn: &rusqlite::Connection,
+    select: &Select,
+    arms: &[&OneSelect],
+    width: usize,
+) -> Vec<bool> {
+    let mut numbers = vec![Numbers::NONE; width];
+    for arm in arms {
+        let arm_numbers: Vec<Numbers> = match arm {
+            OneSelect::Values(rows) => (0..width)
+                .map(|position| {
+                    rows.iter()
+                        .map(|row| {
+                            row.get(position)
+                                .map_or(Numbers::BOTH, |expr| expression_numbers(expr))
+                        })
+                        .fold(Numbers::NONE, Numbers::union)
+                })
+                .collect(),
+            OneSelect::Select {
+                columns: result_columns,
+                ..
+            } => {
+                let arm_select = Select {
+                    with: select.with.clone(),
+                    body: SelectBody {
+                        select: (*arm).clone(),
+                        compounds: Vec::new(),
+                    },
+                    order_by: Vec::new(),
+                    limit: None,
+                };
+                let only_expressions = result_columns
+                    .iter()
+                    .all(|column| matches!(column, ResultColumn::Expr(..)));
+                match origin_columns(sqlite_conn, &arm_select.to_string()) {
+                    Some(origins) => origins
+                        .iter()
+                        .enumerate()
+                        .map(
+                            |(position, origin)| match (origin, result_columns.get(position)) {
+                                (Some(origin), _) => declared_type_numbers(&origin.declared_type),
+                                (None, Some(ResultColumn::Expr(expr, _))) if only_expressions => {
+                                    expression_numbers(expr)
+                                }
+                                (None, _) => Numbers::BOTH,
+                            },
+                        )
+                        .collect(),
+                    None => vec![Numbers::BOTH; width],
+                }
+            }
+        };
+        for (numbers, arm_numbers) in numbers.iter_mut().zip(arm_numbers) {
+            *numbers = numbers.union(arm_numbers);
+        }
+    }
+    numbers
+        .into_iter()
+        .map(|numbers| numbers == Numbers::BOTH)
+        .collect()
 }
 
 /// Whether the DISTINCT of `select` keeps every row, because `select` reads
-/// one table without joins and a result column is a unique key of it. Then
-/// no two rows compare equal and DISTINCT chooses no value.
+/// one table without joins and a result column that is a plain reference to
+/// a column of that table is a unique key of it. Then no two rows compare
+/// equal and DISTINCT chooses no value.
 fn distinct_reads_a_unique_key(
     sqlite_conn: &rusqlite::Connection,
     select: &Select,
     from: Option<&FromClause>,
+    result_columns: &[ResultColumn],
     columns: &[Option<OriginColumn>],
 ) -> bool {
     let Some(from) = from else {
@@ -827,19 +980,44 @@ fn distinct_reads_a_unique_key(
     if reads_a_cte {
         return false;
     }
-    let primary_key_columns = |table: &str| -> i64 {
-        sqlite_conn
-            .query_row(
-                "SELECT count(*) FROM pragma_table_info(?1) WHERE pk > 0",
-                [table],
-                |row| row.get(0),
-            )
-            .unwrap_or(0)
-    };
-    columns
+    let primary_key_columns: i64 = sqlite_conn
+        .query_row(
+            "SELECT count(*) FROM pragma_table_info(?1) WHERE pk > 0",
+            [&table],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    if primary_key_columns != 1 {
+        return false;
+    }
+    // Each `*` lists every column of the one table.
+    let stars = result_columns
         .iter()
-        .flatten()
-        .any(|column| column.unique && column.table == table && primary_key_columns(&table) == 1)
+        .filter(|column| !matches!(column, ResultColumn::Expr(..)))
+        .count();
+    let star_width = match stars {
+        0 => 0,
+        _ => columns.len().saturating_sub(result_columns.len() - stars) / stars,
+    };
+    let reads_a_column = result_columns.iter().flat_map(|column| match column {
+        ResultColumn::Expr(expr, _) => vec![is_column_reference(expr)],
+        ResultColumn::Star | ResultColumn::TableStar(_) => vec![true; star_width],
+    });
+    reads_a_column.zip(columns).any(|(reads_a_column, column)| {
+        reads_a_column
+            && column
+                .as_ref()
+                .is_some_and(|column| column.unique && column.table == table)
+    })
+}
+
+/// Whether `expr` is a plain reference to a column.
+fn is_column_reference(expr: &Expr) -> bool {
+    match expr {
+        Expr::Id(_) | Expr::Name(_) | Expr::Qualified(..) | Expr::DoublyQualified(..) => true,
+        Expr::Parenthesized(exprs) if exprs.len() == 1 => is_column_reference(&exprs[0]),
+        _ => false,
+    }
 }
 
 /// Whether GROUP BY `term` groups by the result column at `position` of
@@ -882,53 +1060,220 @@ fn column_name(expr: &Expr) -> Option<&str> {
     }
 }
 
-/// Add to `chosen` the chosen columns of each FROM subquery in `from`, and of
-/// each CTE of `with` that `from` reads.
-fn collect_chosen_from(
+/// A table, table function, FROM subquery or CTE of a FROM clause, as the
+/// result columns of the SELECT read it.
+struct FromItem {
+    /// The name that qualifies its columns, in lowercase: the alias, else
+    /// the table name. A subquery without an alias has none.
+    name: Option<String>,
+    /// Its column names in lowercase, in the order `*` lists them; `None`
+    /// when SQLite cannot prepare a SELECT of it alone.
+    columns: Option<Vec<String>>,
+    /// Per column, how to compare it when the subquery or CTE chose its
+    /// value; empty for a table.
+    chosen: Vec<Option<ChosenValue>>,
+    /// The columns in the USING clause of its join, in lowercase.
+    using: Vec<String>,
+    /// Whether its join is NATURAL.
+    natural: bool,
+}
+
+impl FromItem {
+    fn chosen_at(&self, index: usize) -> Option<ChosenValue> {
+        self.chosen.get(index).copied().flatten()
+    }
+
+    fn is_named(&self, name: &Name) -> bool {
+        self.name
+            .as_deref()
+            .is_some_and(|own| own.eq_ignore_ascii_case(name.as_str()))
+    }
+}
+
+/// The items of `from`, in order, with the chosen columns of each FROM
+/// subquery and of each CTE of `with` that `from` reads. A parenthesized
+/// join is one item whose columns no subquery chose.
+fn from_items(
     sqlite_conn: &rusqlite::Connection,
     with: Option<&With>,
     from: &FromClause,
     open_ctes: &mut Vec<String>,
-    chosen: &mut Vec<ChosenColumn>,
-) {
-    let tables = std::iter::once(from.select.as_ref())
-        .chain(from.joins.iter().map(|join| join.table.as_ref()));
-    for table in tables {
-        match table {
-            SelectTable::Select { select, .. } => {
+) -> Vec<FromItem> {
+    let tables = std::iter::once((from.select.as_ref(), None)).chain(
+        from.joins
+            .iter()
+            .map(|join| (join.table.as_ref(), Some(join))),
+    );
+    let mut items = Vec::new();
+    for (table, join) in tables {
+        let lowercase = |name: &Name| name.as_str().to_ascii_lowercase();
+        let alias = |alias: &Option<As>| alias.as_ref().map(|alias| lowercase(alias.name()));
+        let (name, chosen) = match table {
+            SelectTable::Select {
+                select, alias: as_, ..
+            } => {
                 let source = with_scope(select, with);
-                chosen.extend(
-                    chosen_columns(sqlite_conn, &source.to_string(), &source, open_ctes)
-                        .into_iter()
-                        .flatten(),
-                );
+                (
+                    alias(as_),
+                    chosen_columns(sqlite_conn, &source.to_string(), &source, open_ctes),
+                )
             }
-            SelectTable::Sub(from, _) => {
-                collect_chosen_from(sqlite_conn, with, from, open_ctes, chosen);
-            }
-            SelectTable::Table(name, ..) => {
-                let name = name.name.as_str().to_ascii_lowercase();
-                let Some(cte) = with.and_then(|with| {
-                    with.ctes
-                        .iter()
-                        .find(|cte| cte.tbl_name.as_str().eq_ignore_ascii_case(&name))
-                }) else {
-                    continue;
+            SelectTable::Table(qualified, as_, _) => {
+                let table_name = lowercase(&qualified.name);
+                let cte = with
+                    .filter(|_| qualified.namespace.is_none())
+                    .and_then(|with| {
+                        with.ctes
+                            .iter()
+                            .find(|cte| lowercase(&cte.tbl_name) == table_name)
+                    });
+                let chosen = match cte {
+                    Some(cte) if !open_ctes.contains(&table_name) => {
+                        open_ctes.push(table_name.clone());
+                        let source = with_scope(&cte.select, with);
+                        let chosen =
+                            chosen_columns(sqlite_conn, &source.to_string(), &source, open_ctes);
+                        open_ctes.pop();
+                        chosen
+                    }
+                    _ => Vec::new(),
                 };
-                if open_ctes.contains(&name) {
-                    continue;
-                }
-                open_ctes.push(name);
-                let source = with_scope(&cte.select, with);
-                chosen.extend(
-                    chosen_columns(sqlite_conn, &source.to_string(), &source, open_ctes)
-                        .into_iter()
-                        .flatten(),
-                );
-                open_ctes.pop();
+                (alias(as_).or(Some(table_name)), chosen)
             }
-            SelectTable::TableCall(..) => {}
+            SelectTable::TableCall(qualified, _, as_) => (
+                alias(as_).or_else(|| Some(lowercase(&qualified.name))),
+                Vec::new(),
+            ),
+            SelectTable::Sub(_, as_) => (alias(as_), Vec::new()),
+        };
+        items.push(FromItem {
+            name,
+            columns: star_columns(sqlite_conn, with, table),
+            chosen,
+            using: match join.and_then(|join| join.constraint.as_ref()) {
+                Some(JoinConstraint::Using(names)) => names.iter().map(lowercase).collect(),
+                _ => Vec::new(),
+            },
+            natural: join.is_some_and(|join| {
+                matches!(join.operator, JoinOperator::TypedJoin(Some(join_type))
+                    if join_type.contains(JoinType::NATURAL))
+            }),
+        });
+    }
+    items
+}
+
+/// The column names, in lowercase, of `SELECT * FROM table` with the CTEs
+/// of `with` in scope; `None` when SQLite cannot prepare it.
+fn star_columns(
+    sqlite_conn: &rusqlite::Connection,
+    with: Option<&With>,
+    table: &SelectTable,
+) -> Option<Vec<String>> {
+    let select = Select {
+        with: with.cloned(),
+        body: SelectBody {
+            select: OneSelect::Select {
+                distinctness: None,
+                columns: vec![ResultColumn::Star],
+                from: Some(FromClause {
+                    select: Box::new(table.clone()),
+                    joins: Vec::new(),
+                }),
+                where_clause: None,
+                group_by: None,
+                window_clause: Vec::new(),
+            },
+            compounds: Vec::new(),
+        },
+        order_by: Vec::new(),
+        limit: None,
+    };
+    let prepared = sqlite_conn.prepare(&select.to_string()).ok()?;
+    Some(
+        prepared
+            .column_names()
+            .into_iter()
+            .map(str::to_ascii_lowercase)
+            .collect(),
+    )
+}
+
+/// Per result column of `result_columns`, which read `items`, the chosen
+/// value of the subquery or CTE column that it reads; `None` for a column
+/// that reads a table or no column. The list ends early where SQLite could
+/// not list the columns of a `*`.
+fn read_columns(result_columns: &[ResultColumn], items: &[FromItem]) -> Vec<Option<ChosenValue>> {
+    let mut read = Vec::new();
+    for result_column in result_columns {
+        match result_column {
+            ResultColumn::Expr(expr, _) => read.push(read_column(expr, items)),
+            ResultColumn::Star => {
+                // `*` leaves out the column of the right item of a USING or
+                // NATURAL join that the join merges with a column to its left.
+                let Some(item_columns) = items
+                    .iter()
+                    .map(|item| item.columns.as_ref())
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return read;
+                };
+                for (position, (item, columns)) in items.iter().zip(&item_columns).enumerate() {
+                    for (index, column) in columns.iter().enumerate() {
+                        let merged = item.using.contains(column)
+                            || (item.natural
+                                && item_columns[..position]
+                                    .iter()
+                                    .any(|left| left.contains(column)));
+                        if !merged {
+                            read.push(item.chosen_at(index));
+                        }
+                    }
+                }
+            }
+            ResultColumn::TableStar(name) => {
+                let Some(item) = items.iter().find(|item| item.is_named(name)) else {
+                    return read;
+                };
+                let Some(columns) = &item.columns else {
+                    return read;
+                };
+                read.extend((0..columns.len()).map(|index| item.chosen_at(index)));
+            }
         }
+    }
+    read
+}
+
+/// The chosen value of the subquery or CTE column of `items` that the
+/// result column `expr` reads. A qualified column reads the item with that
+/// name; an unqualified one reads the leftmost item that has the column.
+fn read_column(expr: &Expr, items: &[FromItem]) -> Option<ChosenValue> {
+    match expr {
+        Expr::Id(column) | Expr::Name(column) => {
+            for item in items {
+                let index = item
+                    .columns
+                    .as_ref()?
+                    .iter()
+                    .position(|own| own.eq_ignore_ascii_case(column.as_str()));
+                if let Some(index) = index {
+                    return item.chosen_at(index);
+                }
+            }
+            None
+        }
+        Expr::Qualified(table, column) => {
+            let item = items.iter().find(|item| item.is_named(table))?;
+            let index = item
+                .columns
+                .as_ref()?
+                .iter()
+                .position(|own| own.eq_ignore_ascii_case(column.as_str()))?;
+            item.chosen_at(index)
+        }
+        Expr::Parenthesized(exprs) if exprs.len() == 1 => read_column(&exprs[0], items),
+        _ => None,
     }
 }
 
@@ -1505,6 +1850,141 @@ mod tests {
                 check_differential(&turso_conn, &sqlite_conn, &schema, &select_stmt(sql), false);
             assert!(result.is_fail(), "{sql}: {result:?}");
         }
+    }
+
+    /// A FROM subquery that chooses a value from a table column relaxes only
+    /// the result columns that read the subquery. A result column that reads
+    /// the same table directly holds the table's value and compares exactly.
+    #[test]
+    fn a_column_that_reads_the_table_beside_a_choosing_subquery_compares_exactly() {
+        let (turso_conn, sqlite_conn) = engine_pair("oracle-table-beside-subquery.db");
+        for (turso_sql, sqlite_sql) in [
+            (
+                "CREATE TABLE t (a TEXT COLLATE NOCASE)",
+                "CREATE TABLE t (a TEXT COLLATE NOCASE)",
+            ),
+            ("INSERT INTO t VALUES ('A')", "INSERT INTO t VALUES ('a')"),
+        ] {
+            assert!(!DifferentialOracle::execute_turso(&turso_conn, turso_sql).is_error());
+            assert!(!DifferentialOracle::execute_sqlite(&sqlite_conn, sqlite_sql).is_error());
+        }
+        let schema = SchemaBuilder::new().build();
+        for sql in [
+            "SELECT t.a FROM (SELECT DISTINCT a FROM t) s, t",
+            "SELECT t.a FROM t, (SELECT DISTINCT a FROM t) s",
+            "WITH c AS (SELECT DISTINCT a FROM t) SELECT t.a FROM c, t",
+            "SELECT t.a FROM t JOIN (SELECT DISTINCT a FROM t) s USING (a)",
+            "SELECT a FROM t JOIN (SELECT DISTINCT a FROM t) s USING (a)",
+        ] {
+            let result =
+                check_differential(&turso_conn, &sqlite_conn, &schema, &select_stmt(sql), false);
+            assert!(result.is_fail(), "{sql}: {result:?}");
+        }
+        use ChosenValueCollation::NoCase;
+        for (sql, expected) in [
+            (
+                "SELECT s.a, t.a FROM (SELECT DISTINCT a FROM t) s, t",
+                vec![chosen(NoCase, false), None],
+            ),
+            (
+                "SELECT * FROM (SELECT DISTINCT a FROM t) s, t",
+                vec![chosen(NoCase, false), None],
+            ),
+            (
+                "SELECT * FROM t, (SELECT DISTINCT a FROM t) s",
+                vec![None, chosen(NoCase, false)],
+            ),
+            (
+                "SELECT * FROM (SELECT DISTINCT a FROM t) s JOIN t USING (a)",
+                vec![chosen(NoCase, false)],
+            ),
+            (
+                "SELECT t.*, s.* FROM (SELECT DISTINCT a FROM t) s, t",
+                vec![None, chosen(NoCase, false)],
+            ),
+            (
+                "WITH c AS (SELECT DISTINCT a FROM t) SELECT c.a, t.a FROM c, t",
+                vec![chosen(NoCase, false), None],
+            ),
+        ] {
+            assert_eq!(chosen_value_columns(&sqlite_conn, sql), expected, "{sql}");
+        }
+    }
+
+    /// A scalar subquery that reads the primary key is not a column of the
+    /// table that DISTINCT reads, so it does not make the rows unique.
+    #[test]
+    fn distinct_over_a_scalar_subquery_of_the_primary_key_chooses_values() {
+        let (_, sqlite_conn) = engine_pair("oracle-distinct-scalar-subquery.db");
+        sqlite_conn
+            .execute_batch(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, b TEXT COLLATE NOCASE);\
+                 INSERT INTO t VALUES (1, 'a'), (2, 'A');",
+            )
+            .unwrap();
+        use ChosenValueCollation::{Binary, NoCase};
+        assert_eq!(
+            chosen_value_columns(
+                &sqlite_conn,
+                "SELECT DISTINCT b, (SELECT id FROM t ORDER BY id LIMIT 1) FROM t"
+            ),
+            [chosen(NoCase, false), chosen(Binary, false)]
+        );
+        assert_eq!(
+            chosen_value_columns(&sqlite_conn, "SELECT DISTINCT b, id FROM t"),
+            [None, None]
+        );
+        assert_eq!(
+            chosen_value_columns(&sqlite_conn, "SELECT DISTINCT * FROM t"),
+            [None, None]
+        );
+    }
+
+    /// A compound operator compares the values of every arm. When one arm
+    /// reads an INTEGER column and another a column without type affinity or
+    /// a REAL column, the integer 2 and the real 2.0 compare equal and the
+    /// operator may keep either.
+    #[test]
+    fn compound_accepts_an_integer_for_a_real_when_some_arm_holds_either() {
+        let (_, sqlite_conn) = engine_pair("oracle-compound-numeric-forms.db");
+        sqlite_conn
+            .execute_batch(
+                "CREATE TABLE ti (a INTEGER); CREATE TABLE ti2 (a INT);\
+                 CREATE TABLE tu (b); CREATE TABLE tr (r REAL); CREATE TABLE tt (s TEXT);",
+            )
+            .unwrap();
+        use ChosenValueCollation::Binary;
+        for (sql, integer_matches_real) in [
+            ("SELECT a FROM ti UNION SELECT b FROM tu", true),
+            ("SELECT a FROM ti UNION SELECT r FROM tr", true),
+            ("SELECT a FROM ti UNION SELECT 2.0", true),
+            ("SELECT a FROM ti INTERSECT SELECT a FROM ti2", false),
+            ("SELECT a FROM ti UNION SELECT s FROM tt", false),
+            ("SELECT a FROM ti UNION SELECT 2", false),
+            ("SELECT r FROM tr EXCEPT SELECT 2.5", false),
+        ] {
+            assert_eq!(
+                chosen_value_columns(&sqlite_conn, sql),
+                [chosen(Binary, integer_matches_real)],
+                "{sql}"
+            );
+        }
+
+        let stmt = select_stmt("SELECT a FROM ti UNION SELECT b FROM tu");
+        let rows = |value: QueryValue| {
+            QueryResult::Rows(ResultSet::new(1, vec![Row(vec![value])]).unwrap())
+        };
+        let chosen_values = chosen_value_columns(&sqlite_conn, &stmt.sql);
+        assert!(
+            DifferentialOracle
+                .check_with_chosen_values(
+                    &stmt,
+                    &rows(QueryValue::Integer(2)),
+                    &rows(QueryValue::Real(2.0)),
+                    &chosen_values,
+                )
+                .is_pass()
+        );
     }
 
     #[test]
