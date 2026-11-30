@@ -747,6 +747,7 @@ impl From<LimboError> for TursoError {
             }
             LimboError::Raise(_, e) => TursoError::Constraint(e.to_string()),
             LimboError::ConstraintViolation(violation) => TursoError::Constraint(violation.message),
+            e if e.is_constraint_failure() => TursoError::Constraint(e.to_string()),
             LimboError::Corrupt(e) => TursoError::Corrupt(e),
             e @ LimboError::DatatypeMismatch => TursoError::Mismatch(e.to_string()),
             LimboError::NotADB => TursoError::NotAdb("file is not a database".to_string()),

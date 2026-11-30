@@ -36,9 +36,7 @@ pub fn numeric_from_value(val: &Value) -> crate::Result<BigDecimal> {
         Value::Blob(_) => Err(LimboError::Constraint(
             "invalid input syntax for type numeric: a blob is not a number".to_string(),
         )),
-        _ => Err(LimboError::Constraint(format!(
-            "invalid input syntax for type numeric: \"{val}\""
-        ))),
+        _ => Err(LimboError::InvalidTextRepresentation(val.to_string())),
     }
 }
 
@@ -119,9 +117,8 @@ fn parse_numeric(text: &str) -> crate::Result<BigDecimal> {
     } else {
         format!("{sign}{significant}")
     };
-    BigDecimal::from_str(&number).map_err(|_| {
-        LimboError::Constraint(format!("invalid input syntax for type numeric: \"{text}\""))
-    })
+    BigDecimal::from_str(&number)
+        .map_err(|_| LimboError::InvalidTextRepresentation(text.to_string()))
 }
 
 /// An error when `value` has more digits than PostgreSQL allows. Text such as
@@ -144,7 +141,7 @@ pub fn check_numeric_limits(value: &BigDecimal) -> crate::Result<()> {
 }
 
 fn numeric_overflow() -> LimboError {
-    LimboError::Constraint("value overflows numeric format".to_string())
+    LimboError::NumberOutOfRange("value overflows numeric format".to_string())
 }
 
 /// The numeric type's order. Indexes and sorts use it, so unlike the numeric
@@ -484,7 +481,7 @@ pub fn validate_precision_scale(
     let total_digits = abs_str.len() as i64;
 
     if total_digits > precision {
-        return Err(LimboError::Constraint(format!(
+        return Err(LimboError::NumberOutOfRange(format!(
             "numeric value out of range: precision {precision}, scale {scale}"
         )));
     }
