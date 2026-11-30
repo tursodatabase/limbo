@@ -4880,6 +4880,32 @@ mod tests {
         assert_replace_base_backups_removed(&main_path);
     }
 
+    /// A pull publishes its schema after it committed and released the write lock. A DDL
+    /// statement that another connection committed in between has published a newer schema, and
+    /// connections that open later must still see its table.
+    #[test]
+    fn schema_publish_after_a_pull_commit_keeps_a_newer_schema() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let path = temp_file.path().to_str().unwrap().to_string();
+        let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
+        let db = turso_core::Database::open_file(io, &path, Arc::new(SqliteDialect)).unwrap();
+        let connect = || {
+            db.connect(turso_core::ConnectOpts::new(
+                turso_core::SessionRole::Superuser,
+            ))
+            .unwrap()
+        };
+
+        let pull_conn = connect();
+        pull_conn.execute("CREATE TABLE t(x)").unwrap();
+        let app_conn = connect();
+        app_conn.execute("CREATE TABLE t2(y)").unwrap();
+
+        super::publish_schema_after_pull_commit(&pull_conn, "test").unwrap();
+
+        connect().execute("INSERT INTO t2 VALUES (1)").unwrap();
+    }
+
     #[test]
     fn initial_logical_mvcc_pull_page_bootstrap_uses_replace_base_apply() {
         let temp_file = NamedTempFile::new().unwrap();

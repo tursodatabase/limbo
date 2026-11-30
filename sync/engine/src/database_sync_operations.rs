@@ -6455,6 +6455,66 @@ mod tests {
         assert!(cdc_rows > after_second_high_water_mark);
     }
 
+    /// `ensure_sync_last_change_id_table` runs one `CREATE TABLE IF NOT EXISTS`. When another
+    /// connection has changed the schema since this connection last read it, core reprepares the
+    /// statement itself, so the caller needs no retry.
+    #[test]
+    fn ensure_sync_table_works_on_a_connection_with_a_stale_schema() {
+        let db_temp = NamedTempFile::new().unwrap();
+        let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
+        let db = turso_core::Database::open_file(
+            io.clone(),
+            db_temp.path().to_str().unwrap(),
+            Arc::new(SqliteDialect),
+        )
+        .unwrap();
+        let db = Arc::new(DatabaseTape::new(db));
+
+        let mut gen = genawaiter::sync::Gen::new({
+            let db = db.clone();
+            move |coro| async move {
+                let coro: Coro<()> = coro.into();
+                let stale = db.connect(&coro).await.unwrap();
+                let other = db.connect(&coro).await.unwrap();
+
+                // The sync table is created by another connection after `stale` read its schema.
+                assert!(
+                    !super::has_table(&coro, &stale, super::TURSO_SYNC_TABLE_NAME)
+                        .await
+                        .unwrap()
+                );
+                other.execute(super::TURSO_SYNC_CREATE_TABLE).unwrap();
+                super::ensure_sync_last_change_id_table(&stale).unwrap();
+                update_last_change_id(&coro, &stale, "client-a", 1, 7)
+                    .await
+                    .unwrap();
+
+                // The sync table is dropped by another connection after `stale` read its schema.
+                stale
+                    .execute("SELECT COUNT(*) FROM turso_sync_last_change_id")
+                    .unwrap();
+                other
+                    .execute("DROP TABLE turso_sync_last_change_id")
+                    .unwrap();
+                super::ensure_sync_last_change_id_table(&stale).unwrap();
+                update_last_change_id(&coro, &stale, "client-a", 2, 9)
+                    .await
+                    .unwrap();
+
+                super::read_last_change_id(&coro, &other, "client-a")
+                    .await
+                    .unwrap()
+            }
+        });
+        let last_change_id = loop {
+            match gen.resume_with(Ok(())) {
+                genawaiter::GeneratorState::Yielded(..) => io.step().unwrap(),
+                genawaiter::GeneratorState::Complete(result) => break result,
+            }
+        };
+        assert_eq!(last_change_id, (2, Some(9)));
+    }
+
     #[test]
     fn sql_table_name_filter_agrees_with_is_logically_replayable_table() {
         let names = [
