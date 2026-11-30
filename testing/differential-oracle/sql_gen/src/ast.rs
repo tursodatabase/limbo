@@ -696,6 +696,8 @@ pub enum JoinType {
     Right,
     Full,
     Cross,
+    /// A comma in the FROM list (`FROM a, b`).
+    Comma,
 }
 
 impl fmt::Display for JoinType {
@@ -706,6 +708,7 @@ impl fmt::Display for JoinType {
             JoinType::Right => write!(f, "RIGHT JOIN"),
             JoinType::Full => write!(f, "FULL JOIN"),
             JoinType::Cross => write!(f, "CROSS JOIN"),
+            JoinType::Comma => write!(f, ","),
         }
     }
 }
@@ -838,7 +841,11 @@ impl fmt::Display for SelectStmt {
             if join.natural {
                 write!(f, " NATURAL")?;
             }
-            write!(f, " {} {}", join.join_type, join.table)?;
+            if join.join_type == JoinType::Comma {
+                write!(f, ", {}", join.table)?;
+            } else {
+                write!(f, " {} {}", join.join_type, join.table)?;
+            }
             if let Some(alias) = &join.alias {
                 write!(f, " AS {alias}")?;
             }
@@ -1099,7 +1106,11 @@ impl fmt::Display for UpdateStmt {
             if join.natural {
                 write!(f, " NATURAL")?;
             }
-            write!(f, " {} {}", join.join_type, join.table)?;
+            if join.join_type == JoinType::Comma {
+                write!(f, ", {}", join.table)?;
+            } else {
+                write!(f, " {} {}", join.join_type, join.table)?;
+            }
             if let Some(alias) = &join.alias {
                 write!(f, " AS {alias}")?;
             }
@@ -1668,6 +1679,20 @@ impl Expr {
         Expr::FunctionCall(FunctionCallExpr {
             name,
             args,
+            star: false,
+            distinct: false,
+            order_by: Vec::new(),
+            filter: None,
+        })
+    }
+
+    /// Create a `COUNT(*)` call (records to context).
+    pub fn count_star(ctx: &mut Context) -> Self {
+        ctx.record(ExprKind::FunctionCall);
+        Expr::FunctionCall(FunctionCallExpr {
+            name: "COUNT".to_string(),
+            args: Vec::new(),
+            star: true,
             distinct: false,
             order_by: Vec::new(),
             filter: None,
@@ -1685,6 +1710,7 @@ impl Expr {
         Expr::FunctionCall(FunctionCallExpr {
             name,
             args,
+            star: false,
             distinct: false,
             order_by: Vec::new(),
             filter: Some(Box::new(filter)),
@@ -2075,6 +2101,9 @@ pub enum UnaryOp {
 pub struct FunctionCallExpr {
     pub name: String,
     pub args: Vec<Expr>,
+    /// True for a call written with `*` in place of arguments, as in `COUNT(*)`.
+    /// `args` is empty when this is true.
+    pub star: bool,
     pub distinct: bool,
     pub order_by: Vec<OrderByItem>,
     pub filter: Option<Box<Expr>>,
@@ -2083,6 +2112,9 @@ pub struct FunctionCallExpr {
 impl fmt::Display for FunctionCallExpr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}(", self.name)?;
+        if self.star {
+            write!(f, "*")?;
+        }
         if self.distinct {
             write!(f, "DISTINCT ")?;
         }

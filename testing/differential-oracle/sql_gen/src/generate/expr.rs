@@ -122,8 +122,12 @@ fn filter_by_depth_validity<C: Capabilities>(
     let max_subquery_depth = generator.policy().max_subquery_depth;
     let subquery_depth = ctx.subquery_depth();
     let weights = generator.policy().expr_weights.clone();
+    let has_tables = !ctx.tables_in_scope().is_empty();
 
     candidates.filter_map(move |kind| {
+        if kind == ExprKind::ColumnRef && !has_tables {
+            return None;
+        }
         let valid = is_expr_valid_for_depth(
             kind,
             depth,
@@ -279,7 +283,13 @@ fn generate_literal_expr<C: Capabilities>(
         .map(|c| c.data_type)
         .collect();
     let data_type = if all_cols.is_empty() {
-        DataType::Integer
+        *ctx.choose(&[
+            DataType::Integer,
+            DataType::Real,
+            DataType::Text,
+            DataType::Blob,
+        ])
+        .unwrap()
     } else {
         *ctx.choose(&all_cols).unwrap()
     };

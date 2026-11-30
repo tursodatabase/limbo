@@ -1030,6 +1030,7 @@ pub struct JoinTypeWeights {
     pub right: u32,
     pub full: u32,
     pub cross: u32,
+    pub comma: u32,
 }
 
 impl Default for JoinTypeWeights {
@@ -1040,6 +1041,7 @@ impl Default for JoinTypeWeights {
             right: 30,
             full: 30,
             cross: 15,
+            comma: 15,
         }
     }
 }
@@ -1245,8 +1247,14 @@ pub struct SelectConfig {
     /// Highest window-frame feature set the generator may use.
     pub window_frame_policy: WindowFramePolicy,
 
-    // Stubs (not yet implemented, probability 0.0)
-    /// Probability of generating a derived table (subquery in FROM).
+    /// Probability that a top-level SELECT has no FROM clause.
+    pub tableless_probability: f64,
+
+    /// Probability that a SELECT without FROM has a WHERE clause.
+    pub tableless_where_probability: f64,
+
+    /// Probability that a top-level SELECT reads from a subquery in FROM
+    /// instead of a table.
     pub derived_table_probability: f64,
 }
 
@@ -1290,8 +1298,9 @@ impl Default for SelectConfig {
             compound_limit_probability: 0.3,
             compound_where_probability: 0.5,
             compound_operator_weights: CompoundOperatorWeights::default(),
-            // Stubs
-            derived_table_probability: 0.0,
+            tableless_probability: 0.05,
+            tableless_where_probability: 0.3,
+            derived_table_probability: 0.1,
             // Off by default — the differential fuzzer's window_fuzzer
             // mode and any explicit window-function test should set
             // this themselves.
@@ -2025,6 +2034,10 @@ pub struct ExprConfig {
     /// comparing two random expressions.
     pub pattern_from_column_probability: f64,
 
+    /// Probability that an aggregate call is `COUNT(*)` instead of an
+    /// aggregate function over a column.
+    pub count_star_probability: f64,
+
     /// Probability of COUNT(DISTINCT ...).
     pub aggregate_distinct_probability: f64,
 
@@ -2049,6 +2062,7 @@ impl Default for ExprConfig {
             indexed_column_condition_probability: 0.25,
             like_escape_probability: 0.25,
             pattern_from_column_probability: 0.7,
+            count_star_probability: 0.25,
             aggregate_distinct_probability: 0.2,
             aggregate_filter_probability: 0.3,
             aggregate_order_by_probability: 0.3,

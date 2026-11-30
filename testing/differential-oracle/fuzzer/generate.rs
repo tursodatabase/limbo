@@ -160,6 +160,7 @@ impl WeightProfile {
             config.join_config.join_type_weights.right = 25;
             config.join_config.join_type_weights.full = 25;
             config.join_config.join_type_weights.cross = 5;
+            config.join_config.join_type_weights.comma = 10;
             config.join_config.natural_join_probability = 0.2;
             config.join_config.join_constraint_probability = 0.85;
             config.join_config.using_probability = 0.35;
