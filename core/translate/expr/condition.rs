@@ -132,7 +132,7 @@ pub(super) fn translate_in_list(
                         rhs: rhs_reg,
                         target_pc: label_ok,
                         flags: cmp_flags,
-                        collation,
+                        collation: collation.clone(),
                     });
                 } else {
                     program.emit_insn(Insn::NotNull {
@@ -146,7 +146,7 @@ pub(super) fn translate_in_list(
                     rhs: rhs_reg,
                     target_pc: condition_metadata.jump_target_when_false,
                     flags: cmp_flags.jump_if_null(),
-                    collation,
+                    collation: collation.clone(),
                 });
             } else {
                 program.emit_insn(Insn::IsNull {

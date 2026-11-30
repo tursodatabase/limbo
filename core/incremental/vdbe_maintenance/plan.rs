@@ -637,9 +637,10 @@ fn key_column(
 ) -> Result<dag::KeyColumn> {
     let collation =
         supported_key_collation(ExprContext::new(Some(tables), resolver).expr_collation(expr)?)?;
+    let ambiguous = collation != CollationSeq::BINARY || stored_affinity(expr, tables).is_none();
     Ok(dag::KeyColumn {
         collation,
-        ambiguous: collation != CollationSeq::BINARY || stored_affinity(expr, tables).is_none(),
+        ambiguous,
     })
 }
 
@@ -664,11 +665,11 @@ fn set_op_key_column(
         .collect::<Vec<_>>();
     let mixes_integers_and_reals =
         affinities.contains(&Some(Affinity::Integer)) && affinities.contains(&Some(Affinity::Real));
+    let ambiguous =
+        collation != CollationSeq::BINARY || affinities.contains(&None) || mixes_integers_and_reals;
     Ok(dag::KeyColumn {
         collation,
-        ambiguous: collation != CollationSeq::BINARY
-            || affinities.contains(&None)
-            || mixes_integers_and_reals,
+        ambiguous,
     })
 }
 
@@ -889,7 +890,7 @@ impl MaintenancePlan {
                         .as_ref()
                         .is_some_and(|column| crate::util::exprs_are_equivalent(column, expr))
                 })
-                .and_then(|position| chosen[input][position])
+                .and_then(|position| chosen[input][position].clone())
         };
         for (node_id, node) in dag.nodes.iter().enumerate() {
             let width = dag.output_schema(node_id).len();
@@ -909,7 +910,7 @@ impl MaintenancePlan {
                 } => [&chosen[inputs[0]], &chosen[inputs[1]]]
                     .into_iter()
                     .flatten()
-                    .copied()
+                    .cloned()
                     .collect(),
                 dag::OpNode::Join { inputs, .. } => chosen[inputs[0]].clone(),
                 dag::OpNode::Pad {
@@ -917,7 +918,7 @@ impl MaintenancePlan {
                     before,
                     after,
                 } => std::iter::repeat_n(None, before.len())
-                    .chain(chosen[*input].iter().copied())
+                    .chain(chosen[*input].iter().cloned())
                     .chain(std::iter::repeat_n(None, after.len()))
                     .collect(),
                 dag::OpNode::Aggregate {
@@ -931,9 +932,9 @@ impl MaintenancePlan {
                     // A key or MIN/MAX value is chosen here when its class can
                     // hold several exact values, and otherwise stays chosen
                     // when its input column was.
-                    let chosen_value = |expr, key: dag::KeyColumn| {
+                    let chosen_value = |expr, key: &dag::KeyColumn| {
                         if key.ambiguous {
-                            Some(key.collation)
+                            Some(key.collation.clone())
                         } else {
                             passed_on(&chosen, *input, expr)
                         }
@@ -941,7 +942,7 @@ impl MaintenancePlan {
                     group_exprs
                         .iter()
                         .zip(group_keys)
-                        .map(|(expr, key)| chosen_value(expr, *key))
+                        .map(|(expr, key)| chosen_value(expr, key))
                         .chain(
                             aggregates
                                 .iter()
@@ -952,7 +953,7 @@ impl MaintenancePlan {
                                             AggFunc::Min | AggFunc::Max,
                                             Some(key),
                                             Some(argument),
-                                        ) => chosen_value(argument, *key),
+                                        ) => chosen_value(argument, key),
                                         _ => None,
                                     }
                                 }),
@@ -968,8 +969,12 @@ impl MaintenancePlan {
                         key_columns
                             .get(index)
                             .filter(|key| key.ambiguous)
-                            .map(|key| key.collation)
-                            .or_else(|| inputs.iter().find_map(|input| chosen[*input][index]))
+                            .map(|key| key.collation.clone())
+                            .or_else(|| {
+                                inputs
+                                    .iter()
+                                    .find_map(|input| chosen[*input][index].clone())
+                            })
                     })
                     .collect(),
             };
@@ -1709,7 +1714,7 @@ fn plan_auxiliary_tables(
                 .iter()
                 .enumerate()
                 .filter_map(|(aggregate_index, value_key)| {
-                    value_key.map(|value_key| {
+                    value_key.clone().map(|value_key| {
                         let table_name = table_name(&format!("__a{aggregate_index}"));
                         let create_sql =
                             aggregate_multiset_table_sql(&table_name, group_keys, value_key);
@@ -1849,7 +1854,7 @@ fn state_table_sql(state_table_name: &str, node: &dag::OpNode) -> Result<String>
         } => {
             let mut columns = Vec::new();
             for (i, key) in group_keys.iter().enumerate() {
-                columns.push(format!("g{i}{}", collate_clause(key.collation)));
+                columns.push(format!("g{i}{}", collate_clause(key.collation.clone())));
             }
             for i in 0..aggregates.len() {
                 columns.push(format!("v{i}"));
@@ -1880,7 +1885,7 @@ fn state_table_sql(state_table_name: &str, node: &dag::OpNode) -> Result<String>
                 ));
             }
             let mut columns: Vec<String> = (0..*arity)
-                .map(|i| format!("c{i}{}", collate_clause(key_columns[i].collation)))
+                .map(|i| format!("c{i}{}", collate_clause(key_columns[i].collation.clone())))
                 .collect();
             for i in 0..*prefix_len {
                 columns.push(format!("cnt{i}"));
@@ -1923,7 +1928,10 @@ fn aggregate_multiset_table_sql(
     let mut key = Vec::with_capacity(group_keys.len() + 4);
     let mut columns = Vec::with_capacity(group_keys.len() + 5);
     for (i, group_key) in group_keys.iter().enumerate() {
-        columns.push(format!("g{i}{}", collate_clause(group_key.collation)));
+        columns.push(format!(
+            "g{i}{}",
+            collate_clause(group_key.collation.clone())
+        ));
         key.push(format!("g{i}"));
     }
     columns.push(format!("val{}", collate_clause(value_key.collation)));
@@ -1953,7 +1961,7 @@ fn class_members_table_sql(table_name: &str, keys: &[dag::KeyColumn]) -> String 
     let mut columns = keys
         .iter()
         .enumerate()
-        .map(|(i, column)| format!("c{i}{}", collate_clause(column.collation)))
+        .map(|(i, column)| format!("c{i}{}", collate_clause(column.collation.clone())))
         .collect::<Vec<_>>();
     let members = member_column_names(keys.len());
     columns.extend(members.iter().cloned());

@@ -2743,20 +2743,22 @@ impl Insn {
             | Insn::Lt { collation, .. }
             | Insn::Le { collation, .. }
             | Insn::Gt { collation, .. }
-            | Insn::Ge { collation, .. } => vec![*collation],
-            Insn::Compare { key_info, .. } => key_info.iter().map(|key| key.collation).collect(),
+            | Insn::Ge { collation, .. } => vec![collation.clone()],
+            Insn::Compare { key_info, .. } => {
+                key_info.iter().map(|key| key.collation.clone()).collect()
+            }
             Insn::SorterOpen { data } => data
                 .order_collations_nulls
                 .iter()
-                .map(|(_, collation, _)| *collation)
+                .map(|(_, collation, _)| collation.clone())
                 .collect(),
-            Insn::AggStep { data } => vec![data.collation],
+            Insn::AggStep { data } => vec![data.collation.clone()],
             Insn::AggFinal { collation, .. } | Insn::AggValue { collation, .. } => {
-                collation.iter().copied().collect()
+                collation.iter().cloned().collect()
             }
             Insn::HashBuild { data } => data.collations.clone(),
             Insn::HashDistinct { data } => data.collations.clone(),
-            Insn::Function { func, .. } => vec![func.collation],
+            Insn::Function { func, .. } => vec![func.collation.clone()],
             _ => Vec::new(),
         }
     }

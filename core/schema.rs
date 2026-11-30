@@ -628,7 +628,7 @@ impl TypeDef {
     /// How values of the type compare, when it has its own order.
     pub fn ordering(&self) -> Option<TypeOrdering> {
         match &self.kind {
-            TypeDefKind::Custom { ordering, .. } => *ordering,
+            TypeDefKind::Custom { ordering, .. } => ordering.clone(),
             TypeDefKind::Struct(_) | TypeDefKind::Union(_) => None,
         }
     }
@@ -8987,14 +8987,14 @@ impl Column {
     /// it has one, otherwise the declared collation, BINARY when none.
     #[inline]
     pub fn collation(&self) -> CollationSeq {
-        match self.type_ordering {
+        match self.type_ordering.clone() {
             Some(ordering) => CollationSeq::Type(ordering),
             None => CollationSeq::Text(self.collation.unwrap_or(TextCollation::Binary)),
         }
     }
     #[inline]
     pub fn type_ordering(&self) -> Option<TypeOrdering> {
-        self.type_ordering
+        self.type_ordering.clone()
     }
     /// Whether an index on this column is ordered differently from how its
     /// values compare. A custom type without an ordering is indexed by its
@@ -9011,7 +9011,7 @@ impl Column {
                 Err(_) => return true,
             }
         } else {
-            self.type_ordering
+            self.type_ordering.clone()
         };
         ordering.is_none()
             && schema

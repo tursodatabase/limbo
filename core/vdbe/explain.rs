@@ -1533,9 +1533,10 @@ pub fn insn_to_row(
                             SortOrder::Asc => "",
                             SortOrder::Desc => "-",
                         };
-                        let coll_str = match *collation {
-                            CollationSeq::BINARY => format!("{sign}B"),
-                            coll => format!("{sign}{coll}"),
+                        let coll_str = if *collation == CollationSeq::BINARY {
+                            format!("{sign}B")
+                        } else {
+                            format!("{sign}{collation}")
                         };
                         match nulls {
                             Some(crate::ast::NullsOrder::First) => format!("{coll_str} NF"),

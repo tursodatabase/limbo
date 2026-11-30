@@ -254,7 +254,9 @@ fn index_key_with_a_version_1_numeric_is_refused_before_it_is_ordered() {
         SortableIndexKey::new_from_payload_in(record.get_payload(), info(collation), TursoAllocator)
     };
 
-    let error = key(blob(&version_1), numeric).map(|_| ()).unwrap_err();
+    let error = key(blob(&version_1), numeric.clone())
+        .map(|_| ())
+        .unwrap_err();
     assert_eq!(
         error.to_string(),
         "Corrupt database: unsupported numeric blob version: 1"
@@ -351,7 +353,7 @@ fn index_key_order_matches_compare_immutable() {
             IndexInfo::new(
                 sort_orders.iter().map(|&sort_order| crate::types::KeyInfo {
                     sort_order,
-                    collation,
+                    collation: collation.clone(),
                     nulls_order: None,
                 }),
                 true,
@@ -385,7 +387,7 @@ fn index_key_order_matches_compare_immutable() {
         (SortOrder::Desc, SortOrder::Asc, CollationSeq::NOCASE),
     ] {
         let sort_orders = [first_order, second_order];
-        let full = index_info(&sort_orders, collation, 2);
+        let full = index_info(&sort_orders, collation.clone(), 2);
         let prefix = index_info(&sort_orders, collation, 1);
         for a in &values {
             for b in &values {
