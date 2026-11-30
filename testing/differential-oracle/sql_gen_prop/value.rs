@@ -192,55 +192,26 @@ pub fn null_value() -> impl Strategy<Value = SqlValue> {
 const EDGE_VALUE_WEIGHT: u32 = 3;
 const EDGE_VALUE_BASE_WEIGHT: u32 = 10;
 
-/// Values that sit on a boundary of a type: empty values, the extremes of the
-/// integer and float range, negative zero, multibyte text, text that looks
-/// like a number, and a blob that is not valid UTF-8 (SQL text literals cannot
-/// hold invalid UTF-8, so it is given as a blob). i64::MAX is left out of the
-/// integers: stored as a rowid, it makes the next automatic rowid random in
-/// both engines, so the databases would differ without a bug.
+/// The boundary values for `data_type`. The lists are shared with sql_gen and
+/// documented in `sql_gen::edge_values`.
 fn edge_values(data_type: &DataType) -> Vec<SqlValue> {
     match data_type {
-        DataType::Integer => [0, 1, -1, i64::MIN, i64::MIN + 1, i32::MAX as i64 + 1]
-            .into_iter()
-            .map(SqlValue::Integer)
+        DataType::Integer => sql_gen::edge_values::INTEGERS
+            .iter()
+            .map(|&value| SqlValue::Integer(value))
             .collect(),
-        DataType::Real => [
-            0.0,
-            -0.0,
-            1e308,
-            -1e308,
-            1e-308,
-            5e-324,
-            0.5,
-            -1.5,
-            9007199254740992.0,
-        ]
-        .into_iter()
-        .map(SqlValue::Real)
-        .collect(),
-        DataType::Text => [
-            "",
-            " ",
-            "0",
-            "-1",
-            "1e3",
-            "0x10",
-            "NULL",
-            "it's",
-            "\u{e9}",
-            "\u{65e5}\u{672c}\u{8a9e}",
-            "\u{1f600}",
-        ]
-        .into_iter()
-        .map(|s| SqlValue::Text(s.to_string()))
-        .collect(),
-        DataType::Blob => vec![
-            SqlValue::Blob(vec![]),
-            SqlValue::Blob(vec![0x00]),
-            SqlValue::Blob(vec![0xff, 0x80]),
-            SqlValue::Blob(vec![0xc3]),
-            SqlValue::Blob(b"a".to_vec()),
-        ],
+        DataType::Real => sql_gen::edge_values::REALS
+            .iter()
+            .map(|&value| SqlValue::Real(value))
+            .collect(),
+        DataType::Text => sql_gen::edge_values::TEXTS
+            .iter()
+            .map(|value| SqlValue::Text(value.to_string()))
+            .collect(),
+        DataType::Blob => sql_gen::edge_values::BLOBS
+            .iter()
+            .map(|value| SqlValue::Blob(value.to_vec()))
+            .collect(),
         DataType::Null => vec![SqlValue::Null],
     }
 }

@@ -4,7 +4,7 @@
 //! The primary oracle is the DifferentialOracle which compares Turso
 //! results against SQLite.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::{
     collections::hash_map::DefaultHasher,
     hash::{Hash, Hasher},
@@ -1287,16 +1287,32 @@ fn with_scope(select: &Select, with: Option<&With>) -> Select {
     select
 }
 
-/// Substrings of SQL whose result can differ between two runs of the same
-/// statement, so `check_reexecution` skips it.
-const NONDETERMINISTIC_MARKERS: &[&str] = &[
-    "random(",
-    "randomblob(",
-    "changes(",
-    "last_insert_rowid(",
-    "current_",
-    "'now'",
-];
+/// The lowercase `name(` of every function that sql_gen or sql_gen_prop defines
+/// as non-deterministic. A call to one can return a different value on each
+/// run of the same statement, so `check_reexecution` skips a statement that
+/// contains one. The list is read from the generators' function definitions so
+/// that a new non-deterministic function needs no edit here.
+/// The date and time functions are defined as deterministic. They depend on the
+/// clock only with the argument 'now', and no generator writes that literal or
+/// the CURRENT_TIME, CURRENT_DATE and CURRENT_TIMESTAMP keywords.
+fn nondeterministic_call_prefixes() -> &'static [String] {
+    static PREFIXES: OnceLock<Vec<String>> = OnceLock::new();
+    PREFIXES.get_or_init(|| {
+        let prop_registry = sql_gen_prop::function::builtin_functions();
+        let prop_names = prop_registry
+            .all()
+            .iter()
+            .filter(|function| !function.is_deterministic)
+            .map(|function| function.name);
+        sql_gen::functions::scalar_functions()
+            .chain(sql_gen::functions::aggregate_functions())
+            .filter(|function| !function.is_deterministic)
+            .map(|function| function.name)
+            .chain(prop_names)
+            .map(|name| format!("{}(", name.to_ascii_lowercase()))
+            .collect()
+    })
+}
 
 /// Run a SELECT on one prepared statement, stop after a few rows, reset the
 /// statement and run it to the end again. Do this twice. Every complete run must
@@ -1357,9 +1373,9 @@ fn check_reexecution(
 
 fn is_nondeterministic(sql: &str) -> bool {
     let lower = sql.to_ascii_lowercase();
-    NONDETERMINISTIC_MARKERS
+    nondeterministic_call_prefixes()
         .iter()
-        .any(|marker| lower.contains(marker))
+        .any(|prefix| lower.contains(prefix.as_str()))
 }
 
 fn parse_select(sql: &str) -> Option<Select> {
@@ -2154,6 +2170,48 @@ mod tests {
         assert!(!total("SELECT a, b FROM t ORDER BY a"));
         assert!(!total("SELECT * FROM t ORDER BY id"));
         assert!(!total("SELECT a FROM t"));
+    }
+
+    #[test]
+    fn reexecution_check_skips_every_nondeterministic_function() {
+        let prop_registry = sql_gen_prop::function::builtin_functions();
+        let prop_names = prop_registry
+            .all()
+            .iter()
+            .filter(|function| !function.is_deterministic)
+            .map(|function| function.name);
+        let names: Vec<&str> = sql_gen::functions::scalar_functions()
+            .chain(sql_gen::functions::aggregate_functions())
+            .filter(|function| !function.is_deterministic)
+            .map(|function| function.name)
+            .chain(prop_names)
+            .collect();
+        for expected in [
+            "RANDOM",
+            "RANDOMBLOB",
+            "CHANGES",
+            "TOTAL_CHANGES",
+            "LAST_INSERT_ROWID",
+        ] {
+            assert!(
+                names.contains(&expected),
+                "{expected} is not defined as non-deterministic"
+            );
+        }
+        for name in names {
+            assert!(
+                is_nondeterministic(&format!("SELECT {name}(1) FROM t")),
+                "{name} is not skipped"
+            );
+            assert!(
+                is_nondeterministic(&format!(
+                    "SELECT a FROM t WHERE a > {}()",
+                    name.to_ascii_lowercase()
+                )),
+                "lowercase {name} is not skipped"
+            );
+        }
+        assert!(!is_nondeterministic("SELECT abs(a), date(b) FROM t"));
     }
 
     #[test]
