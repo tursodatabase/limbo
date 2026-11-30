@@ -568,15 +568,16 @@ A label can give the integer a column stores for it: `'sad' = 30`. A label witho
 
 ### ALTER TYPE
 
-`ALTER TYPE` adds a label to an enum. The rows do not change: a column stores the id of a label, so a new label gets a new id.
+`ALTER TYPE` adds a label to an enum or renames one. The rows do not change: a column stores the id of a label, so a new label gets a new id and a renamed label keeps its id.
 
 ```sql
 ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok';
 ALTER TYPE mood ADD VALUE IF NOT EXISTS 'great' AFTER 'happy';
 ALTER TYPE mood ADD VALUE 'awful';
+ALTER TYPE mood RENAME VALUE 'sad' TO 'blue';
 ```
 
-Without `BEFORE` or `AFTER` the new label is the last one. A new label sorts between its neighbors, and an index on a column of the type stays in order. `ADD VALUE IF NOT EXISTS` does nothing when the label exists. Adding a label that exists, and naming a neighbor that does not exist, are errors.
+Without `BEFORE` or `AFTER` the new label is the last one. A new label sorts between its neighbors, and an index on a column of the type stays in order. `ADD VALUE IF NOT EXISTS` does nothing when the label exists. Adding a label that exists, naming a label that does not exist, and renaming a label to one that exists are errors. After a rename, the old label is no longer a label, and it can be added again later. A rename is refused when a stored object keeps the text of the label: a default, a CHECK constraint, a view, a trigger or an index WHERE clause that names it, any expression index or generated column on a table that has a column of the type, an index key or generated column that casts to the type, and the default or a CHECK constraint of an array column of the type that names the label. The error says which object depends on it.
 
 The stored `CREATE TYPE` statement of an enum ends with `IDENTITY n`, a number that the schema picks when the type is created. It tells the type from every other enum type, and it stays the same when the labels change.
 

@@ -98,10 +98,12 @@ pub fn alter_enum_values(
                 },
             );
         }
-        ast::AlterTypeBody::RenameValue { .. } => {
-            return Err(LimboError::ParseError(
-                "ALTER TYPE ... RENAME VALUE is not supported yet".to_string(),
-            ));
+        ast::AlterTypeBody::RenameValue { from, to } => {
+            let at = position_of(from)?;
+            if values.iter().any(|value| &value.label == to) {
+                return Err(already_exists(to));
+            }
+            altered[at].label.clone_from(to);
         }
     }
     Ok(Some(altered))

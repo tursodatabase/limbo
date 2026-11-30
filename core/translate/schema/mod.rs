@@ -3371,7 +3371,7 @@ fn check_name_not_cast_to(kind: &str, normalized_name: &str, resolver: &Resolver
     Ok(())
 }
 
-/// Translates `ALTER TYPE ... ADD VALUE`.
+/// Translates `ALTER TYPE ... ADD VALUE` and `ALTER TYPE ... RENAME VALUE`.
 /// The rows that hold a label store its id, so they do not change: the
 /// statement stores the type again, with the new labels, and the schema of
 /// the connection takes the new type.
@@ -3392,6 +3392,21 @@ pub fn translate_alter_type(
     let (Some(values), Some(identity)) = (type_def.enum_values(), type_def.enum_identity()) else {
         bail_parse_error!("type {normalized_name} is not an enum");
     };
+    if let ast::AlterTypeBody::RenameValue { from, .. } = body {
+        let registry_key = type_registry_key(&normalized_name);
+        if let Some(owner) = find_in_any_database(resolver, |schema| {
+            find_enum_label_dependent(
+                schema,
+                resolver.catalog.dialect.as_ref(),
+                &registry_key,
+                from,
+            )
+        })? {
+            bail_parse_error!(
+                "cannot rename value '{from}' of type {normalized_name}: {owner} depends on it"
+            );
+        }
+    }
     let largest_id_seen = resolver.schema().enum_ranks().largest_id(identity);
     let Some(altered) = crate::types::alter_enum_values(values, largest_id_seen, body)? else {
         return Ok(());
@@ -3558,6 +3573,113 @@ fn find_type_use(
         }
     }
     find_cast_to_type(schema, dialect, registry_key)
+}
+
+/// Describes the first stored object of `schema` whose meaning changes when
+/// label `label` of the enum type `registry_key` is renamed: an expression
+/// that mentions the label, and an index key or a generated column on a
+/// table that has a column of the type, because those keep the text of the
+/// labels they were computed from. A domain over the type counts as the type.
+fn find_enum_label_dependent(
+    schema: &Schema,
+    dialect: &dyn crate::dialect::Dialect,
+    registry_key: &str,
+    label: &str,
+) -> Result<Option<String>> {
+    let quoted_label = format!("'{}'", label.replace('\'', "''"));
+    let domains_over_type: Vec<&Arc<TypeDef>> = schema
+        .type_registry
+        .values()
+        .filter(|type_def| type_def.is_domain)
+        .filter(|type_def| {
+            schema
+                .resolve_type_unchecked(&type_def.name)
+                .ok()
+                .flatten()
+                .is_some_and(|resolved| {
+                    resolved
+                        .chain
+                        .iter()
+                        .any(|link| type_registry_key(&link.name) == registry_key)
+                })
+        })
+        .collect();
+    let is_the_type = |name: &str| {
+        let key = type_registry_key(name);
+        key == registry_key
+            || domains_over_type
+                .iter()
+                .any(|domain| type_registry_key(&domain.name) == key)
+    };
+    let has_column_of_type = |table: &Table| {
+        table
+            .columns()
+            .iter()
+            .any(|column| is_the_type(&column.ty_str))
+    };
+    let is_the_label = |expr: &ast::Expr| matches!(expr, ast::Expr::Literal(ast::Literal::String(text)) if *text == quoted_label);
+    let casts_to_the_type = |expr: &ast::Expr| {
+        matches!(
+            expr,
+            ast::Expr::Cast { type_name: Some(type_name), .. } if is_the_type(&type_name.name)
+        )
+    };
+    let has_array_of_the_type = |table: &Table| {
+        table
+            .columns()
+            .iter()
+            .any(|column| column.is_array() && is_the_type(&column.ty_str))
+    };
+    let mentions_label_in_a_list = |expr: &ast::Expr| matches!(expr, ast::Expr::Literal(ast::Literal::String(text)) if text.contains(label));
+    for domain in &domains_over_type {
+        let mut mentions_label = false;
+        let exprs = domain
+            .default_expr()
+            .into_iter()
+            .chain(domain.domain_checks.iter().map(|check| &*check.check));
+        for expr in exprs {
+            walk_expr(expr, &mut |expr| {
+                mentions_label |= is_the_label(expr);
+                Ok(WalkControl::Continue)
+            })?;
+        }
+        if mentions_label {
+            return Ok(Some(format!("domain {}", domain.name)));
+        }
+    }
+    let mut dependent = None;
+    walk_schema_expressions(schema, dialect, &mut |namespace, owner, expr| {
+        if dependent.is_none() {
+            let keeps_label_text = match &owner {
+                SchemaExprOwner::GeneratedColumn { table, .. } => {
+                    has_column_of_type(table) || casts_to_the_type(expr)
+                }
+                SchemaExprOwner::Index(index) => {
+                    casts_to_the_type(expr)
+                        || schema
+                            .get_table(namespace, &index.table_name)
+                            .is_some_and(|table| has_column_of_type(&table))
+                }
+                _ => false,
+            };
+            let names_label_in_an_array = match &owner {
+                SchemaExprOwner::ColumnDefault { column, .. } => {
+                    column.is_array() && is_the_type(&column.ty_str)
+                }
+                SchemaExprOwner::CheckConstraint { table, .. } => has_array_of_the_type(table),
+                _ => false,
+            } && mentions_label_in_a_list(expr);
+            if keeps_label_text || names_label_in_an_array || is_the_label(expr) {
+                dependent = Some(owner.to_string());
+            }
+        }
+        Ok(if dependent.is_some() {
+            WalkControl::SkipChildren
+        } else {
+            WalkControl::Continue
+        })
+    })?;
+    Ok(dependent)
 }
 
 /// Describes the first stored expression in `schema` that casts to the type.
