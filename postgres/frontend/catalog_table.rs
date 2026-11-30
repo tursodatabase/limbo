@@ -32,8 +32,9 @@ use turso_core::native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModul
 use turso_core::schema::{BTreeTable, Schema};
 use turso_core::types::{IOCompletions, IOResultOr};
 use turso_core::{
-    Completion, Connection, IOResult, LimboError, NamespaceId, Numeric, OpenOptions, Result,
-    Statement, StepResult, Value,
+    to_u32, CmpInsFlags, CollationSeq, Completion, Connection, CursorType, IOResult,
+    IdxInsertFlags, InsertFlags, Insn, LimboError, NamespaceId, Numeric, OpenOptions,
+    ProgramBuilder, RegisterOrLiteral, Result, Statement, StepResult, Value, MAIN_DB_ID,
 };
 use turso_ext::{
     ConstraintInfo, ConstraintOp, ConstraintUsage, IndexInfo, OrderByInfo, ResultCode,
@@ -116,6 +117,19 @@ pub(crate) struct Catalog {
     /// The name of the unique index of the catalog on its key. None when
     /// the key is the rowid.
     key_index: Option<String>,
+    /// The indexes of the stored table, which `INDEX_SQL` of the catalog
+    /// declares, in its order.
+    indexes: Vec<StoredIndex>,
+}
+
+/// An index of the stored table of a catalog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StoredIndex {
+    name: String,
+    /// The positions of the columns of the index in the catalog, in the
+    /// order of the index. A key of the index has their values and then
+    /// the rowid.
+    columns: Vec<usize>,
 }
 
 impl Catalog {
@@ -147,6 +161,10 @@ impl Catalog {
             let key_columns: Vec<&str> = key.iter().map(|&column| columns[column]).collect();
             unique_index_on(C::NAME, C::INDEX_SQL, &key_columns)
         });
+        let indexes = C::INDEX_SQL
+            .iter()
+            .map(|sql| stored_index(sql, C::NAME, &columns))
+            .collect();
         let select_list = columns.join(", ");
         let select_sql = (0..=key.len())
             .map(|prefix| {
@@ -170,7 +188,14 @@ impl Catalog {
             create_sql,
             select_sql,
             key_index,
+            indexes,
         }
+    }
+
+    /// Whether the column at `position` is declared NOT NULL.
+    #[cfg(test)]
+    pub(crate) fn column_is_not_null(&self, position: usize) -> bool {
+        self.table.columns()[position].notnull()
     }
 
     /// The name of the catalog, such as `pg_description`, which is also the
@@ -185,7 +210,7 @@ impl Catalog {
     }
 
     /// The number of columns.
-    fn column_count(&self) -> usize {
+    pub(crate) fn column_count(&self) -> usize {
         self.table.columns().len()
     }
 
@@ -313,6 +338,33 @@ fn unique_index_on(name: &str, index_sql: &[&str], columns: &[&str]) -> String {
         .unwrap_or_else(|| panic!("{name} has no unique index on ({})", columns.join(", ")))
 }
 
+/// The index of `sql`, a `CREATE INDEX` statement that the generator writes
+/// for the catalog `name`, whose columns are `columns`.
+fn stored_index(sql: &str, name: &str, columns: &[&str]) -> StoredIndex {
+    let ast::Stmt::CreateIndex {
+        idx_name,
+        columns: index_columns,
+        ..
+    } = parse_catalog_sql(sql)
+    else {
+        panic!("an index statement of {name} is not CREATE INDEX: {sql}");
+    };
+    let columns = index_columns
+        .iter()
+        .map(|column| match column.expr.as_ref() {
+            ast::Expr::Id(column) => columns
+                .iter()
+                .position(|name| *name == column.as_str())
+                .unwrap_or_else(|| panic!("an index of {name} is on no column: {sql}")),
+            other => panic!("an index of {name} is on the expression {other}"),
+        })
+        .collect();
+    StoredIndex {
+        name: idx_name.name.as_str().to_string(),
+        columns,
+    }
+}
+
 /// `sql`, a `CREATE INDEX` statement that the generator writes for the
 /// catalog `name`, as the engine writes it. Fails when the statement is
 /// not an index on the catalog, which is a bug of the generator.
@@ -323,6 +375,18 @@ fn index_sql(sql: &str, name: &str) -> String {
     };
     assert_eq!(tbl_name.as_str(), name, "an index statement of {name}");
     stmt.to_string()
+}
+
+/// The names of the columns of the catalog `C`, in the order of its
+/// `CREATE TABLE` statement.
+pub(crate) fn column_names_of<C: CatalogTable>() -> Vec<String> {
+    // FIXME(registered-types): see parse_catalog_sql.
+    let table = BTreeTable::from_stored_sql(&SqliteDialect, C::CREATE_SQL, 0, false)
+        .unwrap_or_else(|error| panic!("the CREATE TABLE of {} is malformed: {error}", C::NAME));
+    column_names(&table)
+        .into_iter()
+        .map(str::to_string)
+        .collect()
 }
 
 /// The names of the columns of `table`, in order.
@@ -663,6 +727,211 @@ fn key_of(value: &Value) -> Key {
     }
 }
 
+/// The cursors of a statement that writes the stored rows of a catalog of
+/// [`CATALOG_TABLES`]: one on the stored table, and one on each of its
+/// indexes, which `INDEX_SQL` of the catalog declares.
+///
+/// The bytecode writes the table through a cursor, which does not maintain
+/// the indexes as an INSERT or a DELETE does. So each row that it inserts
+/// or deletes also gets its key inserted in or deleted from each index.
+pub(crate) struct StoredRowWriter {
+    catalog: &'static Catalog,
+    cursor_id: usize,
+    /// The cursor of each index of `catalog.indexes`, in the same order.
+    index_cursor_ids: Vec<usize>,
+}
+
+impl StoredRowWriter {
+    /// Opens the stored table of `catalog` and its indexes for writing.
+    /// None when the database has no stored table, which only happens
+    /// outside the frontend's own open path, such as a core-level open in a
+    /// test.
+    pub(crate) fn open(
+        program: &mut ProgramBuilder,
+        schema: &Schema,
+        catalog: &'static Catalog,
+    ) -> Result<Option<Self>> {
+        // The rowid of a catalog whose key is its oid is the oid, which
+        // the writer would have to take from the row.
+        assert!(
+            !catalog.key_is_rowid(),
+            "{} is written by its oid, which the writer does not do",
+            catalog.name()
+        );
+        let table_name = catalog.name();
+        let Some(table) = schema.get_btree_table(NamespaceId::ROOT, table_name) else {
+            return Ok(None);
+        };
+        let cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(Arc::clone(&table)));
+        program.emit_insn(Insn::OpenWrite {
+            cursor_id,
+            root_page: RegisterOrLiteral::Literal(table.root_page),
+            db: MAIN_DB_ID,
+        });
+        let index_cursor_ids = catalog
+            .indexes
+            .iter()
+            .map(|stored_index| {
+                let index = schema
+                    .get_index(NamespaceId::ROOT, table_name, &stored_index.name)
+                    .cloned()
+                    .ok_or_else(|| {
+                        LimboError::Corrupt(format!(
+                            "{table_name} has no index {}",
+                            stored_index.name
+                        ))
+                    })?;
+                let index_cursor_id = program.alloc_cursor_index(None, &index)?;
+                program.emit_insn(Insn::OpenWrite {
+                    cursor_id: index_cursor_id,
+                    root_page: RegisterOrLiteral::Literal(index.root_page),
+                    db: MAIN_DB_ID,
+                });
+                Ok(index_cursor_id)
+            })
+            .collect::<Result<_>>()?;
+        Ok(Some(Self {
+            catalog,
+            cursor_id,
+            index_cursor_ids,
+        }))
+    }
+
+    /// Inserts the row whose values are in the registers from `row_reg`,
+    /// one for each column of the catalog, and its index keys.
+    pub(crate) fn insert(&self, program: &mut ProgramBuilder, row_reg: usize) {
+        let column_count = self.catalog.column_count();
+        let rowid_reg = program.alloc_register();
+        program.emit_insn(Insn::NewRowid {
+            cursor: self.cursor_id,
+            rowid_reg,
+            prev_largest_reg: 0,
+        });
+        let record_reg = program.alloc_register();
+        program.emit_insn(Insn::MakeRecord {
+            start_reg: to_u32(row_reg),
+            count: to_u32(column_count),
+            dest_reg: to_u32(record_reg),
+            index_name: None,
+            affinity_str: None,
+        });
+        program.emit_insn(Insn::Insert {
+            cursor: self.cursor_id,
+            key_reg: rowid_reg,
+            record_reg,
+            flag: InsertFlags::new()
+                .skip_last_rowid()
+                .skip_all_change_counts(),
+            table_name: self.catalog.name().to_string(),
+        });
+        for (index, &index_cursor_id) in self.catalog.indexes.iter().zip(&self.index_cursor_ids) {
+            let key_reg = emit_index_key(program, index, rowid_reg, |program, column, dest| {
+                program.emit_insn(Insn::Copy {
+                    src_reg: row_reg + column,
+                    dst_reg: dest,
+                    extra_amount: 0,
+                });
+            });
+            let key_len = index.columns.len() + 1;
+            let key_record_reg = program.alloc_register();
+            program.emit_insn(Insn::MakeRecord {
+                start_reg: to_u32(key_reg),
+                count: to_u32(key_len),
+                dest_reg: to_u32(key_record_reg),
+                index_name: Some(index.name.clone()),
+                affinity_str: None,
+            });
+            program.emit_insn(Insn::IdxInsert {
+                cursor_id: index_cursor_id,
+                record_reg: key_record_reg,
+                unpacked_start: Some(key_reg),
+                unpacked_count: Some(to_u32(key_len)),
+                flags: IdxInsertFlags::new(),
+            });
+        }
+    }
+
+    /// Deletes the stored rows whose column `column` is equal to the value
+    /// in `value_reg`, and their index keys.
+    pub(crate) fn delete_where(
+        &self,
+        program: &mut ProgramBuilder,
+        column: usize,
+        value_reg: usize,
+    ) {
+        let loop_end = program.allocate_label();
+        program.emit_insn(Insn::Rewind {
+            cursor_id: self.cursor_id,
+            pc_if_empty: loop_end,
+        });
+        let loop_start = program.allocate_label();
+        program.preassign_label_to_next_insn(loop_start);
+        let next = program.allocate_label();
+
+        let column_reg = program.alloc_register();
+        program.emit_column_or_rowid(self.cursor_id, column, column_reg);
+        program.emit_insn(Insn::Ne {
+            lhs: column_reg,
+            rhs: value_reg,
+            target_pc: next,
+            flags: CmpInsFlags::default().jump_if_null(),
+            collation: CollationSeq::for_internal_values(),
+        });
+        let rowid_reg = program.alloc_register();
+        program.emit_insn(Insn::RowId {
+            cursor_id: self.cursor_id,
+            dest: rowid_reg,
+        });
+        for (index, &index_cursor_id) in self.catalog.indexes.iter().zip(&self.index_cursor_ids) {
+            let key_reg = emit_index_key(program, index, rowid_reg, |program, column, dest| {
+                program.emit_column_or_rowid(self.cursor_id, column, dest);
+            });
+            program.emit_insn(Insn::IdxDelete {
+                start_reg: key_reg,
+                num_regs: index.columns.len() + 1,
+                cursor_id: index_cursor_id,
+                raise_error_if_no_matching_entry: true,
+            });
+        }
+        // Marked as part of an update so that changes() does not count it.
+        program.emit_insn(Insn::Delete {
+            cursor_id: self.cursor_id,
+            table_name: self.catalog.name().to_string(),
+            is_part_of_update: true,
+        });
+
+        program.preassign_label_to_next_insn(next);
+        program.emit_insn(Insn::Next {
+            cursor_id: self.cursor_id,
+            pc_if_next: loop_start,
+            fullscan: false,
+            is_index: false,
+        });
+        program.preassign_label_to_next_insn(loop_end);
+    }
+}
+
+/// Puts a key of `index` in new registers and returns the first one: the
+/// value of each column of the index, which `column_value` puts in a
+/// register, and then the rowid in `rowid_reg`.
+fn emit_index_key(
+    program: &mut ProgramBuilder,
+    index: &StoredIndex,
+    rowid_reg: usize,
+    mut column_value: impl FnMut(&mut ProgramBuilder, usize, usize),
+) -> usize {
+    let key_reg = program.alloc_registers(index.columns.len() + 1);
+    for (position, &column) in index.columns.iter().enumerate() {
+        column_value(program, column, key_reg + position);
+    }
+    program.emit_insn(Insn::Copy {
+        src_reg: rowid_reg,
+        dst_reg: key_reg + index.columns.len(),
+        extra_amount: 0,
+    });
+    key_reg
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -700,6 +969,34 @@ mod tests {
                 "SELECT {}, rowid FROM pg_collation WHERE oid = ?1",
                 collation.columns().join(", ")
             )
+        );
+    }
+
+    /// The writer maintains each index that `INDEX_SQL` of the catalog
+    /// declares, on the columns that it names.
+    #[test]
+    fn the_stored_indexes_are_those_of_the_catalog() {
+        let attribute = Catalog::of::<PgAttribute>();
+        assert_eq!(
+            attribute.indexes,
+            [
+                StoredIndex {
+                    name: "pg_attribute_relid_attnam_index".to_string(),
+                    columns: vec![0, 1],
+                },
+                StoredIndex {
+                    name: "pg_attribute_relid_attnum_index".to_string(),
+                    columns: vec![0, 4],
+                },
+            ]
+        );
+        assert_eq!(attribute.indexes.len(), PgAttribute::INDEX_SQL.len());
+        assert_eq!(
+            Catalog::of::<PgDescription>().indexes,
+            [StoredIndex {
+                name: "pg_description_o_c_o_index".to_string(),
+                columns: vec![0, 1, 2],
+            }]
         );
     }
 

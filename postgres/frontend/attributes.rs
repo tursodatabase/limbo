@@ -27,15 +27,12 @@
 //!   statement cannot read them.
 
 use std::ops::Range;
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 
 use turso_core::ast;
 use turso_core::namespace::NamespaceId;
 use turso_core::schema::{BTreeTable, Column, Index, Schema};
-use turso_core::{
-    to_u32, CmpInsFlags, CollationSeq, Connection, CursorType, Dialect, IdxInsertFlags,
-    InsertFlags, Insn, LimboError, ProgramBuilder, RegisterOrLiteral, Result, Value, MAIN_DB_ID,
-};
+use turso_core::{Connection, Dialect, Insn, ProgramBuilder, Result, Value};
 use turso_pg_catalog::{BuiltinRows, CatalogTable, PgAttribute};
 use turso_pg_parser::quote_identifier;
 
@@ -43,21 +40,21 @@ use crate::catalog::{
     attribute_type_oid, attribute_typmod, builtin_catalog_columns, catalog_column_type_oid,
     type_storage, PostgresDialect, BUILTIN_CATALOGS,
 };
+use crate::catalog_table::{self, StoredRowWriter};
 
-/// The positions of the columns of `pg_attribute` that the frontend reads
-/// or that are in an index, in the order of `postgres.bki`.
-pub(crate) const ATTRELID: usize = 0;
-pub(crate) const ATTNAME: usize = 1;
-pub(crate) const ATTNUM: usize = 4;
-const COLUMN_COUNT: usize = 25;
+/// The names of the columns of `pg_attribute`, in the order of its
+/// `CREATE TABLE` statement in `turso_pg_catalog`.
+static COLUMNS: LazyLock<Vec<String>> =
+    LazyLock::new(catalog_table::column_names_of::<PgAttribute>);
 
-/// The unique indexes of the stored table, which `postgres.bki` declares.
-const NAME_INDEX: &str = "pg_attribute_relid_attnam_index";
-const NUMBER_INDEX: &str = "pg_attribute_relid_attnum_index";
-
-/// The number of columns of a key of an index of the stored table: the two
-/// columns of the index and the rowid.
-const INDEX_KEY_LEN: usize = 3;
+/// The position of the column `name` of `pg_attribute`. Fails when the
+/// catalog has no such column, which is a bug of the caller.
+fn column(name: &str) -> usize {
+    COLUMNS
+        .iter()
+        .position(|column| column == name)
+        .unwrap_or_else(|| panic!("pg_attribute has no column {name}"))
+}
 
 /// A column of a relation, as a row of `pg_attribute` describes it, without
 /// its relation and its number.
@@ -129,34 +126,34 @@ impl Attribute {
     /// replace them.
     fn row(&self, attrelid: i64, attnum: usize) -> Vec<Value> {
         let boolean = |value: bool| Value::from_i64(i64::from(value));
-        let row = vec![
-            Value::from_i64(attrelid),            // attrelid
-            Value::build_text(self.name.clone()), // attname
-            Value::from_i64(self.type_oid),       // atttypid
-            Value::from_i64(-1),                  // attlen
-            Value::from_i64(attnum as i64),       // attnum
-            Value::from_i64(self.typmod),         // atttypmod
-            Value::from_i64(self.dimensions),     // attndims
-            boolean(true),                        // attbyval
-            Value::build_text("i"),               // attalign
-            Value::build_text(self.storage),      // attstorage
-            Value::build_text(""),                // attcompression
-            boolean(self.not_null),               // attnotnull
-            boolean(self.has_default),            // atthasdef
-            boolean(false),                       // atthasmissing
-            Value::build_text(self.identity),     // attidentity
-            Value::build_text(self.generated),    // attgenerated
-            boolean(false),                       // attisdropped
-            boolean(true),                        // attislocal
-            Value::from_i64(0),                   // attinhcount
-            Value::from_i64(0),                   // attcollation
-            Value::Null,                          // attstattarget: the default
-            Value::Null,                          // attacl
-            Value::Null,                          // attoptions
-            Value::Null,                          // attfdwoptions
-            Value::Null,                          // attmissingval
-        ];
-        debug_assert_eq!(row.len(), COLUMN_COUNT);
+        // The columns that are not set stay NULL: `attstattarget` has the
+        // default target, and the column has no privileges, no options and
+        // no missing value.
+        let mut row = vec![Value::Null; COLUMNS.len()];
+        for (name, value) in [
+            ("attrelid", Value::from_i64(attrelid)),
+            ("attname", Value::build_text(self.name.clone())),
+            ("atttypid", Value::from_i64(self.type_oid)),
+            ("attlen", Value::from_i64(-1)),
+            ("attnum", Value::from_i64(attnum as i64)),
+            ("atttypmod", Value::from_i64(self.typmod)),
+            ("attndims", Value::from_i64(self.dimensions)),
+            ("attbyval", boolean(true)),
+            ("attalign", Value::build_text("i")),
+            ("attstorage", Value::build_text(self.storage)),
+            ("attcompression", Value::build_text("")),
+            ("attnotnull", boolean(self.not_null)),
+            ("atthasdef", boolean(self.has_default)),
+            ("atthasmissing", boolean(false)),
+            ("attidentity", Value::build_text(self.identity)),
+            ("attgenerated", Value::build_text(self.generated)),
+            ("attisdropped", boolean(false)),
+            ("attislocal", boolean(true)),
+            ("attinhcount", Value::from_i64(0)),
+            ("attcollation", Value::from_i64(0)),
+        ] {
+            row[column(name)] = value;
+        }
         row
     }
 }
@@ -305,7 +302,7 @@ struct AttributeRows {
 impl AttributeRows {
     /// The value of the key column with this number, from 0, of a row.
     fn key_value(row: &[Value], column: usize) -> i64 {
-        row[[ATTRELID, ATTNUM][column]]
+        row[PgAttribute::ROWS.key_columns()[column]]
             .as_int()
             .expect("the key columns of pg_attribute are integers")
     }
@@ -346,11 +343,14 @@ impl BuiltinRows for AttributeRows {
     }
 
     fn key_columns(&self) -> &'static [usize] {
-        &[ATTRELID, ATTNUM]
+        PgAttribute::ROWS.key_columns()
     }
 
     fn key_range(&self, prefix: &[i64]) -> Range<usize> {
-        assert!(prefix.len() <= 2, "a key of pg_attribute has 2 columns");
+        assert!(
+            prefix.len() <= self.key_columns().len(),
+            "a key prefix of pg_attribute is longer than its key"
+        );
         let start = self
             .rows
             .partition_point(|row| Self::compare_key(row, prefix).is_lt());
@@ -361,56 +361,16 @@ impl BuiltinRows for AttributeRows {
     }
 }
 
-/// The cursors of a statement that writes the stored rows of
-/// `pg_attribute`: one on the table and one on each of its indexes.
-///
-/// The bytecode writes the table through a cursor, which does not maintain
-/// the indexes as an INSERT or a DELETE does. So each row that it inserts or
-/// deletes also gets its index keys inserted or deleted.
-pub(crate) struct AttributeWriter {
-    table_name: String,
-    cursor_id: usize,
-    /// The name of each index and its cursor: the index on `attname`, then
-    /// the index on `attnum`.
-    indexes: [(String, usize); 2],
-}
+/// The writer of the stored rows of `pg_attribute` for one statement.
+pub(crate) struct AttributeWriter(StoredRowWriter);
 
 impl AttributeWriter {
     /// Opens the stored table and its indexes for writing. None when the
     /// database has no stored table, which only happens outside the
     /// frontend's own open path, such as a core-level open in a test.
     pub(crate) fn open(program: &mut ProgramBuilder, schema: &Schema) -> Result<Option<Self>> {
-        let table_name = PgAttribute::NAME;
-        let Some(table) = schema.get_btree_table(NamespaceId::ROOT, table_name) else {
-            return Ok(None);
-        };
-        let cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(Arc::clone(&table)));
-        program.emit_insn(Insn::OpenWrite {
-            cursor_id,
-            root_page: RegisterOrLiteral::Literal(table.root_page),
-            db: MAIN_DB_ID,
-        });
-        let mut open_index = |index_name: &str| -> Result<(String, usize)> {
-            let index = schema
-                .get_index(NamespaceId::ROOT, table_name, index_name)
-                .cloned()
-                .ok_or_else(|| {
-                    LimboError::Corrupt(format!("{table_name} has no index {index_name}"))
-                })?;
-            let index_cursor_id = program.alloc_cursor_index(None, &index)?;
-            program.emit_insn(Insn::OpenWrite {
-                cursor_id: index_cursor_id,
-                root_page: RegisterOrLiteral::Literal(index.root_page),
-                db: MAIN_DB_ID,
-            });
-            Ok((index_name.to_string(), index_cursor_id))
-        };
-        let indexes = [open_index(NAME_INDEX)?, open_index(NUMBER_INDEX)?];
-        Ok(Some(Self {
-            table_name: table_name.to_string(),
-            cursor_id,
-            indexes,
-        }))
+        let catalog = catalog_table::catalog::<PgAttribute>();
+        Ok(StoredRowWriter::open(program, schema, catalog)?.map(Self))
     }
 
     /// Replaces the rows of the existing relation with oid `attrelid` with
@@ -435,62 +395,24 @@ impl AttributeWriter {
         attrelid_reg: usize,
         attributes: &[Attribute],
     ) {
+        let attrelid = column("attrelid");
         for (position, attribute) in attributes.iter().enumerate() {
-            // The oid of a relation that the statement creates is only in a
-            // register, so the row gets it from there.
             let row = attribute.row(0, position + 1);
-            let row_reg = program.alloc_registers(COLUMN_COUNT);
-            program.emit_insn(Insn::Copy {
-                src_reg: attrelid_reg,
-                dst_reg: row_reg + ATTRELID,
-                extra_amount: 0,
-            });
-            for (column, value) in row.iter().enumerate().skip(ATTRELID + 1) {
-                emit_value(program, value, row_reg + column);
+            let row_reg = program.alloc_registers(row.len());
+            for (column, value) in row.iter().enumerate() {
+                // The oid of a relation that the statement creates is only
+                // in a register, so the row gets it from there.
+                if column == attrelid {
+                    program.emit_insn(Insn::Copy {
+                        src_reg: attrelid_reg,
+                        dst_reg: row_reg + column,
+                        extra_amount: 0,
+                    });
+                } else {
+                    emit_value(program, value, row_reg + column);
+                }
             }
-            let rowid_reg = program.alloc_register();
-            program.emit_insn(Insn::NewRowid {
-                cursor: self.cursor_id,
-                rowid_reg,
-                prev_largest_reg: 0,
-            });
-            let record_reg = program.alloc_register();
-            program.emit_insn(Insn::MakeRecord {
-                start_reg: to_u32(row_reg),
-                count: to_u32(COLUMN_COUNT),
-                dest_reg: to_u32(record_reg),
-                index_name: None,
-                affinity_str: None,
-            });
-            program.emit_insn(Insn::Insert {
-                cursor: self.cursor_id,
-                key_reg: rowid_reg,
-                record_reg,
-                flag: InsertFlags::new()
-                    .skip_last_rowid()
-                    .skip_all_change_counts(),
-                table_name: self.table_name.clone(),
-            });
-            for ((index_name, index_cursor_id), column) in
-                self.indexes.iter().zip([ATTNAME, ATTNUM])
-            {
-                let key_reg = emit_index_key(program, row_reg, column, rowid_reg);
-                let key_record_reg = program.alloc_register();
-                program.emit_insn(Insn::MakeRecord {
-                    start_reg: to_u32(key_reg),
-                    count: to_u32(INDEX_KEY_LEN),
-                    dest_reg: to_u32(key_record_reg),
-                    index_name: Some(index_name.clone()),
-                    affinity_str: None,
-                });
-                program.emit_insn(Insn::IdxInsert {
-                    cursor_id: *index_cursor_id,
-                    record_reg: key_record_reg,
-                    unpacked_start: Some(key_reg),
-                    unpacked_count: Some(to_u32(INDEX_KEY_LEN)),
-                    flags: IdxInsertFlags::new(),
-                });
-            }
+            self.0.insert(program, row_reg);
         }
     }
 
@@ -499,81 +421,9 @@ impl AttributeWriter {
     pub(crate) fn delete(&self, program: &mut ProgramBuilder, attrelid: i64) {
         let attrelid_reg = program.alloc_register();
         program.emit_int(attrelid, attrelid_reg);
-
-        let loop_end = program.allocate_label();
-        program.emit_insn(Insn::Rewind {
-            cursor_id: self.cursor_id,
-            pc_if_empty: loop_end,
-        });
-        let loop_start = program.allocate_label();
-        program.preassign_label_to_next_insn(loop_start);
-        let next = program.allocate_label();
-
-        let row_reg = program.alloc_registers(COLUMN_COUNT);
-        program.emit_column_or_rowid(self.cursor_id, ATTRELID, row_reg + ATTRELID);
-        program.emit_insn(Insn::Ne {
-            lhs: row_reg + ATTRELID,
-            rhs: attrelid_reg,
-            target_pc: next,
-            flags: CmpInsFlags::default().jump_if_null(),
-            collation: CollationSeq::for_internal_values(),
-        });
-        for column in [ATTNAME, ATTNUM] {
-            program.emit_column_or_rowid(self.cursor_id, column, row_reg + column);
-        }
-        let rowid_reg = program.alloc_register();
-        program.emit_insn(Insn::RowId {
-            cursor_id: self.cursor_id,
-            dest: rowid_reg,
-        });
-        for ((_, index_cursor_id), column) in self.indexes.iter().zip([ATTNAME, ATTNUM]) {
-            let key_reg = emit_index_key(program, row_reg, column, rowid_reg);
-            program.emit_insn(Insn::IdxDelete {
-                start_reg: key_reg,
-                num_regs: INDEX_KEY_LEN,
-                cursor_id: *index_cursor_id,
-                raise_error_if_no_matching_entry: true,
-            });
-        }
-        // Marked as part of an update so that changes() does not count it.
-        program.emit_insn(Insn::Delete {
-            cursor_id: self.cursor_id,
-            table_name: self.table_name.clone(),
-            is_part_of_update: true,
-        });
-
-        program.preassign_label_to_next_insn(next);
-        program.emit_insn(Insn::Next {
-            cursor_id: self.cursor_id,
-            pc_if_next: loop_start,
-            fullscan: false,
-            is_index: false,
-        });
-        program.preassign_label_to_next_insn(loop_end);
+        self.0
+            .delete_where(program, column("attrelid"), attrelid_reg);
     }
-}
-
-/// Puts the key of an index of the stored table in new registers and
-/// returns the first one: `attrelid` and the column `column` of the row in
-/// the registers from `row_reg`, and the rowid in `rowid_reg`.
-fn emit_index_key(
-    program: &mut ProgramBuilder,
-    row_reg: usize,
-    column: usize,
-    rowid_reg: usize,
-) -> usize {
-    let key_reg = program.alloc_registers(INDEX_KEY_LEN);
-    for (position, src_reg) in [row_reg + ATTRELID, row_reg + column, rowid_reg]
-        .into_iter()
-        .enumerate()
-    {
-        program.emit_insn(Insn::Copy {
-            src_reg,
-            dst_reg: key_reg + position,
-            extra_amount: 0,
-        });
-    }
-    key_reg
 }
 
 /// Puts `value`, an integer, a text or NULL, in the register `dest`.
@@ -600,31 +450,17 @@ fn emit_value(program: &mut ProgramBuilder, value: &Value, dest: usize) {
 mod tests {
     use super::*;
 
+    /// Each row has a value for each NOT NULL column of the catalog.
     #[test]
-    fn the_columns_and_indexes_are_those_of_the_catalog() {
-        let table = BTreeTable::from_stored_sql(
-            &turso_sqlite::SqliteDialect,
-            PgAttribute::CREATE_SQL,
-            0,
-            false,
-        )
-        .unwrap();
-        let names: Vec<_> = table
-            .columns()
-            .iter()
-            .map(|column| column.name.as_deref().unwrap())
-            .collect();
-        assert_eq!(names.len(), COLUMN_COUNT);
-        assert_eq!(names[ATTRELID], "attrelid");
-        assert_eq!(names[ATTNAME], "attname");
-        assert_eq!(names[ATTNUM], "attnum");
-        assert_eq!(
-            PgAttribute::INDEX_SQL,
-            [
-                format!("CREATE UNIQUE INDEX {NAME_INDEX} ON pg_attribute(attrelid, attname)"),
-                format!("CREATE UNIQUE INDEX {NUMBER_INDEX} ON pg_attribute(attrelid, attnum)"),
-            ]
-        );
+    fn a_row_sets_each_column_that_is_not_null() {
+        let catalog = catalog_table::catalog::<PgAttribute>();
+        let row = sequence_attributes(&Schema::default())[0].row(16384, 1);
+        assert_eq!(row.len(), catalog.column_count());
+        for (position, value) in row.iter().enumerate() {
+            if catalog.column_is_not_null(position) {
+                assert_ne!(value, &Value::Null, "{}", COLUMNS[position]);
+            }
+        }
     }
 
     /// The overlay finds the rows of a relation by binary search, so the
@@ -653,6 +489,9 @@ mod tests {
             );
         }
         let attribute = CATALOG_ATTRIBUTES.key_range(&[i64::from(PgAttribute::OID), 2]);
-        assert_eq!(rows[attribute.start][ATTNAME], Value::from_text("attname"));
+        assert_eq!(
+            rows[attribute.start][column("attname")],
+            Value::from_text("attname")
+        );
     }
 }
