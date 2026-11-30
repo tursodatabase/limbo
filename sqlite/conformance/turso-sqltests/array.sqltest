@@ -490,6 +490,15 @@ expect {
     1|{NULL}
 }
 
+test array-blob-elements-print-as-blob-literals {
+    CREATE TABLE t_blob_elems (id INTEGER PRIMARY KEY, data BLOB[]) STRICT;
+    INSERT INTO t_blob_elems VALUES (1, ARRAY[X'6162', NULL, X'']);
+    SELECT id, data FROM t_blob_elems;
+}
+expect {
+    1|{"X'6162'",NULL,"X''"}
+}
+
 test array-concat-append {
     CREATE TABLE t_concat (id INTEGER PRIMARY KEY, tags text[]) STRICT;
     INSERT INTO t_concat VALUES (1, ARRAY['a','b']);
@@ -1083,6 +1092,23 @@ test array-any-accepts-valid-array {
 }
 expect {
     {1,hello,3.14}
+}
+
+test array-any-refuses-a-bound-that-does-not-fit {
+    CREATE TABLE t_anybound (id INTEGER PRIMARY KEY, data any[]) STRICT;
+    INSERT INTO t_anybound VALUES (1, x'C080808083FFFFFFFF03090102');
+}
+expect error {
+    array lower bound is too large
+}
+
+test array-any-stores-a-frame-with-the-default-bound-as-a-plain-array {
+    CREATE TABLE t_anyframe (id INTEGER PRIMARY KEY, data any[]) STRICT;
+    INSERT INTO t_anyframe VALUES (1, x'C0808080808080800103090102');
+    SELECT data, length(data) FROM t_anyframe;
+}
+expect {
+    {1,2}|4
 }
 
 test array-returning-insert {

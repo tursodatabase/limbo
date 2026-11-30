@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashSet, VecDeque};
 
+use crate::ast::{self, SortOrder};
 use crate::types::IOResultOr;
-use turso_parser::ast::{self, SortOrder};
 
 use crate::numeric::Numeric;
 use crate::{
@@ -317,6 +317,7 @@ pub struct VectorSparseInvertedIndexMethodCursor {
 impl IndexMethod for VectorSparseInvertedIndexMethod {
     fn attach(
         &self,
+        dialect: &dyn crate::dialect::Dialect,
         configuration: &IndexMethodConfiguration,
     ) -> Result<Arc<dyn IndexMethodAttachment>> {
         let column = crate::util::quote_identifier(&configuration.columns[0].name);
@@ -329,16 +330,22 @@ impl IndexMethod for VectorSparseInvertedIndexMethod {
         );
         Ok(Arc::new(VectorSparseInvertedIndexMethodAttachment {
             configuration: configuration.clone(),
-            patterns: parse_patterns(&[&query_pattern1, &query_pattern2])?,
+            patterns: parse_patterns(dialect, &[&query_pattern1, &query_pattern2])?,
         }))
     }
 }
 
 impl IndexMethodAttachment for VectorSparseInvertedIndexMethodAttachment {
-    fn rename_table(&self, to: &str) -> Result<Arc<dyn IndexMethodAttachment>> {
+    fn rename_table(
+        &self,
+        dialect: &dyn crate::dialect::Dialect,
+        to: &str,
+    ) -> Result<Option<Arc<dyn IndexMethodAttachment>>> {
         let mut configuration = self.configuration.clone();
         configuration.table_name = to.to_string();
-        VectorSparseInvertedIndexMethod.attach(&configuration)
+        VectorSparseInvertedIndexMethod
+            .attach(dialect, &configuration)
+            .map(Some)
     }
 
     fn definition<'a>(&'a self) -> IndexMethodDefinition<'a> {
@@ -543,6 +550,12 @@ impl IndexMethodCursor for VectorSparseInvertedIndexMethodCursor {
                         .into());
                     };
                     let sum = vector.as_f32_sparse().values.iter().sum::<f32>() as f64;
+                    if sum.is_nan() {
+                        return Err(LimboError::InvalidArgument(
+                            "sparse vector index: the sum of the components is NaN".to_string(),
+                        )
+                        .into());
+                    }
                     self.insert_state = VectorSparseInvertedIndexInsertState::Prepare {
                         vector: Some(vector),
                         sum,

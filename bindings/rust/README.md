@@ -31,6 +31,18 @@ turso = { version = "0.4.3", features = ["sync"] }
 tokio = { version = "1.0", features = ["full"] }
 ```
 
+Sync uses rustls for TLS. The `tls-aws-lc` feature (default) selects the
+aws-lc-rs crypto provider. aws-lc-rs builds C code with CMake, which can be
+difficult when you cross-compile, for example for Android. To use ring
+instead, turn off the default features and enable `tls-ring`:
+
+```toml
+turso = { version = "0.4.3", default-features = false, features = ["sync", "tls-ring", "mimalloc", "fts", "simd"] }
+```
+
+If the application installs a process-level rustls `CryptoProvider`, sync uses
+that provider instead.
+
 ## Quick Start
 
 ### In-Memory Database
@@ -213,6 +225,15 @@ let db = Builder::new_remote("local.db")       // Local database path (or ":memo
     .build()
     .await?;
 ```
+
+HTTPS sync uses native root CA certificates. On Android, if native-root discovery
+fails, it reads the Conscrypt APEX certificate directory when available and
+nonempty, otherwise the system certificate directory. Set `SSL_CERT_FILE` or
+`SSL_CERT_DIR` before building the database to use a custom CA store, including
+private CAs. These overrides disable the Android directory fallback. This reads system CA
+files rather than Android's Java trust manager: per-app network security
+configuration and changes in the user's certificate settings are not applied.
+If no valid roots can be loaded, `build()` returns an error.
 
 #### sync::Database
 

@@ -1,5 +1,6 @@
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+#[cfg(not(feature = "codspeed"))]
 use std::time::{Duration, Instant};
 use turso_sqlite::SqliteDialect;
 
@@ -13,10 +14,10 @@ use codspeed_criterion_compat::{
     async_executor::FuturesExecutor, criterion_group, criterion_main, Criterion, Throughput,
 };
 
-use turso_core::alloc::DynAllocator;
 use turso_core::mvcc::clock::MvccClock;
 use turso_core::mvcc::database::{MvStore, Row, RowID, RowKey};
 use turso_core::types::{IOResult, ImmutableRecord, Text};
+use turso_core::{alloc::DynAllocator, SessionRole};
 use turso_core::{ConnectOpts, Connection, Database, MemoryIO, Statement, StepResult, Value};
 
 struct BenchDb {
@@ -28,7 +29,9 @@ struct BenchDb {
 fn bench_db() -> BenchDb {
     let io = Arc::new(MemoryIO::new());
     let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
-    let conn = db.connect(ConnectOpts::new()).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
     // Enable MVCC via PRAGMA
     conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
     let mvcc_store = db.get_mv_store().clone().unwrap();
@@ -230,6 +233,7 @@ const GHOST_SEQ_BASE: i64 = 100_000_000;
 const GHOST_ROWID_BASE: i64 = 1_000_000_000;
 /// Rebuild the database (and ghost) every this many measured batches to keep the
 /// committed-row footprint bounded over a long Criterion run.
+#[cfg(not(feature = "codspeed"))]
 const HUGE_WRITE_RESET_EVERY: u64 = 2_000;
 
 fn payload_columns() -> String {
@@ -320,7 +324,9 @@ impl HugeMultiWriteHarness {
         // CPU-bound index-probe path the eq-only seek bound affects.
         let io = Arc::new(MemoryIO::new());
         let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
-        let conn = db.connect(ConnectOpts::new()).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
         conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
         // Keep everything in MvStore so the measurement reflects the in-memory
         // index path rather than checkpoint I/O.
@@ -336,7 +342,9 @@ impl HugeMultiWriteHarness {
             .unwrap();
 
         let ghost = (pending > 0).then(|| {
-            let ghost = db.connect(ConnectOpts::new()).unwrap();
+            let ghost = db
+                .connect(ConnectOpts::new(SessionRole::Superuser))
+                .unwrap();
             ghost.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
             ghost.execute("BEGIN CONCURRENT").unwrap();
             ghost.execute(ghost_insert_sql(pending, placement)).unwrap();
@@ -367,6 +375,7 @@ fn run_to_completion(db: &Arc<Database>, stmt: &mut Statement) {
     }
 }
 
+#[turso_macros::codspeed_criterion_benchmark]
 fn run_huge_multi_write(c: &mut Criterion, group_name: &str, placement: GhostPlacement) {
     let idx1 = NonZeroUsize::new(1).unwrap();
     let sql = build_huge_multi_write(HUGE_WRITE_ROWS_PER_BATCH);
@@ -379,6 +388,24 @@ fn run_huge_multi_write(c: &mut Criterion, group_name: &str, placement: GhostPla
         group.bench_function(
             format!("rows={HUGE_WRITE_ROWS_PER_BATCH}/pending_invisible={pending}"),
             |b| {
+                // codspeed-criterion-compat does not run the closure of `iter_custom`,
+                // so a CodSpeed build runs one batch per `iter` call. The harness is
+                // built before `iter`, which keeps the database setup out of the
+                // measurement. `iter` calls its closure only a few times, so the
+                // committed rows stay bounded without a rebuild.
+                #[cfg(feature = "codspeed")]
+                {
+                    let harness = HugeMultiWriteHarness::new(pending, placement);
+                    let mut stmt = harness.conn.prepare(&sql).unwrap();
+                    let mut base = HUGE_WRITE_SEQ_BASE;
+                    b.iter(|| {
+                        stmt.bind_at(idx1, Value::from_i64(base)).unwrap();
+                        run_to_completion(&harness.db, &mut stmt);
+                        stmt.reset().unwrap();
+                        base += HUGE_WRITE_ROWS_PER_BATCH as i64;
+                    });
+                }
+                #[cfg(not(feature = "codspeed"))]
                 b.iter_custom(|iters| {
                     let mut total = Duration::ZERO;
                     let mut harness: Option<HugeMultiWriteHarness> = None;
@@ -402,7 +429,7 @@ fn run_huge_multi_write(c: &mut Criterion, group_name: &str, placement: GhostPla
                         base += HUGE_WRITE_ROWS_PER_BATCH as i64;
                     }
                     total
-                })
+                });
             },
         );
     }

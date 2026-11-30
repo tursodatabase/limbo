@@ -24,6 +24,7 @@ pub struct BackingBTreeIndexMethodAttachment {
 impl IndexMethod for BackingBtreeIndexMethod {
     fn attach(
         &self,
+        _dialect: &dyn crate::dialect::Dialect,
         configuration: &IndexMethodConfiguration,
     ) -> Result<Arc<dyn IndexMethodAttachment>> {
         Ok(Arc::new(BackingBTreeIndexMethodAttachment {
@@ -34,11 +35,15 @@ impl IndexMethod for BackingBtreeIndexMethod {
 }
 
 impl IndexMethodAttachment for BackingBTreeIndexMethodAttachment {
-    fn rename_table(&self, to: &str) -> Result<Arc<dyn IndexMethodAttachment>> {
-        Ok(Arc::new(Self {
+    fn rename_table(
+        &self,
+        _dialect: &dyn crate::dialect::Dialect,
+        to: &str,
+    ) -> Result<Option<Arc<dyn IndexMethodAttachment>>> {
+        Ok(Some(Arc::new(Self {
             table_name: to.to_string(),
             index_name: self.index_name.clone(),
-        }))
+        })))
     }
 
     fn definition<'a>(&'a self) -> IndexMethodDefinition<'a> {

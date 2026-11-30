@@ -1,3 +1,4 @@
+use crate::ast::{self, SortOrder, TableInternalId};
 use crate::schema::{impl_effective_nulls_order, Column, Table};
 use crate::translate::expr_context::ExprContext;
 use crate::turso_assert_greater_than_or_equal;
@@ -20,7 +21,6 @@ use crate::{
     },
     util::exprs_are_equivalent,
 };
-use turso_parser::ast::{self, SortOrder, TableInternalId};
 
 use super::{access_method::AccessMethod, cost::index_access_is_unique_point_lookup, join::JoinN};
 
@@ -63,6 +63,7 @@ pub enum OrderTargetPurpose {
     /// Matching this target enables an extremum fast path, analogous to
     /// SQLite's WHERE_ORDERBY_MIN/MAX planning mode.
     Extremum,
+    Distinct,
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -72,17 +73,6 @@ pub enum OrderTargetPurpose {
 pub struct OrderTarget {
     pub columns: Vec<ColumnOrder>,
     pub purpose: OrderTargetPurpose,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EqualityPrefixScope {
-    /// Candidate scoring may skip any equality-constrained seek prefix because
-    /// it only reasons about the order within that specific seek.
-    AnyEquality,
-    /// Final ORDER BY / GROUP BY elimination may only skip globally constant
-    /// equality prefixes. Join-dependent equalities vary per outer row and do
-    /// not guarantee a globally ordered concatenation of inner scans.
-    ConstantEquality,
 }
 
 impl OrderTarget {
@@ -247,6 +237,42 @@ pub fn compute_order_target(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn plan_groups_equal_keys(
+    plan: &JoinN,
+    access_methods_arena: &[AccessMethod],
+    joined_tables: &[JoinedTable],
+    table_constraints: &[TableConstraints],
+    exprs: &[&ast::Expr],
+    tables: &TableReferences,
+    resolver: &Resolver,
+    schema: &Schema,
+) -> Result<bool> {
+    for order in [SortOrder::Asc, SortOrder::Desc] {
+        // TODO: sqlite also does this for DISTINCT b, a on an index (a, b), we don't yet
+        let Some(target) = OrderTarget::maybe_from_iterator(
+            exprs.iter().map(|expr| (*expr, order, None)),
+            tables,
+            resolver,
+            OrderTargetPurpose::Distinct,
+        )?
+        else {
+            return Ok(false);
+        };
+        if plan_satisfies_order_target(
+            plan,
+            access_methods_arena,
+            joined_tables,
+            table_constraints,
+            &target,
+            schema,
+        ) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Check if the plan's row iteration order matches the [OrderTarget]'s column order.
 /// If yes, and this plan is selected, then a sort operation can be eliminated.
 pub fn plan_satisfies_order_target(
@@ -298,29 +324,18 @@ pub fn plan_satisfies_order_target(
 
     let mut target_col_idx = 0;
     let mut prior_tables = TableMask::default();
+    // Tables whose current row is the same for all output rows that share the
+    // ORDER BY values consumed so far, so their ORDER BY terms need no sorting.
+    // This is SQLite's `orderDistinctMask`.
+    let mut fixed_row_tables = TableMask::default();
     let num_cols_in_order_target = order_target.columns.len();
-    for (loop_pos, (table_index, access_method_index)) in plan.data.iter().enumerate() {
+    for (table_index, access_method_index) in plan.data.iter() {
         let access_method = &access_methods_arena[*access_method_index];
         let table_ref = &joined_tables[*table_index];
 
         // A hash build is consumed into an unordered hash table and omitted
         // from the execution loop order. Its scan order cannot order output.
         if hash_join_build_tables.get(*table_index) {
-            return false;
-        }
-
-        // Outer joins can emit an extra row with NULLs on the right-hand side
-        // when no match is found. Because that row is produced after the scan or
-        // seek, we cannot rely on the right-hand table's access order to satisfy
-        // ORDER BY / GROUP BY terms that reference that table.
-        if table_ref
-            .join_info
-            .as_ref()
-            .is_some_and(|join_info| join_info.is_outer())
-            && order_target.columns[target_col_idx..]
-                .iter()
-                .any(|target_col| target_col.table_id == table_ref.internal_id)
-        {
             return false;
         }
 
@@ -356,7 +371,6 @@ pub fn plan_satisfies_order_target(
                         order_target,
                         target_col_idx,
                         schema,
-                        EqualityPrefixScope::ConstantEquality,
                     )
                 }
             }
@@ -372,7 +386,6 @@ pub fn plan_satisfies_order_target(
                 order_target,
                 target_col_idx,
                 schema,
-                EqualityPrefixScope::ConstantEquality,
             ),
             AccessMethodParams::Subquery { iter_dir } => {
                 let Table::FromClauseSubquery(from_clause_subquery) = &table_ref.table else {
@@ -388,16 +401,30 @@ pub fn plan_satisfies_order_target(
                         &order_target.columns[target_col_idx..],
                         schema,
                     ),
-                    includes_rowid: false,
+                    unique_prefix: false,
                 }
             }
             _ => return false,
         };
 
-        if consumed.consumed == 0 {
-            return false;
-        }
         target_col_idx += consumed.consumed;
+        if access_method_emits_unique_order_prefix(access_method, &consumed) {
+            fixed_row_tables
+                .set(*table_index)
+                .expect("a plan cannot contain more than the table limit");
+        }
+        while order_target
+            .columns
+            .get(target_col_idx)
+            .is_some_and(|target_col| {
+                joined_tables
+                    .iter()
+                    .position(|table| table.internal_id == target_col.table_id)
+                    .is_some_and(|table_idx| fixed_row_tables.get(table_idx))
+            })
+        {
+            target_col_idx += 1;
+        }
         if target_col_idx == num_cols_in_order_target {
             return true;
         }
@@ -406,20 +433,13 @@ pub fn plan_satisfies_order_target(
         // output by this loop are unique for the columns so far. If they're not unique,
         // the inner loop would repeat the same values for each duplicate, resulting in
         // an output like `A B C ... A B C ...` instead of the correct fully sorted order `A A B B ...`.
-        let next_term_comes_from_later_loop =
-            order_target
-                .columns
-                .get(target_col_idx)
-                .is_some_and(|target_col| {
-                    plan.data[loop_pos + 1..]
-                        .iter()
-                        .any(|(later_table_index, _)| {
-                            joined_tables[*later_table_index].internal_id == target_col.table_id
-                        })
-                });
-        if next_term_comes_from_later_loop
-            && !access_method_emits_unique_order_prefix(access_method, &consumed)
-        {
+        // A loop that consumes no ORDER BY column is unique only when it returns
+        // at most one row. Because every outer loop is unique, an inner loop's
+        // equality on an outer column fixes that index column like a constant does.
+        // It also keeps outer joins ordered: for one combination of outer rows,
+        // an outer join emits either its matching rows in access order or a
+        // single row with NULLs, which is never out of order on its own.
+        if !fixed_row_tables.get(*table_index) {
             return false;
         }
         prior_tables
@@ -433,9 +453,7 @@ fn access_method_emits_unique_order_prefix(
     access_method: &AccessMethod,
     order_consumption: &OrderConsumption,
 ) -> bool {
-    // Rows always differ in rowid, so a consumed prefix that includes the
-    // rowid never repeats.
-    if order_consumption.includes_rowid {
+    if order_consumption.unique_prefix {
         return true;
     }
     // A complete lookup on a UNIQUE index also returns at most one row.
@@ -457,7 +475,7 @@ fn access_method_emits_unique_order_prefix(
         AccessMethodParams::Subquery { .. }
         | AccessMethodParams::RecursiveCteInput
         | AccessMethodParams::HashJoin { .. }
-        | AccessMethodParams::VirtualTable { .. }
+        | AccessMethodParams::VirtualTable(_)
         | AccessMethodParams::IndexMethod { .. }
         | AccessMethodParams::MultiIndexScan { .. }
         | AccessMethodParams::InSeek { .. } => false,
@@ -692,7 +710,6 @@ fn finalized_scan_subquery_order_consumed(
                 },
                 0,
                 schema,
-                EqualityPrefixScope::ConstantEquality,
             )
             .consumed
         }
@@ -823,18 +840,29 @@ fn target_matches_order_column(
 pub(super) struct OrderConsumption {
     /// How many leading order-target columns the access path satisfies.
     pub consumed: usize,
-    /// Whether one of those consumed columns is the table's rowid (directly,
-    /// through a rowid alias, or through the implicit rowid suffix of a
-    /// secondary index). Every row has a different rowid, so a consumed prefix
-    /// that includes the rowid never repeats across the rows this loop emits.
-    pub includes_rowid: bool,
+    /// True if no two rows have the same values in these columns.
+    pub unique_prefix: bool,
 }
 
 impl OrderConsumption {
     pub const NONE: OrderConsumption = OrderConsumption {
         consumed: 0,
-        includes_rowid: false,
+        unique_prefix: false,
     };
+
+    pub fn satisfies(
+        &self,
+        target: &OrderTarget,
+        table_id: TableInternalId,
+        allow_unique_prefix: impl FnOnce() -> bool,
+    ) -> bool {
+        self.consumed == target.columns.len()
+            || (self.unique_prefix
+                && target.columns[self.consumed..]
+                    .iter()
+                    .all(|column| column.table_id == table_id)
+                && allow_unique_prefix())
+    }
 }
 
 /// Return how many leading `order_target` columns this single-table btree
@@ -842,11 +870,8 @@ impl OrderConsumption {
 ///
 /// This is shared by both candidate scoring and final ORDER BY / GROUP BY
 /// elimination so they use the same column-matching, collation, custom-type,
-/// and hidden-rowid-suffix rules. The caller supplies
-/// [`EqualityPrefixScope`] because candidate scoring may skip any equality
-/// prefix in the chosen seek key, while final global ordering proof may only
-/// skip prefixes that are constant across all output rows.
-#[allow(clippy::too_many_arguments)]
+/// and hidden-rowid-suffix rules. Index columns that an equality in the seek
+/// key fixes are skipped.
 pub(super) fn btree_access_order_consumed(
     table_ref: &JoinedTable,
     iter_dir: IterationDirection,
@@ -855,7 +880,6 @@ pub(super) fn btree_access_order_consumed(
     order_target: &OrderTarget,
     start_col: usize,
     schema: &Schema,
-    equality_prefix_scope: EqualityPrefixScope,
 ) -> OrderConsumption {
     let target_columns = &order_target.columns[start_col..];
     let Some(first_target_col) = target_columns.first() else {
@@ -893,7 +917,7 @@ pub(super) fn btree_access_order_consumed(
             };
             OrderConsumption {
                 consumed: usize::from(correct_order),
-                includes_rowid: correct_order,
+                unique_prefix: correct_order,
             }
         }
         Some(index) => index_columns_order_consumed(
@@ -903,7 +927,6 @@ pub(super) fn btree_access_order_consumed(
             order_target,
             target_columns,
             schema,
-            equality_prefix_scope,
             index.columns.iter().map(|column| IndexOrderColumn {
                 pos_in_table: column.pos_in_table,
                 order: column.order,
@@ -914,6 +937,7 @@ pub(super) fn btree_access_order_consumed(
             index.columns.len(),
             index.has_rowid,
             rowid_alias_col,
+            index.unique,
         ),
     }
 }
@@ -971,11 +995,11 @@ fn temporary_index_order_consumed(
         order_target,
         target_columns,
         schema,
-        EqualityPrefixScope::ConstantEquality,
         index_columns,
         column_count,
         table_ref.table.btree().is_some_and(|table| table.has_rowid),
         rowid_alias_col,
+        false,
     )
 }
 
@@ -988,16 +1012,17 @@ fn index_columns_order_consumed<'a>(
     order_target: &OrderTarget,
     target_columns: &[ColumnOrder],
     schema: &Schema,
-    equality_prefix_scope: EqualityPrefixScope,
     index_columns: impl Iterator<Item = IndexOrderColumn<'a>>,
     column_count: usize,
     has_rowid: bool,
     rowid_alias_col: Option<usize>,
+    unique_key: bool,
 ) -> OrderConsumption {
     let mut col_idx = 0;
     let mut matched_columns = 0;
+    let mut key_is_unique = unique_key;
     let mut index_columns = index_columns.enumerate();
-    let mut includes_rowid = false;
+    let mut unique_prefix = false;
     let target_is_rowid = |target_col: &ColumnOrder| match target_col.target {
         ColumnTarget::RowId => true,
         ColumnTarget::Column(col_no) => rowid_alias_col == Some(col_no),
@@ -1011,13 +1036,16 @@ fn index_columns_order_consumed<'a>(
         if target_col.table_id != table_ref.internal_id {
             break;
         }
-        let eq_prefix_usable = constraint_refs.iter().any(|constraint| {
-            constraint.index_col_pos == idx_pos
-                && constraint.eq.as_ref().is_some_and(|eq| {
-                    equality_prefix_scope == EqualityPrefixScope::AnyEquality || eq.is_const
-                })
-        });
+        let eq_prefix_usable = constraint_refs
+            .iter()
+            .any(|constraint| constraint.index_col_pos == idx_pos && constraint.eq.is_some());
         if eq_prefix_usable {
+            if constraint_refs.iter().any(|constraint| {
+                constraint.index_col_pos == idx_pos
+                    && constraint.eq.as_ref().is_some_and(|eq| eq.null_matching)
+            }) {
+                key_is_unique = false;
+            }
             if target_matches_order_column(target_col, idx_col, table_ref) {
                 if target_col.collation != idx_col.collation {
                     break;
@@ -1058,10 +1086,16 @@ fn index_columns_order_consumed<'a>(
             break;
         }
         if target_is_rowid(target_col) {
-            includes_rowid = true;
+            unique_prefix = true;
+        }
+        if target_can_be_null(target_col, table_ref) {
+            key_is_unique = false;
         }
         col_idx += 1;
         matched_columns += 1;
+    }
+    if key_is_unique && matched_columns == column_count {
+        unique_prefix = true;
     }
 
     // Rowid tables keep equal secondary-index keys ordered by rowid.
@@ -1077,13 +1111,13 @@ fn index_columns_order_consumed<'a>(
             && correct_order
         {
             col_idx += 1;
-            includes_rowid = true;
+            unique_prefix = true;
         }
     }
 
     OrderConsumption {
         consumed: col_idx,
-        includes_rowid,
+        unique_prefix,
     }
 }
 

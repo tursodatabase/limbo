@@ -33,6 +33,7 @@ use crate::oracle::{
 };
 use crate::schema::SchemaIntrospector;
 pub use sql_gen::TreeMode;
+use turso_core::SessionRole;
 
 const MAX_GENERATED_SQL_BYTES: usize = 64 * 1024;
 
@@ -101,17 +102,19 @@ fn state_ddl_query(db: &str, kind: &str) -> String {
 }
 
 /// Rewrite a stored CREATE statement so it recreates the object in the same
-/// database it came from: temp objects get the TEMP keyword, aux objects get
-/// an `aux.` prefix on the object name. Generated names are simple unquoted
-/// identifiers, so a single textual replacement is enough.
+/// database it came from: temp tables and triggers get the TEMP keyword, temp
+/// indexes and aux objects get a `temp.` or `aux.` prefix on the object name.
+/// Generated names are simple unquoted identifiers, so a single textual
+/// replacement is enough.
 fn rewrite_state_ddl(db: &str, name: &str, sql: &str, keyword: &str) -> String {
-    match db {
-        "temp" => sql.replacen("CREATE ", "CREATE TEMP ", 1),
-        "aux" => sql.replacen(
+    match (db, keyword) {
+        // CREATE INDEX has no TEMP keyword.
+        ("temp", "INDEX") | ("aux", _) => sql.replacen(
             &format!("{keyword} {name}"),
-            &format!("{keyword} aux.{name}"),
+            &format!("{keyword} {db}.{name}"),
             1,
         ),
+        ("temp", _) => sql.replacen("CREATE ", "CREATE TEMP ", 1),
         _ => sql.to_string(),
     }
 }
@@ -390,7 +393,7 @@ impl Fuzzer {
             None,
             Arc::new(SqliteDialect),
         )?;
-        let turso_conn = turso_db.connect(ConnectOpts::new())?;
+        let turso_conn = turso_db.connect(ConnectOpts::new(SessionRole::Superuser))?;
 
         // Create SQLite in-memory database
         let sqlite_conn = if config.keep_files {
@@ -1170,6 +1173,30 @@ mod tests {
         push_warning_comments(&mut out, 465, "first\nsecond");
         assert_eq!(out[0], "-- WARNING stmt=465 line=0: first");
         assert_eq!(out[1], "-- WARNING stmt=465 line=1: second");
+    }
+
+    #[test]
+    fn test_state_dump_replays_temp_indexes() {
+        // The fuzzer creates temp indexes with the schema name before the
+        // index name, because CREATE INDEX has no TEMP keyword.
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TEMP TABLE tbl_a (c1, c2);
+             CREATE UNIQUE INDEX temp.idx_unique ON tbl_a (c1);
+             CREATE INDEX temp.idx_plain ON tbl_a (c2);",
+        )
+        .unwrap();
+        let query = |sql: &str, ncols: usize| sqlite_text_rows(&conn, sql, ncols);
+        let dump = build_state_dump(&sql_gen::Schema::default(), "SELECT 1", &query);
+
+        let pair = crate::shrink::EnginePair::build_strict(&dump).unwrap();
+        for sql in ["DROP INDEX temp.idx_unique", "DROP INDEX temp.idx_plain"] {
+            let (turso, sqlite) = pair.run_both(sql);
+            assert!(
+                !turso.is_error() && !sqlite.is_error(),
+                "{sql}: turso {turso:?}, sqlite {sqlite:?}"
+            );
+        }
     }
 
     #[test]

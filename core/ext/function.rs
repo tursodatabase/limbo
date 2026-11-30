@@ -5,7 +5,7 @@ use crate::native_ext::{
 };
 use crate::sync::Arc;
 use crate::types::{AggContext, ExternalAggState, IOResultOr};
-use crate::{Connection, IOResult, OpenOptions, Register, Result, Value};
+use crate::{dialect::ScalarFuncContext, IOResult, OpenOptions, Register, Result, Value};
 use turso_ext::ValueDestructor;
 
 impl OpenOptions {
@@ -30,9 +30,80 @@ impl ExternalFunc {
                 arity,
                 deterministic,
                 return_type: <<F::Call as ScalarCall>::Output as ScalarReturn>::TYPE,
+                receives_argument_types: false,
+                check_argument_types: None,
+                returns_argument_type: None,
                 function: Arc::new(function),
             },
         })
+    }
+
+    /// Makes each call also get the type name of each argument, such as
+    /// `boolean[]` or `integer`, as one more text argument per argument, after
+    /// them. A function that writes values whose stored form doesn't tell
+    /// their type, such as a boolean stored as 1, uses this.
+    pub fn receiving_argument_types(mut self) -> Self {
+        let ExtFunc::NativeScalar {
+            receives_argument_types,
+            ..
+        } = &mut self.func
+        else {
+            panic!("only a native scalar function can receive its argument types");
+        };
+        *receives_argument_types = true;
+        self
+    }
+
+    /// FIXME(pg-catalog): HACK. Its only callers are pg_timestamp_plus_interval and date_trunc in
+    /// postgres/frontend/functions.rs. It stands in for PostgreSQL choosing an
+    /// operator or function by its argument types from pg_operator or pg_proc
+    /// when it plans the statement, which tursopg cannot do yet. A pg_proc and
+    /// pg_operator lookup replaces it; remove it then.
+    ///
+    /// Sets a function that is called at compile time with the type name of
+    /// each argument, with a domain replaced by its base type, the same names
+    /// `receiving_argument_types` passes; an error refuses the statement. Needs
+    /// `receiving_argument_types`.
+    pub fn checking_argument_types(mut self, check: crate::function::ArgumentTypeCheck) -> Self {
+        let ExtFunc::NativeScalar {
+            receives_argument_types,
+            check_argument_types,
+            ..
+        } = &mut self.func
+        else {
+            panic!("only a native scalar function can check its argument types");
+        };
+        assert!(
+            *receives_argument_types,
+            "checking argument types needs receiving_argument_types"
+        );
+        *check_argument_types = Some(check);
+        self
+    }
+
+    /// FIXME(pg-catalog): HACK. Its only callers are pg_timestamp_plus_interval (index 0) and
+    /// date_trunc (index 1) in postgres/frontend/functions.rs. PostgreSQL takes
+    /// a result type from prorettype in pg_proc or oprresult in pg_operator,
+    /// not from an argument. A pg_proc and pg_operator lookup replaces it;
+    /// remove it then.
+    ///
+    /// Gives the function's result the type of the argument at `index`. The
+    /// function returns `Value`, which declares no type of its own.
+    pub fn returning_argument_type(mut self, index: usize) -> Self {
+        let ExtFunc::NativeScalar {
+            return_type,
+            returns_argument_type,
+            ..
+        } = &mut self.func
+        else {
+            panic!("only a native scalar function can return an argument's type");
+        };
+        assert!(
+            return_type.is_none(),
+            "a function that returns an argument's type declares no return type"
+        );
+        *returns_argument_type = Some(index);
+        self
     }
 
     pub fn new_native_aggregate<F: AggregateFunction + 'static>(
@@ -52,15 +123,15 @@ impl ExternalFunc {
 }
 
 impl ExtFunc {
-    pub(crate) fn call_scalar(
+    pub fn call_scalar(
         &self,
         state: &mut ExtensionState,
-        connection: &Arc<Connection>,
+        context: &ScalarFuncContext<'_>,
         args: &[Register],
     ) -> IOResultOr<Value> {
         match self {
             Self::NativeScalar { function, .. } => {
-                crate::native_ext::step_scalar(state, function.as_ref(), connection, args)
+                crate::native_ext::step_scalar(state, function.as_ref(), context, args)
             }
             Self::Scalar {
                 context,
@@ -94,7 +165,7 @@ impl ExtFunc {
 
     pub(crate) fn step_aggregate(
         &self,
-        registers: &mut [Register],
+        registers: &mut crate::vdbe::registers::Registers,
         acc_reg: usize,
         start_reg: usize,
     ) -> IOResultOr<()> {
@@ -104,10 +175,14 @@ impl ExtFunc {
                     .iter()
                     .map(|arg| arg.get_value().try_clone())
                     .collect::<Result<Vec<_>, _>>()?;
-                crate::native_ext::step_aggregate(&mut registers[acc_reg], function.as_ref(), &args)
+                crate::native_ext::step_aggregate(
+                    &mut registers.write(acc_reg),
+                    function.as_ref(),
+                    &args,
+                )
             }
             Self::Aggregate { .. } => {
-                let aggregate = self.c_aggregate(&mut registers[acc_reg]).clone();
+                let aggregate = self.c_aggregate(&mut registers.write(acc_reg)).clone();
                 let args: Vec<_> = registers[start_reg..start_reg + aggregate.argc]
                     .iter()
                     .map(|arg| arg.get_value().to_ffi())
@@ -129,7 +204,7 @@ impl ExtFunc {
                     if let Some(destructor) = aggregate.aggregate_destructor {
                         unsafe { destructor(aggregate.state as usize) };
                     }
-                    registers[acc_reg].set_null();
+                    registers.set_null(acc_reg);
                     return Err(err.into());
                 }
                 Ok(IOResult::Done(()))

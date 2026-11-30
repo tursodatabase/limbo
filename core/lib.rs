@@ -13,6 +13,7 @@
 #![recursion_limit = "256"]
 
 pub mod alloc;
+pub use turso_ast as ast;
 pub mod busy;
 pub mod cdc;
 #[cfg(feature = "cli_only")]
@@ -48,19 +49,19 @@ pub mod vector;
 
 #[cfg(feature = "cli_only")]
 pub(crate) mod btree_dump;
-pub(crate) mod sync;
+pub mod sync;
 pub(crate) mod thread;
 
 mod assert;
-mod attach;
-mod connection;
+pub mod attach;
+pub mod connection;
 mod connection_hooks;
 mod database;
 pub mod dialect;
 mod error;
 mod ext;
 mod fast_lock;
-mod function;
+pub mod function;
 #[cfg(not(any(feature = "fuzz", feature = "bench")))]
 mod functions;
 mod incremental;
@@ -92,40 +93,50 @@ mod util;
 mod uuid;
 #[cfg(not(any(feature = "fuzz", feature = "bench")))]
 mod vdbe;
-mod vtab;
+pub mod vtab;
 
 #[cfg(any(feature = "fuzz", feature = "bench"))]
 pub use function::MathFunc;
-pub use function::{ExternalFunc, Func};
+pub use function::{ExternalFunc, Func, ScalarFunc};
+/// The ENCODE of the built-in date and time types, also used by the PostgreSQL
+/// frontend to check input in `pg_input_is_valid`.
+pub use functions::datetime_input::exec_temporal_encode;
 /// The printf engine backing the SQL printf()/format() functions, also used
 /// by the C API's sqlite3_mprintf/sqlite3_snprintf so both share one
 /// formatting implementation.
 pub use functions::printf::{exec_printf_values, printf_c_arg_plan, PrintfCArg};
 
+use crate::ast::Cmd;
 use crate::{
     busy::{BusyHandler, BusyHandlerCallback},
     index_method::IndexMethod,
     schema::Trigger,
-    storage::encryption::AtomicCipherMode,
     sync::{atomic::AtomicBool, Arc, RwLock},
-    translate::emitter::TransactionMode,
     vdbe::metrics::ConnectionMetrics,
 };
-use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+pub use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use schema::Schema;
 use std::time::Duration;
 use storage::sqlite3_ondisk::PageSize;
 use tracing::instrument;
+pub use translate::collate::{
+    GENERATION_EXPRESSION_NOT_IMMUTABLE, INDEX_EXPRESSION_NOT_IMMUTABLE,
+    INDEX_PREDICATE_NOT_IMMUTABLE,
+};
+pub use translate::emitter::TransactionMode;
 use turso_macros::AtomicEnum;
-use turso_parser::{ast, ast::Cmd};
 
+pub use crate::ast::EqpFormat;
 pub use cdc::{
     CaptureDataChangesExt, CaptureDataChangesInfo, CaptureDataChangesMode, CdcVersion,
     CDC_VERSION_CURRENT,
 };
 #[cfg(feature = "simulator")]
 pub use connection::SubqueryUnnestingMode;
-pub use connection::{resolve_ext_path, Connection, Row, StepResult, SymbolTable};
+pub use connection::{
+    resolve_ext_path, Connection, ReparseSchemaState, Row, StepResult, StorageStats,
+    StorageStatsRead, SymbolTable,
+};
 pub(crate) use connection::{AtomicTransactionState, TransactionState};
 pub use connection_hooks::{ConnectionHooks, SavepointMemo};
 pub use database::is_memory_like;
@@ -139,11 +150,18 @@ pub use database::{
 pub(crate) use database::{DatabaseCatalog, InitState};
 #[cfg(test)]
 pub(crate) use database::{DatabaseKey, RegistryEntry, DATABASE_MANAGER};
-pub use dialect::Dialect;
-#[cfg(test)]
-pub(crate) use dialect::EngineDialect;
+pub use dialect::{
+    AccessStatement, AddColumn, AlterColumn, AutomaticIndex, Catalog, CatalogApply, CatalogCmd,
+    CmdContext, CmdOrigin, CreateIndex, CreateMaterializedView, CreateSchema, CreateSequence,
+    CreateTable, CreateTrigger, CreateType, CreateView, CreateVirtualTable, Dependent,
+    DependentObject, Dialect, DropColumn, DropIndex, DropSchema, DropSequence, DropTable,
+    DropTrigger, DropType, DropView, NewOwner, OwnerColumn, RelationName, RenameColumn,
+    RenameTable, RewrittenTrigger, RewrittenView, SqliteCatalog, StatementTimes, TableText,
+    TempTriggerOfRenamedTable,
+};
 pub use error::{
     io_error, CompletionError, ConstraintKind, ConstraintViolation, DialectError, LimboError,
+    SQLITE_CONSTRAINT_UNIQUE, SQLITE_ERROR,
 };
 pub use function::ContextCollationFunction;
 #[cfg(feature = "io_memory_yield")]
@@ -166,8 +184,16 @@ pub use io::{
     SyscallIO, WriteCompletion, IO,
 };
 pub use namespace::{NamespaceId, NamespaceRef, Qualifier, Qualifiers};
-pub use numeric::{nonnan::NonNan, Numeric};
-pub use statement::{ColumnTypeInfo, ColumnTypeKind, Statement, StatementStatusCounter};
+pub use numeric::{
+    decimal::{format_numeric_text, Decimal},
+    double::Double,
+    Numeric,
+};
+pub use schema::load::{LoadQuery, LoadStep, QueryFailure, SchemaLoad};
+pub use security::roles::SessionRole;
+pub use statement::{
+    ColumnOrigin, ColumnTypeInfo, ColumnTypeKind, Statement, StatementStatusCounter,
+};
 pub use storage::{
     buffer_pool::BufferPool,
     database::{DatabaseStorage, IOContext},
@@ -176,7 +202,9 @@ pub use storage::{
     pager::{Page, PageRef, Pager},
     wal::{CheckpointMode, CheckpointResult, Wal, WalAutoActions, WalFile, WalFileShared},
 };
+pub use translate::collate::CollationSeq;
 pub use translate::expr::{walk_expr_mut, WalkControl};
+pub use translate::sequence::{emit_sqlite_sequence_row_read, emit_sqlite_sequence_row_write};
 pub use turso_ext::ContextDestructor;
 pub use turso_macros::{
     turso_assert, turso_assert_all, turso_assert_eq, turso_assert_greater_than,
@@ -186,10 +214,15 @@ pub use turso_macros::{
     turso_assert_sometimes_less_than, turso_assert_sometimes_less_than_or_equal,
     turso_assert_unreachable, turso_debug_assert, turso_soft_unreachable,
 };
-pub use turso_parser::ast::EqpFormat;
 pub use types::{IOResult, Value, ValueBlob, ValueRef};
-pub use util::IOExt;
-pub use vdbe::array::{array_values_from_any, text_array_literal};
+pub use util::{database_path_from_uri, IOExt};
+pub use vdbe::array::{
+    array_contains_all, array_values_from_any, parse_text_array_of_texts, text_array_literal,
+};
+pub use vdbe::array_value::ArrayValue;
+pub use vdbe::builder::{CursorType, ProgramBuilder};
+pub use vdbe::insn::{to_u32, CmpInsFlags, IdxInsertFlags, InsertFlags, Insn, RegisterOrLiteral};
+pub use vdbe::metrics::CursorWork;
 pub use vdbe::{
     builder::QueryMode, explain::EXPLAIN_COLUMNS, explain::EXPLAIN_QUERY_PLAN_COLUMNS,
     explain::EXPLAIN_QUERY_PLAN_JSON_COLUMNS, FromValueRow, PrepareContext, PreparedProgram,
