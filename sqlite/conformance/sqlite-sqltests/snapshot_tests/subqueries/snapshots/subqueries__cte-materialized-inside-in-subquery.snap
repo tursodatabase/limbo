@@ -20,6 +20,6 @@ QUERY PLAN
 |  |--MATERIALIZE big
 |  |  `--SCAN orders
 |  `--SCAN big
-|--SEARCH customers USING INTEGER PRIMARY KEY (rowid=?)
-`--LIST SUBQUERY 2
-   `--SCAN big
+|--LIST SUBQUERY 2
+|  `--SCAN big
+`--SEARCH customers USING INTEGER PRIMARY KEY (rowid=?)

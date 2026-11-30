@@ -25,100 +25,100 @@ info:
 QUERY PLAN
 |--SCAN repeat_top AS top
 `--CORRELATED SCALAR SUBQUERY 1
-   |--SCAN repeat_middle AS middle_rows
-   `--LIST SUBQUERY 2
-      |--SCAN repeat_inner AS inner_rows
-      `--USE SORTER FOR GROUP BY
+   |--LIST SUBQUERY 2
+   |  |--SCAN repeat_inner AS inner_rows
+   |  `--USE SORTER FOR GROUP BY
+   `--SCAN repeat_middle AS middle_rows
 
 BYTECODE
-addr  opcode              p1  p2  p3  p4            p5  comment
-   0  Init                 0  87   0                 0  Start at 87
-   1  OpenRead             1   2   0  k(2,B)         0  table=repeat_top, root=2, iDb=0
-   2  Rewind               1  86   0                 0  Rewind table repeat_top
-   3    BeginSubrtn        4   0   0                 0  r[4]=NULL
-   4    Null               0   1   0                 0  r[1]=NULL
-   5    Null               0   6   0                 0  r[6]=NULL
-   6    Integer            1   7   0                 0  r[7]=1; LIMIT counter
-   7    IfNot              7  81   0                 0  if !r[7] goto 81
-   8    OpenRead           2   3   0  k(3,B,B)       0  table=repeat_middle, root=3, iDb=0
-   9    Rewind             2  77   0                 0  Rewind table repeat_middle
-  10      Column           2   1   9                 0  r[9]=repeat_middle.tk
-  11      Column           1   0  10                 0  r[10]=repeat_top.t
-  12      Ne               9  10  76  Binary         0  if r[9]!=r[10] goto 76
-  13      Once            58   0   0                 0  goto 58
-  14      OpenEphemeral    0   0   0                 0  cursor=0 is_table=false
-  15      Null             0  17   0                 0  r[17]=NULL
-  16      SorterOpen       3   2   0  k(1,B)         0  cursor=3
-  17      Integer          0  14   0                 0  r[14]=0; clear group by abort flag
-  18      Null             0  15   0                 0  r[15]=NULL; initialize group by comparison registers to NULL
-  19      Gosub           21  55   0                 0  ; go to clear accumulator subroutine
-  20      OpenRead         5   4   0  k(3,B,B)       0  table=repeat_inner, root=4, iDb=0
-  21      Rewind           5  26   0                 0  Rewind table repeat_inner
-  22        ColumnRange    5   0  19  2              0  r[19..20]=repeat_inner.k..x
-  23        MakeRecord    19   2  18                 0  r[18]=mkrec(r[19..20])
-  24        SorterInsert   3  18   0  0              0  key=r[18]
-  25      Next             5  22   0                 1
-  26      OpenPseudo       4  18   2                 0  2 columns in r[18]
-  27      SorterSort       3  42   0                 0
-  28        SorterData     3  18   4                 0  r[18]=data
-  29        Column         4   0  22                 0  r[22]=pseudo.column 0
-  30        Compare       15  22   1  k(1, Binary)   0  r[15..15]==r[22..22]
-  31        Jump          32  36  32                 0  ; start new group if comparison is not equal
-  32        Gosub         12  46   0                 0  ; check if ended group had data, and output if so
-  33        Move          22  15   1                 0  r[15..15]=r[22..22]
-  34        IfPos         14  58   0                 0  r[14]>0 -> r[14]-=0, goto 58; check abort flag
-  35        Gosub         21  55   0                 0  ; goto clear accumulator subroutine
-  36        Column         4   1  23                 0  r[23]=pseudo.column 1
-  37        AggStep        0  23  17  avg            0  accum=r[17] step(r[23])
-  38        If            13  40   0                 0  if r[13] goto 40; don't emit group columns if continuing existing group
-  39        Column         4   0  16                 0  r[16]=pseudo.column 0
-  40        Integer        1  13   0                 0  r[13]=1; indicate data in accumulator
-  41      SorterNext       3  28   0                 0
-  42      Gosub           12  46   0                 0  ; emit row for final group
-  43      Goto             0  58   0                 0  ; group by finished
-  44      Integer          1  14   0                 0  r[14]=1
-  45      Return          12   0   0                 0
-  46      IfPos           13  48   0                 0  r[13]>0 -> r[13]-=0, goto 48; output group by row subroutine start
-  47      Return          12   0   0                 0
-  48      AggFinal         0  17   0  avg            0  accum=r[17]
-  49      Integer          0  25   0                 0  r[25]=0
-  50      Le              17  25  47  Binary         0  if r[17]<=r[25] goto 47
-  51      Copy            16  11   0                 0  r[11]=r[16]
-  52      MakeRecord      11   1  26                 0  r[26]=mkrec(r[11..11]); for ephemeral_index_where_sub_t4
-  53      IdxInsert        0  26   0                 8  key=r[26]
-  54      Return          12   0   0                 0
-  55      Null             0  16  17                 0  r[16..17]=NULL; clear accumulator subroutine start
-  56      Integer          0  13   0                 0  r[13]=0
-  57      Return          21   0   0                 0
-  58      Integer          0  27   0                 0  r[27]=0
-  59      Column           2   0  28                 0  r[28]=repeat_middle.sk
-  60      IsNull          28  64   0                 0  if (r[28]==NULL) goto 64
-  61      Affinity        28   1   0                 0  r[28..29] = C
-  62      NotFound         0  64  28                 0  if not found goto 64
-  63      Goto             0  69   0                 0
-  64      Rewind           0  71   0                 0  Rewind  ephemeral(ephemeral_index_where_sub_t4)
-  65      IsNull          28  73   0                 0  if (r[28]==NULL) goto 73
-  66      Column           0   0  29                 0  r[29]=ephemeral(ephemeral_index_where_sub_t4).k
-  67      IsNull          29  73   0                 0  if (r[29]==NULL) goto 73
-  68      Goto             0  71   0                 0
-  69      Integer          1  27   0                 0  r[27]=1
-  70      Goto             0  74   0                 0
-  71      Integer          0  27   0                 0  r[27]=0
-  72      Goto             0  74   0                 0
-  73      Null             0  27   0                 0  r[27]=NULL
-  74      IfNot           27  76   1                 0  if !r[27] goto 76
-  75      AggStep          0  30   6  count          0  accum=r[6] step(r[30])
-  76    Next               2  10   0                 1
-  77    AggFinal           0   6   0  count          0  accum=r[6]
-  78    Copy               6   5   0                 0  r[5]=r[6]
-  79    Copy               5   1   0                 0  r[1]=r[5]
-  80    DecrJumpZero       7  81   0                 0  if (--r[7]==0) goto 81
-  81    Return             4   0   1                 0
-  82    Column             1   0   2                 0  r[2]=repeat_top.t
-  83    Copy               1   3   0                 0  r[3]=r[1]
-  84    ResultRow          2   2   0                 0  output=r[2..3]
-  85  Next                 1   3   0                 1
-  86  Halt                 0   0   0                 0
-  87  Transaction          0   1   3                 0  iDb=0 tx_mode=Read
-  88  Integer              1  30   0                 0  r[30]=1
-  89  Goto                 0   1   0                 0
+addr  opcode            p1  p2  p3  p4            p5  comment
+   0  Init               0  87   0                 0  Start at 87
+   1  OpenRead           1   2   0  k(2,B)         0  table=repeat_top, root=2, iDb=0
+   2  Rewind             1  86   0                 0  Rewind table repeat_top
+   3    BeginSubrtn      4   0   0                 0  r[4]=NULL
+   4    Null             0   1   0                 0  r[1]=NULL
+   5    Once            50   0   0                 0  goto 50
+   6    OpenEphemeral    0   0   0                 0  cursor=0 is_table=false
+   7    Null             0  11   0                 0  r[11]=NULL
+   8    SorterOpen       2   2   0  k(1,B)         0  cursor=2
+   9    Integer          0   8   0                 0  r[8]=0; clear group by abort flag
+  10    Null             0   9   0                 0  r[9]=NULL; initialize group by comparison registers to NULL
+  11    Gosub           15  47   0                 0  ; go to clear accumulator subroutine
+  12    OpenRead         4   4   0  k(3,B,B)       0  table=repeat_inner, root=4, iDb=0
+  13    Rewind           4  18   0                 0  Rewind table repeat_inner
+  14      ColumnRange    4   0  13  2              0  r[13..14]=repeat_inner.k..x
+  15      MakeRecord    13   2  12                 0  r[12]=mkrec(r[13..14])
+  16      SorterInsert   2  12   0  0              0  key=r[12]
+  17    Next             4  14   0                 1
+  18    OpenPseudo       3  12   2                 0  2 columns in r[12]
+  19    SorterSort       2  34   0                 0
+  20      SorterData     2  12   3                 0  r[12]=data
+  21      Column         3   0  16                 0  r[16]=pseudo.column 0
+  22      Compare        9  16   1  k(1, Binary)   0  r[9..9]==r[16..16]
+  23      Jump          24  28  24                 0  ; start new group if comparison is not equal
+  24      Gosub          6  38   0                 0  ; check if ended group had data, and output if so
+  25      Move          16   9   1                 0  r[9..9]=r[16..16]
+  26      IfPos          8  50   0                 0  r[8]>0 -> r[8]-=0, goto 50; check abort flag
+  27      Gosub         15  47   0                 0  ; goto clear accumulator subroutine
+  28      Column         3   1  17                 0  r[17]=pseudo.column 1
+  29      AggStep        0  17  11  avg            0  accum=r[11] step(r[17])
+  30      If             7  32   0                 0  if r[7] goto 32; don't emit group columns if continuing existing group
+  31      Column         3   0  10                 0  r[10]=pseudo.column 0
+  32      Integer        1   7   0                 0  r[7]=1; indicate data in accumulator
+  33    SorterNext       2  20   0                 0
+  34    Gosub            6  38   0                 0  ; emit row for final group
+  35    Goto             0  50   0                 0  ; group by finished
+  36    Integer          1   8   0                 0  r[8]=1
+  37    Return           6   0   0                 0
+  38    IfPos            7  40   0                 0  r[7]>0 -> r[7]-=0, goto 40; output group by row subroutine start
+  39    Return           6   0   0                 0
+  40    AggFinal         0  11   0  avg            0  accum=r[11]
+  41    Integer          0  19   0                 0  r[19]=0
+  42    Le              11  19  39  Binary         0  if r[11]<=r[19] goto 39
+  43    Copy            10   5   0                 0  r[5]=r[10]
+  44    MakeRecord       5   1  20                 0  r[20]=mkrec(r[5..5]); for ephemeral_index_where_sub_t4
+  45    IdxInsert        0  20   0                 8  key=r[20]
+  46    Return           6   0   0                 0
+  47    Null             0  10  11                 0  r[10..11]=NULL; clear accumulator subroutine start
+  48    Integer          0   7   0                 0  r[7]=0
+  49    Return          15   0   0                 0
+  50    Null             0  22   0                 0  r[22]=NULL
+  51    Integer          1  23   0                 0  r[23]=1; LIMIT counter
+  52    IfNot           23  81   0                 0  if !r[23] goto 81
+  53    OpenRead         5   3   0  k(3,B,B)       0  table=repeat_middle, root=3, iDb=0
+  54    Rewind           5  77   0                 0  Rewind table repeat_middle
+  55      Column         5   1  25                 0  r[25]=repeat_middle.tk
+  56      Column         1   0  26                 0  r[26]=repeat_top.t
+  57      Ne            25  26  76  Binary         0  if r[25]!=r[26] goto 76
+  58      Integer        0  27   0                 0  r[27]=0
+  59      Column         5   0  28                 0  r[28]=repeat_middle.sk
+  60      IsNull        28  64   0                 0  if (r[28]==NULL) goto 64
+  61      Affinity      28   1   0                 0  r[28..29] = C
+  62      NotFound       0  64  28                 0  if not found goto 64
+  63      Goto           0  69   0                 0
+  64      Rewind         0  71   0                 0  Rewind  ephemeral(ephemeral_index_where_sub_t4)
+  65      IsNull        28  73   0                 0  if (r[28]==NULL) goto 73
+  66      Column         0   0  29                 0  r[29]=ephemeral(ephemeral_index_where_sub_t4).k
+  67      IsNull        29  73   0                 0  if (r[29]==NULL) goto 73
+  68      Goto           0  71   0                 0
+  69      Integer        1  27   0                 0  r[27]=1
+  70      Goto           0  74   0                 0
+  71      Integer        0  27   0                 0  r[27]=0
+  72      Goto           0  74   0                 0
+  73      Null           0  27   0                 0  r[27]=NULL
+  74      IfNot         27  76   1                 0  if !r[27] goto 76
+  75      AggStep        0  30  22  count          0  accum=r[22] step(r[30])
+  76    Next             5  55   0                 1
+  77    AggFinal         0  22   0  count          0  accum=r[22]
+  78    Copy            22  21   0                 0  r[21]=r[22]
+  79    Copy            21   1   0                 0  r[1]=r[21]
+  80    DecrJumpZero    23  81   0                 0  if (--r[23]==0) goto 81
+  81    Return           4   0   1                 0
+  82    Column           1   0   2                 0  r[2]=repeat_top.t
+  83    Copy             1   3   0                 0  r[3]=r[1]
+  84    ResultRow        2   2   0                 0  output=r[2..3]
+  85  Next               1   3   0                 1
+  86  Halt               0   0   0                 0
+  87  Transaction        0   1   3                 0  iDb=0 tx_mode=Read
+  88  Integer            1  30   0                 0  r[30]=1
+  89  Goto               0   1   0                 0

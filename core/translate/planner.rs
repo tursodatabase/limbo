@@ -26,8 +26,8 @@ use crate::translate::{
     emitter::Resolver,
     expr::{
         expr_contains_function_that_changes_within_statement,
-        expr_contains_nondeterministic_scalar_function, expr_references_subquery_id,
-        expr_vector_size, BindingBehavior, WalkControl,
+        expr_contains_nondeterministic_scalar_function, expr_vector_size, BindingBehavior,
+        WalkControl,
     },
     plan::{NonFromClauseSubquery, SubqueryState},
     subquery::outer_query_refs_for_correlated_subquery,
@@ -3287,14 +3287,6 @@ pub fn determine_where_to_eval_term(
     if changes_per_call && !join_order.is_empty() {
         eval_at = eval_at.max(EvalAt::Loop(0));
     }
-    // A subquery marked `run_in_condition_loop` runs inside the loops, so its term
-    // must also be checked on the rows of an unmatched-row pass, as a term that
-    // changes per call is. Otherwise that pass skips the term.
-    let runs_inside_loops = changes_per_call
-        || subqueries.iter().any(|subquery| {
-            subquery.run_in_condition_loop
-                && expr_references_subquery_id(&term.expr, subquery.internal_id)
-        });
     // Like SQLite, an inner join's ON term is placed like a WHERE term unless the
     // query has a RIGHT or FULL JOIN, whose unmatched-row pass needs the term in the
     // right table's loop. So `u JOIN t ON abs(-9223372036854775808)` fails before
@@ -3325,8 +3317,8 @@ pub fn determine_where_to_eval_term(
     if term.origin.join_origin().is_none() {
         // A WHERE condition that reads a table to the left of a RIGHT JOIN must
         // run in that join's row body. The unmatched scan enters the same body
-        // with every table on the left set to NULL. A term that runs inside the
-        // loops must also run there, so that unmatched rows check it too.
+        // with every table on the left set to NULL. A term that changes per call
+        // must also run there, so that unmatched rows check it too.
         for (right_table_index, right_table) in table_references.joined_tables().iter().enumerate()
         {
             if !right_table
@@ -3336,7 +3328,7 @@ pub fn determine_where_to_eval_term(
             {
                 continue;
             }
-            let reads_left_table = runs_inside_loops
+            let reads_left_table = changes_per_call
                 || referenced_tables
                     .iter()
                     .any(|table_index| table_index < right_table_index);

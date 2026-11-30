@@ -8,10 +8,7 @@ use rustc_hash::FxHashMap as HashMap;
 
 use super::{
     emitter::{OperationMode, Resolver, RowValueSubquery, RowValueSubqueryColumn, TranslateCtx},
-    plan::{
-        Aggregate, InSeekSource, MultiIndexBranchAccess, Operation, QueryDestination, Scan, Search,
-        SelectPlan,
-    },
+    plan::{Aggregate, Operation, QueryDestination, Search, SelectPlan},
     planner::{resolve_window_and_aggregate_functions, TableMask},
     select::first_aggregate_without_over_clause,
 };
@@ -35,8 +32,8 @@ use crate::{
             EqpDetail, EqpJoin, EqpSubquery, EqpSubqueryExec,
         },
         expr::{
-            check_custom_types, expr_references_subquery_id, get_expr_affinity, unwrap_parens,
-            walk_expr, walk_expr_mut, WalkControl,
+            check_custom_types, get_expr_affinity, unwrap_parens, walk_expr, walk_expr_mut,
+            WalkControl,
         },
         insert::expr_contains_subquery,
         optimizer::optimize_select_plan,
@@ -888,7 +885,6 @@ fn get_subquery_parser<'a>(
                     origin,
                     eval_phase: origin.phase_floor(),
                     preferred_eval_after_table: None,
-                    run_in_condition_loop: false,
                 });
                 Ok(WalkControl::Continue)
             }
@@ -1086,7 +1082,6 @@ fn get_subquery_parser<'a>(
                     origin: effective_origin,
                     eval_phase: effective_origin.phase_floor(),
                     preferred_eval_after_table: None,
-                    run_in_condition_loop: false,
                 });
                 if let Some(key) = cse_key {
                     cse_map.push((key, expr.clone()));
@@ -1261,7 +1256,6 @@ fn get_subquery_parser<'a>(
                     origin,
                     eval_phase: origin.phase_floor(),
                     preferred_eval_after_table: None,
-                    run_in_condition_loop: false,
                 });
                 Ok(WalkControl::Continue)
             }
@@ -2669,93 +2663,6 @@ pub fn emit_non_from_clause_subqueries_for_eval_at(
         },
         should_emit,
     )
-}
-
-/// Marks the uncorrelated subqueries that only unconsumed WHERE terms read, so
-/// that they run inside the loop that checks those terms instead of before the
-/// loops.
-///
-/// SQLite runs such a subquery inside the loop, behind a `Once`, so it never runs
-/// when the loop has no rows. A subquery that runs before the loops can raise an
-/// error, such as an integer overflow, for a statement that SQLite completes with
-/// no rows.
-///
-/// A subquery stays before the loops when other code reads its result before the
-/// loop that checks the term: a seek key made from a consumed term, an IN-seek
-/// that reads the rows of an IN subquery, an argument of a virtual table's filter
-/// call, any other clause of the statement, or a WHERE term that a hash join
-/// applies while it builds its hash table.
-pub fn run_where_subqueries_in_condition_loop(
-    subqueries: &mut [NonFromClauseSubquery],
-    where_clause: &[WhereTerm],
-    table_references: &TableReferences,
-    join_order: &[JoinOrderMember],
-) {
-    if join_order.is_empty()
-        || table_references
-            .joined_tables()
-            .iter()
-            .any(|table| matches!(table.op, Operation::HashJoin(_)))
-    {
-        return;
-    }
-    let mut in_seek_cursor_ids = Vec::new();
-    let mut virtual_table_arguments = Vec::new();
-    for table in table_references.joined_tables() {
-        match &table.op {
-            Operation::Scan(Scan::VirtualTable { constraints, .. }) => {
-                virtual_table_arguments.extend(constraints.iter());
-            }
-            Operation::Search(Search::InSeek {
-                source: InSeekSource::Subquery { cursor_id },
-                ..
-            }) => in_seek_cursor_ids.push(*cursor_id),
-            Operation::MultiIndexScan(multi_index) => {
-                for branch in &multi_index.branches {
-                    if let MultiIndexBranchAccess::InSeek {
-                        source: InSeekSource::Subquery { cursor_id },
-                    } = &branch.access
-                    {
-                        in_seek_cursor_ids.push(*cursor_id);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    for subquery in subqueries.iter_mut() {
-        if let SubqueryType::In { cursor_id, .. } = &subquery.query_type {
-            if in_seek_cursor_ids.contains(cursor_id) {
-                continue;
-            }
-        }
-        // The filter call of a virtual table reads its arguments when the
-        // loop opens, before the WHERE terms of that loop are checked.
-        if virtual_table_arguments
-            .iter()
-            .any(|argument| expr_references_subquery_id(argument, subquery.internal_id))
-        {
-            continue;
-        }
-        if subquery.correlated
-            || subquery.has_been_evaluated()
-            || !matches!(subquery.eval_phase, SubqueryEvalPhase::BeforeLoop)
-            || !matches!(
-                subquery.origin,
-                SubqueryOrigin::SelectWhere | SubqueryOrigin::DmlWhere
-            )
-        {
-            continue;
-        }
-        let mut terms = where_clause
-            .iter()
-            .filter(|term| expr_references_subquery_id(&term.expr, subquery.internal_id))
-            .peekable();
-        if terms.peek().is_none() {
-            continue;
-        }
-        subquery.run_in_condition_loop = terms.all(|term| !term.consumed);
-    }
 }
 
 fn assign_select_subquery_eval_phases(plan: &mut SelectPlan, resolver: &Resolver) -> Result<()> {

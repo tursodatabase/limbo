@@ -46,10 +46,7 @@ use crate::{
             SubqueryEvalPhase, TableReferences, UpdatePlan, UpdateSetClause,
         },
         planner::ROWID_STRS,
-        subquery::{
-            emit_non_from_clause_subqueries_for_eval_at, emit_non_from_clause_subquery,
-            run_where_subqueries_in_condition_loop,
-        },
+        subquery::{emit_non_from_clause_subqueries_for_eval_at, emit_non_from_clause_subquery},
         trigger_exec::{
             fire_trigger, get_triggers_including_temp, has_triggers_including_temp, TriggerContext,
         },
@@ -269,12 +266,6 @@ pub fn emit_program_for_update(
     // on the ephemeral SELECT. SET clause subqueries remain in the main plan and are emitted
     // inside the update loop (after open_loop) where the write cursor is correctly positioned.
     if !uses_write_set {
-        run_where_subqueries_in_condition_loop(
-            &mut plan.non_from_clause_subqueries,
-            &plan.where_clause,
-            &write_phase_tables,
-            &join_order,
-        );
         emit_non_from_clause_subqueries_for_eval_at(
             program,
             &t_ctx.resolver,

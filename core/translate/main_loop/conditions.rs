@@ -21,8 +21,7 @@ fn condition_references_subquery(expr: &Expr, subqueries: &[NonFromClauseSubquer
     found
 }
 
-/// Emit correlated subqueries, and uncorrelated subqueries marked with
-/// `run_in_condition_loop`, at the loop that checks their conditions.
+/// Emit correlated subqueries at the loop that checks their conditions.
 ///
 /// A RIGHT JOIN can move a WHERE condition past the subquery's first possible
 /// loop. The subquery must move with the condition so its input cursors are valid.
@@ -40,7 +39,7 @@ fn emit_correlated_subqueries(
     let mut subqueries_to_emit = Vec::new();
     for (subquery_index, subquery) in subqueries.iter().enumerate() {
         if subquery.has_been_evaluated()
-            || !(subquery.correlated || subquery.run_in_condition_loop)
+            || !subquery.correlated
             || !matches!(subquery.eval_phase, SubqueryEvalPhase::BeforeLoop)
         {
             continue;
@@ -86,7 +85,7 @@ fn emit_correlated_subqueries(
             resolver,
             *subquery_plan,
             &subquery.query_type,
-            subquery.correlated,
+            true,
         )?;
         subquery.set_subroutine(subroutine);
     }
