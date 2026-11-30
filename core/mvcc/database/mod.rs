@@ -1103,8 +1103,6 @@ pub struct Transaction<A: RowVersionAllocator = TursoAllocator> {
     /// True when this transaction holds `blocking_checkpoint_lock` in read mode
     /// (truncate / flag-off path only). Passive `begin_tx` does not pin the lock.
     holds_blocking_checkpoint_read: AtomicBool,
-    /// `MvStore::schema_generation` captured at `begin_tx` (passive root publication gate).
-    schema_generation_at_begin: u64,
     /// This transaction's frozen WAL read mark `(checkpoint_seq, max_frame)`, captured when it
     /// pinned its read transaction at begin. A checkpoint-materialized B-tree is physically
     /// reachable by this transaction only if `materialized_at <= read_mark` — i.e. the
@@ -1125,7 +1123,6 @@ impl<A: RowVersionAllocator> Transaction<A> {
         begin_ts: u64,
         header: DatabaseHeader,
         read_mark: WalPos,
-        schema_generation_at_begin: u64,
         portable_logical_changes: bool,
     ) -> Transaction<A> {
         Transaction {
@@ -1133,7 +1130,6 @@ impl<A: RowVersionAllocator> Transaction<A> {
             tx_id,
             begin_ts,
             read_mark,
-            schema_generation_at_begin,
             portable_logical_changes,
             write_set: Mutex::new(WriteSet::new()),
             header: RwLock::new(header),
@@ -4514,7 +4510,6 @@ pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator>
     logical_log_alloc: DynAllocator,
     tx_ids: AtomicU64,
     version_id_counter: AtomicU64,
-    next_rowid: AtomicU64,
     next_table_id: AtomicI64,
     clock: Clock,
 
@@ -4746,7 +4741,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             logical_log_alloc,
             tx_ids: AtomicU64::new(1), // let's reserve transaction 0 for special purposes
             version_id_counter: AtomicU64::new(1), // Reserve 0 for special purposes
-            next_rowid: AtomicU64::new(0), // TODO: determine this from B-Tree
             next_table_id: AtomicI64::new(-2), // table id -1 / root page 1 is always sqlite_schema.
             clock,
             storage,
@@ -4857,16 +4851,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             begin_ts: tx.begin_ts,
             read_mark: tx.read_mark,
         })
-    }
-
-    /// This transaction's frozen WAL read mark, or [`WalPos::STAGED`] (sees everything published)
-    /// if untracked. The physical-reachability coordinate of the btree-read gate. See
-    /// [`Self::is_btree_readable_at`].
-    pub fn read_tx_mark(&self, tx_id: TxID) -> WalPos {
-        self.txs
-            .get(&tx_id)
-            .map(|tx| tx.value().read_mark)
-            .unwrap_or(WalPos::STAGED)
     }
 
     /// Bump `next_table_id` below `table_id` (and below `-root_page` for a checkpointed root) so
@@ -5519,10 +5503,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         }
     }
 
-    pub fn get_next_rowid(&self) -> i64 {
-        self.next_rowid.fetch_add(1, Ordering::SeqCst) as i64
-    }
-
     /// Inserts a new row into a table in the database.
     ///
     /// This function inserts a new `row` into the database within the context
@@ -5991,43 +5971,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             return Ok(true);
         }
         Ok(false)
-    }
-
-    /// Gets all row ids in the database.
-    pub fn scan_row_ids(&self) -> Result<Vec<RowID>> {
-        tracing::trace!("scan_row_ids");
-        let keys = self.rows.iter().map(|entry| entry.key().clone());
-        Ok(keys.collect())
-    }
-
-    pub fn get_row_id_range(
-        &self,
-        table_id: MVTableId,
-        start: i64,
-        bucket: &mut Vec<RowID>,
-        max_items: u64,
-    ) -> Result<()> {
-        tracing::trace!(
-            "get_row_id_in_range(table_id={}, range_start={})",
-            table_id,
-            start,
-        );
-        let start_id = RowID {
-            table_id,
-            row_id: RowKey::Int(start),
-        };
-
-        let end_id = RowID {
-            table_id,
-            row_id: RowKey::Int(i64::MAX),
-        };
-
-        self.rows
-            .range(start_id..end_id)
-            .take(max_items as usize)
-            .for_each(|entry| bucket.push(entry.key().clone()));
-
-        Ok(())
     }
 
     pub(crate) fn advance_cursor_and_get_row_id_for_table(
@@ -6607,14 +6550,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     .expect("global_header initialized above");
                 self.txs.insert(
                     tx_id,
-                    Transaction::new(
-                        tx_id,
-                        ts,
-                        header,
-                        read_mark,
-                        schema_generation,
-                        portable_logical_changes,
-                    ),
+                    Transaction::new(tx_id, ts, header, read_mark, portable_logical_changes),
                 );
             });
             if schema_stale {
@@ -6854,14 +6790,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             }
             self.txs.insert(
                 tx_id,
-                Transaction::new(
-                    tx_id,
-                    ts,
-                    header,
-                    read_mark,
-                    schema_generation,
-                    portable_logical_changes,
-                ),
+                Transaction::new(tx_id, ts, header, read_mark, portable_logical_changes),
             );
         });
         if schema_stale || schema_change_unpublished {
@@ -6884,12 +6813,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         tracing::trace!("begin_tx(tx_id={}, begin_ts={})", tx_id, begin_ts);
 
         Ok(tx_id)
-    }
-
-    #[turso_macros::allocation_site(crate::alloc::MvStoreAllocationSite::TxInsert)]
-    fn insert_tx_entry(&self, tx_id: TxID, tx: Transaction<A>) -> Result<(), TryReserveError> {
-        self.txs.try_insert(tx_id, tx)?;
-        Ok(())
     }
 
     pub fn remove_tx(&self, tx_id: TxID) {
@@ -7919,11 +7842,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         self.version_id_counter.fetch_add(1, Ordering::SeqCst)
     }
 
-    /// Generate a begin timestamp. No side-effect needed alongside generation.
-    pub fn get_begin_timestamp(&self) -> u64 {
-        self.clock.get_timestamp(crate::mvcc::clock::no_op)
-    }
-
     /// Generate a commit timestamp and call `f` with it while the clock
     /// lock is held, atomically publishing the timestamp before release.
     /// See [`crate::mvcc::clock::MvccClock`] for the full explanation.
@@ -8077,20 +7995,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
     pub(crate) fn bump_schema_generation(&self) {
         self.schema_generation.fetch_add(1, Ordering::Release);
-    }
-
-    /// Passive checkpoint published new physical roots after this transaction began.
-    pub fn schema_still_valid_for_tx(&self, tx_id: TxID) -> Result<()> {
-        if !self.experimental_mvcc_passive_checkpoint {
-            return Ok(());
-        }
-        let Some(entry) = self.txs.get(&tx_id) else {
-            return Ok(());
-        };
-        if entry.value().schema_generation_at_begin != self.schema_generation() {
-            return Err(LimboError::SchemaUpdated);
-        }
-        Ok(())
     }
 
     /// Compute the low-water mark: the minimum begin_ts of all active or
@@ -9266,23 +9170,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 }));
             }
         }
-    }
-
-    pub fn get_last_table_rowid_without_visibility_check(
-        &self,
-        table_id: MVTableId,
-    ) -> Option<RowKey> {
-        let max_rowid = RowID {
-            table_id,
-            row_id: RowKey::Int(i64::MAX),
-        };
-        let range = create_seek_range(Bound::Included(max_rowid), IterationDirection::Backwards);
-        let mut range = self.rows.range(range).rev();
-        let entry = range.next()?;
-        if entry.key().table_id != table_id {
-            return None;
-        }
-        Some(entry.key().row_id.clone())
     }
 
     pub(crate) fn get_last_index_rowid(
