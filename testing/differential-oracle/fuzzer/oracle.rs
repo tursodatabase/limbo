@@ -19,8 +19,8 @@ use sql_gen::Schema;
 use turso_core::SubqueryUnnestingMode;
 use turso_core::ast::{
     As, Cmd, CompoundOperator, Expr, FromClause, JoinConstraint, JoinOperator, JoinType, Literal,
-    Name, OneSelect, ResultColumn, Select, SelectBody, SelectDistinctness, SelectTable, Stmt,
-    UnaryOperator, With,
+    Name, OneSelect, Operator, ResultColumn, Select, SelectBody, SelectDistinctness, SelectTable,
+    Stmt, UnaryOperator, With,
 };
 use turso_core::{Numeric, Value};
 
@@ -664,6 +664,16 @@ pub fn chosen_value_columns(
 /// compare the column when `select`, or a FROM subquery or CTE whose column
 /// it reads, chose its value, otherwise `None`. `open_ctes` names the CTEs
 /// whose definitions are being read, so that a recursive CTE is read once.
+///
+/// A chosen column compares with the comparison that SQLite uses to find
+/// equal values in it: the collation of the result expression for DISTINCT,
+/// of the compound for UNION, INTERSECT and EXCEPT, and of the GROUP BY term
+/// for a column that shows a grouped value. When two of these choose in the
+/// same column, each keeps any member of its class, so the column compares
+/// with the coarser collation. When the oracle cannot tell a collation, the
+/// column compares exactly. A column of a grouped query that no GROUP BY
+/// term groups by shows a value of some row of the group; it is not one of
+/// several equal values, and it compares exactly.
 fn chosen_columns(
     sqlite_conn: &rusqlite::Connection,
     sql: &str,
@@ -674,7 +684,6 @@ fn chosen_columns(
         return Vec::new();
     };
 
-    let mut chosen = vec![false; columns.len()];
     let arms: Vec<&OneSelect> = std::iter::once(&select.body.select)
         .chain(
             select
@@ -684,14 +693,27 @@ fn chosen_columns(
                 .map(|compound| &compound.select),
         )
         .collect();
-    if select
+    let is_compound = !select.body.compounds.is_empty();
+    // The collation and the numbers of each result column as SQLite compares
+    // it for DISTINCT or a compound operator.
+    let (collations, integer_matches_real) = if is_compound {
+        (
+            compound_collations(sqlite_conn, select, &arms, columns.len()),
+            compound_integer_matches_real(sqlite_conn, select, &arms, columns.len()),
+        )
+    } else {
+        result_column_comparisons(sqlite_conn, select, &columns, open_ctes)
+    };
+
+    let mut distinct_chosen = select
         .body
         .compounds
         .iter()
-        .any(|compound| compound.operator != CompoundOperator::UnionAll)
-    {
-        chosen.fill(true);
-    }
+        .any(|compound| compound.operator != CompoundOperator::UnionAll);
+    // Per result column, the collation of each GROUP BY term that groups by
+    // it; `None` for a collation the oracle cannot tell.
+    let mut group_collations: Vec<Vec<Option<ChosenValueCollation>>> =
+        vec![Vec::new(); columns.len()];
     // A FROM subquery or CTE that chose a value passes it on in the result
     // columns that read that column of it.
     let mut fed: Vec<Option<ChosenValue>> = vec![None; columns.len()];
@@ -715,57 +737,611 @@ fn chosen_columns(
                 &columns,
             )
         {
-            chosen.fill(true);
+            distinct_chosen = true;
         }
+        let items = match from {
+            Some(from) => from_items(sqlite_conn, select.with.as_ref(), from, open_ctes),
+            None => Vec::new(),
+        };
         if let Some(group_by) = group_by {
-            for (position, chosen) in chosen.iter_mut().enumerate() {
-                *chosen |= group_by
-                    .exprs
-                    .iter()
-                    .any(|term| groups_by_result_column(term, result_columns, position));
+            let scope = ArmScope::new(sqlite_conn, select.with.as_ref(), from.as_ref());
+            // A `*` lists the columns of the FROM items, which GROUP BY can
+            // name like any other result column.
+            if let Some(expanded) = expand_result_columns(result_columns, &items) {
+                for (position, collations_here) in group_collations.iter_mut().enumerate() {
+                    for term in &group_by.exprs {
+                        if !groups_by_result_column(term, &expanded, position) {
+                            continue;
+                        }
+                        let collation = if is_compound {
+                            collations.get(position).copied().flatten()
+                        } else {
+                            group_term_collation(
+                                &scope,
+                                term,
+                                &expanded[position],
+                                collations.get(position).copied().flatten(),
+                            )
+                        };
+                        collations_here.push(collation);
+                    }
+                }
             }
         }
-        if let Some(from) = from {
-            let items = from_items(sqlite_conn, select.with.as_ref(), from, open_ctes);
-            for (fed, read) in fed.iter_mut().zip(read_columns(result_columns, &items)) {
-                if let Some(read) = read {
-                    let fed = fed.get_or_insert(read);
-                    fed.integer_matches_real |= read.integer_matches_real;
-                }
+        for (fed, read) in fed.iter_mut().zip(read_columns(result_columns, &items)) {
+            if let Some(read) = read {
+                let fed = fed.get_or_insert(read);
+                fed.integer_matches_real |= read.integer_matches_real;
             }
         }
     }
 
-    let integer_matches_real = if select.body.compounds.is_empty() {
-        columns
-            .iter()
-            .map(|column| {
-                column.as_ref().is_some_and(|column| {
-                    declared_type_numbers(&column.declared_type) == Numbers::BOTH
-                })
-            })
-            .collect()
-    } else {
-        compound_integer_matches_real(sqlite_conn, select, &arms, columns.len())
-    };
-
     columns
-        .into_iter()
-        .zip(chosen)
-        .zip(fed)
-        .zip(integer_matches_real)
-        .map(|(((column, chosen), fed), integer_matches_real)| {
-            if !chosen && fed.is_none() {
+        .iter()
+        .enumerate()
+        .map(|(position, column)| {
+            let mut choices = Vec::new();
+            if distinct_chosen {
+                choices.push(collations.get(position).copied().flatten());
+            }
+            let groups = &group_collations[position];
+            if !groups.is_empty() {
+                choices.push(finest_collation(groups));
+            }
+            let fed = fed[position];
+            if fed.is_some() {
+                choices.push(
+                    column
+                        .as_ref()
+                        .and_then(|column| ChosenValueCollation::from_name(&column.collation)),
+                );
+            }
+            if choices.is_empty() {
                 return None;
             }
-            let column = column?;
             Some(ChosenValue {
-                collation: ChosenValueCollation::from_name(&column.collation)?,
-                integer_matches_real: integer_matches_real
+                collation: coarsest_collation(&choices)?,
+                integer_matches_real: integer_matches_real.get(position).copied().unwrap_or(false)
                     || fed.is_some_and(|fed| fed.integer_matches_real),
             })
         })
         .collect()
+}
+
+/// The collation under which two values are equal when each of several
+/// GROUP BY terms, with the collations `collations`, groups them together:
+/// the one collation when all agree, otherwise BINARY, which is finer than
+/// NOCASE and RTRIM. `None` when the oracle cannot tell one of them.
+fn finest_collation(collations: &[Option<ChosenValueCollation>]) -> Option<ChosenValueCollation> {
+    let first = collations[0]?;
+    for collation in &collations[1..] {
+        if (*collation)? != first {
+            return Some(ChosenValueCollation::Binary);
+        }
+    }
+    Some(first)
+}
+
+/// The collation under which a value chosen in turn by constructs that each
+/// keep any member of a class under one of `collations` can differ: the one
+/// collation when all agree, or the one besides BINARY, which is finer than
+/// both others. `None` when the oracle cannot tell one of them, or when
+/// NOCASE and RTRIM both choose, since no built-in collation covers both.
+fn coarsest_collation(collations: &[Option<ChosenValueCollation>]) -> Option<ChosenValueCollation> {
+    let mut coarsest = ChosenValueCollation::Binary;
+    for collation in collations {
+        match ((*collation)?, coarsest) {
+            (collation, ChosenValueCollation::Binary) => coarsest = collation,
+            (ChosenValueCollation::Binary, _) => {}
+            (collation, coarsest) if collation == coarsest => {}
+            _ => return None,
+        }
+    }
+    Some(coarsest)
+}
+
+/// Per result column of the SELECT `select` without a compound operator,
+/// whose columns have the origins `columns`: the collation SQLite compares
+/// the column with under DISTINCT, and whether the column can hold both the
+/// integer 2 and the real 2.0. A table column has its declared collation and
+/// the numbers of its type affinity; an expression has the collation that
+/// SQLite gives it (see `expr_collation`). The collation is `None` when the
+/// oracle cannot tell it.
+fn result_column_comparisons(
+    sqlite_conn: &rusqlite::Connection,
+    select: &Select,
+    columns: &[Option<OriginColumn>],
+    open_ctes: &mut Vec<String>,
+) -> (Vec<Option<ChosenValueCollation>>, Vec<bool>) {
+    let expanded = match &select.body.select {
+        OneSelect::Select {
+            columns: result_columns,
+            from,
+            ..
+        } => {
+            let items = match from {
+                Some(from) => from_items(sqlite_conn, select.with.as_ref(), from, open_ctes),
+                None => Vec::new(),
+            };
+            expand_result_columns(result_columns, &items).map(|expanded| (expanded, from.as_ref()))
+        }
+        OneSelect::Values(_) => None,
+    };
+    let scope = expanded
+        .as_ref()
+        .map(|(_, from)| ArmScope::new(sqlite_conn, select.with.as_ref(), *from));
+    columns
+        .iter()
+        .enumerate()
+        .map(|(position, column)| {
+            if let Some(column) = column {
+                return (
+                    ChosenValueCollation::from_name(&column.collation),
+                    declared_type_numbers(&column.declared_type) == Numbers::BOTH,
+                );
+            }
+            let expr = expanded
+                .as_ref()
+                .and_then(|(expanded, _)| match expanded.get(position) {
+                    Some(ResultColumn::Expr(expr, _)) => Some(expr),
+                    _ => None,
+                });
+            match (expr, &scope) {
+                (Some(expr), Some(scope)) => (
+                    expr_collation(expr, scope).or_binary(),
+                    result_expression_numbers(expr, scope) == Numbers::BOTH,
+                ),
+                _ => (None, false),
+            }
+        })
+        .unzip()
+}
+
+/// The collation of GROUP BY `term`, which groups by the result column
+/// `result_column` whose collation under DISTINCT is `column_collation`. A
+/// COLLATE operator on the term sets it. Otherwise the term names the result
+/// column, so it has the column's collation, unless the column has a COLLATE
+/// operator that the term leaves out; then the term has its own collation.
+fn group_term_collation(
+    scope: &ArmScope,
+    term: &Expr,
+    result_column: &ResultColumn,
+    column_collation: Option<ChosenValueCollation>,
+) -> Option<ChosenValueCollation> {
+    let term_has_collate = matches!(without_parentheses(term), Expr::Collate(..));
+    let column_has_collate = match result_column {
+        ResultColumn::Expr(expr, _) => has_collate(expr) != Some(false),
+        _ => false,
+    };
+    if term_has_collate || (column_has_collate && !is_result_column_name(term, result_column)) {
+        expr_collation(term, scope).or_binary()
+    } else {
+        column_collation
+    }
+}
+
+/// Whether GROUP BY `term` names `result_column` by its position or alias,
+/// so that SQLite groups by the result expression itself.
+fn is_result_column_name(term: &Expr, result_column: &ResultColumn) -> bool {
+    match (term, result_column) {
+        (Expr::Literal(Literal::Numeric(_)), _) => true,
+        (Expr::Id(name), ResultColumn::Expr(_, Some(alias))) => {
+            name.as_str().eq_ignore_ascii_case(alias.name().as_str())
+        }
+        _ => false,
+    }
+}
+
+/// `expr` without the parentheses around it.
+fn without_parentheses(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Parenthesized(exprs) if exprs.len() == 1 => without_parentheses(&exprs[0]),
+        _ => expr,
+    }
+}
+
+/// Per result column of the compound SELECT `select` with the arms `arms`,
+/// the collation that SQLite compares it with: that of the leftmost arm
+/// whose expression in the column has a collation, else BINARY. `None` when
+/// the oracle cannot tell the collation of an arm that SQLite looks at.
+fn compound_collations(
+    sqlite_conn: &rusqlite::Connection,
+    select: &Select,
+    arms: &[&OneSelect],
+    width: usize,
+) -> Vec<Option<ChosenValueCollation>> {
+    let arm_collations: Vec<Vec<ExprCollation>> = arms
+        .iter()
+        .map(|arm| arm_collations(sqlite_conn, select, arm, width))
+        .collect();
+    (0..width)
+        .map(|position| {
+            for collations in &arm_collations {
+                match collations[position] {
+                    ExprCollation::Undefined => continue,
+                    collation => return collation.or_binary(),
+                }
+            }
+            Some(ChosenValueCollation::Binary)
+        })
+        .collect()
+}
+
+/// Per result column of the compound arm `arm` of `select`, the collation
+/// of its expression.
+fn arm_collations(
+    sqlite_conn: &rusqlite::Connection,
+    select: &Select,
+    arm: &OneSelect,
+    width: usize,
+) -> Vec<ExprCollation> {
+    match arm {
+        // A VALUES row is an arm of its own, so a collation in any row
+        // counts; the oracle only tells rows without one.
+        OneSelect::Values(rows) => {
+            let scope = ArmScope::new(sqlite_conn, None, None);
+            (0..width)
+                .map(|position| {
+                    let undefined = rows.iter().all(|row| {
+                        row.get(position).is_some_and(|expr| {
+                            expr_collation(expr, &scope) == ExprCollation::Undefined
+                        })
+                    });
+                    if undefined {
+                        ExprCollation::Undefined
+                    } else {
+                        ExprCollation::Unknown
+                    }
+                })
+                .collect()
+        }
+        OneSelect::Select {
+            columns: result_columns,
+            from,
+            ..
+        } => {
+            let Some(origins) = origin_columns(sqlite_conn, &arm_select(select, arm).to_string())
+            else {
+                return vec![ExprCollation::Unknown; width];
+            };
+            let only_expressions = result_columns
+                .iter()
+                .all(|column| matches!(column, ResultColumn::Expr(..)));
+            let scope = ArmScope::new(sqlite_conn, select.with.as_ref(), from.as_ref());
+            (0..width)
+                .map(
+                    |position| match (origins.get(position), result_columns.get(position)) {
+                        (Some(Some(origin)), _) => {
+                            ChosenValueCollation::from_name(&origin.collation)
+                                .map_or(ExprCollation::Unknown, ExprCollation::Defined)
+                        }
+                        (Some(None), Some(ResultColumn::Expr(expr, _))) if only_expressions => {
+                            expr_collation(expr, &scope)
+                        }
+                        _ => ExprCollation::Unknown,
+                    },
+                )
+                .collect()
+        }
+    }
+}
+
+/// The compound arm `arm` of `select` as a SELECT of its own, with the CTEs
+/// of `select` in scope.
+fn arm_select(select: &Select, arm: &OneSelect) -> Select {
+    Select {
+        with: select.with.clone(),
+        body: SelectBody {
+            select: arm.clone(),
+            compounds: Vec::new(),
+        },
+        order_by: Vec::new(),
+        limit: None,
+    }
+}
+
+/// `result_columns`, which read `items`, with each `*` replaced by a
+/// reference to each column it lists; `None` where SQLite could not list
+/// the columns of a `*`.
+fn expand_result_columns(
+    result_columns: &[ResultColumn],
+    items: &[FromItem],
+) -> Option<Vec<ResultColumn>> {
+    let reference = |item: &FromItem, column: &str| {
+        let column = Name::from_string(column);
+        let expr = match &item.name {
+            Some(name) => Expr::Qualified(Name::from_string(name), column),
+            None => Expr::Id(column),
+        };
+        ResultColumn::Expr(Box::new(expr), None)
+    };
+    let mut expanded = Vec::new();
+    for result_column in result_columns {
+        match result_column {
+            ResultColumn::Expr(..) => expanded.push(result_column.clone()),
+            ResultColumn::Star => {
+                let item_columns = items
+                    .iter()
+                    .map(|item| item.columns.as_ref())
+                    .collect::<Option<Vec<_>>>()?;
+                for (position, (item, columns)) in items.iter().zip(&item_columns).enumerate() {
+                    for column in columns.iter() {
+                        let merged = item.using.contains(column)
+                            || (item.natural
+                                && item_columns[..position]
+                                    .iter()
+                                    .any(|left| left.contains(column)));
+                        if !merged {
+                            expanded.push(reference(item, column));
+                        }
+                    }
+                }
+            }
+            ResultColumn::TableStar(name) => {
+                let item = items.iter().find(|item| item.is_named(name))?;
+                for column in item.columns.as_ref()? {
+                    expanded.push(reference(item, column));
+                }
+            }
+        }
+    }
+    Some(expanded)
+}
+
+/// The collation that SQLite gives an expression, by the rules of its
+/// function sqlite3ExprCollSeq.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExprCollation {
+    /// A COLLATE operator or a column reference gives the expression this
+    /// collation.
+    Defined(ChosenValueCollation),
+    /// Nothing gives the expression a collation. It compares with BINARY,
+    /// and in a compound, a later arm can give the column a collation.
+    Undefined,
+    /// The oracle cannot tell the collation.
+    Unknown,
+}
+
+impl ExprCollation {
+    /// The collation that the expression compares with; `None` when the
+    /// oracle cannot tell it.
+    fn or_binary(self) -> Option<ChosenValueCollation> {
+        match self {
+            ExprCollation::Defined(collation) => Some(collation),
+            ExprCollation::Undefined => Some(ChosenValueCollation::Binary),
+            ExprCollation::Unknown => None,
+        }
+    }
+}
+
+/// The FROM clause of one SELECT, to look up the table columns that the
+/// expressions of the SELECT reference.
+struct ArmScope<'a> {
+    sqlite_conn: &'a rusqlite::Connection,
+    with: Option<&'a With>,
+    from: Option<&'a FromClause>,
+    /// Whether every item of `from` is a table, not a view, a CTE, a
+    /// subquery or a table function. A column of a view, CTE or subquery
+    /// has the collation of the expression that defines it, which SQLite's
+    /// column metadata does not report, so the oracle reads only columns of
+    /// tables.
+    reads_only_tables: bool,
+}
+
+impl<'a> ArmScope<'a> {
+    fn new(
+        sqlite_conn: &'a rusqlite::Connection,
+        with: Option<&'a With>,
+        from: Option<&'a FromClause>,
+    ) -> Self {
+        let reads_only_tables = from.is_none_or(|from| {
+            std::iter::once(from.select.as_ref())
+                .chain(from.joins.iter().map(|join| join.table.as_ref()))
+                .all(|table| is_plain_table(sqlite_conn, with, table))
+        });
+        ArmScope {
+            sqlite_conn,
+            with,
+            from,
+            reads_only_tables,
+        }
+    }
+
+    /// The table column that the column reference `expr` reads, as SQLite
+    /// reports it; `None` when the scope does not read only tables or SQLite
+    /// cannot resolve the reference.
+    fn column_origin(&self, expr: &Expr) -> Option<OriginColumn> {
+        if !self.reads_only_tables {
+            return None;
+        }
+        let select = Select {
+            with: self.with.cloned(),
+            body: SelectBody {
+                select: OneSelect::Select {
+                    distinctness: None,
+                    columns: vec![ResultColumn::Expr(Box::new(expr.clone()), None)],
+                    from: self.from.cloned(),
+                    where_clause: None,
+                    group_by: None,
+                    window_clause: Vec::new(),
+                },
+                compounds: Vec::new(),
+            },
+            order_by: Vec::new(),
+            limit: None,
+        };
+        origin_columns(self.sqlite_conn, &select.to_string())?
+            .into_iter()
+            .next()?
+    }
+}
+
+/// Whether the FROM item `table` is a table: not a CTE of `with`, a view, a
+/// subquery or a table function.
+fn is_plain_table(
+    sqlite_conn: &rusqlite::Connection,
+    with: Option<&With>,
+    table: &SelectTable,
+) -> bool {
+    let SelectTable::Table(qualified, ..) = table else {
+        return false;
+    };
+    let name = qualified.name.as_str();
+    let is_cte = with.is_some_and(|with| {
+        with.ctes
+            .iter()
+            .any(|cte| cte.tbl_name.as_str().eq_ignore_ascii_case(name))
+    });
+    if is_cte {
+        return false;
+    }
+    // Every schema's object with this name is a table, so the name reads a
+    // table whichever schema it resolves to.
+    sqlite_conn
+        .query_row(
+            "SELECT count(*) > 0 AND count(*) = sum(type = 'table') \
+             FROM pragma_table_list WHERE name = ?1 COLLATE NOCASE",
+            [name],
+            |row| row.get(0),
+        )
+        .unwrap_or(false)
+}
+
+/// The collation that SQLite gives the expression `expr`, by the rules of
+/// sqlite3ExprCollSeq: a COLLATE operator gives its collation; a column
+/// reference, also under CAST or a unary `+`, gives the column's collation;
+/// another expression with a COLLATE operator in an operand takes the
+/// collation from its leftmost such operand; any other expression has none.
+/// The oracle cannot tell the collation of an expression with a subquery, a
+/// FILTER, OVER or ORDER BY clause, or a column of a view, CTE or subquery.
+fn expr_collation(expr: &Expr, scope: &ArmScope) -> ExprCollation {
+    match expr {
+        Expr::Collate(_, name) => ChosenValueCollation::from_name(name.as_str())
+            .map_or(ExprCollation::Unknown, ExprCollation::Defined),
+        Expr::Id(_) | Expr::Name(_) | Expr::Qualified(..) | Expr::DoublyQualified(..) => scope
+            .column_origin(expr)
+            .and_then(|origin| ChosenValueCollation::from_name(&origin.collation))
+            .map_or(ExprCollation::Unknown, ExprCollation::Defined),
+        Expr::Cast { expr, .. } | Expr::Unary(UnaryOperator::Positive, expr) => {
+            expr_collation(expr, scope)
+        }
+        Expr::Parenthesized(exprs) if exprs.len() == 1 => expr_collation(&exprs[0], scope),
+        _ => match has_collate(expr) {
+            Some(false) => ExprCollation::Undefined,
+            Some(true) => match collated_operand(expr) {
+                Some(operand) => expr_collation(operand, scope),
+                None => ExprCollation::Unknown,
+            },
+            None => ExprCollation::Unknown,
+        },
+    }
+}
+
+/// The operand of `expr` that SQLite takes the collation from: the first,
+/// in SQLite's order of operands, that has a COLLATE operator in it. SQLite
+/// calls LIKE, GLOB, REGEXP and MATCH with the pattern first.
+fn collated_operand(expr: &Expr) -> Option<&Expr> {
+    operands(expr)?
+        .into_iter()
+        .find(|operand| has_collate(operand) == Some(true))
+}
+
+/// Whether `expr` has a COLLATE operator in it; `None` when the oracle
+/// cannot see into it (see `operands`).
+fn has_collate(expr: &Expr) -> Option<bool> {
+    if let Expr::Collate(..) = expr {
+        return Some(true);
+    }
+    let mut found = false;
+    for operand in operands(expr)? {
+        found |= has_collate(operand)?;
+    }
+    Some(found)
+}
+
+/// The operands of `expr` in SQLite's order: the left operand, then the
+/// arguments or list, then the right operand. `None` for a subquery, a
+/// function with a FILTER, OVER or ORDER BY clause, and other expressions
+/// whose collation the oracle does not follow.
+fn operands(expr: &Expr) -> Option<Vec<&Expr>> {
+    Some(match expr {
+        Expr::Literal(_)
+        | Expr::Id(_)
+        | Expr::Name(_)
+        | Expr::Qualified(..)
+        | Expr::DoublyQualified(..)
+        | Expr::Variable(_)
+        | Expr::FunctionCallStar { .. } => Vec::new(),
+        Expr::Collate(operand, _)
+        | Expr::Unary(_, operand)
+        | Expr::IsNull(operand)
+        | Expr::NotNull(operand)
+        | Expr::Cast { expr: operand, .. } => vec![operand],
+        Expr::Binary(left, _, right) => vec![left, right],
+        Expr::Parenthesized(exprs) => exprs.iter().map(|expr| &**expr).collect(),
+        Expr::Between {
+            lhs, start, end, ..
+        } => vec![lhs, start, end],
+        Expr::InList { lhs, rhs, .. } => std::iter::once(&**lhs)
+            .chain(rhs.iter().map(|expr| &**expr))
+            .collect(),
+        Expr::Like {
+            lhs, rhs, escape, ..
+        } => std::iter::once(&**rhs)
+            .chain(std::iter::once(&**lhs))
+            .chain(escape.as_deref())
+            .collect(),
+        Expr::Case {
+            base,
+            when_then_pairs,
+            else_expr,
+        } => base
+            .as_deref()
+            .into_iter()
+            .chain(
+                when_then_pairs
+                    .iter()
+                    .flat_map(|(when, then)| [&**when, &**then]),
+            )
+            .chain(else_expr.as_deref())
+            .collect(),
+        Expr::FunctionCall {
+            args,
+            order_by,
+            within_group,
+            filter_over,
+            ..
+        } if order_by.is_empty()
+            && within_group.is_empty()
+            && filter_over.filter_clause.is_none()
+            && filter_over.over_clause.is_none() =>
+        {
+            args.iter().map(|expr| &**expr).collect()
+        }
+        _ => return None,
+    })
+}
+
+/// Which numbers with an integer value the result column `expr` can hold.
+/// A reference to a table column holds what its type affinity stores, also
+/// under a unary `+` or COLLATE, which keep the value; `||` holds text; see
+/// `expression_numbers` for other expressions.
+fn result_expression_numbers(expr: &Expr, scope: &ArmScope) -> Numbers {
+    match expr {
+        Expr::Unary(UnaryOperator::Positive, operand) | Expr::Collate(operand, _) => {
+            result_expression_numbers(operand, scope)
+        }
+        Expr::Parenthesized(exprs) if exprs.len() == 1 => {
+            result_expression_numbers(&exprs[0], scope)
+        }
+        Expr::Id(_) | Expr::Name(_) | Expr::Qualified(..) | Expr::DoublyQualified(..) => {
+            scope.column_origin(expr).map_or(Numbers::BOTH, |origin| {
+                declared_type_numbers(&origin.declared_type)
+            })
+        }
+        Expr::Binary(_, Operator::Concat, _) => Numbers::NONE,
+        _ => expression_numbers(expr),
+    }
 }
 
 /// Per result column of the SELECT `sql`, the table column behind it as
@@ -922,19 +1498,10 @@ fn compound_integer_matches_real(
                 columns: result_columns,
                 ..
             } => {
-                let arm_select = Select {
-                    with: select.with.clone(),
-                    body: SelectBody {
-                        select: (*arm).clone(),
-                        compounds: Vec::new(),
-                    },
-                    order_by: Vec::new(),
-                    limit: None,
-                };
                 let only_expressions = result_columns
                     .iter()
                     .all(|column| matches!(column, ResultColumn::Expr(..)));
-                match origin_columns(sqlite_conn, &arm_select.to_string()) {
+                match origin_columns(sqlite_conn, &arm_select(select, arm).to_string()) {
                     Some(origins) => origins
                         .iter()
                         .enumerate()
@@ -1032,15 +1599,11 @@ fn is_column_reference(expr: &Expr) -> bool {
 }
 
 /// Whether GROUP BY `term` groups by the result column at `position` of
-/// `result_columns`: it names the column's position or alias, has the same
-/// text, or names the same column.
+/// `result_columns`, which list no `*`: it names the column's position or
+/// alias, has the same text, or names the same column, leaving out the
+/// parentheses, COLLATE operators and unary `+` around either, which keep
+/// the value.
 fn groups_by_result_column(term: &Expr, result_columns: &[ResultColumn], position: usize) -> bool {
-    if result_columns
-        .iter()
-        .any(|column| !matches!(column, ResultColumn::Expr(..)))
-    {
-        return false;
-    }
     let Some(ResultColumn::Expr(expr, alias)) = result_columns.get(position) else {
         return false;
     };
@@ -1052,12 +1615,32 @@ fn groups_by_result_column(term: &Expr, result_columns: &[ResultColumn], positio
             return true;
         }
     }
+    let term = grouped_value(term);
+    let expr = grouped_value(expr);
     if term.to_string() == expr.to_string() {
         return true;
     }
-    match (column_name(term), column_name(expr)) {
-        (Some(term), Some(expr)) => term.eq_ignore_ascii_case(expr),
-        _ => false,
+    match (term, expr) {
+        (Expr::Qualified(term_table, term_column), Expr::Qualified(table, column)) => {
+            term_table.as_str().eq_ignore_ascii_case(table.as_str())
+                && term_column.as_str().eq_ignore_ascii_case(column.as_str())
+        }
+        _ => match (column_name(term), column_name(expr)) {
+            (Some(term), Some(expr)) => term.eq_ignore_ascii_case(expr),
+            _ => false,
+        },
+    }
+}
+
+/// `expr` without the parentheses, COLLATE operators and unary `+` around
+/// it, which keep its value.
+fn grouped_value(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Parenthesized(exprs) if exprs.len() == 1 => grouped_value(&exprs[0]),
+        Expr::Collate(operand, _) | Expr::Unary(UnaryOperator::Positive, operand) => {
+            grouped_value(operand)
+        }
+        _ => expr,
     }
 }
 
@@ -1732,7 +2315,7 @@ mod tests {
                 chosen(Binary, false),
                 chosen(Binary, true),
                 chosen(Binary, false),
-                None,
+                chosen(Binary, false),
             ]
         );
         assert_eq!(
@@ -1848,6 +2431,199 @@ mod tests {
                 "SELECT DISTINCT t.id, u.b FROM t JOIN u USING (id)",
                 vec![chosen(Binary, false), chosen(NoCase, false)],
             ),
+        ] {
+            assert_eq!(chosen_value_columns(&sqlite_conn, sql), expected, "{sql}");
+        }
+    }
+
+    /// DISTINCT over an expression keeps one member of each class of values
+    /// that compare equal under the expression's collation, and SQLite
+    /// compares the integer 2 and the real 2.0 as equal. Here Turso reads the
+    /// rows in another order than SQLite and keeps 2.0 where SQLite keeps 2.
+    #[test]
+    fn distinct_over_an_expression_may_keep_any_member_of_a_class_of_equal_values() {
+        let (turso_conn, sqlite_conn) = engine_pair("oracle-chosen-expression.db");
+        for sql in [
+            "CREATE TABLE p (id INTEGER PRIMARY KEY, plain_key TEXT, i INTEGER, r REAL)",
+            "CREATE TABLE q (id INTEGER PRIMARY KEY)",
+            "INSERT INTO p VALUES (1, 'a', 2, NULL), (2, 'A', NULL, 2.0)",
+            "INSERT INTO q VALUES (1)",
+        ] {
+            assert!(!DifferentialOracle::execute_turso(&turso_conn, sql).is_error());
+            assert!(!DifferentialOracle::execute_sqlite(&sqlite_conn, sql).is_error());
+        }
+        let schema = SchemaBuilder::new().build();
+        let stmt = select_stmt(
+            "SELECT DISTINCT coalesce(p.i, p.r) FROM q LEFT JOIN p ON 1 <= p.plain_key",
+        );
+        let turso_rows = DifferentialOracle::execute_turso(&turso_conn, &stmt.sql);
+        let sqlite_rows = DifferentialOracle::execute_sqlite(&sqlite_conn, &stmt.sql);
+        assert!(
+            DifferentialOracle
+                .check(&stmt, &turso_rows, &sqlite_rows)
+                .is_fail(),
+            "the engines should keep different members, or this test checks nothing: \
+             Turso {turso_rows:?}, SQLite {sqlite_rows:?}"
+        );
+        let result = check_differential(&turso_conn, &sqlite_conn, &schema, &stmt, false);
+        assert!(result.is_pass(), "{result:?}");
+
+        // The expression has no collation, so it compares with BINARY: 'a'
+        // and 'A' are different values, and a DISTINCT that merged them is
+        // a bug.
+        let stmt = select_stmt("SELECT DISTINCT coalesce(p.plain_key, '') FROM p");
+        let result = check_differential(&turso_conn, &sqlite_conn, &schema, &stmt, false);
+        assert!(result.is_pass(), "{result:?}");
+        let rows = |values: &[&str]| {
+            QueryResult::Rows(
+                ResultSet::new(
+                    1,
+                    values
+                        .iter()
+                        .map(|value| Row(vec![QueryValue::Text(value.to_string())]))
+                        .collect(),
+                )
+                .unwrap(),
+            )
+        };
+        let chosen = chosen_value_columns(&sqlite_conn, &stmt.sql);
+        for (turso, sqlite) in [(&["a"][..], &["a", "A"][..]), (&["a", "a"], &["a", "A"])] {
+            assert!(
+                DifferentialOracle
+                    .check_with_chosen_values(&stmt, &rows(turso), &rows(sqlite), &chosen)
+                    .is_fail(),
+                "{turso:?} passed against {sqlite:?}"
+            );
+        }
+    }
+
+    /// A result column that is an expression, a `*` column of a grouped
+    /// query, and a column grouped by a term with a COLLATE operator compare
+    /// with the comparison that SQLite uses to choose their value: the
+    /// collation that SQLite gives the expression or the GROUP BY term, and
+    /// 2 equal to 2.0 when the expression can hold both.
+    #[test]
+    fn chosen_expressions_compare_under_the_collation_sqlite_gives_them() {
+        let (_, sqlite_conn) = engine_pair("oracle-chosen-expressions.db");
+        sqlite_conn
+            .execute_batch(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, x, i INTEGER, r REAL, \
+                 plain TEXT, n TEXT COLLATE NOCASE, rt TEXT COLLATE RTRIM);\
+                 CREATE TABLE u (id INTEGER PRIMARY KEY, n TEXT COLLATE NOCASE);\
+                 CREATE VIEW v AS SELECT plain COLLATE NOCASE AS w FROM t;",
+            )
+            .unwrap();
+        use ChosenValueCollation::{Binary, NoCase, RTrim};
+        for (sql, expected) in [
+            // An expression without a COLLATE operator or a column at its
+            // root has no collation, also when it reads a NOCASE column.
+            (
+                "SELECT DISTINCT coalesce(i, r), coalesce(n, '') FROM t",
+                vec![chosen(Binary, true), chosen(Binary, true)],
+            ),
+            ("SELECT DISTINCT -x FROM t", vec![chosen(Binary, true)]),
+            ("SELECT DISTINCT x + 0 FROM t", vec![chosen(Binary, true)]),
+            ("SELECT DISTINCT -r FROM t", vec![chosen(Binary, true)]),
+            (
+                "SELECT DISTINCT n || 'z' FROM t",
+                vec![chosen(Binary, false)],
+            ),
+            // A unary `+` or CAST keeps the column's collation, and `+` its
+            // numbers.
+            (
+                "SELECT DISTINCT +rt, +i, +x, CAST(n AS TEXT) FROM t",
+                vec![
+                    chosen(RTrim, false),
+                    chosen(Binary, false),
+                    chosen(Binary, true),
+                    chosen(NoCase, true),
+                ],
+            ),
+            // An explicit COLLATE wins, also inside a larger expression,
+            // where the leftmost operand with one gives it.
+            (
+                "SELECT DISTINCT plain COLLATE NOCASE, n COLLATE BINARY, \
+                 plain || (rt COLLATE RTRIM), (plain COLLATE NOCASE) || (rt COLLATE RTRIM) FROM t",
+                vec![
+                    chosen(NoCase, false),
+                    chosen(Binary, false),
+                    chosen(RTrim, false),
+                    chosen(NoCase, false),
+                ],
+            ),
+            (
+                "SELECT DISTINCT t.n, u.n FROM t JOIN u ON t.id = u.id",
+                vec![chosen(NoCase, false), chosen(NoCase, false)],
+            ),
+            // GROUP BY chooses the grouped column under the term's collation.
+            (
+                "SELECT plain, count(*) FROM t GROUP BY plain COLLATE NOCASE",
+                vec![chosen(NoCase, false), None],
+            ),
+            (
+                "SELECT plain COLLATE NOCASE FROM t GROUP BY plain",
+                vec![chosen(Binary, false)],
+            ),
+            (
+                "SELECT plain COLLATE NOCASE FROM t GROUP BY 1",
+                vec![chosen(NoCase, false)],
+            ),
+            ("SELECT +rt FROM t GROUP BY rt", vec![chosen(RTrim, false)]),
+            // Two terms on one column group only values equal under both.
+            (
+                "SELECT plain FROM t GROUP BY plain, plain COLLATE NOCASE",
+                vec![chosen(Binary, false)],
+            ),
+            // DISTINCT over a grouped value keeps any member of the group.
+            (
+                "SELECT DISTINCT plain FROM t GROUP BY plain COLLATE NOCASE",
+                vec![chosen(NoCase, false)],
+            ),
+            // `*` lists the grouped column, which is chosen; the other
+            // columns show a value of some row of the group and compare
+            // exactly.
+            (
+                "SELECT * FROM t GROUP BY n",
+                vec![None, None, None, None, None, chosen(NoCase, false), None],
+            ),
+            (
+                "SELECT * FROM t GROUP BY rt COLLATE NOCASE",
+                vec![None, None, None, None, None, None, chosen(NoCase, false)],
+            ),
+            (
+                "SELECT t.*, u.id FROM t JOIN u ON t.id = u.id GROUP BY u.n",
+                vec![None; 8],
+            ),
+            // A compound takes the collation of the leftmost arm whose
+            // column has one.
+            (
+                "SELECT x + 0 FROM t UNION SELECT n FROM t",
+                vec![chosen(NoCase, true)],
+            ),
+            (
+                "SELECT rt FROM t INTERSECT SELECT n FROM t",
+                vec![chosen(RTrim, false)],
+            ),
+            (
+                "SELECT 1 UNION SELECT plain COLLATE NOCASE FROM t",
+                vec![chosen(NoCase, true)],
+            ),
+            // UNION ALL chooses nothing.
+            ("SELECT x + 0 FROM t UNION ALL SELECT n FROM t", vec![None]),
+            // A column of a view, CTE or subquery has the collation of the
+            // expression that defines it, which the oracle does not read, so
+            // an expression over it compares exactly.
+            ("SELECT DISTINCT +w FROM v", vec![None]),
+            (
+                "SELECT DISTINCT +w FROM (SELECT plain COLLATE NOCASE AS w FROM t)",
+                vec![None],
+            ),
+            (
+                "WITH c AS (SELECT n AS w FROM t) SELECT DISTINCT +w FROM c",
+                vec![None],
+            ),
+            // So does an expression with a subquery.
+            ("SELECT DISTINCT (SELECT n FROM u) || '' FROM t", vec![None]),
         ] {
             assert_eq!(chosen_value_columns(&sqlite_conn, sql), expected, "{sql}");
         }
