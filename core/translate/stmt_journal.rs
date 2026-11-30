@@ -18,8 +18,9 @@
 //!   constraint violation, FK violation, RAISE(ABORT) in a trigger). If a
 //!   multi-write statement can never abort, partial rollback is moot. The
 //!   analysis here covers the statement's own constraints; the program
-//!   builder adds function calls, RAISE(ABORT) and trigger bodies that may
-//!   abort as it emits them (`ProgramBuilder::may_abort`).
+//!   builder adds function calls, halts that raise an ABORT error (such as
+//!   RAISE(ABORT) or a window frame offset check) and trigger bodies that
+//!   may abort as it emits them (`ProgramBuilder::may_abort`).
 //!
 //! Both flags default to `true` (conservative). Each DML translate path calls
 //! into this module to set them to `false` when safe.

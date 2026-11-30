@@ -1179,9 +1179,9 @@ impl ProgramBuilder {
         self.flags.may_abort() || self.emitted_function_call || self.emitted_abort
     }
 
-    /// Record that code emitted into this program may raise an ABORT: a
-    /// RAISE(ABORT), a call to a trigger subprogram whose body may abort, or
-    /// the error halt that replaces a trigger call nested too deeply.
+    /// Record that code emitted into this program may raise an ABORT: a call
+    /// to a trigger subprogram whose body may abort. `emit_insn` records the
+    /// halts that raise an error by itself (see [`Self::halt_may_abort`]).
     /// Mirrors the sqlite3MayAbort() calls that SQLite makes while it codes
     /// these, which set the flag on the top-level statement.
     pub const fn mark_may_abort(&mut self) {
@@ -1595,6 +1595,17 @@ impl ProgramBuilder {
         if matches!(insn, Insn::Function { .. } | Insn::TypeConversion { .. }) {
             self.emitted_function_call = true;
         }
+        if let Insn::Halt {
+            err_code, on_error, ..
+        }
+        | Insn::HaltIfNull {
+            err_code, on_error, ..
+        } = &insn
+        {
+            if self.halt_may_abort(*err_code, *on_error) {
+                self.emitted_abort = true;
+            }
+        }
         if let Insn::Column {
             cursor_id,
             column,
@@ -1606,6 +1617,33 @@ impl ProgramBuilder {
             return;
         }
         self.insns.push((insn, self.insns.len()));
+    }
+
+    /// Whether a Halt or HaltIfNull with these operands raises an error that
+    /// undoes the statement (ABORT), so the statement needs a savepoint.
+    /// SQLite calls sqlite3MayAbort() for each halt it codes with OE_Abort:
+    /// constraint halts (sqlite3HaltConstraint), window frame and nth_value
+    /// argument checks (window.c windowCheckValue), and RAISE(ABORT). Turso
+    /// halts that carry no resolve type use the program's: a constraint
+    /// error takes the statement's OR clause, and any other error (or a
+    /// foreign key violation) ignores it and undoes the statement.
+    /// SQLITE_FULL (AUTOINCREMENT out of rowids) is left out: SQLite raises
+    /// it from OP_NewRowid without sqlite3MayAbort(), and without a statement
+    /// journal it rolls back the transaction.
+    fn halt_may_abort(&self, err_code: usize, on_error: Option<ResolveType>) -> bool {
+        use crate::error::{SQLITE_CONSTRAINT, SQLITE_CONSTRAINT_FOREIGNKEY, SQLITE_FULL};
+        if err_code == 0 || err_code == SQLITE_FULL {
+            return false;
+        }
+        match on_error {
+            Some(resolve_type) => resolve_type == ResolveType::Abort,
+            None if err_code & 0xff == SQLITE_CONSTRAINT
+                && err_code != SQLITE_CONSTRAINT_FOREIGNKEY =>
+            {
+                self.resolve_type == ResolveType::Abort
+            }
+            None => true,
+        }
     }
 
     /// Emit a deferred table seek when the index can identify a table row.
