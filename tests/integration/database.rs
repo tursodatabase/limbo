@@ -82,7 +82,13 @@ fn test_database_rename_registry_stale() {
 }
 
 fn open_plain_file(path: &std::path::Path) -> turso_core::Result<Arc<Database>> {
-    let io: Arc<dyn turso_core::IO + Send> = Arc::new(turso_core::PlatformIO::new().unwrap());
+    open_plain_file_with_io(Arc::new(turso_core::PlatformIO::new().unwrap()), path)
+}
+
+fn open_plain_file_with_io(
+    io: Arc<dyn turso_core::IO>,
+    path: &std::path::Path,
+) -> turso_core::Result<Arc<Database>> {
     Database::open_file_with_flags(
         io,
         path.to_str().unwrap(),
@@ -107,7 +113,14 @@ fn assert_sqlite_says_not_a_database(path: &std::path::Path) {
 }
 
 fn assert_turso_says_not_a_database(path: &std::path::Path) {
-    match open_plain_file(path) {
+    assert_turso_says_not_a_database_with_io(
+        Arc::new(turso_core::PlatformIO::new().unwrap()),
+        path,
+    );
+}
+
+fn assert_turso_says_not_a_database_with_io(io: Arc<dyn turso_core::IO>, path: &std::path::Path) {
+    match open_plain_file_with_io(io, path) {
         Err(turso_core::LimboError::NotADB) => {}
         Err(other) => panic!("expected NotADB for {}, got {other:?}", path.display()),
         Ok(_) => panic!(
@@ -152,6 +165,28 @@ fn test_open_short_file_reports_not_a_database() {
     std::fs::write(&truncated, bytes).unwrap();
     assert_sqlite_says_not_a_database(&truncated);
     assert_turso_says_not_a_database(&truncated);
+}
+
+/// The same short files must give "file is not a database" when the I/O back
+/// end completes the header read after `pread` returns, as io_uring does.
+/// `QueuedIo` completes each read only when the caller waits for it.
+#[test]
+fn test_open_short_file_reports_not_a_database_when_the_read_completes_later() {
+    let tmp_dir = tempfile::TempDir::new().unwrap();
+
+    let garbage = tmp_dir.path().join("short-garbage.db");
+    std::fs::write(&garbage, vec![0x42u8; 100]).unwrap();
+
+    let magic_only = tmp_dir.path().join("short-magic.db");
+    std::fs::write(&magic_only, b"SQLite format 3\0").unwrap();
+
+    for path in [&garbage, &magic_only] {
+        assert_sqlite_says_not_a_database(path);
+        let io = Arc::new(crate::queued_io::QueuedIo::new_with_io(Arc::new(
+            turso_core::PlatformIO::new().unwrap(),
+        )));
+        assert_turso_says_not_a_database_with_io(io, path);
+    }
 }
 
 /// Turso has no fts5 module. Opening a file that has an fts5 table must fail:
