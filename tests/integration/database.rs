@@ -308,6 +308,44 @@ fn test_open_file_with_wrong_argument_count_in_schema() {
     }
 }
 
+/// Earlier Turso versions accepted a FOREIGN KEY on a column that the table
+/// does not have. A database with such a table must still open. VACUUM, which
+/// creates the tables of the database again, and ALTER TABLE on the table
+/// must still work.
+#[test]
+fn test_file_with_foreign_key_on_unknown_column_opens_vacuums_and_alters() {
+    let tmp_dir = tempfile::TempDir::new().unwrap();
+    let path = tmp_dir.path().join("fk_unknown_column.db");
+    let sqlite = rusqlite::Connection::open(&path).unwrap();
+    sqlite
+        .execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE p(id PRIMARY KEY);
+             CREATE TABLE c(a);
+             INSERT INTO c VALUES (1);
+             PRAGMA writable_schema = ON;
+             UPDATE sqlite_schema SET sql = 'CREATE TABLE c(a, FOREIGN KEY(zz) REFERENCES p(id))'
+              WHERE name = 'c';",
+        )
+        .unwrap();
+    drop(sqlite);
+
+    let db = crate::common::TempDatabase::new_with_existent(&path);
+    let conn = db.connect_limbo();
+    let rows: Vec<(i64,)> = conn.exec_rows("SELECT a FROM c");
+    assert_eq!(rows, vec![(1,)]);
+    conn.execute("VACUUM").unwrap();
+    let rows: Vec<(i64,)> = conn.exec_rows("SELECT a FROM c");
+    assert_eq!(rows, vec![(1,)]);
+
+    conn.execute("ALTER TABLE c ADD COLUMN b INTEGER").unwrap();
+    conn.execute("ALTER TABLE c ALTER COLUMN a TO a2 TEXT")
+        .unwrap();
+    conn.execute("INSERT INTO c VALUES ('x', 2)").unwrap();
+    let rows: Vec<(String, i64)> = conn.exec_rows("SELECT a2, b FROM c WHERE b IS NOT NULL");
+    assert_eq!(rows, vec![("x".to_string(), 2)]);
+}
+
 /// The type, name and tbl_name of each row of sqlite_schema, read by SQLite.
 fn sqlite_schema_rows(path: &std::path::Path) -> Vec<(String, String, String)> {
     let sqlite = rusqlite::Connection::open(path).unwrap();
