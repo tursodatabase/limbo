@@ -443,3 +443,198 @@ setup letters {
     CREATE TABLE t (id int PRIMARY KEY, m mood);
     INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c');
 }
+
+test enum-labels-that-look-like-numbers-sort-by-position {
+    CREATE TYPE n AS ENUM ('2', '1', '10');
+    CREATE TABLE w (id int, x n);
+    INSERT INTO w VALUES (1, '2'), (2, '1'), (3, '10');
+    SELECT '2'::n < '1'::n, '1'::n < '10'::n;
+    SELECT id FROM w WHERE x > '2' ORDER BY id;
+}
+expect {
+    t|t
+    2
+    3
+}
+
+test enum-labels-that-are-equal-as-numbers-are-different {
+    CREATE TYPE z AS ENUM ('1', '01', '1.0');
+    SELECT '1'::z = '01'::z, '01'::z = '1.0'::z;
+}
+expect {
+    f|f
+}
+
+test enum-labels-that-look-like-numbers-join-and-probe-by-position {
+    CREATE TYPE n AS ENUM ('2', '10', '01', '1.0', '1e3', '0x10', ' 1', '1', 'b', 'a');
+    CREATE TABLE t (id int PRIMARY KEY, x n);
+    INSERT INTO t VALUES (1, '2'), (2, '10'), (3, '01'), (4, '1.0'), (5, '1e3'), (6, '0x10'), (7, ' 1'), (8, '1'), (9, 'b'), (10, 'a');
+    CREATE TABLE u (id int PRIMARY KEY, y n);
+    INSERT INTO u SELECT id, x FROM t;
+    SELECT count(*) FROM t JOIN u ON t.x = u.y;
+    SELECT t.id FROM t WHERE t.x IN (SELECT y FROM u WHERE id = 2);
+    SELECT t.id FROM t WHERE t.x = ANY (SELECT y FROM u WHERE id = 8);
+}
+expect {
+    10
+    2
+    8
+}
+
+@setup moods_by_feeling
+test pg-enum-joins-pg-type {
+    SELECT t.typname, t.typtype, e.enumlabel, e.enumsortorder::integer FROM pg_enum e JOIN pg_type t ON t.oid = e.enumtypid ORDER BY e.enumsortorder;
+}
+expect {
+    mood|e|sad|1
+    mood|e|ok|2
+    mood|e|happy|3
+}
+
+@setup moods_by_feeling
+test pg-type-of-an-enum-names-the-enum-functions {
+    SELECT typinput::oid, typoutput::oid, typreceive::oid, typsend::oid FROM pg_type WHERE typname = 'mood';
+}
+expect {
+    3506|3507|3532|3533
+}
+
+
+@setup moods_and_colors
+test enum-casts-to-the-same-enum-and-to-and-from-text {
+    SELECT 'sad'::mood::text, 'ok'::text::mood, 'ok'::mood::mood;
+}
+expect {
+    sad|ok|ok
+}
+
+@setup moods_and_colors
+test text-column-is-not-written-to-an-enum-column {
+    CREATE TABLE s (x text);
+    INSERT INTO s VALUES ('sad');
+    INSERT INTO t SELECT 9, x FROM s;
+}
+@sqlstate 42804
+expect error {
+}
+
+@setup moods_and_colors
+test text-value-is-not-written-to-an-enum-column {
+    INSERT INTO t VALUES (2, 'sad'::text);
+}
+@sqlstate 42804
+expect error {
+}
+
+@setup moods_and_colors
+test enum-is-compared-with-the-same-enum-and-with-a-literal {
+    SELECT id FROM t WHERE m = 'sad'::mood;
+    SELECT id FROM t WHERE m = 'sad';
+    SELECT id FROM t WHERE m IN ('sad', 'ok');
+    SELECT id FROM t WHERE m BETWEEN 'sad' AND 'ok';
+    SELECT 'sad'::mood < 'ok'::mood, 'happy'::mood >= 'ok'::mood;
+    SELECT m || '!' FROM t;
+}
+expect {
+    1
+    1
+    1
+    1
+    t|t
+    sad!
+}
+
+@setup moods_and_colors
+test enum-has-no-arithmetic-operator {
+    SELECT m + 1 FROM t;
+}
+@sqlstate 42883
+expect error {
+}
+
+@setup moods_and_colors
+test enum-is-not-in-a-list-of-numbers {
+    SELECT id FROM t WHERE m IN (1, 2);
+}
+@sqlstate 42883
+expect error {
+}
+
+@setup letters
+test alter-type-rolled-back-keeps-every-comparison-right {
+    BEGIN;
+    ALTER TYPE mood RENAME VALUE 'a' TO 'old_a';
+    ALTER TYPE mood RENAME VALUE 'c' TO 'a';
+    ROLLBACK;
+    SELECT id FROM t WHERE m < 'b';
+    SELECT min(m), max(m) FROM t;
+}
+expect {
+    1
+    a|c
+}
+
+test alter-type-add-value-with-an-empty-label-and-a-neighbour-is-allowed {
+    CREATE TYPE e AS ENUM ('a', 'b');
+    ALTER TYPE e ADD VALUE '' BEFORE 'a';
+    SELECT enumlabel FROM pg_enum WHERE enumtypid = 'e'::regtype ORDER BY enumsortorder;
+}
+expect {
+
+    a
+    b
+}
+
+@setup moods_by_feeling
+test alter-type-needs-an-existing-type {
+    ALTER TYPE nosuch ADD VALUE 'x';
+}
+@sqlstate 42704
+expect error {
+}
+
+test alter-type-needs-an-enum {
+    CREATE DOMAIN posint AS integer CHECK (VALUE > 0);
+    ALTER TYPE posint ADD VALUE 'x';
+}
+@sqlstate 42809
+expect error {
+    posint is not an enum
+}
+
+@setup moods_by_feeling
+test alter-type-add-value-rejects-a-label-over-63-bytes {
+    ALTER TYPE mood ADD VALUE 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+}
+@sqlstate 42602
+expect error {
+    invalid enum label "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+}
+
+@setup moods_by_feeling
+test enum-compared-with-a-text-that-is-not-a-label {
+    SELECT id FROM t WHERE m < 'nope';
+}
+@sqlstate 22P02
+expect error {
+    invalid input value for enum mood: "nope"
+}
+
+@setup moods_by_feeling
+test enum-in-list-with-a-text-that-is-not-a-label {
+    SELECT id FROM t WHERE m IN ('ok', 'nope');
+}
+@sqlstate 22P02
+expect error {
+    invalid input value for enum mood: "nope"
+}
+
+test enum-compared-with-a-text-that-is-not-a-label-in-an-empty-table {
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    CREATE TABLE e (m mood);
+    SELECT * FROM e WHERE m = 'nope';
+}
+@sqlstate 22P02
+expect error {
+    invalid input value for enum mood: "nope"
+}
