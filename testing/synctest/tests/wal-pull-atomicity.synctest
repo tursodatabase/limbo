@@ -369,7 +369,6 @@ test counter-increments-during-pull {
 }
 
 # Gated: a pull that waits for the app's write transaction does not push its rolled-back rows.
-@skip "fails on main: needs tursodatabase/turso#11984"
 test pull-waits-for-app-transaction-that-rolls-back {
     server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
     a init

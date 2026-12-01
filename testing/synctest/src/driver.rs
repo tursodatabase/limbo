@@ -182,6 +182,7 @@ impl Client {
             pull_bytes_threshold: None,
             pull_parallel_requests: None,
             logical_mvcc_pull: None,
+            busy_timeout_ms: None,
         };
         let sync = Sync::new(db_config, sync_config).map_err(sdk_error)?;
         let io = Arc::new(ClientIo {
