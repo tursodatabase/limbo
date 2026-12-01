@@ -348,6 +348,35 @@ pub(crate) fn set_update_stmt_journal_flags(
     Ok(())
 }
 
+/// Whether an UPDATE checks a foreign key: it assigns a child key column of the table,
+/// or it may change a parent key that another table references (sqlite3FkRequired).
+pub(crate) fn update_checks_fks(
+    connection: &Connection,
+    resolver: &Resolver,
+    plan: &UpdatePlan,
+    btree_table: &crate::schema::BTreeTable,
+    updated_cols: &ColumnMask,
+) -> Result<bool> {
+    if !connection.foreign_keys_enabled() {
+        return Ok(false);
+    }
+    let affected_cols = btree_table.columns_affected_by_update(updated_cols)?;
+    if btree_table
+        .foreign_keys
+        .iter()
+        .any(|fk| fk.child_key_assigned(btree_table, &affected_cols))
+    {
+        return Ok(true);
+    }
+    let parent_fks = crate::translate::fkeys::affected_parent_fks_for_update(
+        resolver,
+        btree_table,
+        updated_cols,
+        plan.target_table.namespace,
+    )?;
+    Ok(!parent_fks.is_empty())
+}
+
 /// Set multi_write / may_abort for DELETE statements.
 pub(crate) fn set_delete_stmt_journal_flags(
     program: &mut ProgramBuilder,
