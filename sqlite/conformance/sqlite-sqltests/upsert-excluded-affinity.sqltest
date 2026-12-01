@@ -144,3 +144,28 @@ test upsert-subquery-excluded-in-where-compared-without-affinity {
 expect {
     0|2|0
 }
+
+# DO UPDATE turns an integer for a REAL column into a real for excluded.x, also
+# when a rowid conflict starts it before the other column affinities.
+test upsert-rowid-conflict-excluded-real-column-holds-real {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b REAL, c TEXT);
+    INSERT INTO t VALUES (0, 2, 'x');
+    INSERT INTO t VALUES (0, 3, 'y') ON CONFLICT(a) DO UPDATE SET c = typeof(excluded.b) || ',' || excluded.b || ',' || (SELECT typeof(excluded.b));
+    SELECT a, quote(b), c FROM t;
+}
+expect {
+    0|2.0|real,3.0,real
+}
+
+@requires strict "uses STRICT tables"
+test upsert-strict-rowid-conflict-excluded-real-column-holds-real {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b REAL, c ANY) STRICT;
+    INSERT INTO t VALUES (0, 2, 'x'), (1, 2, 'x');
+    INSERT INTO t VALUES (0, 3, 'y') ON CONFLICT(a) DO UPDATE SET c = typeof(excluded.b) || ',' || excluded.b;
+    INSERT INTO t VALUES (1, '3', 'y') ON CONFLICT(a) DO UPDATE SET c = typeof(excluded.b) || ',' || excluded.b;
+    SELECT * FROM t;
+}
+expect {
+    0|2.0|real,3.0
+    1|2.0|text,3
+}
