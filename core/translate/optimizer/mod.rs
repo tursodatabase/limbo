@@ -16,7 +16,7 @@ use crate::schema::ident::Ident;
 use crate::schema::GeneratedType;
 use crate::translate::plan::{BitSet, ColumnMask, MultiIndexBranchAccess};
 use crate::translate::planner::{table_mask_from_expr, TableMask};
-use crate::translate::stmt_journal::any_effective_replace;
+use crate::translate::stmt_journal::{any_effective_replace, update_checks_fks};
 use crate::{
     function::{AggFunc, Deterministic, Func},
     index_method::{IndexMethodAttachment, IndexMethodCostContext, IndexMethodCostEstimate},
@@ -1744,6 +1744,15 @@ fn update_write_set_reason(
             break 'requires Some(DmlSafetyReason::Trigger);
         }
 
+        // SQLite treats RETURNING as a trigger (update.c), so unless the WHERE
+        // clause finds at most one row, it collects the rowids first and then
+        // updates the rows in rowid order instead of in the order of the scan.
+        if plan.returning.as_ref().is_some_and(|r| !r.is_empty())
+            && !table_ref.op.affects_max_1_row()
+        {
+            break 'requires Some(DmlSafetyReason::Returning);
+        }
+
         // FK cascading actions on the target's parent key may fire writes on
         // other tables (CASCADE / SET NULL / SET DEFAULT). Those writes can in
         // turn fire triggers that mutate the target table while the UPDATE
@@ -1761,6 +1770,17 @@ fn update_write_set_reason(
             if fk.parent_key_may_change(&updated_cols, btree_table)? {
                 break 'requires Some(DmlSafetyReason::FkCascade);
             }
+        }
+
+        // When foreign key constraints are on and the UPDATE changes a child key or a
+        // parent key, also of a NO ACTION or RESTRICT constraint, SQLite collects the
+        // rowids first and then updates the rows in rowid order instead of in the order
+        // of the scan (sqlite3FkRequired in fkey.c, hasFK in update.c). Matching that
+        // order decides which row an OR IGNORE conflict keeps.
+        if !table_ref.op.affects_max_1_row()
+            && update_checks_fks(connection, resolver, plan, btree_table, &updated_cols)?
+        {
+            break 'requires Some(DmlSafetyReason::ForeignKeyChange);
         }
 
         // Any subquery in the WHERE clause is evaluated row-by-row during the
