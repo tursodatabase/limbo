@@ -20,7 +20,7 @@ use crate::{
 
 use super::{
     emitter::{Resolver, TranslateCtx},
-    expr::translate_expr,
+    expr::{translate_expr, translate_stored_column},
     plan::{DistinctOnRegisters, Distinctness, ResultSetColumn, SelectPlan, TableReferences},
     result_row::{emit_offset, emit_result_row_and_limit},
 };
@@ -476,19 +476,22 @@ impl EmitOrderBy {
                     sort_key_stored_form_type(expr, &plan.table_references, resolver.schema())
                         .is_some();
                 if is_custom {
-                    program.flags.set_suppress_custom_type_decode(true);
+                    translate_stored_column(
+                        program,
+                        Some(&plan.table_references),
+                        expr,
+                        key_reg,
+                        resolver,
+                    )?;
+                } else {
+                    translate_expr(
+                        program,
+                        Some(&plan.table_references),
+                        expr,
+                        key_reg,
+                        resolver,
+                    )?;
                 }
-                let result = translate_expr(
-                    program,
-                    Some(&plan.table_references),
-                    expr,
-                    key_reg,
-                    resolver,
-                );
-                if is_custom {
-                    program.flags.set_suppress_custom_type_decode(false);
-                }
-                result?;
             }
         }
 

@@ -5,6 +5,7 @@
 //! `type_of` calls it to know the type of the result, so the two always agree.
 //! Nothing is written into the expression tree.
 
+use super::custom_types::{emit_encode, translate_expr_stored};
 use super::*;
 use crate::dialect::{ChosenOperator, Dialect, EngineType, OperandType, OperatorChoice};
 use crate::function::Deterministic;
@@ -13,7 +14,6 @@ use crate::translate::expr::expr_type::{
     dialect_operand_type, same_type_def, sqlite_operand_type, type_of, without_wrappers,
     BuiltinType, ColumnCustomType, ExprType, TypeEnv,
 };
-use crate::translate::order_by::sort_key_stored_form_type;
 
 /// The operators that only the dialect decides: the signatures of a custom type
 /// have none for them, so the engine runs them unless the dialect chooses a
@@ -887,25 +887,18 @@ pub(super) fn emit_operator_call(
         call.encode.len(),
         "one argument per operand"
     );
-    // An operand is translated into its own register and encoded into the
-    // argument register: a literal may be translated into a register that is
-    // set once and read on every row, so it must not be encoded in place.
     let start_reg = program.alloc_registers(operands.len());
     for (i, (operand, encode)) in operands.into_iter().zip(&call.encode).enumerate() {
         match encode {
-            Some(to) if reads_stored_column_of(operand, to, referenced_tables, resolver) => {
-                translate_stored_column(
+            Some(to) => {
+                translate_expr_stored(
                     program,
                     referenced_tables,
                     operand,
+                    to,
                     start_reg + i,
                     resolver,
                 )?;
-            }
-            Some(to) => {
-                let value_reg = program.alloc_register();
-                translate_expr(program, referenced_tables, operand, value_reg, resolver)?;
-                emit_encode(program, to, value_reg, start_reg + i, resolver)?;
             }
             None => {
                 translate_expr(program, referenced_tables, operand, start_reg + i, resolver)?;
@@ -915,34 +908,6 @@ pub(super) fn emit_operator_call(
     let result_reg = program.alloc_register();
     emit_function(program, call, start_reg, result_reg);
     Ok(result_reg)
-}
-
-/// Whether `operand` is a column of the type `to`, whose stored value an
-/// operator function takes as it is.
-fn reads_stored_column_of(
-    operand: &ast::Expr,
-    to: &Arc<TypeDef>,
-    referenced_tables: Option<&TableReferences>,
-    resolver: &Resolver,
-) -> bool {
-    referenced_tables
-        .and_then(|tables| sort_key_stored_form_type(operand, tables, resolver.schema()))
-        .is_some_and(|ty| same_type_def(&ty, to))
-}
-
-/// Translates the column `operand` into `reg` as the column stores it.
-fn translate_stored_column(
-    program: &mut ProgramBuilder,
-    referenced_tables: Option<&TableReferences>,
-    operand: &ast::Expr,
-    reg: usize,
-    resolver: &Resolver,
-) -> Result<()> {
-    let suppressed = program.flags.suppress_custom_type_decode();
-    program.flags.set_suppress_custom_type_decode(true);
-    let result = translate_expr(program, referenced_tables, operand, reg, resolver);
-    program.flags.set_suppress_custom_type_decode(suppressed);
-    result.map(|_| ())
 }
 
 /// Emits `call` on operands that are already in registers, one register per
@@ -987,38 +952,4 @@ fn emit_function(program: &mut ProgramBuilder, call: &OperatorCall, start_reg: u
             collation: CollationSeq::BINARY,
         },
     });
-}
-
-/// Converts an operand to the type. The column's type parameters are not
-/// applied: `n = 3.504` on a numeric(10,2) column compares with 3.504, not
-/// with 3.50.
-fn emit_encode(
-    program: &mut ProgramBuilder,
-    to: &Arc<TypeDef>,
-    value_reg: usize,
-    dest_reg: usize,
-    resolver: &Resolver,
-) -> Result<()> {
-    if to.encode().is_none() {
-        return Err(LimboError::InternalError(format!(
-            "type {} has no ENCODE",
-            to.name
-        )));
-    }
-    let resolved = resolver
-        .schema()
-        .resolve_type_unchecked(&to.name)?
-        .ok_or_else(|| LimboError::InternalError(format!("type {} does not resolve", to.name)))?;
-    program.emit_insn(Insn::Copy {
-        src_reg: value_reg,
-        dst_reg: dest_reg,
-        extra_amount: 0,
-    });
-    emit_encode_for_comparison(
-        program,
-        std::slice::from_ref(to),
-        resolved.storage_class()?,
-        dest_reg,
-        resolver,
-    )
 }

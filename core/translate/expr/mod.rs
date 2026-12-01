@@ -112,6 +112,7 @@ pub(crate) use custom_types::{
     emit_coerce_rowid, emit_constraint_values_decode, emit_conversion, emit_decode,
     emit_dml_expr_index_value, emit_encode_for_comparison, emit_store_value,
     emit_trigger_decode_registers, emit_untyped_operand_store, emit_user_facing_column_value,
+    translate_stored_column,
 };
 pub(crate) use custom_types::{runs_custom_type_function, takes_input_of_type};
 pub use emission::{

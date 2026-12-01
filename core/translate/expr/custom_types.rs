@@ -1,5 +1,7 @@
 use super::*;
 use crate::schema::{ResolvedType, TypeDefKind};
+use crate::translate::expr::expr_type::same_type_def;
+use crate::translate::order_by::sort_key_stored_form_type;
 use crate::types::{Conversion, StorageClass, StrictType};
 
 /// FIXME(pg-catalog): This types literals by the rules of SQLite: TRUE and FALSE are integer and 1.5 is real, where PostgreSQL types them boolean and numeric. The type decides whether an operator of a custom type encodes the literal to that type. A typed expression tree that gives literals the types of the dialect replaces this.
@@ -867,6 +869,78 @@ pub(crate) fn emit_encode_for_comparison(
         affinities: storage_class.affinity().aff_mask().to_string(),
     });
     Ok(())
+}
+
+/// Translates `expr`, a value of the type `to`, into `reg` as the type stores
+/// it. A column of the type is read as it is stored, and any other value is
+/// encoded: a literal may be translated into a register that is set once and
+/// read on every row, so it is not encoded in place.
+pub(crate) fn translate_expr_stored(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    expr: &ast::Expr,
+    to: &Arc<TypeDef>,
+    reg: usize,
+    resolver: &Resolver,
+) -> Result<()> {
+    let is_stored_column = referenced_tables
+        .and_then(|tables| sort_key_stored_form_type(expr, tables, resolver.schema()))
+        .is_some_and(|ty| same_type_def(&ty, to));
+    if is_stored_column {
+        return translate_stored_column(program, referenced_tables, expr, reg, resolver);
+    }
+    let value_reg = program.alloc_register();
+    translate_expr(program, referenced_tables, expr, value_reg, resolver)?;
+    emit_encode(program, to, value_reg, reg, resolver)
+}
+
+/// Translates the column `expr` into `reg` as the column stores it.
+pub(crate) fn translate_stored_column(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    expr: &ast::Expr,
+    reg: usize,
+    resolver: &Resolver,
+) -> Result<()> {
+    let suppressed = program.flags.suppress_custom_type_decode();
+    program.flags.set_suppress_custom_type_decode(true);
+    let result = translate_expr(program, referenced_tables, expr, reg, resolver);
+    program.flags.set_suppress_custom_type_decode(suppressed);
+    result.map(|_| ())
+}
+
+/// Converts an operand to the type. The column's type parameters are not
+/// applied: `n = 3.504` on a numeric(10,2) column compares with 3.504, not
+/// with 3.50.
+pub(crate) fn emit_encode(
+    program: &mut ProgramBuilder,
+    to: &Arc<TypeDef>,
+    value_reg: usize,
+    dest_reg: usize,
+    resolver: &Resolver,
+) -> Result<()> {
+    if to.encode().is_none() {
+        return Err(LimboError::InternalError(format!(
+            "type {} has no ENCODE",
+            to.name
+        )));
+    }
+    let resolved = resolver
+        .schema()
+        .resolve_type_unchecked(&to.name)?
+        .ok_or_else(|| LimboError::InternalError(format!("type {} does not resolve", to.name)))?;
+    program.emit_insn(Insn::Copy {
+        src_reg: value_reg,
+        dst_reg: dest_reg,
+        extra_amount: 0,
+    });
+    emit_encode_for_comparison(
+        program,
+        std::slice::from_ref(to),
+        resolved.storage_class()?,
+        dest_reg,
+        resolver,
+    )
 }
 
 /// Emits `conversion`, which is the ENCODE, DECODE or CAST conversion of
