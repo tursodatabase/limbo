@@ -338,10 +338,13 @@ pub fn generate_insert<C: Capabilities>(
     //     b UNIQUE ON CONFLICT IGNORE, c UNIQUE);
     //   INSERT INTO t VALUES (1,'x',1),(2,'y',2);
     //   INSERT INTO t VALUES (2,'x',3) ON CONFLICT(c) DO NOTHING;
-    // SQLite 3.50.4 bug, fixed in 3.54.1: 3.50.4 keeps both rows but removes
-    // row 2's index entries before the IGNORE on b, so PRAGMA integrity_check
-    // reports missing index entries. 3.54.1 checks the rowid after the UNIQUE
-    // constraints and keeps both rows with their index entries, as Turso does.
+    // SQLite 3.50.4 keeps both rows but removes row 2's index entries before the
+    // IGNORE on b, so PRAGMA integrity_check reports missing index entries
+    // (fixed in SQLite 3.54.1). Turso deletes the row with the same rowid before it
+    // checks the other UNIQUE constraints, so the IGNORE on b leaves row 2
+    // deleted: SELECT returns only row 1 where SQLite returns rows 1 and 2
+    // (tursodatabase/turso#12813 fixes this). Both differences would be reported as
+    // failures, so the generator writes no upsert on such a table.
     let upsert = if !table.rowid_conflict_replace
         && ctx.gen_bool_with_prob(insert_config.upsert_probability)
     {
