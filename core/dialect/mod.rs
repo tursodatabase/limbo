@@ -377,6 +377,20 @@ pub trait Dialect: Send + Sync + 'static {
         false
     }
 
+    /// Whether RETURNING names the row that the statement wrote by the table
+    /// name of the target, instead of through the FROM entry of the target.
+    ///
+    /// SQLite resolves RETURNING through the table name, so with
+    /// `DELETE FROM t AS x` the term `t.a` works and `x.a` fails. The row is
+    /// a pseudo table (trigger.c, codeReturningTrigger, NC_UBaseReg), which
+    /// a name with a schema does not find (resolve.c, lookupName), so
+    /// `main.t.a` fails. PostgreSQL resolves it through the FROM entry of the
+    /// target: `x.a` works, `t.a` is an invalid reference to a FROM-clause
+    /// entry, and without an alias `public.t.a` works.
+    fn returning_uses_table_name(&self) -> bool {
+        true
+    }
+
     /// Whether a sequence named without a schema in an expression stored in
     /// the schema is bound to the schema it is found in when the expression
     /// is created.

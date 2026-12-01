@@ -406,6 +406,10 @@ impl Dialect for PostgresDialect {
         true
     }
 
+    fn returning_uses_table_name(&self) -> bool {
+        false
+    }
+
     fn clause_scope(&self, clause: ClauseKind) -> Visibility {
         Visibility {
             result_aliases: match clause {

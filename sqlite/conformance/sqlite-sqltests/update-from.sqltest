@@ -3146,3 +3146,21 @@ expect {
     1|1|10
     2|2|0
 }
+
+# SQLite codes UPDATE FROM as a SELECT with t and u in its FROM clause
+# (update.c updateFromSelect). There sum(t.a) makes that whole SELECT an
+# aggregate: it sums t.a over the join, gives one row, and so updates only
+# row 1 to 6. Turso keeps t as the UPDATE target, as without FROM, and
+# rejects the aggregate.
+@skip-if sqlite "SQLite turns the UPDATE FROM into an aggregate over the join"
+@cross-check-integrity
+test update-from-subquery-aggregate-of-target-row-misuse {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE TABLE u(x, y);
+    INSERT INTO u VALUES (1, 5), (2, 6);
+    UPDATE t SET b = (SELECT sum(t.a)) FROM u;
+}
+expect error {
+    misuse of aggregate: sum()
+}

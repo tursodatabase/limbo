@@ -693,6 +693,7 @@ pub fn plan_subqueries_from_values(
 
 /// Binds and plans the subqueries in RETURNING expressions.
 /// This is used by INSERT, UPDATE, and DELETE statements with RETURNING clauses.
+/// It refuses a TABLE.* term before it binds the list, so callers never see one.
 #[turso_macros::trace_stack]
 pub fn plan_subqueries_from_returning(
     program: &mut ProgramBuilder,
@@ -703,17 +704,44 @@ pub fn plan_subqueries_from_returning(
     resolver: &Resolver,
     connection: &Arc<Connection>,
 ) -> Result<()> {
+    // SQLite resolves the names of the list first, then expands it
+    // (trigger.c, sqlite3ExpandReturning). The expansion refuses TABLE.*,
+    // and its message replaces the message of a name error, as each
+    // sqlite3ErrorMsg replaces the one before it. So the TABLE.* error wins
+    // over every error of binding the list, in any order of the terms.
+    if returning
+        .iter()
+        .any(|rc| matches!(rc, ast::ResultColumn::TableStar(_)))
+    {
+        crate::bail_parse_error!("RETURNING may not use \"TABLE.*\" wildcards");
+    }
     let exprs = returning.iter_mut().filter_map(|rc| match rc {
         ast::ResultColumn::Expr(expr, _) => Some(expr.as_mut()),
-        ast::ResultColumn::Star | ast::ResultColumn::TableStar(_) => None,
+        ast::ResultColumn::Star => None,
+        ast::ResultColumn::TableStar(_) => unreachable!("TABLE.* is refused above"),
     });
+    // SQLite's RETURNING reads the row the statement wrote, from registers,
+    // as a pseudo table (NC_UBaseReg). PostgreSQL's RETURNING reads the FROM
+    // entry of the target.
+    let returned_row: Vec<_> = if resolver.catalog.dialect.returning_uses_table_name() {
+        table_references
+            .joined_tables()
+            .iter()
+            .map(|table| table.internal_id)
+            .collect()
+    } else {
+        Vec::new()
+    };
     bind_and_plan_subqueries(
         program,
         non_from_clause_subqueries,
         table_references,
         exprs,
         SubqueryOrigin::DmlReturning,
-        scope,
+        &BindScope {
+            pseudo_tables: &returned_row,
+            ..*scope
+        },
         resolver,
         connection,
     )
