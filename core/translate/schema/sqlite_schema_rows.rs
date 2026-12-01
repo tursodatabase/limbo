@@ -92,7 +92,7 @@ fn emit_create_table_rows(
     let sql = table_sql(resolver, namespace, table)?;
 
     let sqlite_schema_cursor_id = ctx.sqlite_schema_cursor(program);
-    let cdc_cursor_id = prepare_cdc_if_necessary(
+    let cdc_table = prepare_cdc_if_necessary(
         program,
         resolver.schema(),
         ctx.database_id,
@@ -102,7 +102,7 @@ fn emit_create_table_rows(
         program,
         resolver,
         sqlite_schema_cursor_id,
-        cdc_cursor_id,
+        cdc_table.as_ref().map(|x| x.0),
         SchemaEntryType::Table,
         &stored_name,
         &stored_name,
@@ -179,7 +179,7 @@ fn emit_create_index_row(
     );
 
     let sqlite_schema_cursor_id = ctx.sqlite_schema_cursor(program);
-    let cdc_cursor_id = prepare_cdc_if_necessary(
+    let cdc_table = prepare_cdc_if_necessary(
         program,
         resolver.schema(),
         ctx.database_id,
@@ -189,7 +189,7 @@ fn emit_create_index_row(
         program,
         resolver,
         sqlite_schema_cursor_id,
-        cdc_cursor_id,
+        cdc_table.map(|x| x.0),
         SchemaEntryType::Index,
         &stored_name,
         &resolver.mangle_name(namespace, index.declared_table),
@@ -320,7 +320,7 @@ fn emit_delete_index_row(
         id: index.namespace,
     };
 
-    let cdc_cursor_id = prepare_cdc_if_necessary(
+    let cdc_table = prepare_cdc_if_necessary(
         program,
         resolver.schema(),
         ctx.database_id,
@@ -393,7 +393,7 @@ fn emit_delete_index_row(
     });
     program.preassign_label_to_next_insn(label_once_end);
 
-    if let Some(cdc_cursor_id) = cdc_cursor_id {
+    if let Some((cdc_cursor_id, _)) = cdc_table {
         emit_cdc_delete(
             program,
             resolver,
@@ -420,7 +420,7 @@ fn emit_delete_index_row(
     });
 
     program.preassign_label_to_next_insn(loop_end_label);
-    if let Some(cdc_cursor_id) = cdc_cursor_id {
+    if let Some((cdc_cursor_id, _)) = cdc_table {
         emit_cdc_autocommit_commit(program, resolver, Some(cdc_cursor_id))?;
     }
 
@@ -454,7 +454,7 @@ fn emit_delete_rows_of_table(
         },
         table.name,
     );
-    let cdc_cursor_id = prepare_cdc_if_necessary(
+    let cdc_table = prepare_cdc_if_necessary(
         program,
         resolver.schema(),
         database_id,
@@ -499,7 +499,7 @@ fn emit_delete_rows_of_table(
         cursor_id: sqlite_schema_cursor_id_0,
         dest: row_id_reg,
     });
-    if let Some(cdc_cursor_id) = cdc_cursor_id {
+    if let Some((cdc_cursor_id, _)) = cdc_table {
         let table_type = program.emit_string8_new_reg("table".to_string()); // r4
         program.mark_last_insn_constant();
 
@@ -540,7 +540,7 @@ fn emit_delete_rows_of_table(
     });
     program.preassign_label_to_next_insn(end_metadata_label);
     // end of loop on schema table
-    if let Some(cdc_cursor_id) = cdc_cursor_id {
+    if let Some((cdc_cursor_id, _)) = cdc_table {
         emit_cdc_autocommit_commit(program, resolver, Some(cdc_cursor_id))?;
     }
     Ok(())
@@ -957,7 +957,7 @@ fn emit_create_virtual_table_row(
 ) -> Result<()> {
     let resolver = ctx.resolver;
     let sqlite_schema_cursor_id = ctx.sqlite_schema_cursor(program);
-    let cdc_cursor_id = prepare_cdc_if_necessary(
+    let cdc_table = prepare_cdc_if_necessary(
         program,
         resolver.schema(),
         ctx.database_id,
@@ -967,7 +967,7 @@ fn emit_create_virtual_table_row(
         program,
         resolver,
         sqlite_schema_cursor_id,
-        cdc_cursor_id,
+        cdc_table.map(|x| x.0),
         SchemaEntryType::Table,
         table.name,
         table.name,

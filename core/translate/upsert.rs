@@ -43,7 +43,7 @@ use crate::{
     schema::{Index, Schema, Table},
     translate::{
         emitter::{
-            emit_cdc_after_record, emit_cdc_before_record, emit_cdc_insns, OperationMode, Resolver,
+            emit_cdc_full_record, emit_cdc_insns, emit_cdc_patch_record, OperationMode, Resolver,
         },
         expr::{
             emit_constraint_values_decode, emit_returning_results, emit_table_column,
@@ -550,7 +550,7 @@ pub fn emit_upsert(
     emit_row_from_cursor(program, ctx.table, ctx.cursor_id, &current_regs, resolver)?;
 
     // BEFORE for index maintenance / CDC
-    let before_start = if ctx.cdc_cursor_id.is_some() || !ctx.idx_cursors.is_empty() {
+    let before_start = if ctx.cdc_table.is_some() || !ctx.idx_cursors.is_empty() {
         let s = program.alloc_registers(num_cols);
         program.emit_insn(Insn::Copy {
             src_reg: current_start,
@@ -1546,8 +1546,8 @@ pub fn emit_upsert(
 
         // Read the before image before the delete below removes it; reading
         // it after the write would return the new row instead of the old one.
-        let cdc_before_rec = if ctx.cdc_cursor_id.is_some() {
-            emit_cdc_before_record(
+        let cdc_before_rec = if ctx.cdc_table.is_some() {
+            emit_cdc_full_record(
                 program,
                 resolver,
                 table.columns(),
@@ -1609,8 +1609,8 @@ pub fn emit_upsert(
         cdc_before_rec
     } else {
         // Read the before image before the insert below overwrites it in place.
-        let cdc_before_rec = if ctx.cdc_cursor_id.is_some() {
-            emit_cdc_before_record(
+        let cdc_before_rec = if ctx.cdc_table.is_some() {
+            emit_cdc_full_record(
                 program,
                 resolver,
                 table.columns(),
@@ -1637,7 +1637,7 @@ pub fn emit_upsert(
 
     // CDC must capture the row right after the write above, before any FK action or AFTER
     // trigger this UPSERT fires can write further CDC rows of their own.
-    if let Some(cdc_id) = ctx.cdc_cursor_id {
+    if let Some((cdc_id, _)) = ctx.cdc_table {
         let new_rowid = new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg);
         if new_rowid_reg.is_some() {
             // DELETE (before)
@@ -1655,7 +1655,7 @@ pub fn emit_upsert(
 
             // INSERT (after)
             let after_rec =
-                emit_cdc_after_record(program, table, new_start, record_reg, new_rowid, &layout);
+                emit_cdc_patch_record(program, table, new_start, record_reg, new_rowid, &layout);
             emit_cdc_insns(
                 program,
                 resolver,
@@ -1668,7 +1668,7 @@ pub fn emit_upsert(
                 &table_name,
             )?;
         } else {
-            let after_rec = emit_cdc_after_record(
+            let after_rec = emit_cdc_patch_record(
                 program,
                 table,
                 new_start,

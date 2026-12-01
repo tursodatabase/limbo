@@ -65,7 +65,7 @@ impl InitLoop {
                 changed_table.namespace.database_id,
                 Some(&changed_table.table.legacy_name()),
             )?;
-            if let Some(cdc_cursor_id) = prepared {
+            if let Some((cdc_cursor_id, _)) = prepared {
                 t_ctx.cdc_cursor_id = Some(cdc_cursor_id);
             }
         }

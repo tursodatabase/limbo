@@ -1378,7 +1378,7 @@ pub fn translate_create_table(
         }
     }
 
-    let cdc_cursor_id = prepare_cdc_if_necessary(
+    let cdc_table = prepare_cdc_if_necessary(
         program,
         resolver.schema(),
         database_id,
@@ -1429,7 +1429,7 @@ pub fn translate_create_table(
             program,
             resolver,
             sqlite_schema_cursor_id,
-            cdc_cursor_id,
+            cdc_table.as_ref().map(|x| x.0),
             SchemaEntryType::Table,
             SQLITE_SEQUENCE_TABLE_NAME,
             SQLITE_SEQUENCE_TABLE_NAME,

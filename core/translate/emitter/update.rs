@@ -20,9 +20,9 @@ use crate::{
     translate::{
         emitter::{
             check_expr_references_columns, delete::emit_fk_child_decrement_on_delete,
-            emit_cdc_after_record, emit_cdc_autocommit_commit, emit_cdc_before_record,
-            emit_cdc_delete, emit_cdc_insns, emit_check_constraints,
-            emit_index_column_value_new_image, emit_index_column_value_old_image, emit_make_record,
+            emit_cdc_autocommit_commit, emit_cdc_delete, emit_cdc_full_record, emit_cdc_insns,
+            emit_cdc_patch_record, emit_check_constraints, emit_index_column_value_new_image,
+            emit_index_column_value_old_image, emit_make_record,
             emit_partial_index_where_old_image, emit_program_for_select, OperationMode, Resolver,
             UpdateRowSource,
         },
@@ -2561,7 +2561,7 @@ fn emit_update_insns<'a>(
 
             // create full CDC record before update if necessary
             let cdc_before_reg = if t_ctx.cdc_cursor_id.is_some() {
-                emit_cdc_before_record(
+                emit_cdc_full_record(
                     program,
                     &t_ctx.resolver,
                     target_table.table.columns(),
@@ -2613,7 +2613,7 @@ fn emit_update_insns<'a>(
             // their own (an FK CASCADE/SET NULL/SET DEFAULT action on a child table, or
             // the AFTER trigger below), so build the full post-update CDC record now.
             let cdc_after_reg = if t_ctx.cdc_cursor_id.is_some() {
-                emit_cdc_after_record(
+                emit_cdc_patch_record(
                     program,
                     &target_table.table,
                     start,
