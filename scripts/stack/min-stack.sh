@@ -17,8 +17,8 @@
 #   scripts/stack/min-stack.sh -b /tmp/tursodb-main -b target/release/tursodb -e "SELECT 1;" *.sql
 #
 # Each binary runs the script on an in-memory database with the stack limited
-# by `ulimit -s`. The CLI runs statements on the main thread, so the limit
-# applies to them. A run passes if its exit code and output equal those of a
+# by `ulimit -s`. A release build of the CLI runs statements on the main
+# thread, so the limit applies to them. A run passes if its exit code and output equal those of a
 # run with the largest stack the shell allows; this way a SQL error is not
 # mistaken for a stack overflow. The result is a binary search to 4 KiB.
 # "crash" means the script crashes even with the largest stack.
@@ -26,7 +26,8 @@
 # The number includes everything the process needs before the first
 # statement (for example, SELECT 1 alone needs some stack). Compare against
 # that baseline, or against sqlite3 with -S. Use a release build: debug frames
-# are much larger.
+# are much larger, and a debug build of the CLI runs statements on a thread
+# with a 64 MiB stack, which `ulimit -s` does not limit.
 
 set -uo pipefail
 

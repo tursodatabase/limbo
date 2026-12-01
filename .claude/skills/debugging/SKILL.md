@@ -57,6 +57,8 @@ Parsing and translating an expression recurse once per level of nesting, so fram
 size limits how deep an expression can be. Scripts in `scripts/stack/` measure it
 (`-h` lists options). Use a release build (`cargo build --release --bin tursodb`);
 debug builds do not reuse stack slots, so their frames say little about what users run.
+Also, a debug build of `tursodb` runs statements on a thread with a 64 MiB stack, so
+the scripts cannot limit its stack.
 
 ```bash
 scripts/stack/frame-sizes.sh '<function name pattern>'        # frame size per function; -c compares two binaries

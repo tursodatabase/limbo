@@ -23,7 +23,8 @@
 #
 # Inlined functions have no frame of their own; their bytes are counted in
 # the function they were inlined into. Use a release build: debug frames are
-# much larger. Needs lldb.
+# much larger, and a debug build of the CLI runs statements on a thread with a
+# 64 MiB stack, which the limit does not apply to. Needs lldb.
 
 set -euo pipefail
 source "$(dirname "$0")/lib.sh"

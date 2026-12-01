@@ -84,7 +84,29 @@ fn run_sync_server(app: app::Limbo) -> anyhow::Result<()> {
     sync_server.run()
 }
 
+/// The stack of the thread that runs the CLI in a debug build. Debug frames are
+/// much larger than release frames. A cascade through 1000 rows of one table,
+/// at the trigger depth limit, needs about 20 MiB of stack in a debug build and
+/// 1.1 MiB in a release build. Thus a debug build does not fit in the 8 MiB
+/// main-thread stack of Linux and macOS. A release build runs on the main
+/// thread.
+const DEBUG_BUILD_STACK_SIZE: usize = 64 * 1024 * 1024;
+
 fn main() -> anyhow::Result<()> {
+    if cfg!(debug_assertions) {
+        // The name keeps the messages of a panic and of a stack overflow the
+        // same as in a release build.
+        return std::thread::Builder::new()
+            .name("main".to_string())
+            .stack_size(DEBUG_BUILD_STACK_SIZE)
+            .spawn(run)?
+            .join()
+            .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+    }
+    run()
+}
+
+fn run() -> anyhow::Result<()> {
     #[cfg(feature = "mvcc_repl")]
     {
         use clap::Parser as _;
