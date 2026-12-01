@@ -39,3 +39,71 @@ test upsert-rowid-no-conflict-stores-values-with-affinity {
 expect {
     0|-700000000|integer|y
 }
+
+# SQLite reads excluded.x from a register, so comparisons with it use neither
+# the affinity nor the collation of column x, also in a STRICT table and in a
+# subquery.
+
+@requires strict "uses STRICT tables"
+test upsert-strict-rowid-conflict-excluded-compared-without-affinity {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER) STRICT;
+    INSERT INTO t VALUES (0, 2);
+    INSERT INTO t VALUES (0, 3) ON CONFLICT(a) DO UPDATE SET b = 9 WHERE excluded.b = '3';
+    SELECT * FROM t;
+}
+expect {
+    0|2
+}
+
+@requires strict "uses STRICT tables"
+test upsert-strict-index-conflict-excluded-compared-without-affinity {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER UNIQUE, c INTEGER) STRICT;
+    INSERT INTO t VALUES (0, 1, 0);
+    INSERT INTO t VALUES (1, 1, 0) ON CONFLICT(b) DO UPDATE SET c = 7 WHERE excluded.b = '1';
+    SELECT * FROM t;
+}
+expect {
+    0|1|0
+}
+
+@requires strict "uses STRICT tables"
+test upsert-strict-excluded-in-set-compared-without-affinity {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT, c INTEGER) STRICT;
+    INSERT INTO t VALUES (0, 'x', 0);
+    INSERT INTO t VALUES (0, '5', 0) ON CONFLICT(a) DO UPDATE SET c = (excluded.b = 5) * 10 + (excluded.b < 10);
+    SELECT * FROM t;
+}
+expect {
+    0|x|0
+}
+
+@requires strict "uses STRICT tables"
+test upsert-strict-excluded-compared-without-collation {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT COLLATE NOCASE, c INTEGER) STRICT;
+    INSERT INTO t VALUES (0, 'x', 0);
+    INSERT INTO t VALUES (0, 'x', 0) ON CONFLICT(a) DO UPDATE SET c = (excluded.b = 'X') * 100 + (b = 'X') * 10 + ('X' = excluded.b);
+    SELECT * FROM t;
+}
+expect {
+    0|x|10
+}
+
+test upsert-subquery-excluded-compared-without-affinity-or-collation {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER, c TEXT COLLATE NOCASE, d INTEGER);
+    INSERT INTO t VALUES (0, 2, 'x', 0);
+    INSERT INTO t VALUES (0, 3, 'x', 0) ON CONFLICT(a) DO UPDATE SET d = (SELECT excluded.b = '3') * 10 + (SELECT excluded.c = 'X') + 100 * (SELECT excluded.a = '0') + 1000 * (SELECT c = 'X');
+    SELECT * FROM t;
+}
+expect {
+    0|2|x|1000
+}
+
+test upsert-subquery-excluded-in-where-compared-without-affinity {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER, d INTEGER);
+    INSERT INTO t VALUES (0, 2, 0);
+    INSERT INTO t VALUES (0, 3, 0) ON CONFLICT(a) DO UPDATE SET d = 5 WHERE EXISTS (SELECT 1 WHERE excluded.b = '3');
+    SELECT * FROM t;
+}
+expect {
+    0|2|0
+}

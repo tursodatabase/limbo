@@ -8986,6 +8986,12 @@ impl Column {
             None => self.affinity(),
         }
     }
+    /// Make comparisons with the column's values apply no affinity, as for
+    /// `excluded.x` in an upsert, which SQLite reads from a register.
+    #[inline]
+    pub fn clear_comparison_affinity(&mut self) {
+        self.value_affinity = Some(Affinity::None);
+    }
     /// Set the key order of a derived table's column, which takes it from the
     /// type of the expression the column comes from.
     #[inline]
