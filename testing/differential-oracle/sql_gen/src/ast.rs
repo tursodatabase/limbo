@@ -975,14 +975,127 @@ pub enum ConflictClause {
     Rollback,
 }
 
+impl ConflictClause {
+    /// The name of the conflict resolution algorithm, e.g. `REPLACE`.
+    pub fn algorithm(self) -> &'static str {
+        match self {
+            ConflictClause::Abort => "ABORT",
+            ConflictClause::Fail => "FAIL",
+            ConflictClause::Ignore => "IGNORE",
+            ConflictClause::Replace => "REPLACE",
+            ConflictClause::Rollback => "ROLLBACK",
+        }
+    }
+
+    /// True when the rows that a multi-row statement keeps depend on the
+    /// order in which it visits them: REPLACE deletes the row that an earlier
+    /// or later row conflicts with, IGNORE keeps whichever row came first, and
+    /// FAIL keeps the changes made before the conflicting row.
+    pub fn depends_on_row_order(self) -> bool {
+        matches!(
+            self,
+            ConflictClause::Replace | ConflictClause::Ignore | ConflictClause::Fail
+        )
+    }
+}
+
 impl fmt::Display for ConflictClause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ConflictClause::Abort => write!(f, " OR ABORT"),
-            ConflictClause::Fail => write!(f, " OR FAIL"),
-            ConflictClause::Ignore => write!(f, " OR IGNORE"),
-            ConflictClause::Replace => write!(f, " OR REPLACE"),
-            ConflictClause::Rollback => write!(f, " OR ROLLBACK"),
+        write!(f, " OR {}", self.algorithm())
+    }
+}
+
+/// Writes the `ON CONFLICT <algorithm>` clause of a constraint, if any.
+struct ConstraintConflict(Option<ConflictClause>);
+
+impl fmt::Display for ConstraintConflict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(conflict) => write!(f, " ON CONFLICT {}", conflict.algorithm()),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The SELECT of an `INSERT ... SELECT`. It reads one table and orders its
+/// rows completely, so that both engines insert them in the same order.
+#[derive(Debug, Clone)]
+pub struct InsertSelect {
+    pub columns: Vec<Expr>,
+    pub table: String,
+    pub where_clause: Option<Expr>,
+    pub order_by: Vec<Expr>,
+}
+
+impl fmt::Display for InsertSelect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "SELECT ")?;
+        write_comma_separated(f, &self.columns)?;
+        write!(f, " FROM {}", self.table)?;
+        // SQLite parses `ON` after the last table of a SELECT as a join
+        // constraint, so a SELECT that an upsert follows needs a WHERE clause.
+        match &self.where_clause {
+            Some(where_clause) => write!(f, " WHERE {where_clause}")?,
+            None => write!(f, " WHERE 1")?,
+        }
+        if !self.order_by.is_empty() {
+            write!(f, " ORDER BY ")?;
+            write_comma_separated(f, &self.order_by)?;
+        }
+        Ok(())
+    }
+}
+
+fn write_comma_separated(f: &mut fmt::Formatter<'_>, exprs: &[Expr]) -> fmt::Result {
+    for (i, expr) in exprs.iter().enumerate() {
+        if i > 0 {
+            write!(f, ", ")?;
+        }
+        write!(f, "{expr}")?;
+    }
+    Ok(())
+}
+
+/// What an upsert clause does with a row that conflicts.
+#[derive(Debug, Clone)]
+pub enum UpsertAction {
+    Nothing,
+    Update {
+        sets: Vec<(String, Expr)>,
+        where_clause: Option<Expr>,
+    },
+}
+
+/// One `ON CONFLICT [(target)] DO ...` clause of an INSERT.
+#[derive(Debug, Clone)]
+pub struct UpsertClause {
+    /// The columns of the PRIMARY KEY or UNIQUE constraint that the clause
+    /// handles; `None` handles every constraint.
+    pub target: Option<Vec<String>>,
+    pub action: UpsertAction,
+}
+
+impl fmt::Display for UpsertClause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, " ON CONFLICT")?;
+        if let Some(target) = &self.target {
+            write!(f, " ({})", target.join(", "))?;
+        }
+        match &self.action {
+            UpsertAction::Nothing => write!(f, " DO NOTHING"),
+            UpsertAction::Update { sets, where_clause } => {
+                write!(f, " DO UPDATE SET ")?;
+                for (i, (column, value)) in sets.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{column} = {value}")?;
+                }
+                if let Some(where_clause) = where_clause {
+                    write!(f, " WHERE {where_clause}")?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -994,7 +1107,10 @@ pub struct InsertStmt {
     pub table: String,
     pub columns: Vec<String>,
     pub values: Vec<Vec<Expr>>,
+    /// The rows come from this SELECT instead of `values`.
+    pub select: Option<InsertSelect>,
     pub conflict: Option<ConflictClause>,
+    pub upsert: Vec<UpsertClause>,
 }
 
 impl fmt::Display for InsertStmt {
@@ -1019,19 +1135,27 @@ impl fmt::Display for InsertStmt {
             write!(f, ")")?;
         }
 
-        write!(f, " VALUES ")?;
-        for (i, row) in self.values.iter().enumerate() {
-            if i > 0 {
-                write!(f, ", ")?;
-            }
-            write!(f, "(")?;
-            for (j, val) in row.iter().enumerate() {
-                if j > 0 {
+        if let Some(select) = &self.select {
+            write!(f, " {select}")?;
+        } else {
+            write!(f, " VALUES ")?;
+            for (i, row) in self.values.iter().enumerate() {
+                if i > 0 {
                     write!(f, ", ")?;
                 }
-                write!(f, "{val}")?;
+                write!(f, "(")?;
+                for (j, val) in row.iter().enumerate() {
+                    if j > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{val}")?;
+                }
+                write!(f, ")")?;
             }
-            write!(f, ")")?;
+        }
+
+        for clause in &self.upsert {
+            write!(f, "{clause}")?;
         }
 
         Ok(())
@@ -1057,6 +1181,10 @@ pub struct UpdateStmt {
     /// scan, so the results differ. Pinning both engines to a table scan makes
     /// the choice deterministic.
     pub not_indexed: bool,
+    /// Emit `INDEXED BY <index>` on the target, so that both engines scan
+    /// that index and visit the rows in its order. Used instead of
+    /// `not_indexed` when the result depends on the order of the rows.
+    pub indexed_by: Option<String>,
 }
 
 impl fmt::Display for UpdateStmt {
@@ -1084,7 +1212,11 @@ impl fmt::Display for UpdateStmt {
         if let Some(alias) = &self.alias {
             write!(f, " AS {alias}")?;
         }
-        write!(f, "{}", not_indexed(&self.table))?;
+        if let Some(index) = &self.indexed_by {
+            write!(f, " INDEXED BY {index}")?;
+        } else {
+            write!(f, "{}", not_indexed(&self.table))?;
+        }
         write!(f, " SET ")?;
 
         for (i, (col, val)) in self.sets.iter().enumerate() {
@@ -1185,6 +1317,25 @@ pub struct CreateTableStmt {
     pub if_not_exists: bool,
     pub strict: bool,
     pub temporary: Option<TemporaryKeyword>,
+    pub unique_constraints: Vec<UniqueConstraint>,
+}
+
+/// A table-level `UNIQUE (columns) [ON CONFLICT <algorithm>]` constraint.
+#[derive(Debug, Clone)]
+pub struct UniqueConstraint {
+    pub columns: Vec<String>,
+    pub conflict: Option<ConflictClause>,
+}
+
+impl fmt::Display for UniqueConstraint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "UNIQUE ({}){}",
+            self.columns.join(", "),
+            ConstraintConflict(self.conflict)
+        )
+    }
 }
 
 impl fmt::Display for CreateTableStmt {
@@ -1204,6 +1355,10 @@ impl fmt::Display for CreateTableStmt {
                 write!(f, ", ")?;
             }
             write!(f, "{col}")?;
+        }
+
+        for constraint in &self.unique_constraints {
+            write!(f, ", {constraint}")?;
         }
 
         write!(f, ")")?;
@@ -1243,6 +1398,11 @@ pub struct ColumnDefStmt {
     pub primary_key: bool,
     pub not_null: bool,
     pub unique: bool,
+    /// The ON CONFLICT clauses of the PRIMARY KEY, NOT NULL and UNIQUE
+    /// constraints.
+    pub primary_key_conflict: Option<ConflictClause>,
+    pub not_null_conflict: Option<ConflictClause>,
+    pub unique_conflict: Option<ConflictClause>,
     pub default: Option<Expr>,
     pub check: Option<Expr>,
     /// `GENERATED ALWAYS AS (<expr>) STORED`. `None` means a regular column.
@@ -1259,16 +1419,20 @@ impl fmt::Display for ColumnDefStmt {
         }
 
         if self.primary_key {
-            write!(f, " PRIMARY KEY")?;
+            write!(
+                f,
+                " PRIMARY KEY{}",
+                ConstraintConflict(self.primary_key_conflict)
+            )?;
         }
 
         if self.generated.is_none() {
             if self.not_null && !self.primary_key {
-                write!(f, " NOT NULL")?;
+                write!(f, " NOT NULL{}", ConstraintConflict(self.not_null_conflict))?;
             }
 
             if self.unique && !self.primary_key {
-                write!(f, " UNIQUE")?;
+                write!(f, " UNIQUE{}", ConstraintConflict(self.unique_conflict))?;
             }
 
             if let Some(default) = &self.default {
@@ -2529,8 +2693,11 @@ mod tests {
             data_type,
             type_name,
             primary_key: false,
+            primary_key_conflict: None,
             not_null: true,
+            not_null_conflict: None,
             unique: false,
+            unique_conflict: None,
             default: None,
             check: None,
             generated: None,
@@ -2750,7 +2917,9 @@ mod tests {
                 Expr::literal(&mut ctx, Literal::Text("Alice".to_string())),
                 Expr::literal(&mut ctx, Literal::Integer(30)),
             ]],
+            select: None,
             conflict: None,
+            upsert: vec![],
         };
 
         assert_eq!(
@@ -2786,6 +2955,7 @@ mod tests {
             conflict: None,
             returning: None,
             not_indexed: true,
+            indexed_by: None,
         };
         assert_eq!(
             stmt.to_string(),
@@ -2815,6 +2985,7 @@ mod tests {
             conflict: None,
             returning: None,
             not_indexed: true,
+            indexed_by: None,
         };
         assert_eq!(
             stmt.to_string(),
@@ -3165,7 +3336,9 @@ mod tests {
             table: "users".to_string(),
             columns: vec!["id".to_string()],
             values: vec![vec![Expr::literal(&mut ctx, Literal::Integer(1))]],
+            select: None,
             conflict: None,
+            upsert: vec![],
         };
 
         let sql = insert.to_string();
@@ -3399,12 +3572,16 @@ mod tests {
                 data_type: DataType::Integer,
                 type_name: None,
                 primary_key: true,
+                primary_key_conflict: None,
                 not_null: true,
+                not_null_conflict: None,
                 unique: false,
+                unique_conflict: None,
                 default: None,
                 check: None,
                 generated: None,
             }],
+            unique_constraints: vec![],
             if_not_exists: false,
             strict: false,
             temporary: Some(TemporaryKeyword::Temp),
@@ -3413,6 +3590,137 @@ mod tests {
         assert_eq!(
             stmt.to_string(),
             "CREATE TEMP TABLE t (id INTEGER PRIMARY KEY)"
+        );
+    }
+
+    #[test]
+    fn test_create_table_conflict_clauses_display() {
+        let stmt = CreateTableStmt {
+            table: "t".to_string(),
+            columns: vec![
+                ColumnDefStmt {
+                    name: "id".to_string(),
+                    data_type: DataType::Integer,
+                    type_name: None,
+                    primary_key: true,
+                    primary_key_conflict: Some(ConflictClause::Replace),
+                    not_null: true,
+                    not_null_conflict: None,
+                    unique: false,
+                    unique_conflict: None,
+                    default: None,
+                    check: None,
+                    generated: None,
+                },
+                ColumnDefStmt {
+                    name: "u".to_string(),
+                    data_type: DataType::Text,
+                    type_name: None,
+                    primary_key: false,
+                    primary_key_conflict: None,
+                    not_null: true,
+                    not_null_conflict: Some(ConflictClause::Fail),
+                    unique: true,
+                    unique_conflict: Some(ConflictClause::Ignore),
+                    default: None,
+                    check: None,
+                    generated: None,
+                },
+            ],
+            unique_constraints: vec![UniqueConstraint {
+                columns: vec!["u".to_string(), "id".to_string()],
+                conflict: Some(ConflictClause::Rollback),
+            }],
+            if_not_exists: false,
+            strict: false,
+            temporary: None,
+        };
+
+        assert_eq!(
+            stmt.to_string(),
+            "CREATE TABLE t (id INTEGER PRIMARY KEY ON CONFLICT REPLACE, \
+             u TEXT NOT NULL ON CONFLICT FAIL UNIQUE ON CONFLICT IGNORE, \
+             UNIQUE (u, id) ON CONFLICT ROLLBACK)"
+        );
+    }
+
+    #[test]
+    fn test_insert_select_with_upsert_display() {
+        let mut ctx = Context::new_with_seed(42);
+        let id = Expr::column_ref(&mut ctx, None, "id".to_string());
+        let zero = Expr::literal(&mut ctx, Literal::Integer(0));
+        let positive_id = Expr::binary_op(&mut ctx, id, BinOp::Gt, zero);
+        let insert = InsertStmt {
+            with_clause: None,
+            table: "t".to_string(),
+            columns: vec!["id".to_string(), "u".to_string()],
+            values: vec![],
+            select: Some(InsertSelect {
+                columns: vec![
+                    Expr::column_ref(&mut ctx, None, "id".to_string()),
+                    Expr::literal(&mut ctx, Literal::Integer(1)),
+                ],
+                table: "s".to_string(),
+                where_clause: None,
+                order_by: vec![Expr::column_ref(&mut ctx, None, "rowid".to_string())],
+            }),
+            conflict: Some(ConflictClause::Ignore),
+            upsert: vec![
+                UpsertClause {
+                    target: Some(vec!["u".to_string()]),
+                    action: UpsertAction::Nothing,
+                },
+                UpsertClause {
+                    target: None,
+                    action: UpsertAction::Update {
+                        sets: vec![(
+                            "u".to_string(),
+                            Expr::column_ref(
+                                &mut ctx,
+                                Some("excluded".to_string()),
+                                "u".to_string(),
+                            ),
+                        )],
+                        where_clause: Some(positive_id),
+                    },
+                },
+            ],
+        };
+
+        // The WHERE stays even when it is always true: without it, SQLite
+        // reads the ON of the upsert as a join constraint of the SELECT.
+        assert_eq!(
+            insert.to_string(),
+            "INSERT OR IGNORE INTO t (id, u) SELECT id, 1 FROM s WHERE 1 ORDER BY rowid \
+             ON CONFLICT (u) DO NOTHING ON CONFLICT DO UPDATE SET u = excluded.u WHERE id > 0"
+        );
+    }
+
+    #[test]
+    fn test_update_indexed_by_display() {
+        let mut ctx = Context::new_with_seed(42);
+        let a = Expr::column_ref(&mut ctx, None, "a".to_string());
+        let two = Expr::literal(&mut ctx, Literal::Integer(2));
+        let seek = Expr::binary_op(&mut ctx, a, BinOp::Le, two);
+        let stmt = UpdateStmt {
+            with_clause: None,
+            table: "t".to_string(),
+            alias: None,
+            sets: vec![(
+                "u".to_string(),
+                Expr::literal(&mut ctx, Literal::Integer(3)),
+            )],
+            from: None,
+            joins: vec![],
+            where_clause: Some(seek),
+            conflict: None,
+            returning: None,
+            not_indexed: false,
+            indexed_by: Some("ta".to_string()),
+        };
+        assert_eq!(
+            stmt.to_string(),
+            "UPDATE t INDEXED BY ta SET u = 3 WHERE a <= 2"
         );
     }
 

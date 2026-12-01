@@ -344,6 +344,8 @@ pub fn generate_insert<C: Capabilities>(
     }
 
     Ok(Stmt::Insert(InsertStmt {
+        select: None,
+        upsert: Vec::new(),
         with_clause,
         table: table.qualified_name(),
         columns,
@@ -507,6 +509,7 @@ pub fn generate_update<C: Capabilities>(
         };
 
         Ok(Stmt::Update(UpdateStmt {
+            indexed_by: None,
             with_clause: with_clause.clone(),
             table: table.qualified_name(),
             alias: target_alias.clone(),
@@ -822,6 +825,9 @@ pub fn generate_create_table<C: Capabilities>(
     let pk_name = ctx.gen_unique_name("col", &col_names);
     col_names.insert(pk_name.clone());
     columns.push(ColumnDefStmt {
+        primary_key_conflict: None,
+        not_null_conflict: None,
+        unique_conflict: None,
         name: pk_name,
         data_type: DataType::Integer,
         type_name: None,
@@ -902,6 +908,9 @@ pub fn generate_create_table<C: Capabilities>(
         }
 
         columns.push(ColumnDefStmt {
+            primary_key_conflict: None,
+            not_null_conflict: None,
+            unique_conflict: None,
             name,
             data_type,
             type_name,
@@ -959,6 +968,7 @@ pub fn generate_create_table<C: Capabilities>(
     }
 
     Ok(Stmt::CreateTable(CreateTableStmt {
+        unique_constraints: Vec::new(),
         table: qualified_table_name,
         columns,
         if_not_exists: ctx.gen_bool_with_prob(create_table_config.if_not_exists_probability),
@@ -1098,6 +1108,9 @@ fn generate_alter_table_action<C: Capabilities>(
             let not_null = ctx.gen_bool_with_prob(config.not_null_probability);
 
             Ok(AlterTableAction::AddColumn(Box::new(ColumnDefStmt {
+                primary_key_conflict: None,
+                not_null_conflict: None,
+                unique_conflict: None,
                 name: col_name,
                 data_type,
                 type_name,

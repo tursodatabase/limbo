@@ -714,11 +714,12 @@ mod tests {
     #[test]
     fn a_temp_table_shadowing_a_permanent_one_counts_as_shadowed() {
         use sql_gen::{ColumnDef, DataType, Table};
-        let make = |name: &str, database: Option<&str>| Table {
-            name: name.to_string(),
-            columns: vec![ColumnDef::new("x", DataType::Integer)],
-            database: database.map(str::to_string),
-            strict: false,
+        let make = |name: &str, database: Option<&str>| {
+            let table = Table::new(name, vec![ColumnDef::new("x", DataType::Integer)]);
+            match database {
+                Some(database) => table.in_database(database),
+                None => table,
+            }
         };
 
         // Same name in main and temp scopes: shadowed.
