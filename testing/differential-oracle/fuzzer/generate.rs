@@ -254,16 +254,10 @@ impl SqlGenBackend {
         // as random(), and the order in which an aggregate such as
         // group_concat reads its input without an aggregate ORDER BY. Both are
         // left out.
-        //
-        // LIKELY and UNLIKELY are left out for no recorded reason. Turso and
-        // SQLite 3.50.4 return the same results for them on integers, reals,
-        // text and NULL, so this may be unneeded.
         let mut policy = Policy::default()
             .with_stmt_weights(stmt_weights)
             .with_function_config(
-                sql_gen::FunctionConfig::deterministic()
-                    .disable(&["LIKELY", "UNLIKELY"])
-                    .without_order_dependent_aggregates(),
+                sql_gen::FunctionConfig::deterministic().without_order_dependent_aggregates(),
             );
         // Unspecified by SQL: which rows LIMIT keeps without ORDER BY.
         policy.select_config.require_order_by_with_limit = true;
