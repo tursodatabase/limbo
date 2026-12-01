@@ -1796,7 +1796,7 @@ pub(crate) fn bare_name(expr: &ast::Expr) -> Option<&ast::Name> {
 
 /// `expr` without the COLLATE operators and parentheses around it, like
 /// SQLite's sqlite3ExprSkipCollate.
-fn skip_collate(expr: &ast::Expr) -> &ast::Expr {
+pub(crate) fn skip_collate(expr: &ast::Expr) -> &ast::Expr {
     match expr {
         ast::Expr::Collate(inner, _) => skip_collate(inner),
         ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => skip_collate(&exprs[0]),

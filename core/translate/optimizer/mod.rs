@@ -16,6 +16,7 @@ use crate::schema::ident::Ident;
 use crate::schema::GeneratedType;
 use crate::translate::plan::{BitSet, ColumnMask, MultiIndexBranchAccess};
 use crate::translate::planner::{table_mask_from_expr, TableMask};
+use crate::translate::select::{bare_name, skip_collate};
 use crate::translate::stmt_journal::{any_effective_replace, update_checks_fks};
 use crate::{
     function::{AggFunc, Deterministic, Func},
@@ -27,9 +28,9 @@ use crate::{
     },
     translate::{
         expr::{
-            expr_references_any_subquery, expr_references_outer_query, expr_references_subquery_id,
-            expr_type::TypeEnv, expression_can_fail_on_input, runs_custom_type_function, walk_expr,
-            WalkControl,
+            bind_and_rewrite_expr, expr_references_any_subquery, expr_references_outer_query,
+            expr_references_subquery_id, expr_type::TypeEnv, expression_can_fail_on_input,
+            runs_custom_type_function, walk_expr, BindScope, WalkControl,
         },
         insert::ROWID_COLUMN,
         optimizer::{
@@ -52,7 +53,7 @@ use crate::{
     },
     types::SeekOp,
     util::{
-        count_fts_column_args, exprs_are_equivalent, simple_bind_expr, try_capture_parameters,
+        count_fts_column_args, exprs_are_equivalent, normalize_ident, try_capture_parameters,
         try_capture_parameters_column_agnostic,
     },
     vdbe::{
@@ -275,6 +276,7 @@ pub(crate) fn plan_index_method_predicate<'a>(
                     &None,
                     pattern_idx,
                     true,
+                    resolver,
                 ) else {
                     continue;
                 };
@@ -307,6 +309,7 @@ fn try_match_index_method_pattern(
     offset: &Option<Box<Expr>>,
     pattern_idx: usize,
     soft_bind_errors: bool,
+    resolver: &Resolver,
 ) -> Option<IndexMethodPatternMatch> {
     let mut pattern = pattern.clone();
     if pattern.with.is_some() || !pattern.body.compounds.is_empty() {
@@ -339,35 +342,42 @@ fn try_match_index_method_pattern(
         panic!("unexpected from clause");
     };
 
-    // Bind expressions to this table
+    // Bind the pattern to this table, as the query is bound. An alias of a
+    // result column names its bound expression in ORDER BY and WHERE.
+    // A bind error means "the pattern does not match": the index method
+    // wrote the pattern for its own index, so a name that does not bind
+    // against this table cannot be part of the query, and the query
+    // then uses a plan with no index method.
+    let mut tables = TableReferences::new(vec![table.clone()], vec![]);
+    let mut aliases = Vec::new();
     for column in columns.iter_mut() {
-        if let ast::ResultColumn::Expr(e, _) = column {
-            if soft_bind_errors {
-                if simple_bind_expr(table, &[], e).is_err() {
-                    return None;
-                }
-            } else {
-                simple_bind_expr(table, &[], e).ok()?;
+        if let ast::ResultColumn::Expr(e, alias) = column {
+            bind_and_rewrite_expr(e, Some(&mut tables), &BindScope::default(), resolver).ok()?;
+            if let Some(ast::As::As(alias)) = alias {
+                aliases.push(ResultSetColumn {
+                    expr: (**e).clone(),
+                    alias: Some(normalize_ident(alias.as_str())),
+                    implicit_column_name: None,
+                    contains_aggregates: false,
+                    values_condition_type: None,
+                });
             }
         }
     }
+    let scope = BindScope {
+        aliases: &aliases,
+        ..BindScope::default()
+    };
     for column in pattern.order_by.iter_mut() {
-        if soft_bind_errors {
-            if simple_bind_expr(table, columns, &mut column.expr).is_err() {
-                return None;
-            }
-        } else {
-            simple_bind_expr(table, columns, &mut column.expr).ok()?;
-        }
+        // As in bind_sort_term, an alias comes first only for a bare name.
+        let scope = BindScope {
+            aliases_before_columns: bare_name(skip_collate(&column.expr)).is_some(),
+            ..scope
+        };
+        bind_and_rewrite_expr(&mut column.expr, Some(&mut tables), &scope, resolver).ok()?;
     }
     if let Some(pattern_where) = pattern_where_clause {
-        if soft_bind_errors {
-            if simple_bind_expr(table, columns, pattern_where).is_err() {
-                return None;
-            }
-        } else {
-            simple_bind_expr(table, columns, pattern_where).ok()?;
-        }
+        bind_and_rewrite_expr(pattern_where, Some(&mut tables), &scope, resolver).ok()?;
     }
 
     if name.name.as_str() != table.table.legacy_name() {
@@ -532,6 +542,7 @@ fn collect_index_method_candidates(
     offset: &Option<Box<Expr>>,
     base_table_rows: &[RowCountEstimate],
     params: &cost_params::CostModelParams,
+    resolver: &Resolver,
 ) -> Result<Vec<IndexMethodCandidate>> {
     let mut candidates = Vec::new();
 
@@ -566,6 +577,7 @@ fn collect_index_method_candidates(
                     offset,
                     pattern_idx,
                     true, // continue on binding failures
+                    resolver,
                 ) else {
                     continue;
                 };
@@ -2224,6 +2236,7 @@ fn optimize_table_access_with_custom_modules(
     limit: &mut Option<Box<Expr>>,
     offset: &mut Option<Box<Expr>>,
     rows_pass_through: bool,
+    resolver: &Resolver,
 ) -> Result<bool> {
     let tables = table_references.joined_tables();
     if tables.is_empty() {
@@ -2259,6 +2272,7 @@ fn optimize_table_access_with_custom_modules(
                 offset,
                 pattern_idx,
                 false, // panic on binding failures
+                resolver,
             ) else {
                 continue;
             };
@@ -2951,6 +2965,7 @@ fn find_table_access_plan(
             limit,
             offset,
             rows_pass_through,
+            resolver,
         )?;
         if optimized {
             return Ok(None);
@@ -2978,6 +2993,7 @@ fn find_table_access_plan(
             offset,
             &base_table_rows,
             params,
+            resolver,
         )?
     } else {
         Vec::new()
