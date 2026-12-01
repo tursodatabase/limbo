@@ -111,6 +111,175 @@ fn collect_triggers_for_alter_target(
     triggers
 }
 
+/// A view that RENAME TO, RENAME COLUMN and DROP COLUMN re-check.
+pub(crate) struct SchemaViewEntry {
+    pub(crate) namespace: NamespaceRef,
+    pub(crate) name: String,
+    pub(crate) view: Arc<crate::schema::View>,
+}
+
+/// The views of `target`'s namespace and of temp, which SQLite re-checks when
+/// a table of `target` is altered. The views of other attached databases are
+/// not checked.
+pub(crate) fn collect_views_for_alter_target(
+    connection: &crate::Connection,
+    target: NamespaceRef,
+) -> Vec<SchemaViewEntry> {
+    let mut namespaces = vec![target];
+    if target.database_id != crate::TEMP_DB_ID {
+        namespaces.push(NamespaceRef::root_of(crate::TEMP_DB_ID));
+    }
+    let mut views = Vec::new();
+    for namespace in namespaces {
+        connection.with_schema(namespace.database_id, |schema| {
+            views.extend(
+                schema
+                    .views(namespace.id)
+                    .map(|(name, view)| SchemaViewEntry {
+                        namespace,
+                        name: name.to_string(),
+                        view: view.clone(),
+                    }),
+            );
+        });
+    }
+    views
+}
+
+/// Fails with SQLite's "error in view V: ..." when a view of the altered
+/// database or of temp does not resolve in the schema as it is before the
+/// ALTER. SQLite re-resolves every view during RENAME TO, RENAME COLUMN and
+/// DROP COLUMN, so a view that was already broken fails the ALTER even when
+/// it does not use the altered table.
+fn validate_views_before_alter(
+    resolver: &Resolver,
+    connection: &Arc<crate::Connection>,
+    target: NamespaceRef,
+) -> Result<()> {
+    if !connection.dialect().alter_table_checks_every_view() {
+        return Ok(());
+    }
+    let views = collect_views_for_alter_target(connection, target);
+    // Missing tables are found from the view's own text first, so the error
+    // can name the table with its database as SQLite does, and so a view
+    // that reads a broken view is not blamed for it.
+    for entry in &views {
+        let view_database_id = entry.namespace.database_id;
+        let mut check = RenameTableRefCheck {
+            altered_table_norm: "",
+            resolver,
+            trigger_database_id: view_database_id,
+            altered_database_id: view_database_id,
+            ctes_in_scope: Vec::new(),
+            missing: None,
+            missing_qualifier: None,
+        };
+        crate::util::visit_select(&entry.view.select_stmt, &mut check)?;
+        if let Some(missing) = check.missing {
+            // SQLite names an unqualified table with the database of the
+            // view, except for a view in temp.
+            let qualifier = check.missing_qualifier.or_else(|| {
+                (view_database_id != crate::TEMP_DB_ID)
+                    .then(|| resolver.namespace_name(view_database_id))
+                    .flatten()
+            });
+            let missing = match qualifier {
+                Some(qualifier) => format!("{qualifier}.{missing}"),
+                None => missing,
+            };
+            return Err(LimboError::ParseError(format!(
+                "error in view {}: no such table: {missing}",
+                entry.name
+            )));
+        }
+    }
+    // Only a name that does not resolve fails the ALTER. A view that Turso
+    // cannot prepare for another reason, such as an unsupported feature in a
+    // view that SQLite created, did not stop the ALTER before this check.
+    let unresolved_name = |message: &str| {
+        message.starts_with("no such column:") || message.starts_with("no such table:")
+    };
+    if let Some((view_name, message)) =
+        first_view_that_fails_to_prepare(connection, &views, unresolved_name)
+    {
+        return Err(LimboError::ParseError(format!(
+            "error in view {view_name}: {message}"
+        )));
+    }
+    Ok(())
+}
+
+/// Prepares a SELECT from each of `views` and returns the name of a view that
+/// fails and the error message, considering only messages for which `counts`
+/// is true. A view that reads another failing view fails with that view's
+/// error, so the view whose own text is wrong is returned, as SQLite returns
+/// the first failing view in schema order and a view comes after the views
+/// it reads.
+pub(crate) fn first_view_that_fails_to_prepare(
+    connection: &Arc<crate::Connection>,
+    views: &[SchemaViewEntry],
+    counts: impl Fn(&str) -> bool,
+) -> Option<(String, String)> {
+    let mut failing: Vec<(&SchemaViewEntry, String)> = Vec::new();
+    for entry in views {
+        let sql = connection.with_schema(entry.namespace.database_id, |schema| {
+            crate::vdbe::execute::select_from_view_sql(
+                connection,
+                entry.namespace.database_id,
+                schema,
+                entry.namespace.id,
+                &entry.name,
+            )
+        });
+        if let Err(error) = connection.prepare(sql.as_str()) {
+            let message = match error {
+                LimboError::ParseError(message) => message,
+                other => other.to_string(),
+            };
+            if counts(&message) {
+                failing.push((entry, message));
+            }
+        }
+    }
+    // The schema keeps views in a hash map; sort so the choice among several
+    // unrelated failing views does not change from run to run.
+    failing.sort_by(|a, b| {
+        (a.0.namespace.database_id, &a.0.name).cmp(&(b.0.namespace.database_id, &b.0.name))
+    });
+    let mut current = failing.first()?;
+    let mut visited = vec![current.0.name.clone()];
+    loop {
+        let mut read_names = Vec::new();
+        let _ = crate::util::visit_select(
+            &current.0.view.select_stmt,
+            &mut ReadTableNames(&mut read_names),
+        );
+        let Some(read_failing) = failing
+            .iter()
+            .find(|(entry, _)| read_names.contains(&entry.name) && !visited.contains(&entry.name))
+        else {
+            break;
+        };
+        visited.push(read_failing.0.name.clone());
+        current = read_failing;
+    }
+    Some((current.0.name.clone(), current.1.clone()))
+}
+
+/// Collects the normalized name of every table a SELECT reads.
+struct ReadTableNames<'a>(&'a mut Vec<String>);
+
+impl crate::util::AstVisitor for ReadTableNames<'_> {
+    fn expr(&mut self, _expr: &ast::Expr) -> Result<WalkControl> {
+        Ok(WalkControl::Continue)
+    }
+
+    fn table(&mut self, name: &ast::QualifiedName) -> Result<()> {
+        self.0.push(normalize_ident(name.name.as_str()));
+        Ok(())
+    }
+}
+
 /// Check if an expression is a valid "constant" default for ALTER TABLE ADD COLUMN.
 /// SQLite is very strict here - it only allows:
 /// - Literals (numbers, strings, blobs, NULL, CURRENT_TIME/DATE/TIMESTAMP)
@@ -913,6 +1082,7 @@ pub fn translate_alter_table(
                 t.columns_mut().remove(dropped_index);
                 t
             };
+            validate_views_before_alter(resolver, connection, namespace)?;
             let table_name_norm = normalize_ident(table_name);
             for trigger_entry in collect_triggers_for_alter_target(resolver, namespace) {
                 if let Some(missing_table) = validate_trigger_table_refs_after_rename(
@@ -1360,6 +1530,7 @@ pub fn translate_alter_table(
                 )));
             }
 
+            validate_views_before_alter(resolver, connection, namespace)?;
             for trigger_entry in collect_triggers_for_alter_target(resolver, namespace) {
                 if let Some(missing_table) = validate_trigger_table_refs_after_rename(
                     &trigger_entry.trigger,
@@ -1791,6 +1962,7 @@ pub fn translate_alter_table(
                 // in the update list. This matches SQLite's approach and avoids
                 // incomplete detection heuristics that miss expression-level refs
                 // (e.g., `SELECT b FROM src` in a trigger on a different table).
+                validate_views_before_alter(resolver, connection, namespace)?;
                 let target_table_name = normalize_ident(table_name);
                 for trigger_entry in collect_triggers_for_alter_target(resolver, namespace) {
                     if let Some(missing_table) = validate_trigger_table_refs_after_rename(
@@ -4716,6 +4888,7 @@ fn validate_trigger_table_refs_after_rename(
         altered_database_id,
         ctes_in_scope: Vec::new(),
         missing: None,
+        missing_qualifier: None,
     };
     crate::util::visit_trigger(trigger, &mut check)?;
     Ok(check.missing)
@@ -4735,6 +4908,8 @@ struct RenameTableRefCheck<'a> {
     /// one of them is the CTE, not a table.
     ctes_in_scope: Vec<Vec<String>>,
     missing: Option<String>,
+    /// The database name written before `missing`, if any.
+    missing_qualifier: Option<String>,
 }
 
 impl crate::util::AstVisitor for RenameTableRefCheck<'_> {
@@ -4767,6 +4942,7 @@ impl crate::util::AstVisitor for RenameTableRefCheck<'_> {
         );
         if !exists {
             self.missing = Some(name.name.as_str().to_string());
+            self.missing_qualifier = name.namespace.as_ref().map(|db| db.as_str().to_string());
         }
         Ok(())
     }
