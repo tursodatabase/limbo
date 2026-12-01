@@ -84,6 +84,7 @@ extern crate proc_macro;
 mod atomic_enum;
 mod codspeed;
 mod ext;
+mod funnel;
 mod test;
 
 // Import assertion proc macro implementations
@@ -737,6 +738,60 @@ pub fn allocation_site(attr: TokenStream, input: TokenStream) -> TokenStream {
         #body
     }));
     TokenStream::from(quote!(#function))
+}
+
+/// Marks a funnel: the one function that does a job, which other code must
+/// call instead of doing the job by hand. The attribute does not change the
+/// function. `scripts/lint-funnels.sh` makes an ast-grep rule from it that
+/// bans the `bans` patterns in the `scope` files, outside of the functions
+/// that have `#[funnel(id = ...)]` or `#[funnel_bypass(id = ...)]` with the
+/// same `id`.
+///
+/// ```ignore
+/// #[turso_macros::funnel(
+///     id = "table-column-read",
+///     bans = ["Insn::Column { $$$ }"],          // ast-grep patterns
+///     scope = ["core/translate/emitter/**/*.rs"], // globs from the repo root
+///     ignores = [],                             // optional globs
+/// )]
+/// fn emit_columns_and_dependencies(...) { ... }
+///
+/// // An other entry point of the same funnel gives only the `id`.
+/// #[turso_macros::funnel(id = "table-column-read")]
+/// fn emit_stored_column(...) { ... }
+/// ```
+#[proc_macro_attribute]
+pub fn funnel(attr: TokenStream, item: TokenStream) -> TokenStream {
+    funnel::passthrough::<funnel::FunnelArgs>(attr.into(), item.into()).into()
+}
+
+/// Lets a function, `impl` block or module do what a funnel bans. Use it only
+/// when the code cannot call the funnel, and say why in `reason`.
+///
+/// ```ignore
+/// #[turso_macros::funnel_bypass(id = "table-column-read", reason = "reads an ephemeral cursor")]
+/// fn copy_rows(...) { ... }
+/// ```
+#[proc_macro_attribute]
+pub fn funnel_bypass(attr: TokenStream, item: TokenStream) -> TokenStream {
+    funnel::passthrough::<funnel::BypassArgs>(attr.into(), item.into()).into()
+}
+
+/// Lets one expression do what a funnel bans. It expands to the expression.
+/// Rust does not allow an attribute macro on an expression or a statement,
+/// so this is a function-like macro.
+///
+/// ```ignore
+/// turso_macros::funnel_bypass_expr!(
+///     id = "table-column-read",
+///     reason = "reads an ephemeral cursor",
+///     program.emit_insn(Insn::Column { .. })
+/// );
+/// ```
+#[proc_macro]
+pub fn funnel_bypass_expr(input: TokenStream) -> TokenStream {
+    let funnel::BypassExpr { expr } = parse_macro_input!(input as funnel::BypassExpr);
+    TokenStream::from(quote!(#expr))
 }
 
 /// Controls the `#[cfg(not(antithesis))]` fallback in "always" comparison macros.

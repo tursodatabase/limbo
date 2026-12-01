@@ -101,6 +101,7 @@ pub(super) fn do_emit_table_column(
     Ok(())
 }
 
+#[turso_macros::funnel(id = "table-column-read")]
 pub fn emit_stored_column(
     program: &mut ProgramBuilder,
     cursor_id: CursorID,
