@@ -2,10 +2,12 @@
 //! numeric does.
 
 mod arithmetic;
+mod functions;
 mod order;
 mod typmod;
 mod value;
 
+pub use functions::{numeric_function, NumericFunction};
 pub use order::{numeric_check_stored, numeric_compare, numeric_compare_operands, numeric_hash};
 pub use value::Decimal;
 
@@ -48,9 +50,9 @@ pub enum NumericOperator {
     Negate,
 }
 
-/// `left op right` as the numeric of PostgreSQL computes it, as the text a
-/// numeric column reads. An operand is an integer, a REAL, text, or a stored
-/// numeric, and NaN and the infinities are numbers. `right` is `None` for `Negate`.
+/// `left op right` as the numeric of PostgreSQL computes it, in the stored
+/// form. An operand is an integer, a REAL, text, or a stored numeric, and NaN
+/// and the infinities are numbers. `right` is `None` for `Negate`.
 pub fn numeric_arithmetic(
     operator: NumericOperator,
     left: &crate::Value,
@@ -81,5 +83,5 @@ pub fn numeric_arithmetic(
         }
         (_, None) => unreachable!("a binary operator has two operands"),
     };
-    Ok(Value::build_text(result.to_string()))
+    Ok(Value::from_blob(result.to_blob()))
 }

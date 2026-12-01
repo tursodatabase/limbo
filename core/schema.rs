@@ -422,10 +422,14 @@ impl ResolvedType {
         }
     }
 
+    /// Whether a value of the type reads as the plain value of its BASE: no
+    /// type in the chain has a DECODE, or an order of its own, which says the
+    /// stored form does not stand for the value (a numeric without DECODE
+    /// reads as its stored blob, which is not a blob to the user).
     pub fn reads_stored_values_unchanged(&self) -> bool {
         self.chain
             .iter()
-            .all(|td| matches!(td.kind, TypeDefKind::Custom { .. }))
+            .all(|td| matches!(td.kind, TypeDefKind::Custom { ordering: None, .. }))
             && self.decode_returns_value_unchanged()
     }
 
