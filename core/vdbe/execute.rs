@@ -17314,7 +17314,8 @@ pub fn op_rename_table(
             db,
             namespace,
             from,
-            to
+            to,
+            temp_view_names_table
         },
         insn
     );
@@ -17573,29 +17574,19 @@ pub fn op_rename_table(
                 let db_name = conn
                     .namespace_name(*db)
                     .unwrap_or_else(|| "main".to_string());
-                let main_has_table = *db != crate::MAIN_DB_ID
-                    && conn.with_schema(crate::MAIN_DB_ID, |main| {
-                        main.get_table(NamespaceId::ROOT, &normalized_from)
-                            .is_some()
-                    });
-                let unqualified_names_table =
-                    crate::translate::alter::temp_view_names_renamed_table(
-                        *db,
-                        temp_shadows_old_name,
-                        main_has_table,
-                    );
                 let mut view_rewrites = Vec::new();
                 for (view_name, view) in schema.views(NamespaceId::ROOT) {
-                    if let Some(rewrite) =
-                        crate::schema::alter_table::rewrite_temp_view_sql_for_table_rename(
-                            conn.dialect().as_ref(),
-                            &view.sql,
-                            &normalized_from,
-                            to,
-                            &db_name,
-                            unqualified_names_table,
-                        )?
-                    {
+                    let Some(ast::Cmd::Stmt(stmt)) = conn.dialect().parse_internal(&view.sql)?.0
+                    else {
+                        continue;
+                    };
+                    if let Some(rewrite) = rewrite_view_for_table_rename(
+                        stmt,
+                        &normalized_from,
+                        to,
+                        *temp_view_names_table,
+                        Some(&[normalize_ident(&db_name)]),
+                    ) {
                         view_rewrites.push((view_name.to_string(), rewrite));
                     }
                 }
@@ -17617,11 +17608,11 @@ pub fn op_rename_table(
     Ok(InsnFunctionStepResult::Step)
 }
 
-/// Renames the table `normalized_from` to `to` in a view. In a database
-/// with namespaces, `unqualified_names_table` says whether the view is in
-/// the table's namespace, and `table_qualifiers` are the names of that
-/// namespace; without namespaces both are ignored.
-fn rewrite_view_for_table_rename(
+/// Renames the table `normalized_from` to `to` in a view. When
+/// `table_qualifiers` is set, they are the qualifiers that name the table's
+/// namespace or database, and `unqualified_names_table` says whether a name
+/// without a qualifier names the table; when it is None, both are ignored.
+pub(crate) fn rewrite_view_for_table_rename(
     view: ast::Stmt,
     normalized_from: &str,
     to: &str,
@@ -17963,6 +17954,7 @@ pub fn op_alter_column(
         rename,
         rewritten_triggers,
         renamed_index_methods,
+        temp_view_names_table,
     } = data.as_ref();
 
     let conn = connection.clone();
@@ -18031,15 +18023,13 @@ pub fn op_alter_column(
             let target_columns: Vec<String> = conn.with_schema(*db, |schema| {
                 schema
                     .get_table(*namespace, &normalized_table_name)
-                    .map(|table| {
-                        table
-                            .columns()
-                            .iter()
-                            .filter_map(|column| column.name.clone())
-                            .collect()
-                    })
+                    .map(|table| crate::translate::alter::column_names(table.columns()))
                     .unwrap_or_default()
             });
+            let target = crate::schema::alter_table::OtherDatabaseTarget {
+                columns: &target_columns,
+                unqualified_names_target: *temp_view_names_table,
+            };
             let temp_rewrites = conn.with_schema(
                 crate::TEMP_DB_ID,
                 |schema| -> crate::Result<Vec<(NamespaceRef, String, RewrittenView)>> {
@@ -18052,7 +18042,7 @@ pub fn op_alter_column(
                             NamespaceId::ROOT,
                             table_name.as_str(),
                             &target_db_name,
-                            Some(&target_columns),
+                            Some(target),
                             &old_column_name,
                             &new_name,
                         )? {

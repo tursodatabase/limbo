@@ -300,6 +300,8 @@ pub struct AlterColumnData {
     pub rename: bool,
     pub rewritten_triggers: Vec<(NamespaceRef, String, String)>,
     pub renamed_index_methods: Vec<(String, Arc<dyn crate::index_method::IndexMethodAttachment>)>,
+    /// Whether a table name without a qualifier in a temp view names `table`.
+    pub temp_view_names_table: bool,
 }
 
 /// Data for IntegrityCk instruction (boxed to keep Insn small).
@@ -2214,6 +2216,9 @@ pub enum Insn {
         namespace: NamespaceId,
         from: String,
         to: String,
+        /// Whether a table name without a qualifier in a temp view names
+        /// the table `from`.
+        temp_view_names_table: bool,
     },
     DropColumn {
         db: usize,

@@ -21,8 +21,8 @@ use super::{
 };
 use crate::{
     schema::alter_table::{
-        rename_identifiers, rewrite_check_expr_table_refs, rewrite_temp_view_sql_for_table_rename,
-        rewrite_trigger_cmd_table_refs, rewrite_view_sql_for_column_rename,
+        rename_identifiers, rewrite_check_expr_table_refs, rewrite_trigger_cmd_table_refs,
+        rewrite_view_sql_for_column_rename, OtherDatabaseTarget,
     },
     schema::{
         collect_column_dependencies_of_expr, BTreeTable, CheckConstraint, Column, ColumnLayout,
@@ -1629,6 +1629,11 @@ pub fn translate_alter_table(
                 namespace: namespace.id,
                 from: table_name.to_owned(),
                 to: new_name.to_owned(),
+                temp_view_names_table: temp_view_names_table(
+                    resolver,
+                    namespace,
+                    &normalized_old_name,
+                ),
             });
         }
         body @ (ast::AlterTableBody::AlterColumn { .. }
@@ -2051,6 +2056,14 @@ pub fn translate_alter_table(
                 // (temp views can reference main/attached tables).
                 if database_id != crate::TEMP_DB_ID {
                     let target_columns = column_names(original_btree.columns());
+                    let target = OtherDatabaseTarget {
+                        columns: &target_columns,
+                        unqualified_names_target: temp_view_names_table(
+                            resolver,
+                            namespace,
+                            &normalize_ident(table_name),
+                        ),
+                    };
                     let temp_rewrites =
                         resolver.with_schema(crate::TEMP_DB_ID, |s| -> Result<_> {
                             let mut rewrites = Vec::new();
@@ -2062,7 +2075,7 @@ pub fn translate_alter_table(
                                     NamespaceId::ROOT,
                                     table_name,
                                     &target_db_name,
-                                    Some(&target_columns),
+                                    Some(target),
                                     from,
                                     col_name,
                                 )? {
@@ -2218,6 +2231,11 @@ pub fn translate_alter_table(
                     rename,
                     rewritten_triggers: triggers_to_rewrite,
                     renamed_index_methods,
+                    temp_view_names_table: temp_view_names_table(
+                        resolver,
+                        namespace,
+                        &normalize_ident(table_name),
+                    ),
                 }),
             });
         }
@@ -2971,6 +2989,7 @@ fn translate_rename_virtual_table(
         namespace: namespace.id,
         from: old_name.to_owned(),
         to: new_name_norm,
+        temp_view_names_table: temp_view_names_table(resolver, namespace, &old_name_norm),
     });
 
     program.emit_insn(Insn::Close {
@@ -3002,28 +3021,21 @@ fn temp_views_after_table_rename(
     let db_name = resolver
         .namespace_name(database_id)
         .unwrap_or_else(|| "main".to_string());
-    // A name without a qualifier in a temp view is a table of temp first,
-    // then of main.
-    let unqualified_names_table = temp_view_names_renamed_table(
-        database_id,
-        resolver.with_schema(crate::TEMP_DB_ID, |s| {
-            s.get_table(NamespaceId::ROOT, old_name_norm).is_some()
-        }),
-        resolver.with_schema(crate::MAIN_DB_ID, |s| {
-            s.get_table(NamespaceId::ROOT, old_name_norm).is_some()
-        }),
-    );
+    let unqualified_names_table = temp_view_names_table(resolver, namespace, old_name_norm);
     resolver.with_schema(crate::TEMP_DB_ID, |s| -> Result<_> {
         let mut rewrites = Vec::new();
         for (view_name, view) in s.views(NamespaceId::ROOT) {
-            if let Some((sql, _)) = rewrite_temp_view_sql_for_table_rename(
-                connection.dialect().as_ref(),
-                &view.sql,
+            let Some(ast::Cmd::Stmt(stmt)) = connection.dialect().parse_internal(&view.sql)?.0
+            else {
+                continue;
+            };
+            if let Some((sql, _)) = crate::vdbe::execute::rewrite_view_for_table_rename(
+                stmt,
                 old_name_norm,
                 new_name,
-                &db_name,
                 unqualified_names_table,
-            )? {
+                Some(&[normalize_ident(&db_name)]),
+            ) {
                 rewrites.push(RewrittenView {
                     namespace: NamespaceRef::root_of(crate::TEMP_DB_ID),
                     name: view_name.to_string(),
@@ -3035,14 +3047,11 @@ fn temp_views_after_table_rename(
     })
 }
 
-/// Whether a table name without a qualifier in a temp view names the table
-/// of `database_id`, given whether temp and main have a table of that name.
-pub(crate) fn temp_view_names_renamed_table(
-    database_id: usize,
-    temp_has_table: bool,
-    main_has_table: bool,
-) -> bool {
-    !temp_has_table && (database_id == crate::MAIN_DB_ID || !main_has_table)
+/// Whether a table name `name` without a qualifier in a temp view names the
+/// table of `namespace`. A temp view resolves such a name as a temp trigger
+/// does.
+fn temp_view_names_table(resolver: &Resolver, namespace: NamespaceRef, name: &str) -> bool {
+    trigger_table_namespace(resolver, crate::TEMP_DB_ID, name, None) == Some(namespace)
 }
 
 /* Triggers must be rewritten when a column is renamed, and DROP COLUMN on table T must be forbidden if any trigger on T references the column.
@@ -5844,7 +5853,7 @@ fn referenceable_column_names(table: &BTreeTable) -> Vec<String> {
 }
 
 /// The normalized names of the named columns in `columns`.
-fn column_names(columns: &[Column]) -> Vec<String> {
+pub(crate) fn column_names(columns: &[Column]) -> Vec<String> {
     columns
         .iter()
         .filter_map(|c| c.name.as_deref().map(normalize_ident))

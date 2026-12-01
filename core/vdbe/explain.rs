@@ -2608,6 +2608,7 @@ pub fn insn_to_row(
                 namespace: _,
                 from,
                 to,
+                temp_view_names_table: _,
             } => (
                 "RenameTable",
                 0,

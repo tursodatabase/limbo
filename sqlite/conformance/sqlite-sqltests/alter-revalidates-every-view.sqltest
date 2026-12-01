@@ -168,3 +168,50 @@ test drop-column-accepts-temp-view-of-attached-table {
 }
 expect {
 }
+
+# A name without a qualifier in a temp view is the table of the first database
+# in the search order that has it. Renaming a table of a later database does
+# not change the view.
+test rename-table-keeps-temp-view-of-earlier-attached-table {
+    ATTACH ':memory:' AS a1;
+    ATTACH ':memory:' AS a2;
+    CREATE TABLE a1.t(x);
+    CREATE TABLE a2.t(x);
+    INSERT INTO a1.t VALUES(1);
+    INSERT INTO a2.t VALUES(2);
+    CREATE TEMP VIEW tv AS SELECT x FROM t;
+    ALTER TABLE a2.t RENAME TO t9;
+    SELECT * FROM tv;
+}
+expect {
+    1
+}
+
+test rename-column-keeps-temp-view-of-main-table {
+    ATTACH ':memory:' AS a2;
+    CREATE TABLE t(x);
+    CREATE TABLE a2.t(x);
+    INSERT INTO t VALUES(1);
+    INSERT INTO a2.t VALUES(2);
+    CREATE TEMP VIEW tv AS SELECT x FROM t;
+    ALTER TABLE a2.t RENAME COLUMN x TO y;
+    SELECT * FROM tv;
+}
+expect {
+    1
+}
+
+test rename-column-keeps-temp-view-of-earlier-attached-table {
+    ATTACH ':memory:' AS a1;
+    ATTACH ':memory:' AS a2;
+    CREATE TABLE a1.t(x);
+    CREATE TABLE a2.t(x);
+    INSERT INTO a1.t VALUES(1);
+    INSERT INTO a2.t VALUES(2);
+    CREATE TEMP VIEW tv AS SELECT x FROM t;
+    ALTER TABLE a2.t RENAME COLUMN x TO y;
+    SELECT * FROM tv;
+}
+expect {
+    1
+}
