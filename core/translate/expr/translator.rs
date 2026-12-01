@@ -1300,22 +1300,10 @@ fn translate_function_call_expr(
             }
         },
         Func::Vector(vector_func) => {
-            let arg_count = match vector_func {
-                VectorFunc::Vector
-                | VectorFunc::Vector32
-                | VectorFunc::Vector32Sparse
-                | VectorFunc::Vector64
-                | VectorFunc::Vector8
-                | VectorFunc::Vector1Bit
-                | VectorFunc::VectorExtract => 1,
-                VectorFunc::VectorDistanceCos
-                | VectorFunc::VectorDistanceL2
-                | VectorFunc::VectorDistanceJaccard
-                | VectorFunc::VectorDistanceDot
-                | VectorFunc::VectorConcat => 2,
-                VectorFunc::VectorSlice => 3,
+            let &[arg_count] = vector_func.arities() else {
+                unreachable!("each vector function takes one fixed number of arguments");
             };
-            expect_arguments_exact!(args, arg_count, vector_func);
+            expect_arguments_exact!(args, arg_count as usize, vector_func);
             translate_call(program)
         }
         Func::Scalar(srf) => {

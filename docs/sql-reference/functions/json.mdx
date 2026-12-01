@@ -464,11 +464,13 @@ Returns a pretty-printed (indented) representation of a JSON document.
 
 ```sql
 json_pretty(json_text)
+json_pretty(json_text, indent)
 ```
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `json_text` | TEXT or BLOB | A JSON document |
+| `indent` | TEXT | Optional. The text to use for each level of indentation. The default is four spaces. |
 
 **Returns:** TEXT -- the formatted JSON string with indentation.
 
