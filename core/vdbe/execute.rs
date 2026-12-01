@@ -20193,15 +20193,9 @@ fn op_vacuum_into_inner(
                 // can resolve custom types, generated columns, vtab modules, etc.
                 let output_opts = vacuum_target_opts_from_source(&source_db);
                 if let Some(encryption) = encryption_opts.as_ref() {
-                    // Check the opt-in before the cipher and the key, in the same order as the
-                    // open, so that the error does not depend on which parameter is wrong.
-                    if !output_opts.enable_encryption {
-                        return Err(LimboError::InvalidArgument(
-                            "encryption is an opt in feature".to_string(),
-                        )
-                        .into());
-                    }
-                    encryption.validate()?;
+                    // Check the options as the open of the destination does, before the
+                    // source transaction starts.
+                    crate::Database::validate_encryption_opts(&output_opts, encryption)?;
                 }
                 let output_in_memory = target.path.is_empty()
                     || target.path == crate::util::MEMORY_PATH

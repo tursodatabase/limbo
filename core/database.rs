@@ -1146,16 +1146,26 @@ impl Database {
             ));
         }
         if let Some(encryption) = &options.encryption {
-            if !options.db_opts.enable_encryption {
-                return Err(LimboError::InvalidArgument(
-                    "encryption is an opt in feature".into(),
-                ));
-            }
-            // The open parses the cipher and the key only after it has opened the file. Check
-            // them here, before the file is created, so that invalid options leave no empty file.
-            encryption.validate()?;
+            Self::validate_encryption_opts(&options.db_opts, encryption)?;
         }
         Ok(())
+    }
+
+    /// Checks the encryption options of a database that is not open yet: the opt-in first, and
+    /// then the cipher and the key. VACUUM INTO uses it for its destination, so that both report
+    /// the same error for the same options.
+    pub(crate) fn validate_encryption_opts(
+        db_opts: &DatabaseOpts,
+        encryption: &EncryptionOpts,
+    ) -> Result<()> {
+        if !db_opts.enable_encryption {
+            return Err(LimboError::InvalidArgument(
+                "encryption is an opt in feature".into(),
+            ));
+        }
+        // The open parses the cipher and the key only after it has opened the file. Check
+        // them here, before the file is created, so that invalid options leave no empty file.
+        encryption.validate()
     }
 
     #[cfg(feature = "fs")]
