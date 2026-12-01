@@ -960,19 +960,19 @@ fn is_run_by_core(op: &str, types: &[Option<Checked>]) -> bool {
             .any(|ty| ty.engine.is_none() && OPERATORS_RUN_BY_CORE.contains(&ty.oid))
 }
 
-/// FIXME(registered-types): The engine stores numeric and double precision both as REAL, and cannot hold NaN or an exponent past a double, so these spellings are compared as text and give false. Once numeric is a registered type with its own storage, the input function of the type reads every spelling and this function goes away.
+/// FIXME(registered-types): The engine types a value that has no registered type, such as a decimal literal or the result of a function, REAL, which cannot hold NaN or an exponent past a double, so these spellings are compared as text and give false. Once every value has a registered type, the input function of the type reads every spelling and this function goes away.
 /// Whether `literal` is a value of the type `oid` that PostgreSQL reads but
 /// the engine cannot store or the input check here does not know. The integer
-/// types and oid, and a registered float4 or float8, read every spelling
-/// themselves. For a numeric it is a number in the hex, octal or binary
+/// types and oid, and a registered float4, float8 or numeric, read every
+/// spelling themselves. For a value of the engine it is a number in the hex, octal or binary
 /// spelling or with underscores between digits, NaN and the infinities, and a
 /// number with an exponent past the range of a double, which a numeric holds.
 /// The engine names a numeric REAL, so that exponent is not refused. The
 /// operator is left to the engine for these, as for any literal.
 fn is_spelling_left_to_the_engine(literal: &str, ty: &Checked) -> bool {
     let oid = ty.oid;
-    let is_registered_float = ty.engine.is_none() && [FLOAT4, FLOAT8].contains(&oid);
-    if [INT2, INT4, INT8, OID].contains(&oid) || is_registered_float {
+    let reads_every_spelling = ty.engine.is_none() && [FLOAT4, FLOAT8, NUMERIC].contains(&oid);
+    if [INT2, INT4, INT8, OID].contains(&oid) || reads_every_spelling {
         return false;
     }
     let text = literal.trim();

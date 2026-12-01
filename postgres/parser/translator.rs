@@ -7529,7 +7529,7 @@ fn is_serial_type(pg_type: &str) -> bool {
 /// built-in Turso type exists, otherwise returns the base SQLite type.
 /// For array types (e.g. `INTEGER[]`, `_int4`), returns the base scalar type
 /// with `array_dimensions > 0` so native Turso arrays are used.
-// FIXME(pg-catalog): This maps PostgreSQL type names to Turso or SQLite type names by hand, and lowers types Turso does not have to another type: money to REAL; point, bit and xml to TEXT; oid and the reg types to INTEGER. It also maps numeric without a precision to REAL and char without a length to TEXT, where pg_type keeps numeric and makes char a bpchar of length 1. A pg_type lookup replaces this.
+// FIXME(pg-catalog): This maps PostgreSQL type names to Turso or SQLite type names by hand, and lowers types Turso does not have to another type: money to REAL; point, bit and xml to TEXT; oid and the reg types to INTEGER. It also maps char without a length to TEXT, where pg_type keeps numeric and makes char a bpchar of length 1. A pg_type lookup replaces this.
 pub fn map_pg_type(pg_type: &str, params: &[i64]) -> Option<PgTypeMapping> {
     // Check for array types first
     if pg_type.ends_with("[]") || pg_type.starts_with('_') {
@@ -7577,7 +7577,7 @@ pub fn map_pg_type(pg_type: &str, params: &[i64]) -> Option<PgTypeMapping> {
             return match params {
                 [p, s] => Some(PgTypeMapping::with_params("numeric", vec![*p, *s])),
                 [p] => Some(PgTypeMapping::with_params("numeric", vec![*p, 0])),
-                _ => Some(PgTypeMapping::scalar("REAL")),
+                _ => Some(PgTypeMapping::scalar("numeric")),
             };
         }
 
@@ -8215,7 +8215,7 @@ fn non_decimal_literal_as_decimal(literal: &str) -> Option<String> {
     Some(format!("{sign}{digits}"))
 }
 
-/// FIXME(pg-catalog): This lowers PostgreSQL types to SQLite types in the parser (oid and the serial types to INTEGER; numeric and money to REAL; varchar and inet to TEXT; the element type of most arrays), so the PostgreSQL type is gone before the cast is checked. float4, float8, text and uuid keep their PostgreSQL name, which the cast table of the frontend reads, and the integer types keep the name they are registered with. Once every type is registered, each cast keeps the name of its type and this map goes away.
+/// FIXME(pg-catalog): This lowers PostgreSQL types to SQLite types in the parser (oid and the serial types to INTEGER; money to REAL; varchar and inet to TEXT; the element type of most arrays), so the PostgreSQL type is gone before the cast is checked. float4, float8, text and uuid keep their PostgreSQL name, which the cast table of the frontend reads, and the integer types keep the name they are registered with. Once every type is registered, each cast keeps the name of its type and this map goes away.
 /// Convert a pg_query TypeName to a Turso AST Type for use in CAST expressions.
 /// A type that the frontend registers, such as boolean, keeps its name, and
 /// so do other names, so that enums and domains resolve to their custom type.
@@ -8241,10 +8241,8 @@ fn pg_type_name_to_ast_type(
         ("REGTYPE", false) => "regtype",
         ("SERIAL" | "SMALLSERIAL" | "OID" | "REGCLASS" | "REGTYPE", _) => "INTEGER",
         ("BIGSERIAL", _) => "BIGINT",
-        (
-            "REAL" | "FLOAT4" | "DOUBLE PRECISION" | "FLOAT8" | "NUMERIC" | "DECIMAL" | "MONEY",
-            _,
-        ) => "REAL",
+        ("NUMERIC" | "DECIMAL", _) => "numeric",
+        ("REAL" | "FLOAT4" | "DOUBLE PRECISION" | "FLOAT8" | "MONEY", _) => "REAL",
         // The frontend registers these types, so the cast names the type
         // and converts the value as a column of the type does.
         ("SMALLINT" | "INT2", _) => "smallint",
@@ -8303,7 +8301,8 @@ fn supported_type_name(type_name: &pg_query::protobuf::TypeName) -> Result<Strin
 }
 
 /// Refuses the date and time types that tursopg does not support, and arrays
-/// of every date and time type. `_name` is PostgreSQL's name for the array of
+/// of every date and time type and of numeric, whose elements core cannot
+/// order. `_name` is PostgreSQL's name for the array of
 /// `name`. The names are compared without regard to case, so a quoted `"DATE"`
 /// is refused too, although PostgreSQL would not find a type of that name.
 fn check_type_is_supported(name: &str, array_dimensions: usize) -> Result<(), ParseError> {
@@ -8322,8 +8321,13 @@ fn check_type_is_supported(name: &str, array_dimensions: usize) -> Result<(), Pa
         None => (name, array_dimensions > 0),
     };
     let element = element.to_ascii_lowercase();
-    let is_supported = !DATETIME_TYPES.contains(&element.as_str())
-        || (!is_array && SUPPORTED_DATETIME_TYPES.contains(&element.as_str()));
+    let is_supported = match element.as_str() {
+        "numeric" | "decimal" => !is_array,
+        _ => {
+            !DATETIME_TYPES.contains(&element.as_str())
+                || (!is_array && SUPPORTED_DATETIME_TYPES.contains(&element.as_str()))
+        }
+    };
     if is_supported {
         return Ok(());
     }
@@ -11539,7 +11543,7 @@ mod tests {
             map_pg_type("NUMERIC", &[10]),
             Some(PgTypeMapping::with_params("numeric", vec![10, 0]))
         );
-        assert_eq!(map_pg_type("NUMERIC", no_params), Some(s("REAL")));
+        assert_eq!(map_pg_type("NUMERIC", no_params), Some(s("numeric")));
 
         // Network types → custom types
         assert_eq!(map_pg_type("CIDR", no_params), Some(s("cidr")));

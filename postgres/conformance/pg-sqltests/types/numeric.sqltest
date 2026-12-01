@@ -1,0 +1,89 @@
+# numeric: exact digits, NaN and the infinities, and the casts that
+# PostgreSQL has between numeric and the other number types.
+
+@database :memory:
+
+test numeric-without-modifier-keeps-every-digit {
+    CREATE TABLE t (n numeric, m numeric(8, 2));
+    INSERT INTO t VALUES ('1.50', 2.255), ('123456789012345678901234567890.123456789', 7);
+    SELECT n, m FROM t ORDER BY m;
+}
+expect {
+    1.50|2.26
+    123456789012345678901234567890.123456789|7.00
+}
+
+test numeric-nan-and-infinity-are-values {
+    CREATE TABLE t (n numeric);
+    INSERT INTO t VALUES ('NaN'), ('Infinity'), ('-Infinity'), (1);
+    SELECT n FROM t ORDER BY n;
+    SELECT n = 'NaN', n < 'Infinity' FROM t ORDER BY n;
+}
+expect {
+    -Infinity
+    1
+    Infinity
+    NaN
+    f|t
+    f|t
+    f|f
+    t|f
+}
+
+test numeric-arithmetic-with-nan-and-infinity {
+    SELECT 'NaN'::numeric + 1, 'Infinity'::numeric * 2, -'Infinity'::numeric, 1 - 'Infinity'::numeric;
+}
+expect {
+    NaN|Infinity|-Infinity|-Infinity
+}
+
+test numeric-with-a-modifier-refuses-infinity {
+    CREATE TABLE t (n numeric(5, 2));
+    INSERT INTO t VALUES ('Infinity');
+}
+@sqlstate 22003
+expect error {
+    numeric field overflow
+}
+
+test float-cast-to-numeric-keeps-the-digits-of-its-type {
+    SELECT 0.1::float4::numeric, 312985.12::float4::numeric, (1::float8 / 3::float8)::numeric;
+}
+expect {
+    0.1|312985|0.333333333333333
+}
+
+test numeric-has-no-negative-zero {
+    SELECT '-0.0'::numeric::float8, '-0.0'::numeric;
+}
+expect {
+    0|0.0
+}
+
+test numeric-casts-to-an-integer-half-away-from-zero {
+    SELECT 2.5::numeric::int, 3.5::numeric::int, (-2.5)::numeric::int, 2.5::float8::int;
+}
+expect {
+    3|4|-3|2
+}
+
+test nan-does-not-cast-to-an-integer {
+    SELECT 'NaN'::numeric::int;
+}
+@sqlstate 0A000
+expect error {
+    cannot convert NaN to integer
+}
+
+@compat-gap "type:numeric"
+test numeric-array-column {
+    CREATE TABLE t (n numeric[]);
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    numeric\[\]
+}

@@ -19,7 +19,7 @@ use turso_core::{
     exec_temporal_encode, Connection, Decimal, ExternalFunc, IOResult, LimboError, Numeric,
     OpenOptions, Register, Result, Value, WallClockInstant,
 };
-pub(crate) use turso_pg_catalog::{float4_text, float8_text};
+pub(crate) use turso_pg_catalog::{float4_text, float8_text, float_numeric_text};
 use turso_pg_parser::datetime_unit::DatetimeUnit;
 use turso_pg_parser::sqlstate::{
     SQLSTATE_ARRAY_SUBSCRIPT_ERROR, SQLSTATE_DATETIME_FIELD_OVERFLOW,
@@ -61,6 +61,7 @@ pub(crate) fn register_functions(options: OpenOptions) -> OpenOptions {
     let options = register_scalar_functions(options);
     let options = crate::pg_type::register_integer_operator_functions(options);
     let options = crate::pg_type::register_float_operator_functions(options);
+    let options = crate::pg_type::register_numeric_operator_functions(options);
     let options = crate::pg_type::register_bytea_functions(options);
     options
         .extension_function(

@@ -13,6 +13,8 @@ mod integer_operators;
 mod json;
 mod macaddr;
 mod name;
+mod numeric;
+mod numeric_operators;
 mod oid;
 mod oid_alias;
 mod regclass;
@@ -27,6 +29,8 @@ pub use integer::IntegerType;
 pub(crate) use integer_operators::{register_integer_operator_functions, IntegerOperator};
 pub(crate) use macaddr::mac_address_text;
 pub(crate) use name::name_input;
+pub use numeric::NumericType;
+pub(crate) use numeric_operators::register_numeric_operator_functions;
 pub(crate) use oid::{check_oid_range, oid_input};
 pub(crate) use regclass::{parse_regclass, RegClassInput};
 pub(crate) use regtype::{regtype_oid_of_text, regtype_text};
@@ -219,8 +223,7 @@ pub(crate) static BUILT_IN_TYPES: [BuiltInType; 26] = built_in_types! {
     (1114, "timestamp", "D", false, 8, true, "d", "p", 0, ",", Support::NotRegistered(FormatName::Plain("timestamp without time zone")), InformationSchemaFacts::Timestamp),
     // FIXME(registered-types): timestamptz: the frontend uses the type that core registers, which reads text in its ENCODE and has no INPUT. A timestamptz type registered in the frontend, with its INPUT, replaces this. It has no array yet: `timestamptz[]` is refused, so typarray is 0 and not the 1185 of PostgreSQL.
     (1184, "timestamptz", "D", true, 8, true, "d", "p", 0, ",", Support::NotRegistered(FormatName::Plain("timestamp with time zone")), InformationSchemaFacts::Timestamp),
-    // FIXME(registered-types): numeric with a precision is the type that core registers, and without one it is the REAL of the engine, which does not keep all its digits. A numeric type registered in the frontend, with its INPUT, replaces this.
-    (1700, "numeric", "N", false, -1, false, "i", "m", 1231, ",", Support::NotRegistered(FormatName::Numeric), InformationSchemaFacts::Numeric),
+    (1700, "numeric", "N", false, -1, false, "i", "m", 1231, ",", Support::Registered(&NumericType), InformationSchemaFacts::Numeric),
     (2205, "regclass", "N", false, 4, true, "i", "p", 2210, ",", Support::Registered(&oid_alias::OidAlias::RegClass), InformationSchemaFacts::None),
     (2206, "regtype", "N", false, 4, true, "i", "p", 2211, ",", Support::Registered(&oid_alias::OidAlias::RegType), InformationSchemaFacts::None),
     (2950, "uuid", "U", false, 16, false, "c", "p", 2951, ",", Support::Registered(&uuid::Uuid), InformationSchemaFacts::None),

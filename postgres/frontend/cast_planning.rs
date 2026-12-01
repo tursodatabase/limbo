@@ -199,6 +199,13 @@ fn table_cast(
         {
             Numeric
         }
+        CastRule::Engine if is_numeric(source()) && is_engine_named(target, target_place) => {
+            return Err(sqlstate_error(
+                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                "a cast from numeric to this type is not supported".to_string(),
+                None,
+            ))
+        }
         CastRule::Engine => return Ok(None),
     };
     let mut source_is_a_guess = false;
@@ -247,6 +254,27 @@ fn array_to_vector_error(source: &TypeRef, target: CastType) -> LimboError {
 fn is_lowered_numeric(target: &TypeRef) -> bool {
     target.array_dimensions == 0
         && matches!(&target.identity, TypeIdentity::Name(name) if name.eq_ignore_ascii_case("real"))
+}
+
+/// Whether `target` is a SQLite type name, or a built-in type whose casts the
+/// engine decides, and not a domain or an enum.
+fn is_engine_named(target: &TypeRef, place: NamePlace) -> bool {
+    target.array_dimensions == 0
+        && matches!(&target.identity, TypeIdentity::Name(name)
+        if {
+            let name = name.to_ascii_lowercase();
+            is_lowered_type_name(&name, place) || ENGINE_RULE_TYPES.contains(&name.as_str())
+        })
+}
+
+fn is_numeric(source: CastSource) -> bool {
+    match source {
+        CastSource::Typed(source) => {
+            source.array_dimensions == 0
+                && matches!(&source.identity, TypeIdentity::Registered(type_def) if type_def.name == "numeric")
+        }
+        _ => false,
+    }
 }
 
 fn is_jsonb(source: CastSource) -> bool {
@@ -381,7 +409,6 @@ fn registered_cast_type(name: &str) -> Option<CastType> {
         "float8" => Float8,
         "macaddr" => MacAddr,
         "macaddr8" => MacAddr8,
-        // FIXME(pg-catalog): numeric is registered only with a type modifier. Without one it is REAL, which `is_lowered_type_name` leaves to the engine. A numeric type that needs no modifier lets every numeric go through CASTS.
         "numeric" => Numeric,
         // FIXME(pg-catalog): varchar with a length is cast as text, and its length is checked when the value is stored. A pg_cast row for varchar, with the length coercion function, replaces this.
         "varchar" => Text,
@@ -411,7 +438,7 @@ fn named_cast_type(name: &str, place: NamePlace) -> Option<CastType> {
         // FIXME(pg-catalog): An integer written in the statement and the result of a function have no registered type, and core types them INTEGER. They are read as int4, also when PostgreSQL types them bigint, so `count(*)::boolean` is accepted where PostgreSQL has no cast from bigint. The target type still checks its range. Result types from pg_proc, and a literal typed by its size, give the expression its real type.
         ("integer", Value) => Int4,
         ("bytea", _) => Bytea,
-        // FIXME(pg-catalog): A numeric or money column without a type modifier is REAL in the schema, and core names the result of a function that PostgreSQL types float8 or numeric REAL. Both are read as float8. A registered numeric type, and result types from pg_proc, give them their real type.
+        // FIXME(pg-catalog): A money column is REAL in the schema, and core names the result of a function that PostgreSQL types float8 or numeric REAL. Both are read as float8. Result types from pg_proc, and a registered money type, give them their real type.
         ("real", Column | Value) => Float8,
         // A decimal literal, which core types NUMERIC.
         ("numeric", Value) => Numeric,
@@ -439,7 +466,7 @@ const ENGINE_RULE_TYPES: &[&str] = &[
     "regcollation",
 ];
 
-/// FIXME(pg-catalog): These are SQLite type names that the translator writes for PostgreSQL types `named_cast_type` cannot tell apart: an INTEGER column is a reg type or an array of oids, a CAST to INTEGER is a cast to one of those or to a serial type, a CAST to REAL is a cast to numeric, decimal or money, and BLOB is bytea. The engine casts them as it did before. Registered numeric, bytea and reg types, whose names reach the cast, replace this.
+/// FIXME(pg-catalog): These are SQLite type names that the translator writes for PostgreSQL types `named_cast_type` cannot tell apart: an INTEGER column is a reg type or an array of oids, a CAST to INTEGER is a cast to one of those or to a serial type, a CAST to REAL is a cast to money, and BLOB is bytea. The engine casts them as it did before. Registered bytea and reg types, whose names reach the cast, replace this.
 /// Whether the lowercase `name`, written at `place`, is a SQLite type name
 /// that stands for a PostgreSQL type whose casts the engine decides.
 fn is_lowered_type_name(name: &str, place: NamePlace) -> bool {

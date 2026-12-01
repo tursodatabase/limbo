@@ -1081,14 +1081,6 @@ fn pg_bytes_to_value(
     }
 
     match *pg_type {
-        Type::NUMERIC => {
-            let f: f64 = text.parse().map_err(|e| {
-                PgWireError::UserError(Box::new(error_info(&format!(
-                    "invalid float parameter: {e}"
-                ))))
-            })?;
-            Ok(Value::from_f64(f))
-        }
         // FIXME(pg-catalog): PostgreSQL resolves an unknown-type parameter from its context, as an operand of an operator or a function or as a target column. A typed expression tree replaces this guess.
         // UNKNOWN: try to infer type from text content (numeric-looking values
         // should be bound as numbers so comparisons with COUNT/SUM etc. work)
@@ -2469,8 +2461,10 @@ mod tests {
         let val = pg_bytes_to_value(b"-0.5", &Type::FLOAT4, None).unwrap();
         assert_eq!(val, Value::from_f64(-0.5));
 
-        let val = pg_bytes_to_value(b"1.23", &Type::NUMERIC, None).unwrap();
-        assert_eq!(val, Value::from_f64(1.23));
+        let Value::Blob(stored) = pg_bytes_to_value(b"1.23", &Type::NUMERIC, None).unwrap() else {
+            panic!("a numeric parameter is a stored numeric");
+        };
+        assert_eq!(turso_core::stored_numeric_text(&stored).unwrap(), "1.23");
 
         for pg_type in [Type::FLOAT4, Type::FLOAT8] {
             assert_eq!(

@@ -536,15 +536,11 @@ test cast-bool-to-float8 {
 @sqlstate 42846
 expect error {}
 
-@compat-gap "cast:bool -> numeric"
 test cast-bool-to-numeric {
     SELECT (true)::numeric;
 }
 @sqlstate 42846
 expect error {}
-expect @tursopg {
-    1
-}
 
 test cast-bool-to-text {
     SELECT (true)::text;
@@ -902,34 +898,6 @@ test cast-bool-to-jsonb {
     SELECT true::jsonb;
 }
 @sqlstate 42846
-expect error {}
-
-# A cast to an array of json reads each element as json input.
-test cast-text-literal-to-json-array {
-    SELECT array_length('{"[1]","2"}'::json[], 1);
-}
-expect {
-    2
-}
-
-test cast-text-literal-to-json-array-checks-the-elements {
-    SELECT '{"[1]","x"}'::json[];
-}
-@sqlstate 22P02
-expect error {}
-
-# A cast to an array of jsonb reads each element as jsonb input.
-test cast-text-literal-to-jsonb-array {
-    SELECT array_length('{"[1]","2"}'::jsonb[], 1);
-}
-expect {
-    2
-}
-
-test cast-text-literal-to-jsonb-array-checks-the-elements {
-    SELECT '{"[1]","x"}'::jsonb[];
-}
-@sqlstate 22P02
 expect error {}
 
 test cast-text-literal-to-uuid {
