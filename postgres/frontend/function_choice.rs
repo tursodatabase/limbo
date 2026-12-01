@@ -7,41 +7,202 @@ use crate::error::sqlstate_error;
 use crate::pg_type::{numeric_function_name, NUMERIC_AVG, NUMERIC_SUM};
 use turso_core::ast;
 use turso_core::dialect::{ChosenFunction, EngineType, FunctionChoice, OperandType};
-use turso_core::Result;
-use turso_pg_parser::sqlstate::SQLSTATE_UNDEFINED_FUNCTION;
+use turso_core::{Register, Result, Value};
+use turso_pg_parser::sqlstate::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_UNDEFINED_FUNCTION};
+
+/// What a call of a function does when an argument is a numeric.
+#[derive(Clone, Copy)]
+enum NumericRow {
+    /// The function gives a value back unchanged or compares values, so it runs
+    /// on the stored form as it is.
+    PassThrough,
+    /// The function takes text, and the numeric is written with its OUTPUT.
+    CastToText,
+    /// The function of the engine runs on a float8, and the numeric is cast to it.
+    CastToFloat8,
+    /// A function of the frontend runs on the digits of the numeric.
+    OnDigits,
+    /// `sum` and `avg` run as aggregates of the frontend, but not as window functions.
+    Aggregate,
+}
+
+/// FIXME(pg-catalog): This is the list of rows of pg_proc that take a numeric and that tursopg runs. A call with a numeric argument and no row here is refused, as a call with no row in pg_proc is. A lookup of the argument types in pg_proc replaces the list.
+const NUMERIC_ROWS: [(&str, NumericRow); 52] = [
+    ("coalesce", NumericRow::PassThrough),
+    ("ifnull", NumericRow::PassThrough),
+    ("nullif", NumericRow::PassThrough),
+    ("iif", NumericRow::PassThrough),
+    ("min", NumericRow::PassThrough),
+    ("max", NumericRow::PassThrough),
+    ("greatest", NumericRow::PassThrough),
+    ("least", NumericRow::PassThrough),
+    ("count", NumericRow::PassThrough),
+    ("pg_cast", NumericRow::PassThrough),
+    ("typeof", NumericRow::PassThrough),
+    ("unlikely", NumericRow::PassThrough),
+    ("to_json", NumericRow::PassThrough),
+    ("to_jsonb", NumericRow::PassThrough),
+    ("jsonb_field", NumericRow::PassThrough),
+    ("jsonb_field_text", NumericRow::PassThrough),
+    ("lag", NumericRow::PassThrough),
+    ("lead", NumericRow::PassThrough),
+    ("first_value", NumericRow::PassThrough),
+    ("last_value", NumericRow::PassThrough),
+    ("nth_value", NumericRow::PassThrough),
+    ("concat", NumericRow::CastToText),
+    ("concat_ws", NumericRow::CastToText),
+    ("format", NumericRow::CastToText),
+    ("quote_literal", NumericRow::CastToText),
+    ("abs", NumericRow::OnDigits),
+    ("sign", NumericRow::OnDigits),
+    ("ceil", NumericRow::OnDigits),
+    ("ceiling", NumericRow::OnDigits),
+    ("floor", NumericRow::OnDigits),
+    ("trunc", NumericRow::OnDigits),
+    ("round", NumericRow::OnDigits),
+    ("mod", NumericRow::OnDigits),
+    ("sum", NumericRow::Aggregate),
+    ("avg", NumericRow::Aggregate),
+    ("sqrt", NumericRow::CastToFloat8),
+    ("cbrt", NumericRow::CastToFloat8),
+    ("power", NumericRow::CastToFloat8),
+    ("pow", NumericRow::CastToFloat8),
+    ("exp", NumericRow::CastToFloat8),
+    ("ln", NumericRow::CastToFloat8),
+    ("log", NumericRow::CastToFloat8),
+    ("log10", NumericRow::CastToFloat8),
+    ("div", NumericRow::CastToFloat8),
+    ("sin", NumericRow::CastToFloat8),
+    ("cos", NumericRow::CastToFloat8),
+    ("tan", NumericRow::CastToFloat8),
+    ("asin", NumericRow::CastToFloat8),
+    ("acos", NumericRow::CastToFloat8),
+    ("atan", NumericRow::CastToFloat8),
+    ("to_char", NumericRow::CastToFloat8),
+    ("pg_timestamp_plus_interval", NumericRow::CastToFloat8),
+];
+
+fn numeric_row(name: &str) -> Option<NumericRow> {
+    NUMERIC_ROWS
+        .iter()
+        .find(|(row, _)| *row == name)
+        .map(|(_, kind)| *kind)
+}
+
+/// Fails when a function that has no row for a numeric is given a stored one.
+/// A call that `choose_function` leaves to the engine, because the type of an
+/// argument is not known where the call is written, gets here with the stored
+/// blob, which a function that is not a pass-through would read as bytes.
+pub(crate) fn reject_stored_numeric(name: &str, args: &[Register]) -> Result<()> {
+    let is_stored_numeric = |arg: &Register| {
+        matches!(arg.get_value(), Value::Blob(blob)
+            if turso_core::stored_numeric_text(blob.as_slice()).is_ok())
+    };
+    if !args.iter().any(is_stored_numeric)
+        || matches!(
+            numeric_row(&name.to_ascii_lowercase()),
+            Some(NumericRow::PassThrough)
+        )
+    {
+        return Ok(());
+    }
+    Err(refused_numeric(name))
+}
+
+fn refused_numeric(name: &str) -> turso_core::LimboError {
+    sqlstate_error(
+        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        format!("function {name}(numeric) is not supported"),
+        None,
+    )
+}
 
 pub(crate) fn choose_function(
     name: &str,
+    windowed: bool,
     args: &dyn Fn() -> Vec<OperandType>,
 ) -> Result<FunctionChoice> {
     let name = name.to_ascii_lowercase();
+    if name == NUMERIC_SUM || name == NUMERIC_AVG {
+        return Ok(cast_result("numeric"));
+    }
+    let args = args();
+    if args.iter().any(is_numeric) {
+        return choose_numeric_call(&name, windowed, args);
+    }
     Ok(match name.as_str() {
-        // `any` arguments are written with the output function of their type.
-        "concat" | "concat_ws" | "format" => cast_numbers_to_text(args(), &name),
-        "current_setting" => return refuse_numbers(&name, args()),
-        "sum" | "avg" => {
-            let args = args();
-            match choose_numeric_aggregate(&name, &args) {
-                FunctionChoice::LeftToTheEngine => {
-                    aggregate_of_floats(args, (name == "avg").then_some("float8"))
-                }
-                chosen => chosen,
-            }
-        }
-        _ if numeric_function_name(&name).is_some() => choose_numeric_function(&name, args()),
-        _ if FLOAT_MATH.contains(&name.as_str()) => cast_numeric_to_float8(args()),
+        "concat" | "concat_ws" | "format" => cast_numbers_to_text(args, &name),
+        "sum" => aggregate_of_floats(args, None),
+        "avg" if windowed => aggregate_of_floats(args, Some("float8")),
+        "avg" => match choose_numeric_aggregate(&name, &args) {
+            FunctionChoice::LeftToTheEngine => aggregate_of_floats(args, Some("float8")),
+            chosen => chosen,
+        },
         // The translator writes `greatest` and `least` as the `max` and `min` of several
         // arguments.
-        "min" | "max" => {
-            let args = args();
-            if args.len() > 1 {
-                common_float_type(args)
-            } else {
-                aggregate_of_floats(args, None)
-            }
-        }
-        "coalesce" | "ifnull" | "greatest" | "least" => common_float_type(args()),
+        "min" | "max" if args.len() > 1 => common_float_type(args),
+        "min" | "max" => aggregate_of_floats(args, None),
+        "coalesce" | "ifnull" | "greatest" | "least" => common_float_type(args),
         _ => FunctionChoice::LeftToTheEngine,
+    })
+}
+
+/// Whether the engine has a function `name` that takes `arg_count` arguments,
+/// among its built-in functions and the aggregates of the percentile
+/// extension.
+fn engine_has_function(name: &str, arg_count: usize) -> bool {
+    const PERCENTILE_EXTENSION: [&str; 5] = [
+        "median",
+        "percentile",
+        "percentile_cont",
+        "percentile_disc",
+        "stddev",
+    ];
+    turso_core::Func::resolve_function(name, arg_count)
+        .ok()
+        .flatten()
+        .is_some()
+        || PERCENTILE_EXTENSION.contains(&name)
+}
+
+fn is_numeric(arg: &OperandType) -> bool {
+    matches!(registered_number(arg), Some("numeric"))
+}
+
+/// The choice of a call that has a numeric argument: the row of the function
+/// in `NUMERIC_ROWS`, or a refusal when it has none.
+fn choose_numeric_call(
+    name: &str,
+    windowed: bool,
+    args: Vec<OperandType>,
+) -> Result<FunctionChoice> {
+    if name == "current_setting" {
+        return Err(refuse_numbers(name, &args));
+    }
+    let Some(row) = numeric_row(name) else {
+        return if engine_has_function(name, args.len()) {
+            Err(refused_numeric(name))
+        } else {
+            Ok(FunctionChoice::LeftToTheEngine)
+        };
+    };
+    Ok(match row {
+        NumericRow::PassThrough => match name {
+            "min" | "max" if args.len() == 1 => FunctionChoice::LeftToTheEngine,
+            "coalesce" | "ifnull" | "greatest" | "least" | "min" | "max" => common_float_type(args),
+            _ => FunctionChoice::LeftToTheEngine,
+        },
+        NumericRow::CastToText => cast_numbers_to_text(args, name),
+        NumericRow::CastToFloat8 => cast_numeric_to_float8(args),
+        NumericRow::OnDigits => match choose_numeric_function(name, &args) {
+            FunctionChoice::LeftToTheEngine => return Err(refused_numeric(name)),
+            chosen => chosen,
+        },
+        NumericRow::Aggregate => match choose_numeric_aggregate(name, &args) {
+            FunctionChoice::LeftToTheEngine => return Err(refused_numeric(name)),
+            _ if windowed => return Err(refused_numeric(name)),
+            chosen => chosen,
+        },
     })
 }
 
@@ -77,28 +238,6 @@ pub(crate) fn registered_number(arg: &OperandType) -> Option<&'static str> {
     }
 }
 
-/// FIXME(pg-catalog): PostgreSQL has a function for numeric in each of these, which returns a numeric, and runs it on the numeric. Here the function of the engine runs on a float8, so the result is a float8 and may lose digits. A numeric function for each row of pg_proc replaces this.
-/// The functions of numbers that run on a float8 when an argument is a numeric.
-const FLOAT_MATH: [&str; 17] = [
-    "sqrt",
-    "cbrt",
-    "power",
-    "pow",
-    "exp",
-    "ln",
-    "log",
-    "log10",
-    "div",
-    "sin",
-    "cos",
-    "tan",
-    "asin",
-    "acos",
-    "atan",
-    "to_char",
-    "pg_timestamp_plus_interval",
-];
-
 fn type_named(name: &str) -> ast::Type {
     ast::Type {
         name: name.to_string(),
@@ -125,11 +264,8 @@ fn cast_numeric_to_float8(args: Vec<OperandType>) -> FunctionChoice {
 
 /// `abs`, `sign`, `ceil`, `floor`, `trunc`, `round` and `mod` of a numeric
 /// give a numeric, computed on its digits.
-fn choose_numeric_function(name: &str, args: Vec<OperandType>) -> FunctionChoice {
-    if !args
-        .first()
-        .is_some_and(|arg| matches!(registered_number(arg), Some("numeric")))
-    {
+fn choose_numeric_function(name: &str, args: &[OperandType]) -> FunctionChoice {
+    if !args.first().is_some_and(is_numeric) {
         return FunctionChoice::LeftToTheEngine;
     }
     let Some(function) = numeric_function_name(name) else {
@@ -217,10 +353,17 @@ fn aggregate_of_floats(args: Vec<OperandType>, result: Option<&str>) -> Function
 /// `coalesce`, `ifnull`, `greatest` and `least` give the common type of their
 /// arguments, which the call is cast to.
 fn common_float_type(args: Vec<OperandType>) -> FunctionChoice {
-    match crate::operators::common_float_type(&args) {
-        Some(float) => cast_result(float),
-        None => FunctionChoice::LeftToTheEngine,
-    }
+    let Some(float) = crate::operators::common_float_type(&args) else {
+        return FunctionChoice::LeftToTheEngine;
+    };
+    let numeric_to_float = |arg: &OperandType| {
+        matches!(registered_number(arg), Some("numeric")).then(|| type_named(float))
+    };
+    FunctionChoice::Chosen(ChosenFunction {
+        function: None,
+        cast_args: args.iter().map(numeric_to_float).collect(),
+        cast_result: Some(type_named(float)),
+    })
 }
 
 fn cast_result(float: &str) -> FunctionChoice {
@@ -231,17 +374,16 @@ fn cast_result(float: &str) -> FunctionChoice {
     })
 }
 
-/// Fails as PostgreSQL does when the first argument is a number and the
-/// function takes text.
-fn refuse_numbers(name: &str, args: Vec<OperandType>) -> Result<FunctionChoice> {
-    let Some(first) = args.first().and_then(registered_number) else {
-        return Ok(FunctionChoice::LeftToTheEngine);
-    };
-    let mut types = vec![first];
-    types.extend(args[1..].iter().map(|_| "boolean"));
-    Err(sqlstate_error(
+/// The error of a function that takes text when an argument is a number.
+fn refuse_numbers(name: &str, args: &[OperandType]) -> turso_core::LimboError {
+    let mut types: Vec<&str> = args
+        .iter()
+        .map(|arg| registered_number(arg).unwrap_or("boolean"))
+        .collect();
+    types.truncate(args.len());
+    sqlstate_error(
         SQLSTATE_UNDEFINED_FUNCTION,
         format!("function {name}({}) does not exist", types.join(", ")),
         None,
-    ))
+    )
 }

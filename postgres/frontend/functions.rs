@@ -606,6 +606,7 @@ impl<O: ScalarReturn + 'static> ScalarCall for PgScalarFunction<O> {
     type Output = O;
 
     fn step(&mut self, context: &ScalarFuncContext<'_>, args: &[Register]) -> IOResultOr<O> {
+        crate::function_choice::reject_stored_numeric(self.name, args)?;
         Ok(IOResult::Done((self.step)(context, args)?))
     }
 }
@@ -2147,6 +2148,10 @@ fn write_json_element(
                 Ok(number) => json.push_str(&number),
                 Err(_) => write_json_string(text.as_str(), json),
             }
+        }
+        (JsonElement::Number, Value::Blob(stored)) => {
+            let text = turso_core::stored_numeric_text(stored)?;
+            return write_json_element(connection, &Value::build_text(text), kind, json);
         }
         (JsonElement::Float4, Value::Numeric(Numeric::Float(number))) => {
             let text = float4_text(f64::from(*number) as f32);

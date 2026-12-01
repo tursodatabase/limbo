@@ -879,12 +879,15 @@ pub trait Dialect: Send + Sync + 'static {
     }
 
     /// Chooses how the call of function `name` runs, from the types of its
-    /// arguments. `args` gives the types, and is only called by a dialect that
-    /// needs them. An error refuses the call. A function that the dialect does
-    /// not choose runs as the engine runs it, whatever the arguments are.
+    /// arguments, and then of the sort terms of its WITHIN GROUP. `windowed`
+    /// is true for a call with an OVER clause. `args` gives the types, and is
+    /// only called by a dialect that needs them. An error refuses the call. A
+    /// function that the dialect does not choose runs as the engine runs it,
+    /// whatever the arguments are.
     fn choose_function(
         &self,
         _name: &str,
+        _windowed: bool,
         _args: &dyn Fn() -> Vec<OperandType>,
     ) -> Result<FunctionChoice> {
         Ok(FunctionChoice::LeftToTheEngine)

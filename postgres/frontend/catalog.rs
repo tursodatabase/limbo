@@ -302,6 +302,7 @@ impl Dialect for PostgresDialect {
         if matches!(func, ScalarFunc::ConcatWs) {
             return Ok(concat_ws_joining_empty_arguments(args));
         }
+        crate::function_choice::reject_stored_numeric(&func.to_string(), args)?;
         call_builtin_scalar(context, func, args)
     }
 
@@ -329,9 +330,10 @@ impl Dialect for PostgresDialect {
     fn choose_function(
         &self,
         name: &str,
+        windowed: bool,
         args: &dyn Fn() -> Vec<turso_core::dialect::OperandType>,
     ) -> Result<turso_core::dialect::FunctionChoice> {
-        crate::function_choice::choose_function(name, args)
+        crate::function_choice::choose_function(name, windowed, args)
     }
 
     fn choose_list_operator(

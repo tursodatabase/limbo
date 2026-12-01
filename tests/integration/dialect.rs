@@ -825,6 +825,7 @@ impl Dialect for NoMinusForTextDialect {
     fn choose_function(
         &self,
         name: &str,
+        _windowed: bool,
         args: &dyn Fn() -> Vec<OperandType>,
     ) -> Result<FunctionChoice> {
         let args = args();
