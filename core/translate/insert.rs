@@ -367,12 +367,15 @@ pub fn translate_insert(
         inserting_multiple_rows,
     } = bind_insert(
         program,
+        connection,
         resolver,
+        cte_scope.as_ref(),
         &table,
         &columns,
         &mut body,
         on_conflict.unwrap_or(ResolveType::Abort),
         namespace,
+        tbl_name.alias.as_ref(),
     )?;
 
     let is_mvcc = connection.mv_store_for_db(database_id).is_some();
@@ -2320,15 +2323,19 @@ pub(crate) fn column_default_expr(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 #[turso_macros::trace_stack]
 fn bind_insert(
     program: &mut ProgramBuilder,
+    connection: &Arc<crate::Connection>,
     resolver: &Resolver,
+    ctes: Option<&CteScope>,
     table: &Table,
     columns: &[ast::Name],
     body: &mut InsertBody,
     on_conflict: ResolveType,
     namespace: NamespaceRef,
+    alias: Option<&ast::Name>,
 ) -> Result<BoundInsertResult> {
     let mut values: Vec<Box<Expr>> = vec![];
     let mut upsert: Option<Box<Upsert>> = None;
@@ -2413,9 +2420,16 @@ fn bind_insert(
         let next = upsert_opt.next.take();
         upsert_actions.push((
             // resolve the constrained target for UPSERT in the chain
-            resolver.with_schema(namespace.database_id, |s| {
-                resolve_upsert_target(s, namespace.id, table, &upsert_opt)
-            })?,
+            resolve_upsert_target(
+                program,
+                connection,
+                resolver,
+                ctes,
+                namespace,
+                table,
+                alias,
+                &upsert_opt,
+            )?,
             program.allocate_label(),
             upsert_opt,
         ));
@@ -3581,12 +3595,15 @@ fn translate_virtual_table_insert(
         ..
     } = bind_insert(
         program,
+        connection,
         resolver,
+        ctes,
         &table,
         &columns,
         &mut body,
         on_conflict.unwrap_or(ResolveType::Abort),
         namespace,
+        None,
     )?;
     let (table_references, result_columns, mut returning_subqueries) = plan_insert_returning(
         program,
