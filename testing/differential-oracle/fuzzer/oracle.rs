@@ -268,6 +268,28 @@ fn format_nondet_limit_warning(
     )
 }
 
+/// The warning for a mismatch where the rows differ only in TEXT that SQLite
+/// returned as invalid UTF-8. `table` names the table whose snapshot differs,
+/// if any.
+///
+/// Turso TEXT is always valid UTF-8, so bytes that are not valid UTF-8 (from
+/// `char()` with a surrogate, `CAST(blob AS TEXT)` or `blob || text`) become
+/// U+FFFD. SQLite keeps the bytes. This difference is expected, so the oracle
+/// reports it as a warning, not a failure. Any other difference in the same
+/// rows is still a failure.
+fn format_invalid_utf8_warning(
+    stmt: &GeneratedStatement,
+    kind: &str,
+    table: Option<&str>,
+) -> String {
+    let table = table.map(|t| format!(" table={t}")).unwrap_or_default();
+    format!(
+        "SQLITE_INVALID_UTF8_WARNING kind={kind}{table} sql_hash={:016x}\n  SQL(prefix): {}",
+        sql_hash(&stmt.sql),
+        short_sql(&stmt.sql, 240),
+    )
+}
+
 impl DifferentialOracle {
     /// Execute a query on Turso and return the result.
     pub fn execute_turso(conn: &Arc<turso_core::Connection>, sql: &str) -> QueryResult {
@@ -305,8 +327,19 @@ impl DifferentialOracle {
 
     /// Execute a query on SQLite and return the result.
     pub fn execute_sqlite(conn: &rusqlite::Connection, sql: &str) -> QueryResult {
+        Self::execute_sqlite_reporting_invalid_utf8(conn, sql).0
+    }
+
+    /// Like `execute_sqlite`, but also returns whether a TEXT value in the
+    /// result is not valid UTF-8. The result holds such a value with U+FFFD in
+    /// place of the bad bytes. See `format_invalid_utf8_warning`.
+    pub fn execute_sqlite_reporting_invalid_utf8(
+        conn: &rusqlite::Connection,
+        sql: &str,
+    ) -> (QueryResult, bool) {
+        let mut invalid_utf8 = false;
         // First try as a query that returns rows
-        let execute = || {
+        let mut execute = || {
             let mut stmt = conn.prepare(sql)?;
             let column_count = stmt.column_count();
             let res =
@@ -320,7 +353,8 @@ impl DifferentialOracle {
                     while let Some(row) = query_rows.next()? {
                         let mut values = Vec::new();
                         for i in 0..column_count {
-                            let value = Self::convert_sqlite_value(row.get_ref(i).ok());
+                            let value =
+                                Self::convert_sqlite_value(row.get_ref(i).ok(), &mut invalid_utf8);
                             values.push(value);
                         }
                         rows.push(Row(values));
@@ -333,10 +367,11 @@ impl DifferentialOracle {
             Ok(res)
         };
         let result: Result<QueryResult, rusqlite::Error> = execute();
-        match result {
+        let result = match result {
             Ok(res) => res,
             Err(e) => QueryResult::Error(e.to_string()),
-        }
+        };
+        (result, invalid_utf8)
     }
 
     fn convert_turso_value(value: Value) -> QueryValue {
@@ -349,13 +384,18 @@ impl DifferentialOracle {
         }
     }
 
-    fn convert_sqlite_value(value: Option<rusqlite::types::ValueRef<'_>>) -> QueryValue {
+    /// Sets `invalid_utf8` when `value` is TEXT that is not valid UTF-8.
+    fn convert_sqlite_value(
+        value: Option<rusqlite::types::ValueRef<'_>>,
+        invalid_utf8: &mut bool,
+    ) -> QueryValue {
         match value {
             None => QueryValue::Null,
             Some(rusqlite::types::ValueRef::Null) => QueryValue::Null,
             Some(rusqlite::types::ValueRef::Integer(i)) => QueryValue::Integer(i),
             Some(rusqlite::types::ValueRef::Real(f)) => QueryValue::Real(f),
             Some(rusqlite::types::ValueRef::Text(s)) => {
+                *invalid_utf8 |= std::str::from_utf8(s).is_err();
                 QueryValue::Text(String::from_utf8_lossy(s).to_string())
             }
             Some(rusqlite::types::ValueRef::Blob(b)) => QueryValue::Blob(b.to_vec()),
@@ -375,14 +415,27 @@ impl DifferentialOracle {
         schema: &Schema,
         stmt: &GeneratedStatement,
     ) -> OracleResult {
+        let mut warning = None;
         for table in &schema.tables {
             let snapshot_sql = Self::snapshot_query(table);
             let turso_rows = Self::execute_turso(turso_conn, &snapshot_sql);
-            let sqlite_rows = Self::execute_sqlite(sqlite_conn, &snapshot_sql);
+            let (sqlite_rows, sqlite_invalid_utf8) =
+                Self::execute_sqlite_reporting_invalid_utf8(sqlite_conn, &snapshot_sql);
             match (turso_rows, sqlite_rows) {
                 (QueryResult::Rows(turso_rows), QueryResult::Rows(sqlite_rows)) => {
                     let diff = diff_result_sets(&turso_rows, &sqlite_rows);
-                    if !diff.is_empty() {
+                    let differs_only_in_invalid_utf8 = !diff.is_empty()
+                        && sqlite_invalid_utf8
+                        && merge_replacement_runs(&QueryResult::Rows(turso_rows.clone()))
+                            == merge_replacement_runs(&QueryResult::Rows(sqlite_rows.clone()));
+                    if differs_only_in_invalid_utf8 {
+                        // The other tables must still be compared.
+                        warning = Some(format_invalid_utf8_warning(
+                            stmt,
+                            "snapshot_mismatch",
+                            Some(&table.qualified_name()),
+                        ));
+                    } else if !diff.is_empty() {
                         return OracleResult::Fail(format!(
                             "Post-DML table snapshot mismatch for {}:\n  SQL: {stmt}\n{}",
                             table.qualified_name(),
@@ -426,7 +479,7 @@ impl DifferentialOracle {
             }
         }
 
-        OracleResult::Pass
+        warning.map_or(OracleResult::Pass, OracleResult::Warning)
     }
 }
 
@@ -518,6 +571,32 @@ pub fn check_differential(
     stmt: &GeneratedStatement,
     reexecution_check: bool,
 ) -> OracleResult {
+    let mut invalid_utf8_warning = None;
+    let result = check_differential_inner(
+        turso_conn,
+        sqlite_conn,
+        schema,
+        stmt,
+        reexecution_check,
+        &mut invalid_utf8_warning,
+    );
+    match invalid_utf8_warning {
+        Some(warning) if result.is_pass() => OracleResult::Warning(warning),
+        _ => result,
+    }
+}
+
+/// The checks of `check_differential`. Sets `invalid_utf8_warning` when the
+/// result rows differ only in text that SQLite returned as invalid UTF-8. The
+/// other checks still run.
+fn check_differential_inner(
+    turso_conn: &Arc<turso_core::Connection>,
+    sqlite_conn: &rusqlite::Connection,
+    schema: &Schema,
+    stmt: &GeneratedStatement,
+    reexecution_check: bool,
+    invalid_utf8_warning: &mut Option<String>,
+) -> OracleResult {
     // Generated SQL can contain an error in a branch that never runs. SQLite
     // may remove that branch before checking it, while Turso may reject it.
     // If the accepted statement writes data, running it in only one database
@@ -546,7 +625,8 @@ pub fn check_differential(
 
     let transaction_was_open = !turso_conn.get_auto_commit();
     let turso_result = DifferentialOracle::execute_turso(turso_conn, &stmt.sql);
-    let sqlite_result = DifferentialOracle::execute_sqlite(sqlite_conn, &stmt.sql);
+    let (sqlite_result, sqlite_invalid_utf8) =
+        DifferentialOracle::execute_sqlite_reporting_invalid_utf8(sqlite_conn, &stmt.sql);
 
     let chosen = match (&turso_result, &sqlite_result) {
         (QueryResult::Rows(_), QueryResult::Rows(_)) => {
@@ -554,8 +634,21 @@ pub fn check_differential(
         }
         _ => Vec::new(),
     };
-    let direct_result =
+    let mut direct_result =
         DifferentialOracle.check_with_chosen_values(stmt, &turso_result, &sqlite_result, &chosen);
+    if direct_result.is_fail() && sqlite_invalid_utf8 {
+        let merged_result = DifferentialOracle.check_with_chosen_values(
+            stmt,
+            &merge_replacement_runs(&turso_result),
+            &merge_replacement_runs(&sqlite_result),
+            &chosen,
+        );
+        if merged_result.is_pass() {
+            *invalid_utf8_warning =
+                Some(format_invalid_utf8_warning(stmt, "row_set_mismatch", None));
+            direct_result = merged_result;
+        }
+    }
     if !direct_result.is_pass() {
         return direct_result;
     }
@@ -620,6 +713,45 @@ pub fn check_differential(
     }
 
     DifferentialOracle::verify_table_snapshots(turso_conn, sqlite_conn, schema, stmt)
+}
+
+/// `result` with each run of U+FFFD in its TEXT values replaced by one U+FFFD.
+///
+/// SQLite TEXT that is not valid UTF-8 is read with one U+FFFD for each bad
+/// byte sequence, so `char(55296)` gives three. Turso gives one U+FFFD for the
+/// same SQL. When both sides are merged like this, values that differ only in
+/// such bytes compare equal, and every other difference stays. See
+/// `format_invalid_utf8_warning`.
+fn merge_replacement_runs(result: &QueryResult) -> QueryResult {
+    let QueryResult::Rows(rows) = result else {
+        return result.clone();
+    };
+    let merged_rows = rows
+        .rows()
+        .iter()
+        .map(|row| {
+            Row(row
+                .0
+                .iter()
+                .map(|value| match value {
+                    QueryValue::Text(text) => {
+                        let mut merged = String::with_capacity(text.len());
+                        for c in text.chars() {
+                            if !(c == '\u{FFFD}' && merged.ends_with('\u{FFFD}')) {
+                                merged.push(c);
+                            }
+                        }
+                        QueryValue::Text(merged)
+                    }
+                    other => other.clone(),
+                })
+                .collect())
+        })
+        .collect();
+    QueryResult::Rows(
+        ResultSet::new(rows.column_count(), merged_rows)
+            .expect("merging text does not change the number of columns"),
+    )
 }
 
 /// Whether the last statement on `turso_conn` ended the transaction that was
@@ -1675,6 +1807,87 @@ mod tests {
             has_unordered_limit: false,
             unordered_limit_reason: None,
             check_unnesting_invariant: false,
+        }
+    }
+
+    /// SQLite returns the bytes of a surrogate code point. Turso returns
+    /// U+FFFD. The oracle reports this as a warning
+    /// (see `format_invalid_utf8_warning`), both for a result row and for a
+    /// table snapshot after a write.
+    #[test]
+    fn sqlite_invalid_utf8_text_is_a_warning() {
+        let (turso_conn, sqlite_conn) = engine_pair("oracle-invalid-utf8.db");
+        let create = "CREATE TABLE t (id INTEGER PRIMARY KEY, x TEXT)";
+        assert!(!DifferentialOracle::execute_turso(&turso_conn, create).is_error());
+        assert!(!DifferentialOracle::execute_sqlite(&sqlite_conn, create).is_error());
+
+        let empty_schema = SchemaBuilder::new().build();
+        let result = check_differential(
+            &turso_conn,
+            &sqlite_conn,
+            &empty_schema,
+            &select_stmt("SELECT char(55296)"),
+            false,
+        );
+        match result {
+            OracleResult::Warning(msg) => {
+                assert!(msg.contains("SQLITE_INVALID_UTF8_WARNING kind=row_set_mismatch"))
+            }
+            other => panic!("expected warning, got {other:?}"),
+        }
+
+        let schema = SchemaIntrospector::from_turso_with_attached(&turso_conn).unwrap();
+        let insert = GeneratedStatement {
+            mutates_data: true,
+            ..select_stmt("INSERT INTO t VALUES (1, char(55296))")
+        };
+        let result = check_differential(&turso_conn, &sqlite_conn, &schema, &insert, false);
+        match result {
+            OracleResult::Warning(msg) => assert!(
+                msg.contains("SQLITE_INVALID_UTF8_WARNING kind=snapshot_mismatch table=t"),
+                "{msg}"
+            ),
+            other => panic!("expected warning, got {other:?}"),
+        }
+    }
+
+    /// The warning covers only the bad text. `random()` and a row that only
+    /// Turso has stand in for a Turso bug next to such text: each is still a
+    /// failure, also when the bad text is in RETURNING.
+    #[test]
+    fn invalid_utf8_text_does_not_hide_other_mismatches() {
+        let (turso_conn, sqlite_conn) = engine_pair("oracle-invalid-utf8-other.db");
+        for sql in [
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, x TEXT, n INT)",
+            "CREATE TABLE u (id INTEGER PRIMARY KEY, n INT)",
+            "INSERT INTO t VALUES (1, char(55296), 0)",
+        ] {
+            assert!(!DifferentialOracle::execute_turso(&turso_conn, sql).is_error());
+            assert!(!DifferentialOracle::execute_sqlite(&sqlite_conn, sql).is_error());
+        }
+        let only_turso = "INSERT INTO t VALUES (2, 'a', 5)";
+        assert!(!DifferentialOracle::execute_turso(&turso_conn, only_turso).is_error());
+        let schema = SchemaIntrospector::from_turso_with_attached(&turso_conn).unwrap();
+
+        for sql in ["SELECT char(55296), random()", "SELECT * FROM t"] {
+            let result =
+                check_differential(&turso_conn, &sqlite_conn, &schema, &select_stmt(sql), false);
+            assert!(result.is_fail(), "{sql}: {result:?}");
+        }
+
+        let delete = "DELETE FROM t WHERE id = 2";
+        assert!(!DifferentialOracle::execute_turso(&turso_conn, delete).is_error());
+        let returning = GeneratedStatement {
+            mutates_data: true,
+            ..select_stmt("INSERT INTO u VALUES (1, random()) RETURNING char(55296)")
+        };
+        let result = check_differential(&turso_conn, &sqlite_conn, &schema, &returning, false);
+        match result {
+            OracleResult::Fail(msg) => assert!(
+                msg.contains("Post-DML table snapshot mismatch for u"),
+                "{msg}"
+            ),
+            other => panic!("expected failure, got {other:?}"),
         }
     }
 
