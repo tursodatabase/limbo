@@ -5712,19 +5712,10 @@ pub fn op_auto_commit(
     };
 
     if mv_store.is_none() {
-        pager.clear_savepoints()?;
-        // Non-main pagers (temp + attached) accumulate savepoints from the
-        // mirror path; they're not cleared by the main pager's commit/
-        // rollback. Without this, a stale savepoint with the same name from
-        // a previous transaction can be matched by a future ROLLBACK TO and
-        // undo unrelated pages. See fuzz regression in
-        // `named_savepoint_differential_fuzz`.
-        conn.with_all_attached_pagers_with_index(|pagers| -> Result<()> {
-            for (_, attached_pager) in pagers {
-                attached_pager.clear_savepoints()?;
-            }
-            Ok(())
-        })?;
+        // A stale savepoint with the same name from a previous transaction
+        // can be matched by a future ROLLBACK TO and undo unrelated pages.
+        // See fuzz regression in `named_savepoint_differential_fuzz`.
+        conn.clear_pager_savepoints(pager)?;
     }
 
     // Clear deferred FK counters only after FINAL success of COMMIT/ROLLBACK.
