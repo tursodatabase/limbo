@@ -1921,6 +1921,12 @@ fn generate_upsert_update<C: Capabilities>(
             .columns
             .iter()
             .filter(|c| can_copy_column(table, column, table, c))
+            // SQLite 3.50 keeps the earlier rows of a multi-row upsert when
+            // DO UPDATE SET writes a value of the wrong type to a STRICT
+            // column and the statement fails inside a transaction. Turso and
+            // SQLite 3.54 roll the statement back. Write only a column of the
+            // same type.
+            .filter(|c| !table.strict || c.data_type == column.data_type)
             .map(|c| c.name.clone())
             .collect();
         let value = if !copyable.is_empty()
