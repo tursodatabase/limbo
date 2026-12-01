@@ -580,3 +580,23 @@ fn test_mvcc_checkpointed_upsert_changing_ipk() {
     }
     whopper.finalize_properties().expect("finalize properties");
 }
+
+/// Seed 57 in durability mode: a TRUNCATE checkpoint restarted the WAL before
+/// the DB fsync. The DB fsync failed, so the restart was not undone. A power
+/// loss then lost the WAL frames that were not yet durable in the DB file,
+/// and the reopened database was corrupt.
+#[test]
+fn test_durability_seed_survives_failed_checkpoint_fsync_and_power_loss() {
+    let directory = tempfile::tempdir().expect("create a directory for the run");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_turso_whopper"))
+        .args(["--mode", "durability", "--max-steps", "20000"])
+        .env("SEED", "57")
+        .env_remove("RUST_LOG")
+        .current_dir(directory.path())
+        .output()
+        .expect("start turso_whopper");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "seed 57 failed:\n{stdout}{stderr}");
+    assert!(stdout.contains("power losses"), "{stdout}");
+}
