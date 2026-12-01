@@ -965,6 +965,22 @@ impl Statement {
         self.state.statement_times = Some(times);
     }
 
+    /// Moves the parent statement's immediate FK violation counter and error
+    /// into this subprogram so parent and child share one statement counter.
+    pub(crate) fn set_fk_immediate_violations(
+        &mut self,
+        count: isize,
+        violation: Option<LimboError>,
+    ) {
+        self.state.set_fk_immediate_violations(count, violation);
+    }
+
+    /// Moves this subprogram's immediate FK violation counter and error back
+    /// to the parent statement when the subprogram finishes.
+    pub(crate) fn take_fk_immediate_violations(&mut self) -> (isize, Option<LimboError>) {
+        self.state.take_fk_immediate_violations()
+    }
+
     /// Makes a trigger or foreign key action stop at the deadline of the
     /// statement that runs it.
     pub(crate) fn set_query_deadline(&mut self, deadline: Option<crate::MonotonicInstant>) {

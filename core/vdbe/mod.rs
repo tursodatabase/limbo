@@ -2135,6 +2135,24 @@ impl ProgramState {
         self.fk_immediate_violations_during_stmt
             .fetch_add(v, Ordering::AcqRel);
     }
+
+    /// Sets the statement's immediate FK violation counter and first error.
+    pub(crate) fn set_fk_immediate_violations(
+        &mut self,
+        count: isize,
+        violation: Option<LimboError>,
+    ) {
+        *self.fk_immediate_violations_during_stmt.get_mut() = count;
+        self.fk_immediate_violation = violation;
+    }
+
+    /// Takes the statement's immediate FK violation counter and first error,
+    /// resetting them to zero and `None`.
+    pub(crate) fn take_fk_immediate_violations(&mut self) -> (isize, Option<LimboError>) {
+        let count = std::mem::replace(self.fk_immediate_violations_during_stmt.get_mut(), 0);
+        let violation = self.fk_immediate_violation.take();
+        (count, violation)
+    }
 }
 
 /// The counts of a [ProgramState] that are not yet in its metrics (see
