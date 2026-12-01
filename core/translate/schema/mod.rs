@@ -709,8 +709,36 @@ fn validate_check_types_in_expr(
                 validate_check_types_in_expr(arg, columns, resolver)?;
             }
         }
-        // Leaf nodes and other expressions: no nested comparisons to validate
-        _ => {}
+        // The child expressions of these variants are not checked. SQLite accepts
+        // a CHECK with a mismatched comparison inside them, so databases that hold
+        // such a CHECK must still open and vacuum.
+        ast::Expr::Cast { .. }
+        | ast::Expr::Collate(_, _)
+        | ast::Expr::IsNull(_)
+        | ast::Expr::NotNull(_)
+        | ast::Expr::Like { .. }
+        | ast::Expr::InSelect { .. }
+        | ast::Expr::InTable { .. }
+        | ast::Expr::FieldAccess { .. }
+        | ast::Expr::Subscript { .. }
+        | ast::Expr::Array { .. }
+        | ast::Expr::MergedColumn(_) => {}
+        // Leaves, and subqueries, which a CHECK constraint cannot contain
+        ast::Expr::Id(_)
+        | ast::Expr::Name(_)
+        | ast::Expr::Qualified(_, _)
+        | ast::Expr::DoublyQualified(_, _, _)
+        | ast::Expr::Literal(_)
+        | ast::Expr::Variable(_)
+        | ast::Expr::Register { .. }
+        | ast::Expr::Column { .. }
+        | ast::Expr::RowId { .. }
+        | ast::Expr::Default
+        | ast::Expr::FunctionCallStar { .. }
+        | ast::Expr::Raise(_, _)
+        | ast::Expr::Exists(_)
+        | ast::Expr::Subquery(_)
+        | ast::Expr::SubqueryResult { .. } => {}
     }
     Ok(())
 }
