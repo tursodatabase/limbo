@@ -1529,10 +1529,25 @@ fn generate_update_from<C: Capabilities>(
     };
 
     let from_clause = crate::ast::FromClause {
-        table: if use_subquery_source {
-            format!("(SELECT * FROM {})", from_table.qualified_name())
+        source: if use_subquery_source {
+            crate::ast::FromSource::Derived(Box::new(crate::ast::SelectStmt {
+                with_clause: None,
+                distinct: false,
+                columns: vec![],
+                from: Some(crate::ast::FromClause {
+                    source: crate::ast::FromSource::Table(from_table.qualified_name()),
+                    alias: None,
+                }),
+                joins: vec![],
+                where_clause: None,
+                group_by: None,
+                compounds: vec![],
+                order_by: vec![],
+                limit: None,
+                offset: None,
+            }))
         } else {
-            from_table.qualified_name()
+            crate::ast::FromSource::Table(from_table.qualified_name())
         },
         alias: alias.clone(),
     };
