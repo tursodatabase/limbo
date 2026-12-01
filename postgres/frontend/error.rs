@@ -696,6 +696,10 @@ mod tests {
                 SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
             ),
             (
+                LimboError::UndefinedColumn("c".to_string()),
+                SQLSTATE_UNDEFINED_COLUMN,
+            ),
+            (
                 LimboError::ForeignKeyConstraint("fk".to_string()),
                 SQLSTATE_FK_VIOLATION,
             ),
