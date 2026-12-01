@@ -275,12 +275,6 @@ impl SqlGenBackend {
         //     BLOB) STRICT; INSERT OR FAIL INTO t VALUES (1, x'01'), (2, 5);`
         //     leaves row 1 in Turso; SQLite removes it. Fixed on branch
         //     fix-strict-type-check-conflict-order.
-        //   - Turso bug: Turso type-checks a STRICT row before the rowid
-        //     conflict check. `CREATE TABLE t(a INTEGER PRIMARY KEY ON
-        //     CONFLICT IGNORE, b INTEGER) STRICT; INSERT INTO t VALUES (1, 1),
-        //     (1, 'x');` succeeds in SQLite and fails in Turso with "cannot
-        //     store TEXT value in INTEGER column". Fixed on branch
-        //     fix-strict-type-check-conflict-order.
         //   - SQLite 3.50.4 bug, fixed in 3.54.1: inside a transaction,
         //     `INSERT INTO p(id, tag) VALUES (1, 'a'), ('zz', 'c') ON CONFLICT
         //     DO NOTHING` on `p(id INTEGER PRIMARY KEY, tag)` fails with

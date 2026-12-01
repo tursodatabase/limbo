@@ -1882,18 +1882,11 @@ fn generate_insert_select<C: Capabilities>(
 /// True when an INSERT or upsert may copy a value of column `source` of
 /// `source_table` into column `target` of `table`.
 ///
-/// - An INTEGER PRIMARY KEY gets a copy only from itself. Unspecified by SQL:
-///   the rowid that an INSERT picks after the largest rowid,
-///   9223372036854775807, is used; both engines pick a random one. A copied
-///   value can be that largest rowid. The generator does not write that value
-///   as an integer literal.
-/// - A STRICT table gets a copy only from a column of the same type of a
-///   STRICT table. Turso bug: a value of the wrong type makes Turso fail with "cannot
-///   store BLOB value in TEXT column" before it checks the rowid, while
-///   SQLite first checks the rowid and, with OR IGNORE, skips the row:
-///   `CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT) STRICT;
-///   INSERT INTO t VALUES (1, 'x'); INSERT OR IGNORE INTO t VALUES (1, X'00');`
-///   succeeds in SQLite and fails in Turso.
+/// An INTEGER PRIMARY KEY gets a copy only from itself. Unspecified by SQL:
+/// the rowid that an INSERT picks after the largest rowid,
+/// 9223372036854775807, is used; both engines pick a random one. A copied
+/// value can be that largest rowid. The generator does not write that value
+/// as an integer literal.
 fn can_copy_column(
     table: &Table,
     target: &ColumnDef,
@@ -1901,16 +1894,10 @@ fn can_copy_column(
     source: &ColumnDef,
 ) -> bool {
     let target_is_rowid = target.primary_key && target.data_type == DataType::Integer;
-    if target_is_rowid
-        && !(source_table.name == table.name
+    !target_is_rowid
+        || (source_table.name == table.name
             && source_table.database == table.database
             && source.name == target.name)
-    {
-        return false;
-    }
-    !table.strict
-        || target.data_type == DataType::Any
-        || (source_table.strict && source.data_type == target.data_type)
 }
 
 /// Generate the `ON CONFLICT ... DO ...` clauses of an INSERT into `table`.
