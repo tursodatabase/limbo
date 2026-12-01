@@ -1064,7 +1064,10 @@ impl Catalog for PostgresCatalog {
                 }
             }
             CatalogCmd::CreateType(ty) => {
-                crate::enum_labels::emit_create_enum_labels(program, ctx.schema, ty.name, ty.sql)?;
+                let turso_core::TypeText::Literal(sql) = ty.sql else {
+                    unreachable!("the catalog that stores no labels is given the text of the type")
+                };
+                crate::enum_labels::emit_create_enum_labels(program, ctx.schema, ty.name, sql)?;
             }
             CatalogCmd::DropType(ty) => {
                 crate::enum_labels::emit_delete_enum_labels(program, ctx.schema, ty.name)?;

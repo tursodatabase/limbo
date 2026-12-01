@@ -2,7 +2,7 @@ use crate::ast::SortOrder;
 use crate::translate::collate::CollationSeq;
 use crate::vdbe::{
     builder::CursorType,
-    insn::{ClearBtreeCount, IntegrityCkData, RegisterOrLiteral, SorterOpenData},
+    insn::{ClearBtreeCount, IntegrityCkData, RegisterOrLiteral, SorterOpenData, TypeText},
 };
 use crate::HashSet;
 
@@ -2135,15 +2135,26 @@ pub fn insn_to_row(
                     "commit inner tx; r[{status_reg}] = 0=Ok | 1=ConflictRetry"
                 ),
             ),
-            Insn::AddType { db, sql } => (
-                "AddType",
-                *db as i64,
-                0,
-                0,
-                Value::build_text(sql.clone()),
-                0,
-                "ADD TYPE".to_string(),
-            ),
+            Insn::AddType { db, sql } => match sql {
+                TypeText::Literal(sql) => (
+                    "AddType",
+                    *db as i64,
+                    0,
+                    0,
+                    Value::build_text(sql.clone()),
+                    0,
+                    "ADD TYPE".to_string(),
+                ),
+                TypeText::Register(reg) => (
+                    "AddType",
+                    *db as i64,
+                    *reg as i64,
+                    0,
+                    Value::Null,
+                    0,
+                    format!("ADD TYPE r[{reg}]"),
+                ),
+            },
             Insn::CatalogApply {
                 db,
                 apply,

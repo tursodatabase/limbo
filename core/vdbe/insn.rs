@@ -205,6 +205,14 @@ impl InsertFlags {
     }
 }
 
+/// The text of a CREATE TYPE statement: known when the statement is compiled,
+/// or built by the program into a register.
+#[derive(Clone, Debug)]
+pub enum TypeText {
+    Literal(String),
+    Register(usize),
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum RegisterOrLiteral<T: Copy + std::fmt::Display> {
     Register(usize),
@@ -1997,7 +2005,7 @@ pub enum Insn {
         /// The database within which this type needs to be added
         db: usize,
         /// The full CREATE TYPE SQL string
-        sql: String,
+        sql: TypeText,
     },
     /// Make the change `apply` to the dialect's state in the in-memory
     /// schema of database `db`, after the statement wrote the same change to

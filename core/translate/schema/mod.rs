@@ -48,7 +48,7 @@ use crate::util::{
 };
 use crate::vdbe::builder::CursorType;
 use crate::vdbe::insn::{
-    to_u32, {CmpInsFlags, Cookie, InsertFlags, Insn, RegisterOrLiteral},
+    to_u32, {CmpInsFlags, Cookie, InsertFlags, Insn, RegisterOrLiteral, TypeText},
 };
 use crate::{bail_parse_error, turso_assert, turso_assert_eq, Result};
 use crate::{Connection, Value, MAIN_DB_ID};
@@ -2787,7 +2787,7 @@ fn validate_type_expr(expr: &ast::Expr, kind: &str, resolver: &CatalogContext) -
 /// schema of the connection.
 fn persist_type_definition(
     normalized_name: String,
-    sql: String,
+    sql: TypeText,
     resolver: &Resolver,
     connection: &Arc<Connection>,
     program: &mut ProgramBuilder,
@@ -2973,7 +2973,13 @@ pub fn translate_create_type(
         _ => build_create_type_sql(&normalized_name, body),
     };
 
-    persist_type_definition(normalized_name, sql, resolver, connection, program)
+    persist_type_definition(
+        normalized_name,
+        TypeText::Literal(sql),
+        resolver,
+        connection,
+        program,
+    )
 }
 
 /// Refuse a DECODE when the kind of value it returns can't be worked out:
@@ -3215,7 +3221,13 @@ pub fn translate_create_domain(
         s
     };
 
-    persist_type_definition(normalized_name, sql, resolver, connection, program)
+    persist_type_definition(
+        normalized_name,
+        TypeText::Literal(sql),
+        resolver,
+        connection,
+        program,
+    )
 }
 
 /// Refuse a new type or domain whose name an existing type or stored

@@ -55,7 +55,7 @@ use crate::vdbe::affinity::{
 use crate::vdbe::hash_table::{
     HashEntry, HashInsertResult, HashTable, HashTableConfig, PendingHashInsert, DEFAULT_MEM_BUDGET,
 };
-use crate::vdbe::insn::{AlterColumnData, ConstraintInfo, InsertFlags};
+use crate::vdbe::insn::{AlterColumnData, ConstraintInfo, InsertFlags, TypeText};
 use crate::vdbe::metrics::HashJoinMetrics;
 use crate::vdbe::vacuum::VacuumInPlaceOpContext;
 use crate::vdbe::value::ComparisonOp;
@@ -14601,10 +14601,22 @@ pub fn op_add_type(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(AddType { db, sql }, insn);
+    let sql = match sql {
+        TypeText::Literal(sql) => sql.clone(),
+        TypeText::Register(reg) => match state.registers[*reg].get_value() {
+            Value::Text(text) => text.as_str().to_string(),
+            other => {
+                return Err(LimboError::InternalError(format!(
+                    "the text of a type is not text: {other:?}"
+                ))
+                .into())
+            }
+        },
+    };
     let conn = connection.clone();
     let syms = conn.syms.read();
     conn.with_database_schema_mut(*db, |schema| {
-        schema.add_type_from_sql(conn.dialect().as_ref(), sql, &syms)
+        schema.add_type_from_sql(conn.dialect().as_ref(), &sql, &syms)
     })??;
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)

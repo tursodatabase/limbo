@@ -28,7 +28,7 @@ use crate::util::{renamed_automatic_index_name, PRIMARY_KEY_AUTOMATIC_INDEX_NAME
 use crate::vdbe::builder::CursorType;
 use crate::vdbe::insn::{
     to_u32, CmpInsFlags, ConstraintInfo, Cookie, IdxInsertFlags, InsertFlags, Insn,
-    RegisterOrLiteral,
+    RegisterOrLiteral, TypeText,
 };
 use crate::{turso_assert, CaptureDataChangesExt, Result, MAIN_DB_ID};
 
@@ -1039,7 +1039,19 @@ fn emit_create_type_row(
         prev_largest_reg: 0,
     });
     let name_reg = program.emit_string8_new_reg(ty.name.to_string());
-    program.emit_string8_new_reg(ty.sql.to_string());
+    match ty.sql {
+        TypeText::Literal(sql) => {
+            program.emit_string8_new_reg(sql.to_string());
+        }
+        TypeText::Register(sql_reg) => {
+            let copy_reg = program.alloc_register();
+            program.emit_insn(Insn::Copy {
+                src_reg: *sql_reg,
+                dst_reg: copy_reg,
+                extra_amount: 0,
+            });
+        }
+    }
 
     // As for an INSERT, the index entries are written before the row.
     for ((index, _), &cursor_id) in indexes.iter().zip(&index_cursor_ids) {

@@ -14,7 +14,10 @@ use crate::{
         },
     },
     util::renamed_automatic_index_name,
-    vdbe::{builder::ProgramBuilder, insn::Insn},
+    vdbe::{
+        builder::ProgramBuilder,
+        insn::{Insn, TypeText},
+    },
     Connection, LimboError, Result, Value,
 };
 use std::{cell::Cell, sync::Arc};
@@ -455,7 +458,7 @@ pub struct CreateVirtualTable<'a> {
 #[derive(Debug, Clone, Copy)]
 pub struct CreateType<'a> {
     pub name: &'a str,
-    pub sql: &'a str,
+    pub sql: &'a TypeText,
 }
 
 /// A custom type or domain that the statement drops.
