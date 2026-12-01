@@ -621,6 +621,7 @@ fn translate_subquery_result_expr(
         SubqueryType::RowValue {
             result_reg_start,
             num_regs,
+            column,
             row_count_reg,
         } => {
             if *num_regs != 1 {
@@ -637,7 +638,7 @@ fn translate_subquery_result_expr(
                 });
             }
             program.emit_insn(Insn::Copy {
-                src_reg: *result_reg_start,
+                src_reg: result_reg_start + column,
                 dst_reg: target_register,
                 extra_amount: 0,
             });

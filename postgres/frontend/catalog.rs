@@ -374,6 +374,14 @@ impl Dialect for PostgresDialect {
         true
     }
 
+    fn subquery_order_by_sees_outer_queries(&self) -> bool {
+        true
+    }
+
+    fn cte_body_sees_queries_around_its_use(&self) -> bool {
+        false
+    }
+
     fn binds_names_at_create(&self) -> bool {
         true
     }

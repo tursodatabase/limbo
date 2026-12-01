@@ -279,7 +279,7 @@ pub fn translate_insert(
     // The subqueries of RETURNING and of DO UPDATE can name the CTEs too.
     let returning_ctes = with
         .clone()
-        .map(|with| CteScope::new(with, None, program))
+        .map(|with| CteScope::new(with, None, &[], program))
         .transpose()?;
     if let Some(insert_with) = with {
         if let InsertBody::Select(select, _) = &mut body {
@@ -2398,7 +2398,9 @@ fn bind_insert(
         } = &mut upsert_opt.do_clause
         {
             for set in sets.iter_mut() {
-                bind_set_expr(&mut set.expr, None, resolver)?;
+                bind_set_expr(&mut set.expr, &mut |expr| {
+                    rewrite_expr_leaving_names_unbound(expr, resolver)
+                })?;
             }
             if let Some(ref mut where_expr) = where_clause {
                 rewrite_expr_leaving_names_unbound(where_expr, resolver)?;

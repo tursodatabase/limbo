@@ -36,6 +36,7 @@ use crate::translate::collate::check_comparable_results;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::expr_type::ExprType;
 use crate::translate::expr_context::ExprContext;
+use crate::translate::insert::expr_contains_subquery;
 use crate::translate::{roles, row_security};
 use crate::{
     incremental::view::IncrementalView,
@@ -226,6 +227,9 @@ fn parse_joins(
 pub(crate) struct CteScope<'a> {
     definitions: Vec<CteDefinition>,
     outer: Option<&'a CteScope<'a>>,
+    /// The tables of the queries around the query that has the WITH clause.
+    /// See [crate::dialect::Dialect::cte_body_sees_queries_around_its_use].
+    outer_tables: Vec<TableInternalId>,
 }
 
 /// Data needed to plan each reference to a CTE separately.
@@ -264,6 +268,7 @@ impl<'a> CteScope<'a> {
     pub(crate) fn new(
         with: With,
         outer: Option<&'a CteScope<'a>>,
+        outer_query_refs: &[OuterQueryReference],
         program: &mut ProgramBuilder,
     ) -> Result<Self> {
         let mut definitions = Vec::with_capacity(with.ctes.len());
@@ -293,7 +298,11 @@ impl<'a> CteScope<'a> {
                 recursive_input: RefCell::new(None),
             });
         }
-        Ok(Self { definitions, outer })
+        Ok(Self {
+            definitions,
+            outer,
+            outer_tables: outer_query_refs.iter().map(|r| r.internal_id).collect(),
+        })
     }
 
     /// The nearest CTE named `name`, and the scope that defines it. Like
@@ -562,7 +571,8 @@ impl RecursiveRefCounter<'_> {
 ///
 /// Each use gets separate table and cursor IDs unless it shares materialized
 /// rows. Like SQLite, the body is planned in the scope of the FROM clause that
-/// uses the CTE, and it can name the CTEs of `defining_scope`. This function
+/// uses the CTE, and it can name the CTEs of `defining_scope`. A dialect can
+/// hide the queries between that FROM clause and the WITH clause. This function
 /// is on the stack one time for each level of nested CTEs, and one time for
 /// each CTE in a chain of CTEs that read each other, so the work after the
 /// planning of the body is in a function that is not inlined.
@@ -578,6 +588,21 @@ fn plan_cte(
     let body_scope = BindScope {
         ctes: Some(defining_scope),
         ..*from_scope
+    };
+    let visible_outer_query_refs: Vec<OuterQueryReference>;
+    let outer_query_refs = if resolver
+        .catalog
+        .dialect
+        .cte_body_sees_queries_around_its_use()
+    {
+        outer_query_refs
+    } else {
+        visible_outer_query_refs = outer_query_refs
+            .iter()
+            .filter(|r| defining_scope.outer_tables.contains(&r.internal_id))
+            .cloned()
+            .collect();
+        &visible_outer_query_refs
     };
     cte_definition.being_bound.set(true);
     let cte_query_plan = if cte_definition.references_itself {
@@ -677,7 +702,7 @@ fn prepare_recursive_cte_plan(
     let ctes = select
         .with
         .clone()
-        .map(|with| CteScope::new(with, body_scope.ctes, program))
+        .map(|with| CteScope::new(with, body_scope.ctes, outer_query_refs, program))
         .transpose()?;
     let body_scope = &BindScope {
         ctes: ctes.as_ref().or(body_scope.ctes),
@@ -733,6 +758,8 @@ fn prepare_recursive_cte_plan(
         input_table_id,
         recursive_compound_operator,
         resolver,
+        program,
+        connection,
     )
 }
 
@@ -857,6 +884,7 @@ fn set_recursive_input_table(
 /// Makes the plan of a recursive CTE from the plans of its initial and
 /// recursive queries. This function is not inlined, so that its values are not
 /// in the frame of [prepare_recursive_cte_plan] while the queries are planned.
+#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn finish_recursive_cte_plan(
     cte_definition: &CteDefinition,
@@ -865,6 +893,8 @@ fn finish_recursive_cte_plan(
     input_table_id: TableInternalId,
     recursive_compound_operator: ast::CompoundOperator,
     resolver: &Resolver,
+    program: &mut ProgramBuilder,
+    connection: &Arc<crate::Connection>,
 ) -> Result<Plan> {
     if initial_query.select_result_columns().len() != recursive_query.select_result_columns().len()
     {
@@ -882,10 +912,18 @@ fn finish_recursive_cte_plan(
         &recursive_query,
         resolver,
     )?;
-    let (limit, offset) = select
-        .limit
-        .clone()
-        .map_or(Ok((None, None)), |limit| parse_limit(limit, resolver))?;
+    // The emitter of a recursive CTE has no place to evaluate a subquery.
+    if let Some(limit) = &select.limit {
+        if std::iter::once(&limit.expr)
+            .chain(limit.offset.as_ref())
+            .any(|expr| expr_contains_subquery(expr))
+        {
+            crate::bail_parse_error!("Subquery is not supported in this position");
+        }
+    }
+    let (limit, offset) = select.limit.clone().map_or(Ok((None, None)), |limit| {
+        parse_limit(limit, &BindScope::default(), resolver, program, connection)
+    })?;
 
     Ok(Plan::RecursiveCte(Box::new(
         super::plan::RecursiveCtePlan {

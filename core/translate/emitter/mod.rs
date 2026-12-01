@@ -303,8 +303,6 @@ impl<T> SubqueryMap<T> {
 /// What the outer query knows about the result columns of a subquery that
 /// gives one row, such as `(SELECT e FROM u)` or `(SELECT x, y FROM v)`.
 pub(crate) struct RowValueSubquery {
-    /// The register of the first result column.
-    pub(crate) result_reg_start: usize,
     pub(crate) columns: Vec<RowValueSubqueryColumn>,
 }
 
@@ -319,10 +317,9 @@ pub(crate) struct RowValueSubqueryColumn {
 }
 
 impl RowValueSubquery {
-    /// The column whose value is in `result_reg`.
-    pub(crate) fn column(&self, result_reg: usize) -> Option<&RowValueSubqueryColumn> {
-        self.columns
-            .get(result_reg.checked_sub(self.result_reg_start)?)
+    /// The result column at `index`.
+    pub(crate) fn column(&self, index: usize) -> Option<&RowValueSubqueryColumn> {
+        self.columns.get(index)
     }
 }
 

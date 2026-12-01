@@ -673,6 +673,7 @@ fn subquery_resources(plan: &Plan) -> SubqueryResources {
                     result_reg_start,
                     num_regs,
                     row_count_reg,
+                    ..
                 } => {
                     resources
                         .register_ranges
