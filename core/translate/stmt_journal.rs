@@ -332,7 +332,7 @@ pub(crate) fn set_update_stmt_journal_flags(
     let may_abort = has_returning
         || has_materialized_views
         || has_index_method
-        || has_fks
+        || update_checks_fks(connection, resolver, plan, &btree_table, &updated_cols)?
         || constraint_may_abort(
             has_statement_conflict,
             or_conflict,
@@ -346,6 +346,37 @@ pub(crate) fn set_update_stmt_journal_flags(
         );
     program.set_may_abort(may_abort);
     Ok(())
+}
+
+/// Whether an UPDATE checks a foreign key: it assigns a child key column of the table,
+/// or it may change a parent key that another table references. As in SQLite
+/// (sqlite3FkRequired), an UPDATE that changes no key column checks no foreign key, so a
+/// foreign key does not make it abort.
+fn update_checks_fks(
+    connection: &Connection,
+    resolver: &Resolver,
+    plan: &UpdatePlan,
+    btree_table: &crate::schema::BTreeTable,
+    updated_cols: &ColumnMask,
+) -> Result<bool> {
+    if !connection.foreign_keys_enabled() {
+        return Ok(false);
+    }
+    let affected_cols = btree_table.columns_affected_by_update(updated_cols)?;
+    if btree_table
+        .foreign_keys
+        .iter()
+        .any(|fk| fk.child_key_assigned(btree_table, &affected_cols))
+    {
+        return Ok(true);
+    }
+    let parent_fks = crate::translate::fkeys::affected_parent_fks_for_update(
+        resolver,
+        btree_table,
+        updated_cols,
+        plan.target_table.namespace,
+    )?;
+    Ok(!parent_fks.is_empty())
 }
 
 /// Set multi_write / may_abort for DELETE statements.
