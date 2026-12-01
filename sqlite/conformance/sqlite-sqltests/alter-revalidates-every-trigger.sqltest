@@ -258,3 +258,17 @@ test rename-table-accepts-temp-trigger-reading-attached-table {
 expect {
     m2
 }
+
+# A temp trigger on a table that only an attached database has does not fail
+# RENAME COLUMN of another table.
+test rename-column-accepts-temp-trigger-on-attached-table {
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE aux.t(a);
+    CREATE TEMP TRIGGER ttr AFTER INSERT ON t BEGIN SELECT new.a; END;
+    CREATE TABLE u(x);
+    ALTER TABLE u RENAME COLUMN x TO y;
+    SELECT name FROM pragma_table_info('u');
+}
+expect {
+    y
+}

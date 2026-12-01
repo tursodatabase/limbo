@@ -4813,8 +4813,8 @@ fn validate_trigger_columns(
     let trigger_table_norm = normalize_ident(&trigger.table_name);
 
     // The database of the trigger's own table: the one its `ON db.t` names, or
-    // for a TEMP trigger without a qualifier, temp when temp has the table and
-    // main otherwise.
+    // for a TEMP trigger without a qualifier, the first of temp, main and the
+    // attached databases that has the table.
     let owning_database_id = match trigger.target_database_id {
         Some(crate::INVALID_DB_ID) => None,
         Some(database_id) => Some(database_id),
@@ -5074,28 +5074,12 @@ fn table_reference_exists_after_rename(
     altered_database_id: usize,
 ) -> bool {
     let table_name_norm = normalize_ident(table_name);
-    let lookup_namespace = if let Some(db_name) = explicit_db_name {
-        resolver
-            .resolve_namespace(&ast::QualifiedName::fullname(
-                ast::Name::exact(db_name.to_string()),
-                ast::Name::exact(table_name.to_string()),
-            ))
-            .ok()
-    } else if trigger_database_id == crate::TEMP_DB_ID {
-        // A temp object finds an unqualified name in temp, main and the
-        // attached databases, as a statement does.
-        resolver
-            .resolve_unqualified_existing(&table_name_norm, |s, namespace, name| {
-                s.get_table(namespace, name).is_some()
-                    || s.get_view(namespace, name).is_some()
-                    || s.get_materialized_view(namespace, name).is_some()
-            })
-            .ok()
-    } else {
-        Some(NamespaceRef::root_of(trigger_database_id))
-    };
-
-    let Some(lookup_namespace) = lookup_namespace else {
+    let Some(lookup_namespace) = trigger_table_namespace(
+        resolver,
+        trigger_database_id,
+        &table_name_norm,
+        explicit_db_name,
+    ) else {
         return false;
     };
 
@@ -5831,13 +5815,15 @@ fn trigger_table_namespace(
             ))
             .ok()
     } else if trigger_database_id == crate::TEMP_DB_ID {
-        if resolver.with_schema(crate::TEMP_DB_ID, |s| {
-            s.get_table(NamespaceId::ROOT, table_name_norm).is_some()
-        }) {
-            Some(NamespaceRef::root_of(crate::TEMP_DB_ID))
-        } else {
-            Some(NamespaceRef::root_of(crate::MAIN_DB_ID))
-        }
+        // A temp object finds an unqualified name in temp, main and the
+        // attached databases, as a statement does.
+        resolver
+            .resolve_unqualified_existing(table_name_norm, |s, namespace, name| {
+                s.get_table(namespace, name).is_some()
+                    || s.get_view(namespace, name).is_some()
+                    || s.get_materialized_view(namespace, name).is_some()
+            })
+            .ok()
     } else {
         Some(NamespaceRef::root_of(trigger_database_id))
     }
