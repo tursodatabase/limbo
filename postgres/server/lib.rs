@@ -363,6 +363,10 @@ impl TursoPgHandler {
     }
 }
 
+#[turso_macros::funnel_bypass(
+    id = "pg-nonblocking-step",
+    reason = "FIXME: known bug, runs a blocking step on a tokio worker"
+)]
 async fn copy_to_stdout<C>(
     client: &mut C,
     conn: &PgConnection,
@@ -856,6 +860,10 @@ fn scalar_pg_type_to_array_type(scalar: &Type) -> Type {
 }
 
 /// Execute a query that returns rows and build a Query response.
+#[turso_macros::funnel_bypass(
+    id = "pg-nonblocking-step",
+    reason = "FIXME: known bug, runs a blocking step on a tokio worker"
+)]
 fn execute_query(
     stmt: &mut turso_pg::Statement,
     header: Arc<Vec<FieldInfo>>,
@@ -902,6 +910,10 @@ fn execute_query(
 /// Stops `stmt` after a row it returned could not be sent, and rolls back the
 /// statement's changes. Resetting the statement instead would commit the rows
 /// that an autocommit `INSERT ... RETURNING` has already written.
+#[turso_macros::funnel_bypass(
+    id = "pg-nonblocking-step",
+    reason = "FIXME: known bug, runs a blocking step on a tokio worker"
+)]
 fn stop_statement(stmt: &mut turso_pg::Statement) -> PgWireResult<()> {
     stmt.interrupt();
     match stmt.run_ignore_rows() {
@@ -912,6 +924,10 @@ fn stop_statement(stmt: &mut turso_pg::Statement) -> PgWireResult<()> {
 }
 
 /// Execute a non-SELECT statement and build an Execution response.
+#[turso_macros::funnel_bypass(
+    id = "pg-nonblocking-step",
+    reason = "FIXME: known bug, runs a blocking step on a tokio worker"
+)]
 fn execute_non_query(
     stmt: &mut turso_pg::Statement,
     parsed: &ParseResult,

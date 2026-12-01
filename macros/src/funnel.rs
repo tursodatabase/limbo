@@ -169,3 +169,89 @@ pub fn passthrough<T: Parse>(attr: TokenStream, item: TokenStream) -> TokenStrea
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn error<T: Parse>(input: &str) -> String {
+        match syn::parse_str::<T>(input) {
+            Ok(_) => panic!("{input:?} parsed, but an error was expected"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    #[test]
+    fn funnel_accepts_definition_and_member() {
+        syn::parse_str::<FunnelArgs>(r#"id = "a-1", bans = ["x"], scope = ["y"], ignores = []"#)
+            .unwrap();
+        syn::parse_str::<FunnelArgs>(r#"id = "a-1""#).unwrap();
+    }
+
+    #[test]
+    fn funnel_rejects_bad_arguments() {
+        let cases = [
+            ("", "expected `id"),
+            (
+                r#"bans = ["x"], id = "a""#,
+                "`id` must be the first argument",
+            ),
+            (r#"id = "Bad_Id""#, "kebab-case"),
+            (r#"id = "1a""#, "kebab-case"),
+            (r#"id = a"#, "expected a string literal"),
+            (r#"id = "a", bans = ["x"]"#, "must be given together"),
+            (r#"id = "a", scope = ["x"]"#, "must be given together"),
+            (r#"id = "a", bans = [], scope = ["y"]"#, "the list is empty"),
+            (
+                r#"id = "a", bans = "x", scope = ["y"]"#,
+                "expected a list of strings",
+            ),
+            (
+                r#"id = "a", bans = [1], scope = ["y"]"#,
+                "expected a string literal",
+            ),
+            (
+                r#"id = "a", reason = "r""#,
+                "expected `bans`, `scope` or `ignores`",
+            ),
+        ];
+        for (input, expected) in cases {
+            let got = error::<FunnelArgs>(input);
+            assert!(got.contains(expected), "{input:?}: got {got:?}");
+        }
+    }
+
+    #[test]
+    fn bypass_rejects_bad_arguments() {
+        syn::parse_str::<BypassArgs>(r#"id = "a", reason = "r""#).unwrap();
+        let cases = [
+            (r#"id = "a""#, "expected `reason"),
+            (r#"id = "a", reason = "  ""#, "`reason` is empty"),
+            (r#"id = "a", why = "r""#, "expected `reason`"),
+            (
+                r#"reason = "r", id = "a""#,
+                "`id` must be the first argument",
+            ),
+            (r#"id = "a", reason = "r", x = "y""#, "unexpected argument"),
+        ];
+        for (input, expected) in cases {
+            let got = error::<BypassArgs>(input);
+            assert!(got.contains(expected), "{input:?}: got {got:?}");
+        }
+    }
+
+    #[test]
+    fn bypass_expr_keeps_the_expression() {
+        let BypassExpr { expr } =
+            syn::parse_str::<BypassExpr>(r#"id = "a", reason = "r", f(1),"#).unwrap();
+        assert_eq!(quote::quote!(#expr).to_string(), "f (1)");
+        for (input, expected) in [
+            (r#"id = "a", reason = "r""#, "expected `,`"),
+            (r#"id = "a", reason = "", f(1)"#, "`reason` is empty"),
+            (r#"id = "A", reason = "r", f(1)"#, "kebab-case"),
+        ] {
+            let got = error::<BypassExpr>(input);
+            assert!(got.contains(expected), "{input:?}: got {got:?}");
+        }
+    }
+}

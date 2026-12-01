@@ -518,7 +518,7 @@ impl Statement {
             "$S.run_with_row_callback($$$)",
             "$S.run_one_step_blocking($$$)",
         ],
-        scope = ["postgres/frontend/**/*.rs"],
+        scope = ["postgres/frontend/**/*.rs", "postgres/server/**/*.rs"],
         ignores = ["postgres/**/tests/**"],
     )]
     pub fn run_ignore_rows_nonblock(&mut self) -> Result<IOResult<()>> {

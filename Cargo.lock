@@ -7500,6 +7500,7 @@ dependencies = [
  "tokio",
  "tracing",
  "turso_core",
+ "turso_macros",
  "turso_pg",
  "turso_pg_client",
  "turso_pg_parser",
