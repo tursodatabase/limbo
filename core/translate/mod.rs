@@ -973,18 +973,10 @@ mod tests {
     fn view_expansion_restores_context_after_errors() {
         let mut program =
             ProgramBuilder::new(QueryMode::Normal, None, ProgramBuilderOpts::new(0, 0, 0));
-        program.push_cte_being_defined("caller".into());
 
         let result = program.with_view_expansion(0, "v", |program| {
-            assert!(!program.is_cte_being_defined("caller"));
-            program.push_cte_being_defined("outer_view".into());
-
             // The same view name in another schema is not a circular reference.
-            program.with_view_expansion(1, "v", |program| {
-                assert!(!program.is_cte_being_defined("outer_view"));
-                Ok(())
-            })?;
-            assert!(program.is_cte_being_defined("outer_view"));
+            program.with_view_expansion(1, "v", |_| Ok(()))?;
 
             // An indirect circular reference must unwind both expansion scopes.
             program.with_view_expansion(0, "nested", |program| {
@@ -999,8 +991,6 @@ mod tests {
             matches!(result, Err(crate::LimboError::ParseError(ref message))
             if message == "view v is circularly defined")
         );
-        assert!(program.is_cte_being_defined("caller"));
-        assert!(!program.is_cte_being_defined("outer_view"));
 
         // Both names can be expanded again after the failed expansion.
         program
@@ -1008,7 +998,6 @@ mod tests {
                 program.with_view_expansion(0, "nested", |_| Ok(()))
             })
             .unwrap();
-        assert!(program.is_cte_being_defined("caller"));
     }
 
     /// Verify that REGEXP produces the correct error when no regexp function is registered.

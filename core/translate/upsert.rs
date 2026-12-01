@@ -19,7 +19,8 @@ use crate::schema::{
     BTreeTable, Column, ColumnLayout, IndexColumn, EXPR_INDEX_SENTINEL, ROWID_SENTINEL,
 };
 use crate::translate::emitter::{emit_check_constraints, emit_make_record, UpdateRowSource};
-use crate::translate::expr::{walk_expr, WalkControl};
+use crate::translate::expand::CteScope;
+use crate::translate::expr::{walk_expr, BindScope, WalkControl};
 use crate::translate::fkeys::{
     affected_parent_fks_for_update, emit_fk_child_update_counters, emit_fk_update_parent_actions,
     fire_fk_update_actions, ParentKeyNewProbeMode,
@@ -704,6 +705,7 @@ pub fn emit_upsert(
             excluded_decoded_start,
             std::iter::once(pred.as_mut()),
             SubqueryOrigin::DmlWhere,
+            ctx.ctes,
             current_start,
             ctx.conflict_rowid_reg,
             &layout,
@@ -762,6 +764,7 @@ pub fn emit_upsert(
         excluded_decoded_start,
         sets.iter_mut().map(|set| set.expr.as_mut()),
         SubqueryOrigin::DmlSet,
+        ctx.ctes,
         current_start,
         ctx.conflict_rowid_reg,
         &layout,
@@ -1728,6 +1731,10 @@ pub fn emit_upsert(
                     &mut returning_subqueries,
                     table_references,
                     &mut returning_ast,
+                    &BindScope {
+                        ctes: ctx.ctes,
+                        ..BindScope::default()
+                    },
                     resolver,
                     connection,
                 )?;
@@ -1826,6 +1833,7 @@ fn emit_do_update_subqueries<'a>(
     excluded_decoded_start: Option<usize>,
     exprs: impl Iterator<Item = &'a mut ast::Expr>,
     origin: SubqueryOrigin,
+    ctes: Option<&CteScope>,
     current_start: usize,
     rowid_reg: usize,
     layout: &ColumnLayout,
@@ -1854,10 +1862,6 @@ fn emit_do_update_subqueries<'a>(
         namespace: target.namespace,
         join_info: None,
         col_used_mask: ColumnUsedMask::default(),
-        cte_select: None,
-        cte_explicit_columns: Vec::new(),
-        cte_id: None,
-        cte_definition_only: false,
         rowid_referenced: false,
         outer_join_may_null_extend: false,
         scope_depth: 0,
@@ -1872,6 +1876,10 @@ fn emit_do_update_subqueries<'a>(
         &mut table_references,
         exprs.into_iter(),
         origin,
+        &BindScope {
+            ctes,
+            ..BindScope::default()
+        },
         resolver,
         connection,
     )?;

@@ -326,10 +326,6 @@ pub struct ProgramBuilder {
     /// Registry of materialized CTEs, keyed by cte_id.
     /// Used to share materialized data across multiple CTE references via OpenDup.
     materialized_ctes: HashMap<usize, MaterializedCteInfo>,
-    /// Stack of CTE names currently being planned. Used to detect circular
-    /// references in non-recursive CTEs and to prevent fallthrough to schema
-    /// resolution for same-named tables/views.
-    ctes_being_defined: Vec<String>,
     /// Stack of views currently being expanded, keyed by `(database_id, name)`
     /// so a view is distinguished from a same-named view in another attached or
     /// temp schema. Used to detect self-referential views.
@@ -953,7 +949,6 @@ impl ProgramBuilder {
             subquery_result_regs: HashMap::default(),
             next_cte_id: 0,
             materialized_ctes: HashMap::default(),
-            ctes_being_defined: Vec::new(),
             views_being_expanded: Vec::new(),
             next_subquery_eqp_id: 1,
             target_union_type: None,
@@ -996,49 +991,8 @@ impl ProgramBuilder {
         self.materialized_ctes.insert(cte_id, info);
     }
 
-    /// Mark a CTE name as currently being planned. While on the stack,
-    /// `parse_table` will reject references to this name with "circular
-    /// reference" instead of falling through to schema resolution.
-    pub fn push_cte_being_defined(&mut self, name: String) {
-        self.ctes_being_defined.push(name);
-    }
-
-    /// Remove the most recently pushed CTE name after planning completes.
-    pub fn pop_cte_being_defined(&mut self) {
-        self.ctes_being_defined.pop();
-    }
-
-    /// Check whether a name refers to a CTE currently being planned.
-    pub fn is_cte_being_defined(&self, name: &str) -> bool {
-        self.ctes_being_defined.iter().any(|n| n == name)
-    }
-
-    /// Hide CTEs being defined whose names an inner WITH clause redefines:
-    /// the inner definitions shadow the outer names for that lexical scope,
-    /// so references to them are not circular. Returns the hidden names for
-    /// [Self::unmask_shadowed_ctes_being_defined].
-    pub fn mask_shadowed_ctes_being_defined(&mut self, shadowing_names: &[String]) -> Vec<String> {
-        let mut masked = Vec::new();
-        self.ctes_being_defined.retain(|name| {
-            if shadowing_names.contains(name) {
-                masked.push(name.clone());
-                false
-            } else {
-                true
-            }
-        });
-        masked
-    }
-
-    /// Restore names hidden by [Self::mask_shadowed_ctes_being_defined] when
-    /// their shadowing scope ends. Membership is all that matters for the
-    /// circular-reference check, so restore order is irrelevant.
-    pub fn unmask_shadowed_ctes_being_defined(&mut self, masked: Vec<String>) {
-        self.ctes_being_defined.extend(masked);
-    }
-
-    /// Expand a view with circular-reference tracking and without the caller's
-    /// CTE context. Restore both stacks even when expansion returns an error.
+    /// Expand a view with circular-reference tracking. Restore the stack even
+    /// when expansion returns an error.
     pub fn with_view_expansion<T>(
         &mut self,
         database_id: usize,
@@ -1057,13 +1011,11 @@ impl ProgramBuilder {
         // push
         self.views_being_expanded
             .push((database_id, name.to_owned()));
-        let saved_ctes = std::mem::take(&mut self.ctes_being_defined);
 
         // expand
         let result = expand(self);
 
         // pop
-        self.ctes_being_defined = saved_ctes;
         self.views_being_expanded.pop();
 
         result

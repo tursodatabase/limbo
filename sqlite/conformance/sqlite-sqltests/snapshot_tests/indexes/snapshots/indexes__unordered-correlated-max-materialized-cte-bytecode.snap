@@ -25,7 +25,7 @@ QUERY PLAN
 |  `--SCAN products
 |--SCAN prices AS p1
 `--CORRELATED SCALAR SUBQUERY 1
-   `--SEARCH p2 USING INDEX ephemeral_subquery_t7 (price<?)
+   `--SEARCH p2 USING INDEX ephemeral_subquery_t5 (price<?)
 
 BYTECODE
 addr  opcode             p1  p2  p3  p4           p5  comment
@@ -60,7 +60,7 @@ addr  opcode             p1  p2  p3  p4           p5  comment
   28    Rewind            2  34   0                0  Rewind  ephemeral()
   29      Column          2   0  16                0  r[16]=ephemeral().price
   30      RowId           2  17   0                0  r[17]=ephemeral().rowid
-  31      MakeRecord     16   2  18                0  r[18]=mkrec(r[16..17]); for ephemeral_subquery_t7
+  31      MakeRecord     16   2  18                0  r[18]=mkrec(r[16..17]); for ephemeral_subquery_t5
   32      IdxInsert       3  18  16                0  key=r[18]
   33    Next              2  29   0                0
   34    Copy              2  19   0                0  r[19]=r[2]
@@ -71,7 +71,7 @@ addr  opcode             p1  p2  p3  p4           p5  comment
   39      IdxLE           3  47  19                0  key=[19..19]
   40      DeferredSeek    3   2   0                0
   41      Column          2   0  12                0  r[12]=ephemeral().price
-  42      Column          3   0  20                0  r[20]=ephemeral(ephemeral_subquery_t7).price
+  42      Column          3   0  20                0  r[20]=ephemeral(ephemeral_subquery_t5).price
   43      RealAffinity   20   0   0                0
   44      AggStep         0  20  14  max(Binary)   0  accum=r[14] step(r[20])
   45      Goto            0  47   0                0

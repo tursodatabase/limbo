@@ -2,7 +2,7 @@ use crate::ast;
 use crate::ast::TableInternalId;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::{
-    bind_and_rewrite_expr, walk_expr, walk_expr_mut, BindingBehavior, WalkControl,
+    bind_and_rewrite_expr, walk_expr, walk_expr_mut, BindScope, WalkControl,
 };
 use crate::translate::plan::{ColumnUsedMask, JoinedTable, TableReferences};
 use crate::translate::planner::ROWID_STRS;
@@ -129,9 +129,8 @@ pub fn expression_index_column_usage(
     bind_and_rewrite_expr(
         &mut bound_expr,
         Some(&mut binding_tables),
-        None,
+        &BindScope::default(),
         resolver,
-        BindingBehavior::ResultColumnsNotAllowed,
     )?;
 
     Ok(single_table_column_usage(&bound_expr)

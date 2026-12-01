@@ -8,15 +8,15 @@
 //! - `*` and `table.*` become one result column for each table column.
 //!
 //! The subqueries, views and CTEs of the FROM clause are planned here with
-//! [prepare_select_plan]. The ON terms are bound here too, because a term can
-//! read only the tables on its left, which are the tables added so far.
+//! [prepare_select_plan]. The ON terms become WHERE terms here, and their
+//! names are bound later with the other clauses of the SELECT core.
 
 use crate::namespace::NamespaceRef;
 use crate::sync::{Arc, Mutex};
 use crate::turso_assert;
 
 use super::{
-    expr::{find_unqualified_column, walk_expr, BindingBehavior, WalkControl},
+    expr::{find_unqualified_column, walk_expr, BindScope, WalkControl},
     plan::{
         alias_or_stored_name, left_using_column_sources, merge_columns, query_output_columns,
         resolve_unqualified_column, ColumnUsedMask, IterationDirection, JoinInfo, JoinOrigin,
@@ -34,10 +34,8 @@ use crate::ast::{
 use crate::security::permission::Object;
 use crate::translate::collate::check_comparable_results;
 use crate::translate::emitter::Resolver;
-use crate::translate::expr::bind_and_rewrite_expr_except;
 use crate::translate::expr::expr_type::ExprType;
 use crate::translate::expr_context::ExprContext;
-use crate::translate::subquery::outer_query_refs_for_correlated_subquery;
 use crate::translate::{roles, row_security};
 use crate::{
     incremental::view::IncrementalView,
@@ -51,15 +49,17 @@ use crate::{
     vtab::VirtualTableType,
     Result,
 };
-use smallvec::SmallVec;
+use std::cell::{Cell, RefCell};
 
 /// Expands one SELECT core. The tables of `from` go to `table_references`,
 /// the join terms and the row security filters go to `where_predicates`, and
-/// the arguments of table functions go to `vtab_predicates`.
+/// the arguments of table functions go to `vtab_predicates`. Returns `columns`
+/// with each `*` and `table.*` replaced by bound columns, which have their
+/// output names as aliases.
 ///
-/// The other clauses are read only to find the CTEs that their subqueries
-/// read. Returns `columns` with each `*` and `table.*` replaced by bound
-/// columns, which have their output names as aliases.
+/// `scope` is the scope of the SELECT core. The subqueries, views and CTEs of
+/// the FROM clause are planned in the scope that encloses the SELECT core, as
+/// in SQLite, where they are resolved with the NameContext of the outer query.
 ///
 /// This function is on the stack one time for each level of nested FROM
 /// subqueries. It is inlined into its caller, so that each level does not
@@ -71,12 +71,7 @@ use smallvec::SmallVec;
 pub(super) fn expand_select(
     columns: Vec<ResultColumn>,
     from: Option<FromClause>,
-    with: Option<With>,
-    where_clause: Option<&Expr>,
-    group_by: Option<&ast::GroupBy>,
-    window_clause: &[ast::WindowDef],
-    order_by: &[ast::SortedColumn],
-    limit: Option<&ast::Limit>,
+    scope: &BindScope,
     table_references: &mut TableReferences,
     where_predicates: &mut Vec<WhereTerm>,
     vtab_predicates: &mut Vec<Expr>,
@@ -95,24 +90,15 @@ pub(super) fn expand_select(
         crate::bail_parse_error!("no tables specified");
     }
 
-    let table_refs_outside_from = if with.is_some() {
-        collect_table_refs_outside_from(
-            &columns,
-            where_clause,
-            group_by,
-            window_clause,
-            order_by,
-            limit,
-        )
-    } else {
-        Vec::new()
+    let from_scope = BindScope {
+        ctes: scope.ctes,
+        ..scope.parent.copied().unwrap_or_default()
     };
     parse_from(
         from,
         resolver,
         program,
-        with,
-        &table_refs_outside_from,
+        &from_scope,
         where_predicates,
         vtab_predicates,
         table_references,
@@ -130,144 +116,49 @@ pub(super) fn expand_select(
     expand_result_columns(columns, table_references, resolver, connection)
 }
 
-/// Collects the table names read by subqueries outside the FROM clause. This
-/// function is not inlined, so that its values are not in the frame of
-/// [expand_select] while the FROM clause is planned.
-#[inline(never)]
-fn collect_table_refs_outside_from(
-    columns: &[ResultColumn],
-    where_clause: Option<&Expr>,
-    group_by: Option<&ast::GroupBy>,
-    window_clause: &[ast::WindowDef],
-    order_by: &[ast::SortedColumn],
-    limit: Option<&ast::Limit>,
-) -> Vec<String> {
-    let mut table_refs = Vec::new();
-    for column in columns {
-        if let ResultColumn::Expr(expr, _) = column {
-            collect_subquery_table_refs_in_expr(expr, &mut table_refs);
-        }
-    }
-    if let Some(where_clause) = where_clause {
-        collect_subquery_table_refs_in_expr(where_clause, &mut table_refs);
-    }
-    if let Some(group_by) = group_by {
-        for expr in &group_by.exprs {
-            collect_subquery_table_refs_in_expr(expr, &mut table_refs);
-        }
-        if let Some(having) = &group_by.having {
-            collect_subquery_table_refs_in_expr(having, &mut table_refs);
-        }
-    }
-    collect_subquery_table_refs_in_window_clause(window_clause, &mut table_refs);
-    for sorted in order_by {
-        collect_subquery_table_refs_in_expr(&sorted.expr, &mut table_refs);
-    }
-    if let Some(limit) = limit {
-        collect_subquery_table_refs_in_expr(&limit.expr, &mut table_refs);
-        if let Some(offset) = &limit.offset {
-            collect_subquery_table_refs_in_expr(offset, &mut table_refs);
-        }
-    }
-    table_refs
-}
-
+/// Adds the tables of `from` to `table_references`. `from_scope` is the scope
+/// that the subqueries, views and CTEs of the FROM clause are planned in.
 #[allow(clippy::too_many_arguments)]
 #[turso_macros::trace_stack]
 pub fn parse_from(
     from: Option<FromClause>,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
-    with: Option<With>,
-    table_refs_outside_from: &[String],
+    from_scope: &BindScope,
     out_where_clause: &mut Vec<WhereTerm>,
     vtab_predicates: &mut Vec<Expr>,
     table_references: &mut TableReferences,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
-    let mut cte_definitions = Vec::new();
-    let mut shadowed_outer_ctes = Vec::new();
-
-    if let Some(with) = with {
-        (cte_definitions, shadowed_outer_ctes) = plan_with_clause(
-            with,
-            table_refs_outside_from,
-            resolver,
-            program,
-            table_references,
-            connection,
-        )?;
-    }
-
-    // Process FROM clause if present
-    if let Some(from_owned) = from {
-        let from_owned = unwrap_leading_from_groups(from_owned);
-        let select_owned = from_owned.select;
-        let joins_owned = from_owned.joins;
-        let from_item_start = table_references.joined_tables().len();
-        let has_right_or_full_join = any_right_or_full_join(&joins_owned);
-        parse_from_clause_table(
-            select_owned,
-            resolver,
-            program,
-            table_references,
-            vtab_predicates,
-            &cte_definitions,
-            connection,
-        )?;
-        parse_joins(
-            joins_owned,
-            resolver,
-            program,
-            &cte_definitions,
-            out_where_clause,
-            vtab_predicates,
-            table_references,
-            connection,
-            has_right_or_full_join,
-            from_item_start,
-        )?;
-    }
-
-    program.unmask_shadowed_ctes_being_defined(shadowed_outer_ctes);
-    Ok(())
-}
-
-/// Plans the CTEs of a WITH clause. Returns their definitions and the names of
-/// the CTEs from outer scopes that they shadow.
-///
-/// [parse_from] is on the stack one time for each level of nested FROM
-/// subqueries. This function is not inlined, so that its values are not in
-/// that frame while the subqueries are planned.
-#[inline(never)]
-fn plan_with_clause(
-    with: With,
-    table_refs_outside_from: &[String],
-    resolver: &Resolver,
-    program: &mut ProgramBuilder,
-    table_references: &mut TableReferences,
-    connection: &Arc<crate::Connection>,
-) -> Result<(Vec<CteDefinition>, Vec<String>)> {
-    let cte_definitions = collect_cte_definitions(with, program)?;
-
-    // This WITH clause's definitions shadow same-named CTEs from outer
-    // scopes that are still being planned, so references to those names
-    // here are not circular.
-    let shadowing_names = cte_definitions
-        .iter()
-        .map(|definition| definition.name.clone())
-        .collect::<Vec<_>>();
-    let shadowed_outer_ctes = program.mask_shadowed_ctes_being_defined(&shadowing_names);
-
-    add_ctes_read_by_subqueries_as_outer_refs(
-        &cte_definitions,
-        table_refs_outside_from,
+    let Some(from_owned) = from else {
+        return Ok(());
+    };
+    let from_owned = unwrap_leading_from_groups(from_owned);
+    let select_owned = from_owned.select;
+    let joins_owned = from_owned.joins;
+    let from_item_start = table_references.joined_tables().len();
+    let has_right_or_full_join = any_right_or_full_join(&joins_owned);
+    parse_from_clause_table(
+        select_owned,
         resolver,
         program,
         table_references,
+        vtab_predicates,
+        from_scope,
         connection,
     )?;
-    Ok((cte_definitions, shadowed_outer_ctes))
+    parse_joins(
+        joins_owned,
+        resolver,
+        program,
+        from_scope,
+        out_where_clause,
+        vtab_predicates,
+        table_references,
+        connection,
+        has_right_or_full_join,
+        from_item_start,
+    )
 }
 
 /// Removes the unaliased groups that start a FROM clause. This function is not
@@ -308,7 +199,7 @@ fn parse_joins(
     joins: Vec<ast::JoinedSelectTable>,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
-    cte_definitions: &[CteDefinition],
+    from_scope: &BindScope,
     out_where_clause: &mut Vec<WhereTerm>,
     vtab_predicates: &mut Vec<Expr>,
     table_references: &mut TableReferences,
@@ -324,7 +215,7 @@ fn parse_joins(
             join,
             resolver,
             program,
-            cte_definitions,
+            from_scope,
             out_where_clause,
             vtab_predicates,
             table_references,
@@ -336,37 +227,22 @@ fn parse_joins(
     Ok(())
 }
 
-/// Plan CTEs from a WITH clause and add them as outer query references.
-/// This is used by DML statements (DELETE, UPDATE) to make CTEs available
-/// for subqueries in WHERE and SET clauses.
-#[turso_macros::trace_stack]
-pub fn plan_ctes_as_outer_refs(
-    with: Option<With>,
-    subquery_table_refs: &[String],
-    resolver: &Resolver,
-    program: &mut ProgramBuilder,
-    table_references: &mut TableReferences,
-    connection: &Arc<crate::Connection>,
-) -> Result<()> {
-    let Some(with) = with else {
-        return Ok(());
-    };
-
-    let cte_definitions = collect_cte_definitions(with, program)?;
-    add_ctes_read_by_subqueries_as_outer_refs(
-        &cte_definitions,
-        subquery_table_refs,
-        resolver,
-        program,
-        table_references,
-        connection,
-    )
+/// The CTEs of one WITH clause, and through `outer`, the CTEs of the WITH
+/// clauses around it. This is SQLite's `With`, and `outer` is its `pOuter`.
+#[derive(Debug)]
+pub(crate) struct CteScope<'a> {
+    definitions: Vec<CteDefinition>,
+    outer: Option<&'a CteScope<'a>>,
+    /// The tables of the queries around the query that has the WITH clause.
+    /// See [crate::dialect::Dialect::cte_body_sees_queries_around_its_use].
+    outer_tables: Vec<TableInternalId>,
 }
 
 /// Data needed to plan each reference to a CTE separately.
 ///
 /// Separate plans prevent two references from accidentally sharing table IDs
 /// or cursor IDs unless the CTE is deliberately materialized once.
+#[derive(Debug)]
 struct CteDefinition {
     /// Identifies materialized results shared by references to this CTE.
     cte_id: usize,
@@ -376,237 +252,80 @@ struct CteDefinition {
     select: Select,
     /// Explicit column names from `WITH t(a, b) AS (...)`.
     explicit_columns: Vec<String>,
-    /// Other CTE definitions referenced by this CTE.
-    referenced_cte_indices: SmallVec<[usize; 2]>,
     /// True when `AS MATERIALIZED` requires one stored result.
     materialize_hint: bool,
     /// The CTE body contains a reference to its own name.
     references_itself: bool,
+    /// True while the body is planned. A FROM clause that names the CTE then
+    /// is a circular reference, like SQLite's `Cte.zCteErr`.
+    being_bound: Cell<bool>,
+    /// While the recursive queries of a recursive CTE are planned: the table
+    /// that holds the rows of the previous step, which every use of the name
+    /// reads, as SQLite's recursive reference shares the `Cte`'s table.
+    recursive_input: RefCell<Option<(Table, TableInternalId)>>,
 }
 
-/// Returns the definitions of the CTEs of a WITH clause. This function is not
-/// inlined, so that its values are not in the frame of [parse_from], which is
-/// on the stack one time for each level of nested queries.
-#[inline(never)]
-fn collect_cte_definitions(with: With, program: &mut ProgramBuilder) -> Result<Vec<CteDefinition>> {
-    let mut definitions = Vec::with_capacity(with.ctes.len());
-    let mut referenced_table_names_by_cte = Vec::with_capacity(with.ctes.len());
-
-    for cte in with.ctes {
-        let name = normalize_ident(cte.tbl_name.as_str());
-        if definitions
-            .iter()
-            .any(|definition: &CteDefinition| definition.name == name)
-        {
-            crate::bail_parse_error!("duplicate WITH table name: {}", cte.tbl_name.as_str());
-        }
-
-        let mut referenced_table_names = Vec::new();
-        collect_from_clause_table_refs(&cte.select, &mut referenced_table_names);
-        let references_itself = RecursiveRefCounter { cte_name: &name }
-            .count_select(&cte.select, &mut RecursiveRefScope::new())
-            > 0;
-        referenced_table_names_by_cte.push(referenced_table_names);
-        definitions.push(CteDefinition {
-            cte_id: program.alloc_cte_id(),
-            name,
-            select: cte.select,
-            explicit_columns: cte
-                .columns
+impl<'a> CteScope<'a> {
+    /// Returns the CTEs of `with`, inside the CTEs of `outer`. This function is
+    /// not inlined, so that its values are not in the frame of the planning
+    /// function that calls it, which is on the stack one time for each level
+    /// of nested queries.
+    #[inline(never)]
+    pub(crate) fn new(
+        with: With,
+        outer: Option<&'a CteScope<'a>>,
+        outer_query_refs: &[OuterQueryReference],
+        program: &mut ProgramBuilder,
+    ) -> Result<Self> {
+        let mut definitions = Vec::with_capacity(with.ctes.len());
+        for cte in with.ctes {
+            let name = normalize_ident(cte.tbl_name.as_str());
+            if definitions
                 .iter()
-                .map(|column| normalize_ident(column.col_name.as_str()))
-                .collect(),
-            referenced_cte_indices: SmallVec::new(),
-            materialize_hint: cte.materialized == Materialized::Yes,
-            references_itself,
-        });
-    }
-
-    for (cte_index, referenced_table_names) in referenced_table_names_by_cte.iter().enumerate() {
-        definitions[cte_index].referenced_cte_indices = definitions
-            .iter()
-            .enumerate()
-            .filter(|(candidate_index, definition)| {
-                *candidate_index != cte_index && referenced_table_names.contains(&definition.name)
-            })
-            .map(|(candidate_index, _)| candidate_index)
-            .collect();
-    }
-    Ok(definitions)
-}
-
-/// Collect the table names that a SELECT, its subqueries, and its nested WITH
-/// clauses read in a FROM clause. Used to find the CTEs that a query reads.
-fn collect_from_clause_table_refs(select: &Select, out: &mut Vec<String>) {
-    if let Some(with) = &select.with {
-        for cte in &with.ctes {
-            collect_from_clause_table_refs(&cte.select, out);
+                .any(|definition: &CteDefinition| definition.name == name)
+            {
+                crate::bail_parse_error!("duplicate WITH table name: {}", cte.tbl_name.as_str());
+            }
+            let references_itself = RecursiveRefCounter { cte_name: &name }
+                .count_select(&cte.select, &mut RecursiveRefScope::new())
+                > 0;
+            definitions.push(CteDefinition {
+                cte_id: program.alloc_cte_id(),
+                name,
+                select: cte.select,
+                explicit_columns: cte
+                    .columns
+                    .iter()
+                    .map(|column| normalize_ident(column.col_name.as_str()))
+                    .collect(),
+                materialize_hint: cte.materialized == Materialized::Yes,
+                references_itself,
+                being_bound: Cell::new(false),
+                recursive_input: RefCell::new(None),
+            });
         }
-    }
-    collect_from_select_body(&select.body, out);
-    collect_subquery_table_refs_in_select_exprs(select, out);
-}
-
-fn collect_from_select_body(body: &ast::SelectBody, out: &mut Vec<String>) {
-    collect_from_one_select(&body.select, out);
-    for compound in &body.compounds {
-        collect_from_one_select(&compound.select, out);
-    }
-}
-
-fn collect_from_one_select(one: &ast::OneSelect, out: &mut Vec<String>) {
-    match one {
-        ast::OneSelect::Select { from, .. } => {
-            if let Some(from_clause) = from {
-                collect_from_select_table(&from_clause.select, out);
-                for join in &from_clause.joins {
-                    collect_from_select_table(&join.table, out);
-                }
-            }
-        }
-        ast::OneSelect::Values(_) => {}
-    }
-}
-
-fn collect_from_select_table(table: &ast::SelectTable, out: &mut Vec<String>) {
-    match table {
-        ast::SelectTable::Table(qualified_name, _, _) => {
-            if qualified_name.namespace.is_none() {
-                out.push(normalize_ident(qualified_name.name.as_str()));
-            }
-        }
-        ast::SelectTable::TableCall(qualified_name, args, _) => {
-            if qualified_name.namespace.is_none() {
-                out.push(normalize_ident(qualified_name.name.as_str()));
-            }
-            for arg in args {
-                collect_subquery_table_refs_in_expr(arg, out);
-            }
-        }
-        ast::SelectTable::Select {
-            select: subselect, ..
-        } => {
-            collect_from_clause_table_refs(subselect, out);
-        }
-        ast::SelectTable::Sub(from_clause, _) => {
-            collect_from_select_table(&from_clause.select, out);
-            for join in &from_clause.joins {
-                collect_from_select_table(&join.table, out);
-                if let Some(ast::JoinConstraint::On(expr)) = &join.constraint {
-                    collect_subquery_table_refs_in_expr(expr, out);
-                }
-            }
-        }
-    }
-}
-
-/// Collect table references from subqueries embedded in expressions.
-fn collect_subquery_table_refs_in_select_exprs(select: &Select, out: &mut Vec<String>) {
-    collect_subquery_table_refs_in_one_select(&select.body.select, out);
-    for compound in &select.body.compounds {
-        collect_subquery_table_refs_in_one_select(&compound.select, out);
+        Ok(Self {
+            definitions,
+            outer,
+            outer_tables: outer_query_refs.iter().map(|r| r.internal_id).collect(),
+        })
     }
 
-    for sorted in &select.order_by {
-        collect_subquery_table_refs_in_expr(&sorted.expr, out);
-    }
-
-    if let Some(limit) = &select.limit {
-        collect_subquery_table_refs_in_expr(&limit.expr, out);
-        if let Some(offset) = &limit.offset {
-            collect_subquery_table_refs_in_expr(offset, out);
-        }
-    }
-}
-
-fn collect_subquery_table_refs_in_one_select(one: &ast::OneSelect, out: &mut Vec<String>) {
-    match one {
-        ast::OneSelect::Select {
-            columns,
-            where_clause,
-            group_by,
-            window_clause,
-            distinctness,
-            ..
-        } => {
-            for column in columns {
-                if let ast::ResultColumn::Expr(expr, _) = column {
-                    collect_subquery_table_refs_in_expr(expr, out);
-                }
-            }
-            if let Some(expr) = where_clause {
-                collect_subquery_table_refs_in_expr(expr, out);
-            }
-            if let Some(group_by) = group_by {
-                for expr in &group_by.exprs {
-                    collect_subquery_table_refs_in_expr(expr, out);
-                }
-                if let Some(having) = &group_by.having {
-                    collect_subquery_table_refs_in_expr(having, out);
-                }
-            }
-            collect_subquery_table_refs_in_window_clause(window_clause, out);
-            for expr in distinctness
+    /// The nearest CTE named `name`, and the scope that defines it. Like
+    /// SQLite's `searchWith`.
+    fn find(&self, name: &str) -> Option<(&CteDefinition, &CteScope<'a>)> {
+        let mut scope = self;
+        loop {
+            if let Some(definition) = scope
+                .definitions
                 .iter()
-                .flat_map(|distinctness| distinctness.exprs())
+                .find(|definition| definition.name == name)
             {
-                collect_subquery_table_refs_in_expr(expr, out);
+                return Some((definition, scope));
             }
-            if let ast::OneSelect::Select {
-                from: Some(from), ..
-            } = one
-            {
-                for join in &from.joins {
-                    if let Some(ast::JoinConstraint::On(expr)) = &join.constraint {
-                        collect_subquery_table_refs_in_expr(expr, out);
-                    }
-                }
-            }
-        }
-        ast::OneSelect::Values(rows) => {
-            for row in rows {
-                for expr in row {
-                    collect_subquery_table_refs_in_expr(expr, out);
-                }
-            }
+            scope = scope.outer?;
         }
     }
-}
-
-pub fn collect_subquery_table_refs_in_window_clause(
-    window_clause: &[ast::WindowDef],
-    out: &mut Vec<String>,
-) {
-    for window_def in window_clause {
-        for expr in &window_def.window.partition_by {
-            collect_subquery_table_refs_in_expr(expr, out);
-        }
-        for sorted in &window_def.window.order_by {
-            collect_subquery_table_refs_in_expr(&sorted.expr, out);
-        }
-    }
-}
-
-pub fn collect_subquery_table_refs_in_expr(expr: &Expr, out: &mut Vec<String>) {
-    let _ = walk_expr(expr, &mut |node: &Expr| -> Result<WalkControl> {
-        match node {
-            Expr::Exists(select) | Expr::Subquery(select) => {
-                collect_from_clause_table_refs(select, out);
-                Ok(WalkControl::SkipChildren)
-            }
-            Expr::InSelect {
-                rhs,
-                lhs: _lhs,
-                not: _not,
-            } => {
-                collect_from_clause_table_refs(rhs, out);
-                // The walker does not descend into the subquery, only the
-                // left-hand side expression.
-                Ok(WalkControl::Continue)
-            }
-            _ => Ok(WalkControl::Continue),
-        }
-    });
 }
 
 /// Counts references to a recursive CTE's own name the way SQLite's name
@@ -858,237 +577,67 @@ impl RecursiveRefCounter<'_> {
     }
 }
 
-/// Plans the CTEs that subqueries read and adds them as outer query references.
-/// Like SQLite, a CTE that nothing reads is never planned, so errors in its body
-/// are not reported. This function is not inlined, so that its values are not
-/// in the frame of [parse_from].
-#[inline(never)]
-fn add_ctes_read_by_subqueries_as_outer_refs(
-    cte_definitions: &[CteDefinition],
-    subquery_table_refs: &[String],
-    resolver: &Resolver,
-    program: &mut ProgramBuilder,
-    table_references: &mut TableReferences,
-    connection: &Arc<crate::Connection>,
-) -> Result<()> {
-    let base_outer_query_refs =
-        base_outer_refs_for_cte_planning(table_references.outer_query_refs(), cte_definitions);
-    let ctes_read = ctes_read_by(cte_definitions, subquery_table_refs);
-    for (cte_definition_index, cte_definition) in cte_definitions.iter().enumerate() {
-        if !ctes_read[cte_definition_index] {
-            continue;
-        }
-        let joined_table = plan_cte(
-            cte_definition_index,
-            cte_definitions,
-            &base_outer_query_refs,
-            resolver,
-            program,
-            connection,
-            false,
-        )?;
-        table_references.add_outer_query_reference(OuterQueryReference {
-            identifier: cte_definition.name.clone(),
-            has_alias: false,
-            internal_id: joined_table.internal_id,
-            namespace: joined_table.namespace,
-            table: joined_table.table,
-            join_info: None,
-            col_used_mask: ColumnUsedMask::default(),
-            cte_select: (!cte_definition.references_itself)
-                .then(|| Arc::new(cte_definition.select.clone())),
-            cte_explicit_columns: cte_definition.explicit_columns.clone(),
-            cte_id: Some(cte_definition.cte_id),
-            // This entry only lets a nested FROM clause find the CTE name.
-            cte_definition_only: true,
-            rowid_referenced: false,
-            outer_join_may_null_extend: false,
-            scope_depth: 0,
-        });
-    }
-
-    Ok(())
-}
-
-/// Returns, for each CTE, whether a query that reads the tables named in
-/// `table_refs` reads it, either directly or through another CTE.
-fn ctes_read_by(cte_definitions: &[CteDefinition], table_refs: &[String]) -> Vec<bool> {
-    let mut read = vec![false; cte_definitions.len()];
-    let mut pending: Vec<usize> = cte_definitions
-        .iter()
-        .enumerate()
-        .filter(|(_, definition)| table_refs.contains(&definition.name))
-        .map(|(index, _)| index)
-        .collect();
-    while let Some(index) = pending.pop() {
-        if !read[index] {
-            read[index] = true;
-            pending.extend_from_slice(&cte_definitions[index].referenced_cte_indices);
-        }
-    }
-    read
-}
-
-/// Build a stable outer-scope reference set for CTE planning.
-/// Current WITH-scope CTE entries are excluded to avoid cloning/replanning cascades.
-fn base_outer_refs_for_cte_planning(
-    refs: &[OuterQueryReference],
-    cte_definitions: &[CteDefinition],
-) -> Vec<OuterQueryReference> {
-    refs.iter()
-        .filter(|r| !cte_definitions.iter().any(|cte| cte.name == r.identifier))
-        .cloned()
-        .map(|mut r| {
-            if matches!(r.table, Table::FromClauseSubquery(_)) {
-                r.cte_select = None;
-            }
-            r
-        })
-        .collect()
-}
-
-/// Plans one use of a CTE.
+/// Plans one use of a CTE that `defining_scope` defines.
 ///
-/// Each use gets separate table and cursor IDs unless it shares materialized rows.
-/// This function is on the stack one time for each level of nested CTEs, and
-/// one time for each CTE in a chain of CTEs that read each other. It returns
-/// the table in a [Box], and the work before and after the planning of the
-/// body is in functions that are not inlined, so that its frame stays small.
-#[allow(clippy::too_many_arguments)]
+/// Each use gets separate table and cursor IDs unless it shares materialized
+/// rows. Like SQLite, the body is planned in the scope of the FROM clause that
+/// uses the CTE, and it can name the CTEs of `defining_scope`. A dialect can
+/// hide the queries between that FROM clause and the WITH clause. This function
+/// is on the stack one time for each level of nested CTEs, and one time for
+/// each CTE in a chain of CTEs that read each other, so the work after the
+/// planning of the body is in a function that is not inlined.
 fn plan_cte(
-    cte_definition_index: usize,
-    cte_definitions: &[CteDefinition],
-    base_outer_query_refs: &[OuterQueryReference],
+    cte_definition: &CteDefinition,
+    defining_scope: &CteScope,
+    from_scope: &BindScope,
+    outer_query_refs: &[OuterQueryReference],
     resolver: &Resolver,
     program: &mut ProgramBuilder,
     connection: &Arc<crate::Connection>,
-    validate_explicit_column_count: bool,
 ) -> Result<Box<JoinedTable>> {
-    let cte_definition = &cte_definitions[cte_definition_index];
-    if program.is_cte_being_defined(&cte_definition.name) {
-        crate::bail_parse_error!("circular reference: {}", cte_definition.name);
-    }
-
-    // Plan only the other CTEs this definition names. Planning every preceding
-    // CTE here would repeatedly plan the same transitive dependencies.
-    program.push_cte_being_defined(cte_definition.name.clone());
-    let outer_query_refs = referenced_cte_outer_query_refs(
-        cte_definition,
-        cte_definitions,
-        base_outer_query_refs,
-        resolver,
-        program,
-        connection,
-    );
-    program.pop_cte_being_defined();
-    let outer_query_refs = outer_query_refs?;
-
+    let body_scope = BindScope {
+        ctes: Some(defining_scope),
+        ..*from_scope
+    };
+    let visible_outer_query_refs: Vec<OuterQueryReference>;
+    let outer_query_refs = if resolver
+        .catalog
+        .dialect
+        .cte_body_sees_queries_around_its_use()
+    {
+        outer_query_refs
+    } else {
+        visible_outer_query_refs = outer_query_refs
+            .iter()
+            .filter(|r| defining_scope.outer_tables.contains(&r.internal_id))
+            .cloned()
+            .collect();
+        &visible_outer_query_refs
+    };
+    cte_definition.being_bound.set(true);
     let cte_query_plan = if cte_definition.references_itself {
         prepare_recursive_cte_plan(
             cte_definition,
+            &body_scope,
+            outer_query_refs,
             resolver,
             program,
-            &outer_query_refs,
             connection,
-        )?
+        )
     } else {
-        // A non-recursive CTE cannot read a table or view with the same name.
-        // Keep that name hidden while planning so the lookup reports a circular reference.
-        program.push_cte_being_defined(cte_definition.name.clone());
-        let plan = prepare_select_plan(
+        prepare_select_plan(
             cte_definition.select.clone(),
             resolver,
             program,
-            &outer_query_refs,
+            outer_query_refs,
+            Some(&body_scope),
             QueryDestination::placeholder_for_subquery(),
             connection,
-        );
-        program.pop_cte_being_defined();
-        plan?
+        )
     };
+    cte_definition.being_bound.set(false);
 
-    cte_table_from_plan(
-        cte_definition,
-        cte_query_plan,
-        validate_explicit_column_count,
-        resolver,
-        program,
-    )
-}
-
-/// Returns the outer query references for the body of a CTE. They are
-/// `base_outer_query_refs` and the other CTEs of the same WITH clause that the
-/// body names, which this function plans. This function is not inlined, so
-/// that its values are not in the frame of [plan_cte] while the body is planned.
-#[inline(never)]
-fn referenced_cte_outer_query_refs(
-    cte_definition: &CteDefinition,
-    cte_definitions: &[CteDefinition],
-    base_outer_query_refs: &[OuterQueryReference],
-    resolver: &Resolver,
-    program: &mut ProgramBuilder,
-    connection: &Arc<crate::Connection>,
-) -> Result<Vec<OuterQueryReference>> {
-    let mut outer_query_refs = base_outer_query_refs.to_vec();
-    for &referenced_cte_index in &cte_definition.referenced_cte_indices {
-        let referenced_cte_name = &cte_definitions[referenced_cte_index].name;
-        if outer_query_refs
-            .iter()
-            .any(|reference| &reference.identifier == referenced_cte_name)
-        {
-            continue;
-        }
-        // The plan of this CTE holds the plan of the CTE that it reads, so a
-        // chain of CTEs in one WITH clause nests its plans one in another.
-        let nested_query = resolver.enter_nested_query()?;
-        let referenced_cte_table = plan_cte(
-            referenced_cte_index,
-            cte_definitions,
-            base_outer_query_refs,
-            resolver,
-            program,
-            connection,
-            false,
-        )?;
-        drop(nested_query);
-        push_referenced_cte_outer_query_ref(
-            &mut outer_query_refs,
-            &referenced_cte_table,
-            cte_definitions[referenced_cte_index].cte_id,
-        );
-    }
-    Ok(outer_query_refs)
-}
-
-/// Adds a CTE that the body of another CTE names to the outer query references
-/// of that body. This function is not inlined, so that its large
-/// [OuterQueryReference] is not in the frame of [referenced_cte_outer_query_refs]
-/// while the CTEs of a chain are planned.
-#[inline(never)]
-fn push_referenced_cte_outer_query_ref(
-    outer_query_refs: &mut Vec<OuterQueryReference>,
-    referenced_cte_table: &JoinedTable,
-    cte_id: usize,
-) {
-    outer_query_refs.push(OuterQueryReference {
-        identifier: referenced_cte_table.identifier.clone(),
-        has_alias: referenced_cte_table.has_alias,
-        internal_id: referenced_cte_table.internal_id,
-        table: referenced_cte_table.table.clone(),
-        namespace: referenced_cte_table.namespace,
-        join_info: None,
-        col_used_mask: ColumnUsedMask::default(),
-        cte_select: None,
-        cte_explicit_columns: vec![],
-        cte_id: Some(cte_id),
-        // This entry only lets the body's FROM clause find the sibling
-        // CTE by name; its columns become visible when a FROM clause
-        // actually adds the table.
-        cte_definition_only: true,
-        rowid_referenced: false,
-        outer_join_may_null_extend: false,
-        scope_depth: 0,
-    });
+    cte_table_from_plan(cte_definition, cte_query_plan?, resolver, program)
 }
 
 /// Makes the table of one use of a CTE from the plan of its body. This
@@ -1098,7 +647,6 @@ fn push_referenced_cte_outer_query_ref(
 fn cte_table_from_plan(
     cte_definition: &CteDefinition,
     cte_query_plan: Plan,
-    validate_explicit_column_count: bool,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
 ) -> Result<Box<JoinedTable>> {
@@ -1108,19 +656,15 @@ fn cte_table_from_plan(
         Some(cte_definition.explicit_columns.as_slice())
     };
 
-    // SQLite defers explicit column-count validation until the CTE is actually
-    // referenced, so preplanned visibility-only copies must not raise here.
-    if validate_explicit_column_count {
-        if let Some(columns) = explicit_columns {
-            let result_column_count = cte_query_plan.select_result_columns().len();
-            if columns.len() != result_column_count {
-                crate::bail_parse_error!(
-                    "table {} has {} columns but {} column names were provided",
-                    cte_definition.name,
-                    result_column_count,
-                    columns.len()
-                );
-            }
+    if let Some(columns) = explicit_columns {
+        let result_column_count = cte_query_plan.select_result_columns().len();
+        if columns.len() != result_column_count {
+            crate::bail_parse_error!(
+                "table {} has {} columns but {} column names were provided",
+                cte_definition.name,
+                result_column_count,
+                columns.len()
+            );
         }
     }
 
@@ -1145,46 +689,55 @@ fn cte_table_from_plan(
 
 /// Plans the body of a recursive CTE.
 ///
-/// This function is on the stack one time for each level of nested recursive
-/// CTEs. The checks before the planning of the initial and recursive queries,
-/// and the work after it, are in functions that are not inlined, so that their
-/// values are not in this frame while the queries are planned.
+/// The recursive queries read the rows of the previous step from
+/// `recursive_input` of the definition. This function is on the stack one
+/// time for each level of nested recursive CTEs. The checks before the
+/// planning of the initial and recursive queries, and the work after it, are
+/// in functions that are not inlined, so that their values are not in this
+/// frame while the queries are planned.
 #[inline(never)]
 fn prepare_recursive_cte_plan(
     cte_definition: &CteDefinition,
+    body_scope: &BindScope,
+    outer_query_refs: &[OuterQueryReference],
     resolver: &Resolver,
     program: &mut ProgramBuilder,
-    outer_query_refs: &[OuterQueryReference],
     connection: &Arc<crate::Connection>,
 ) -> Result<Plan> {
     let select = &cte_definition.select;
     let (first_recursive_query_index, recursive_compound_operator) =
         find_recursive_cte_queries(cte_definition)?;
+    // Both arms read the same CTEs of the WITH clause of the body, so that a
+    // MATERIALIZED CTE is computed once, as in SQLite.
+    let ctes = select
+        .with
+        .clone()
+        .map(|with| CteScope::new(with, body_scope.ctes, outer_query_refs, program))
+        .transpose()?;
+    let body_scope = &BindScope {
+        ctes: ctes.as_ref().or(body_scope.ctes),
+        ..*body_scope
+    };
 
     let initial_query = prepare_select_plan_from_arms(
         select.body.select.clone(),
         select.body.compounds[..first_recursive_query_index - 1]
             .iter()
             .cloned(),
-        select.with.clone(),
+        None,
         vec![],
         None,
         resolver,
         program,
         outer_query_refs,
+        Some(body_scope),
         QueryDestination::placeholder_for_subquery(),
         connection,
         false,
     )?;
 
-    let (input_table_id, recursive_query_outer_refs) = recursive_query_outer_refs(
-        cte_definition,
-        &initial_query,
-        outer_query_refs,
-        resolver,
-        program,
-    )?;
-
+    let input_table_id =
+        set_recursive_input_table(cte_definition, &initial_query, resolver, program)?;
     let recursive_query = prepare_select_plan_from_arms(
         select.body.compounds[first_recursive_query_index - 1]
             .select
@@ -1195,21 +748,23 @@ fn prepare_recursive_cte_plan(
                 operator: ast::CompoundOperator::UnionAll,
                 select: compound.select.clone(),
             }),
-        select.with.clone(),
+        None,
         vec![],
         None,
         resolver,
         program,
-        &recursive_query_outer_refs,
+        outer_query_refs,
+        Some(body_scope),
         QueryDestination::placeholder_for_subquery(),
         connection,
         false,
-    )?;
+    );
+    cte_definition.recursive_input.replace(None);
 
     finish_recursive_cte_plan(
         cte_definition,
         initial_query,
-        recursive_query,
+        recursive_query?,
         input_table_id,
         recursive_compound_operator,
         resolver,
@@ -1295,18 +850,17 @@ fn find_recursive_cte_queries(
 }
 
 /// Makes the input table of a recursive CTE from the plan of its initial
-/// query. Returns the ID of the input table, and the outer query references of
-/// the recursive query: `outer_query_refs` and the input table. This function
-/// is not inlined, so that its large values are not in the frame of
-/// [prepare_recursive_cte_plan] while the queries are planned.
+/// query, and sets it as `recursive_input` of the definition. Returns the ID
+/// of the input table. This function is not inlined, so that its large values
+/// are not in the frame of [prepare_recursive_cte_plan] while the queries are
+/// planned.
 #[inline(never)]
-fn recursive_query_outer_refs(
+fn set_recursive_input_table(
     cte_definition: &CteDefinition,
     initial_query: &Plan,
-    outer_query_refs: &[OuterQueryReference],
     resolver: &Resolver,
     program: &mut ProgramBuilder,
-) -> Result<(TableInternalId, Vec<OuterQueryReference>)> {
+) -> Result<TableInternalId> {
     let explicit_columns = (!cte_definition.explicit_columns.is_empty())
         .then_some(cte_definition.explicit_columns.as_slice());
     if let Some(columns) = explicit_columns {
@@ -1329,25 +883,10 @@ fn recursive_query_outer_refs(
         resolver,
     )?;
     let input_table_id = input_table.internal_id;
-
-    let mut recursive_query_outer_refs = outer_query_refs.to_vec();
-    recursive_query_outer_refs.push(OuterQueryReference {
-        identifier: cte_definition.name.clone(),
-        has_alias: false,
-        internal_id: input_table.internal_id,
-        table: input_table.table,
-        namespace: input_table.namespace,
-        join_info: None,
-        col_used_mask: ColumnUsedMask::default(),
-        cte_select: None,
-        cte_explicit_columns: cte_definition.explicit_columns.clone(),
-        cte_id: None,
-        cte_definition_only: false,
-        rowid_referenced: false,
-        outer_join_may_null_extend: false,
-        scope_depth: 0,
-    });
-    Ok((input_table_id, recursive_query_outer_refs))
+    cte_definition
+        .recursive_input
+        .replace(Some((input_table.table, input_table_id)));
+    Ok(input_table_id)
 }
 
 /// Makes the plan of a recursive CTE from the plans of its initial and
@@ -1446,7 +985,7 @@ fn parse_from_clause_table(
     program: &mut ProgramBuilder,
     table_references: &mut TableReferences,
     vtab_predicates: &mut Vec<Expr>,
-    cte_definitions: &[CteDefinition],
+    from_scope: &BindScope,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
     match table.as_ref() {
@@ -1455,7 +994,7 @@ fn parse_from_clause_table(
             resolver,
             program,
             table_references,
-            cte_definitions,
+            from_scope,
             connection,
         ),
         ast::SelectTable::Table(..) | ast::SelectTable::TableCall(..) => parse_named_table(
@@ -1464,7 +1003,7 @@ fn parse_from_clause_table(
             program,
             table_references,
             vtab_predicates,
-            cte_definitions,
+            from_scope,
             connection,
         ),
         ast::SelectTable::Sub(from_clause, _) if from_clause.joins.is_empty() => {
@@ -1474,7 +1013,7 @@ fn parse_from_clause_table(
                 program,
                 table_references,
                 vtab_predicates,
-                cte_definitions,
+                from_scope,
                 connection,
             )
         }
@@ -1483,7 +1022,7 @@ fn parse_from_clause_table(
             resolver,
             program,
             table_references,
-            cte_definitions,
+            from_scope,
             connection,
         ),
     }
@@ -1513,7 +1052,7 @@ fn parse_named_table(
     program: &mut ProgramBuilder,
     table_references: &mut TableReferences,
     vtab_predicates: &mut Vec<Expr>,
-    cte_definitions: &[CteDefinition],
+    from_scope: &BindScope,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
     match table.as_ref() {
@@ -1521,7 +1060,7 @@ fn parse_named_table(
             table_references,
             resolver,
             program,
-            cte_definitions,
+            from_scope,
             vtab_predicates,
             qualified_name,
             maybe_alias.as_ref(),
@@ -1533,7 +1072,7 @@ fn parse_named_table(
             table_references,
             resolver,
             program,
-            cte_definitions,
+            from_scope,
             vtab_predicates,
             qualified_name,
             maybe_alias.as_ref(),
@@ -1553,7 +1092,7 @@ fn parse_one_source_group(
     program: &mut ProgramBuilder,
     table_references: &mut TableReferences,
     vtab_predicates: &mut Vec<Expr>,
-    cte_definitions: &[CteDefinition],
+    from_scope: &BindScope,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
     // SQLite unwraps a one-source group. An outer alias replaces the
@@ -1567,7 +1106,7 @@ fn parse_one_source_group(
         program,
         table_references,
         vtab_predicates,
-        cte_definitions,
+        from_scope,
         connection,
     )
 }
@@ -1584,34 +1123,26 @@ fn parse_subquery_table(
     resolver: &Resolver,
     program: &mut ProgramBuilder,
     table_references: &mut TableReferences,
-    cte_definitions: &[CteDefinition],
+    from_scope: &BindScope,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
     let ast::SelectTable::Select {
-        select: subselect,
         alias: maybe_alias,
         lateral,
+        ..
     } = &mut *table
     else {
         unreachable!("the table is a subquery");
     };
     let maybe_alias = maybe_alias.take();
     let lateral = *lateral && !table_references.joined_tables().is_empty();
-    let outer_query_refs_for_subquery = subquery_outer_query_refs(
-        subselect,
-        lateral,
-        table_references,
-        cte_definitions,
-        resolver,
-        program,
-        connection,
-    )?;
     let subplan = prepare_subquery_plan(
         table,
         lateral,
         resolver,
         program,
-        &outer_query_refs_for_subquery,
+        table_references,
+        from_scope,
         connection,
     )?;
     add_subquery_table(subplan, maybe_alias, table_references, resolver, program)
@@ -1626,7 +1157,8 @@ fn prepare_subquery_plan(
     lateral: bool,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
-    outer_query_refs: &[OuterQueryReference],
+    table_references: &TableReferences,
+    from_scope: &BindScope,
     connection: &Arc<crate::Connection>,
 ) -> Result<Plan> {
     let ast::SelectTable::Select {
@@ -1636,108 +1168,54 @@ fn prepare_subquery_plan(
         unreachable!("the table is a subquery");
     };
     if lateral {
-        prepare_lateral_subquery_plan(subselect, resolver, program, outer_query_refs, connection)
+        prepare_lateral_subquery_plan(
+            subselect,
+            resolver,
+            program,
+            table_references,
+            from_scope,
+            connection,
+        )
     } else {
         prepare_select_plan(
             subselect,
             resolver,
             program,
-            outer_query_refs,
+            table_references.outer_query_refs(),
+            Some(from_scope),
             QueryDestination::placeholder_for_subquery(),
             connection,
         )
     }
 }
 
-/// Returns the outer query references of a subquery in a FROM clause. It also
-/// plans the CTEs of the enclosing query that the subquery reads, so that
-/// their names are visible in the subquery. This function is not inlined, so
-/// that its values are not in the frame of [parse_subquery_table] while the
-/// subquery is planned.
-#[inline(never)]
-fn subquery_outer_query_refs(
-    subselect: &Select,
-    lateral: bool,
-    table_references: &TableReferences,
-    cte_definitions: &[CteDefinition],
-    resolver: &Resolver,
-    program: &mut ProgramBuilder,
-    connection: &Arc<crate::Connection>,
-) -> Result<Vec<OuterQueryReference>> {
-    let mut outer_query_refs_for_subquery: Vec<OuterQueryReference> = if lateral {
-        outer_query_refs_for_correlated_subquery(table_references)?
-            .into_iter()
-            .collect()
-    } else {
-        table_references.outer_query_refs().to_vec()
-    };
-    // Make the parent's CTEs visible while planning this inline subquery.
-    let base_outer_query_refs_for_subquery =
-        base_outer_refs_for_cte_planning(table_references.outer_query_refs(), cte_definitions);
-    let mut subquery_table_refs = Vec::new();
-    collect_from_clause_table_refs(subselect, &mut subquery_table_refs);
-    let ctes_read = ctes_read_by(cte_definitions, &subquery_table_refs);
-    for (cte_definition_index, cte_definition) in cte_definitions.iter().enumerate() {
-        if !ctes_read[cte_definition_index] {
-            continue;
-        }
-        let already_visible = outer_query_refs_for_subquery.iter().any(|reference| {
-            reference.identifier == cte_definition.name
-                && reference.cte_id == Some(cte_definition.cte_id)
-        });
-        if already_visible {
-            continue;
-        }
-        // This plan only makes the name visible. A later FROM lookup performs
-        // the real CTE use and validates its explicit column list.
-        let cte_table = plan_cte(
-            cte_definition_index,
-            cte_definitions,
-            &base_outer_query_refs_for_subquery,
-            resolver,
-            program,
-            connection,
-            false,
-        )?;
-        outer_query_refs_for_subquery.push(OuterQueryReference {
-            identifier: cte_definition.name.clone(),
-            has_alias: false,
-            internal_id: cte_table.internal_id,
-            namespace: cte_table.namespace,
-            table: cte_table.table,
-            join_info: None,
-            col_used_mask: ColumnUsedMask::default(),
-            cte_select: (!cte_definition.references_itself)
-                .then(|| Arc::new(cte_definition.select.clone())),
-            cte_explicit_columns: cte_definition.explicit_columns.clone(),
-            cte_id: Some(cte_definition.cte_id),
-            cte_definition_only: true,
-            rowid_referenced: false,
-            outer_join_may_null_extend: false,
-            scope_depth: 0,
-        });
-    }
-
-    Ok(outer_query_refs_for_subquery)
-}
-
-/// Plans a LATERAL subquery of a FROM clause. This function is not inlined,
-/// so that its values are not in the frame of [parse_subquery_table] while a
-/// subquery that is not LATERAL is planned.
+/// Plans a LATERAL subquery of a FROM clause. The subquery can name the
+/// tables on its left, which are a scope without aliases between the subquery
+/// and `from_scope`. This function is not inlined, so that its values are not
+/// in the frame of [parse_subquery_table] while a subquery that is not LATERAL
+/// is planned.
 #[inline(never)]
 fn prepare_lateral_subquery_plan(
     select: Select,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
-    outer_query_refs: &[OuterQueryReference],
+    table_references: &TableReferences,
+    from_scope: &BindScope,
     connection: &Arc<crate::Connection>,
 ) -> Result<Plan> {
+    let lateral_scope = BindScope {
+        parent: Some(from_scope),
+        ctes: from_scope.ctes,
+        ..BindScope::default()
+    };
+    let outer_query_refs = lateral_scope.flatten(table_references)?;
     resolver.begin_collecting_aggregates_from_subqueries();
     let plan = prepare_select_plan(
         select,
         resolver,
         program,
-        outer_query_refs,
+        &outer_query_refs,
+        Some(&lateral_scope),
         QueryDestination::placeholder_for_subquery(),
         connection,
     );
@@ -1799,7 +1277,7 @@ fn parse_join_group_table(
     resolver: &Resolver,
     program: &mut ProgramBuilder,
     table_references: &mut TableReferences,
-    cte_definitions: &[CteDefinition],
+    from_scope: &BindScope,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
     let ast::SelectTable::Sub(from_clause, maybe_alias) = *table else {
@@ -1829,20 +1307,12 @@ fn parse_join_group_table(
         order_by: Vec::new(),
         limit: None,
     };
-    let outer_query_refs_for_subquery = subquery_outer_query_refs(
-        &join_select,
-        false,
-        table_references,
-        cte_definitions,
-        resolver,
-        program,
-        connection,
-    )?;
     let subplan = prepare_select_plan(
         join_select,
         resolver,
         program,
-        &outer_query_refs_for_subquery,
+        table_references.outer_query_refs(),
+        Some(from_scope),
         QueryDestination::placeholder_for_subquery(),
         connection,
     )?;
@@ -2073,7 +1543,7 @@ fn parse_table(
     table_references: &mut TableReferences,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
-    cte_definitions: &[CteDefinition],
+    from_scope: &BindScope,
     vtab_predicates: &mut Vec<Expr>,
     qualified_name: &QualifiedName,
     maybe_alias: Option<&As>,
@@ -2085,58 +1555,17 @@ fn parse_table(
     let table_name = &qualified_name.name;
 
     if qualified_name.namespace.is_none() {
-        // Each CTE use gets its own table and cursor IDs unless it shares materialized rows.
-        if let Some(cte_definition_index) = cte_definitions
-            .iter()
-            .position(|definition| definition.name == normalized_qualified_name)
+        if let Some((cte_definition, defining_scope)) = from_scope
+            .ctes
+            .and_then(|ctes| ctes.find(&normalized_qualified_name))
         {
-            if !args.is_empty() {
-                crate::bail_parse_error!("'{}' is not a function", table_name.as_str());
-            }
-            let planning_outer_query_refs = base_outer_refs_for_cte_planning(
-                table_references.outer_query_refs(),
-                cte_definitions,
-            );
-            // Only a real FROM/JOIN use should report an explicit column-count mismatch.
-            let cte_table = plan_cte(
-                cte_definition_index,
-                cte_definitions,
-                &planning_outer_query_refs,
-                resolver,
-                program,
-                connection,
-                true,
-            )?;
-            add_cte_table(
-                table_references,
-                cte_table,
-                &normalized_qualified_name,
-                maybe_alias,
-            );
-            return Ok(());
-        }
-
-        // A non-recursive CTE cannot read its own name, even when a table or view
-        // with that name exists. A CTE with that name that is visible here comes
-        // from a WITH clause inside the definition, and it hides the name.
-        if program.is_cte_being_defined(&normalized_qualified_name)
-            && table_references
-                .find_cte_outer_query_ref_by_identifier(&normalized_qualified_name)
-                .is_none()
-        {
-            crate::bail_parse_error!("circular reference: {}", table_name.as_str());
-        }
-
-        // A CTE can read another CTE defined by the surrounding WITH clause.
-        if table_references
-            .find_cte_outer_query_ref_by_identifier(&normalized_qualified_name)
-            .is_some()
-        {
-            return parse_outer_cte_table(
+            return parse_cte_table(
                 table_references,
                 resolver,
                 program,
-                normalized_qualified_name,
+                cte_definition,
+                defining_scope,
+                from_scope,
                 table_name,
                 maybe_alias,
                 args,
@@ -2209,182 +1638,96 @@ fn parse_table(
     )
 }
 
-/// Adds a planned use of a CTE of the current WITH clause to `table_references`.
-/// This function is not inlined, so that the [JoinedTable] that it moves is not
-/// in the frame of [parse_table].
-#[inline(never)]
-fn add_cte_table(
-    table_references: &mut TableReferences,
-    mut cte_table: Box<JoinedTable>,
-    cte_name: &str,
-    maybe_alias: Option<&As>,
-) {
-    // If there's an alias provided, update the identifier to use that alias
-    if let Some(a) = maybe_alias {
-        cte_table.identifier = normalize_ident(a.name().as_str());
-        cte_table.has_alias = true;
-    }
-
-    // Mark the pre-planned outer_query_ref as "CTE definition only" so it is
-    // still available for CTE lookup in subquery FROM clauses (e.g.
-    // EXISTS (SELECT 1 FROM <cte_name> ...)), but no longer participates in
-    // column resolution. Column resolution now goes through the joined_table
-    // which has the alias (if any) or the original name.
-    table_references.mark_outer_query_ref_cte_definition_only(cte_name);
-
-    table_references.add_joined_table(*cte_table);
-}
-
-/// Plans a use of a CTE that a surrounding WITH clause defines, and adds it to
-/// `table_references`.
+/// Adds a use of the CTE `cte_definition`, which `defining_scope` defines, to
+/// `table_references`, like SQLite's `resolveFromTermToCte`.
 ///
 /// This function is on the stack one time for each level of nested queries
-/// that read such a CTE. The work after the planning of the CTE is in
-/// functions that are not inlined, so that their values are not in this frame
-/// while the CTE is planned.
+/// that read a CTE. The work after the planning of the CTE is in functions
+/// that are not inlined, so that their values are not in this frame while the
+/// CTE is planned.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn parse_outer_cte_table(
+fn parse_cte_table(
     table_references: &mut TableReferences,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
-    normalized_qualified_name: String,
+    cte_definition: &CteDefinition,
+    defining_scope: &CteScope,
+    from_scope: &BindScope,
     table_name: &ast::Name,
     maybe_alias: Option<&As>,
     args: &[Box<Expr>],
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
-    let outer_ref = table_references
-        .find_cte_outer_query_ref_by_identifier(&normalized_qualified_name)
-        .expect("the caller found the CTE in the outer query references");
-    if !args.is_empty() {
-        if matches!(outer_ref.table, Table::RecursiveCteInput(_)) {
+    if let Some((input_table, input_table_id)) = cte_definition.recursive_input.borrow().clone() {
+        if !args.is_empty() {
             // SQLite resolves the recursive self-reference as a plain
             // table with zero table-valued-function parameters.
             crate::bail_parse_error!("too many arguments on {}() - max 0", table_name.as_str());
         }
-        crate::bail_parse_error!("'{}' is not a function", table_name.as_str());
-    }
-    let Some(cte_select) = outer_ref.cte_select.clone() else {
-        let outer_table = outer_ref.table.clone();
-        let outer_internal_id = outer_ref.internal_id;
-        return add_outer_cte_reference_table(
+        add_recursive_input_table(
             table_references,
-            program,
-            normalized_qualified_name,
-            outer_table,
-            outer_internal_id,
+            &cte_definition.name,
+            input_table,
+            input_table_id,
             maybe_alias,
         );
-    };
-    let cte_explicit_columns = outer_ref.cte_explicit_columns.clone();
-    let cte_id = outer_ref.cte_id;
-    let materialize_hint = match &outer_ref.table {
-        Table::FromClauseSubquery(subquery) => subquery.materialize_hint(),
-        _ => false,
-    };
-    // Plan each use separately so two uses do not receive the same
-    // table or cursor IDs.
-    let cte_query_plan = prepare_select_plan(
-        ast::Select::clone(&cte_select),
+        return Ok(());
+    }
+    if cte_definition.being_bound.get() {
+        crate::bail_parse_error!("circular reference: {}", cte_definition.name);
+    }
+    if !args.is_empty() {
+        crate::bail_parse_error!("'{}' is not a function", table_name.as_str());
+    }
+    let cte_table = plan_cte(
+        cte_definition,
+        defining_scope,
+        from_scope,
+        table_references.outer_query_refs(),
         resolver,
         program,
-        table_references.outer_query_refs(),
-        QueryDestination::placeholder_for_subquery(),
         connection,
     )?;
-    add_outer_cte_plan_table(
-        table_references,
-        resolver,
-        program,
-        normalized_qualified_name,
-        cte_query_plan,
-        &cte_explicit_columns,
-        cte_id,
-        materialize_hint,
-        maybe_alias,
-    )
-}
-
-/// Adds a planned use of a CTE that a surrounding WITH clause defines to
-/// `table_references`. This function is not inlined, so that its large
-/// [JoinedTable] is not in the frame of [parse_outer_cte_table] while the CTE
-/// is planned.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn add_outer_cte_plan_table(
-    table_references: &mut TableReferences,
-    resolver: &Resolver,
-    program: &mut ProgramBuilder,
-    normalized_qualified_name: String,
-    cte_query_plan: Plan,
-    cte_explicit_columns: &[String],
-    cte_id: Option<usize>,
-    materialize_hint: bool,
-    maybe_alias: Option<&As>,
-) -> Result<()> {
-    let explicit_columns = if cte_explicit_columns.is_empty() {
-        None
-    } else {
-        Some(cte_explicit_columns)
-    };
-    // SQLite reports an explicit column-count mismatch only when the CTE is used.
-    if let Some(columns) = explicit_columns {
-        let result_column_count = cte_query_plan.select_result_columns().len();
-        if columns.len() != result_column_count {
-            crate::bail_parse_error!(
-                "table {} has {} columns but {} column names were provided",
-                normalized_qualified_name,
-                result_column_count,
-                columns.len()
-            );
-        }
-    }
-    let alias = maybe_alias.map(|a| normalize_ident(a.name().as_str()));
-    let mut joined_table = JoinedTable::new_subquery_from_plan(
-        normalized_qualified_name,
-        cte_query_plan,
-        None,
-        program.table_reference_counter.next(),
-        explicit_columns,
-        cte_id,
-        materialize_hint,
-        resolver,
-    )?;
-    if let Some(alias) = alias {
-        joined_table.identifier = alias;
-        joined_table.has_alias = true;
-    }
-    table_references.add_joined_table(joined_table);
+    add_cte_table(table_references, cte_table, maybe_alias);
     Ok(())
 }
 
-/// Adds a use of a CTE that a surrounding WITH clause defines, and that has no
-/// SELECT to plan again, to `table_references`. The input of a recursive CTE
-/// is such a CTE.
+/// Adds a planned use of a CTE to `table_references`. This function is not
+/// inlined, so that the [JoinedTable] that it moves is not in the frame of
+/// [parse_cte_table].
 #[inline(never)]
-fn add_outer_cte_reference_table(
+fn add_cte_table(
     table_references: &mut TableReferences,
-    program: &mut ProgramBuilder,
-    normalized_qualified_name: String,
-    outer_table: Table,
-    outer_internal_id: TableInternalId,
+    mut cte_table: Box<JoinedTable>,
     maybe_alias: Option<&As>,
-) -> Result<()> {
+) {
+    if let Some(a) = maybe_alias {
+        cte_table.identifier = normalize_ident(a.name().as_str());
+        cte_table.has_alias = true;
+    }
+    table_references.add_joined_table(*cte_table);
+}
+
+/// Adds a use of the input table of a recursive CTE to `table_references`.
+/// All recursive queries read the same one-row pseudo-cursor, so each use
+/// keeps the ID of the input table.
+#[inline(never)]
+fn add_recursive_input_table(
+    table_references: &mut TableReferences,
+    cte_name: &str,
+    input_table: Table,
+    input_table_id: TableInternalId,
+    maybe_alias: Option<&As>,
+) {
     let alias = maybe_alias.map(|a| normalize_ident(a.name().as_str()));
-    // All recursive arms read the same one-row pseudo-cursor.
-    let internal_id = if matches!(outer_table, Table::RecursiveCteInput(_)) {
-        outer_internal_id
-    } else {
-        program.table_reference_counter.next()
-    };
     table_references.add_joined_table(JoinedTable {
-        op: Operation::default_scan_for(&outer_table),
+        op: Operation::default_scan_for(&input_table),
         unmatched_right_rows_plan: None,
-        table: outer_table,
+        table: input_table,
         has_alias: alias.is_some(),
-        identifier: alias.unwrap_or(normalized_qualified_name),
-        internal_id,
+        identifier: alias.unwrap_or_else(|| cte_name.to_string()),
+        internal_id: input_table_id,
         join_info: None,
         col_used_mask: ColumnUsedMask::default(),
         column_use_counts: Vec::new(),
@@ -2394,7 +1737,6 @@ fn add_outer_cte_reference_table(
         plan_estimate: None,
         row_filter: None,
     });
-    Ok(())
 }
 
 /// Adds a table or a virtual table of the schema to `table_references`.
@@ -2569,6 +1911,7 @@ fn parse_view_table(
                 resolver,
                 program,
                 table_references.outer_query_refs(),
+                None,
                 QueryDestination::placeholder_for_subquery(),
                 connection,
             )
@@ -2766,7 +2109,7 @@ fn parse_join(
     join: ast::JoinedSelectTable,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
-    cte_definitions: &[CteDefinition],
+    from_scope: &BindScope,
     out_where_clause: &mut Vec<WhereTerm>,
     vtab_predicates: &mut Vec<Expr>,
     table_references: &mut TableReferences,
@@ -2786,7 +2129,7 @@ fn parse_join(
         program,
         table_references,
         vtab_predicates,
-        cte_definitions,
+        from_scope,
         connection,
     )?;
     plan_join_constraint(
@@ -2913,14 +2256,6 @@ fn plan_join_constraint(
                 break_predicate_at_and_boundaries(*expr, out_where_clause);
                 for predicate in out_where_clause[start_idx..].iter_mut() {
                     predicate.origin = WhereTermOrigin::Join(join_origin);
-                    bind_and_rewrite_expr_except(
-                        &mut predicate.expr,
-                        Some(table_references),
-                        None,
-                        resolver,
-                        BindingBehavior::TryResultColumnsFirst,
-                        &hidden_tables,
-                    )?;
                 }
             }
             ast::JoinConstraint::Using(distinct_names) => {

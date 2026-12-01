@@ -18,8 +18,8 @@ use crate::translate::{
     expr::expr_type::{column_type, type_of, type_ordering, ExprType, TypeEnv},
     expr::{
         bind_and_rewrite_expr, emit_stored_column, emit_table_column, translate_condition_expr,
-        translate_expr, unwrap_parens, walk_expr, walk_expr_mut, BindingBehavior,
-        ConditionMetadata, WalkControl,
+        translate_expr, unwrap_parens, walk_expr, walk_expr_mut, BindScope, ConditionMetadata,
+        WalkControl,
     },
     insert::format_unique_violation_desc,
     plan::{ColumnUsedMask, IterationDirection, JoinedTable, Operation, Scan, TableReferences},
@@ -1417,9 +1417,8 @@ fn emit_index_column_value_from_cursor(
         bind_and_rewrite_expr(
             &mut expr,
             Some(table_references),
-            None,
+            &BindScope::default(),
             resolver,
-            BindingBehavior::ResultColumnsNotAllowed,
         )?;
         let self_table_context = SelfTableContext::ForSelect {
             table_ref_id,

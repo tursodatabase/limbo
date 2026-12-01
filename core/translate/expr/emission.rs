@@ -136,9 +136,8 @@ pub fn process_returning_clause(
                 bind_and_rewrite_expr(
                     expr,
                     Some(table_references),
-                    None,
+                    &BindScope::default(),
                     resolver,
-                    BindingBehavior::TryResultColumnsFirst,
                 )?;
 
                 let vec_size = expr_vector_size(expr)?;
