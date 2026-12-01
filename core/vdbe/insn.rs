@@ -1047,6 +1047,14 @@ pub enum Insn {
     /// Input: reg = record-format BLOB. Output: reg = PG array text like '{1,2,3}'.
     ArrayDecode {
         reg: usize,
+        /// Writes each element, when the type of the elements has an OUTPUT.
+        element_output: Option<crate::types::TextOutput>,
+    },
+
+    /// Replace a non-NULL value with its text written by the OUTPUT of its type.
+    ValueOutput {
+        reg: usize,
+        output: crate::types::TextOutput,
     },
 
     /// Access element at index from a record-format array BLOB.
@@ -2532,6 +2540,7 @@ impl InsnVariants {
             InsnVariants::TypeConversion => execute::op_type_conversion,
             InsnVariants::ArrayEncode => execute::op_array_encode,
             InsnVariants::ArrayDecode => execute::op_array_decode,
+            InsnVariants::ValueOutput => execute::op_value_output,
             InsnVariants::ArrayElement => execute::op_array_element,
             InsnVariants::ArrayLength => execute::op_array_length,
             InsnVariants::ArrayLowerBound => execute::op_array_lower_bound,

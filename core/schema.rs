@@ -499,6 +499,9 @@ pub struct TypeDef {
     /// `Schema::refuses_non_text_input`). False for a domain, user type and
     /// STRUCT or UNION; a domain takes the answer of the types under it.
     pub casts_to_numbers_and_booleans: bool,
+    /// OUTPUT of the type (see `Type::output`). None for a domain, a user
+    /// type and a STRUCT or UNION.
+    pub output: Option<crate::types::TextOutput>,
     /// Whether a PRIMARY KEY of one column of the type is the rowid of its
     /// table (see `Type::can_be_rowid_alias`). False for a domain, a user
     /// type and a STRUCT or UNION.
@@ -839,6 +842,7 @@ impl TypeDef {
                     stored_form_sorts_in_value_order: false,
                     is_type_of_conditions: false,
                     casts_to_numbers_and_booleans: false,
+                    output: None,
                     can_be_rowid_alias: false,
                     array_element: None,
                     sql,
@@ -878,6 +882,7 @@ impl TypeDef {
                     stored_form_sorts_in_value_order: false,
                     is_type_of_conditions: false,
                     casts_to_numbers_and_booleans: false,
+                    output: None,
                     can_be_rowid_alias: false,
                     array_element: None,
                     sql,
@@ -911,6 +916,7 @@ impl TypeDef {
             stored_form_sorts_in_value_order: ty.stored_form_sorts_in_value_order(),
             is_type_of_conditions: ty.is_type_of_conditions(),
             casts_to_numbers_and_booleans: ty.casts_to_numbers_and_booleans(),
+            output: ty.output(),
             can_be_rowid_alias: ty.can_be_rowid_alias(),
             array_element: ty.array_element().map(str::to_string),
             sql,
@@ -951,6 +957,7 @@ impl TypeDef {
             stored_form_sorts_in_value_order: false,
             is_type_of_conditions: false,
             casts_to_numbers_and_booleans: false,
+            output: None,
             can_be_rowid_alias: false,
             array_element: None,
             sql,
@@ -2322,6 +2329,20 @@ impl Schema {
     /// CREATE TABLE validation, CAST).
     pub fn get_type_def_unchecked(&self, type_name: &str) -> Option<&Arc<TypeDef>> {
         self.type_registry.get(&type_registry_key(type_name))
+    }
+
+    /// The OUTPUT of the type named `type_name`, or of the type a domain is
+    /// based on.
+    pub fn type_output(
+        &self,
+        type_name: &str,
+        is_strict: bool,
+    ) -> Option<crate::types::TextOutput> {
+        self.resolve_type(type_name, is_strict)
+            .ok()
+            .flatten()?
+            .base_type()?
+            .output
     }
 
     /// The type that a comparison and the other conditions give a value of,

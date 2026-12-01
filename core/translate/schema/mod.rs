@@ -3280,6 +3280,7 @@ pub(crate) fn type_def_uses_type(type_def: &TypeDef, registry_key: &str) -> Resu
         stored_form_sorts_in_value_order: _,
         is_type_of_conditions: _,
         casts_to_numbers_and_booleans: _,
+        output: _,
         can_be_rowid_alias: _,
         array_element: _,
         sql: _,

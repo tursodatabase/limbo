@@ -26,6 +26,10 @@ pub type ConversionFn = fn(value: &Value, params: &[Value]) -> Result<Value>;
 /// the text.
 pub type TextInput = fn(connection: Option<&Arc<Connection>>, text: &str) -> Result<Value>;
 
+/// A Rust function that writes `value`, a value of a type as it is read, as
+/// the text of that type.
+pub type TextOutput = fn(value: &Value) -> Result<String>;
+
 /// How a type converts a value when it stores the value or reads it back.
 #[derive(Debug, Clone)]
 pub enum Conversion {
@@ -109,6 +113,15 @@ pub trait Type: Debug + Send + Sync {
     ///
     /// FIXME(pg-catalog): Only a type written in Rust has an INPUT. PostgreSQL's CREATE TYPE names the input function of a new type (`CREATE TYPE name (INPUT = function, OUTPUT = function, ...)`). When the PostgreSQL frontend supports that statement, the function it names is the INPUT of the type it creates: [UserType] gets an INPUT that calls it, and the frontend's lookup of the INPUT of a type (`typinput` of its pg_type row) finds it as it finds the INPUT of a built-in type. Do not add another way to read the text of a type.
     fn input(&self) -> Option<TextInput> {
+        None
+    }
+
+    /// OUTPUT: writes a value of the type as text, as the output function of a
+    /// PostgreSQL type does (`typoutput` in pg_type). A dialect calls it where
+    /// its rules write a value as the type, such as an element of an array.
+    ///
+    /// FIXME(pg-catalog): Only a type written in Rust has an OUTPUT. PostgreSQL's CREATE TYPE names the output function of a new type (`CREATE TYPE name (INPUT = function, OUTPUT = function, ...)`). When the PostgreSQL frontend supports that statement, the function it names is the OUTPUT of the type it creates, as for INPUT. Do not add another way to write the text of a type.
+    fn output(&self) -> Option<TextOutput> {
         None
     }
 

@@ -4,7 +4,7 @@ use super::{FormatName, RegisteredType};
 use crate::error::sqlstate_error;
 use crate::functions::parse_pg_bool;
 use turso_core::ast;
-use turso_core::types::{Conversion, StorageClass, TextInput, Type};
+use turso_core::types::{Conversion, StorageClass, TextInput, TextOutput, Type};
 use turso_core::{Numeric, Result, Value};
 use turso_pg_parser::sqlstate::{SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_INVALID_TEXT_REPRESENTATION};
 
@@ -36,6 +36,10 @@ impl Type for Boolean {
 
     fn input(&self) -> Option<TextInput> {
         Some(|_, text| bool_input(text))
+    }
+
+    fn output(&self) -> Option<TextOutput> {
+        Some(bool_output)
     }
 
     fn encode(&self) -> Option<Conversion> {
@@ -77,6 +81,20 @@ fn bool_input(text: &str) -> Result<Value> {
         None => Err(sqlstate_error(
             SQLSTATE_INVALID_TEXT_REPRESENTATION,
             format!("invalid input syntax for type boolean: \"{text}\""),
+            None,
+        )),
+    }
+}
+
+/// `t` for a nonzero integer and `f` for 0, as PostgreSQL's boolean output.
+fn bool_output(value: &Value) -> Result<String> {
+    match value {
+        Value::Numeric(Numeric::Integer(integer)) => {
+            Ok(if *integer != 0 { "t" } else { "f" }.to_string())
+        }
+        other => Err(sqlstate_error(
+            SQLSTATE_DATATYPE_MISMATCH,
+            format!("the value {other} is not of type boolean"),
             None,
         )),
     }
