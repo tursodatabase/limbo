@@ -1870,6 +1870,28 @@ mod tests {
         assert_eq!(error.sqlstate, "22007");
     }
 
+    /// Known gap: PostgreSQL reads the text '20240101' of an untyped
+    /// parameter compared with a timestamp column as the date 2024-01-01.
+    /// tursopg binds the number-like text as a number, and a timestamp
+    /// takes a number as its stored microseconds, so no row matches.
+    #[test]
+    fn untyped_number_like_parameter_compared_with_timestamp_is_a_known_gap() {
+        let conn = memory_connection();
+        conn.execute("CREATE TABLE w (t timestamp)").unwrap();
+        conn.execute("INSERT INTO w VALUES ('2024-01-01')").unwrap();
+        let mut portal = Portal::<String>::default();
+        portal.statement = Arc::new(StoredStatement::new(
+            String::new(),
+            String::new(),
+            vec![None],
+        ));
+        portal.parameters = vec![Some(b"20240101".to_vec().into())];
+        let mut stmt = conn.prepare("SELECT count(*) FROM w WHERE t = $1").unwrap();
+        bind_portal_parameters(&mut stmt, &portal).unwrap();
+        // PostgreSQL 18 returns one row with count 1.
+        assert_eq!(stmt.run_collect_rows().unwrap(), [[Value::from_i64(0)]]);
+    }
+
     #[test]
     fn a_refused_binary_format_aborts_the_transaction_block() {
         let (mut client, _conn) = copy_test_client();
@@ -2461,6 +2483,30 @@ mod tests {
             " a0eebc999c0b4ef8bb6d6bb9bd380a11",
         ] {
             assert!(pg_bytes_to_value(text.as_bytes(), &Type::UUID, None).is_err());
+        }
+    }
+
+    #[test]
+    fn test_pg_bytes_to_value_dates_and_times_are_read_by_their_input() {
+        let read = |text: &str, ty: &Type| pg_bytes_to_value(text.as_bytes(), ty, None).unwrap();
+        assert_eq!(read("Jan 2 2024", &Type::DATE), Value::from_i64(8767));
+        assert_eq!(
+            read("2000-01-01 00:00:01.5", &Type::TIMESTAMP),
+            Value::from_i64(1_500_000)
+        );
+        assert_eq!(
+            read("2000-01-01 01:00:00+01", &Type::TIMESTAMPTZ),
+            Value::from_i64(0)
+        );
+        for (text, ty, code) in [
+            ("2024-02-30", Type::DATE, "22008"),
+            ("zzz", Type::TIMESTAMP, "22007"),
+            ("infinity", Type::TIMESTAMPTZ, "22007"),
+        ] {
+            let Err(error) = pg_bytes_to_value(text.as_bytes(), &ty, None) else {
+                panic!("{text:?}: no error");
+            };
+            assert_eq!(sqlstate(error), code, "{text:?}");
         }
     }
 
