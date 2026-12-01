@@ -14,10 +14,7 @@ use crate::{turso_assert_eq, turso_assert_ne, SymbolTable};
 use super::{
     index::emit_refill_index,
     planner::ROWID_STRS,
-    schema::{
-        self, check_column_type, validate_check_expr, validate_default_expr,
-        validate_generated_function_calls,
-    },
+    schema::{self, check_column_type, validate_default_expr},
 };
 use crate::{
     schema::alter_table::{
@@ -32,17 +29,16 @@ use crate::{
         collate::key_collation,
         emitter::{emit_check_constraints, gencol::compute_virtual_columns, Resolver},
         expr::{
-            emit_stored_column, expr_type::column_type, translate_expr_no_constant_opt, walk_expr,
-            walk_expr_mut, NoConstantOptReason, WalkControl,
+            bind_self_reference, emit_stored_column, expr_type::column_type,
+            translate_expr_no_constant_opt, walk_expr, walk_expr_mut, NoConstantOptReason,
+            SelfReference, WalkControl,
         },
+        expression_index::single_table_column_usage,
         index::expression_type_ordering,
-        plan::{
-            ColumnMask, ColumnUsedMask, JoinedTable, Operation, OuterQueryReference,
-            TableReferences,
-        },
+        plan::{ColumnMask, ColumnUsedMask, JoinedTable, Operation, TableReferences},
         trigger::create_trigger_to_sql,
     },
-    util::{check_expr_references_column, normalize_ident, parse_numeric_literal},
+    util::{normalize_ident, parse_numeric_literal},
     vdbe::{
         affinity::Affinity,
         builder::{CursorType, DmlColumnContext, DmlRowForm, ProgramBuilder},
@@ -555,7 +551,7 @@ fn emit_column_constraints_validation(
             ast::ResolveType::Abort,
             check_halt_on_error,
             skip_row_label,
-            Some(&table_references),
+            &table_references,
         )?;
     }
 
@@ -760,7 +756,21 @@ pub fn translate_alter_table(
                 )));
             }
 
-            let col_normalized = normalize_ident(column_name);
+            let self_table = Table::BTree(Arc::new(btree.clone()));
+            // Whether `expr`, an expression of the table, reads the dropped column.
+            let reads_dropped_column = |expr: &ast::Expr, kind| -> Result<bool> {
+                let mut expr = expr.clone();
+                bind_self_reference(
+                    &mut expr,
+                    &self_table,
+                    TableInternalId::SELF_TABLE,
+                    namespace,
+                    kind,
+                    resolver,
+                )?;
+                Ok(single_table_column_usage(&expr)
+                    .is_some_and(|(_, columns)| columns.get(dropped_index)))
+            };
             for index in table_indexes.iter() {
                 // Referenced in regular index
                 let maybe_indexed_col = index
@@ -777,7 +787,7 @@ pub fn translate_alter_table(
                 // Referenced in expression index
                 for idx_col in &index.columns {
                     if let Some(expr) = &idx_col.expr {
-                        if check_expr_references_column(expr, &col_normalized) {
+                        if reads_dropped_column(expr, SelfReference::IndexExpression)? {
                             return Err(LimboError::ParseError(format!(
                                 "error in index {} after drop column: no such column: {column_name}",
                                 index.name.as_str()
@@ -786,50 +796,8 @@ pub fn translate_alter_table(
                     }
                 }
                 // Referenced in partial index
-                if index.where_clause.is_some() {
-                    let mut table_references = TableReferences::new(
-                        vec![],
-                        vec![OuterQueryReference {
-                            identifier: table_name.to_string(),
-                            has_alias: false,
-                            internal_id: TableInternalId::from(0),
-                            table: Table::BTree(Arc::new(btree.clone())),
-                            namespace,
-                            join_info: None,
-                            col_used_mask: ColumnUsedMask::default(),
-                            rowid_referenced: false,
-                            outer_join_may_null_extend: false,
-                            scope_depth: 0,
-                        }],
-                    );
-                    let where_copy = index
-                        .bind_where_expr(Some(&mut table_references), resolver)?
-                        .ok_or_else(|| {
-                            LimboError::ParseError(
-                                "index where clause unexpectedly missing".to_string(),
-                            )
-                        })?;
-                    let mut column_referenced = false;
-                    walk_expr(
-                        &where_copy,
-                        &mut |e: &ast::Expr| -> crate::Result<WalkControl> {
-                            if let ast::Expr::Column {
-                                table,
-                                column: column_index,
-                                ..
-                            } = e
-                            {
-                                if *table == TableInternalId::from(0)
-                                    && *column_index == dropped_index
-                                {
-                                    column_referenced = true;
-                                    return Ok(WalkControl::SkipChildren);
-                                }
-                            }
-                            Ok(WalkControl::Continue)
-                        },
-                    )?;
-                    if column_referenced {
+                if let Some(where_clause) = &index.where_clause {
+                    if reads_dropped_column(where_clause, SelfReference::PartialIndexWhere)? {
                         return Err(LimboError::ParseError(format!(
                             "cannot drop column \"{column_name}\": indexed"
                         )));
@@ -846,7 +814,7 @@ pub fn translate_alter_table(
                     continue;
                 }
                 // Table-level constraint: check if it references the dropped column
-                if check_expr_references_column(&check.expr, &col_normalized) {
+                if reads_dropped_column(&check.expr, SelfReference::Check)? {
                     return Err(LimboError::ParseError(format!(
                         "error in table {table_name} after drop column: no such column: {column_name}"
                     )));
@@ -1070,14 +1038,13 @@ pub fn translate_alter_table(
                 for c in &col_def.constraints {
                     match &c.constraint {
                         ast::ColumnConstraint::Generated { expr, .. } => {
-                            crate::schema::validate_generated_expr(expr)?;
-                            validate_generated_function_calls(expr, &resolver.catalog)?;
                             // FIXME(pg-catalog): HACK. See refuse_timestamp_timestamptz_comparison_in_schema_expr.
                             crate::translate::collate::refuse_timestamp_timestamptz_comparison_in_schema_expr(
                                 expr,
                                 &btree,
+                                namespace,
+                                SelfReference::GeneratedColumn,
                                 resolver,
-                                crate::translate::collate::GENERATION_EXPRESSION_NOT_IMMUTABLE,
                             )?;
                         }
                         ast::ColumnConstraint::Default(_) => {
@@ -1145,6 +1112,24 @@ pub fn translate_alter_table(
 
             // TODO: All quoted ids will be quoted with `[]`, we should store some info from the parsed AST
             btree.columns_mut().push(column.clone());
+            let self_table = Table::BTree(Arc::new(btree.clone()));
+            for constraint in &constraints {
+                let (expr, kind) = match &constraint.constraint {
+                    ast::ColumnConstraint::Check { expr, .. } => (expr, SelfReference::Check),
+                    ast::ColumnConstraint::Generated { expr, .. } => {
+                        (expr, SelfReference::GeneratedColumn)
+                    }
+                    _ => continue,
+                };
+                bind_self_reference(
+                    &mut expr.as_ref().clone(),
+                    &self_table,
+                    TableInternalId::SELF_TABLE,
+                    namespace,
+                    kind,
+                    resolver,
+                )?;
+            }
 
             // Add foreign key constraints and CHECK constraints to the btree table
             for constraint in &constraints {
@@ -1158,17 +1143,6 @@ pub fn translate_alter_table(
                         )?;
                     }
                     ast::ColumnConstraint::Check { expr, source } => {
-                        let column_names: Vec<&str> = btree
-                            .columns()
-                            .iter()
-                            .filter_map(|c| c.name.as_deref())
-                            .collect();
-                        validate_check_expr(
-                            expr,
-                            btree.name.as_str(),
-                            &column_names,
-                            &resolver.catalog,
-                        )?;
                         btree.check_constraints.push(CheckConstraint::new(
                             constraint.name.as_ref(),
                             expr,
@@ -1665,13 +1639,6 @@ pub fn translate_alter_table(
                     ));
                 }
 
-                for constraint in &definition.constraints {
-                    if let ast::ColumnConstraint::Generated { expr, .. } = &constraint.constraint {
-                        crate::schema::validate_generated_expr(expr)?;
-                        validate_generated_function_calls(expr, &resolver.catalog)?;
-                    }
-                }
-
                 let non_generated_count = btree
                     .columns()
                     .iter()
@@ -1714,20 +1681,23 @@ pub fn translate_alter_table(
                 let ty = column_type(column, table.is_strict, resolver.schema());
                 key_collation(column.text_collation(), &ty, resolver.schema())?;
                 table.prepare_generated_columns()?;
-                let column_names: Vec<&str> = table
-                    .columns()
-                    .iter()
-                    .filter_map(|c| c.name.as_deref())
-                    .collect();
+                let self_table = Table::BTree(Arc::new(table.clone()));
                 for constraint in &definition.constraints {
-                    if let ast::ColumnConstraint::Check { expr, .. } = &constraint.constraint {
-                        validate_check_expr(
-                            expr,
-                            table.name.as_str(),
-                            &column_names,
-                            &resolver.catalog,
-                        )?;
-                    }
+                    let (expr, kind) = match &constraint.constraint {
+                        ast::ColumnConstraint::Check { expr, .. } => (expr, SelfReference::Check),
+                        ast::ColumnConstraint::Generated { expr, .. } => {
+                            (expr, SelfReference::GeneratedColumn)
+                        }
+                        _ => continue,
+                    };
+                    bind_self_reference(
+                        &mut expr.as_ref().clone(),
+                        &self_table,
+                        TableInternalId::SELF_TABLE,
+                        namespace,
+                        kind,
+                        resolver,
+                    )?;
                 }
                 Some(table)
             } else {

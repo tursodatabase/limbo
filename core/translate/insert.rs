@@ -688,6 +688,7 @@ pub fn translate_insert(
                 },
             )
         }),
+        None,
         DmlRowForm::UserFacing,
     );
 
@@ -894,7 +895,7 @@ pub fn translate_insert(
         ctx.on_conflict,
         check_halt_on_error,
         ctx.loop_labels.row_done,
-        Some(&table_references),
+        &table_references,
     )?;
 
     // We need to separate index handling and insertion into a `preflight` and a
@@ -1260,6 +1261,7 @@ fn emit_new_row_for_before_triggers(
                 .iter()
                 .map(|mapping| mapping.column)
                 .zip(new_registers.iter().copied()),
+            None,
             DmlRowForm::UserFacing,
         );
         compute_generated_columns(
@@ -1542,8 +1544,10 @@ fn emit_partial_index_check(
         program,
         resolver,
         expr,
+        crate::translate::expr::SelfReference::PartialIndexWhere,
         &columns,
         &column_regs,
+        insertion.key_register(),
         table,
         reg,
     )?;
@@ -4090,8 +4094,10 @@ fn emit_index_column_value_for_insert(
             program,
             resolver,
             expr,
+            crate::translate::expr::SelfReference::IndexExpression,
             &columns,
             &column_regs,
+            insertion.key_register(),
             table,
             dest_reg,
         )?;

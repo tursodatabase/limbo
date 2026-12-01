@@ -133,6 +133,7 @@ enum DmlColumnRegisters {
     },
     Indexed {
         column_regs: Vec<usize>,
+        rowid_reg: Option<usize>,
     },
 }
 
@@ -194,6 +195,7 @@ impl DmlColumnContext {
 
     pub fn from_column_reg_mapping<'a>(
         pairs: impl Iterator<Item = (&'a Column, usize)>,
+        rowid_reg: Option<usize>,
         form: DmlRowForm,
     ) -> Self {
         let mut rowid_alias_col = None;
@@ -205,7 +207,10 @@ impl DmlColumnContext {
             }
         }
         Self {
-            registers: DmlColumnRegisters::Indexed { column_regs },
+            registers: DmlColumnRegisters::Indexed {
+                column_regs,
+                rowid_reg,
+            },
             rowid_alias_col,
             form,
         }
@@ -240,7 +245,15 @@ impl DmlColumnContext {
                     layout.to_register(*base_reg, col_idx)
                 }
             }
-            DmlColumnRegisters::Indexed { column_regs } => column_regs[col_idx],
+            DmlColumnRegisters::Indexed { column_regs, .. } => column_regs[col_idx],
+        }
+    }
+
+    /// The register of the row's rowid, when the statement gave one.
+    pub fn rowid_reg(&self) -> Option<usize> {
+        match &self.registers {
+            DmlColumnRegisters::Layout { rowid_reg, .. } => Some(*rowid_reg),
+            DmlColumnRegisters::Indexed { rowid_reg, .. } => *rowid_reg,
         }
     }
 }

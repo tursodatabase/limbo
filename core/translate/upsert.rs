@@ -1062,7 +1062,7 @@ pub fn emit_upsert(
             ast::ResolveType::Abort,
             constraint_on_error,
             ctx.loop_labels.row_done,
-            Some(table_references),
+            table_references,
         )?;
     }
 
@@ -2101,8 +2101,10 @@ fn eval_partial_pred_for_row_image(
         prg,
         resolver,
         expr,
+        crate::translate::expr::SelfReference::PartialIndexWhere,
         columns,
         &column_regs,
+        rowid_reg,
         &bt,
         r,
     )?;
@@ -2140,8 +2142,10 @@ fn emit_upsert_expr_index_value(
         program,
         resolver,
         expr,
+        crate::translate::expr::SelfReference::IndexExpression,
         columns,
         &column_regs,
+        rowid_reg,
         &bt,
         dest_reg,
     )?;

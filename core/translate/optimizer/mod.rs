@@ -63,8 +63,8 @@ use crate::{
 };
 use crate::{turso_assert, turso_assert_eq, turso_debug_assert, turso_soft_unreachable};
 use constraints::{
-    add_implied_column_equalities, can_use_partial_index, constraints_from_where_clause,
-    partial_index, partial_index_predicate_terms, table_constraints_from_where_clause, Constraint,
+    add_implied_column_equalities, constraints_from_where_clause, partial_index,
+    partial_index_predicate_terms, table_constraints_from_where_clause, Constraint,
 };
 use cost::{estimate_scan_cost, estimate_sort_cpu_cost, Cost};
 use join::{
@@ -2666,6 +2666,7 @@ fn enforce_indexed_by_hints(
     where_clause: &[WhereTerm],
     simple_aggregate: Option<&SimpleAggregate>,
     constraints_per_table: &mut [TableConstraints],
+    resolver: &Resolver,
 ) -> Result<()> {
     for (i, table_ref) in table_references.joined_tables().iter().enumerate() {
         let Some(ref indexed) = table_ref.indexed else {
@@ -2696,7 +2697,13 @@ fn enforce_indexed_by_hints(
                 // SQLite treats that forced index as unusable, even if its predicate matches WHERE.
                 let forced_partial_index_unusable = forced_index.where_clause.is_some()
                     && (table_references.is_left_of_right_or_full_join(table_ref.internal_id)
-                        || !can_use_partial_index(forced_index.as_ref(), table_ref, where_clause));
+                        || partial_index_predicate_terms(
+                            forced_index.as_ref(),
+                            table_ref,
+                            where_clause,
+                            resolver,
+                        )
+                        .is_none());
                 if forced_partial_index_unusable
                     && matches!(simple_aggregate, Some(SimpleAggregate::Count))
                 {
@@ -3004,6 +3011,7 @@ fn find_table_access_plan(
         where_clause,
         simple_aggregate,
         &mut constraints_per_table,
+        resolver,
     )?;
 
     let planning_context = JoinPlanningContext {
@@ -3316,6 +3324,7 @@ fn operation_for_unmatched_right_rows(
                     unmatched_table,
                     where_clause_for_unmatched_rows,
                     false,
+                    resolver,
                 );
             }
             if constraint_refs.is_empty() {
@@ -3624,6 +3633,7 @@ fn apply_table_access_plan(
                             &table_references.joined_tables()[table_idx],
                             where_clause,
                             is_outer_join,
+                            resolver,
                         );
                     }
                     table_references.joined_tables_mut()[table_idx].op =
@@ -3644,6 +3654,7 @@ fn apply_table_access_plan(
                             &table_references.joined_tables()[table_idx],
                             where_clause,
                             is_outer_join,
+                            resolver,
                         );
                     }
                     mark_seek_constraints_consumed(
@@ -3801,6 +3812,7 @@ fn apply_table_access_plan(
                         &table_references.joined_tables()[table_idx],
                         where_clause,
                         is_outer_join,
+                        resolver,
                     );
                 }
                 where_clause[*where_term_idx].consumed = true;
@@ -4158,9 +4170,11 @@ pub(crate) fn mark_partial_index_predicate_terms_consumed(
     table_reference: &JoinedTable,
     where_clause: &mut [WhereTerm],
     is_outer_join: bool,
+    resolver: &Resolver,
 ) {
-    let predicate_terms = partial_index_predicate_terms(index, table_reference, where_clause)
-        .expect("selected partial index predicate must be implied by query");
+    let predicate_terms =
+        partial_index_predicate_terms(index, table_reference, where_clause, resolver)
+            .expect("selected partial index predicate must be implied by query");
     for term_idx in predicate_terms {
         let where_term = &mut where_clause[term_idx];
         if where_term.consumed {
