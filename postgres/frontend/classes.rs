@@ -1063,13 +1063,17 @@ impl Catalog for PostgresCatalog {
                     emit_dropped_column_comments(program, ctx, column)?;
                 }
             }
+            CatalogCmd::CreateType(ty) => {
+                crate::enum_labels::emit_create_enum_labels(program, ctx.schema, ty.name, ty.sql)?;
+            }
+            CatalogCmd::DropType(ty) => {
+                crate::enum_labels::emit_delete_enum_labels(program, ctx.schema, ty.name)?;
+            }
             // A trigger has no class row, and neither has a virtual table,
-            // a type, a domain or a schema.
+            // a domain or a schema.
             CatalogCmd::CreateTrigger(_)
             | CatalogCmd::DropTrigger(_)
             | CatalogCmd::CreateVirtualTable(_)
-            | CatalogCmd::CreateType(_)
-            | CatalogCmd::DropType(_)
             | CatalogCmd::CreateSchema(_)
             | CatalogCmd::DropSchema(_) => {}
         }
@@ -1733,6 +1737,7 @@ pub(crate) fn translate_access_statement(
                     // whether their rows are stored or virtual.
                     if namespace.is_root()
                         && (name.eq_ignore_ascii_case("pg_description")
+                            || name.eq_ignore_ascii_case("pg_enum")
                             || name.eq_ignore_ascii_case("pg_class"))
                     {
                         if !revoke && privileges.iter().all(|p| *p == ast::Privilege::Select) {

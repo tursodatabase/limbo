@@ -29,7 +29,7 @@ use turso_core::{
 };
 use turso_core::{Dependent, DependentObject};
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
-use turso_pg_catalog::{CatalogTable, PgDescription};
+use turso_pg_catalog::{CatalogTable, PgDescription, PgEnum};
 use turso_pg_parser::quote_identifier;
 use turso_pg_parser::sqlstate::{
     SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR, SQLSTATE_UNDEFINED_TABLE,
@@ -899,8 +899,10 @@ macro_rules! builtin_catalogs {
 
         pub(crate) const BUILTIN_CATALOGS: &[(i64, &str, RelationKind, bool)] = &[
             $(($table::CATALOG_OID, $name, RelationKind::$kind, $shared),)*
-            // catalog_table registers the virtual table for pg_description.
+            // catalog_table registers the virtual tables for pg_description and
+            // pg_enum.
             (PgDescription::OID as i64, PgDescription::NAME, RelationKind::Table, false),
+            (PgEnum::OID as i64, PgEnum::NAME, RelationKind::Table, false),
         ];
 
         fn register_builtin_catalogs(mut options: OpenOptions) -> OpenOptions {
@@ -952,6 +954,7 @@ pub(crate) fn builtin_catalog_columns(
         // Stored catalogs do not exist when bootstrap statements are built.
         let sql = match name {
             PgDescription::NAME => PgDescription::CREATE_SQL,
+            PgEnum::NAME => PgEnum::CREATE_SQL,
             "pg_class" => PgClassTable::SCHEMA,
             _ => panic!("a registered catalog has a schema: {name}"),
         };

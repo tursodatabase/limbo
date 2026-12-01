@@ -289,7 +289,6 @@ expect {
 }
 # E-23: pg_enum
 @setup type_mood
-@compat-gap "syntax:catalog"
 test pg-enum {
     SELECT enumlabel FROM pg_enum ORDER BY enumsortorder;
 }
@@ -297,8 +296,6 @@ expect {
     happy
     sad
 }
-@sqlstate 42P01
-expect @tursopg error {}
 
 # E-24: enum in pg_type typtype e
 @setup type_mood

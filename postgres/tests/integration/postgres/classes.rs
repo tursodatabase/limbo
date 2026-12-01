@@ -1708,6 +1708,7 @@ fn assert_implemented_catalog_rows(conn: &Arc<Connection>) {
         "pg_database",
         "pg_depend",
         "pg_description",
+        "pg_enum",
         "pg_index",
         "pg_indexes",
         "pg_language",
@@ -1789,5 +1790,63 @@ fn an_obsolete_relation_catalog_layout_is_refused_before_reading_rows() {
     assert!(
         error.to_string().contains("earlier version of tursopg"),
         "{error}"
+    );
+}
+
+fn oids_of(conn: &turso_pg::PgConnection, sql: &str) -> Vec<i64> {
+    conn.inner()
+        .prepare(sql)
+        .unwrap()
+        .run_collect_rows()
+        .unwrap()
+        .into_iter()
+        .map(|row| row[0].as_int().unwrap())
+        .collect()
+}
+
+#[test]
+fn pg_enum_is_a_stored_catalog_table_that_a_new_database_has_empty() {
+    let db = TempDatabase::builder().build();
+    let pg = db.connect_postgres();
+    assert_eq!(oids_of(&pg, "SELECT count(*) FROM pg_enum"), [0]);
+
+    let engine = db.connect_limbo();
+    let stored = engine
+        .prepare_engine_schema_statement(
+            "SELECT count(*) FROM sqlite_schema WHERE name IN ('pg_enum', 'pg_enum_typid_label_index', 'pg_enum_typid_sortorder_index')",
+        )
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(stored[0][0].as_int(), Some(3));
+}
+
+#[test]
+fn create_type_writes_the_rows_of_its_labels_and_drop_type_removes_them() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TYPE mood AS ENUM ('a', 'it''s')")
+        .unwrap();
+    conn.execute("CREATE TYPE other AS ENUM ('a', 'z')")
+        .unwrap();
+    assert_eq!(oids_of(&conn, "SELECT count(*) FROM pg_enum"), [4]);
+    assert_eq!(
+        oids_of(
+            &conn,
+            "SELECT count(*) FROM pg_enum WHERE enumlabel = 'it''s' AND enumsortorder = 2"
+        ),
+        [1]
+    );
+
+    conn.execute("DROP TYPE mood").unwrap();
+    assert_eq!(oids_of(&conn, "SELECT count(*) FROM pg_enum"), [2]);
+
+    conn.execute("CREATE TYPE mood AS ENUM ('b', 'a')").unwrap();
+    assert_eq!(
+        oids_of(
+            &conn,
+            "SELECT count(*) FROM pg_enum WHERE enumtypid = 'mood'::regtype"
+        ),
+        [2]
     );
 }

@@ -6953,6 +6953,7 @@ pub fn is_catalog_table_name(name: &str) -> bool {
             | "pg_collation"
             | "pg_attrdef"
             | "pg_description"
+            | "pg_enum"
             | "pg_seclabels"
             | "pg_publication"
             | "pg_publication_namespace"
