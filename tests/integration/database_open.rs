@@ -1,3 +1,4 @@
+use crate::common::limbo_exec_rows;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -2357,5 +2358,54 @@ mod explicit_page_size {
             )),
             "unexpected mismatch error: {error}"
         );
+    }
+}
+
+/// Every database shares the built-in `pragma_*` tables, which the first
+/// opens in a process build while they race. Each database must still
+/// describe its own tables through them.
+#[test]
+fn databases_opened_at_once_each_see_their_own_table_info() {
+    const THREADS: usize = 8;
+    const DATABASES_PER_THREAD: usize = 20;
+    let start = Arc::new(std::sync::Barrier::new(THREADS));
+    let threads: Vec<_> = (0..THREADS)
+        .map(|thread| {
+            let start = Arc::clone(&start);
+            std::thread::spawn(move || {
+                start.wait();
+                for database in 0..DATABASES_PER_THREAD {
+                    let db = Database::open(
+                        Arc::new(turso_core::MemoryIO::new()),
+                        ":memory:",
+                        OpenOptions::new(Arc::new(SqliteDialect)).flags(OpenFlags::Create),
+                    )
+                    .unwrap();
+                    let conn = db
+                        .connect(ConnectOpts::new(SessionRole::Superuser))
+                        .unwrap();
+                    let columns: Vec<String> = (0..=thread % 3)
+                        .map(|column| format!("c{thread}_{database}_{column}"))
+                        .collect();
+                    conn.execute(format!("CREATE TABLE t ({})", columns.join(", ")))
+                        .unwrap();
+                    let names: Vec<_> = limbo_exec_rows(
+                        &conn,
+                        "SELECT name FROM pragma_table_info('t') ORDER BY cid",
+                    )
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                    let expected: Vec<_> = columns
+                        .into_iter()
+                        .map(rusqlite::types::Value::Text)
+                        .collect();
+                    assert_eq!(names, expected, "thread {thread}, database {database}");
+                }
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().unwrap();
     }
 }
