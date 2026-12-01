@@ -2413,27 +2413,16 @@ fn bind_insert(
                         if has_subquery {
                             inserting_multiple_rows = true;
                         } else {
+                            // No tables are in scope, so a double-quoted name is a
+                            // string when DQS is on and any other name is an error.
+                            let mut no_tables = TableReferences::new(vec![], vec![]);
                             for expr in values_expr.iter_mut().flat_map(|v| v.iter_mut()) {
-                                match expr.as_mut() {
-                                    Expr::Id(name) => {
-                                        if name.quoted_with('"') && resolver.dqs_dml.is_enabled() {
-                                            *expr = Expr::Literal(ast::Literal::String(
-                                                name.as_literal(),
-                                            ))
-                                            .into();
-                                        } else {
-                                            crate::bail_parse_error!("no such column: {name}");
-                                        }
-                                    }
-                                    Expr::Qualified(first_name, second_name) => {
-                                        // an INSERT INTO ... VALUES (...) cannot reference columns
-                                        crate::bail_parse_error!(
-                                            "no such column: {first_name}.{second_name}"
-                                        );
-                                    }
-                                    _ => {}
-                                }
-                                bind_and_rewrite_expr(expr, None, &BindScope::default(), resolver)?;
+                                bind_and_rewrite_expr(
+                                    expr,
+                                    Some(&mut no_tables),
+                                    &BindScope::default(),
+                                    resolver,
+                                )?;
                             }
                             values = values_expr.pop().unwrap_or_else(Vec::new);
                         }
