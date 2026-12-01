@@ -3136,19 +3136,14 @@ pub fn translate_drop_type(
 
     let type_def = type_def.unwrap();
 
-    // Validate that DROP TYPE targets a type and DROP DOMAIN targets a domain
-    let target_kind = if type_def.is_domain { "domain" } else { "type" };
-    let kind_refused = if is_domain_drop {
-        !type_def.is_domain
-    } else {
-        type_def.is_domain && !resolver.catalog.dialect.drop_type_drops_domains()
-    };
-    if kind_refused {
+    // A domain is a type, so DROP TYPE drops it, as in PostgreSQL. Only
+    // DROP DOMAIN checks the kind of its target.
+    if is_domain_drop && !type_def.is_domain {
         return Err(LimboError::WrongObjectType(Box::new(
             crate::error::WrongObjectType {
                 name: normalized_name,
-                kind: target_kind,
-                expected: kind,
+                kind: "type",
+                expected: "domain",
             },
         )));
     }

@@ -393,13 +393,18 @@ test domain-drop-table-dep-ok {
 expect {
 }
 
+# A domain is a type, so DROP TYPE drops it, as in PostgreSQL.
 @requires custom_types "uses CREATE DOMAIN"
-test domain-drop-type-on-domain-error {
-    CREATE DOMAIN my_domain AS integer;
+test domain-drop-type-drops-domain {
+    CREATE DOMAIN my_domain AS integer CHECK (value > 0);
     DROP TYPE my_domain;
+    SELECT count(*) FROM __turso_internal_types WHERE name = 'my_domain';
+    CREATE DOMAIN my_domain AS text;
+    SELECT count(*) FROM __turso_internal_types WHERE name = 'my_domain';
 }
-expect error {
-    my_domain is a domain, not a type. Use DROP DOMAIN instead
+expect {
+    0
+    1
 }
 
 @requires custom_types "uses CREATE DOMAIN"
@@ -1571,8 +1576,9 @@ expect error {
 }
 
 @requires custom_types "uses CREATE DOMAIN"
-test domain-drop-type-on-domain-errors {
+test domain-drop-type-on-used-domain-errors {
     CREATE DOMAIN d AS INTEGER;
+    CREATE TABLE t1(x d) STRICT;
     DROP TYPE d;
 }
 expect error {
