@@ -14,14 +14,13 @@ use super::insert::column_default_expr;
 use crate::alloc::{TryClone, TursoIteratorExt};
 use crate::error::{SQLITE_CONSTRAINT_PRIMARYKEY, SQLITE_ERROR};
 use crate::namespace::{NamespaceId, NamespaceRef};
-use crate::schema::{
-    BTreeTable, Column, ColumnLayout, IndexColumn, EXPR_INDEX_SENTINEL, ROWID_SENTINEL,
-};
+use crate::schema::{BTreeTable, Column, ColumnLayout, IndexColumn, ROWID_SENTINEL};
 use crate::translate::emitter::{
     emit_check_constraints, emit_make_record, RegisterColumn, UpdateRowSource,
 };
 use crate::translate::expand::CteScope;
-use crate::translate::expr::{walk_expr, BindScope, WalkControl};
+use crate::translate::expr::{bind_self_reference, unwrap_parens, BindScope, SelfReference};
+use crate::translate::expression_index::expression_index_column_usage;
 use crate::translate::fkeys::{
     affected_parent_fks_for_update, emit_fk_child_update_counters, emit_fk_update_parent_actions,
     fire_fk_update_actions, ParentKeyNewProbeMode,
@@ -31,7 +30,6 @@ use crate::translate::insert::{
     InsertEmitCtx,
 };
 use crate::translate::plan::ColumnMask;
-use crate::translate::planner::ROWID_STRS;
 use crate::translate::row_security::{emit_row_checks, UpsertRowChecks};
 use crate::translate::trigger_exec::{
     fire_trigger, get_triggers_including_temp, has_triggers_including_temp, TriggerContext,
@@ -42,19 +40,19 @@ use crate::Connection;
 use crate::{
     bail_parse_error,
     error::SQLITE_CONSTRAINT_NOTNULL,
-    schema::{Index, Schema, Table},
+    schema::{Index, Table},
     translate::{
         emitter::{
             emit_cdc_full_record, emit_cdc_insns, emit_cdc_patch_record, OperationMode, Resolver,
         },
         expr::{
             bind_names_and_subqueries, emit_constraint_values_decode, emit_table_column,
-            translate_expr, translate_expr_no_constant_opt, walk_expr_mut, NoConstantOptReason,
+            translate_expr, translate_expr_no_constant_opt, NoConstantOptReason,
         },
         insert::Insertion,
         plan::{
-            ColumnUsedMask, EvalAt, NonFromClauseSubquery, OuterQueryReference, ResultSetColumn,
-            SubqueryOrigin, TableReferences,
+            ColumnUsedMask, EvalAt, JoinedTable, NonFromClauseSubquery, Operation,
+            OuterQueryReference, ResultSetColumn, SubqueryOrigin, TableReferences,
         },
         subquery::{emit_non_from_clause_subquery, plan_bound_update_subqueries},
     },
@@ -96,83 +94,6 @@ use crate::{
 ** in the list.  See sqlite3CreateIndex() for where that happens.
 */
 
-/// A ConflictTarget is extracted from each ON CONFLICT target,
-// e.g. INSERT INTO x(a) ON CONFLICT  *(a COLLATE nocase)*
-#[derive(Debug, Clone)]
-pub struct ConflictTarget {
-    /// The normalized column name in question
-    col_name: String,
-    /// Possible collation name, normalized to lowercase
-    collate: Option<String>,
-}
-
-// Extract `(column, optional_collate)` from an ON CONFLICT target Expr.
-// Accepts: Id, Qualified, DoublyQualified, Parenthesized, Collate
-fn extract_conflict_target(e: &ast::Expr) -> Option<ConflictTarget> {
-    match e {
-        ast::Expr::Collate(inner, collation) => {
-            let mut conflict_target = extract_conflict_target(inner.as_ref())?;
-            let collation_str = collation.as_str();
-            conflict_target.collate = Some(collation_str.to_ascii_lowercase());
-            Some(conflict_target)
-        }
-        ast::Expr::Parenthesized(v) if v.len() == 1 => extract_conflict_target(&v[0]),
-
-        ast::Expr::Id(name) => Some(ConflictTarget {
-            col_name: normalize_ident(name.as_str()),
-            collate: None,
-        }),
-        // t.a or db.t.a: accept ident or quoted in the column position
-        ast::Expr::Qualified(_, col) | ast::Expr::DoublyQualified(_, _, col) => {
-            let cname = col.as_str();
-            Some(ConflictTarget {
-                col_name: normalize_ident(cname),
-                collate: None,
-            })
-        }
-        _ => None,
-    }
-}
-
-/// For an ON CONFLICT target that is an expression (not a simple column),
-/// extract the inner expression and an optional COLLATE annotation.
-/// E.g. `lower(val) COLLATE nocase` -> (lower(val), Some("nocase"))
-fn extract_target_expr(e: &ast::Expr) -> (&ast::Expr, Option<String>) {
-    match e {
-        ast::Expr::Collate(inner, c) => {
-            let (expr, _) = extract_target_expr(inner.as_ref());
-            (expr, Some(c.as_str().to_ascii_lowercase()))
-        }
-        ast::Expr::Parenthesized(v) if v.len() == 1 => extract_target_expr(&v[0]),
-        _ => (e, None),
-    }
-}
-
-fn index_column_collation_name(idx_col: &IndexColumn) -> String {
-    idx_col.collation.to_string().to_ascii_lowercase()
-}
-
-/// Match ON CONFLICT target to the PRIMARY KEY/rowid alias.
-pub fn upsert_matches_rowid_alias(upsert: &Upsert, table: &Table) -> bool {
-    let Some(t) = upsert.index.as_ref() else {
-        // omitted target matches everything, CatchAll handled elsewhere
-        return false;
-    };
-    if t.targets.len() != 1 {
-        return false;
-    }
-    // Only treat as PK if the PK is the rowid alias (INTEGER PRIMARY KEY)
-    let pk = table.columns().iter().find(|c| c.is_rowid_alias());
-    if let Some(pkcol) = pk {
-        extract_conflict_target(&t.targets[0].expr).is_some_and(|tk| {
-            tk.col_name
-                .eq_ignore_ascii_case(pkcol.name.as_ref().unwrap_or(&String::new()))
-        })
-    } else {
-        false
-    }
-}
-
 /// Returns array of chaned column indicies and whether rowid was changed.
 fn collect_changed_cols(
     table: &Table,
@@ -194,238 +115,43 @@ fn collect_changed_cols(
     (cols_changed, rowid_changed)
 }
 
-#[inline]
+/// Whether a DO UPDATE that changes `directly_changed_cols` must update
+/// `idx`: it reads a changed column in a key column, a key expression or its
+/// WHERE clause.
 fn upsert_index_is_affected(
-    table: &Table,
+    target: &JoinedTable,
     idx: &Index,
     directly_changed_cols: &ColumnMask,
     rowid_changed: bool,
+    resolver: &Resolver,
 ) -> crate::Result<bool> {
     if rowid_changed {
         return Ok(true);
     }
 
-    let changed_cols = match table.btree() {
+    let changed_cols = match target.table.btree() {
         Some(btree) => btree.columns_affected_by_update(directly_changed_cols.iter())?,
         None => directly_changed_cols.try_clone()?,
     };
-    for c in referenced_index_cols(idx, table)? {
-        if changed_cols.get(c) {
-            return Ok(true);
-        }
+    let mut referenced_cols = ColumnUsedMask::default();
+    let schema_exprs = idx
+        .where_clause
+        .iter()
+        .map(|expr| (expr, SelfReference::PartialIndexWhere))
+        .chain(idx.columns.iter().filter_map(|ic| {
+            ic.expr
+                .as_ref()
+                .map(|expr| (expr, SelfReference::IndexExpression))
+        }));
+    for (expr, kind) in schema_exprs {
+        referenced_cols.union_with(&expression_index_column_usage(
+            expr, kind, target, resolver,
+        )?)?;
     }
-    Ok(false)
-}
-
-/// Collect the set of columns referenced by the partial WHERE (empty if none), or
-/// by the expression of any IndexColumn on the index.
-fn referenced_index_cols(idx: &Index, table: &Table) -> crate::Result<ColumnMask> {
-    let mut referenced_cols = ColumnMask::default();
-
-    if let Some(expr) = &idx.where_clause {
-        index_expression_cols(table, &mut referenced_cols, expr);
+    for ic in idx.columns.iter().filter(|ic| ic.expr.is_none()) {
+        referenced_cols.set(ic.pos_in_table)?;
     }
-    for ic in &idx.columns {
-        if let Some(expr) = &ic.expr {
-            index_expression_cols(table, &mut referenced_cols, expr);
-        } else {
-            referenced_cols.set(ic.pos_in_table)?;
-        }
-    }
-    Ok(referenced_cols)
-}
-
-/// Columns referenced by any expression index columns on the index.
-fn index_expression_cols(table: &Table, out: &mut ColumnMask, expr: &ast::Expr) {
-    use ast::Expr;
-    let _ = walk_expr(expr, &mut |e: &ast::Expr| -> crate::Result<WalkControl> {
-        match e {
-            Expr::Id(n) => {
-                if let Some((i, _)) = table.get_column_by_name(&normalize_ident(n.as_str())) {
-                    out.set(i)?;
-                } else if ROWID_STRS
-                    .iter()
-                    .any(|r| r.eq_ignore_ascii_case(n.as_str()))
-                {
-                    if let Some(rowid_pos) = table
-                        .btree()
-                        .and_then(|t| t.get_rowid_alias_column().map(|(p, _)| p))
-                    {
-                        out.set(rowid_pos)?;
-                    }
-                }
-            }
-            Expr::Qualified(ns, c) | Expr::DoublyQualified(_, ns, c) => {
-                let nsn = normalize_ident(ns.as_str());
-                if nsn.eq_ignore_ascii_case(table.name()) {
-                    if let Some((i, _)) = table.get_column_by_name(&normalize_ident(c.as_str())) {
-                        out.set(i)?;
-                    }
-                }
-            }
-            Expr::Column {
-                column,
-                database: _database,
-                table: _table,
-                is_rowid_alias: _is_rowid_alias,
-            } => out.set(*column)?,
-            _ => {}
-        }
-        Ok(WalkControl::Continue)
-    });
-}
-
-fn bind_partial_index_where_expr(expr: &mut ast::Expr, table: &Table) {
-    let table_name = normalize_ident(table.name());
-
-    let _ = walk_expr_mut(
-        expr,
-        &mut |e: &mut ast::Expr| -> crate::Result<WalkControl> {
-            match e {
-                ast::Expr::Id(name) => {
-                    if let Some((column, col)) =
-                        table.get_column_by_name(&normalize_ident(name.as_str()))
-                    {
-                        *e = ast::Expr::Column {
-                            database: None,
-                            table: ast::TableInternalId::SELF_TABLE,
-                            column,
-                            is_rowid_alias: col.is_rowid_alias(),
-                        };
-                    } else if ROWID_STRS
-                        .iter()
-                        .any(|rowid| rowid.eq_ignore_ascii_case(name.as_str()))
-                    {
-                        *e = ast::Expr::RowId {
-                            database: None,
-                            table: ast::TableInternalId::SELF_TABLE,
-                        };
-                    }
-                }
-                ast::Expr::Qualified(ns, col) | ast::Expr::DoublyQualified(_, ns, col)
-                    if normalize_ident(ns.as_str()).eq_ignore_ascii_case(&table_name) =>
-                {
-                    if let Some((column, table_col)) =
-                        table.get_column_by_name(&normalize_ident(col.as_str()))
-                    {
-                        *e = ast::Expr::Column {
-                            database: None,
-                            table: ast::TableInternalId::SELF_TABLE,
-                            column,
-                            is_rowid_alias: table_col.is_rowid_alias(),
-                        };
-                    } else if ROWID_STRS
-                        .iter()
-                        .any(|rowid| rowid.eq_ignore_ascii_case(col.as_str()))
-                    {
-                        *e = ast::Expr::RowId {
-                            database: None,
-                            table: ast::TableInternalId::SELF_TABLE,
-                        };
-                    }
-                }
-                _ => {}
-            }
-            Ok(WalkControl::Continue)
-        },
-    );
-}
-
-fn partial_index_where_clauses_match(
-    target_where: &ast::Expr,
-    index_where: &ast::Expr,
-    table: &Table,
-) -> bool {
-    let mut target_where = target_where.clone();
-    let mut index_where = index_where.clone();
-    // TODO: ideally we would have a binding step where we wouldn't need to do these ad-hoc bindings just to compare exprs
-    bind_partial_index_where_expr(&mut target_where, table);
-    bind_partial_index_where_expr(&mut index_where, table);
-    exprs_are_equivalent(&target_where, &index_where)
-}
-
-/// Match ON CONFLICT target to a UNIQUE index, *ignoring order* but requiring
-/// exact coverage (same column multiset). If the target specifies a COLLATED
-/// column, the collation must match the index column's effective collation.
-/// If the target omits collation, any index collation is accepted.
-/// Partial indexes require a matching conflict-target WHERE clause.
-pub fn upsert_matches_index(upsert: &Upsert, index: &Index, table: &Table) -> bool {
-    let Some(target) = upsert.index.as_ref() else {
-        return true;
-    };
-
-    let partial_index_predicate_matches = match (&index.where_clause, &target.where_clause) {
-        (Some(index_where), Some(target_where)) => {
-            partial_index_where_clauses_match(target_where.as_ref(), index_where.as_ref(), table)
-        }
-        (Some(_), None) => false,
-        (None, _) => true,
-    };
-
-    if !index.unique
-        || !partial_index_predicate_matches
-        || target.targets.len() != index.columns.len()
-    {
-        return false;
-    }
-
-    // Track which index columns have been matched (consumed).
-    let mut matched = ColumnMask::default();
-
-    for te in &target.targets {
-        let mut found = None;
-
-        if let Some(conflict_target) = extract_conflict_target(&te.expr) {
-            // Simple column reference target: match by name and collation.
-            let tname = &conflict_target.col_name;
-            for (i, ic) in index.columns.iter().enumerate() {
-                if matched.get(i) || ic.pos_in_table == EXPR_INDEX_SENTINEL {
-                    continue;
-                }
-                let iname = normalize_ident(&ic.name);
-                let icoll = index_column_collation_name(ic);
-                if tname.eq_ignore_ascii_case(&iname)
-                    && match conflict_target.collate.as_ref() {
-                        Some(c) => c.eq_ignore_ascii_case(&icoll),
-                        None => true, // unspecified collation -> accept any
-                    }
-                {
-                    found = Some(i);
-                    break;
-                }
-            }
-        } else {
-            // Expression target (e.g. lower(val)): match against expression index
-            // columns using semantic equivalence.
-            let (target_expr, target_collate) = extract_target_expr(&te.expr);
-            for (i, ic) in index.columns.iter().enumerate() {
-                if matched.get(i) || ic.pos_in_table != EXPR_INDEX_SENTINEL {
-                    continue;
-                }
-                if let Some(idx_expr) = &ic.expr {
-                    if exprs_are_equivalent(target_expr, idx_expr) {
-                        // If target specifies a collation, it must match the index column's.
-                        if let Some(ref tc) = target_collate {
-                            let icoll = index_column_collation_name(ic);
-                            if !tc.eq_ignore_ascii_case(&icoll) {
-                                continue;
-                            }
-                        }
-                        found = Some(i);
-                        break;
-                    }
-                }
-            }
-        }
-
-        if let Some(i) = found {
-            matched.set(i).expect("TODO: alloc error");
-        } else {
-            return false;
-        }
-    }
-    // All target columns matched exactly once, and all index columns consumed
-    matched.count() == index.columns.len()
+    Ok(referenced_cols.iter().any(|c| changed_cols.get(c)))
 }
 
 #[derive(Clone, Debug)]
@@ -438,34 +164,156 @@ pub enum ResolvedUpsertTarget {
     Index(Arc<Index>),
 }
 
+/// The constraint that the conflict target of `upsert` names, as SQLite's
+/// upsert.c sqlite3UpsertAnalyzeTarget. The target and its WHERE are bound
+/// like the other names of the INSERT, so they see the table by `alias` when
+/// the INSERT has one. The keys and the WHERE of each index are bound to the
+/// same table, so that the bound expressions can be compared.
+#[allow(clippy::too_many_arguments)]
 pub fn resolve_upsert_target(
-    schema: &Schema,
-    namespace: NamespaceId,
+    program: &mut ProgramBuilder,
+    connection: &Arc<Connection>,
+    resolver: &Resolver,
+    ctes: Option<&CteScope>,
+    namespace: NamespaceRef,
     table: &Table,
+    alias: Option<&ast::Name>,
     upsert: &Upsert,
 ) -> crate::Result<ResolvedUpsertTarget> {
-    // Omitted target, catch-all
     let Some(target) = upsert.index.as_ref() else {
         return Ok(ResolvedUpsertTarget::CatchAll);
     };
     // SQLite rejects explicit NULLS FIRST/LAST in conflict targets
     // (sqlite3UpsertAnalyzeTarget -> sqlite3HasExplicitNulls).
     crate::translate::index::reject_explicit_nulls(&target.targets)?;
-
-    // Targeted: must match PK, only if PK is a rowid alias
-    if upsert_matches_rowid_alias(upsert, table) {
-        return Ok(ResolvedUpsertTarget::PrimaryKey);
+    let target_exprs = target
+        .targets
+        .iter()
+        .map(|t| t.expr.as_ref())
+        .chain(target.where_clause.as_deref());
+    let mut tables = TableReferences::new(
+        vec![JoinedTable {
+            op: Operation::default_scan_for(table),
+            table: table.clone(),
+            identifier: normalize_ident(alias.map_or(table.name(), |alias| alias.as_str())),
+            has_alias: alias.is_some(),
+            internal_id: ast::TableInternalId::SELF_TABLE,
+            unmatched_right_rows_plan: None,
+            join_info: None,
+            col_used_mask: ColumnUsedMask::default(),
+            column_use_counts: Vec::new(),
+            expression_index_usages: Vec::new(),
+            namespace,
+            indexed: None,
+            plan_estimate: None,
+            row_filter: None,
+        }],
+        vec![],
+    );
+    // A subquery is bound only for its errors. No index key or index WHERE
+    // has one, so a target with a subquery matches no index.
+    let subqueries = std::cell::RefCell::new(Vec::new());
+    let scope = BindScope {
+        subqueries: Some(&subqueries),
+        ctes,
+        ..BindScope::default()
+    };
+    let mut bound = Vec::new();
+    for expr in target_exprs {
+        let mut expr = expr.clone();
+        bind_names_and_subqueries(
+            &mut expr,
+            Some(&mut tables),
+            &scope,
+            resolver,
+            program,
+            connection,
+        )?;
+        bound.push(expr);
     }
+    let target_where = target.where_clause.is_some().then(|| bound.pop()).flatten();
+    let bind_schema_expr = |expr: &ast::Expr, kind| -> crate::Result<ast::Expr> {
+        let mut expr = expr.clone();
+        bind_self_reference(
+            &mut expr,
+            table,
+            ast::TableInternalId::SELF_TABLE,
+            namespace,
+            kind,
+            resolver,
+        )?;
+        Ok(expr)
+    };
 
-    // Otherwise match a UNIQUE index, also covering non-rowid PRIMARY KEYs
-    for idx in schema.get_indices(namespace, table.name()) {
-        if idx.unique && upsert_matches_index(upsert, idx, table) {
-            return Ok(ResolvedUpsertTarget::Index(Arc::clone(idx)));
+    // Each target without its parentheses, and the collation it names.
+    let targets = bound
+        .iter()
+        .map(|target| -> crate::Result<_> {
+            Ok(match unwrap_parens(target)? {
+                ast::Expr::Collate(inner, collation) => {
+                    (unwrap_parens(inner)?, Some(collation.as_str()))
+                }
+                target => (target, None),
+            })
+        })
+        .collect::<crate::Result<Vec<_>>>()?;
+
+    // The rowid, by a name of the rowid or by its INTEGER PRIMARY KEY.
+    if let [(target, None)] = targets.as_slice() {
+        if matches!(
+            target,
+            ast::Expr::RowId { .. }
+                | ast::Expr::Column {
+                    is_rowid_alias: true,
+                    ..
+                }
+        ) {
+            return Ok(ResolvedUpsertTarget::PrimaryKey);
         }
     }
-    crate::bail_parse_error!(
-        "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"
-    );
+
+    // Otherwise a UNIQUE index, also covering non-rowid PRIMARY KEYs, whose
+    // every key is a target. A target with no COLLATE matches a key of any
+    // collation.
+    let indexes: Vec<_> = resolver.with_schema(namespace.database_id, |s| {
+        s.get_indices(namespace.id, table.name()).cloned().collect()
+    });
+    'indexes: for idx in indexes {
+        if !idx.unique || idx.columns.len() != targets.len() {
+            continue;
+        }
+        if let Some(index_where) = &idx.where_clause {
+            let index_where = bind_schema_expr(index_where, SelfReference::PartialIndexWhere)?;
+            if !target_where
+                .as_ref()
+                .is_some_and(|target_where| exprs_are_equivalent(target_where, &index_where))
+            {
+                continue;
+            }
+        }
+        for ic in &idx.columns {
+            let key = ic
+                .expression()
+                .map(|expr| bind_schema_expr(expr, SelfReference::IndexExpression))
+                .transpose()?;
+            let key_collation = ic.collation.to_string();
+            let is_key = |(target, collation): &(&ast::Expr, Option<&str>)| {
+                collation.is_none_or(|c| c.eq_ignore_ascii_case(&key_collation))
+                    && match &key {
+                        Some(key) => exprs_are_equivalent(target, key),
+                        None => matches!(
+                            target,
+                            ast::Expr::Column { column, .. } if *column == ic.pos_in_table
+                        ),
+                    }
+            };
+            if !targets.iter().any(is_key) {
+                continue 'indexes;
+            }
+        }
+        return Ok(ResolvedUpsertTarget::Index(idx));
+    }
+    bail_parse_error!("ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint");
 }
 
 /// A DO UPDATE arm whose SET values and WHERE are bound, as SQLite's Upsert
@@ -1287,9 +1135,15 @@ pub fn emit_upsert(
             let affected_upsert_indices: Vec<_> = upsert_indices
                 .iter()
                 .filter_map(|idx| {
-                    upsert_index_is_affected(table, idx, &directly_changed_cols, rowid_changed)
-                        .map(|affected| affected.then_some(idx))
-                        .transpose()
+                    upsert_index_is_affected(
+                        &table_references.joined_tables()[0],
+                        idx,
+                        &directly_changed_cols,
+                        rowid_changed,
+                        resolver,
+                    )
+                    .map(|affected| affected.then_some(idx))
+                    .transpose()
                 })
                 .collect::<crate::Result<_>>()?;
             if has_parent_fk_checks {
@@ -1380,7 +1234,13 @@ pub fn emit_upsert(
                 })
                 .expect("index exists");
 
-            if !upsert_index_is_affected(table, &idx_meta, &directly_changed_cols, rowid_changed)? {
+            if !upsert_index_is_affected(
+                &table_references.joined_tables()[0],
+                &idx_meta,
+                &directly_changed_cols,
+                rowid_changed,
+                resolver,
+            )? {
                 continue; // skip untouched index completely
             }
             let k = idx_meta.columns.len();
