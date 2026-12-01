@@ -24,9 +24,9 @@ use crate::{
     sync::Arc,
     translate::{
         emitter::{
-            delete::emit_fk_child_decrement_on_delete, emit_cdc_autocommit_commit,
-            emit_cdc_full_record, emit_cdc_insns, emit_cdc_patch_record, emit_check_constraints,
-            emit_make_record, prepare_cdc_if_necessary, OperationMode, Resolver,
+            delete::emit_fk_child_decrement_on_delete, emit_cdc_autocommit_commit, emit_cdc_delete,
+            emit_cdc_insns, emit_cdc_patch_record, emit_check_constraints, emit_make_record,
+            prepare_cdc_if_necessary, OperationMode, Resolver,
         },
         expr::{
             bind_and_rewrite_expr, emit_constraint_values_decode, emit_returning_results,
@@ -69,7 +69,7 @@ use crate::{
         },
         BranchOffset,
     },
-    CaptureDataChangesExt, Connection, LimboError, Result, VirtualTable,
+    Connection, LimboError, Result, VirtualTable,
 };
 use gencol::compute_generated_columns;
 use std::num::NonZeroUsize;
@@ -979,19 +979,14 @@ pub fn translate_insert(
     // CDC must capture the row right after the INSERT updated the table, before any AFTER
     // trigger or FK action this INSERT fires can write further CDC rows of their own.
     if let Some((cdc_cursor_id, _)) = &ctx.cdc_table {
-        let cdc_has_after = program.capture_data_changes_info().has_after();
-        let after_record_reg = if cdc_has_after {
-            Some(emit_cdc_patch_record(
-                program,
-                &table,
-                insertion.first_col_register(),
-                insertion.record_register(),
-                insertion.key_register(),
-                &ColumnLayout::from_table(&table)?,
-            ))
-        } else {
-            None
-        };
+        let after_record_reg = emit_cdc_patch_record(
+            program,
+            &table,
+            insertion.first_col_register(),
+            insertion.record_register(),
+            insertion.key_register(),
+            &ColumnLayout::from_table(&table)?,
+        );
         emit_cdc_insns(
             program,
             resolver,
@@ -4449,27 +4444,13 @@ fn emit_replace_delete_conflicting_row(
 
     // CDC BEFORE, using rowid_reg
     if let Some(cdc_cursor_id) = ctx.cdc_table.as_ref().map(|(id, _tbl)| *id) {
-        let cdc_has_before = program.capture_data_changes_info().has_before();
-        let before_record_reg = if cdc_has_before {
-            Some(emit_cdc_full_record(
-                program,
-                resolver,
-                table.columns(),
-                main_cursor_id,
-                ctx.conflict_rowid_reg,
-            )?)
-        } else {
-            None
-        };
-        emit_cdc_insns(
+        emit_cdc_delete(
             program,
             resolver,
-            OperationMode::DELETE,
             cdc_cursor_id,
+            table.columns(),
+            main_cursor_id,
             ctx.conflict_rowid_reg,
-            before_record_reg,
-            None,
-            None,
             &table_name,
         )?;
     }

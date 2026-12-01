@@ -12,7 +12,7 @@ use crate::storage::pager::CreateBTreeFlags;
 use crate::sync::Arc;
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::{
-    emit_cdc_autocommit_commit, emit_cdc_full_record, emit_cdc_insns, prepare_cdc_if_necessary,
+    emit_cdc_autocommit_commit, emit_cdc_delete, emit_cdc_insns, prepare_cdc_if_necessary,
     OperationMode, Resolver,
 };
 use crate::translate::index::canonical_create_index_sql;
@@ -394,26 +394,13 @@ fn emit_delete_index_row(
     program.preassign_label_to_next_insn(label_once_end);
 
     if let Some((cdc_cursor_id, _)) = cdc_table {
-        let before_record_reg = if program.capture_data_changes_info().has_before() {
-            Some(emit_cdc_full_record(
-                program,
-                resolver,
-                sqlite_table.columns(),
-                sqlite_schema_cursor_id,
-                row_id_reg,
-            )?)
-        } else {
-            None
-        };
-        emit_cdc_insns(
+        emit_cdc_delete(
             program,
             resolver,
-            OperationMode::DELETE,
             cdc_cursor_id,
+            sqlite_table.columns(),
+            sqlite_schema_cursor_id,
             row_id_reg,
-            before_record_reg,
-            None,
-            None,
             SQLITE_TABLEID,
         )?;
     }
@@ -527,26 +514,13 @@ fn emit_delete_rows_of_table(
             flags: crate::vdbe::insn::CmpInsFlags::default(),
             collation: crate::translate::collate::CollationSeq::for_internal_values(),
         });
-        let before_record_reg = if program.capture_data_changes_info().has_before() {
-            Some(crate::translate::emitter::emit_cdc_full_record(
-                program,
-                resolver,
-                schema_table.columns(),
-                sqlite_schema_cursor_id_0,
-                row_id_reg,
-            )?)
-        } else {
-            None
-        };
-        emit_cdc_insns(
+        emit_cdc_delete(
             program,
             resolver,
-            OperationMode::DELETE,
             cdc_cursor_id,
+            schema_table.columns(),
+            sqlite_schema_cursor_id_0,
             row_id_reg,
-            before_record_reg,
-            None,
-            None,
             SQLITE_TABLEID,
         )?;
         program.preassign_label_to_next_insn(skip_cdc_label);
