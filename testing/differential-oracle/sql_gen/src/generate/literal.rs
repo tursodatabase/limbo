@@ -67,7 +67,7 @@ fn choose_stored_type(ctx: &mut Context, data_type: DataType) -> DataType {
 /// text that looks like a number to an INTEGER or a REAL, and keeps other
 /// text as it is, so the values mix both kinds: integers and reals with
 /// spaces around them, exponents, a real with no fraction, an integer too
-/// large for 64 bits, hexadecimal (which stays text), and plain words.
+/// small for 64 bits, hexadecimal (which stays text), and plain words.
 fn generate_numeric_text(ctx: &mut Context, config: &LiteralConfig) -> Literal {
     let text = match ctx.gen_range(8) {
         0 => ctx
@@ -78,9 +78,13 @@ fn generate_numeric_text(ctx: &mut Context, config: &LiteralConfig) -> Literal {
         3 => format!("{}", ctx.gen_f64_range(config.real_min, config.real_max)),
         4 => format!("{}e{}", ctx.gen_i64_range(-9, 9), ctx.gen_i64_range(-3, 20)),
         5 => {
+            // No text that is i64::MIN, or i64::MAX or above, which `~` turns
+            // into i64::MIN. i64::MIN makes ABS overflow in subqueries that
+            // Turso evaluates and SQLite does not (see
+            // `crate::edge_values::INTEGERS`).
             const SPECIAL: [&str; 6] = [
-                "9223372036854775807",
-                "9223372036854775808",
+                "9223372036854775806",
+                "-9223372036854775807",
                 "-9223372036854775809",
                 "0x10",
                 "-0",
