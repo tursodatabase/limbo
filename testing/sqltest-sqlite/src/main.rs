@@ -14,9 +14,23 @@ use std::sync::Arc;
 const DEFAULT_SEED: u64 = 42;
 const DEFAULT_USER_COUNT: usize = 10000;
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    sqltest::cli::run(&SqliteFlavor).await
+/// The stack of each tokio worker thread in a debug build. The Rust backend
+/// runs each test on a worker. A release build keeps the 2 MiB stack that Rust
+/// gives to a thread, so that the tests at the nesting limits show that a
+/// statement at the limits fits in 2 MiB. Debug frames are much larger: these
+/// tests need up to about 20 MiB of stack in a debug build.
+const DEBUG_BUILD_WORKER_STACK_SIZE: usize = 64 * 1024 * 1024;
+
+fn main() -> ExitCode {
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    runtime.enable_all();
+    if cfg!(debug_assertions) {
+        runtime.thread_stack_size(DEBUG_BUILD_WORKER_STACK_SIZE);
+    }
+    runtime
+        .build()
+        .expect("failed to start the tokio runtime")
+        .block_on(sqltest::cli::run(&SqliteFlavor))
 }
 
 struct SqliteFlavor;

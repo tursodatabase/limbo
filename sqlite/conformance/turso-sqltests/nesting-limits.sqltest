@@ -1,5 +1,4 @@
 @database :memory:
-@skip-file-if debug "the queries at the nesting limits overflow the stack of a debug build"
 
 # Queries at the nesting limit of Turso, MAX_QUERY_DEPTH (500 nested queries),
 # and one level past it, where Turso must give the limit error. Each kind of
@@ -8,11 +7,11 @@
 # larger, a query at the limit can overflow the stack.
 #
 # The tests run only on the Rust backend, which runs each test on a worker
-# thread with a 2 MiB stack. This is the stack that Rust gives to a thread that
-# it starts. The CLI and JS backends have a larger stack. If a query overflows
-# the stack, the whole runner stops with "has overflowed its stack". The file is
-# skipped in a debug build, because debug frames are much larger: there, 100
-# nested FROM subqueries need 5.7 MiB.
+# thread with a 2 MiB stack in a release build. This is the stack that Rust
+# gives to a thread that it starts. The CLI and JS backends have a larger stack.
+# If a query overflows the stack, the whole runner stops with "has overflowed
+# its stack". Debug frames are much larger, so the workers of a debug build have
+# a 64 MiB stack.
 #
 # The comment before each pair of tests gives the Python expression that makes
 # the query for a depth D.

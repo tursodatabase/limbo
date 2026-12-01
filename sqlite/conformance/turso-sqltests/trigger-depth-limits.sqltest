@@ -1,5 +1,4 @@
 @database :memory:
-@skip-file-if debug "the chains at the trigger limits overflow the stack of a debug build"
 
 # Chains of triggers and of foreign key actions at the limits of Turso, and one
 # level past them, where the statement must stop with the error of SQLite.
@@ -12,10 +11,10 @@
 # Thus MAX_TRIGGER_DEPTH limits it to 1000 levels, as in SQLite.
 #
 # The tests run only on the Rust backend, which runs each test on a worker
-# thread with a 2 MiB stack. This is the stack that Rust gives to a thread that
-# it starts. If a chain overflows the stack, the whole runner stops with "has
-# overflowed its stack". The file is skipped in a debug build, because debug
-# frames are much larger.
+# thread with a 2 MiB stack in a release build. This is the stack that Rust
+# gives to a thread that it starts. If a chain overflows the stack, the whole
+# runner stops with "has overflowed its stack". Debug frames are much larger,
+# so the workers of a debug build have a 64 MiB stack.
 
 # t0 to t50, and a chain of AFTER INSERT, AFTER UPDATE and AFTER DELETE
 # triggers. The trigger on t<i> changes t<i + 1>. The setup inserts one row

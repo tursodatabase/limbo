@@ -74,14 +74,14 @@ and keep large values (plans, contexts, AST nodes) in a `Box`.
 
 `sqlite/conformance/turso-sqltests/nesting-limits.sqltest` runs queries at the
 nesting limits, and one level past them, on the Rust backend. CI runs it with a
-release build, on worker threads with a 2 MiB stack. A debug build skips it. When
-you add a kind of nesting, add a query there.
+release build, on worker threads with a 2 MiB stack. In a debug build, the workers
+have a 64 MiB stack. When you add a kind of nesting, add a query there.
 
 `sqlite/conformance/turso-sqltests/trigger-depth-limits.sqltest` runs chains of
 triggers and of foreign key actions at the trigger limits, and one level past
 them, on the Rust backend. CI runs it with a release build, on worker threads
-with a 2 MiB stack. A debug build skips it. When you add a kind of nested
-program, add a chain there.
+with a 2 MiB stack. In a debug build, the workers have a 64 MiB stack. When you
+add a kind of nested program, add a chain there.
 
 ## Corruption
 
