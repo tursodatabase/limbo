@@ -67,3 +67,40 @@ test insert-without-rowid-before-trigger-new-affinity {
 expect {
     integer,text,real
 }
+
+# ENCODE of a custom type and the type check after it must also use the
+# register of their own column.
+
+@skip-if sqlite "SQLite doesn't support custom types"
+@requires custom_types "uses custom types"
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+test insert-without-rowid-custom-type-encode {
+    CREATE TYPE hund BASE integer ENCODE value * 100 DECODE value;
+    CREATE TABLE t(a hund, b TEXT, c INT, PRIMARY KEY(b)) WITHOUT ROWID, STRICT;
+    INSERT INTO t VALUES(5, 'x', '7');
+    INSERT INTO t(c, b, a) VALUES('8', 'y', 6);
+    INSERT INTO t SELECT 7, 'z', '9';
+    SELECT quote(a), quote(b), quote(c) FROM t ORDER BY b;
+    PRAGMA integrity_check;
+}
+expect {
+    500|'x'|7
+    600|'y'|8
+    700|'z'|9
+    ok
+}
+
+@skip-if sqlite "SQLite doesn't support custom types"
+@requires custom_types "uses custom types"
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+test insert-without-rowid-custom-type-check {
+    CREATE TYPE dec2 BASE integer ENCODE value DECODE value / 100;
+    CREATE TABLE u(a dec2, b TEXT, c INT, g dec2 AS (c), PRIMARY KEY(b)) WITHOUT ROWID, STRICT;
+    INSERT INTO u(a, b, c) VALUES(500, 'x', '700');
+    SELECT quote(a), quote(b), quote(c), quote(g) FROM u;
+    PRAGMA integrity_check;
+}
+expect {
+    5|'x'|700|7
+    ok
+}

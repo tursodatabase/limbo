@@ -5515,32 +5515,6 @@ impl ColumnLayout {
         }
     }
 
-    pub fn from_columns(columns: &[Column]) -> Result<Self, TryReserveError> {
-        let total = columns.len();
-        let non_virtual_col_count = columns.iter().filter(|c| !c.is_virtual_generated()).count();
-        if non_virtual_col_count == total {
-            return Ok(Self::Identity {
-                column_count: total,
-            });
-        }
-        let mut offsets = try_vec![0usize; total]?;
-        let mut nv_idx = 0;
-        let mut v_idx = non_virtual_col_count;
-        for (i, col) in columns.iter().enumerate() {
-            if col.is_virtual_generated() {
-                offsets[i] = v_idx;
-                v_idx += 1;
-            } else {
-                offsets[i] = nv_idx;
-                nv_idx += 1;
-            }
-        }
-        Ok(Self::Mapped {
-            offsets,
-            non_virtual_col_count,
-        })
-    }
-
     /// Map a schema column index to its register offset.
     #[inline(always)]
     pub fn to_reg_offset(&self, col_idx: usize) -> usize {
