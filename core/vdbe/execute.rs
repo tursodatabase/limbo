@@ -20287,6 +20287,24 @@ fn op_vacuum_into_inner(
                 } else {
                     (Arc::new(crate::io::PlatformIO::new()?), target.path)
                 };
+                if !output_in_memory {
+                    // The copy of an MVCC source is an MVCC database, and its log file name
+                    // drops the file extension: `app.bak` would use `app.db-log`, the live log
+                    // of `app.db`. The copy would replay a log that exists, and its checkpoint
+                    // would truncate it.
+                    if source_db.mvcc_enabled() {
+                        let log_path = crate::storage::journal_mode::logical_log_path(
+                            std::path::Path::new(&dest_path),
+                        );
+                        if log_path.exists() {
+                            return Err(LimboError::InvalidArgument(format!(
+                                "the MVCC log file of the VACUUM INTO destination already exists: {}",
+                                log_path.display()
+                            ))
+                            .into());
+                        }
+                    }
+                }
                 let page_codec = source_pager.page_codec_external();
                 let output_db = match &page_codec {
                     Some(codec) => crate::Database::open(

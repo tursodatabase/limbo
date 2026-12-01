@@ -838,6 +838,40 @@ fn test_vacuum_into_error_cases(tmp_db: TempDatabase) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The MVCC log file of a database drops its file extension: `app.bak` and `app.db` both use
+/// `app.db-log`. A copy of an MVCC source named that way would share the live log of the
+/// source: opening the copy replays rows that the source commits later, and a checkpoint of the
+/// copy truncates the log, so the source loses those rows. VACUUM INTO refuses such a name.
+#[test]
+fn test_vacuum_into_refuses_destination_with_existing_mvcc_log() -> anyhow::Result<()> {
+    let tmp_db = TempDatabase::builder().with_mvcc(true).build();
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t(x)")?;
+    conn.execute("INSERT INTO t VALUES (1), (2), (3)")?;
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")?;
+
+    let dest_path = tmp_db.path.with_extension("bak");
+    let err = conn
+        .execute(format!(
+            "VACUUM INTO '{}'",
+            escape_sqlite_string_literal(dest_path.to_str().unwrap())
+        ))
+        .expect_err("the copy would share the MVCC log file of the source");
+    assert!(
+        matches!(
+            err,
+            LimboError::InvalidArgument(ref message)
+                if message.starts_with("the MVCC log file of the VACUUM INTO destination already exists")
+        ),
+        "{err}"
+    );
+    assert!(!dest_path.exists());
+
+    conn.execute("INSERT INTO t VALUES (4)")?;
+    assert_eq!(scalar_i64(&conn, "SELECT count(*) FROM t"), 4);
+    Ok(())
+}
+
 /// Active-statement accounting matrix for VACUUM INTO:
 ///
 /// - active other statement, no reprepare -> reject

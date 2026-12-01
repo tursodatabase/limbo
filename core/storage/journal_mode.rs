@@ -57,9 +57,14 @@ impl From<Version> for JournalMode {
 }
 
 pub fn logical_log_exists(db_path: impl AsRef<std::path::Path>) -> bool {
-    let db_path = db_path.as_ref();
-    let log_path = db_path.with_extension("db-log");
+    let log_path = logical_log_path(db_path.as_ref());
     std::path::Path::exists(log_path.as_path()) && log_path.as_path().metadata().unwrap().len() > 0
+}
+
+/// Returns the path of the MVCC logical log of the database at `db_path`. The log replaces the
+/// file extension of the database, so `app.db` and `app.bak` both use `app.db-log`.
+pub(crate) fn logical_log_path(db_path: &std::path::Path) -> std::path::PathBuf {
+    db_path.with_extension("db-log")
 }
 
 pub fn open_mv_store(
@@ -86,8 +91,7 @@ pub fn open_mv_store(
         if let Some(storage) = durable_storage {
             storage
         } else {
-            let db_path = db_path.as_ref();
-            let log_path = db_path.with_extension("db-log");
+            let log_path = logical_log_path(db_path.as_ref());
             let string_path = log_path
                 .as_os_str()
                 .to_str()
