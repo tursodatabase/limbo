@@ -44,16 +44,6 @@ jobs:
       - name: Check formatting (fuzz)
         run: cd fuzz && cargo fmt --check
 
-  lint-funnels:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install ast-grep
-        run: npm install --global @ast-grep/cli@0.51.3
-      - name: Check that code does not go around a funnel
-        run: scripts/lint-funnels.sh
-
   check-bindings:
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 10
@@ -446,6 +436,7 @@ jobs:
       - name: ast-grep rules
         run: |
           npm install --global @ast-grep/cli@0.51.3
+          scripts/lint/gen-funnel-rules.sh --check
           scripts/lint/run.sh
 
   simulator:

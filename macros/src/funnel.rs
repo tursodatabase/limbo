@@ -1,7 +1,7 @@
 //! Arguments of `#[funnel]`, `#[funnel_bypass]` and `funnel_bypass_expr!`.
 //!
 //! The macros do not change the code. They only check their arguments, so that
-//! a typo fails the build. `scripts/lint-funnels.sh` reads the arguments from
+//! a typo fails the build. `scripts/lint/gen-funnel-rules.sh` reads the arguments from
 //! the source and makes the ast-grep rules from them.
 //!
 //! `id` must be the first argument, because the script finds an exemption by

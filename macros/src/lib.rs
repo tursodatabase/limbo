@@ -742,10 +742,12 @@ pub fn allocation_site(attr: TokenStream, input: TokenStream) -> TokenStream {
 
 /// Marks a funnel: the one function that does a job, which other code must
 /// call instead of doing the job by hand. The attribute does not change the
-/// function. `scripts/lint-funnels.sh` makes an ast-grep rule from it that
-/// bans the `bans` patterns in the `scope` files, outside of the functions
-/// that have `#[funnel(id = ...)]` or `#[funnel_bypass(id = ...)]` with the
-/// same `id`.
+/// function. `scripts/lint/gen-funnel-rules.sh` makes the ast-grep rule
+/// `scripts/lint/rules/funnel-<id>.yml` from it. The rule bans the `bans`
+/// patterns in the `scope` files, outside of the functions that have
+/// `#[funnel(id = ...)]` or `#[funnel_bypass(id = ...)]` with the same `id`.
+/// After you change a mark, run the script again. CI fails if the rule files
+/// are not up to date.
 ///
 /// ```ignore
 /// #[turso_macros::funnel(
