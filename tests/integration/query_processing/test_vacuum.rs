@@ -1,8 +1,8 @@
 use crate::assertions::{AssertQueryPlan, NULL};
 use crate::common::{
     compute_dbhash, compute_dbhash_with_database_opts, compute_dbhash_with_options,
-    compute_dbhash_with_options_and_database_opts, do_flush, limbo_exec_rows, run_query_on_row,
-    ExecRows, SyncCountingIo, TempDatabase,
+    compute_dbhash_with_options_and_database_opts, do_flush, limbo_exec_rows, ExecRows,
+    SyncCountingIo, TempDatabase,
 };
 use crate::queued_io::{QueuedIo, QueuedIoOpKind};
 use asserting::prelude::*;
@@ -16,8 +16,8 @@ use turso_core::mvcc::yield_hooks::YieldPointMarker;
 use turso_core::mvcc::yield_points::{YieldInjector, YieldPoint};
 use turso_core::vdbe::execute::TransactionYieldPoint;
 use turso_core::{
-    ConnectOpts, Connection, Database, DatabaseOpts, EncryptionOpts, LimboError, SessionRole,
-    StepResult, Value,
+    CompletionError, ConnectOpts, Connection, Database, DatabaseOpts, EncryptionOpts, LimboError,
+    SessionRole, StepResult, Value,
 };
 use turso_core::{MemoryIO, OpenFlags, IO};
 use turso_parser::parser::Parser;
@@ -7636,6 +7636,7 @@ fn test_vacuum_into_encrypts_destination(tmp_db: TempDatabase) -> anyhow::Result
     // unique sentinel that should never appear in ciphertext
     let sentinel = "PLAINTEXT_SENTINEL_QWERTY_12345";
     conn.execute("CREATE TABLE secrets (id INTEGER PRIMARY KEY, value TEXT)")?;
+    conn.execute("CREATE INDEX secrets_value ON secrets(value)")?;
     conn.execute(format!("INSERT INTO secrets (value) VALUES ('{sentinel}')"))?;
     conn.execute("INSERT INTO secrets (value) VALUES ('another secret')")?;
     conn.execute("PRAGMA page_size = 8192")?;
@@ -7663,8 +7664,13 @@ fn test_vacuum_into_encrypts_destination(tmp_db: TempDatabase) -> anyhow::Result
         rows,
         vec![(1, sentinel.to_string()), (2, "another secret".to_string()),]
     );
+    let indexed: Vec<(i64,)> = dest_conn.exec_rows(
+        "SELECT id FROM secrets INDEXED BY secrets_value WHERE value = 'another secret'",
+    );
+    assert_eq!(indexed, vec![(2,)]);
 
-    // the raw on-disk bytes must not contain the plaintext sentinel
+    // the raw on-disk bytes, which include the index pages, must not contain the plaintext
+    // sentinel
     let bytes = std::fs::read(&dest_path)?;
     let needle = sentinel.as_bytes();
     let leaked = bytes.windows(needle.len()).any(|w| w == needle);
@@ -7701,22 +7707,15 @@ fn test_vacuum_into_encrypted_destination_rejects_wrong_key(
         "VACUUM INTO 'file:{dest_path_str}?cipher={VACUUM_ENC_CIPHER}&hexkey={VACUUM_ENC_HEXKEY}'"
     ))?;
 
-    // try_open returns Err either when from_uri itself rejects the file, or when
-    // a subsequent query fails to decrypt page 1.
-    let try_open = |uri: &str| -> Result<(), ()> {
+    // The open authenticates page 1, so it fails before any query runs.
+    let open_error = |uri: &str| -> LimboError {
         match Connection::from_uri(
             uri,
             turso_core::DatabaseOpts::new().with_encryption(true),
             Arc::new(SqliteDialect),
         ) {
-            Err(_) => Err(()),
-            Ok((_io, c)) => run_query_on_row(
-                &tmp_db,
-                &c,
-                "SELECT id, value FROM secrets",
-                |_row: &turso_core::Row| {},
-            )
-            .map_err(|_| ()),
+            Ok(_) => panic!("the encrypted destination opened with {uri}"),
+            Err(err) => err,
         }
     };
 
@@ -7724,16 +7723,21 @@ fn test_vacuum_into_encrypted_destination_rejects_wrong_key(
     let wrong_hexkey = "b1bbfda4f589dc9daaf004fe21111e00dc00c98237102f5c7002a5669fc76377";
     let wrong_uri =
         format!("file:{dest_path_str}?cipher={VACUUM_ENC_CIPHER}&hexkey={wrong_hexkey}");
+    let err = open_error(&wrong_uri);
     assert!(
-        try_open(&wrong_uri).is_err(),
-        "encrypted destination must not be readable with wrong hexkey"
+        matches!(
+            err,
+            LimboError::CompletionError(CompletionError::DecryptionError { page_idx: 1 })
+        ),
+        "a wrong hexkey must fail to decrypt page 1: {err}"
     );
 
     // no encryption params at all
     let bare_uri = format!("file:{dest_path_str}");
+    let err = open_error(&bare_uri);
     assert!(
-        try_open(&bare_uri).is_err(),
-        "encrypted destination must not be readable without encryption params"
+        matches!(err, LimboError::NotADB),
+        "without a key the encrypted file is not a database: {err}"
     );
 
     Ok(())
@@ -7864,6 +7868,52 @@ fn test_vacuum_into_encryption_expands_512_byte_source_page() -> anyhow::Result<
         assert_eq!(page_size, vec![(expected_page_size,)], "{cipher}");
         let rows: Vec<(i64, String)> = dest_conn.exec_rows("SELECT id, value FROM t");
         assert_eq!(rows, vec![(1, "small page".to_string())], "{cipher}");
+        assert_eq!(run_integrity_check(&dest_conn), "ok", "{cipher}");
+    }
+    Ok(())
+}
+
+/// An encrypted destination reserves the bytes that its cipher needs, and keeps a requested page
+/// size that leaves enough usable space: 512 for the 28- and 32-byte ciphers, and 65536.
+#[turso_macros::test(mvcc)]
+fn test_vacuum_into_encryption_page_layout_per_cipher(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, value TEXT)")?;
+    conn.execute("CREATE INDEX t_value ON t(value)")?;
+    conn.execute("INSERT INTO t SELECT value, 'row ' || value FROM generate_series(1, 200)")?;
+
+    let dir = TempDir::new()?;
+    let key_128 = "00112233445566778899aabbccddeeff";
+    for (cipher, hexkey, requested_page_size, expected_page_size, expected_reserved) in [
+        ("aes128gcm", key_128, 512, 512, 28),
+        ("aegis128l", key_128, 512, 512, 32),
+        ("aegis256x2", VACUUM_ENC_HEXKEY, 512, 1024, 48),
+        ("aes256gcm", VACUUM_ENC_HEXKEY, 65536, 65536, 28),
+        ("aegis128x4", key_128, 65536, 65536, 32),
+    ] {
+        conn.execute(format!("PRAGMA page_size = {requested_page_size}"))?;
+        let uri = format!(
+            "file:{}?cipher={cipher}&hexkey={hexkey}",
+            dir.path()
+                .join(format!("{cipher}-{requested_page_size}.db"))
+                .display()
+        );
+        conn.execute(format!("VACUUM INTO '{uri}'"))?;
+
+        let (_io, dest_conn) = Connection::from_uri(
+            &uri,
+            DatabaseOpts::new().with_encryption(true),
+            Arc::new(SqliteDialect),
+        )?;
+        let page_size: Vec<(i64,)> = dest_conn.exec_rows("PRAGMA page_size");
+        assert_eq!(page_size, vec![(expected_page_size,)], "{cipher}");
+        assert_eq!(
+            dest_conn.get_reserved_bytes(),
+            Some(expected_reserved),
+            "{cipher}"
+        );
+        let count: Vec<(i64,)> = dest_conn.exec_rows("SELECT count(*) FROM t");
+        assert_eq!(count, vec![(200,)], "{cipher}");
         assert_eq!(run_integrity_check(&dest_conn), "ok", "{cipher}");
     }
     Ok(())
