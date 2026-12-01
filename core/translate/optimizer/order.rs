@@ -752,7 +752,8 @@ fn expr_to_column_order(
         ast::Expr::Column {
             table: table_id,
             column,
-            ..
+            database: _database,
+            is_rowid_alias: _is_rowid_alias,
         } => {
             let table = tables.find_joined_table_by_internal_id(*table_id)?;
             table.columns().get(*column)?;
@@ -762,13 +763,17 @@ fn expr_to_column_order(
             if let ast::Expr::Column {
                 table: table_id,
                 column,
-                ..
+                database: _database,
+                is_rowid_alias: _is_rowid_alias,
             } = expr.as_ref()
             {
                 return Some(column_order(*table_id, ColumnTarget::Column(*column)));
             };
         }
-        ast::Expr::RowId { table, .. } => {
+        ast::Expr::RowId {
+            table,
+            database: _database,
+        } => {
             return Some(column_order(*table, ColumnTarget::RowId));
         }
         _ => {}

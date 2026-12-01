@@ -402,7 +402,11 @@ impl CrossDbCheckCtx<'_> {
                 ast::Expr::Exists(select) | ast::Expr::Subquery(select) => {
                     self.check_select(select)?;
                 }
-                ast::Expr::InSelect { rhs, .. } => {
+                ast::Expr::InSelect {
+                    rhs,
+                    lhs: _lhs,
+                    not: _not,
+                } => {
                     self.check_select(rhs)?;
                 }
                 _ => {}

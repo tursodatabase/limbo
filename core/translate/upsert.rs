@@ -266,7 +266,12 @@ fn index_expression_cols(table: &Table, out: &mut ColumnMask, expr: &ast::Expr) 
                     }
                 }
             }
-            Expr::Column { column, .. } => out.set(*column)?,
+            Expr::Column {
+                column,
+                database: _database,
+                table: _table,
+                is_rowid_alias: _is_rowid_alias,
+            } => out.set(*column)?,
             _ => {}
         }
         Ok(WalkControl::Continue)

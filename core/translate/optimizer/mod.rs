@@ -777,7 +777,12 @@ fn transform_match_to_fts_match(
     // Helper to extract table ID from a column expression
     fn get_table_id_from_expr(expr: &Expr) -> Option<TableInternalId> {
         match expr {
-            Expr::Column { table, .. } => Some(*table),
+            Expr::Column {
+                table,
+                database: _database,
+                column: _column,
+                is_rowid_alias: _is_rowid_alias,
+            } => Some(*table),
             Expr::Parenthesized(exprs) if !exprs.is_empty() => get_table_id_from_expr(&exprs[0]),
             _ => None,
         }
@@ -812,7 +817,7 @@ fn transform_match_to_fts_match(
                     not,
                     op: LikeOperator::Match,
                     rhs,
-                    escape: _,
+                    escape: _escape,
                 } => {
                     // Check if the specific table referenced by this MATCH has an FTS index
                     let has_fts = get_table_id_from_expr(lhs).is_some_and(table_has_fts_index);
@@ -1200,12 +1205,15 @@ fn distinct_is_redundant(plan: &SelectPlan, resolver: &Resolver) -> Result<bool>
     let mut selected = Vec::new();
     for expr in exprs {
         match expr {
-            ast::Expr::RowId { table: t, .. } if *t == table.internal_id => return Ok(true),
+            ast::Expr::RowId {
+                table: t,
+                database: _database,
+            } if *t == table.internal_id => return Ok(true),
             ast::Expr::Column {
                 table: t,
                 column,
                 is_rowid_alias,
-                ..
+                database: _database,
             } if *t == table.internal_id => {
                 if *is_rowid_alias {
                     return Ok(true);
@@ -2644,13 +2652,16 @@ fn where_term_rejects_null_row(
         ast::Expr::InList {
             lhs,
             rhs: in_list_values,
-            ..
+            not: _not,
         } => !in_list_values.is_empty() && rejects(lhs),
 
         // `x NOT BETWEEN y AND z` can be TRUE for NULL x only when y or z is
         // NULL too, so it is enough that x rejects, or both bounds do.
         ast::Expr::Between {
-            lhs, start, end, ..
+            lhs,
+            start,
+            end,
+            not: _not,
         } => rejects(lhs) || (rejects(start) && rejects(end)),
 
         // NULL-propagating wrappers.
@@ -4025,13 +4036,19 @@ fn btree_search_operation(
 
 fn in_seek_source(in_expr: &Expr, affinity: Affinity) -> Result<InSeekSource> {
     match in_expr {
-        Expr::InList { rhs, .. } => Ok(InSeekSource::LiteralList {
+        Expr::InList {
+            rhs,
+            lhs: _lhs,
+            not: _not,
+        } => Ok(InSeekSource::LiteralList {
             values: rhs.iter().map(|e| *e.clone()).collect(),
             affinity,
         }),
         Expr::SubqueryResult {
             query_type: SubqueryType::In { cursor_id, .. },
-            ..
+            subquery_id: _subquery_id,
+            lhs: _lhs,
+            not_in: _not_in,
         } => Ok(InSeekSource::Subquery {
             cursor_id: *cursor_id,
         }),

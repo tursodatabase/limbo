@@ -830,10 +830,20 @@ fn prepare_policy_expr(
             ast::Expr::Variable(_) => {
                 bail_parse_error!("there is no parameter $1")
             }
-            ast::Expr::FunctionCall { name, args, .. } => {
+            ast::Expr::FunctionCall {
+                name,
+                args,
+                distinctness: _distinctness,
+                order_by: _order_by,
+                within_group: _within_group,
+                filter_over: _filter_over,
+            } => {
                 check_policy_function(name.as_str(), args.len(), resolver)?;
             }
-            ast::Expr::FunctionCallStar { name, .. } => {
+            ast::Expr::FunctionCallStar {
+                name,
+                filter_over: _filter_over,
+            } => {
                 check_policy_function(name.as_str(), 0, resolver)?;
             }
             _ => {}

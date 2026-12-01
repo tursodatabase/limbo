@@ -143,7 +143,12 @@ impl ResultSetColumn {
             return Some(alias);
         }
         match &self.expr {
-            ast::Expr::Column { table, column, .. } => {
+            ast::Expr::Column {
+                table,
+                column,
+                database: _database,
+                is_rowid_alias: _is_rowid_alias,
+            } => {
                 if let Some(joined_table_ref) = tables.find_joined_table_by_internal_id(*table) {
                     if let Operation::IndexMethodQuery(module) = &joined_table_ref.op {
                         if module.covered_columns.contains_key(column) {
@@ -170,7 +175,10 @@ impl ResultSetColumn {
                         .or(self.implicit_column_name.as_deref())
                 }
             }
-            ast::Expr::RowId { table, .. } => {
+            ast::Expr::RowId {
+                table,
+                database: _database,
+            } => {
                 // If there is a rowid alias column, use its name
                 let (_, table_ref) = tables.find_table_by_internal_id(*table)?;
                 if let Table::BTree(table) = &table_ref {
@@ -4438,7 +4446,14 @@ impl Aggregate {
             return &[];
         }
         match &self.original_expr {
-            ast::Expr::FunctionCall { order_by, .. } => order_by,
+            ast::Expr::FunctionCall {
+                order_by,
+                name: _name,
+                distinctness: _distinctness,
+                args: _args,
+                within_group: _within_group,
+                filter_over: _filter_over,
+            } => order_by,
             _ => &[],
         }
     }

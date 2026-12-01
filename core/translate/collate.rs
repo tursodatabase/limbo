@@ -1247,9 +1247,20 @@ fn expr_collation_if_any(
     catalog: &CatalogContext<'_>,
 ) -> Result<Option<TextCollation>> {
     match expr {
-        Expr::Column { table, column, .. } => metadata.column_collation(*table, *column),
-        Expr::RowId { .. } => Ok(None),
-        Expr::Register { register, .. } => Ok(metadata.register_collation(*register)),
+        Expr::Column {
+            table,
+            column,
+            database: _database,
+            is_rowid_alias: _is_rowid_alias,
+        } => metadata.column_collation(*table, *column),
+        Expr::RowId {
+            database: _database,
+            table: _table,
+        } => Ok(None),
+        Expr::Register {
+            register,
+            custom_type: _custom_type,
+        } => Ok(metadata.register_collation(*register)),
         Expr::Variable(variable) => variable
             .col_collation
             .as_deref()

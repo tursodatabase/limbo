@@ -1071,10 +1071,16 @@ fn finish_select_plan(
             .and_then(|t| t.get_rowid_alias_column().map(|(idx, _)| idx));
 
         let first_is_rowid = match key[0].0.as_ref() {
-            ast::Expr::Column { table, column, .. } => {
-                *table == table_id && rowid_alias_col == Some(*column)
-            }
-            ast::Expr::RowId { table, .. } => *table == table_id,
+            ast::Expr::Column {
+                table,
+                column,
+                database: _database,
+                is_rowid_alias: _is_rowid_alias,
+            } => *table == table_id && rowid_alias_col == Some(*column),
+            ast::Expr::RowId {
+                table,
+                database: _database,
+            } => *table == table_id,
             _ => false,
         };
         if first_is_rowid {
@@ -1386,7 +1392,9 @@ fn aggregate_call_name<'a>(expr: &'a ast::Expr, resolver: &Resolver) -> Option<&
             name,
             args,
             filter_over,
-            ..
+            distinctness: _distinctness,
+            order_by: _order_by,
+            within_group: _within_group,
         } => (name, args.len(), filter_over),
         ast::Expr::FunctionCallStar { name, filter_over } => (name, 0, filter_over),
         _ => return None,
@@ -1495,7 +1503,12 @@ fn reject_outer_query_refs_in_group_by_expr(
 ) -> Result<()> {
     walk_expr(expr, &mut |node: &Expr| -> Result<WalkControl> {
         match node {
-            Expr::Column { table, column, .. } => {
+            Expr::Column {
+                table,
+                column,
+                database: _database,
+                is_rowid_alias: _is_rowid_alias,
+            } => {
                 if let Some(outer_ref) =
                     table_references.find_outer_query_ref_by_internal_id(*table)
                 {
@@ -1513,14 +1526,22 @@ fn reject_outer_query_refs_in_group_by_expr(
                     );
                 }
             }
-            Expr::RowId { table, .. } => {
+            Expr::RowId {
+                table,
+                database: _database,
+            } => {
                 if let Some(outer_ref) =
                     table_references.find_outer_query_ref_by_internal_id(*table)
                 {
                     crate::bail_parse_error!("no such column: {}.rowid", outer_ref.identifier);
                 }
             }
-            Expr::SubqueryResult { subquery_id, .. } => {
+            Expr::SubqueryResult {
+                subquery_id,
+                lhs: _lhs,
+                not_in: _not_in,
+                query_type: _query_type,
+            } => {
                 let subquery = subqueries
                     .iter()
                     .find(|subquery| subquery.internal_id == *subquery_id)
@@ -2394,7 +2415,14 @@ fn check_aliased_aggregate_misuse(
 
     walk_expr(expr, &mut |e| {
         match e {
-            Expr::FunctionCall { name, args, .. } => {
+            Expr::FunctionCall {
+                name,
+                args,
+                distinctness: _distinctness,
+                order_by: _order_by,
+                within_group: _within_group,
+                filter_over: _filter_over,
+            } => {
                 let is_agg = matches!(
                     crate::function::Func::resolve_function(name.as_str(), args.len()),
                     Ok(Some(crate::function::Func::Agg(_)))
@@ -2406,7 +2434,10 @@ fn check_aliased_aggregate_misuse(
                     return Ok(WalkControl::SkipChildren);
                 }
             }
-            Expr::FunctionCallStar { name, .. } => {
+            Expr::FunctionCallStar {
+                name,
+                filter_over: _filter_over,
+            } => {
                 if matches!(
                     crate::function::Func::resolve_function(name.as_str(), 0),
                     Ok(Some(crate::function::Func::Agg(_)))
@@ -2469,7 +2500,9 @@ fn is_literal_false(expr: &ast::Expr) -> bool {
         }
         Expr::Literal(ast::Literal::False) => true,
         Expr::InList {
-            rhs, not: false, ..
+            rhs,
+            not: false,
+            lhs: _lhs,
         } => rhs.is_empty(),
         _ => false,
     }

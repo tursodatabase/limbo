@@ -47,12 +47,20 @@ pub fn normalize_expr_for_index_matching(
     let columns = table_reference.table.columns();
     let mut normalize = |e: &mut ast::Expr| -> Result<WalkControl> {
         match e {
-            ast::Expr::Column { column, .. } => {
+            ast::Expr::Column {
+                column,
+                database: _database,
+                table: _table,
+                is_rowid_alias: _is_rowid_alias,
+            } => {
                 if let Some(name) = columns.get(*column).and_then(|c| c.name.as_ref()) {
                     *e = ast::Expr::Id(ast::Name::exact(name.clone()));
                 }
             }
-            ast::Expr::RowId { .. } => {
+            ast::Expr::RowId {
+                database: _database,
+                table: _table,
+            } => {
                 *e = ast::Expr::Id(ast::Name::exact(ROWID_STRS[0].to_string()));
             }
             _ => {}

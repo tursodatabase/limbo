@@ -1170,7 +1170,11 @@ fn get_subquery_parser<'a>(
                 }
                 Ok(WalkControl::Continue)
             }
-            ast::Expr::InSelect { .. } => {
+            ast::Expr::InSelect {
+                lhs: _lhs,
+                not: _not,
+                rhs: _rhs,
+            } => {
                 let subquery_id = program.table_reference_counter.next();
                 let outer_query_refs = {
                     crate::stack::trace_stack!("get_outer_refs");

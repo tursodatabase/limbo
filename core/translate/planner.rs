@@ -341,7 +341,11 @@ impl RecursiveRefCounter<'_> {
                     count += self.count_select(select, scope);
                     Ok(WalkControl::SkipChildren)
                 }
-                Expr::InSelect { rhs, .. } => {
+                Expr::InSelect {
+                    rhs,
+                    lhs: _lhs,
+                    not: _not,
+                } => {
                     count += self.count_select(rhs, scope);
                     // The walker does not descend into the subquery, only the
                     // left-hand side expression.
@@ -531,7 +535,11 @@ pub fn collect_subquery_table_refs_in_expr(expr: &Expr, out: &mut Vec<String>) {
                 collect_from_clause_table_refs(select, out);
                 Ok(WalkControl::SkipChildren)
             }
-            Expr::InSelect { rhs, .. } => {
+            Expr::InSelect {
+                rhs,
+                lhs: _lhs,
+                not: _not,
+            } => {
                 collect_from_clause_table_refs(rhs, out);
                 Ok(WalkControl::SkipChildren)
             }
@@ -3568,7 +3576,12 @@ pub fn table_mask_from_expr(
             // Given something like WHERE t.a = (SELECT ...), we can only evaluate that expression
             // when all both table 't' and all outer scope tables referenced by the subquery OR its nested subqueries are in scope.
             // Hence, the tables referenced in subqueries must be added to the table mask.
-            Expr::SubqueryResult { subquery_id, .. } => {
+            Expr::SubqueryResult {
+                subquery_id,
+                lhs: _lhs,
+                not_in: _not_in,
+                query_type: _query_type,
+            } => {
                 let Some(subquery) = subqueries.iter().find(|s| s.internal_id == *subquery_id)
                 else {
                     crate::bail_parse_error!("subquery not found");
@@ -3630,7 +3643,12 @@ pub fn expr_reads_an_outer_query(
             Expr::Column { table, .. } | Expr::RowId { table, .. } => {
                 reads_an_outer_query |= is_outer_query_table(table);
             }
-            Expr::SubqueryResult { subquery_id, .. } => {
+            Expr::SubqueryResult {
+                subquery_id,
+                lhs: _lhs,
+                not_in: _not_in,
+                query_type: _query_type,
+            } => {
                 let Some(subquery) = subqueries.iter().find(|s| s.internal_id == *subquery_id)
                 else {
                     crate::bail_parse_error!("subquery not found");
@@ -3678,7 +3696,12 @@ pub fn determine_where_to_eval_expr(
             }
             // Given something like WHERE t.a = (SELECT ...), we can only evaluate that expression
             // when all both table 't' and all outer scope tables referenced by the subquery OR its nested subqueries are in scope.
-            Expr::SubqueryResult { subquery_id, .. } => {
+            Expr::SubqueryResult {
+                subquery_id,
+                lhs: _lhs,
+                not_in: _not_in,
+                query_type: _query_type,
+            } => {
                 let Some(subquery) = subqueries.iter().find(|s| s.internal_id == *subquery_id)
                 else {
                     crate::bail_parse_error!("subquery not found");
@@ -4108,7 +4131,12 @@ fn vtab_predicate_table_id(expr: &Expr) -> Option<TableInternalId> {
             if matches!(rhs.as_ref(), Expr::Unary(ast::UnaryOperator::Positive, _)) =>
         {
             match lhs.as_ref() {
-                Expr::Column { table, .. } => Some(*table),
+                Expr::Column {
+                    table,
+                    database: _database,
+                    column: _column,
+                    is_rowid_alias: _is_rowid_alias,
+                } => Some(*table),
                 _ => None,
             }
         }
