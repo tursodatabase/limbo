@@ -10,7 +10,7 @@
 
 use crate::catalog::regclass_text;
 use crate::error::sqlstate_error;
-use crate::functions::{built_in_input_error, float8_text};
+use crate::functions::{built_in_input_error, float8_text, format_type};
 use crate::pg_type::{bytea_to_int, check_oid_range, int_to_bytea, type_input, IntegerType};
 use crate::pg_type::{regtype_text, vector_text};
 use crate::text::{encode_bytea, value_text, TextType};
@@ -477,7 +477,9 @@ fn to_float(value: &Value, source: CastType, target: CastType) -> Result<Value> 
     let number = match value {
         Value::Numeric(Numeric::Integer(n)) => *n as f64,
         Value::Numeric(Numeric::Float(f)) => f64::from(*f),
-        Value::Text(text) if source == CastType::Numeric => parse_numeric(text.as_str())?,
+        Value::Text(text) if source == CastType::Numeric => {
+            return numeric_text_to_float(text.as_str(), target)
+        }
         Value::Text(text) => parse_float(text.as_str(), target)?,
         _ => return Ok(value.clone()),
     };
@@ -510,6 +512,33 @@ fn to_float(value: &Value, source: CastType, target: CastType) -> Result<Value> 
     Ok(Value::from_f64(number))
 }
 
+/// `numeric_float8` and `numeric_float4` of a finite numeric, which a numeric
+/// with a type modifier or a jsonb number holds as text: PostgreSQL writes the
+/// numeric as text and reads that text with `float8in` or `float4in`. They
+/// fail when the number is too large for the type, or is not zero but reads
+/// as zero.
+fn numeric_text_to_float(text: &str, target: CastType) -> Result<Value> {
+    let written = turso_core::format_numeric_text(text)?;
+    let number = match target {
+        Float4 => written.parse::<f32>().map(shortest_float8),
+        _ => written.parse::<f64>(),
+    }
+    .expect("the text of a numeric reads as a float");
+    // The text of a numeric has no exponent.
+    let is_zero = !written.bytes().any(|digit| matches!(digit, b'1'..=b'9'));
+    if number.is_infinite() || (number == 0.0 && !is_zero) {
+        return Err(sqlstate_error(
+            SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+            format!(
+                "\"{written}\" is out of range for type {}",
+                format_type(target.oid(), -1)
+            ),
+            None,
+        ));
+    }
+    Ok(Value::from_f64(number))
+}
+
 /// The float8 that prints with the digits of the float4, so 0.1 as a float4
 /// stays 0.1 and is not 0.10000000149011612.
 fn shortest_float8(narrowed: f32) -> f64 {
@@ -517,13 +546,6 @@ fn shortest_float8(narrowed: f32) -> f64 {
         .to_string()
         .parse()
         .unwrap_or_else(|_| f64::from(narrowed))
-}
-
-/// A numeric with a type modifier is stored as its text.
-fn parse_numeric(text: &str) -> Result<f64> {
-    text.trim()
-        .parse()
-        .map_err(|_| input_error(text, "numeric"))
 }
 
 // FIXME(pg-catalog): A value too small for the type, such as `1e-400`, reads as 0 here, where PostgreSQL fails with 22003. The check belongs in the input function of float8 and float4 once they are registered types.

@@ -512,6 +512,17 @@ expect {
     3|3|3
 }
 
+# numeric_float4 writes the numeric as text and reads it with float4in.
+test numeric-with-a-scale-cast-to-float4-underflow {
+    CREATE TABLE n (y numeric(100,60));
+    INSERT INTO n VALUES (1e-46);
+    SELECT y::float4 FROM n;
+}
+@sqlstate 22003
+expect error {
+    "0.000000000000000000000000000000000000000000000100000000000000" is out of range for type real
+}
+
 test float4-cast-keeps-its-digits {
     SELECT 0.1::float4, 0.1::float4::text, 2.49::float4;
 }
