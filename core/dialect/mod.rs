@@ -851,8 +851,9 @@ pub enum OperandType {
         array_dimensions: u32,
     },
     /// FIXME(registered-types): Every value has a registered type, so this variant goes away.
-    /// A value that nothing declares a type for: NULL, a subquery, or a value
-    /// read from a column of a table that is not STRICT.
+    /// A value that nothing declares a type for: NULL, a subquery, a value
+    /// read from a column of a table that is not STRICT, or an array of string
+    /// literals, of parameters or of other such values.
     Unnamed,
 }
 

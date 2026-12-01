@@ -1359,6 +1359,12 @@ pub(super) fn dialect_operand_type(expr: &ast::Expr, ty: ExprType, env: &TypeEnv
         array_dimensions: dimensions,
     };
     match element {
+        // An array of string literals, of parameters or of values that have no
+        // declared type, such as `ARRAY['a', 'b']`, is not a parameter: a
+        // dialect must not cast it to the type of an element.
+        ExprType::Untyped | ExprType::Builtin(BuiltinType::Any) if dimensions > 0 => {
+            OperandType::Unnamed
+        }
         ExprType::Untyped => match without_wrappers(expr) {
             ast::Expr::Literal(ast::Literal::String(text)) => {
                 OperandType::StringLiteral(super::sanitize_string(text))
