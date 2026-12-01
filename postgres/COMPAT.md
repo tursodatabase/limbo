@@ -156,7 +156,10 @@ NULLIF and each pair of two row values), an arithmetic operator or a
 bit operator is refused with 42883 (`operator does not exist`) when no row of
 that name has operand types of the same type category (`pg_type.typcategory`)
 as the operands: `text_column = 1`, `timestamptz_column > 5`, `true = 1`,
-`-date_column`. A string literal or a parameter fits any type. The arithmetic and bit operators
+`-date_column`. A string literal or a parameter fits any type. A CASE, a COALESCE,
+a column of a VALUES list or an array whose values are string literals is
+text, as in PostgreSQL. A scalar subquery has no type yet when the operator is
+chosen, so it fits any type too. The arithmetic and bit operators
 with a date, or a numeric that has a precision such as `numeric(10, 2)`, are not
 decided by `pg_operator` but by the operator list of the engine, which fails
 with 42883 too; its message names the engine's type (`numeric % real` where
