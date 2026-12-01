@@ -175,3 +175,72 @@ test rename-keeps-trigger-that-reads-a-parenthesized-join {
 expect {
     y
 }
+
+# SQLite names a subquery or CTE result column that is a column reference,
+# such as `t.b` or `new.a`, by the column name alone, so the outer query reads
+# it as `s.b` or `b`.
+@cross-check-integrity
+test rename-and-drop-column-keep-trigger-that-reads-qualified-columns-through-a-subquery {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(x, z);
+    CREATE TABLE log(v);
+    CREATE TABLE k(c);
+    INSERT INTO k VALUES(5);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+        INSERT INTO log SELECT s.b FROM (SELECT t.b FROM t) s;
+        INSERT INTO log SELECT b FROM (SELECT t.b FROM t);
+        INSERT INTO log SELECT w.b FROM (WITH w AS (SELECT t.b FROM t) SELECT w.b FROM w) w;
+        INSERT INTO log SELECT m.c FROM (SELECT main.k.c FROM main.k) m;
+    END;
+    ALTER TABLE u RENAME TO u2;
+    ALTER TABLE u2 RENAME COLUMN x TO y;
+    ALTER TABLE u2 DROP COLUMN z;
+    INSERT INTO t VALUES(1, 2);
+    SELECT v FROM log ORDER BY v;
+}
+expect {
+    2
+    2
+    2
+    5
+}
+
+# The trigger does not run here: when it runs, Turso does not yet resolve
+# `n.a` through `(SELECT new.a) n`, which is a separate bug.
+@cross-check-integrity
+test rename-and-drop-column-keep-trigger-that-reads-new-column-through-a-subquery {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(x, z);
+    CREATE TABLE log(v);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+        INSERT INTO log SELECT n.a FROM (SELECT new.a) n;
+    END;
+    ALTER TABLE u RENAME TO u2;
+    ALTER TABLE u2 RENAME COLUMN x TO y;
+    ALTER TABLE u2 DROP COLUMN z;
+    SELECT name FROM pragma_table_info('u2');
+}
+expect {
+    y
+}
+
+# The check does not work out the name SQLite gives a result column such as
+# `b + 0` or the columns of a table-valued function, so any name resolves to
+# them.
+@cross-check-integrity
+test rename-keeps-trigger-that-reads-expression-and-function-columns {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(x);
+    CREATE TABLE log(v);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+        INSERT INTO log SELECT s."b + 0" FROM (SELECT b + 0 FROM t) s;
+        INSERT INTO log SELECT value FROM json_each('[7]');
+    END;
+    ALTER TABLE u RENAME TO u2;
+    INSERT INTO t VALUES(1, 2);
+    SELECT v FROM log ORDER BY v;
+}
+expect {
+    2
+    7
+}
