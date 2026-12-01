@@ -1,9 +1,11 @@
 @database :memory:
 
-# SQLite binds the ORDER BY of a query without the enclosing queries
-# (resolve.c, resolveSelectStep: "The ORDER BY and GROUP BY clauses may not
-# refer to terms in outer queries"). A subquery's ORDER BY that names a
-# column of an enclosing query is an error. PostgreSQL accepts it.
+# SQLite binds the ORDER BY and the GROUP BY of a query without the
+# enclosing queries (resolve.c, resolveSelectStep: "The ORDER BY and GROUP BY
+# clauses may not refer to terms in outer queries"). A subquery's ORDER BY or
+# GROUP BY that names a column of an enclosing query is an error. PostgreSQL
+# accepts it. A result alias or a column number names a result column, which
+# can read the enclosing queries.
 
 setup outer-and-inner {
     CREATE TABLE t(a);
@@ -78,4 +80,40 @@ test trigger-subquery-order-by-reads-new {
 expect {
     10
     20
+}
+
+@setup outer-and-inner
+test subquery-group-by-outer-column-is-an-error {
+    SELECT (SELECT count(*) FROM u GROUP BY t.a) FROM t;
+}
+expect error {
+    no such column: t.a
+}
+
+@setup outer-and-inner
+test subquery-group-by-alias-of-an-outer-column {
+    SELECT (SELECT t.a AS x FROM u GROUP BY x) FROM t ORDER BY 1;
+}
+expect {
+    1
+    2
+    3
+}
+
+@setup outer-and-inner
+test subquery-group-by-column-number-of-an-outer-column {
+    SELECT (SELECT t.a FROM u GROUP BY 1) FROM t ORDER BY 1;
+}
+expect {
+    1
+    2
+    3
+}
+
+@setup outer-and-inner
+test exists-group-by-aggregate-of-an-outer-column-is-an-error {
+    SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u GROUP BY sum(t.a));
+}
+expect error {
+    no such column: t.a
 }

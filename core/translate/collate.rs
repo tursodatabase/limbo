@@ -880,6 +880,7 @@ pub(crate) fn check_expr_collation(expr: &Expr, context: &ExprContext<'_, '_>) -
         | Expr::Qualified(..)
         | Expr::Raise(..)
         | Expr::Register { .. }
+        | Expr::AggregateOfEnclosingQuery(_)
         | Expr::RowId { .. }
         | Expr::Subquery(_)
         | Expr::Unary(..)
@@ -1354,6 +1355,7 @@ fn for_each_operand<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
         | Expr::Unary(_, expr) => f(expr),
         Expr::FieldAccess { base, .. } => f(base),
         Expr::FunctionCall { args, .. } => args.iter().for_each(|arg| f(arg)),
+        Expr::AggregateOfEnclosingQuery(call) => f(call),
         Expr::InList { lhs, rhs, .. } => {
             f(lhs);
             rhs.iter().for_each(|item| f(item));

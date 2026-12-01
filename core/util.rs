@@ -714,12 +714,30 @@ fn exprs_match(expr1: &Expr, expr2: &Expr, operands_can_swap: bool) -> bool {
                 filter_over: filter2,
             },
         ) => {
+            let sorted_columns_match =
+                |columns1: &[ast::SortedColumn], columns2: &[ast::SortedColumn]| {
+                    columns1.len() == columns2.len()
+                        && columns1.iter().zip(columns2).all(|(c1, c2)| {
+                            c1.order == c2.order
+                                && c1.nulls == c2.nulls
+                                && exprs_match(&c1.expr, &c2.expr, operands_can_swap)
+                        })
+                };
             name1.as_str().eq_ignore_ascii_case(name2.as_str())
                 && distinct1 == distinct2
-                && args1 == args2
-                && order1 == order2
-                && within1 == within2
-                && filter1 == filter2
+                && args1.len() == args2.len()
+                && args1
+                    .iter()
+                    .zip(args2)
+                    .all(|(a, b)| exprs_match(a, b, operands_can_swap))
+                && sorted_columns_match(order1, order2)
+                && sorted_columns_match(within1, within2)
+                && match (&filter1.filter_clause, &filter2.filter_clause) {
+                    (Some(expr1), Some(expr2)) => exprs_match(expr1, expr2, operands_can_swap),
+                    (None, None) => true,
+                    _ => false,
+                }
+                && filter1.over_clause == filter2.over_clause
         }
         (
             Expr::FunctionCallStar {
@@ -802,6 +820,31 @@ fn exprs_match(expr1: &Expr, expr2: &Expr, operands_can_swap: bool) -> bool {
                 column: col_2,
             },
         ) => tbl_1 == tbl_2 && col_1 == col_2 && db1 == db2 && r1 == r2,
+        // Planning gives the registers of a subquery to the copies of its
+        // expression that it walks. A copy that it does not walk, such as the
+        // call in an AggregateOfEnclosingQuery, is still the same subquery.
+        (
+            Expr::SubqueryResult {
+                subquery_id: id1,
+                lhs: lhs1,
+                not_in: not_in1,
+                ..
+            },
+            Expr::SubqueryResult {
+                subquery_id: id2,
+                lhs: lhs2,
+                not_in: not_in2,
+                ..
+            },
+        ) => {
+            id1 == id2
+                && not_in1 == not_in2
+                && match (lhs1, lhs2) {
+                    (Some(lhs1), Some(lhs2)) => exprs_match(lhs1, lhs2, operands_can_swap),
+                    (None, None) => true,
+                    _ => false,
+                }
+        }
         // fall back to naive equality check
         _ => expr1 == expr2,
     }

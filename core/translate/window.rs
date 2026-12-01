@@ -401,7 +401,7 @@ fn append_order_by(
     let contains_aggregates = resolve_window_and_aggregate_functions(
         expr,
         ctx.resolver,
-        &mut plan.aggregates,
+        Some(&mut plan.aggregates),
         None,
         &mut [],
     )?;
@@ -507,8 +507,13 @@ fn push_into_source_subquery(
     aggregates: &mut Vec<Aggregate>,
     ctx: &mut WindowSubqueryContext,
 ) -> crate::Result<()> {
-    let contains_aggregates =
-        resolve_window_and_aggregate_functions(expr, ctx.resolver, aggregates, None, &mut [])?;
+    let contains_aggregates = resolve_window_and_aggregate_functions(
+        expr,
+        ctx.resolver,
+        Some(aggregates),
+        None,
+        &mut [],
+    )?;
     if expr_contains_nondeterministic_scalar_function(expr, ctx.resolver)? {
         push_new_subquery_column(expr, ctx, contains_aggregates);
     } else {

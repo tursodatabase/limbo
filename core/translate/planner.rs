@@ -7,6 +7,7 @@ use super::{
     },
 };
 use crate::ast::{self, Expr, Over, TableInternalId};
+use crate::dialect::ClauseKind;
 use crate::translate::plan::BitSet;
 use crate::translate::plan::{Window, WindowFunction};
 use crate::translate::{
@@ -16,6 +17,7 @@ use crate::translate::{
         expr_contains_nondeterministic_scalar_function, expr_vector_size, BindScope, WalkControl,
     },
     plan::{NonFromClauseSubquery, SubqueryOrigin, SubqueryState},
+    select::{bare_name, clause_visibility},
 };
 use crate::{
     ast::Limit,
@@ -43,7 +45,8 @@ pub const ROWID_STRS: [&str; 3] = ["rowid", "_rowid_", "oid"];
 ///   as a misuse and results in a parse error.
 ///
 /// # Aggregates
-/// Aggregate functions are always allowed. They are collected in `aggs`.
+/// Aggregate functions are always allowed. They are collected in `aggs`
+/// when it is `Some`. A SELECT passes `None`: binding collected them.
 ///
 /// # Returns
 /// - `Ok(true)` if at least one aggregate function was found.
@@ -53,7 +56,7 @@ pub const ROWID_STRS: [&str; 3] = ["rowid", "_rowid_", "oid"];
 pub fn resolve_window_and_aggregate_functions(
     top_level_expr: &Expr,
     resolver: &Resolver,
-    aggs: &mut Vec<Aggregate>,
+    mut aggs: Option<&mut Vec<Aggregate>>,
     mut windows: Option<&mut Vec<Window>>,
     named_windows: &mut [crate::translate::plan::NamedWindowDef],
 ) -> Result<bool> {
@@ -81,7 +84,7 @@ pub fn resolve_window_and_aggregate_functions(
                         ordered_set_func,
                     )?;
                     add_aggregate_if_not_exists(
-                        aggs,
+                        aggs.as_deref_mut(),
                         expr,
                         &new_agg.args,
                         Distinctness::NonDistinct,
@@ -124,7 +127,7 @@ pub fn resolve_window_and_aggregate_functions(
                             )?;
                         } else {
                             add_aggregate_if_not_exists(
-                                aggs,
+                                aggs.as_deref_mut(),
                                 expr,
                                 args,
                                 distinctness,
@@ -173,7 +176,7 @@ pub fn resolve_window_and_aggregate_functions(
                                     )?;
                                 } else {
                                     add_aggregate_if_not_exists(
-                                        aggs,
+                                        aggs.as_deref_mut(),
                                         expr,
                                         args,
                                         distinctness,
@@ -211,7 +214,7 @@ pub fn resolve_window_and_aggregate_functions(
                             )?;
                         } else {
                             add_aggregate_if_not_exists(
-                                aggs,
+                                aggs.as_deref_mut(),
                                 expr,
                                 &[],
                                 Distinctness::NonDistinct,
@@ -271,7 +274,7 @@ pub fn resolve_window_and_aggregate_functions(
                                     )?;
                                 } else {
                                     add_aggregate_if_not_exists(
-                                        aggs,
+                                        aggs.as_deref_mut(),
                                         expr,
                                         &[],
                                         Distinctness::NonDistinct,
@@ -619,7 +622,7 @@ fn resolve_window<'a>(
 }
 
 fn add_aggregate_if_not_exists(
-    aggs: &mut Vec<Aggregate>,
+    aggs: Option<&mut Vec<Aggregate>>,
     expr: &Expr,
     args: &[Box<Expr>],
     distinctness: Distinctness,
@@ -629,10 +632,10 @@ fn add_aggregate_if_not_exists(
     if distinctness.is_distinct() && args.len() != 1 {
         crate::bail_parse_error!("DISTINCT aggregate functions must have exactly one argument");
     }
-    if aggs
-        .iter()
-        .all(|a| !exprs_are_equivalent(&a.original_expr, expr))
-    {
+    if let Some(aggs) = aggs.filter(|aggs| {
+        aggs.iter()
+            .all(|a| !exprs_are_equivalent(&a.original_expr, expr))
+    }) {
         aggs.push(Aggregate::new(func, args, expr, distinctness, filter_expr));
     }
     Ok(())
@@ -779,7 +782,8 @@ pub fn parse_where(
 
 /// Binds the names of the ON terms in `where_terms`. They can name the tables
 /// that [TableReferences::tables_hidden_from_term] does not hide, and in
-/// SQLite also `aliases` and the tables to the right of their join. `scope`
+/// SQLite also the tables to the right of their join. They can name the
+/// `aliases` that [crate::dialect::Dialect::clause_scope] allows. `scope`
 /// is the scope of the SELECT core without its aliases.
 ///
 /// Like SQLite, a term of an outer join, or of any join in a FROM clause that
@@ -833,12 +837,15 @@ pub(crate) fn bind_join_conditions(
                     .map(|table| table.internal_id),
             );
         }
+        let (aliases, enclosing_queries) = clause_visibility(
+            resolver,
+            ClauseKind::On,
+            bare_name(&term.expr).is_some(),
+            aliases,
+        );
+        assert!(enclosing_queries, "ON is bound with the enclosing queries");
         let term_scope = BindScope {
-            aliases: if reads_only_tables_since_comma {
-                &[]
-            } else {
-                aliases
-            },
+            aliases,
             hidden_tables: &hidden_tables,
             ..*scope
         };

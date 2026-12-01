@@ -38,7 +38,7 @@ use crate::security::roles::RoleId;
 use crate::statement::StatementOrigin;
 use crate::translate::expr::expr_type::{column_type, BuiltinType, ExprType};
 use crate::translate::fkeys::FkActionCompileStack;
-use crate::translate::plan::{Aggregate, ColumnMask};
+use crate::translate::plan::ColumnMask;
 use crate::vdbe::{
     affinity::Affinity,
     builder::{
@@ -163,16 +163,6 @@ pub struct Resolver<'a> {
     /// Context and metadata for resolving Expr::Column values that use
     /// [TableInternalId::SELF_TABLE] as a placeholder.
     self_table_scope: RefCell<Option<SelfTableScope>>,
-    /// One list per enclosing query, mirroring SQLite's NameContext chain
-    /// (resolve.c `resolveExprStep`). An aggregate whose argument columns
-    /// belong to an enclosing query is computed by that query, not by the
-    /// subquery it is written in. When a subquery resolves such an aggregate it
-    /// adds it to the enclosing query's list here (the last entry) instead of
-    /// keeping it, so the outer query never has to reach in and take it out
-    /// later. Each query adds an empty list before planning its subqueries and
-    /// removes it — folding the collected aggregates into its own aggregate
-    /// list — afterwards.
-    enclosing_query_aggregates: RefCell<Vec<Vec<Aggregate>>>,
     /// Controls whether unresolved double-quoted identifiers fall back to string
     /// literals (SQLite's DQS misfeature) in DML statements.
     pub dqs_dml: DoubleQuotedDml,
@@ -449,7 +439,6 @@ impl<'a> Resolver<'a> {
             row_value_subqueries: Rc::default(),
             in_subquery_column_types: Rc::default(),
             self_table_scope: RefCell::new(None),
-            enclosing_query_aggregates: RefCell::new(Vec::new()),
             dqs_dml,
             automatic_index: true,
             defer_foreign_keys: false,
@@ -502,7 +491,6 @@ impl<'a> Resolver<'a> {
             row_value_subqueries: self.row_value_subqueries.fork(),
             in_subquery_column_types: self.in_subquery_column_types.fork(),
             self_table_scope: RefCell::new(self.self_table_scope.borrow().clone()),
-            enclosing_query_aggregates: RefCell::new(Vec::new()),
             dqs_dml: self.dqs_dml,
             automatic_index: self.automatic_index,
             defer_foreign_keys: self.defer_foreign_keys,
@@ -525,7 +513,6 @@ impl<'a> Resolver<'a> {
             row_value_subqueries: self.row_value_subqueries.fork(),
             in_subquery_column_types: self.in_subquery_column_types.fork(),
             self_table_scope: RefCell::new(self.self_table_scope.borrow().clone()),
-            enclosing_query_aggregates: RefCell::new(Vec::new()),
             dqs_dml: self.dqs_dml,
             automatic_index: self.automatic_index,
             defer_foreign_keys: self.defer_foreign_keys,
@@ -680,55 +667,6 @@ impl<'a> Resolver<'a> {
 
     pub(crate) fn enable_expr_to_reg_cache(&mut self) {
         self.expr_to_reg_cache_enabled = true;
-    }
-
-    /// Start collecting aggregates that this query's subqueries find to belong
-    /// to this query, before planning those subqueries.
-    /// [`Self::take_aggregates_from_subqueries`] retrieves them afterwards.
-    pub(crate) fn begin_collecting_aggregates_from_subqueries(&self) {
-        self.enclosing_query_aggregates
-            .borrow_mut()
-            .push(Vec::new());
-    }
-
-    /// Stop collecting and return the aggregates this query's subqueries moved
-    /// up to it.
-    pub(crate) fn take_aggregates_from_subqueries(&self) -> Vec<Aggregate> {
-        self.enclosing_query_aggregates
-            .borrow_mut()
-            .pop()
-            .unwrap_or_default()
-    }
-
-    /// Number of aggregates moved up so far to the innermost collecting query.
-    pub(crate) fn count_aggregates_moved_from_subqueries(&self) -> usize {
-        self.enclosing_query_aggregates
-            .borrow()
-            .last()
-            .map_or(0, Vec::len)
-    }
-
-    /// The function name of the aggregate at `index` among those moved up to
-    /// the innermost collecting query, if there is one.
-    pub(crate) fn aggregate_moved_from_subqueries(&self, index: usize) -> Option<String> {
-        self.enclosing_query_aggregates
-            .borrow()
-            .last()
-            .and_then(|collected| collected.get(index))
-            .map(|agg| agg.func.to_string())
-    }
-
-    /// Move an aggregate up to the innermost enclosing query that is
-    /// collecting. Returns false when there is none — the aggregate then stays
-    /// with the query that resolved it.
-    pub(crate) fn move_aggregate_to_enclosing_query(&self, agg: Aggregate) -> bool {
-        match self.enclosing_query_aggregates.borrow_mut().last_mut() {
-            Some(collected) => {
-                collected.push(agg);
-                true
-            }
-            None => false,
-        }
     }
 
     pub fn cache_expr_reg(&mut self, expr: Cow<'a, ast::Expr>, reg: usize, needs_decode: bool) {

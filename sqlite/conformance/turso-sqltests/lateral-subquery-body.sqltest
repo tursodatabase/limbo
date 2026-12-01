@@ -23,3 +23,14 @@ expect {
     2|7
     3|7
 }
+
+# In SQLite, the ORDER BY and GROUP BY of a subquery cannot name the queries
+# that enclose it. The tables on the left of a LATERAL subquery are not such a
+# query, but the query around their FROM clause is.
+@setup data
+test order-by-cannot-name-the-query-around-the-from-clause {
+    SELECT (SELECT s.c FROM t2, LATERAL (SELECT c FROM t3 ORDER BY c * t1.a LIMIT 1) AS s LIMIT 1) FROM t1;
+}
+expect error {
+    no such column: t1.a
+}
