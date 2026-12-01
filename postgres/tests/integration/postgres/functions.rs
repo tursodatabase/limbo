@@ -707,7 +707,7 @@ fn test_pg_native_timestamps_are_registered_before_connection_wrapping(db: TempD
                 && !deterministic
         ));
         let rows = conn
-            .prepare(format!("SELECT {name}()"))
+            .prepare(format!("SELECT {name}()::timestamp::text"))
             .unwrap()
             .run_collect_rows()
             .unwrap();
