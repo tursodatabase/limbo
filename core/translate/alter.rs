@@ -249,35 +249,17 @@ pub(crate) fn first_view_that_fails_to_prepare(
     let mut current = failing.first()?;
     let mut visited = vec![current.0.name.clone()];
     loop {
-        let mut read_names = Vec::new();
-        let _ = crate::util::visit_select(
-            &current.0.view.select_stmt,
-            &mut ReadTableNames(&mut read_names),
-        );
-        let Some(read_failing) = failing
-            .iter()
-            .find(|(entry, _)| read_names.contains(&entry.name) && !visited.contains(&entry.name))
-        else {
+        let read_tables = crate::schema::view::referenced_tables(&current.0.view.select_stmt);
+        let Some(read_failing) = failing.iter().find(|(entry, _)| {
+            read_tables.iter().any(|(_, table)| *table == entry.name)
+                && !visited.contains(&entry.name)
+        }) else {
             break;
         };
         visited.push(read_failing.0.name.clone());
         current = read_failing;
     }
     Some((current.0.name.clone(), current.1.clone()))
-}
-
-/// Collects the normalized name of every table a SELECT reads.
-struct ReadTableNames<'a>(&'a mut Vec<String>);
-
-impl crate::util::AstVisitor for ReadTableNames<'_> {
-    fn expr(&mut self, _expr: &ast::Expr) -> Result<WalkControl> {
-        Ok(WalkControl::Continue)
-    }
-
-    fn table(&mut self, name: &ast::QualifiedName) -> Result<()> {
-        self.0.push(normalize_ident(name.name.as_str()));
-        Ok(())
-    }
 }
 
 /// Check if an expression is a valid "constant" default for ALTER TABLE ADD COLUMN.
