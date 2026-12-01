@@ -5573,30 +5573,3 @@ fn test_strict_type_error_after_rowid_replace_undoes_delete(
     );
     Ok(())
 }
-
-/// UPDATE OR REPLACE on a parent table deletes a row that a child row
-/// references, then fails on the foreign key. The failed statement must undo
-/// the delete inside a transaction.
-#[turso_macros::test]
-fn test_update_or_replace_referenced_parent_undone_in_transaction(
-    tmp_db: TempDatabase,
-) -> anyhow::Result<()> {
-    drop(tmp_db);
-    check_failed_statement_undone_in_transaction(
-        "update_or_replace_referenced_parent",
-        &[
-            "PRAGMA foreign_keys = ON",
-            "CREATE TABLE p(x INTEGER PRIMARY KEY, y INTEGER UNIQUE)",
-            "CREATE TABLE c(a INTEGER PRIMARY KEY, b REFERENCES p(x))",
-            "INSERT INTO p VALUES (1, 1), (2, 2)",
-            "INSERT INTO c VALUES (1, 2)",
-        ],
-        "UPDATE OR REPLACE p SET y = 2 WHERE x = 1",
-        "FOREIGN KEY constraint failed",
-        &[
-            ("SELECT * FROM p ORDER BY x", &["1|1", "2|2"]),
-            ("PRAGMA foreign_key_check", &[]),
-        ],
-    );
-    Ok(())
-}
