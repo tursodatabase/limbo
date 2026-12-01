@@ -4732,36 +4732,22 @@ pub fn emit_fk_child_insert_checks(
 }
 
 /// Build NEW parent key image in FK parent-column order into a contiguous register block.
-/// Handles 3 shapes:
-/// - parent_uses_rowid: single "rowid" component
-/// - explicit fk.parent_columns
-/// - fk.parent_columns empty => use parent's declared PK columns (order-preserving)
+/// A column that is the INTEGER PRIMARY KEY alias reads the insertion key, which
+/// holds the rowid also when the INSERT does not give the column.
 fn build_parent_key_image_for_insert(
     program: &mut ProgramBuilder,
     parent_table: &BTreeTable,
     pref: &ResolvedFkRef,
     insertion: &Insertion,
 ) -> crate::Result<(usize, usize)> {
-    // Decide column list. When the parent is the rowid we force the literal name
-    // "rowid" so the loop below routes through `insertion.key_register()`; otherwise
-    // we reuse the already-resolved columns that `ResolvedFkRef` carries.
-    let rowid_slot: [String; 1];
-    let parent_cols: &[String] = if pref.parent_uses_rowid {
-        rowid_slot = ["rowid".to_string()];
-        &rowid_slot
-    } else {
-        &pref.parent_cols
-    };
-
+    let parent_cols = &pref.parent_cols;
     let ncols = parent_cols.len();
     let start = program.alloc_registers(ncols);
     // Copy from the would-be parent insertion
     for (i, pname) in parent_cols.iter().enumerate() {
-        let src = if pname.eq_ignore_ascii_case("rowid") {
+        let src = if pref.parent_is_rowid[i] {
             insertion.key_register()
         } else {
-            // For rowid-alias parents, get_col_mapping_by_name will return the key mapping,
-            // not the NULL placeholder in col_mappings.
             insertion
                 .get_col_mapping_by_name(pname)
                 .ok_or_else(|| {
