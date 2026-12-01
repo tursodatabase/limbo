@@ -436,9 +436,20 @@ impl TryFrom<&str> for CipherMode {
             b"aegis128x4" | b"aegis-128x4" | b"aegis_128x4" => Ok(CipherMode::Aegis128X4),
             b"aegis256x2" | b"aegis-256x2" | b"aegis_256x2" => Ok(CipherMode::Aegis256X2),
             b"aegis256x4" | b"aegis-256x4" | b"aegis_256x4" => Ok(CipherMode::Aegis256X4),
-            _ => Err(LimboError::InvalidArgument(format!(
-                "Unknown cipher name: {s}"
-            ))),
+            // The message does not repeat the value: a key given as the cipher by mistake, for
+            // example with the cipher and the key swapped, would otherwise end up in logs.
+            // Every cipher has an id in the header of an encrypted database, so the list of
+            // supported ciphers comes from those ids.
+            _ => {
+                let supported = (1..=u8::MAX)
+                    .filter_map(|id| CipherMode::from_cipher_id(id).ok())
+                    .map(|cipher| cipher.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Err(LimboError::InvalidArgument(format!(
+                    "Unknown cipher name. Supported ciphers: {supported}"
+                )))
+            }
         })
     }
 }
