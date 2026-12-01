@@ -1948,14 +1948,6 @@ fn generate_upsert_update<C: Capabilities>(
 /// Generate the WHERE of an upsert's DO UPDATE: a column of the existing row
 /// or of the `excluded` row compared with a literal, or whether a column of
 /// the `excluded` row is NULL.
-///
-/// In a STRICT table the WHERE does not compare the value of an `excluded`
-/// column with a literal.
-/// Turso bug: SQLite compares an `excluded` column of a STRICT table without
-/// the affinity of the column; Turso applies the affinity. With `CREATE TABLE
-/// t(a INTEGER PRIMARY KEY, b INTEGER) STRICT` holding (0, 2), `INSERT INTO t
-/// VALUES (0, 3) ON CONFLICT (a) DO UPDATE SET b = 9 WHERE excluded.b = '3'`
-/// changes no row in SQLite and sets b = 9 in Turso.
 fn generate_upsert_update_where<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
@@ -1974,7 +1966,7 @@ fn generate_upsert_update_where<C: Capabilities>(
     }
     let ops = [BinOp::Eq, BinOp::Ne, BinOp::Lt, BinOp::Gt];
     let op = *ctx.choose(&ops).unwrap();
-    let row = if !table.strict && ctx.gen_bool() {
+    let row = if ctx.gen_bool() {
         Some("excluded".to_string())
     } else {
         None
