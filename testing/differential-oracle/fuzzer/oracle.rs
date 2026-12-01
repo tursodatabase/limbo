@@ -268,15 +268,17 @@ fn format_nondet_limit_warning(
     )
 }
 
-/// The warning for a mismatch where SQLite returned TEXT that is not valid
-/// UTF-8. `table` names the table whose snapshot differs, if any.
+/// The warning for a mismatch where the rows differ only in TEXT that SQLite
+/// returned as invalid UTF-8. `table` names the table whose snapshot differs,
+/// if any.
 ///
 /// FIXME(invalid-utf8-text): THIS NEEDS A DECISION. Turso keeps TEXT in a
 /// Rust `String`, so bytes that are not valid UTF-8 (from `char()` with a
 /// surrogate, `CAST(blob AS TEXT)` or `blob || text`) become U+FFFD. SQLite
 /// keeps the bytes. Until the maintainers decide whether Turso TEXT must keep
 /// such bytes like SQLite, the oracle reports these mismatches as a warning,
-/// not a failure. When that is decided, remove this warning: fix Turso, or
+/// not a failure. Any other difference in the same rows is still a failure.
+/// When that is decided, remove this warning: fix Turso, or
 /// stop generating SQL that makes invalid UTF-8.
 fn format_invalid_utf8_warning(
     stmt: &GeneratedStatement,
@@ -425,7 +427,11 @@ impl DifferentialOracle {
             match (turso_rows, sqlite_rows) {
                 (QueryResult::Rows(turso_rows), QueryResult::Rows(sqlite_rows)) => {
                     let diff = diff_result_sets(&turso_rows, &sqlite_rows);
-                    if !diff.is_empty() && sqlite_invalid_utf8 {
+                    let differs_only_in_invalid_utf8 = !diff.is_empty()
+                        && sqlite_invalid_utf8
+                        && merge_replacement_runs(&QueryResult::Rows(turso_rows.clone()))
+                            == merge_replacement_runs(&QueryResult::Rows(sqlite_rows.clone()));
+                    if differs_only_in_invalid_utf8 {
                         // The other tables must still be compared.
                         warning = Some(format_invalid_utf8_warning(
                             stmt,
@@ -568,6 +574,32 @@ pub fn check_differential(
     stmt: &GeneratedStatement,
     reexecution_check: bool,
 ) -> OracleResult {
+    let mut invalid_utf8_warning = None;
+    let result = check_differential_inner(
+        turso_conn,
+        sqlite_conn,
+        schema,
+        stmt,
+        reexecution_check,
+        &mut invalid_utf8_warning,
+    );
+    match invalid_utf8_warning {
+        Some(warning) if result.is_pass() => OracleResult::Warning(warning),
+        _ => result,
+    }
+}
+
+/// The checks of `check_differential`. Sets `invalid_utf8_warning` when the
+/// result rows differ only in text that SQLite returned as invalid UTF-8. The
+/// other checks still run.
+fn check_differential_inner(
+    turso_conn: &Arc<turso_core::Connection>,
+    sqlite_conn: &rusqlite::Connection,
+    schema: &Schema,
+    stmt: &GeneratedStatement,
+    reexecution_check: bool,
+    invalid_utf8_warning: &mut Option<String>,
+) -> OracleResult {
     // Generated SQL can contain an error in a branch that never runs. SQLite
     // may remove that branch before checking it, while Turso may reject it.
     // If the accepted statement writes data, running it in only one database
@@ -605,14 +637,20 @@ pub fn check_differential(
         }
         _ => Vec::new(),
     };
-    let direct_result =
+    let mut direct_result =
         DifferentialOracle.check_with_chosen_values(stmt, &turso_result, &sqlite_result, &chosen);
-    let both_returned_rows = matches!(
-        (&turso_result, &sqlite_result),
-        (QueryResult::Rows(_), QueryResult::Rows(_))
-    );
-    if direct_result.is_fail() && both_returned_rows && sqlite_invalid_utf8 {
-        return OracleResult::Warning(format_invalid_utf8_warning(stmt, "row_set_mismatch", None));
+    if direct_result.is_fail() && sqlite_invalid_utf8 {
+        let merged_result = DifferentialOracle.check_with_chosen_values(
+            stmt,
+            &merge_replacement_runs(&turso_result),
+            &merge_replacement_runs(&sqlite_result),
+            &chosen,
+        );
+        if merged_result.is_pass() {
+            *invalid_utf8_warning =
+                Some(format_invalid_utf8_warning(stmt, "row_set_mismatch", None));
+            direct_result = merged_result;
+        }
     }
     if !direct_result.is_pass() {
         return direct_result;
@@ -678,6 +716,45 @@ pub fn check_differential(
     }
 
     DifferentialOracle::verify_table_snapshots(turso_conn, sqlite_conn, schema, stmt)
+}
+
+/// `result` with each run of U+FFFD in its TEXT values replaced by one U+FFFD.
+///
+/// SQLite TEXT that is not valid UTF-8 is read with one U+FFFD for each bad
+/// byte sequence, so `char(55296)` gives three. Turso gives one U+FFFD for the
+/// same SQL. When both sides are merged like this, values that differ only in
+/// such bytes compare equal, and every other difference stays. See
+/// `format_invalid_utf8_warning`.
+fn merge_replacement_runs(result: &QueryResult) -> QueryResult {
+    let QueryResult::Rows(rows) = result else {
+        return result.clone();
+    };
+    let merged_rows = rows
+        .rows()
+        .iter()
+        .map(|row| {
+            Row(row
+                .0
+                .iter()
+                .map(|value| match value {
+                    QueryValue::Text(text) => {
+                        let mut merged = String::with_capacity(text.len());
+                        for c in text.chars() {
+                            if !(c == '\u{FFFD}' && merged.ends_with('\u{FFFD}')) {
+                                merged.push(c);
+                            }
+                        }
+                        QueryValue::Text(merged)
+                    }
+                    other => other.clone(),
+                })
+                .collect())
+        })
+        .collect();
+    QueryResult::Rows(
+        ResultSet::new(rows.column_count(), merged_rows)
+            .expect("merging text does not change the number of columns"),
+    )
 }
 
 /// Whether the last statement on `turso_conn` ended the transaction that was
@@ -1774,6 +1851,46 @@ mod tests {
                 "{msg}"
             ),
             other => panic!("expected warning, got {other:?}"),
+        }
+    }
+
+    /// The warning covers only the bad text. `random()` and a row that only
+    /// Turso has stand in for a Turso bug next to such text: each is still a
+    /// failure, also when the bad text is in RETURNING.
+    #[test]
+    fn invalid_utf8_text_does_not_hide_other_mismatches() {
+        let (turso_conn, sqlite_conn) = engine_pair("oracle-invalid-utf8-other.db");
+        for sql in [
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, x TEXT, n INT)",
+            "CREATE TABLE u (id INTEGER PRIMARY KEY, n INT)",
+            "INSERT INTO t VALUES (1, char(55296), 0)",
+        ] {
+            assert!(!DifferentialOracle::execute_turso(&turso_conn, sql).is_error());
+            assert!(!DifferentialOracle::execute_sqlite(&sqlite_conn, sql).is_error());
+        }
+        let only_turso = "INSERT INTO t VALUES (2, 'a', 5)";
+        assert!(!DifferentialOracle::execute_turso(&turso_conn, only_turso).is_error());
+        let schema = SchemaIntrospector::from_turso_with_attached(&turso_conn).unwrap();
+
+        for sql in ["SELECT char(55296), random()", "SELECT * FROM t"] {
+            let result =
+                check_differential(&turso_conn, &sqlite_conn, &schema, &select_stmt(sql), false);
+            assert!(result.is_fail(), "{sql}: {result:?}");
+        }
+
+        let delete = "DELETE FROM t WHERE id = 2";
+        assert!(!DifferentialOracle::execute_turso(&turso_conn, delete).is_error());
+        let returning = GeneratedStatement {
+            mutates_data: true,
+            ..select_stmt("INSERT INTO u VALUES (1, random()) RETURNING char(55296)")
+        };
+        let result = check_differential(&turso_conn, &sqlite_conn, &schema, &returning, false);
+        match result {
+            OracleResult::Fail(msg) => assert!(
+                msg.contains("Post-DML table snapshot mismatch for u"),
+                "{msg}"
+            ),
+            other => panic!("expected failure, got {other:?}"),
         }
     }
 
