@@ -1,7 +1,7 @@
 use super::{
     cached_json_path, convert_dbtype_to_jsonb, curry_convert_dbtype_to_jsonb,
     json_document_to_db_type, json_edit_path, json_path_text,
-    jsonb::{DeleteOperation, InsertOperation, ReplaceOperation},
+    jsonb::{DeleteOperation, PathOperationMode, SetOperation},
     Conv, JsonCacheCell, OutputVariant,
 };
 use crate::{
@@ -96,7 +96,7 @@ where
         let Some(path) = cached_json_path(json_cache, &arg, true)? else {
             return Ok(Value::Null);
         };
-        let mut op = DeleteOperation::new();
+        let mut op = DeleteOperation;
         json.operate_on_path(&path, &mut op)?;
     }
 
@@ -131,11 +131,29 @@ where
         let Some(path) = cached_json_path(json_cache, &arg, true)? else {
             return Ok(Value::Null);
         };
-        let mut op = DeleteOperation::new();
+        let mut op = DeleteOperation;
         json.operate_on_path(&path, &mut op)?;
     }
 
     Ok(Value::Blob(json.data()))
+}
+
+pub fn json_set<I, E, V>(args: I, json_cache: &JsonCacheCell) -> crate::Result<Value>
+where
+    V: AsValueRef,
+    E: ExactSizeIterator<Item = V>,
+    I: IntoIterator<IntoIter = E, Item = V>,
+{
+    json_edit(args, json_cache, PathOperationMode::Upsert)
+}
+
+pub fn jsonb_set<I, E, V>(args: I, json_cache: &JsonCacheCell) -> crate::Result<Value>
+where
+    V: AsValueRef,
+    E: ExactSizeIterator<Item = V>,
+    I: IntoIterator<IntoIter = E, Item = V>,
+{
+    jsonb_edit(args, json_cache, PathOperationMode::Upsert)
 }
 
 pub fn json_replace<I, E, V>(args: I, json_cache: &JsonCacheCell) -> crate::Result<Value>
@@ -144,40 +162,7 @@ where
     E: ExactSizeIterator<Item = V>,
     I: IntoIterator<IntoIter = E, Item = V>,
 {
-    let mut args = args.into_iter();
-    if args.len() == 0 {
-        return Ok(Value::Null);
-    }
-
-    let make_jsonb_fn = curry_convert_dbtype_to_jsonb(Conv::Strict);
-    let first_arg = args.next().ok_or_else(|| {
-        crate::LimboError::InternalError("args should not be empty after length check".to_string())
-    })?;
-    if matches!(first_arg.as_value_ref(), ValueRef::Null) {
-        return Ok(Value::Null);
-    }
-    let mut json = json_cache.get_or_insert_with(first_arg, make_jsonb_fn)?;
-    // TODO: when `array_chunks` is stabilized we can chunk by 2 here
-    while args.len() > 1 {
-        let first = args.next().ok_or_else(|| {
-            crate::LimboError::InternalError(
-                "args should have at least 2 elements in loop".to_string(),
-            )
-        })?;
-        let second = args.next().ok_or_else(|| {
-            crate::LimboError::InternalError("args should have second element in loop".to_string())
-        })?;
-        if let Some(path) = json_edit_path(json_cache, &first, &second)? {
-            let value = convert_dbtype_to_jsonb(&second, Conv::SetValue)?;
-            let mut op = ReplaceOperation::new(value);
-
-            json.operate_on_path(&path, &mut op)?;
-        }
-    }
-
-    let el_type = json.element_type()?;
-
-    json_document_to_db_type(json, el_type, OutputVariant::String)
+    json_edit(args, json_cache, PathOperationMode::ReplaceExisting)
 }
 
 pub fn jsonb_replace<I, E, V>(args: I, json_cache: &JsonCacheCell) -> crate::Result<Value>
@@ -186,43 +171,35 @@ where
     E: ExactSizeIterator<Item = V>,
     I: IntoIterator<IntoIter = E, Item = V>,
 {
-    let mut args = args.into_iter();
-    if args.len() == 0 {
-        return Ok(Value::Null);
-    }
-
-    let make_jsonb_fn = curry_convert_dbtype_to_jsonb(Conv::Strict);
-    let first_arg = args.next().ok_or_else(|| {
-        crate::LimboError::InternalError("args should not be empty after length check".to_string())
-    })?;
-    if matches!(first_arg.as_value_ref(), ValueRef::Null) {
-        return Ok(Value::Null);
-    }
-    let mut json = json_cache.get_or_insert_with(first_arg, make_jsonb_fn)?;
-    // TODO: when `array_chunks` is stabilized we can chunk by 2 here
-    while args.len() > 1 {
-        let first = args.next().ok_or_else(|| {
-            crate::LimboError::InternalError(
-                "args should have at least 2 elements in loop".to_string(),
-            )
-        })?;
-        let second = args.next().ok_or_else(|| {
-            crate::LimboError::InternalError("args should have second element in loop".to_string())
-        })?;
-        if let Some(path) = json_edit_path(json_cache, &first, &second)? {
-            let value = convert_dbtype_to_jsonb(&second, Conv::SetValue)?;
-            let mut op = ReplaceOperation::new(value);
-
-            json.operate_on_path(&path, &mut op)?;
-        }
-    }
-
-    let el_type = json.element_type()?;
-
-    json_document_to_db_type(json, el_type, OutputVariant::Binary)
+    jsonb_edit(args, json_cache, PathOperationMode::ReplaceExisting)
 }
 
 pub fn json_insert<I, E, V>(args: I, json_cache: &JsonCacheCell) -> crate::Result<Value>
+where
+    V: AsValueRef,
+    E: ExactSizeIterator<Item = V>,
+    I: IntoIterator<IntoIter = E, Item = V>,
+{
+    json_edit(args, json_cache, PathOperationMode::InsertNew)
+}
+
+pub fn jsonb_insert<I, E, V>(args: I, json_cache: &JsonCacheCell) -> crate::Result<Value>
+where
+    V: AsValueRef,
+    E: ExactSizeIterator<Item = V>,
+    I: IntoIterator<IntoIter = E, Item = V>,
+{
+    jsonb_edit(args, json_cache, PathOperationMode::InsertNew)
+}
+
+/// Writes each path and value pair of `args` after the first into the
+/// document of the first, as `mode` allows, and returns the document as JSON
+/// text. json_set, json_replace and json_insert differ only in `mode`.
+fn json_edit<I, E, V>(
+    args: I,
+    json_cache: &JsonCacheCell,
+    mode: PathOperationMode,
+) -> crate::Result<Value>
 where
     V: AsValueRef,
     E: ExactSizeIterator<Item = V>,
@@ -254,8 +231,7 @@ where
         })?;
         if let Some(path) = json_edit_path(json_cache, &first, &second)? {
             let value = convert_dbtype_to_jsonb(&second, Conv::SetValue)?;
-            let mut op = InsertOperation::new(value);
-
+            let mut op = SetOperation::new(value, mode);
             json.operate_on_path(&path, &mut op)?;
         }
     }
@@ -265,7 +241,12 @@ where
     json_document_to_db_type(json, el_type, OutputVariant::String)
 }
 
-pub fn jsonb_insert<I, E, V>(args: I, json_cache: &JsonCacheCell) -> crate::Result<Value>
+/// [`json_edit`] that returns the document as JSONB.
+fn jsonb_edit<I, E, V>(
+    args: I,
+    json_cache: &JsonCacheCell,
+    mode: PathOperationMode,
+) -> crate::Result<Value>
 where
     V: AsValueRef,
     E: ExactSizeIterator<Item = V>,
@@ -297,8 +278,7 @@ where
         })?;
         if let Some(path) = json_edit_path(json_cache, &first, &second)? {
             let value = convert_dbtype_to_jsonb(&second, Conv::SetValue)?;
-            let mut op = InsertOperation::new(value);
-
+            let mut op = SetOperation::new(value, mode);
             json.operate_on_path(&path, &mut op)?;
         }
     }
@@ -310,7 +290,6 @@ where
 
 #[cfg(test)]
 mod tests {
-    use crate::json::{json_set, jsonb_set};
     use crate::types::Text;
 
     use super::*;
