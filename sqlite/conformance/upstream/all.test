@@ -469,7 +469,7 @@ set test_files {
   regexp2              fail
   reindex              fail
   resetdb              fail
-  resolver01           fail
+  resolver01           pass
   returning1           fail
   rollback             fail
   rollback2          fail
@@ -593,7 +593,7 @@ set test_files {
   tkt-4a03edc4c8       pass
   tkt-4c86b126f2       pass
   tkt-4dd95f6943       pass
-  tkt-4ef7e3cfca       fail
+  tkt-4ef7e3cfca       pass
   tkt-54844eea3f       pass
   tkt-5d863f876e       fail
   tkt-5e10420e8d       fail
@@ -613,7 +613,7 @@ set test_files {
   tkt-9a8b09f8e6       pass
   tkt-9d68c883         fail
   tkt-9f2eb3abac       pass
-  tkt-a7b7803e         fail
+  tkt-a7b7803e         pass
   tkt-a7debbe0         pass
   tkt-a8a0d2996a       pass
   tkt-b1d3a2e531       pass
@@ -644,7 +644,7 @@ set test_files {
   tkt1473              pass
   tkt1501              pass
   tkt1512              fail
-  tkt1514              fail
+  tkt1514              pass
   tkt1536              pass
   tkt1537              pass
   tkt1567              fail
@@ -681,12 +681,12 @@ set test_files {
   tkt3292              pass
   tkt3298              fail
   tkt3334              pass
-  tkt3346              fail
+  tkt3346              pass
   tkt3357              pass
   tkt3419              pass
   tkt3424              pass
   tkt3442              fail
-  tkt3461              fail
+  tkt3461              pass
   tkt3493              pass
   tkt3508              fail
   tkt3522              pass
@@ -849,7 +849,7 @@ set test_files {
   window1              fail
   window2              pass
   window3              pass
-  window4              fail
+  window4              pass
   window5              fail
   window6              fail
   window7              pass

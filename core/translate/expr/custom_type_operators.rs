@@ -407,6 +407,7 @@ fn operator_uses(expr: &mut ast::Expr) -> (Vec<&mut ast::Expr>, Vec<OperatorUse>
         | ast::Expr::Qualified(..)
         | ast::Expr::Raise(..)
         | ast::Expr::Register { .. }
+        | ast::Expr::AggregateOfEnclosingQuery(_)
         | ast::Expr::RowId { .. }
         | ast::Expr::Subquery(_)
         | ast::Expr::Variable(_) => (Vec::new(), Vec::new()),

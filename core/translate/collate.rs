@@ -880,6 +880,7 @@ pub(crate) fn check_expr_collation(expr: &Expr, context: &ExprContext<'_, '_>) -
         | Expr::Qualified(..)
         | Expr::Raise(..)
         | Expr::Register { .. }
+        | Expr::AggregateOfEnclosingQuery(_)
         | Expr::RowId { .. }
         | Expr::Subquery(_)
         | Expr::Unary(..)
@@ -1035,8 +1036,8 @@ pub const INDEX_PREDICATE_NOT_IMMUTABLE: &str =
     "functions in index predicate must be marked IMMUTABLE";
 
 /// Fails when `expr`, an expression stored in the schema (a generated column,
-/// an index expression or a partial index WHERE), compares a timestamp with a
-/// timestamptz, with `message` as the error. PostgreSQL refuses that there,
+/// an index expression or a partial index WHERE, as `kind` says) of `table` in
+/// `namespace`, compares a timestamp with a timestamptz. PostgreSQL refuses that there,
 /// because its comparison functions of the two types are STABLE and a schema
 /// expression must be IMMUTABLE. CHECK and DEFAULT expressions are not checked,
 /// since PostgreSQL allows them. Does nothing when the dialect does not allow the
@@ -1054,9 +1055,11 @@ pub const INDEX_PREDICATE_NOT_IMMUTABLE: &str =
 pub(crate) fn refuse_timestamp_timestamptz_comparison_in_schema_expr(
     expr: &Expr,
     table: &crate::schema::BTreeTable,
+    namespace: crate::namespace::NamespaceRef,
+    kind: crate::translate::expr::SelfReference,
     resolver: &Resolver,
-    message: &str,
 ) -> Result<()> {
+    use crate::translate::expr::SelfReference;
     if !resolver
         .catalog
         .dialect
@@ -1069,8 +1072,23 @@ pub(crate) fn refuse_timestamp_timestamptz_comparison_in_schema_expr(
     // timestamp with a timestamptz refused and once as the dialect allows it.
     // It is the mixed comparison that is refused when the first fails and
     // the second passes. Other errors are the translator's to report.
+    let message = match kind {
+        SelfReference::GeneratedColumn => GENERATION_EXPRESSION_NOT_IMMUTABLE,
+        SelfReference::IndexExpression => INDEX_EXPRESSION_NOT_IMMUTABLE,
+        SelfReference::PartialIndexWhere => INDEX_PREDICATE_NOT_IMMUTABLE,
+        SelfReference::Check | SelfReference::RowSecurityPolicy => {
+            crate::turso_assert_unreachable!("CHECK and policy expressions may compare them")
+        }
+    };
     let mut expr = expr.clone();
-    crate::schema::resolve_gencol_expr_columns(&mut expr, table.columns())?;
+    crate::translate::expr::bind_self_reference(
+        &mut expr,
+        &crate::schema::Table::BTree(Arc::new(table.clone())),
+        crate::ast::TableInternalId::SELF_TABLE,
+        namespace,
+        kind,
+        resolver,
+    )?;
     let refusing = ExprContext::over_schema_table(table, resolver, true);
     let allowing = ExprContext::over_schema_table(table, resolver, false);
     crate::translate::expr::walk_expr(&expr, &mut |e: &Expr| {
@@ -1343,6 +1361,7 @@ fn for_each_operand<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
         | Expr::Unary(_, expr) => f(expr),
         Expr::FieldAccess { base, .. } => f(base),
         Expr::FunctionCall { args, .. } => args.iter().for_each(|arg| f(arg)),
+        Expr::AggregateOfEnclosingQuery(call) => f(call),
         Expr::InList { lhs, rhs, .. } => {
             f(lhs);
             rhs.iter().for_each(|item| f(item));

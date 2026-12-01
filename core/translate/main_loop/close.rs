@@ -812,6 +812,7 @@ fn assign_new_subquery_output(
                 SubqueryType::RowValue {
                     result_reg_start,
                     num_regs: *num_regs,
+                    column: 0,
                     row_count_reg,
                 },
                 QueryDestination::RowValueSubqueryResult {
@@ -882,6 +883,10 @@ fn replace_subquery_output(
             } = expr
             {
                 if *expr_subquery_id == subquery_id {
+                    turso_assert!(
+                        !matches!(query_type, SubqueryType::RowValue { column: 1.., .. }),
+                        "a SELECT holds no row value split into its columns"
+                    );
                     *query_type = new_query_type.clone();
                     found = true;
                 }

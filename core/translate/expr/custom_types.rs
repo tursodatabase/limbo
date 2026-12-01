@@ -548,23 +548,40 @@ pub(crate) fn emit_untyped_operand_store(
     emit_store_value(program, resolved, reg, Coerce::Skip, resolver)
 }
 
-/// Evaluate an expression-index expression in a DML context (INSERT/UPDATE/UPSERT)
-/// from the row's stored values in `column_regs`. Reading a custom-type column
-/// in the expression decodes it, so the expression sees the user's values.
+/// Evaluate an index expression or the WHERE clause of a partial index, as
+/// `kind` says, in a DML context (INSERT/UPDATE/UPSERT) from the row's stored
+/// values in `column_regs` and its rowid in `rowid_reg`. Reading a custom-type
+/// column in the expression decodes it, so the expression sees the user's values.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_dml_expr_index_value(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     mut expr: ast::Expr,
+    kind: SelfReference,
     columns: &[Column],
     column_regs: &[usize],
+    rowid_reg: usize,
     table: &Arc<BTreeTable>,
     dest_reg: usize,
 ) -> Result<()> {
-    crate::schema::resolve_gencol_expr_columns(&mut expr, columns)?;
-
+    // The stored expression names no database: the binder drops a database
+    // name in a WHERE clause, and CREATE INDEX stores an index expression
+    // without qualifiers. So the binder does not use this namespace.
+    bind_self_reference(
+        &mut expr,
+        &Table::BTree(Arc::clone(table)),
+        TableInternalId::SELF_TABLE,
+        crate::namespace::NamespaceRef::root_of(crate::MAIN_DB_ID),
+        kind,
+        resolver,
+    )?;
     let pairs = columns.iter().zip(column_regs.iter().copied());
     let ctx = SelfTableContext::ForDML {
-        dml_ctx: DmlColumnContext::from_column_reg_mapping(pairs, DmlRowForm::Stored),
+        dml_ctx: DmlColumnContext::from_column_reg_mapping(
+            pairs,
+            Some(rowid_reg),
+            DmlRowForm::Stored,
+        ),
         table: Arc::clone(table),
     };
     resolver.with_self_table_context(program, Some(&ctx), |program, _| {

@@ -59,6 +59,8 @@ SELECT e.name, e.salary * 12 annual_pay
 FROM employees AS e;
 ```
 
+A column alias can be used in `ON`, `WHERE`, `GROUP BY`, `HAVING` and `ORDER BY`, and in subqueries inside them. It cannot be used in the select list or in `LIMIT`. When a name is both a column alias and a column of a table in `FROM`, the table column is used, with one exception: an `ORDER BY` term that is only a name, such as `ORDER BY b` or `ORDER BY b COLLATE nocase`, uses the alias. So `SELECT -b AS b FROM t ORDER BY b + 0` sorts by the column `t.b`.
+
 ## FROM Clause
 
 The FROM clause specifies the source tables for the query. It accepts table names, aliased tables, subqueries, and join expressions.

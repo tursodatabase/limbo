@@ -286,7 +286,7 @@ test different-custom-types-error {
     CREATE TABLE t(a cents, b score, CHECK(a < b)) STRICT;
 }
 expect error {
-    type mismatch
+    cannot compare type cents with type score
 }
 
 # ============================================================================

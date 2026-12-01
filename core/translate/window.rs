@@ -24,8 +24,8 @@ use crate::translate::plan::{
     Aggregate, Distinctness, JoinOrderMember, JoinedTable, QueryDestination, ResultSetColumn,
     RewrittenWindowCall, SelectPlan, TableReferences, Window, WindowFunction,
 };
-use crate::translate::planner::resolve_window_and_aggregate_functions;
 use crate::translate::result_row::emit_select_result;
+use crate::translate::select::first_aggregate_without_over_clause;
 use crate::translate::subquery::plan_subqueries_from_select_plan;
 use crate::types::KeyInfo;
 use crate::util::exprs_are_equivalent;
@@ -34,7 +34,6 @@ use crate::vdbe::insn::{
     to_u32, AggStepData, {IdxInsertFlags, InsertFlags, Insn},
 };
 use crate::vdbe::{BranchOffset, CursorID};
-use crate::Connection;
 use crate::Result;
 use crate::{turso_assert, turso_assert_eq};
 use std::mem;
@@ -106,7 +105,6 @@ pub fn plan_windows(
     program: &mut ProgramBuilder,
     plan: &mut SelectPlan,
     resolver: &Resolver,
-    connection: &Arc<Connection>,
     windows: &mut Vec<Window>,
 ) -> crate::Result<()> {
     // Remove named windows that are not referenced by any function, as they can be ignored.
@@ -120,7 +118,7 @@ pub fn plan_windows(
         );
     }
 
-    prepare_window_subquery(program, plan, resolver, connection, windows, 0)
+    prepare_window_subquery(program, plan, resolver, windows, 0)
 }
 
 /// Plans the subquery of the first window in `windows`, and the subqueries of
@@ -134,16 +132,13 @@ fn prepare_window_subquery(
     program: &mut ProgramBuilder,
     outer_plan: &mut SelectPlan,
     resolver: &Resolver,
-    connection: &Arc<Connection>,
     windows: &mut Vec<Window>,
     processed_window_count: usize,
 ) -> crate::Result<()> {
     if windows.is_empty() {
-        // The innermost plan holds the original FROM/WHERE/GROUP BY plus any
-        // raw subquery expressions pushed down from outer window layers.
-        // Plan them now so they become SubqueryResult nodes with entries in
-        // non_from_clause_subqueries.
-        plan_subqueries_from_select_plan(program, outer_plan, resolver, connection)?;
+        // The innermost plan holds the original FROM/WHERE/GROUP BY and the
+        // bound subqueries that they read.
+        plan_subqueries_from_select_plan(program, outer_plan, resolver)?;
         return Ok(());
     }
 
@@ -161,7 +156,6 @@ fn prepare_window_subquery(
         program,
         &mut inner_plan,
         resolver,
-        connection,
         windows,
         processed_window_count + 1,
     )?;
@@ -230,11 +224,11 @@ fn split_window_layer(
     // columns with its ORDER BY columns.This ensures that rows in the subquery are returned
     // in the correct order for partitioning and window function evaluation.
     for expr in current_window.partition_by.iter_mut() {
-        append_order_by(outer_plan, expr, &SortOrder::Asc, None, &mut ctx)?;
+        append_order_by(expr, &SortOrder::Asc, None, &mut ctx)?;
         current_window.deduplicated_partition_by_len = Some(ctx.subquery_result_columns.len())
     }
     for (expr, order, nulls) in current_window.order_by.iter_mut() {
-        append_order_by(outer_plan, expr, order, *nulls, &mut ctx)?;
+        append_order_by(expr, order, *nulls, &mut ctx)?;
     }
 
     // Rewrite expressions from the outer query’s result columns and ORDER BY clause so that
@@ -242,24 +236,19 @@ fn split_window_layer(
     // subquery’s result columns.
     for col in outer_plan.result_columns.iter_mut() {
         rewrite_terminal_expr(
-            &mut outer_plan.aggregates,
+            &outer_plan.aggregates,
             &mut col.expr,
             &mut current_window,
             &mut ctx,
         )?;
     }
     for (expr, _, _) in outer_plan.order_by.iter_mut() {
-        rewrite_terminal_expr(
-            &mut outer_plan.aggregates,
-            expr,
-            &mut current_window,
-            &mut ctx,
-        )?;
+        rewrite_terminal_expr(&outer_plan.aggregates, expr, &mut current_window, &mut ctx)?;
     }
 
     // An outer layer pushes each call of this window into its subquery as a
     // whole expression and reuses one column for equivalent calls, as SQLite's
-    // `selectWindowRewriteExprCb` does. `link_with_window` keeps one entry per
+    // `selectWindowRewriteExprCb` does. `link_window_function` keeps one entry per
     // occurrence for calls with nondeterministic functions such as `random()`
     // or `date()`, so the entries of the calls that were merged into an earlier
     // equivalent call match no expression in this layer and compute nothing.
@@ -288,7 +277,7 @@ fn split_window_layer(
         outer_plan.table_references.outer_query_refs().to_vec(),
     );
 
-    let inner_plan = Box::new(SelectPlan {
+    let mut inner_plan = Box::new(SelectPlan {
         join_order: mem::replace(&mut outer_plan.join_order, new_join_order),
         table_references: mem::replace(&mut outer_plan.table_references, new_table_references),
         result_columns: subquery_result_columns,
@@ -309,7 +298,46 @@ fn split_window_layer(
         estimated_cost: None,
         simple_aggregate: None,
     });
+    move_subqueries_read_by_inner_plan(outer_plan, &mut inner_plan)?;
     Ok((Box::new(current_window), inner_plan, subquery_id))
+}
+
+/// Moves the bound subqueries that the expressions of `inner_plan` read from
+/// `outer_plan` to `inner_plan`, which evaluates them. This is like SQLite's
+/// window.c sqlite3WindowRewrite, which moves the expressions with their
+/// subqueries into the new inner SELECT.
+fn move_subqueries_read_by_inner_plan(
+    outer_plan: &mut SelectPlan,
+    inner_plan: &mut SelectPlan,
+) -> crate::Result<()> {
+    let mut read_ids = Vec::new();
+    let group_by_exprs = inner_plan.group_by.iter().flat_map(|group_by| {
+        group_by
+            .exprs
+            .iter()
+            .chain(group_by.having.iter().flatten())
+    });
+    let exprs = inner_plan
+        .where_clause
+        .iter()
+        .map(|term| &term.expr)
+        .chain(group_by_exprs)
+        .chain(inner_plan.result_columns.iter().map(|column| &column.expr))
+        .chain(inner_plan.order_by.iter().map(|(expr, _, _)| expr.as_ref()));
+    for expr in exprs {
+        walk_expr(expr, &mut |e: &Expr| -> crate::Result<WalkControl> {
+            if let Expr::SubqueryResult { subquery_id, .. } = e {
+                read_ids.push(*subquery_id);
+            }
+            Ok(WalkControl::Continue)
+        })?;
+    }
+    let (read, not_read) = mem::take(&mut outer_plan.non_from_clause_subqueries)
+        .into_iter()
+        .partition(|subquery| read_ids.contains(&subquery.internal_id));
+    inner_plan.non_from_clause_subqueries = read;
+    outer_plan.non_from_clause_subqueries = not_read;
+    Ok(())
 }
 
 /// Adds the subquery of a window, with its planned inner plan, to `outer_plan`.
@@ -346,7 +374,6 @@ fn add_window_subquery(
 }
 
 fn append_order_by(
-    plan: &mut SelectPlan,
     expr: &mut Expr,
     sort_order: &SortOrder,
     nulls_order: Option<crate::ast::NullsOrder>,
@@ -365,19 +392,13 @@ fn append_order_by(
             .push((Box::new(expr.clone()), *sort_order, nulls_order));
     }
 
-    let contains_aggregates = resolve_window_and_aggregate_functions(
-        expr,
-        ctx.resolver,
-        &mut plan.aggregates,
-        None,
-        &mut [],
-    )?;
+    let contains_aggregates = first_aggregate_without_over_clause(expr, ctx.resolver)?.is_some();
     rewrite_expr_as_subquery_column(expr, ctx, contains_aggregates);
     Ok(())
 }
 
 fn rewrite_terminal_expr(
-    aggregates: &mut Vec<Aggregate>,
+    aggregates: &[Aggregate],
     top_level_expr: &mut Expr,
     current_window: &mut Window,
     ctx: &mut WindowSubqueryContext,
@@ -471,11 +492,9 @@ fn find_window_function_entry<'a>(
 /// calls (e.g. `random()`) get a fresh column on every occurrence.
 fn push_into_source_subquery(
     expr: &mut Expr,
-    aggregates: &mut Vec<Aggregate>,
     ctx: &mut WindowSubqueryContext,
 ) -> crate::Result<()> {
-    let contains_aggregates =
-        resolve_window_and_aggregate_functions(expr, ctx.resolver, aggregates, None, &mut [])?;
+    let contains_aggregates = first_aggregate_without_over_clause(expr, ctx.resolver)?.is_some();
     if expr_contains_nondeterministic_scalar_function(expr, ctx.resolver)? {
         push_new_subquery_column(expr, ctx, contains_aggregates);
     } else {
@@ -489,7 +508,7 @@ fn push_into_source_subquery(
 /// `ctx`). Returns the rewritten form, ready to be stored on the matching
 /// `WindowFunction`.
 fn rewrite_expr_referencing_current_window(
-    aggregates: &mut Vec<Aggregate>,
+    aggregates: &[Aggregate],
     window_name: String,
     ctx: &mut WindowSubqueryContext,
     expr: &mut Expr,
@@ -508,7 +527,7 @@ fn rewrite_expr_referencing_current_window(
                 if evaluate_args_after_buffer {
                     rewrite_late_window_arg(arg, aggregates, ctx)?;
                 } else {
-                    push_into_source_subquery(arg, aggregates, ctx)?;
+                    push_into_source_subquery(arg, ctx)?;
                 }
             }
             turso_assert!(
@@ -522,7 +541,7 @@ fn rewrite_expr_referencing_current_window(
     };
 
     if let Some(filter_expr) = filter_over.filter_clause.as_deref_mut() {
-        push_into_source_subquery(filter_expr, aggregates, ctx)?;
+        push_into_source_subquery(filter_expr, ctx)?;
     }
     let filter_expr = filter_over.filter_clause.as_deref().cloned();
     filter_over.over_clause = Some(Box::new(Over::Name(Name::exact(window_name))));
@@ -560,7 +579,7 @@ fn window_function_uses_subtypes(window_func: &AccumulatorFunc) -> bool {
 /// path, including evaluating scalar calls separately for step and inverse.
 fn rewrite_late_window_arg(
     arg: &mut Expr,
-    aggregates: &mut [Aggregate],
+    aggregates: &[Aggregate],
     ctx: &mut WindowSubqueryContext,
 ) -> Result<()> {
     walk_expr_mut(arg, &mut |node| {

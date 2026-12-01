@@ -368,6 +368,15 @@ pub trait Dialect: Send + Sync + 'static {
         false
     }
 
+    /// Whether a qualified name such as `x.y`, where no table in scope is
+    /// named `x`, is reported as a missing table instead of a missing column.
+    ///
+    /// SQLite reports "no such column: x.y" (lookupName). PostgreSQL reports
+    /// a missing FROM-clause entry for `x`, which is an undefined table.
+    fn unknown_qualifier_is_missing_table(&self) -> bool {
+        false
+    }
+
     /// Whether a sequence named without a schema in an expression stored in
     /// the schema is bound to the schema it is found in when the expression
     /// is created.
@@ -568,6 +577,54 @@ pub trait Dialect: Send + Sync + 'static {
     ///
     /// PostgreSQL raises SQLSTATE 21000. SQLite uses the first row.
     fn rejects_scalar_subquery_with_several_rows(&self) -> bool {
+        false
+    }
+
+    /// Which names a clause of a SELECT can read besides the tables of its
+    /// own FROM clause.
+    ///
+    /// SQLite (resolve.c, resolveSelectStep) binds WHERE, ON and HAVING with
+    /// the result aliases (NC_UEList), and GROUP BY and ORDER BY with them in
+    /// resolveOrderGroupBy. A subquery in such a clause reads the aliases too.
+    /// SQLite binds GROUP BY and ORDER BY without the enclosing queries: "The
+    /// ORDER BY and GROUP BY clauses may not refer to terms in outer queries".
+    /// The tables on the left of a LATERAL subquery, which SQLite does not
+    /// have, are not an enclosing query, so every clause of the subquery
+    /// reads them, as in PostgreSQL.
+    ///
+    /// PostgreSQL finds a result alias only in a GROUP BY or ORDER BY term
+    /// that is only a name (parse_clause.c, findTargetlistEntrySQL92), and
+    /// every clause reads the enclosing queries.
+    fn clause_scope(&self, clause: ClauseKind) -> Visibility {
+        Visibility {
+            result_aliases: ResultAliases::AnyName,
+            enclosing_queries: !matches!(clause, ClauseKind::GroupBy | ClauseKind::OrderBy),
+        }
+    }
+
+    /// Whether the body of a CTE can name the columns of the queries around
+    /// the FROM clause that uses the CTE.
+    ///
+    /// SQLite binds the body where a FROM clause names the CTE (select.c,
+    /// resolveFromTermToCte), so in
+    /// `WITH c AS (SELECT a) SELECT (SELECT a FROM c) FROM t` the body reads
+    /// `t.a`. PostgreSQL binds the body where the WITH clause is: it sees
+    /// only the queries around the query that has the WITH clause, and
+    /// PostgreSQL 18 reports that `a` does not exist (42703).
+    fn cte_body_sees_queries_around_its_use(&self) -> bool {
+        true
+    }
+
+    /// Whether an aggregate in the result columns or the ORDER BY of an
+    /// EXISTS subquery is checked as if EXISTS evaluated it.
+    ///
+    /// SQLite reports a misused aggregate when it generates the code that
+    /// reads it (expr.c, TK_AGG_FUNCTION), and EXISTS generates no code for
+    /// its result columns or its ORDER BY (select.c, SRT_Exists). So
+    /// `SELECT a FROM t WHERE EXISTS (SELECT sum(t.a))` returns rows.
+    /// PostgreSQL checks every aggregate when it analyzes the query, and
+    /// PostgreSQL 18 reports 42803 for it.
+    fn exists_checks_aggregates_of_its_result_columns(&self) -> bool {
         false
     }
 
@@ -950,11 +1007,46 @@ pub enum CastDecision {
     EngineRules,
 }
 
+/// A clause of a SELECT whose names `Dialect::clause_scope` describes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClauseKind {
+    Where,
+    On,
+    GroupBy,
+    Having,
+    /// ORDER BY and DISTINCT ON.
+    OrderBy,
+}
+
+/// The names that a clause of a SELECT can read besides its own FROM clause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Visibility {
+    /// Where the clause can name the aliases of the result columns.
+    pub result_aliases: ResultAliases,
+    /// Whether the clause can name the columns of the enclosing queries, and
+    /// the result aliases that the enclosing clause can name. The tables on
+    /// the left of a LATERAL subquery are not an enclosing query.
+    pub enclosing_queries: bool,
+}
+
+/// Where a clause can name the aliases of the result columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResultAliases {
+    /// Nowhere.
+    None,
+    /// Only as a term that is only a name. A subquery in the clause cannot
+    /// name them.
+    WholeTerm,
+    /// Anywhere in the clause, the subqueries in it included.
+    AnyName,
+}
+
 /// How an ORDER BY or DISTINCT ON term is matched to the output columns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortTermMatching {
     /// A name anywhere in the term can be an output column name, and the first output
-    /// column with that name is used.
+    /// column with that name is used. A term that is only a name is an output column
+    /// name before it is a table column; in other terms a table column comes first.
     Sqlite,
     /// Only a term that is a bare name can be an output column name, and it is an error
     /// when output columns with different expressions share that name. Every ORDER BY

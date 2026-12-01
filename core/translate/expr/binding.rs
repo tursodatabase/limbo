@@ -1,25 +1,197 @@
 use super::*;
+use crate::alloc::TursoIteratorExt;
 use crate::namespace::NamespaceRef;
 use crate::schema::{
     SCHEMA_TABLE_NAME, SCHEMA_TABLE_NAME_ALT, TEMP_SCHEMA_TABLE_NAME, TEMP_SCHEMA_TABLE_NAME_ALT,
 };
 use crate::translate::catalog::CatalogContext;
+use crate::translate::expand::{expand_star, CteScope};
 use crate::translate::plan::{
-    expand_star, is_schema_table, merge_columns, resolve_unqualified_column_except,
-    unqualified_column_sources, ColumnLookup, OuterQueryReference, ResolvedColumn,
+    is_schema_table, merge_columns, resolve_unqualified_column_except, unqualified_column_sources,
+    ColumnLookup, ColumnUsedMask, NonFromClauseSubquery, OuterQueryReference, ResolvedColumn,
+    SubqueryOrigin,
 };
+use crate::translate::planner::{add_aggregate, link_window_function};
+use crate::translate::select::aggregate_call_name;
 
-/// The precedence of binding identifiers to columns.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BindingBehavior {
-    /// `TryResultColumnsFirst` means that result columns (e.g. SELECT x AS y, ...) take precedence over canonical columns (e.g. SELECT x, y AS z, ...). This is the default behavior.
-    TryResultColumnsFirst,
-    /// `TryCanonicalColumnsFirst` means that canonical columns take precedence over result columns. This is used for e.g. WHERE clauses.
-    TryCanonicalColumnsFirst,
-    /// `ResultColumnsNotAllowed` means that referring to result columns is not allowed. This is used e.g. for DML statements.
-    ResultColumnsNotAllowed,
-    /// `AllowUnboundIdentifiers` means that unbound identifiers are allowed. This is used for INSERT ... ON CONFLICT DO UPDATE SET ... where binding is handled later than this phase.
-    AllowUnboundIdentifiers,
+/// What the names of one clause of a SELECT can name besides the tables of the
+/// SELECT: the aliases of its result columns, the CTEs of the WITH clauses
+/// around it, and through `parent`, the clause of the enclosing query that
+/// contains the SELECT. This is SQLite's NameContext, and `parent` is its
+/// `pNext`.
+///
+/// The `parent` chain lines up with [OuterQueryReference::scope_depth]: the
+/// tables at scope depth 0 belong to the query of `parent`, the tables at depth
+/// 1 to the query of `parent.parent`, and so on.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BindScope<'a> {
+    /// Result columns whose aliases the clause can name. Empty when the clause
+    /// cannot name aliases.
+    pub aliases: &'a [ResultSetColumn],
+    /// A bare name is an alias before it is a column, as in ORDER BY.
+    pub aliases_before_columns: bool,
+    /// Joined tables of the query that the clause cannot name.
+    pub hidden_tables: &'a [TableInternalId],
+    /// Tables of the clause that are a row in registers, in no FROM clause:
+    /// the `excluded` row of an upsert's DO UPDATE (SQLite's NC_UUpsert in
+    /// resolve.c lookupName) and the row of RETURNING (NC_UBaseReg in
+    /// trigger.c codeReturningTrigger).
+    pub pseudo_tables: &'a [TableInternalId],
+    /// The clause of the enclosing query that contains this query.
+    pub parent: Option<&'a BindScope<'a>>,
+    /// The scope is the tables on the left of a LATERAL subquery, which the
+    /// subquery can name. These tables are in the FROM clause that contains
+    /// the subquery, so they are not an enclosing query of the subquery for
+    /// [crate::dialect::Visibility::enclosing_queries].
+    pub(crate) lateral: bool,
+    /// The clause cannot name the enclosing queries, as
+    /// [crate::dialect::Visibility::enclosing_queries] is false for it. It
+    /// can still name the tables of a LATERAL scope in `parent`.
+    pub(crate) hides_enclosing_queries: bool,
+    /// The CTEs that a FROM clause in this clause can name.
+    pub(crate) ctes: Option<&'a CteScope<'a>>,
+    /// The clause, which decides when the subqueries in it are evaluated.
+    pub clause: SubqueryOrigin,
+    /// The subqueries of the query that the clause belongs to. Binding a
+    /// subquery expression adds it here.
+    pub subqueries: Option<&'a std::cell::RefCell<Vec<NonFromClauseSubquery>>>,
+    /// The clause, text and id of the first copy of each scalar subquery bound
+    /// in the query, so that a later copy can name it as its
+    /// [NonFromClauseSubquery::same_query].
+    #[allow(clippy::type_complexity)]
+    pub(crate) first_scalar_subqueries:
+        Option<&'a std::cell::RefCell<Vec<(SubqueryOrigin, ast::Select, TableInternalId)>>>,
+    /// The clause can call an aggregate, as SQLite's NC_AllowAgg.
+    pub allows_aggregates: bool,
+    /// The aggregates of the query that the clause belongs to, as SQLite's
+    /// AggInfo. Binding an aggregate call that the query computes adds it here.
+    pub(crate) aggregates: Option<&'a std::cell::RefCell<Vec<crate::translate::plan::Aggregate>>>,
+    /// The windows and named windows of the query that the clause belongs
+    /// to, when the clause can call a window function, as SQLite's
+    /// NC_AllowWin. Binding a window function call links it to its window
+    /// here, as sqlite3WindowLink.
+    #[allow(clippy::type_complexity)]
+    pub(crate) windows: Option<
+        &'a std::cell::RefCell<(
+            Vec<crate::translate::plan::Window>,
+            Vec<crate::translate::plan::NamedWindowDef>,
+        )>,
+    >,
+    /// What the arguments of the aggregate call being bound read, when the
+    /// clause is inside these arguments.
+    pub(crate) outer_reads: Option<&'a std::cell::RefCell<SubqueryOuterReads>>,
+    /// The aggregates of enclosing queries that the subquery this clause
+    /// contains reads. Only the scope that a subquery names as its parent has
+    /// it.
+    pub(crate) subquery_reads_aggregate: Option<&'a std::cell::RefCell<SubqueryOuterReads>>,
+    /// The clause is never evaluated, as the result columns and ORDER BY of
+    /// EXISTS in SQLite's selectInnerLoop (SRT_Exists). An aggregate in it is
+    /// computed by its query but never read.
+    pub(crate) never_evaluated: bool,
+    /// The clause is an expression of one table's schema, as SQLite's
+    /// NC_IsDDL with the type flag of sqlite3ResolveSelfReference.
+    pub(crate) self_reference: Option<SelfReference>,
+}
+
+/// The kind of schema expression that [bind_self_reference] binds. It is the
+/// `type` of SQLite's sqlite3ResolveSelfReference, and decides what the
+/// expression cannot have (resolve.c notValidImpl).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SelfReference {
+    Check,
+    PartialIndexWhere,
+    IndexExpression,
+    GeneratedColumn,
+    /// A row security policy of the PostgreSQL frontend. PostgreSQL decides
+    /// what a policy can have, so the SQLite rules do not apply.
+    RowSecurityPolicy,
+}
+
+impl SelfReference {
+    /// Whether the expression can name the rowid. As in SQLite's lookupName,
+    /// an index expression and a generated column cannot.
+    fn names_rowid(self) -> bool {
+        !matches!(
+            self,
+            SelfReference::IndexExpression | SelfReference::GeneratedColumn
+        )
+    }
+
+    /// Refuses the rowid that the qualified name `name` found where the
+    /// expression cannot name it, as SQLite's lookupName does.
+    fn refuse_qualified(self, column: QualifiedMatch, name: &str) -> Result<()> {
+        if !self.names_rowid() && matches!(column, QualifiedMatch::RowId) {
+            crate::bail_parse_error!("no such column: {name}");
+        }
+        Ok(())
+    }
+}
+
+/// What the arguments, FILTER and ORDER BY of an aggregate call, or a
+/// subquery, read, counted in queries out from the query of the call or the
+/// query that contains the subquery. Like SQLite's
+/// sqlite3ReferencesSrcList, it also counts what the subqueries in them read
+/// from outside the subqueries.
+#[derive(Debug, Default)]
+pub(crate) struct SubqueryOuterReads {
+    /// The nearest query whose column is read.
+    column_depth: Option<usize>,
+    /// The nearest query that computes an aggregate call in them, and the
+    /// name of that call.
+    aggregate_owner: Option<(usize, String)>,
+}
+
+impl BindScope<'_> {
+    /// The number of queries out from this clause in which a name can find a
+    /// table or an alias. A clause `n` queries out that hides the enclosing
+    /// queries allows `n` queries, and one more when its parent is a LATERAL
+    /// scope. It is [usize::MAX] when no clause hides them.
+    fn queries_named(&self) -> usize {
+        std::iter::successors(Some(self), |scope| scope.parent)
+            .enumerate()
+            .filter(|(_, scope)| scope.hides_enclosing_queries)
+            .map(|(n, scope)| n + usize::from(scope.parent.is_some_and(|p| p.lateral)))
+            .min()
+            .unwrap_or(usize::MAX)
+    }
+
+    /// The tables that a subquery in this clause can name from outside its own
+    /// FROM clause: the joined tables of `tables`, except the hidden ones, at
+    /// scope depth 0, and the outer tables of `tables` that this clause can
+    /// name, one level deeper.
+    pub(crate) fn flatten(
+        &self,
+        tables: &TableReferences,
+    ) -> Result<crate::alloc::Vec<OuterQueryReference>> {
+        let joined = tables
+            .joined_tables()
+            .iter()
+            .filter(|t| !self.hidden_tables.contains(&t.internal_id))
+            .map(|t| OuterQueryReference {
+                table: t.table.clone(),
+                namespace: t.namespace,
+                identifier: t.identifier.clone(),
+                has_alias: t.has_alias,
+                internal_id: t.internal_id,
+                join_info: t.join_info.clone(),
+                col_used_mask: ColumnUsedMask::default(),
+                rowid_referenced: false,
+                outer_join_may_null_extend: tables.outer_join_may_null_extend(t.internal_id),
+                scope_depth: 0,
+            });
+        let queries_named = self.queries_named();
+        let outer = tables
+            .outer_query_refs()
+            .iter()
+            .filter(|t| t.scope_depth < queries_named)
+            .map(|t| OuterQueryReference {
+                col_used_mask: ColumnUsedMask::default(),
+                rowid_referenced: false,
+                scope_depth: t.scope_depth + 1,
+                ..t.clone()
+            });
+        Ok(joined.chain(outer).try_collect()?)
+    }
 }
 
 /// The result of resolving the `<id>` half of a qualified `<tbl>.<id>`
@@ -115,101 +287,219 @@ enum QualifiedNameMatch {
 }
 
 /// Rewrite ast::Expr in place, binding Column references/rewriting Expr::Id -> Expr::Column
-/// using the provided TableReferences, and replacing anonymous parameters with internal named
-/// ones
-pub fn bind_and_rewrite_expr<'a>(
+/// using the provided TableReferences and `scope`, and replacing anonymous parameters with
+/// internal named ones. Without tables, any name is an error.
+pub fn bind_and_rewrite_expr(
     top_level_expr: &mut ast::Expr,
-    referenced_tables: Option<&'a mut TableReferences>,
-    result_columns: Option<&'a [ResultSetColumn]>,
+    referenced_tables: Option<&mut TableReferences>,
+    scope: &BindScope<'_>,
     resolver: &Resolver<'_>,
-    binding_behavior: BindingBehavior,
 ) -> Result<()> {
-    bind_and_rewrite_expr_except(
+    bind_names(top_level_expr, referenced_tables, scope, resolver, None)
+}
+
+/// Like [bind_and_rewrite_expr], and also binds each subquery expression and
+/// adds the subquery to `scope.subqueries`.
+pub fn bind_names_and_subqueries(
+    top_level_expr: &mut ast::Expr,
+    referenced_tables: Option<&mut TableReferences>,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+    program: &mut ProgramBuilder,
+    connection: &Arc<crate::Connection>,
+) -> Result<()> {
+    bind_names(
         top_level_expr,
         referenced_tables,
-        result_columns,
+        scope,
         resolver,
-        binding_behavior,
-        &[],
+        Some((program, connection)),
     )
 }
 
-/// Like [bind_and_rewrite_expr], but no name is ever a column of the tables in `excluded`.
-#[turso_macros::trace_stack]
-pub fn bind_and_rewrite_expr_except<'a>(
-    top_level_expr: &mut ast::Expr,
-    mut referenced_tables: Option<&'a mut TableReferences>,
-    result_columns: Option<&'a [ResultSetColumn]>,
+/// Binds an expression of `table`'s schema, as SQLite's
+/// sqlite3ResolveSelfReference: a CHECK constraint, the WHERE clause of a
+/// partial index, an index expression, a generated column or a row security
+/// policy. The expression sees only `table`, by its own name and with no
+/// alias, whatever the statement around it has in scope. Its columns are bound
+/// to `internal_id`: the table of the statement that evaluates the expression,
+/// or [TableInternalId::SELF_TABLE] when a schema statement only checks it.
+pub(crate) fn bind_self_reference(
+    expr: &mut ast::Expr,
+    table: &Table,
+    internal_id: TableInternalId,
+    namespace: NamespaceRef,
+    kind: SelfReference,
     resolver: &Resolver<'_>,
-    binding_behavior: BindingBehavior,
-    excluded: &[TableInternalId],
 ) -> Result<()> {
+    let mut tables = TableReferences::new(
+        vec![crate::translate::plan::JoinedTable {
+            op: Operation::Scan(crate::translate::plan::Scan::BTreeTable {
+                iter_dir: crate::translate::plan::IterationDirection::Forwards,
+                index: None,
+            }),
+            unmatched_right_rows_plan: None,
+            table: table.clone(),
+            identifier: table.name().to_ascii_lowercase(),
+            has_alias: false,
+            internal_id,
+            join_info: None,
+            col_used_mask: ColumnUsedMask::default(),
+            column_use_counts: Vec::new(),
+            expression_index_usages: Vec::new(),
+            namespace,
+            indexed: None,
+            plan_estimate: None,
+            row_filter: None,
+        }],
+        vec![],
+    );
+    let scope = BindScope {
+        self_reference: Some(kind),
+        ..BindScope::default()
+    };
+    // SQLite's resolveExprStep refuses the "." operator in an index
+    // expression and in a generated column, but goes on, so that any other
+    // error in the expression is the one it reports.
+    let place = match kind {
+        SelfReference::IndexExpression
+            if !resolver
+                .catalog
+                .dialect
+                .allows_qualified_columns_in_index_terms() =>
+        {
+            Some("index expressions")
+        }
+        SelfReference::GeneratedColumn => Some("generated columns"),
+        _ => None,
+    };
+    let mut qualified = false;
+    walk_expr(expr, &mut |e: &Expr| -> Result<WalkControl> {
+        qualified |= matches!(e, Expr::Qualified(..) | Expr::DoublyQualified(..));
+        Ok(WalkControl::Continue)
+    })?;
+    bind_names(expr, Some(&mut tables), &scope, resolver, None)?;
+    match place {
+        Some(place) if qualified => {
+            crate::bail_parse_error!("the \".\" operator prohibited in {place}")
+        }
+        _ => Ok(()),
+    }
+}
+
+#[turso_macros::trace_stack]
+fn bind_names(
+    top_level_expr: &mut ast::Expr,
+    mut referenced_tables: Option<&mut TableReferences>,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+    mut planning: Option<(&mut ProgramBuilder, &Arc<crate::Connection>)>,
+) -> Result<()> {
+    let excluded = scope.hidden_tables;
     walk_expr_mut(
         top_level_expr,
         &mut |expr: &mut ast::Expr| -> Result<WalkControl> {
+            if let Some(kind) = scope.self_reference {
+                check_schema_expr_node(expr, kind, resolver)?;
+            }
             match expr {
+                Expr::Subquery(_) | Expr::Exists(_) | Expr::InSelect { .. } => {
+                    let Some((program, connection)) = planning.as_mut() else {
+                        crate::turso_assert_unreachable!(
+                            "subquery reached a binder that cannot plan it"
+                        );
+                    };
+                    bind_subquery(
+                        expr,
+                        referenced_tables.as_deref_mut(),
+                        scope,
+                        resolver,
+                        program,
+                        connection,
+                    )?;
+                }
                 Expr::Id(id) => {
                     crate::stack::trace_stack!("bind_id");
                     let Some(referenced_tables) = &mut referenced_tables else {
-                        if binding_behavior == BindingBehavior::AllowUnboundIdentifiers {
-                            return Ok(WalkControl::Continue);
-                        }
                         crate::bail_parse_error!("no such column: {}", id.as_str());
                     };
                     let normalized_id = normalize_ident(id.as_str());
 
-                    if binding_behavior == BindingBehavior::TryResultColumnsFirst {
-                        if let Some(result_columns) = result_columns {
-                            for result_column in result_columns.iter() {
-                                if let Some(alias) = &result_column.alias {
-                                    if alias.eq_ignore_ascii_case(&normalized_id) {
-                                        *expr = result_column.expr.clone();
-                                        return Ok(WalkControl::Continue);
+                    let alias = find_result_column_by_alias(scope.aliases, &normalized_id);
+                    if alias.is_none() || !scope.aliases_before_columns {
+                        let joined_tables = referenced_tables.joined_tables();
+                        // First check joined tables
+                        if let Some(resolved_column) =
+                            resolve_unqualified_column_except(joined_tables, id.as_str(), excluded)?
+                        {
+                            *expr = resolved_column.expr;
+                            // FULL JOIN can make the merged value read several table columns.
+                            for (table_id, column_index) in resolved_column.source_columns {
+                                referenced_tables.mark_column_used(table_id, column_index);
+                            }
+                            return Ok(WalkControl::Continue);
+                        }
+
+                        // No real column matched. SQLite tries rowid names before outer scopes.
+                        let names_rowid =
+                            scope.self_reference.is_none_or(SelfReference::names_rowid);
+                        for joined_table in joined_tables.iter().filter(|_| names_rowid) {
+                            if let Table::BTree(btree) = &joined_table.table {
+                                if let Some(row_id_expr) = parse_row_id(
+                                    &normalized_id,
+                                    joined_tables[0].internal_id,
+                                    || joined_tables.len() != 1,
+                                )? {
+                                    if !btree.has_rowid {
+                                        crate::bail_parse_error!("no such column: {}", id.as_str());
                                     }
+                                    *expr = row_id_expr;
+                                    return Ok(WalkControl::Continue);
+                                }
+                            } else if let Table::Virtual(_) = &joined_table.table {
+                                if let Some(row_id_expr) = parse_row_id(
+                                    &normalized_id,
+                                    joined_tables[0].internal_id,
+                                    || joined_tables.len() != 1,
+                                )? {
+                                    *expr = row_id_expr;
+                                    return Ok(WalkControl::Continue);
                                 }
                             }
                         }
                     }
-                    let joined_tables = referenced_tables.joined_tables();
-                    // First check joined tables
-                    if let Some(resolved_column) =
-                        resolve_unqualified_column_except(joined_tables, id.as_str(), excluded)?
-                    {
-                        *expr = resolved_column.expr;
-                        // FULL JOIN can make the merged value read several table columns.
-                        for (table_id, column_index) in resolved_column.source_columns {
-                            referenced_tables.mark_column_used(table_id, column_index);
+
+                    // Like SQLite, this query's own aliases come after its columns, unless
+                    // the clause names aliases first, and before the enclosing queries.
+                    if let Some(result_column) = alias {
+                        // Like SQLite's lookupName. It reports both errors,
+                        // and the last one wins.
+                        if scope.windows.is_none() && calls_window_function(&result_column.expr) {
+                            crate::bail_parse_error!(
+                                "misuse of aliased window function {}",
+                                normalized_id
+                            );
                         }
-                        return Ok(WalkControl::Continue);
+                        if !scope.allows_aggregates && result_column.contains_aggregates {
+                            crate::bail_parse_error!(
+                                "misuse of aliased aggregate {}",
+                                normalized_id
+                            );
+                        }
+                        *expr = result_column.expr.clone();
+                        copy_subqueries_of_alias_value(
+                            expr,
+                            scope,
+                            scope,
+                            0,
+                            Some(referenced_tables),
+                            resolver,
+                            &mut planning,
+                        )?;
+                        return Ok(WalkControl::SkipChildren);
                     }
 
-                    // No real column matched. SQLite now tries rowid names before outer scopes.
-                    for joined_table in joined_tables.iter() {
-                        if let Table::BTree(btree) = &joined_table.table {
-                            if let Some(row_id_expr) =
-                                parse_row_id(&normalized_id, joined_tables[0].internal_id, || {
-                                    joined_tables.len() != 1
-                                })?
-                            {
-                                if !btree.has_rowid {
-                                    crate::bail_parse_error!("no such column: {}", id.as_str());
-                                }
-                                *expr = row_id_expr;
-                                return Ok(WalkControl::Continue);
-                            }
-                        } else if let Table::Virtual(_) = &joined_table.table {
-                            if let Some(row_id_expr) =
-                                parse_row_id(&normalized_id, joined_tables[0].internal_id, || {
-                                    joined_tables.len() != 1
-                                })?
-                            {
-                                *expr = row_id_expr;
-                                return Ok(WalkControl::Continue);
-                            }
-                        }
-                    }
-
-                    // Then check outer query references, if we still didn't find something.
+                    // Then check the enclosing queries, nearest first.
                     // Normally finding multiple matches for a non-qualified column is an error (column x is ambiguous)
                     // but in the case of subqueries, the inner query takes precedence.
                     // For example:
@@ -220,32 +510,48 @@ pub fn bind_and_rewrite_expr_except<'a>(
                     //
                     // Ambiguity is only checked within the same scope depth. Once a match
                     // is found at depth N, deeper scopes (N+1, N+2, ...) are not checked.
-                    if let Some(resolved_column) =
-                        resolve_unqualified_outer_column(referenced_tables, &normalized_id)?
+                    if let Some((resolved_column, alias)) =
+                        resolve_unqualified_outer_name(referenced_tables, scope, &normalized_id)?
                     {
                         *expr = resolved_column.expr;
                         for (table_id, column_index) in resolved_column.source_columns {
                             referenced_tables.mark_column_used(table_id, column_index);
                         }
+                        if let Some((alias_scope, depth)) = alias {
+                            copy_subqueries_of_alias_value(
+                                expr,
+                                alias_scope,
+                                scope,
+                                depth,
+                                Some(referenced_tables),
+                                resolver,
+                                &mut planning,
+                            )?;
+                            // Like SQLite's resolveAlias with incrAggFunctionDepth,
+                            // the query of the alias computes the aggregates of
+                            // the copy. They are bound, so their arguments are
+                            // not walked again.
+                            walk_expr_mut(expr, &mut |copy: &mut Expr| -> Result<WalkControl> {
+                                let Some(name) = aggregate_call_name(copy, resolver) else {
+                                    return Ok(WalkControl::Continue);
+                                };
+                                add_aggregate_of_query(copy, name, scope, depth, resolver)?;
+                                *copy =
+                                    Expr::AggregateOfEnclosingQuery(Box::new(std::mem::take(copy)));
+                                Ok(WalkControl::SkipChildren)
+                            })?;
+                        }
                         return Ok(WalkControl::Continue);
                     }
 
-                    if binding_behavior == BindingBehavior::TryCanonicalColumnsFirst {
-                        if let Some(result_columns) = result_columns {
-                            for result_column in result_columns.iter() {
-                                if let Some(alias) = &result_column.alias {
-                                    if alias.eq_ignore_ascii_case(&normalized_id) {
-                                        *expr = result_column.expr.clone();
-                                        return Ok(WalkControl::Continue);
-                                    }
-                                }
-                            }
-                        }
-                    }
-
                     // SQLite DQS misfeature: double-quoted identifiers fall back to string literals
-                    // only when DQS is enabled for DML statements
-                    if id.quoted_with('"') && resolver.dqs_dml.is_enabled() {
+                    // when DQS is enabled for DML statements. SQLite always does it in a
+                    // stored schema expression, and in a new one when DQS is enabled for
+                    // DDL, its library default (resolve.c areDoubleQuotedStringsEnabled).
+                    // Turso has no DDL setting, so a schema expression always does it.
+                    if id.quoted_with('"')
+                        && (scope.self_reference.is_some() || resolver.dqs_dml.is_enabled())
+                    {
                         *expr = Expr::Literal(ast::Literal::String(id.as_literal()));
                         return Ok(WalkControl::Continue);
                     } else {
@@ -258,9 +564,6 @@ pub fn bind_and_rewrite_expr_except<'a>(
                     // not hide a matching column in an outer scope.
                     tracing::debug!("bind_and_rewrite_expr({:?}, {:?})", tbl, id);
                     let Some(referenced_tables) = &mut referenced_tables else {
-                        if binding_behavior == BindingBehavior::AllowUnboundIdentifiers {
-                            return Ok(WalkControl::Continue);
-                        }
                         crate::bail_parse_error!(
                             "no such column: {}.{}",
                             tbl.as_str(),
@@ -276,35 +579,11 @@ pub fn bind_and_rewrite_expr_except<'a>(
                         None,
                         &normalized_table_name,
                         &normalized_id,
-                        excluded,
+                        scope,
                     )?;
 
                     // --- Error reporting. ---
                     if matches!(qualified_match, QualifiedNameMatch::NoTable) {
-                        // No scope contains a table with this identifier. Normally we
-                        // report "no such table", but there is one case where SQLite
-                        // reports "no such column" instead: when the identifier names a
-                        // CTE that was preplanned for subquery FROM visibility and kept
-                        // as a definition-only outer ref. The CTE *name* is valid in
-                        // principle; it's the column access through it that isn't,
-                        // because the CTE hasn't been brought into this scope's FROM.
-                        // The `cte_id`/`cte_select` check restricts this to real CTE
-                        // definition refs so any other future use of `cte_definition_only`
-                        // still falls through to "no such table".
-                        let is_definition_only_cte = referenced_tables
-                            .find_outer_query_ref_by_identifier(&normalized_table_name)
-                            .is_some_and(|outer_ref| {
-                                outer_ref.cte_definition_only
-                                    && (outer_ref.cte_id.is_some()
-                                        || outer_ref.cte_select.is_some())
-                            });
-                        if is_definition_only_cte {
-                            crate::bail_parse_error!(
-                                "no such column: {}.{}",
-                                tbl.as_str(),
-                                id.as_str()
-                            );
-                        }
                         // Dot-notation fallback for struct/union field access (DuckDB-style precedence).
                         //
                         // For `a.b`, resolution order is:
@@ -336,10 +615,24 @@ pub fn bind_and_rewrite_expr_except<'a>(
                             referenced_tables.mark_column_used(m.table_id, m.col_idx);
                             return Ok(WalkControl::Continue);
                         }
-                        crate::bail_parse_error!("no such table: {}", normalized_table_name);
+                        if resolver
+                            .catalog
+                            .dialect
+                            .unknown_qualifier_is_missing_table()
+                        {
+                            crate::bail_parse_error!("no such table: {}", normalized_table_name);
+                        }
+                        crate::bail_parse_error!(
+                            "no such column: {}.{}",
+                            tbl.as_str(),
+                            id.as_str()
+                        );
                     }
                     match qualified_match {
                         QualifiedNameMatch::Found(table_id, column) => {
+                            if let Some(kind) = scope.self_reference {
+                                kind.refuse_qualified(column, &format!("{tbl}.{id}"))?;
+                            }
                             bind_qualified_name(expr, referenced_tables, table_id, column)
                         }
                         QualifiedNameMatch::Ambiguous => crate::bail_parse_error!(
@@ -367,9 +660,6 @@ pub fn bind_and_rewrite_expr_except<'a>(
                     let db_name_clone = db_name.clone();
 
                     let Some(referenced_tables) = &mut referenced_tables else {
-                        if binding_behavior == BindingBehavior::AllowUnboundIdentifiers {
-                            return Ok(WalkControl::Continue);
-                        }
                         crate::bail_parse_error!(
                             "no such column: {}.{}.{}",
                             db_name_str,
@@ -398,18 +688,31 @@ pub fn bind_and_rewrite_expr_except<'a>(
                             Some(*namespace),
                             &tbl_name_str,
                             &normalized_col_name,
-                            excluded,
+                            scope,
                         )? {
-                            QualifiedNameMatch::Found(table_id, column) => {
+                            // SQLite finds a pseudo table only by an
+                            // unqualified table name (resolve.c lookupName).
+                            QualifiedNameMatch::Found(table_id, column)
+                                if !std::iter::successors(Some(scope), |s| s.parent)
+                                    .any(|s| s.pseudo_tables.contains(&table_id)) =>
+                            {
+                                if let Some(kind) = scope.self_reference {
+                                    kind.refuse_qualified(
+                                        column,
+                                        &format!("{db_name_str}.{tbl_name_str}.{col_name_str}"),
+                                    )?;
+                                }
                                 bind_qualified_name(expr, referenced_tables, table_id, column);
                                 return Ok(WalkControl::Continue);
                             }
-                            QualifiedNameMatch::NoColumn => crate::bail_parse_error!(
-                                "no such column: {}.{}.{}",
-                                db_name_str,
-                                tbl_name_str,
-                                col_name_str
-                            ),
+                            QualifiedNameMatch::Found(..) | QualifiedNameMatch::NoColumn => {
+                                crate::bail_parse_error!(
+                                    "no such column: {}.{}.{}",
+                                    db_name_str,
+                                    tbl_name_str,
+                                    col_name_str
+                                )
+                            }
                             QualifiedNameMatch::Ambiguous => crate::bail_parse_error!(
                                 "ambiguous column name: {}.{}.{}",
                                 db_name_str,
@@ -558,13 +861,20 @@ pub fn bind_and_rewrite_expr_except<'a>(
                                     )?;
                                     let mut args: Vec<Box<ast::Expr>> = Vec::new();
                                     for column in star_columns {
-                                        let column_name = column
-                                            .alias
-                                            .expect("star expansion names every column");
+                                        let ast::ResultColumn::Expr(
+                                            column_expr,
+                                            Some(ast::As::As(column_name)),
+                                        ) = column
+                                        else {
+                                            unreachable!("star expansion names every column");
+                                        };
                                         args.push(Box::new(ast::Expr::Literal(
-                                            ast::Literal::String(format!("'{column_name}'")),
+                                            ast::Literal::String(format!(
+                                                "'{}'",
+                                                column_name.as_str()
+                                            )),
                                         )));
-                                        args.push(Box::new(column.expr));
+                                        args.push(column_expr);
                                     }
 
                                     // Replace FunctionCallStar with expanded FunctionCall
@@ -611,11 +921,704 @@ pub fn bind_and_rewrite_expr_except<'a>(
                 }
                 _ => {}
             }
-            Ok(WalkControl::Continue)
+            if is_window_function_call(expr, resolver) {
+                // Like SQLite's resolveExprStep for TK_FUNCTION with a pWin,
+                // the arguments, FILTER and window of the call cannot call a
+                // window function. Then the call is linked to its window.
+                let components_scope = BindScope {
+                    windows: None,
+                    ..*scope
+                };
+                for component in window_call_components(expr) {
+                    bind_names(
+                        component,
+                        referenced_tables.as_deref_mut(),
+                        &components_scope,
+                        resolver,
+                        planning
+                            .as_mut()
+                            .map(|(program, connection)| (&mut **program, *connection)),
+                    )?;
+                }
+                let mut linked = scope.windows.map(|windows| windows.borrow_mut());
+                let (windows, named_windows) = match linked.as_deref_mut() {
+                    Some((windows, named_windows)) => (Some(windows), named_windows.as_mut_slice()),
+                    None => (None, &mut [][..]),
+                };
+                link_window_function(windows, named_windows, resolver, expr)?;
+                return Ok(WalkControl::SkipChildren);
+            }
+            // Like SQLite's resolveExprStep for TK_FUNCTION, the query that
+            // computes an aggregate call is decided here: the nearest query
+            // whose column its arguments read, or its own query.
+            let Some(name) = aggregate_call_name(expr, resolver).map(str::to_string) else {
+                return Ok(WalkControl::Continue);
+            };
+            let reads = std::cell::RefCell::new(SubqueryOuterReads::default());
+            // The query that computes the aggregate evaluates its arguments.
+            let arguments_scope = BindScope {
+                allows_aggregates: false,
+                windows: None,
+                outer_reads: Some(&reads),
+                never_evaluated: false,
+                ..*scope
+            };
+            let subqueries_before = scope.subqueries.map_or(0, |list| list.borrow().len());
+            let arguments: Vec<&mut Expr> = match expr {
+                Expr::FunctionCall {
+                    args,
+                    filter_over,
+                    order_by,
+                    within_group,
+                    ..
+                } => args
+                    .iter_mut()
+                    .map(|arg| &mut **arg)
+                    .chain(filter_over.filter_clause.iter_mut().map(|e| &mut **e))
+                    .chain(
+                        order_by
+                            .iter_mut()
+                            .chain(within_group)
+                            .map(|c| &mut *c.expr),
+                    )
+                    .collect(),
+                Expr::FunctionCallStar { filter_over, .. } => filter_over
+                    .filter_clause
+                    .iter_mut()
+                    .map(|e| &mut **e)
+                    .collect(),
+                _ => unreachable!("an aggregate call is a function call"),
+            };
+            for argument in arguments {
+                bind_names(
+                    argument,
+                    referenced_tables.as_deref_mut(),
+                    &arguments_scope,
+                    resolver,
+                    planning
+                        .as_mut()
+                        .map(|(program, connection)| (&mut **program, *connection)),
+                )?;
+            }
+            // SQLite binds the arguments after it reports this error, and the
+            // last error that it reports wins (resolve.c, sqlite3ErrorMsg).
+            if !scope.allows_aggregates {
+                crate::bail_parse_error!("misuse of aggregate function {}()", name);
+            }
+            let reads = reads.into_inner();
+            let owner = reads.column_depth.unwrap_or(0);
+            if let Some((_, inner)) = reads
+                .aggregate_owner
+                .as_ref()
+                .filter(|(depth, _)| *depth == owner)
+            {
+                crate::bail_parse_error!("misuse of aggregate: {}()", inner);
+            }
+            let owner_clause = add_aggregate_of_query(expr, &name, scope, owner, resolver)?;
+            if owner > 0 {
+                // The subqueries in the arguments are evaluated with the
+                // arguments, by the query that computes the aggregate.
+                if let (Some(subqueries), Some(owner_subqueries)) =
+                    (scope.subqueries, owner_clause.subqueries)
+                {
+                    let moved = subqueries.borrow_mut().split_off(subqueries_before);
+                    if let Some(first) = scope.first_scalar_subqueries {
+                        first
+                            .borrow_mut()
+                            .retain(|(_, _, id)| moved.iter().all(|m| m.internal_id != *id));
+                    }
+                    for mut subquery in moved {
+                        subquery.same_query = None;
+                        subquery.origin = owner_clause.clause;
+                        if let crate::translate::plan::SubqueryState::Unevaluated {
+                            plan: Some(plan),
+                        } = &mut subquery.state
+                        {
+                            // This query reads the aggregate, so it still
+                            // reads the tables of the enclosing queries that
+                            // the subquery reads, as SQLite marks each query
+                            // between them with NC_VarSelect.
+                            if let Some(tables) = referenced_tables.as_deref_mut() {
+                                for read in plan.used_outer_query_refs() {
+                                    if let Some(table) = tables
+                                        .find_outer_query_ref_by_internal_id_mut(read.internal_id)
+                                    {
+                                        table.col_used_mask.union_with(&read.col_used_mask)?;
+                                        table.rowid_referenced |= read.rowid_referenced;
+                                    }
+                                }
+                            }
+                            move_outer_tables_out(plan, -(owner as isize));
+                        }
+                        owner_subqueries.borrow_mut().push(subquery);
+                    }
+                }
+                *expr = Expr::AggregateOfEnclosingQuery(Box::new(std::mem::take(expr)));
+            }
+            Ok(WalkControl::SkipChildren)
         },
     )?;
+    // Like sqlite3ReferencesSrcList, the columns that the arguments of an
+    // aggregate call read decide which query computes it. A column read here
+    // counts for each aggregate call around this expression, in this query
+    // and in the enclosing queries.
+    if let Some(tables) = referenced_tables.as_deref() {
+        walk_expr(top_level_expr, &mut |read: &Expr| -> Result<WalkControl> {
+            let (Expr::Column { table, .. } | Expr::RowId { table, .. }) = read else {
+                return Ok(WalkControl::Continue);
+            };
+            // sqlite3ReferencesSrcList looks only in FROM clauses, so a read
+            // of a pseudo table (NC_UUpsert, NC_UBaseReg) does not move an
+            // aggregate call out of its query.
+            if std::iter::successors(Some(scope), |scope| scope.parent)
+                .any(|scope| scope.pseudo_tables.contains(table))
+            {
+                return Ok(WalkControl::Continue);
+            }
+            let depth = tables
+                .find_outer_query_ref_by_internal_id(*table)
+                .map_or(0, |outer| outer.scope_depth + 1);
+            let mut clause = Some(scope);
+            for queries_out in 0..=depth {
+                let Some(current) = clause else {
+                    break;
+                };
+                if let Some(outer_reads) = current.outer_reads {
+                    let mut outer_reads = outer_reads.borrow_mut();
+                    let depth = depth - queries_out;
+                    outer_reads.column_depth =
+                        Some(outer_reads.column_depth.map_or(depth, |d| d.min(depth)));
+                }
+                clause = current.parent;
+            }
+            Ok(WalkControl::Continue)
+        })?;
+    }
     read_literal_operands(top_level_expr, referenced_tables.as_deref(), resolver)?;
     check_custom_types(top_level_expr, referenced_tables.as_deref(), resolver)
+}
+
+/// Refuses what an expression of `kind` cannot have, as SQLite's
+/// resolveExprStep does with notValidImpl. A database name before a column of
+/// a CHECK constraint or of a partial index WHERE clause is dropped, as
+/// SQLite's lookupName ignores it.
+fn check_schema_expr_node(
+    expr: &mut Expr,
+    kind: SelfReference,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
+    if let Expr::DoublyQualified(_, table, column) = expr {
+        if matches!(
+            kind,
+            SelfReference::Check | SelfReference::PartialIndexWhere
+        ) {
+            *expr = Expr::Qualified(table.clone(), column.clone());
+            return Ok(());
+        }
+    }
+    not_valid_in_schema(expr, kind, &|name, argc| match resolver
+        .catalog
+        .resolve_function(name, argc)?
+    {
+        Some(func) => Ok(Some(func)),
+        None => crate::bail_parse_error!("no such function: {name}"),
+    })
+}
+
+/// Refuses `expr`, one node of a schema expression of `kind`, as SQLite's
+/// notValidImpl does. `resolve_function` finds a called function; a function
+/// that it does not find is not refused here.
+pub(crate) fn not_valid_in_schema(
+    expr: &Expr,
+    kind: SelfReference,
+    resolve_function: &dyn Fn(&str, usize) -> Result<Option<Func>>,
+) -> Result<()> {
+    let place = match kind {
+        SelfReference::Check => "CHECK constraints",
+        SelfReference::PartialIndexWhere => "partial index WHERE clauses",
+        SelfReference::IndexExpression => "index expressions",
+        SelfReference::GeneratedColumn => "generated columns",
+        SelfReference::RowSecurityPolicy => return Ok(()),
+    };
+    // SQLite allows functions such as random() in a CHECK constraint only.
+    let deterministic_only = kind != SelfReference::Check;
+    let (name, args) = match expr {
+        Expr::Subquery(_) | Expr::Exists(_) | Expr::InSelect { .. } | Expr::InTable { .. } => {
+            crate::bail_parse_error!("subqueries prohibited in {place}")
+        }
+        Expr::Variable(_) => crate::bail_parse_error!("parameters prohibited in {place}"),
+        Expr::Literal(
+            ast::Literal::CurrentDate | ast::Literal::CurrentTime | ast::Literal::CurrentTimestamp,
+        ) if deterministic_only => {
+            crate::bail_parse_error!("non-deterministic functions prohibited in {place}")
+        }
+        Expr::FunctionCall { name, args, .. } => (name, args.as_slice()),
+        Expr::FunctionCallStar { name, .. } => (name, &[][..]),
+        _ => return Ok(()),
+    };
+    let Some(func) = resolve_function(name.as_str(), args.len())? else {
+        return Ok(());
+    };
+    // An aggregate or a window function is refused as a misuse when it is bound.
+    if deterministic_only
+        && !matches!(func, Func::Agg(_) | Func::Window(_))
+        && !crate::schema::is_deterministic_schema_function_call(&func, args)
+    {
+        crate::bail_parse_error!("non-deterministic functions prohibited in {place}");
+    }
+    Ok(())
+}
+
+/// Whether `expr` is a call of a window function: a call with an OVER clause,
+/// or a call of a function that only runs over a window, such as
+/// row_number().
+fn is_window_function_call(expr: &Expr, resolver: &Resolver<'_>) -> bool {
+    match expr {
+        Expr::FunctionCall {
+            name,
+            args,
+            filter_over,
+            ..
+        } => {
+            filter_over.over_clause.is_some()
+                || matches!(
+                    resolver.resolve_function(name.as_str(), args.len()),
+                    Ok(Some(Func::Window(_)))
+                )
+        }
+        Expr::FunctionCallStar { name, filter_over } => {
+            filter_over.over_clause.is_some()
+                || matches!(
+                    resolver.resolve_function(name.as_str(), 0),
+                    Ok(Some(Func::Window(_)))
+                )
+        }
+        _ => false,
+    }
+}
+
+/// The expressions in a window function call: its arguments, FILTER and ORDER
+/// BY, and the PARTITION BY, ORDER BY and frame bounds of its window.
+fn window_call_components(expr: &mut Expr) -> Vec<&mut Expr> {
+    let (args, filter_over, order_by, within_group) = match expr {
+        Expr::FunctionCall {
+            args,
+            filter_over,
+            order_by,
+            within_group,
+            ..
+        } => (
+            args.as_mut_slice(),
+            filter_over,
+            order_by.as_mut_slice(),
+            within_group.as_mut_slice(),
+        ),
+        Expr::FunctionCallStar { filter_over, .. } => {
+            (&mut [][..], filter_over, &mut [][..], &mut [][..])
+        }
+        _ => unreachable!("a window function call is a function call"),
+    };
+    let mut components: Vec<&mut Expr> = args.iter_mut().map(|arg| &mut **arg).collect();
+    components.extend(filter_over.filter_clause.iter_mut().map(|e| &mut **e));
+    components.extend(
+        order_by
+            .iter_mut()
+            .chain(within_group)
+            .map(|c| &mut *c.expr),
+    );
+    if let Some(ast::Over::Window(window)) = filter_over.over_clause.as_deref_mut() {
+        components.extend(window.partition_by.iter_mut().map(|e| &mut **e));
+        components.extend(window.order_by.iter_mut().map(|c| &mut *c.expr));
+        if let Some(frame) = &mut window.frame_clause {
+            for bound in std::iter::once(&mut frame.start).chain(frame.end.as_mut()) {
+                if let ast::FrameBound::Preceding(e) | ast::FrameBound::Following(e) = bound {
+                    components.push(&mut **e);
+                }
+            }
+        }
+    }
+    components
+}
+
+/// Whether `expr` calls a window function, as SQLite's EP_Win.
+fn calls_window_function(expr: &Expr) -> bool {
+    let mut found = false;
+    let _ = walk_expr(expr, &mut |e: &Expr| -> Result<WalkControl> {
+        if let Expr::FunctionCall { filter_over, .. } | Expr::FunctionCallStar { filter_over, .. } =
+            e
+        {
+            found |= filter_over.over_clause.is_some();
+        }
+        Ok(WalkControl::Continue)
+    });
+    found
+}
+
+/// Adds the aggregate call `expr` to the aggregates of the query `owner`
+/// queries out from the query of `scope`, which computes it, as SQLite's
+/// analyzeAggregate adds it to the AggInfo of that query. Each aggregate call
+/// between them that evaluates the call reads the aggregate.
+/// Returns the clause of that query.
+fn add_aggregate_of_query<'s>(
+    expr: &Expr,
+    name: &str,
+    scope: &'s BindScope<'s>,
+    owner: usize,
+    resolver: &Resolver<'_>,
+) -> Result<&'s BindScope<'s>> {
+    let mut owner_clause = scope;
+    for _ in 0..owner {
+        owner_clause = owner_clause
+            .parent
+            .expect("the query that computes an aggregate encloses the clause");
+    }
+    let mut evaluated = true;
+    let mut clause = Some(scope);
+    for queries_out in 0..=owner {
+        let Some(current) = clause else {
+            break;
+        };
+        let reads = [current.outer_reads, current.subquery_reads_aggregate];
+        for outer_reads in reads.into_iter().flatten().filter(|_| evaluated) {
+            let mut outer_reads = outer_reads.borrow_mut();
+            let depth = owner - queries_out;
+            if outer_reads
+                .aggregate_owner
+                .as_ref()
+                .is_none_or(|(d, _)| depth < *d)
+            {
+                outer_reads.aggregate_owner = Some((depth, name.to_string()));
+            }
+        }
+        evaluated &= !current.never_evaluated
+            || resolver
+                .catalog
+                .dialect
+                .exists_checks_aggregates_of_its_result_columns();
+        clause = current.parent;
+    }
+    // SQLite reports an aggregate in WHERE or ON when it generates code that
+    // finds no aggregate to read (expr.c, TK_AGG_FUNCTION). It generates no
+    // code for a clause that is never evaluated.
+    let aggregates = match (owner_clause.clause, owner_clause.aggregates) {
+        (SubqueryOrigin::SelectGroupBy, _) => {
+            crate::bail_parse_error!("aggregate functions are not allowed in the GROUP BY clause")
+        }
+        (SubqueryOrigin::SelectWhere, _) | (_, None) if !evaluated => return Ok(owner_clause),
+        // finish_select_plan reports an aggregate in the ORDER BY of a query
+        // that is not an aggregate query when the term is evaluated.
+        (SubqueryOrigin::SelectOrderBy, None) => return Ok(owner_clause),
+        (SubqueryOrigin::SelectWhere, _) | (_, None) => {
+            crate::bail_parse_error!("misuse of aggregate: {}()", name)
+        }
+        (_, Some(aggregates)) => aggregates,
+    };
+    add_aggregate(&mut aggregates.borrow_mut(), expr, resolver)?;
+    Ok(owner_clause)
+}
+
+/// Binds the SELECT of a subquery expression and replaces the expression with
+/// an [Expr::SubqueryResult] that reads the subquery, as SQLite's
+/// resolveExprStep binds the Select of TK_SELECT, TK_EXISTS and TK_IN. The
+/// subquery goes to `scope.subqueries`. Its result types are known here; its
+/// registers and cursor are given when the query is planned, so until then
+/// they are 0.
+fn bind_subquery(
+    expr: &mut Expr,
+    referenced_tables: Option<&mut TableReferences>,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+    program: &mut ProgramBuilder,
+    connection: &Arc<crate::Connection>,
+) -> Result<()> {
+    let subqueries = scope
+        .subqueries
+        .expect("a clause that binds subqueries has a list for them");
+    let subquery_id = program.table_reference_counter.next();
+    // Like SQLite, a subquery in LIMIT or OFFSET cannot name the tables of the
+    // queries around it.
+    let outer_query_refs = match referenced_tables.as_deref() {
+        Some(tables) if scope.clause != SubqueryOrigin::SelectLimitOffset => {
+            scope.flatten(tables)?
+        }
+        _ => crate::alloc::vec![],
+    };
+    let (select, lhs, not_in, is_exists) = match std::mem::take(expr) {
+        Expr::Exists(select) => (select, None, false, true),
+        Expr::Subquery(select) => (select, None, false, false),
+        Expr::InSelect { lhs, not, rhs } => (rhs, Some(lhs), not, false),
+        _ => unreachable!("only subquery expressions are bound here"),
+    };
+    let same_query = match (scope.first_scalar_subqueries, lhs.is_none() && !is_exists) {
+        (Some(first), true) => {
+            let found = first
+                .borrow()
+                .iter()
+                .find(|(clause, first, _)| *clause == scope.clause && *first == *select)
+                .map(|(_, _, id)| *id);
+            if found.is_none() {
+                first
+                    .borrow_mut()
+                    .push((scope.clause, (*select).clone(), subquery_id));
+            }
+            found
+        }
+        _ => None,
+    };
+    let reads = std::cell::RefCell::new(SubqueryOuterReads::default());
+    // Like SQLite's multiSelect, only a UNION ALL codes its arms as EXISTS
+    // queries. The other compound operators need the values of the columns.
+    let query_destination = if is_exists
+        && select
+            .body
+            .compounds
+            .iter()
+            .all(|compound| compound.operator == ast::CompoundOperator::UnionAll)
+    {
+        crate::translate::plan::QueryDestination::ExistsSubqueryResult { result_reg: 0 }
+    } else {
+        crate::translate::plan::QueryDestination::Unset
+    };
+    let plan = crate::translate::select::prepare_select_plan(
+        *select,
+        resolver,
+        program,
+        &outer_query_refs,
+        Some(&BindScope {
+            subquery_reads_aggregate: Some(&reads),
+            ..*scope
+        }),
+        query_destination,
+        connection,
+    )?;
+    let column_count = plan.select_result_columns().len();
+    let query_type = if is_exists {
+        SubqueryType::Exists { result_reg: 0 }
+    } else if lhs.is_some() {
+        resolver.in_subquery_column_types.insert(
+            subquery_id,
+            (0..column_count)
+                .map(|i| super::expr_type::query_column_type(&plan, i, resolver))
+                .collect(),
+        );
+        SubqueryType::In {
+            cursor_id: 0,
+            affinity_str: Arc::default(),
+        }
+    } else {
+        // Like SQLite, a compound takes the affinity of its last SELECT.
+        let columns: Vec<_> = plan
+            .select_result_columns()
+            .iter()
+            .enumerate()
+            .map(
+                |(i, result_col)| crate::translate::emitter::RowValueSubqueryColumn {
+                    affinity: get_expr_affinity(
+                        &result_col.expr,
+                        &ExprContext::new(Some(plan.select_table_references()), resolver),
+                    ),
+                    expr_type: super::expr_type::query_column_type(&plan, i, resolver),
+                },
+            )
+            .collect();
+        if let ([column], Some(tables)) = (columns.as_slice(), referenced_tables) {
+            tables.add_scalar_subquery_affinity(subquery_id, column.affinity);
+        }
+        resolver.row_value_subqueries.insert(
+            subquery_id,
+            crate::translate::emitter::RowValueSubquery { columns },
+        );
+        SubqueryType::RowValue {
+            result_reg_start: 0,
+            num_regs: column_count,
+            column: 0,
+            row_count_reg: None,
+        }
+    };
+    *expr = Expr::SubqueryResult {
+        subquery_id,
+        lhs,
+        not_in,
+        query_type: query_type.clone(),
+    };
+    subqueries.borrow_mut().push(NonFromClauseSubquery {
+        internal_id: subquery_id,
+        same_query,
+        query_type,
+        state: crate::translate::plan::SubqueryState::Unevaluated {
+            plan: Some(Box::new(plan)),
+        },
+        correlated: false,
+        origin: scope.clause,
+        eval_phase: scope.clause.phase_floor(),
+        reads_aggregate: reads.into_inner().aggregate_owner,
+        preferred_eval_after_table: None,
+        never_evaluated: scope.never_evaluated,
+    });
+    Ok(())
+}
+
+/// Gives each subquery in `value`, a copy of the value of an alias of
+/// `alias_scope`, a copy of its own, as SQLite's resolveAlias copies the
+/// Select of a subquery with sqlite3ExprDup. The copy gets a new id and goes
+/// to `scope.subqueries`. Its tables keep their ids, as sqlite3SrcListDup keeps
+/// iCursor: the copies are evaluated one after another and can share cursors.
+/// `depth` is the number of queries between the query of `alias_scope` and the
+/// query of `scope`; the tables that the copy reads from outside it move that
+/// many queries out, as incrAggFunctionDepth moves an aggregate.
+fn copy_subqueries_of_alias_value(
+    value: &mut Expr,
+    alias_scope: &BindScope<'_>,
+    scope: &BindScope<'_>,
+    depth: usize,
+    mut referenced_tables: Option<&mut TableReferences>,
+    resolver: &Resolver<'_>,
+    planning: &mut Option<(&mut ProgramBuilder, &Arc<crate::Connection>)>,
+) -> Result<()> {
+    walk_expr_mut(value, &mut |expr: &mut Expr| -> Result<WalkControl> {
+        let Expr::SubqueryResult { subquery_id, .. } = expr else {
+            return Ok(WalkControl::Continue);
+        };
+        let (program, _) = planning
+            .as_mut()
+            .expect("a clause that names an alias with a subquery binds subqueries");
+        let mut copy = alias_scope
+            .subqueries
+            .expect("the query of an alias with a subquery has a subquery list")
+            .borrow()
+            .iter()
+            .find(|subquery| subquery.internal_id == *subquery_id)
+            .expect("an alias's subquery is in the list of the alias's query")
+            .clone();
+        let copy_id = program.table_reference_counter.next();
+        if let Some(columns) = resolver
+            .row_value_subqueries
+            .get(*subquery_id)
+            .map(|subquery| subquery.columns.clone())
+        {
+            if let ([column], Some(tables)) = (columns.as_slice(), referenced_tables.as_deref_mut())
+            {
+                tables.add_scalar_subquery_affinity(copy_id, column.affinity);
+            }
+            resolver.row_value_subqueries.insert(
+                copy_id,
+                crate::translate::emitter::RowValueSubquery { columns },
+            );
+        }
+        if let Some(types) = resolver.in_subquery_column_types.get(*subquery_id) {
+            let types = types.to_vec();
+            resolver.in_subquery_column_types.insert(copy_id, types);
+        }
+        copy.internal_id = copy_id;
+        copy.same_query = None;
+        copy.origin = scope.clause;
+        copy.never_evaluated = scope.never_evaluated;
+        copy.eval_phase = scope.clause.phase_floor();
+        // The copy reads the aggregate in the clause that names the alias,
+        // as add_aggregate_of_query does for a subquery written there.
+        if let (0, Some((0, name)), false) = (depth, &copy.reads_aggregate, scope.never_evaluated) {
+            match scope.clause {
+                SubqueryOrigin::SelectGroupBy => crate::bail_parse_error!(
+                    "aggregate functions are not allowed in the GROUP BY clause"
+                ),
+                SubqueryOrigin::SelectWhere => {
+                    crate::bail_parse_error!("misuse of aggregate: {}()", name)
+                }
+                _ => {}
+            }
+        }
+        if depth > 0 {
+            // Like resolveAlias, incrAggFunctionDepth moves only the
+            // aggregates outside the subqueries of the copy. An aggregate in
+            // a subquery stays with the query that is as many queries out
+            // from the copy as it was from the alias, which does not compute
+            // it, so its code finds no aggregate (expr.c, TK_AGG_FUNCTION).
+            // No code is made for a clause that is never evaluated.
+            let evaluated = std::iter::successors(Some(scope), |clause| clause.parent)
+                .take(depth + 1)
+                .all(|clause| !clause.never_evaluated);
+            if let Some((_, name)) = copy.reads_aggregate.as_ref().filter(|_| evaluated) {
+                crate::bail_parse_error!("misuse of aggregate: {}()", name);
+            }
+            let crate::translate::plan::SubqueryState::Unevaluated { plan: Some(plan) } =
+                &mut copy.state
+            else {
+                unreachable!("a bound subquery has a plan");
+            };
+            move_outer_tables_out(plan, depth as isize);
+        }
+        *subquery_id = copy_id;
+        scope
+            .subqueries
+            .expect("a clause that binds subqueries has a list for them")
+            .borrow_mut()
+            .push(copy);
+        Ok(WalkControl::Continue)
+    })?;
+    Ok(())
+}
+
+/// Adds `depth` to the scope depth of each table that `plan` reads from
+/// outside it, in `plan` and in the subqueries of its clauses. A negative
+/// `depth` moves `plan` into an enclosing query. The tables of the queries
+/// that `plan` leaves are removed: an aggregate moves to the nearest query
+/// whose table its arguments read, so `plan` reads none of them.
+fn move_outer_tables_out(plan: &mut crate::translate::plan::Plan, depth: isize) {
+    use crate::translate::plan::Plan;
+    let (outside, left): (Vec<_>, Vec<_>) = match plan {
+        Plan::Select(select) => select.table_references.outer_query_refs(),
+        Plan::CompoundSelect { right_most, .. } => right_most.table_references.outer_query_refs(),
+        _ => unreachable!("a subquery is a SELECT"),
+    }
+    .iter()
+    .partition(|table| table.scope_depth.checked_add_signed(depth).is_some());
+    let outside: Vec<TableInternalId> = outside.iter().map(|table| table.internal_id).collect();
+    let left: Vec<TableInternalId> = left.iter().map(|table| table.internal_id).collect();
+    move_tables_out(plan, &outside, &left, depth);
+}
+
+fn move_tables_out(
+    plan: &mut crate::translate::plan::Plan,
+    outside: &[TableInternalId],
+    left: &[TableInternalId],
+    depth: isize,
+) {
+    use crate::translate::plan::{Plan, SubqueryState};
+    let selects: Vec<&mut crate::translate::plan::SelectPlan> = match plan {
+        Plan::Select(select) => vec![select],
+        Plan::CompoundSelect {
+            left, right_most, ..
+        } => left
+            .iter_mut()
+            .map(|(select, _)| select)
+            .chain(std::iter::once(right_most.as_mut()))
+            .collect(),
+        _ => unreachable!("a subquery is a SELECT"),
+    };
+    for select in selects {
+        let tables = select.table_references.outer_query_refs_mut();
+        tables.retain(|table| {
+            let removed = left.contains(&table.internal_id);
+            crate::turso_assert!(
+                !removed || !table.is_used(),
+                "a moved aggregate reads no table of the queries that it leaves"
+            );
+            !removed
+        });
+        for table in tables.iter_mut() {
+            if outside.contains(&table.internal_id) {
+                table.scope_depth = table
+                    .scope_depth
+                    .checked_add_signed(depth)
+                    .expect("a table outside the moved plan stays outside it");
+            }
+        }
+        for subquery in select.non_from_clause_subqueries.iter_mut() {
+            if let SubqueryState::Unevaluated { plan: Some(plan) } = &mut subquery.state {
+                move_tables_out(plan.as_mut(), outside, left, depth);
+            }
+        }
+    }
 }
 
 /// Fails when `expr` uses an operator that no function of its operands' types
@@ -624,7 +1627,7 @@ pub fn bind_and_rewrite_expr_except<'a>(
 /// expression a statement binds, so it also catches what the planner never
 /// compiles, as in `WHERE 0 AND d COLLATE nocase = 'x'`. The operands are
 /// bound only once the binding walk is done, so these are further walks.
-pub(crate) fn check_custom_types(
+fn check_custom_types(
     expr: &ast::Expr,
     tables: Option<&TableReferences>,
     resolver: &Resolver<'_>,
@@ -685,44 +1688,48 @@ pub(crate) fn validate_function_tail(
     }
 }
 
-/// Bind an unqualified name to a column of an outer query, closest scope first.
+/// Bind an unqualified name to a column or an alias of an enclosing query,
+/// nearest query first. In one query the tables come before the aliases, as in
+/// SQLite's lookupName walking the NameContext chain.
 ///
-/// Within one scope the outer query's USING rules apply, as they do in that
+/// Within one query the outer query's USING rules apply, as they do in that
 /// query itself (see [unqualified_column_sources]). In
 /// `SELECT (SELECT a) FROM t1 FULL JOIN t2 USING(a)`, the inner `a` is the
 /// merged value of `t1.a` and `t2.a`, not just `t1.a`.
-fn resolve_unqualified_outer_column(
-    table_references: &TableReferences,
+///
+/// For an alias, it also gives the clause where the alias was found and the
+/// number of queries between that clause's query and the query of `scope`.
+#[allow(clippy::type_complexity)]
+fn resolve_unqualified_outer_name<'s>(
+    table_references: &mut TableReferences,
+    scope: &'s BindScope<'s>,
     column_name: &str,
-) -> Result<Option<ResolvedColumn>> {
-    // Definition-only entries let a FROM clause find a CTE by name; the CTE's
-    // columns are visible only after a FROM clause adds the table.
-    let outer_refs: Vec<&OuterQueryReference> = table_references
-        .outer_query_refs()
-        .iter()
-        .filter(|outer_ref| !outer_ref.cte_definition_only)
-        .collect();
-    let mut scope_depths: Vec<usize> = outer_refs.iter().map(|r| r.scope_depth).collect();
-    scope_depths.sort_unstable();
-    scope_depths.dedup();
+) -> Result<Option<(ResolvedColumn, Option<(&'s BindScope<'s>, usize)>)>> {
+    let outer_refs = table_references.outer_query_refs();
     let is_rowid_name = crate::translate::planner::ROWID_STRS
         .iter()
         .any(|name| name.eq_ignore_ascii_case(column_name));
-    for scope_depth in scope_depths {
-        let scope: Vec<&OuterQueryReference> = outer_refs
+    let deepest_table = outer_refs.iter().map(|r| r.scope_depth).max();
+    let queries_named = scope.queries_named();
+    let mut enclosing_clause = scope.parent;
+    let mut scope_depth = 0;
+    while scope_depth < queries_named
+        && (enclosing_clause.is_some()
+            || deepest_table.is_some_and(|deepest| scope_depth <= deepest))
+    {
+        let tables: Vec<&OuterQueryReference> = outer_refs
             .iter()
-            .copied()
             .filter(|outer_ref| outer_ref.scope_depth == scope_depth)
             .collect();
         let has_declared_column = is_rowid_name
-            && scope.iter().any(|outer_ref| {
+            && tables.iter().any(|outer_ref| {
                 !matches!(
                     lookup_unqualified_column(&outer_ref.table, column_name, false),
                     ColumnLookup::Missing
                 )
             });
         let found = unqualified_column_sources(
-            &scope,
+            &tables,
             column_name,
             |outer_ref| outer_ref.join_info.as_ref(),
             |outer_ref| {
@@ -732,17 +1739,89 @@ fn resolve_unqualified_outer_column(
         if found.ambiguous {
             crate::bail_parse_error!("ambiguous column name: {}", column_name);
         }
-        if found.sources.is_empty() {
-            continue;
+        if !found.sources.is_empty() {
+            let column = merge_columns(found.sources.into_iter().map(
+                |(table_index, column_index)| {
+                    let outer_ref = tables[table_index];
+                    (outer_ref.internal_id, &outer_ref.table, column_index)
+                },
+            ));
+            return Ok(Some((column, None)));
         }
-        return Ok(Some(merge_columns(found.sources.into_iter().map(
-            |(scope_index, column_index)| {
-                let outer_ref = scope[scope_index];
-                (outer_ref.internal_id, &outer_ref.table, column_index)
-            },
-        ))));
+        if let Some(clause) = enclosing_clause {
+            if let Some(result_column) = find_result_column_by_alias(clause.aliases, column_name) {
+                let value =
+                    outer_result_column_value(table_references, result_column, column_name)?;
+                return Ok(Some((value, Some((clause, scope_depth + 1)))));
+            }
+        }
+        enclosing_clause = enclosing_clause.and_then(|clause| clause.parent);
+        scope_depth += 1;
     }
     Ok(None)
+}
+
+/// A copy of an enclosing query's result column, to compute inside a subquery.
+///
+/// Fails when the copy cannot be computed in the subquery: it calls a window
+/// function, or it reads a table that the subquery cannot read. The binding walk
+/// then gives each aggregate call of the copy to the enclosing query, as
+/// SQLite's resolveAlias does with incrAggFunctionDepth.
+fn outer_result_column_value(
+    table_references: &mut TableReferences,
+    result_column: &ResultSetColumn,
+    column_name: &str,
+) -> Result<ResolvedColumn> {
+    // Like SQLite's lookupName, a subquery cannot read a window function of
+    // an enclosing query: they are computed in that query's own loop.
+    if calls_window_function(&result_column.expr) {
+        crate::bail_parse_error!("misuse of aliased window function {}", column_name);
+    }
+    let mut source_columns = smallvec::SmallVec::new();
+    let mut rowids = Vec::new();
+    let mut can_compute = true;
+    walk_expr(&result_column.expr, &mut |read: &Expr| {
+        match read {
+            Expr::Column { table, column, .. } => {
+                can_compute &= table_references
+                    .find_outer_query_ref_by_internal_id(*table)
+                    .is_some();
+                source_columns.push((*table, *column));
+            }
+            Expr::RowId { table, .. } => {
+                can_compute &= table_references
+                    .find_outer_query_ref_by_internal_id(*table)
+                    .is_some();
+                rowids.push(*table);
+            }
+            _ => {}
+        }
+        Ok(WalkControl::Continue)
+    })?;
+    if !can_compute {
+        crate::bail_parse_error!("no such column: {}", column_name);
+    }
+    // An alias of an enclosing query can stand for that query's rowid.
+    for table in rowids {
+        table_references.mark_rowid_referenced(table);
+    }
+    Ok(ResolvedColumn {
+        expr: result_column.expr.clone(),
+        source_columns,
+    })
+}
+
+/// The first result column whose alias is `name`.
+fn find_result_column_by_alias<'a>(
+    result_columns: &'a [ResultSetColumn],
+    name: &str,
+) -> Option<&'a ResultSetColumn> {
+    result_columns.iter().find(|result_column| {
+        result_column
+            .alias
+            .as_ref()
+            .is_some_and(|alias| alias.eq_ignore_ascii_case(name))
+    })
 }
 
 /// Find one column by its unqualified name.
@@ -805,8 +1884,9 @@ fn resolve_qualified_name(
     namespace: Option<NamespaceRef>,
     table_name: &str,
     column_name: &str,
-    excluded: &[TableInternalId],
+    scope: &BindScope<'_>,
 ) -> Result<QualifiedNameMatch> {
+    let excluded = scope.hidden_tables;
     let use_nearest_table_only = resolver
         .catalog
         .dialect
@@ -862,11 +1942,11 @@ fn resolve_qualified_name(
 
     let mut nearest_scope = None;
     let mut ambiguous = false;
+    let queries_named = scope.queries_named();
     for outer_ref in table_references.outer_query_refs() {
-        if outer_ref.cte_definition_only {
-            continue;
-        }
-        if nearest_scope.is_some_and(|scope| outer_ref.scope_depth > scope) {
+        if outer_ref.scope_depth >= queries_named
+            || nearest_scope.is_some_and(|scope| outer_ref.scope_depth > scope)
+        {
             continue;
         }
         let candidate = match_qualified_name_in_table(

@@ -42,7 +42,7 @@ mod affinity;
 mod arrays;
 mod binary;
 mod binding;
-pub(crate) use binding::validate_function_tail;
+pub(crate) use binding::{bind_self_reference, not_valid_in_schema, SelfReference};
 mod columns;
 mod condition;
 mod custom_type_operators;
@@ -97,8 +97,7 @@ pub(crate) use arrays::{
     emit_custom_type_encode_columns, ArrayInput,
 };
 pub(crate) use binary::{row_value_component_expr, row_value_len};
-pub(crate) use binding::check_custom_types;
-pub use binding::{bind_and_rewrite_expr, bind_and_rewrite_expr_except, BindingBehavior};
+pub use binding::{bind_and_rewrite_expr, bind_names_and_subqueries, BindScope};
 pub(super) use binding::{find_unqualified_column, lookup_unqualified_column};
 pub(crate) use columns::emit_encoded_default;
 pub use columns::{emit_stored_column, emit_table_column};

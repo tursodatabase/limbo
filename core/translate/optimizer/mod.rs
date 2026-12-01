@@ -16,6 +16,7 @@ use crate::schema::ident::Ident;
 use crate::schema::GeneratedType;
 use crate::translate::plan::{BitSet, ColumnMask, MultiIndexBranchAccess};
 use crate::translate::planner::{table_mask_from_expr, TableMask};
+use crate::translate::select::{bare_name, skip_collate};
 use crate::translate::stmt_journal::{any_effective_replace, update_checks_fks};
 use crate::{
     function::{AggFunc, Deterministic, Func},
@@ -27,9 +28,9 @@ use crate::{
     },
     translate::{
         expr::{
-            expr_references_any_subquery, expr_references_outer_query, expr_references_subquery_id,
-            expr_type::TypeEnv, expression_can_fail_on_input, runs_custom_type_function, walk_expr,
-            WalkControl,
+            bind_and_rewrite_expr, expr_references_any_subquery, expr_references_outer_query,
+            expr_references_subquery_id, expr_type::TypeEnv, expression_can_fail_on_input,
+            runs_custom_type_function, walk_expr, BindScope, WalkControl,
         },
         insert::ROWID_COLUMN,
         optimizer::{
@@ -52,7 +53,7 @@ use crate::{
     },
     types::SeekOp,
     util::{
-        count_fts_column_args, exprs_are_equivalent, simple_bind_expr, try_capture_parameters,
+        count_fts_column_args, exprs_are_equivalent, normalize_ident, try_capture_parameters,
         try_capture_parameters_column_agnostic,
     },
     vdbe::{
@@ -63,8 +64,8 @@ use crate::{
 };
 use crate::{turso_assert, turso_assert_eq, turso_debug_assert, turso_soft_unreachable};
 use constraints::{
-    add_implied_column_equalities, can_use_partial_index, constraints_from_where_clause,
-    partial_index, partial_index_predicate_terms, table_constraints_from_where_clause, Constraint,
+    add_implied_column_equalities, constraints_from_where_clause, partial_index,
+    partial_index_predicate_terms, table_constraints_from_where_clause, Constraint,
 };
 use cost::{estimate_scan_cost, estimate_sort_cpu_cost, Cost};
 use join::{
@@ -275,6 +276,7 @@ pub(crate) fn plan_index_method_predicate<'a>(
                     &None,
                     pattern_idx,
                     true,
+                    resolver,
                 ) else {
                     continue;
                 };
@@ -307,6 +309,7 @@ fn try_match_index_method_pattern(
     offset: &Option<Box<Expr>>,
     pattern_idx: usize,
     soft_bind_errors: bool,
+    resolver: &Resolver,
 ) -> Option<IndexMethodPatternMatch> {
     let mut pattern = pattern.clone();
     if pattern.with.is_some() || !pattern.body.compounds.is_empty() {
@@ -339,35 +342,42 @@ fn try_match_index_method_pattern(
         panic!("unexpected from clause");
     };
 
-    // Bind expressions to this table
+    // Bind the pattern to this table, as the query is bound. An alias of a
+    // result column names its bound expression in ORDER BY and WHERE.
+    // A bind error means "the pattern does not match": the index method
+    // wrote the pattern for its own index, so a name that does not bind
+    // against this table cannot be part of the query, and the query
+    // then uses a plan with no index method.
+    let mut tables = TableReferences::new(vec![table.clone()], vec![]);
+    let mut aliases = Vec::new();
     for column in columns.iter_mut() {
-        if let ast::ResultColumn::Expr(e, _) = column {
-            if soft_bind_errors {
-                if simple_bind_expr(table, &[], e).is_err() {
-                    return None;
-                }
-            } else {
-                simple_bind_expr(table, &[], e).ok()?;
+        if let ast::ResultColumn::Expr(e, alias) = column {
+            bind_and_rewrite_expr(e, Some(&mut tables), &BindScope::default(), resolver).ok()?;
+            if let Some(ast::As::As(alias)) = alias {
+                aliases.push(ResultSetColumn {
+                    expr: (**e).clone(),
+                    alias: Some(normalize_ident(alias.as_str())),
+                    implicit_column_name: None,
+                    contains_aggregates: false,
+                    values_condition_type: None,
+                });
             }
         }
     }
+    let scope = BindScope {
+        aliases: &aliases,
+        ..BindScope::default()
+    };
     for column in pattern.order_by.iter_mut() {
-        if soft_bind_errors {
-            if simple_bind_expr(table, columns, &mut column.expr).is_err() {
-                return None;
-            }
-        } else {
-            simple_bind_expr(table, columns, &mut column.expr).ok()?;
-        }
+        // As in bind_sort_term, an alias comes first only for a bare name.
+        let scope = BindScope {
+            aliases_before_columns: bare_name(skip_collate(&column.expr)).is_some(),
+            ..scope
+        };
+        bind_and_rewrite_expr(&mut column.expr, Some(&mut tables), &scope, resolver).ok()?;
     }
     if let Some(pattern_where) = pattern_where_clause {
-        if soft_bind_errors {
-            if simple_bind_expr(table, columns, pattern_where).is_err() {
-                return None;
-            }
-        } else {
-            simple_bind_expr(table, columns, pattern_where).ok()?;
-        }
+        bind_and_rewrite_expr(pattern_where, Some(&mut tables), &scope, resolver).ok()?;
     }
 
     if name.name.as_str() != table.table.legacy_name() {
@@ -532,6 +542,7 @@ fn collect_index_method_candidates(
     offset: &Option<Box<Expr>>,
     base_table_rows: &[RowCountEstimate],
     params: &cost_params::CostModelParams,
+    resolver: &Resolver,
 ) -> Result<Vec<IndexMethodCandidate>> {
     let mut candidates = Vec::new();
 
@@ -566,6 +577,7 @@ fn collect_index_method_candidates(
                     offset,
                     pattern_idx,
                     true, // continue on binding failures
+                    resolver,
                 ) else {
                     continue;
                 };
@@ -673,6 +685,7 @@ fn subquery_resources(plan: &Plan) -> SubqueryResources {
                     result_reg_start,
                     num_regs,
                     row_count_reg,
+                    ..
                 } => {
                     resources
                         .register_ranges
@@ -1527,7 +1540,6 @@ fn mark_distinct_ordered(
         &exprs,
         &plan.table_references,
         resolver,
-        resolver.schema(),
     )?;
     distinctness.set_ordered(ordered);
     Ok(())
@@ -2223,6 +2235,7 @@ fn optimize_table_access_with_custom_modules(
     limit: &mut Option<Box<Expr>>,
     offset: &mut Option<Box<Expr>>,
     rows_pass_through: bool,
+    resolver: &Resolver,
 ) -> Result<bool> {
     let tables = table_references.joined_tables();
     if tables.is_empty() {
@@ -2258,6 +2271,7 @@ fn optimize_table_access_with_custom_modules(
                 offset,
                 pattern_idx,
                 false, // panic on binding failures
+                resolver,
             ) else {
                 continue;
             };
@@ -2358,12 +2372,14 @@ fn register_index_expression_usages_for_plan(
     order_by: &[(Box<ast::Expr>, SortOrder, Option<crate::ast::NullsOrder>)],
     group_by: Option<&GroupBy>,
     where_clause: &mut [WhereTerm],
+    available_indexes: &AvailableIndexes,
+    resolver: &Resolver,
 ) -> Result<()> {
     table_references.reset_expression_index_usages();
 
     let mut register = |expr: &ast::Expr| {
         walk_expr(expr, &mut |part| {
-            table_references.register_expression_index_usage(part);
+            table_references.register_expression_index_usage(part, available_indexes, resolver);
             Ok(WalkControl::Continue)
         })
     };
@@ -2665,6 +2681,7 @@ fn enforce_indexed_by_hints(
     where_clause: &[WhereTerm],
     simple_aggregate: Option<&SimpleAggregate>,
     constraints_per_table: &mut [TableConstraints],
+    resolver: &Resolver,
 ) -> Result<()> {
     for (i, table_ref) in table_references.joined_tables().iter().enumerate() {
         let Some(ref indexed) = table_ref.indexed else {
@@ -2695,7 +2712,13 @@ fn enforce_indexed_by_hints(
                 // SQLite treats that forced index as unusable, even if its predicate matches WHERE.
                 let forced_partial_index_unusable = forced_index.where_clause.is_some()
                     && (table_references.is_left_of_right_or_full_join(table_ref.internal_id)
-                        || !can_use_partial_index(forced_index.as_ref(), table_ref, where_clause));
+                        || partial_index_predicate_terms(
+                            forced_index.as_ref(),
+                            table_ref,
+                            where_clause,
+                            resolver,
+                        )
+                        .is_none());
                 if forced_partial_index_unusable
                     && matches!(simple_aggregate, Some(SimpleAggregate::Count))
                 {
@@ -2920,6 +2943,8 @@ fn find_table_access_plan(
             order_by.as_slice(),
             group_by.as_ref(),
             where_clause,
+            available_indexes,
+            resolver,
         )?;
     }
 
@@ -2943,6 +2968,7 @@ fn find_table_access_plan(
             limit,
             offset,
             rows_pass_through,
+            resolver,
         )?;
         if optimized {
             return Ok(None);
@@ -2970,6 +2996,7 @@ fn find_table_access_plan(
             offset,
             &base_table_rows,
             params,
+            resolver,
         )?
     } else {
         Vec::new()
@@ -3003,6 +3030,7 @@ fn find_table_access_plan(
         where_clause,
         simple_aggregate,
         &mut constraints_per_table,
+        resolver,
     )?;
 
     let planning_context = JoinPlanningContext {
@@ -3060,7 +3088,7 @@ fn find_table_access_plan(
             table_references.joined_tables(),
             &constraints_per_table,
             order_target,
-            schema,
+            resolver,
         )
     });
     let subquery_calls = count_subquery_calls_for_plan(
@@ -3315,6 +3343,7 @@ fn operation_for_unmatched_right_rows(
                     unmatched_table,
                     where_clause_for_unmatched_rows,
                     false,
+                    resolver,
                 );
             }
             if constraint_refs.is_empty() {
@@ -3623,6 +3652,7 @@ fn apply_table_access_plan(
                             &table_references.joined_tables()[table_idx],
                             where_clause,
                             is_outer_join,
+                            resolver,
                         );
                     }
                     table_references.joined_tables_mut()[table_idx].op =
@@ -3643,6 +3673,7 @@ fn apply_table_access_plan(
                             &table_references.joined_tables()[table_idx],
                             where_clause,
                             is_outer_join,
+                            resolver,
                         );
                     }
                     mark_seek_constraints_consumed(
@@ -3800,6 +3831,7 @@ fn apply_table_access_plan(
                         &table_references.joined_tables()[table_idx],
                         where_clause,
                         is_outer_join,
+                        resolver,
                     );
                 }
                 where_clause[*where_term_idx].consumed = true;
@@ -4157,9 +4189,11 @@ pub(crate) fn mark_partial_index_predicate_terms_consumed(
     table_reference: &JoinedTable,
     where_clause: &mut [WhereTerm],
     is_outer_join: bool,
+    resolver: &Resolver,
 ) {
-    let predicate_terms = partial_index_predicate_terms(index, table_reference, where_clause)
-        .expect("selected partial index predicate must be implied by query");
+    let predicate_terms =
+        partial_index_predicate_terms(index, table_reference, where_clause, resolver)
+            .expect("selected partial index predicate must be implied by query");
     for term_idx in predicate_terms {
         let where_term = &mut where_clause[term_idx];
         if where_term.consumed {
@@ -4353,6 +4387,7 @@ impl Optimizable for ast::Expr {
             }
             Expr::Variable(..) => false,
             Expr::Register { .. } => false, // Register values can be null
+            Expr::AggregateOfEnclosingQuery(_) => false,
             Expr::Default => false,
             Expr::Array { .. } | Expr::Subscript { .. } => {
                 unreachable!("Array and Subscript are desugared into function calls by the parser")
@@ -4452,7 +4487,7 @@ impl Optimizable for ast::Expr {
             Expr::Subquery(_) => false,
             Expr::Unary(_, expr) => expr.is_constant(resolver),
             Expr::Variable(_) => true,
-            Expr::Register { .. } => false,
+            Expr::Register { .. } | Expr::AggregateOfEnclosingQuery(_) => false,
             Expr::Default => true,
             Expr::Array { .. } | Expr::Subscript { .. } => {
                 unreachable!("Array and Subscript are desugared into function calls by the parser")
