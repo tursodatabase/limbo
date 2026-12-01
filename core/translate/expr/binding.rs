@@ -11,7 +11,7 @@ use crate::translate::plan::{
     ColumnLookup, ColumnUsedMask, NonFromClauseSubquery, OuterQueryReference, ResolvedColumn,
     SubqueryOrigin,
 };
-use crate::translate::planner::resolve_window_and_aggregate_functions;
+use crate::translate::planner::{add_aggregate, link_window_function};
 use crate::translate::select::aggregate_call_name;
 
 /// What the names of one clause of a SELECT can name besides the tables of the
@@ -61,6 +61,17 @@ pub struct BindScope<'a> {
     /// The aggregates of the query that the clause belongs to, as SQLite's
     /// AggInfo. Binding an aggregate call that the query computes adds it here.
     pub(crate) aggregates: Option<&'a std::cell::RefCell<Vec<crate::translate::plan::Aggregate>>>,
+    /// The windows and named windows of the query that the clause belongs
+    /// to, when the clause can call a window function, as SQLite's
+    /// NC_AllowWin. Binding a window function call links it to its window
+    /// here, as sqlite3WindowLink.
+    #[allow(clippy::type_complexity)]
+    pub(crate) windows: Option<
+        &'a std::cell::RefCell<(
+            Vec<crate::translate::plan::Window>,
+            Vec<crate::translate::plan::NamedWindowDef>,
+        )>,
+    >,
     /// What the arguments of the aggregate call being bound read, when the
     /// clause is inside these arguments.
     pub(crate) outer_reads: Option<&'a std::cell::RefCell<SubqueryOuterReads>>,
@@ -379,7 +390,14 @@ fn bind_names(
                     // Like SQLite, this query's own aliases come after its columns, unless
                     // the clause names aliases first, and before the enclosing queries.
                     if let Some(result_column) = alias {
-                        // Like SQLite's lookupName.
+                        // Like SQLite's lookupName. It reports both errors,
+                        // and the last one wins.
+                        if scope.windows.is_none() && calls_window_function(&result_column.expr) {
+                            crate::bail_parse_error!(
+                                "misuse of aliased window function {}",
+                                normalized_id
+                            );
+                        }
                         if !scope.allows_aggregates && result_column.contains_aggregates {
                             crate::bail_parse_error!(
                                 "misuse of aliased aggregate {}",
@@ -807,6 +825,38 @@ fn bind_names(
                 }
                 _ => {}
             }
+            if is_window_function_call(expr, resolver) {
+                // Like SQLite's resolveExprStep for TK_FUNCTION with a pWin,
+                // the arguments, FILTER and window of the call cannot call a
+                // window function. Then the call is linked to its window.
+                // SQLite computes every window of a query, also one in a
+                // clause that it never evaluates (sqlite3WindowRewrite codes
+                // the windows of p->pWin), so its arguments are evaluated.
+                let components_scope = BindScope {
+                    windows: None,
+                    never_evaluated: false,
+                    ..*scope
+                };
+                for component in window_call_components(expr) {
+                    bind_names(
+                        component,
+                        referenced_tables.as_deref_mut(),
+                        &components_scope,
+                        resolver,
+                        leave_names_unbound,
+                        planning
+                            .as_mut()
+                            .map(|(program, connection)| (&mut **program, *connection)),
+                    )?;
+                }
+                let mut linked = scope.windows.map(|windows| windows.borrow_mut());
+                let (windows, named_windows) = match linked.as_deref_mut() {
+                    Some((windows, named_windows)) => (Some(windows), named_windows.as_mut_slice()),
+                    None => (None, &mut [][..]),
+                };
+                link_window_function(windows, named_windows, resolver, expr)?;
+                return Ok(WalkControl::SkipChildren);
+            }
             // Like SQLite's resolveExprStep for TK_FUNCTION, the query that
             // computes an aggregate call is decided here: the nearest query
             // whose column its arguments read, or its own query.
@@ -817,6 +867,7 @@ fn bind_names(
             // The query that computes the aggregate evaluates its arguments.
             let arguments_scope = BindScope {
                 allows_aggregates: false,
+                windows: None,
                 outer_reads: Some(&reads),
                 never_evaluated: false,
                 ..*scope
@@ -949,6 +1000,95 @@ fn bind_names(
     check_custom_types(top_level_expr, referenced_tables.as_deref(), resolver)
 }
 
+/// Whether `expr` is a call of a window function: a call with an OVER clause,
+/// or a call of a function that only runs over a window, such as
+/// row_number().
+fn is_window_function_call(expr: &Expr, resolver: &Resolver<'_>) -> bool {
+    match expr {
+        Expr::FunctionCall {
+            name,
+            args,
+            filter_over,
+            distinctness: _distinctness,
+            order_by: _order_by,
+            within_group: _within_group,
+        } => {
+            filter_over.over_clause.is_some()
+                || matches!(
+                    resolver.resolve_function(name.as_str(), args.len()),
+                    Ok(Some(Func::Window(_)))
+                )
+        }
+        Expr::FunctionCallStar { name, filter_over } => {
+            filter_over.over_clause.is_some()
+                || matches!(
+                    resolver.resolve_function(name.as_str(), 0),
+                    Ok(Some(Func::Window(_)))
+                )
+        }
+        _ => false,
+    }
+}
+
+/// The expressions in a window function call: its arguments, FILTER and ORDER
+/// BY, and the PARTITION BY, ORDER BY and frame bounds of its window.
+fn window_call_components(expr: &mut Expr) -> Vec<&mut Expr> {
+    let (args, filter_over, order_by, within_group) = match expr {
+        Expr::FunctionCall {
+            args,
+            filter_over,
+            order_by,
+            within_group,
+            name: _name,
+            distinctness: _distinctness,
+        } => (
+            args.as_mut_slice(),
+            filter_over,
+            order_by.as_mut_slice(),
+            within_group.as_mut_slice(),
+        ),
+        Expr::FunctionCallStar {
+            filter_over,
+            name: _name,
+        } => (&mut [][..], filter_over, &mut [][..], &mut [][..]),
+        _ => unreachable!("a window function call is a function call"),
+    };
+    let mut components: Vec<&mut Expr> = args.iter_mut().map(|arg| &mut **arg).collect();
+    components.extend(filter_over.filter_clause.iter_mut().map(|e| &mut **e));
+    components.extend(
+        order_by
+            .iter_mut()
+            .chain(within_group)
+            .map(|c| &mut *c.expr),
+    );
+    if let Some(ast::Over::Window(window)) = filter_over.over_clause.as_deref_mut() {
+        components.extend(window.partition_by.iter_mut().map(|e| &mut **e));
+        components.extend(window.order_by.iter_mut().map(|c| &mut *c.expr));
+        if let Some(frame) = &mut window.frame_clause {
+            for bound in std::iter::once(&mut frame.start).chain(frame.end.as_mut()) {
+                if let ast::FrameBound::Preceding(e) | ast::FrameBound::Following(e) = bound {
+                    components.push(&mut **e);
+                }
+            }
+        }
+    }
+    components
+}
+
+/// Whether `expr` calls a window function, as SQLite's EP_Win.
+fn calls_window_function(expr: &Expr) -> bool {
+    let mut found = false;
+    let _ = walk_expr(expr, &mut |e: &Expr| -> Result<WalkControl> {
+        if let Expr::FunctionCall { filter_over, .. } | Expr::FunctionCallStar { filter_over, .. } =
+            e
+        {
+            found |= filter_over.over_clause.is_some();
+        }
+        Ok(WalkControl::Continue)
+    });
+    found
+}
+
 /// Adds the aggregate call `expr` to the aggregates of the query `owner`
 /// queries out from the query of `scope`, which computes it, as SQLite's
 /// analyzeAggregate adds it to the AggInfo of that query. Each aggregate call
@@ -1008,13 +1148,7 @@ fn add_aggregate_of_query<'s>(
         }
         (_, Some(aggregates)) => aggregates,
     };
-    resolve_window_and_aggregate_functions(
-        expr,
-        resolver,
-        Some(&mut aggregates.borrow_mut()),
-        None,
-        &mut [],
-    )?;
+    add_aggregate(&mut aggregates.borrow_mut(), expr, resolver)?;
     Ok(owner_clause)
 }
 
@@ -1467,9 +1601,8 @@ fn resolve_unqualified_outer_name<'s>(
 
 /// A copy of an enclosing query's result column, to compute inside a subquery.
 ///
-/// Fails with "no such column" when the copy cannot be computed in the
-/// subquery: window functions are computed in the enclosing query's own loop,
-/// and a table the subquery cannot read has no value there. The binding walk
+/// Fails when the copy cannot be computed in the subquery: it calls a window
+/// function, or it reads a table that the subquery cannot read. The binding walk
 /// then gives each aggregate call of the copy to the enclosing query, as
 /// SQLite's resolveAlias does with incrAggFunctionDepth.
 fn outer_result_column_value(
@@ -1477,6 +1610,11 @@ fn outer_result_column_value(
     result_column: &ResultSetColumn,
     column_name: &str,
 ) -> Result<ResolvedColumn> {
+    // Like SQLite's lookupName, a subquery cannot read a window function of
+    // an enclosing query: they are computed in that query's own loop.
+    if calls_window_function(&result_column.expr) {
+        crate::bail_parse_error!("misuse of aliased window function {}", column_name);
+    }
     let mut source_columns = smallvec::SmallVec::new();
     let mut rowids = Vec::new();
     let mut can_compute = true;
@@ -1501,11 +1639,6 @@ fn outer_result_column_value(
                     .find_outer_query_ref_by_internal_id(*table)
                     .is_some();
                 rowids.push(*table);
-            }
-            Expr::FunctionCall { filter_over, .. } | Expr::FunctionCallStar { filter_over, .. }
-                if filter_over.over_clause.is_some() =>
-            {
-                can_compute = false;
             }
             _ => {}
         }

@@ -30,7 +30,6 @@ use crate::translate::plan::{
 use crate::translate::planner::{
     append_vtab_predicates_to_where_clause, bind_join_conditions,
     break_predicate_at_and_boundaries, parse_limit, parse_where,
-    resolve_window_and_aggregate_functions,
 };
 use crate::translate::result_row::emit_select_result;
 use crate::translate::subquery::{
@@ -730,7 +729,6 @@ fn finish_select_plan(
         plan.query_destination,
         QueryDestination::ExistsSubqueryResult { .. }
     ) && !offset_counts_distinct_on_groups;
-    let mut windows: Vec<Window> = Vec::new();
     let mut named_windows: Vec<NamedWindowDef> = Vec::with_capacity(window_clause.len());
     {
         trace_stack!("bind_windows");
@@ -818,6 +816,8 @@ fn finish_select_plan(
             });
         }
     }
+    // The result columns and ORDER BY link their window function calls here.
+    let windows = std::cell::RefCell::new((Vec::<Window>::new(), named_windows));
 
     {
         trace_stack!("bind_result_columns");
@@ -833,19 +833,15 @@ fn finish_select_plan(
                         &BindScope {
                             clause: SubqueryOrigin::SelectList,
                             never_evaluated: columns_never_evaluated,
+                            windows: Some(&windows),
                             ..*scope
                         },
                         resolver,
                         program,
                         connection,
                     )?;
-                    let contains_aggregates = resolve_window_and_aggregate_functions(
-                        &expr,
-                        resolver,
-                        None,
-                        Some(&mut windows),
-                        &mut named_windows,
-                    )?;
+                    let contains_aggregates =
+                        first_aggregate_without_over_clause(&expr, resolver)?.is_some();
                     let (alias, implicit_column_name) = match &maybe_alias {
                         Some(ast::As::As(name)) | Some(ast::As::Elided(name)) => {
                             (Some(name.as_str().to_string()), None)
@@ -1015,6 +1011,7 @@ fn finish_select_plan(
             clause: SubqueryOrigin::SelectOrderBy,
             never_evaluated: columns_never_evaluated,
             aggregates: allows_aggregates.then_some(&aggregates),
+            windows: Some(&windows),
             ..*scope
         };
         for mut o in order_by {
@@ -1049,7 +1046,7 @@ fn finish_select_plan(
 
         debug_assert_bound(
             &plan,
-            &named_windows,
+            &windows.borrow().1,
             having_predicates.as_deref(),
             group_by.as_ref(),
             &key,
@@ -1058,18 +1055,11 @@ fn finish_select_plan(
     }
     plan.non_from_clause_subqueries = subqueries.take();
     plan.aggregates = aggregates.take();
+    let (mut windows, _) = windows.into_inner();
 
     {
         trace_stack!("process_group_by");
         if let Some(group_by) = group_by {
-            // The aggregates of HAVING are in the list since they were bound;
-            // this finds the window functions, which HAVING cannot call.
-            if let Some(predicates) = &having_predicates {
-                for expr in predicates.iter() {
-                    resolve_window_and_aggregate_functions(expr, resolver, None, None, &mut [])?;
-                }
-            }
-
             if !group_by.exprs.is_empty() {
                 let exprs: Vec<ast::Expr> = group_by.exprs.into_iter().map(|expr| *expr).collect();
                 let having = match having_predicates {
@@ -1172,7 +1162,7 @@ fn finish_select_plan(
         trace_stack!("process_order_by");
         let is_aggregate_query = has_group_by
             || aggregates_before_order_by > 0
-            || result_columns_contain_aggregate(&plan.result_columns, resolver)?;
+            || plan.result_columns.iter().any(|c| c.contains_aggregates);
         if !is_aggregate_query {
             for (expr, _, _) in key.iter().take(distinct_on_expr_count) {
                 if first_aggregate_without_over_clause(expr, resolver)?.is_some() {
@@ -1188,44 +1178,25 @@ fn finish_select_plan(
         if !has_from && !is_aggregate_query {
             terms_cut_after_rowid = std::mem::take(&mut key);
         }
-        for (expr, _, _) in key.iter() {
-            // The aggregates of ORDER BY are in the list since they were
-            // bound; this links the window functions.
-            let had_agg = resolve_window_and_aggregate_functions(
-                expr,
-                resolver,
-                None,
-                Some(&mut windows),
-                &mut named_windows,
-            )?;
-
-            // SQLite rejects aggregate functions in ORDER BY when the query
-            // has a FROM clause and is not already an aggregate query (no
-            // GROUP BY and no aggregates in SELECT/HAVING).
-            // e.g. SELECT f1 FROM t ORDER BY min(f1);
-            // But SELECT 1 ORDER BY sum(1) is allowed (no FROM clause).
-            if had_agg && has_from && !is_aggregate_query {
-                if let Some(name) = first_aggregate_without_over_clause(expr, resolver)? {
-                    crate::bail_parse_error!("misuse of aggregate: {}()", name);
-                }
+        // SQLite rejects an aggregate in the ORDER BY of a query that is not
+        // an aggregate query, such as SELECT f1 FROM t ORDER BY min(f1), when
+        // it evaluates the term, and reports the last one. A query without
+        // FROM evaluates no term, and the window rewrite evaluates also the
+        // terms after a rowid.
+        if !is_aggregate_query && !columns_never_evaluated {
+            let evaluated_cut_terms = match windows.is_empty() {
+                true => &[][..],
+                false => terms_cut_after_rowid.as_slice(),
+            };
+            let mut misused = None;
+            for (expr, _, _) in key.iter().chain(evaluated_cut_terms) {
+                walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
+                    misused = aggregate_call_name(e, resolver).or(misused);
+                    Ok(WalkControl::Continue)
+                })?;
             }
-        }
-        let mut cut_windows = windows.clone();
-        let mut cut_named_windows = named_windows.clone();
-        for (expr, _, _) in terms_cut_after_rowid.iter() {
-            resolve_window_and_aggregate_functions(
-                expr,
-                resolver,
-                None,
-                Some(&mut cut_windows),
-                &mut cut_named_windows,
-            )?;
-        }
-        if !cut_windows.is_empty() && !is_aggregate_query {
-            for (expr, _, _) in key.iter().chain(terms_cut_after_rowid.iter()) {
-                if let Some(name) = first_aggregate_without_over_clause(expr, resolver)? {
-                    crate::bail_parse_error!("misuse of aggregate: {}()", name);
-                }
+            if let Some(name) = misused {
+                crate::bail_parse_error!("misuse of aggregate: {}()", name);
             }
         }
     }
@@ -1275,15 +1246,14 @@ fn finish_select_plan(
         );
     }
 
-    if !windows.is_empty() {
-        plan_windows(program, &mut plan, resolver, &mut windows)?;
-    }
-
     if columns_never_evaluated {
         plan.order_by.clear();
         plan.distinctness = Distinctness::NonDistinct;
         plan.non_from_clause_subqueries
             .retain(|subquery| !subquery.never_evaluated);
+    }
+    if !windows.is_empty() {
+        plan_windows(program, &mut plan, resolver, &mut windows)?;
     }
     plan_subqueries_from_select_plan(program, &mut plan, resolver)?;
 
@@ -1403,20 +1373,6 @@ fn set_values_condition_types(plan: &mut SelectPlan, resolver: &Resolver) {
     }
 }
 
-/// Whether a result column calls an aggregate, also one inside a window function
-/// such as the `sum(a)` in `row_number() OVER (ORDER BY sum(a))`.
-fn result_columns_contain_aggregate(
-    result_columns: &[ResultSetColumn],
-    resolver: &Resolver,
-) -> Result<bool> {
-    for result_column in result_columns {
-        if first_aggregate_without_over_clause(&result_column.expr, resolver)?.is_some() {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 pub(crate) fn first_aggregate_without_over_clause<'a>(
     expr: &'a ast::Expr,
     resolver: &Resolver,
@@ -1449,8 +1405,8 @@ pub(crate) fn aggregate_call_name<'a>(expr: &'a ast::Expr, resolver: &Resolver) 
         return None;
     }
     // A call with WITHIN GROUP is an ordered-set aggregate, such as
-    // percentile_disc, that resolve_function does not know.
-    // resolve_window_and_aggregate_functions reports a function that is not one.
+    // percentile_disc, that resolve_function does not know. add_aggregate
+    // reports a function that is not one.
     (!within_group.is_empty()
         || matches!(
             resolver.resolve_function(name.as_str(), args_count),
