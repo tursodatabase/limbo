@@ -806,6 +806,16 @@ expect error {
     misuse of aggregate: sum()
 }
 
+# EXISTS never evaluates its ORDER BY, so an aggregate there in a query that
+# is not an aggregate query is not an error.
+@setup one-row-in-u
+test exists-order-by-aggregate-of-a-non-aggregate-query {
+    SELECT EXISTS (SELECT a FROM t ORDER BY count(a));
+}
+expect {
+    1
+}
+
 # A query without FROM makes one row, so its ORDER BY is never evaluated.
 test order-by-aggregate-of-a-query-without-from-and-without-rows {
     SELECT 1 WHERE 0 ORDER BY sum(1);
