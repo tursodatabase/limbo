@@ -2431,7 +2431,9 @@ fn bind_insert(
         } = &mut upsert_opt.do_clause
         {
             for set in sets.iter_mut() {
-                bind_set_expr(&mut set.expr, None, resolver)?;
+                bind_set_expr(&mut set.expr, &mut |expr| {
+                    rewrite_expr_leaving_names_unbound(expr, resolver)
+                })?;
             }
             if let Some(ref mut where_expr) = where_clause {
                 rewrite_expr_leaving_names_unbound(where_expr, resolver)?;

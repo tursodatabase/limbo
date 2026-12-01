@@ -8,7 +8,8 @@ use crate::translate::catalog::CatalogContext;
 use crate::translate::expand::{expand_star, CteScope};
 use crate::translate::plan::{
     is_schema_table, merge_columns, resolve_unqualified_column_except, unqualified_column_sources,
-    ColumnLookup, ColumnUsedMask, OuterQueryReference, ResolvedColumn,
+    ColumnLookup, ColumnUsedMask, NonFromClauseSubquery, OuterQueryReference, ResolvedColumn,
+    SubqueryOrigin,
 };
 use crate::AggregateClause;
 
@@ -34,6 +35,17 @@ pub struct BindScope<'a> {
     pub parent: Option<&'a BindScope<'a>>,
     /// The CTEs that a FROM clause in this clause can name.
     pub(crate) ctes: Option<&'a CteScope<'a>>,
+    /// The clause, which decides when the subqueries in it are evaluated.
+    pub clause: SubqueryOrigin,
+    /// The subqueries of the query that the clause belongs to. Binding a
+    /// subquery expression adds it here.
+    pub subqueries: Option<&'a std::cell::RefCell<Vec<NonFromClauseSubquery>>>,
+    /// The clause, text and id of the first copy of each scalar subquery bound
+    /// in the query, so that a later copy can name it as its
+    /// [NonFromClauseSubquery::same_query].
+    #[allow(clippy::type_complexity)]
+    pub(crate) first_scalar_subqueries:
+        Option<&'a std::cell::RefCell<Vec<(SubqueryOrigin, ast::Select, TableInternalId)>>>,
 }
 
 impl<'a> BindScope<'a> {
@@ -189,7 +201,34 @@ pub fn bind_and_rewrite_expr(
     scope: &BindScope<'_>,
     resolver: &Resolver<'_>,
 ) -> Result<()> {
-    bind_names(top_level_expr, referenced_tables, scope, resolver, false)
+    bind_names(
+        top_level_expr,
+        referenced_tables,
+        scope,
+        resolver,
+        false,
+        None,
+    )
+}
+
+/// Like [bind_and_rewrite_expr], and also binds each subquery expression and
+/// adds the subquery to `scope.subqueries`.
+pub fn bind_names_and_subqueries(
+    top_level_expr: &mut ast::Expr,
+    referenced_tables: Option<&mut TableReferences>,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+    program: &mut ProgramBuilder,
+    connection: &Arc<crate::Connection>,
+) -> Result<()> {
+    bind_names(
+        top_level_expr,
+        referenced_tables,
+        scope,
+        resolver,
+        false,
+        Some((program, connection)),
+    )
 }
 
 /// Runs the checks of [bind_and_rewrite_expr] on an expression whose names are
@@ -198,7 +237,14 @@ pub fn rewrite_expr_leaving_names_unbound(
     top_level_expr: &mut ast::Expr,
     resolver: &Resolver<'_>,
 ) -> Result<()> {
-    bind_names(top_level_expr, None, &BindScope::default(), resolver, true)
+    bind_names(
+        top_level_expr,
+        None,
+        &BindScope::default(),
+        resolver,
+        true,
+        None,
+    )
 }
 
 #[turso_macros::trace_stack]
@@ -208,12 +254,35 @@ fn bind_names(
     scope: &BindScope<'_>,
     resolver: &Resolver<'_>,
     leave_names_unbound: bool,
+    mut planning: Option<(&mut ProgramBuilder, &Arc<crate::Connection>)>,
 ) -> Result<()> {
     let excluded = scope.hidden_tables;
     walk_expr_mut(
         top_level_expr,
         &mut |expr: &mut ast::Expr| -> Result<WalkControl> {
             match expr {
+                Expr::Subquery(_) | Expr::Exists(_) | Expr::InSelect { .. } => {
+                    // DO UPDATE binds its subqueries later, with the tables of the upsert.
+                    if leave_names_unbound {
+                        return Ok(WalkControl::Continue);
+                    }
+                    // Callers that pass no ProgramBuilder refuse subqueries before
+                    // binding, as SQLite's resolve.c notValidImpl does for CHECK
+                    // constraints, generated columns and index expressions.
+                    let Some((program, connection)) = planning.as_mut() else {
+                        crate::turso_assert_unreachable!(
+                            "subquery reached a binder that cannot plan it"
+                        );
+                    };
+                    bind_subquery(
+                        expr,
+                        referenced_tables.as_deref_mut(),
+                        scope,
+                        resolver,
+                        program,
+                        connection,
+                    )?;
+                }
                 Expr::Id(id) => {
                     crate::stack::trace_stack!("bind_id");
                     let Some(referenced_tables) = &mut referenced_tables else {
@@ -229,7 +298,16 @@ fn bind_names(
                             find_result_column_by_alias(scope.aliases, &normalized_id)
                         {
                             *expr = result_column.expr.clone();
-                            return Ok(WalkControl::Continue);
+                            copy_subqueries_of_alias_value(
+                                expr,
+                                scope,
+                                scope,
+                                0,
+                                Some(referenced_tables),
+                                resolver,
+                                &mut planning,
+                            )?;
+                            return Ok(WalkControl::SkipChildren);
                         }
                     }
                     let joined_tables = referenced_tables.joined_tables();
@@ -276,7 +354,16 @@ fn bind_names(
                         find_result_column_by_alias(scope.aliases, &normalized_id)
                     {
                         *expr = result_column.expr.clone();
-                        return Ok(WalkControl::Continue);
+                        copy_subqueries_of_alias_value(
+                            expr,
+                            scope,
+                            scope,
+                            0,
+                            Some(referenced_tables),
+                            resolver,
+                            &mut planning,
+                        )?;
+                        return Ok(WalkControl::SkipChildren);
                     }
 
                     // Then check the enclosing queries, nearest first.
@@ -292,7 +379,7 @@ fn bind_names(
                     // is found at depth N, deeper scopes (N+1, N+2, ...) are not checked.
                     let enclosing_aliases =
                         resolver.catalog.dialect.subquery_sees_enclosing_aliases();
-                    if let Some(resolved_column) = resolve_unqualified_outer_name(
+                    if let Some((resolved_column, alias)) = resolve_unqualified_outer_name(
                         referenced_tables,
                         scope,
                         &normalized_id,
@@ -301,6 +388,17 @@ fn bind_names(
                         *expr = resolved_column.expr;
                         for (table_id, column_index) in resolved_column.source_columns {
                             referenced_tables.mark_column_used(table_id, column_index);
+                        }
+                        if let Some((alias_scope, depth)) = alias {
+                            copy_subqueries_of_alias_value(
+                                expr,
+                                alias_scope,
+                                scope,
+                                depth,
+                                Some(referenced_tables),
+                                resolver,
+                                &mut planning,
+                            )?;
                         }
                         return Ok(WalkControl::Continue);
                     }
@@ -675,13 +773,255 @@ fn bind_names(
     check_custom_types(top_level_expr, referenced_tables.as_deref(), resolver)
 }
 
+/// Binds the SELECT of a subquery expression and replaces the expression with
+/// an [Expr::SubqueryResult] that reads the subquery, as SQLite's
+/// resolveExprStep binds the Select of TK_SELECT, TK_EXISTS and TK_IN. The
+/// subquery goes to `scope.subqueries`. Its result types are known here; its
+/// registers and cursor are given when the query is planned, so until then
+/// they are 0.
+fn bind_subquery(
+    expr: &mut Expr,
+    referenced_tables: Option<&mut TableReferences>,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+    program: &mut ProgramBuilder,
+    connection: &Arc<crate::Connection>,
+) -> Result<()> {
+    let subqueries = scope
+        .subqueries
+        .expect("a clause that binds subqueries has a list for them");
+    let subquery_id = program.table_reference_counter.next();
+    // Like SQLite, a subquery in LIMIT or OFFSET cannot name the tables of the
+    // queries around it.
+    let outer_query_refs = match referenced_tables.as_deref() {
+        Some(tables) if scope.clause != SubqueryOrigin::SelectLimitOffset => {
+            scope.flatten(tables)?
+        }
+        _ => crate::alloc::vec![],
+    };
+    let (select, lhs, not_in, is_exists) = match std::mem::take(expr) {
+        Expr::Exists(select) => (select, None, false, true),
+        Expr::Subquery(select) => (select, None, false, false),
+        Expr::InSelect { lhs, not, rhs } => (rhs, Some(lhs), not, false),
+        _ => unreachable!("only subquery expressions are bound here"),
+    };
+    let same_query = match (scope.first_scalar_subqueries, lhs.is_none() && !is_exists) {
+        (Some(first), true) => {
+            let found = first
+                .borrow()
+                .iter()
+                .find(|(clause, first, _)| *clause == scope.clause && *first == *select)
+                .map(|(_, _, id)| *id);
+            if found.is_none() {
+                first
+                    .borrow_mut()
+                    .push((scope.clause, (*select).clone(), subquery_id));
+            }
+            found
+        }
+        _ => None,
+    };
+    let plan = crate::translate::select::prepare_select_plan(
+        *select,
+        resolver,
+        program,
+        &outer_query_refs,
+        Some(scope),
+        crate::translate::plan::QueryDestination::Unset,
+        connection,
+    )?;
+    let column_count = plan.select_result_columns().len();
+    let query_type = if is_exists {
+        SubqueryType::Exists { result_reg: 0 }
+    } else if lhs.is_some() {
+        resolver.in_subquery_column_types.insert(
+            subquery_id,
+            (0..column_count)
+                .map(|i| super::expr_type::query_column_type(&plan, i, resolver))
+                .collect(),
+        );
+        SubqueryType::In {
+            cursor_id: 0,
+            affinity_str: Arc::default(),
+        }
+    } else {
+        // Like SQLite, a compound takes the affinity of its last SELECT.
+        let columns: Vec<_> = plan
+            .select_result_columns()
+            .iter()
+            .enumerate()
+            .map(
+                |(i, result_col)| crate::translate::emitter::RowValueSubqueryColumn {
+                    affinity: get_expr_affinity(
+                        &result_col.expr,
+                        &ExprContext::new(Some(plan.select_table_references()), resolver),
+                    ),
+                    expr_type: super::expr_type::query_column_type(&plan, i, resolver),
+                },
+            )
+            .collect();
+        if let ([column], Some(tables)) = (columns.as_slice(), referenced_tables) {
+            tables.add_scalar_subquery_affinity(subquery_id, column.affinity);
+        }
+        resolver.row_value_subqueries.insert(
+            subquery_id,
+            crate::translate::emitter::RowValueSubquery { columns },
+        );
+        SubqueryType::RowValue {
+            result_reg_start: 0,
+            num_regs: column_count,
+            column: 0,
+            row_count_reg: None,
+        }
+    };
+    *expr = Expr::SubqueryResult {
+        subquery_id,
+        lhs,
+        not_in,
+        query_type: query_type.clone(),
+    };
+    subqueries.borrow_mut().push(NonFromClauseSubquery {
+        internal_id: subquery_id,
+        same_query,
+        query_type,
+        state: crate::translate::plan::SubqueryState::Unevaluated {
+            plan: Some(Box::new(plan)),
+        },
+        correlated: false,
+        origin: scope.clause,
+        eval_phase: scope.clause.phase_floor(),
+        preferred_eval_after_table: None,
+    });
+    Ok(())
+}
+
+/// Gives each subquery in `value`, a copy of the value of an alias of
+/// `alias_scope`, a copy of its own, as SQLite's resolveAlias copies the
+/// Select of a subquery with sqlite3ExprDup. The copy gets a new id and goes
+/// to `scope.subqueries`. Its tables keep their ids, as sqlite3SrcListDup keeps
+/// iCursor: the copies are evaluated one after another and can share cursors.
+/// `depth` is the number of queries between the query of `alias_scope` and the
+/// query of `scope`; the tables that the copy reads from outside it move that
+/// many queries out, as incrAggFunctionDepth moves an aggregate.
+fn copy_subqueries_of_alias_value(
+    value: &mut Expr,
+    alias_scope: &BindScope<'_>,
+    scope: &BindScope<'_>,
+    depth: usize,
+    mut referenced_tables: Option<&mut TableReferences>,
+    resolver: &Resolver<'_>,
+    planning: &mut Option<(&mut ProgramBuilder, &Arc<crate::Connection>)>,
+) -> Result<()> {
+    walk_expr_mut(value, &mut |expr: &mut Expr| -> Result<WalkControl> {
+        let Expr::SubqueryResult { subquery_id, .. } = expr else {
+            return Ok(WalkControl::Continue);
+        };
+        let (program, _) = planning
+            .as_mut()
+            .expect("a clause that names an alias with a subquery binds subqueries");
+        let mut copy = alias_scope
+            .subqueries
+            .expect("the query of an alias with a subquery has a subquery list")
+            .borrow()
+            .iter()
+            .find(|subquery| subquery.internal_id == *subquery_id)
+            .expect("an alias's subquery is in the list of the alias's query")
+            .clone();
+        let copy_id = program.table_reference_counter.next();
+        if let Some(columns) = resolver
+            .row_value_subqueries
+            .get(*subquery_id)
+            .map(|subquery| subquery.columns.clone())
+        {
+            if let ([column], Some(tables)) = (columns.as_slice(), referenced_tables.as_deref_mut())
+            {
+                tables.add_scalar_subquery_affinity(copy_id, column.affinity);
+            }
+            resolver.row_value_subqueries.insert(
+                copy_id,
+                crate::translate::emitter::RowValueSubquery { columns },
+            );
+        }
+        if let Some(types) = resolver.in_subquery_column_types.get(*subquery_id) {
+            let types = types.to_vec();
+            resolver.in_subquery_column_types.insert(copy_id, types);
+        }
+        copy.internal_id = copy_id;
+        copy.same_query = None;
+        copy.origin = scope.clause;
+        copy.eval_phase = scope.clause.phase_floor();
+        if depth > 0 {
+            let crate::translate::plan::SubqueryState::Unevaluated { plan: Some(plan) } =
+                &mut copy.state
+            else {
+                unreachable!("a bound subquery has a plan");
+            };
+            move_outer_tables_out(plan, depth);
+        }
+        *subquery_id = copy_id;
+        scope
+            .subqueries
+            .expect("a clause that binds subqueries has a list for them")
+            .borrow_mut()
+            .push(copy);
+        Ok(WalkControl::Continue)
+    })?;
+    Ok(())
+}
+
+/// Adds `depth` to the scope depth of each table that `plan` reads from
+/// outside it, in `plan` and in the subqueries of its clauses.
+fn move_outer_tables_out(plan: &mut crate::translate::plan::Plan, depth: usize) {
+    use crate::translate::plan::Plan;
+    let outside: Vec<TableInternalId> = match plan {
+        Plan::Select(select) => select.table_references.outer_query_refs(),
+        Plan::CompoundSelect { right_most, .. } => right_most.table_references.outer_query_refs(),
+        _ => unreachable!("a subquery is a SELECT"),
+    }
+    .iter()
+    .map(|table| table.internal_id)
+    .collect();
+    move_tables_out(plan, &outside, depth);
+}
+
+fn move_tables_out(
+    plan: &mut crate::translate::plan::Plan,
+    outside: &[TableInternalId],
+    depth: usize,
+) {
+    use crate::translate::plan::{Plan, SubqueryState};
+    let selects: Vec<&mut crate::translate::plan::SelectPlan> = match plan {
+        Plan::Select(select) => vec![select],
+        Plan::CompoundSelect {
+            left, right_most, ..
+        } => left
+            .iter_mut()
+            .map(|(select, _)| select)
+            .chain(std::iter::once(right_most.as_mut()))
+            .collect(),
+        _ => unreachable!("a subquery is a SELECT"),
+    };
+    for select in selects {
+        for table in select.table_references.outer_query_refs_mut() {
+            if outside.contains(&table.internal_id) {
+                table.scope_depth += depth;
+            }
+        }
+        for subquery in select.non_from_clause_subqueries.iter_mut() {
+            if let SubqueryState::Unevaluated { plan: Some(plan) } = &mut subquery.state {
+                move_tables_out(plan.as_mut(), outside, depth);
+            }
+        }
+    }
+}
+
 /// Fails when `expr` uses an operator that no function of its operands' types
 /// runs, such as `d * 2` for a date d, applies a COLLATE to a type that takes
 /// none, or compares two types with different orders. This runs on every
 /// expression a statement binds, so it also catches what the planner never
 /// compiles, as in `WHERE 0 AND d COLLATE nocase = 'x'`. The operands are
 /// bound only once the binding walk is done, so these are further walks.
-pub(crate) fn check_custom_types(
+fn check_custom_types(
     expr: &ast::Expr,
     tables: Option<&TableReferences>,
     resolver: &Resolver<'_>,
@@ -755,14 +1095,19 @@ pub(crate) fn validate_function_tail(
 /// Within one query the outer query's USING rules apply, as they do in that
 /// query itself (see [unqualified_column_sources]). In
 /// `SELECT (SELECT a) FROM t1 FULL JOIN t2 USING(a)`, the inner `a` is the
-/// merged value of `t1.a` and `t2.a`, not just `t1.a`. Without
-/// `enclosing_aliases`, only the tables of the enclosing queries are searched.
-fn resolve_unqualified_outer_name(
+/// merged value of `t1.a` and `t2.a`, not just `t1.a`.
+///
+/// For an alias, it also gives the clause where the alias was found and the
+/// number of queries between that clause's query and the query of `scope`.
+/// Without `enclosing_aliases`, only the tables of the enclosing queries are
+/// searched.
+#[allow(clippy::type_complexity)]
+fn resolve_unqualified_outer_name<'s>(
     table_references: &mut TableReferences,
-    scope: &BindScope<'_>,
+    scope: &'s BindScope<'s>,
     column_name: &str,
     enclosing_aliases: bool,
-) -> Result<Option<ResolvedColumn>> {
+) -> Result<Option<(ResolvedColumn, Option<(&'s BindScope<'s>, usize)>)>> {
     let outer_refs = table_references.outer_query_refs();
     let is_rowid_name = crate::translate::planner::ROWID_STRS
         .iter()
@@ -795,19 +1140,20 @@ fn resolve_unqualified_outer_name(
             crate::bail_parse_error!("ambiguous column name: {}", column_name);
         }
         if !found.sources.is_empty() {
-            return Ok(Some(merge_columns(found.sources.into_iter().map(
+            let column = merge_columns(found.sources.into_iter().map(
                 |(table_index, column_index)| {
                     let outer_ref = tables[table_index];
                     (outer_ref.internal_id, &outer_ref.table, column_index)
                 },
-            ))));
+            ));
+            return Ok(Some((column, None)));
         }
-        if let Some(result_column) = enclosing_clause
-            .filter(|_| enclosing_aliases)
-            .and_then(|clause| find_result_column_by_alias(clause.aliases, column_name))
-        {
-            return outer_result_column_value(table_references, result_column, column_name)
-                .map(Some);
+        if let Some(clause) = enclosing_clause.filter(|_| enclosing_aliases) {
+            if let Some(result_column) = find_result_column_by_alias(clause.aliases, column_name) {
+                let value =
+                    outer_result_column_value(table_references, result_column, column_name)?;
+                return Ok(Some((value, Some((clause, scope_depth + 1)))));
+            }
         }
         enclosing_clause = enclosing_clause.and_then(|clause| clause.parent);
         scope_depth += 1;
@@ -818,9 +1164,8 @@ fn resolve_unqualified_outer_name(
 /// A copy of an enclosing query's result column, to compute inside a subquery.
 ///
 /// Fails with "no such column" when the copy cannot be computed in the
-/// subquery: aggregates, window functions and subqueries are computed in the
-/// enclosing query's own loop, and a table the subquery cannot read has no
-/// value there.
+/// subquery: aggregates and window functions are computed in the enclosing
+/// query's own loop, and a table the subquery cannot read has no value there.
 fn outer_result_column_value(
     table_references: &mut TableReferences,
     result_column: &ResultSetColumn,
@@ -856,10 +1201,6 @@ fn outer_result_column_value(
             {
                 can_compute = false;
             }
-            Expr::Subquery(_)
-            | Expr::InSelect { .. }
-            | Expr::Exists(_)
-            | Expr::SubqueryResult { .. } => can_compute = false,
             _ => {}
         }
         Ok(WalkControl::Continue)

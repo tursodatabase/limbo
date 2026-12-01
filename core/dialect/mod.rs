@@ -580,6 +580,19 @@ pub trait Dialect: Send + Sync + 'static {
         false
     }
 
+    /// Whether the ORDER BY of a subquery can name columns and aliases of
+    /// the enclosing queries.
+    ///
+    /// SQLite binds ORDER BY and GROUP BY without the enclosing queries
+    /// (resolve.c, resolveSelectStep: "The ORDER BY and GROUP BY clauses may
+    /// not refer to terms in outer queries"), so `t.a` in
+    /// `SELECT (SELECT c FROM u ORDER BY t.a) FROM t` is "no such column".
+    /// PostgreSQL 18 accepts that query: a subquery's ORDER BY sees the
+    /// enclosing queries as its other clauses do.
+    fn subquery_order_by_sees_outer_queries(&self) -> bool {
+        false
+    }
+
     /// Whether the body of a CTE can name the columns of the queries around
     /// the FROM clause that uses the CTE.
     ///

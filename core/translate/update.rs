@@ -6,9 +6,7 @@ use crate::namespace::NamespaceRef;
 use crate::schema::{EXPR_INDEX_SENTINEL, ROWID_SENTINEL};
 use crate::security::policy::Command;
 use crate::translate::emitter::Resolver;
-use crate::translate::expr::{
-    bind_and_rewrite_expr, rewrite_expr_leaving_names_unbound, BindScope,
-};
+use crate::translate::expr::{bind_names_and_subqueries, BindScope};
 use crate::translate::expression_index::expression_index_column_usage;
 use crate::translate::plan::{ColumnMask, Operation};
 use crate::translate::planner::ROWID_STRS;
@@ -27,12 +25,13 @@ use super::expr::process_returning_clause;
 use super::insert::column_default_expr;
 use super::optimizer::optimize_plan;
 use super::plan::{
-    ColumnUsedMask, DmlSafety, JoinedTable, Plan, TableReferences, UpdatePlan, UpdateSetClause,
+    ColumnUsedMask, DmlSafety, JoinedTable, Plan, SubqueryOrigin, TableReferences, UpdatePlan,
+    UpdateSetClause,
 };
 use super::planner::{append_vtab_predicates_to_where_clause, bind_join_conditions, parse_where};
 use super::subquery::{
-    mark_shared_cte_materialization_requirements, plan_subqueries_from_returning,
-    plan_subqueries_from_update_sets, plan_subqueries_from_where_clause,
+    mark_shared_cte_materialization_requirements, plan_bound_update_subqueries,
+    plan_subqueries_from_returning,
 };
 /*
 * Update is simple. By default we scan the table, and for each row, we check the WHERE
@@ -118,6 +117,7 @@ pub(crate) fn split_update_set_values(
                 ast::SubqueryType::RowValue {
                     result_reg_start,
                     num_regs,
+                    column,
                     row_count_reg,
                 },
         } => {
@@ -130,8 +130,9 @@ pub(crate) fn split_update_set_values(
                     lhs: lhs.clone(),
                     not_in,
                     query_type: ast::SubqueryType::RowValue {
-                        result_reg_start: result_reg_start + offset,
+                        result_reg_start,
                         num_regs: 1,
+                        column: column + offset,
                         row_count_reg,
                     },
                 })
@@ -202,15 +203,6 @@ fn prepare_and_optimize_update_plan(
         }
     }
     let mut read_scope_tables = update_plan.build_read_scope_tables();
-    plan_subqueries_from_where_clause(
-        program,
-        &mut update_plan.non_from_clause_subqueries,
-        &mut read_scope_tables,
-        &mut update_plan.where_clause,
-        &scope,
-        resolver,
-        connection,
-    )?;
     // An ALTER that rewrites the schema table has had its own privileges
     // checked already, and no policy applies to it.
     if !is_internal_schema_change {
@@ -428,7 +420,21 @@ fn prepare_update_plan(
         &mut from_tables,
         connection,
     )?;
-    bind_join_conditions(&mut where_clause, &mut from_tables, &[], scope, resolver)?;
+    let subqueries = std::cell::RefCell::new(Vec::new());
+    let where_scope = BindScope {
+        clause: SubqueryOrigin::DmlWhere,
+        subqueries: Some(&subqueries),
+        ..*scope
+    };
+    bind_join_conditions(
+        &mut where_clause,
+        &mut from_tables,
+        &[],
+        &where_scope,
+        resolver,
+        program,
+        connection,
+    )?;
     row_security::filter_rows(
         &[Command::Select],
         &mut from_tables,
@@ -470,31 +476,41 @@ fn prepare_update_plan(
     // At this point where_clause only contains items collected from the FROM clause's JOIN ON conditions.
     // Subqueries within those conditions are not allowed to reference the UPDATE target table, so we do a subquery
     // planning pass here before extending the table scope with the target table.
-    plan_subqueries_from_where_clause(
+    plan_bound_update_subqueries(
         program,
         &mut non_from_clause_subqueries,
         &mut from_tables,
-        &mut where_clause,
-        scope,
+        where_clause.iter_mut().map(|term| &mut term.expr),
+        subqueries.take(),
         resolver,
-        connection,
     )?;
 
     let mut read_scope_tables = TableReferences::new(vec![target_table], vec![]);
     read_scope_tables.extend(from_tables);
 
+    let set_scope = BindScope {
+        clause: SubqueryOrigin::DmlSet,
+        ..where_scope
+    };
     for set in &mut body.sets {
-        bind_set_expr(&mut set.expr, Some(&mut read_scope_tables), resolver)?;
+        bind_set_expr(&mut set.expr, &mut |expr| {
+            bind_names_and_subqueries(
+                expr,
+                Some(&mut read_scope_tables),
+                &set_scope,
+                resolver,
+                program,
+                connection,
+            )
+        })?;
     }
-
-    plan_subqueries_from_update_sets(
+    plan_bound_update_subqueries(
         program,
         &mut non_from_clause_subqueries,
         &mut read_scope_tables,
-        &mut body.sets,
-        scope,
+        body.sets.iter_mut().map(|set| set.expr.as_mut()),
+        subqueries.take(),
         resolver,
-        connection,
     )?;
 
     let set_clauses = collect_update_set_clauses(&mut body.sets, &table, &table_name, resolver)?;
@@ -534,18 +550,33 @@ fn prepare_update_plan(
 
     let columns = table.columns();
     // As in SQLite, WHERE cannot name a RETURNING alias.
+    let where_terms_from_on = where_clause.len();
     parse_where(
         body.where_clause,
         &mut read_scope_tables,
-        scope,
+        &where_scope,
         &mut where_clause,
         resolver,
+        program,
+        connection,
     )?;
     append_vtab_predicates_to_where_clause(
         &mut vtab_predicates,
         &mut read_scope_tables,
-        scope,
+        &where_scope,
         &mut where_clause,
+        resolver,
+        program,
+        connection,
+    )?;
+    plan_bound_update_subqueries(
+        program,
+        &mut non_from_clause_subqueries,
+        &mut read_scope_tables,
+        where_clause[where_terms_from_on..]
+            .iter_mut()
+            .map(|term| &mut term.expr),
+        subqueries.take(),
         resolver,
     )?;
 
@@ -581,12 +612,11 @@ fn prepare_update_plan(
     })
 }
 
-/// Binds the names of a SET value to `read_scope_tables`. Without tables, names
-/// stay unbound, as an upsert's DO UPDATE binds them when it is emitted.
+/// Binds a SET value with `bind`, or each value of a `SET (a, b) = (x, y)`.
+/// DEFAULT is not an expression to bind.
 pub(super) fn bind_set_expr(
     expr: &mut Box<Expr>,
-    mut read_scope_tables: Option<&mut TableReferences>,
-    resolver: &Resolver,
+    bind: &mut impl FnMut(&mut Expr) -> crate::Result<()>,
 ) -> crate::Result<()> {
     if matches!(expr.as_ref(), Expr::Default) {
         return Ok(());
@@ -594,15 +624,12 @@ pub(super) fn bind_set_expr(
     if let Expr::Parenthesized(exprs) = expr.as_mut() {
         if exprs.len() > 1 {
             for expr in exprs.iter_mut() {
-                bind_set_expr(expr, read_scope_tables.as_deref_mut(), resolver)?;
+                bind_set_expr(expr, bind)?;
             }
             return Ok(());
         }
     }
-    match read_scope_tables {
-        Some(tables) => bind_and_rewrite_expr(expr, Some(tables), &BindScope::default(), resolver),
-        None => rewrite_expr_leaving_names_unbound(expr, resolver),
-    }
+    bind(expr)
 }
 
 fn collect_update_set_clauses(

@@ -29,7 +29,8 @@ pub(crate) trait ExprProperties<
     fn rowid_is_nonnull(&self, source: SourceId) -> bool;
     fn register_affinity(&self, register: usize) -> Option<Affinity>;
     fn register_collation(&self, register: usize) -> Option<TextCollation>;
-    fn subquery_affinity(&self, query: SubqueryId, result_reg: usize) -> Option<Affinity>;
+    /// The affinity of result column `column` of a subquery.
+    fn subquery_affinity(&self, query: SubqueryId, column: usize) -> Option<Affinity>;
     /// The comparison affinity of a CAST to `ty` when `ty` is a registered
     /// type, which is that of a column of the type. None when `ty` is not
     /// registered, or when the context has no schema to look it up in.
@@ -171,9 +172,9 @@ impl ExprProperties for ExprContext<'_, '_> {
             .and_then(|column| column.collation)
     }
 
-    fn subquery_affinity(&self, query: TableInternalId, result_reg: usize) -> Option<Affinity> {
+    fn subquery_affinity(&self, query: TableInternalId, column: usize) -> Option<Affinity> {
         let subquery = self.resolver.row_value_subqueries.get(query)?;
-        Some(subquery.column(result_reg)?.affinity)
+        Some(subquery.column(column)?.affinity)
     }
 
     fn cast_affinity(&self, ty: &crate::ast::Type) -> Option<Affinity> {
@@ -271,7 +272,7 @@ impl ExprProperties for TableMetadata<'_> {
         None
     }
 
-    fn subquery_affinity(&self, query: TableInternalId, _result_reg: usize) -> Option<Affinity> {
+    fn subquery_affinity(&self, query: TableInternalId, _column: usize) -> Option<Affinity> {
         self.tables?.scalar_subquery_affinity(query)
     }
 
