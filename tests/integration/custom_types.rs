@@ -311,6 +311,37 @@ mod tests {
     /// a database. Without this, SELECT returns raw encoded values and PRAGMA
     /// list_types omits user-defined types.
     #[test]
+    fn test_create_type_as_enum_is_refused_as_not_supported() {
+        let opts = turso_core::DatabaseOpts::new().with_custom_types(true);
+        let db = TempDatabase::builder().with_opts(opts).build();
+        let conn = db.connect_limbo();
+        let error = conn
+            .execute("CREATE TYPE mood AS ENUM ('sad' = 3, 'ok')")
+            .unwrap_err();
+        let turso_core::LimboError::Dialect(error) = error else {
+            panic!("expected a dialect error, got {error:?}");
+        };
+        assert_eq!(error.code, "0A000");
+        assert_eq!(
+            error.message,
+            "CREATE TYPE ... AS ENUM is not supported yet"
+        );
+    }
+
+    #[test]
+    fn test_refused_create_type_as_enum_leaves_the_transaction_usable() {
+        let opts = turso_core::DatabaseOpts::new().with_custom_types(true);
+        let db = TempDatabase::builder().with_opts(opts).build();
+        let conn = db.connect_limbo();
+        conn.execute("BEGIN").unwrap();
+        conn.execute("CREATE TYPE mood AS ENUM ('sad')")
+            .unwrap_err();
+        conn.execute("CREATE TABLE t(x)").unwrap();
+        conn.execute("COMMIT").unwrap();
+        conn.execute("INSERT INTO t VALUES (1)").unwrap();
+    }
+
+    #[test]
     fn test_custom_types_persist_across_reopen() {
         let temp_dir = TempDir::new().unwrap();
         let path = temp_dir.path().join("custom_types_reopen.db");

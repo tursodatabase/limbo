@@ -2824,6 +2824,9 @@ pub fn translate_create_type(
     connection: &Arc<Connection>,
     program: &mut ProgramBuilder,
 ) -> Result<()> {
+    if matches!(body, ast::CreateTypeBody::Enum { .. }) {
+        return Err(crate::schema::enum_types_not_supported());
+    }
     let normalized_name = normalize_ident(type_name);
 
     // Reject names that shadow SQLite base types
@@ -2991,6 +2994,9 @@ fn build_create_type_sql(name: &str, body: &ast::CreateTypeBody) -> String {
                 quote_ident(name),
                 field_strs.join(", ")
             )
+        }
+        ast::CreateTypeBody::Enum { .. } => {
+            unreachable!("translate_create_type refuses CREATE TYPE ... AS ENUM")
         }
         ast::CreateTypeBody::Union(fields) => {
             let variant_strs: Vec<String> = fields

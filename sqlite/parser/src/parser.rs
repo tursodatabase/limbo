@@ -7,7 +7,7 @@ use turso_ast::error::Error;
 use turso_ast::{
     check::ColumnCount, AlterTable, AlterTableBody, As, Cmd, ColumnConstraint, ColumnDefinition,
     CommonTableExpr, CompoundOperator, CompoundSelect, CreateTableBody, CreateTypeBody,
-    CreateVirtualTable, DeferSubclause, Distinctness, DomainConstraint, EqpFormat, Expr,
+    CreateVirtualTable, DeferSubclause, Distinctness, DomainConstraint, EnumLabel, EqpFormat, Expr,
     ForeignKeyClause, FrameBound, FrameClause, FrameExclude, FrameMode, FromClause, FunctionTail,
     GeneratedColumnType, GroupBy, Indexed, IndexedColumn, InitDeferredPred, InsertBody,
     JoinConstraint, JoinOperator, JoinType, JoinedSelectTable, LikeOperator, Limit, Literal,
@@ -1435,6 +1435,57 @@ impl<'a> Parser<'a> {
         let result = self.parse_type_field_list_inner();
         self.type_nesting_depth -= 1;
         result
+    }
+
+    /// Parses `('label' [= id], ...) [IDENTITY n]`.
+    fn parse_enum_body(&mut self) -> Result<CreateTypeBody> {
+        let labels = self.parse_enum_label_list()?;
+        let identity =
+            match self.peek()? {
+                Some(tok)
+                    if tok.token_type.fallback_id_if_ok() == TK_ID
+                        && from_bytes_as_str(tok.as_bytes()).eq_ignore_ascii_case("IDENTITY") =>
+                {
+                    eat_assert!(self, TK_ID);
+                    let tok = eat_expect!(self, TK_INTEGER);
+                    let digits = from_bytes_as_str(tok.as_bytes());
+                    Some(digits.parse::<u64>().map_err(|_| {
+                        Error::ParseError(format!("invalid enum identity {digits}"))
+                    })?)
+                }
+                _ => None,
+            };
+        Ok(CreateTypeBody::Enum { labels, identity })
+    }
+
+    /// Parses `('label' [= id], ...)`.
+    fn parse_enum_label_list(&mut self) -> Result<Vec<EnumLabel>> {
+        eat_expect!(self, TK_LP);
+        let mut labels = Vec::new();
+        if matches!(self.peek()?, Some(tok) if tok.token_type == TK_RP) {
+            eat_assert!(self, TK_RP);
+            return Ok(labels);
+        }
+        loop {
+            let tok = eat_expect!(self, TK_STRING);
+            let label = Name::from_bytes(tok.as_bytes()).as_str().to_owned();
+            let id = match self.peek()? {
+                Some(tok) if tok.token_type == TK_EQ => {
+                    eat_assert!(self, TK_EQ);
+                    Some(self.parse_signed_i64()?)
+                }
+                _ => None,
+            };
+            labels.push(EnumLabel { label, id });
+            match self.peek()? {
+                Some(tok) if tok.token_type == TK_COMMA => {
+                    eat_assert!(self, TK_COMMA);
+                }
+                _ => break,
+            }
+        }
+        eat_expect!(self, TK_RP);
+        Ok(labels)
     }
 
     fn parse_type_field_list_inner(&mut self) -> Result<Vec<TypeField>> {
@@ -5114,12 +5165,20 @@ impl<'a> Parser<'a> {
                         let kw = from_bytes_as_str(t.as_bytes());
                         let is_struct = kw.eq_ignore_ascii_case("STRUCT");
                         let is_union = kw.eq_ignore_ascii_case("UNION");
-                        if !is_struct && !is_union {
+                        let is_enum = kw.eq_ignore_ascii_case("ENUM");
+                        if !is_struct && !is_union && !is_enum {
                             return Err(Error::ParseError(format!(
-                                "expected STRUCT or UNION after AS, got {kw}"
+                                "expected STRUCT, UNION or ENUM after AS, got {kw}"
                             )));
                         }
                         eat_assert!(self, TK_ID);
+                        if is_enum {
+                            return Ok(Stmt::CreateType {
+                                if_not_exists,
+                                type_name,
+                                body: self.parse_enum_body()?,
+                            });
+                        }
                         let fields = self.parse_type_field_list()?;
                         let body = if is_struct {
                             CreateTypeBody::Struct(fields)
@@ -5134,7 +5193,7 @@ impl<'a> Parser<'a> {
                     }
                     _ => {
                         return Err(Error::ParseError(
-                            "expected STRUCT or UNION after AS".to_owned(),
+                            "expected STRUCT, UNION or ENUM after AS".to_owned(),
                         ))
                     }
                 }
@@ -5471,7 +5530,7 @@ impl<'a> Parser<'a> {
                             if matches!(self.peek()?, Some(t) if t.token_type == TK_WITH) {
                                 eat_assert!(self, TK_WITH);
                             }
-                            start = Some(self.parse_sequence_i64()?);
+                            start = Some(self.parse_signed_i64()?);
                         }
                         "INCREMENT" => {
                             eat_assert!(self, TK_ID);
@@ -5479,15 +5538,15 @@ impl<'a> Parser<'a> {
                             if matches!(self.peek()?, Some(t) if t.token_type == TK_BY) {
                                 eat_assert!(self, TK_BY);
                             }
-                            increment = Some(self.parse_sequence_i64()?);
+                            increment = Some(self.parse_signed_i64()?);
                         }
                         "MINVALUE" => {
                             eat_assert!(self, TK_ID);
-                            min_value = Some(self.parse_sequence_i64()?);
+                            min_value = Some(self.parse_signed_i64()?);
                         }
                         "MAXVALUE" => {
                             eat_assert!(self, TK_ID);
-                            max_value = Some(self.parse_sequence_i64()?);
+                            max_value = Some(self.parse_signed_i64()?);
                         }
                         "CYCLE" => {
                             eat_assert!(self, TK_ID);
@@ -5525,23 +5584,29 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_sequence_i64(&mut self) -> Result<i64> {
+    fn parse_signed_i64(&mut self) -> Result<i64> {
         let tok = self.peek_no_eof()?;
-        let sign: i64 = if tok.token_type == TK_MINUS {
-            eat_assert!(self, TK_MINUS);
-            -1
-        } else if tok.token_type == TK_PLUS {
-            eat_assert!(self, TK_PLUS);
-            1
-        } else {
-            1
+        let negative = match tok.token_type {
+            TK_MINUS => {
+                eat_assert!(self, TK_MINUS);
+                true
+            }
+            TK_PLUS => {
+                eat_assert!(self, TK_PLUS);
+                false
+            }
+            _ => false,
         };
         let num_tok = eat_expect!(self, TK_INTEGER);
-        let s = from_bytes(num_tok.as_bytes());
-        let val: i64 = s.parse().map_err(|e| {
-            Error::ParseError(format!("invalid integer in sequence definition: {e}"))
-        })?;
-        Ok(sign * val)
+        let digits = from_bytes(num_tok.as_bytes());
+        let signed = if negative {
+            format!("-{digits}")
+        } else {
+            digits
+        };
+        signed
+            .parse()
+            .map_err(|e| Error::ParseError(format!("invalid integer {signed}: {e}")))
     }
 
     fn parse_drop_stmt(&mut self) -> Result<Stmt> {
@@ -13725,6 +13790,139 @@ mod tests {
     }
 
     #[test]
+    fn test_create_type_as_enum() {
+        let sql = b"CREATE TYPE mood AS ENUM ('sad' = 3, 'ok', 'it''s' = -7)";
+        let cmd = Parser::new(sql).next().unwrap().unwrap();
+        let Cmd::Stmt(Stmt::CreateType {
+            type_name, body, ..
+        }) = cmd
+        else {
+            panic!("expected CreateType");
+        };
+        assert_eq!(type_name, "mood");
+        assert_eq!(
+            body,
+            CreateTypeBody::Enum {
+                labels: vec![
+                    EnumLabel {
+                        label: "sad".to_string(),
+                        id: Some(3)
+                    },
+                    EnumLabel {
+                        label: "ok".to_string(),
+                        id: None
+                    },
+                    EnumLabel {
+                        label: "it's".to_string(),
+                        id: Some(-7)
+                    },
+                ],
+                identity: None
+            }
+        );
+    }
+
+    #[test]
+    fn test_create_type_as_enum_with_identity() {
+        let sql = "CREATE TYPE mood AS ENUM ('sad' = 1) IDENTITY 18446744073709551615";
+        let cmd = Parser::new(sql.as_bytes()).next().unwrap().unwrap();
+        let Cmd::Stmt(Stmt::CreateType { body, .. }) = &cmd else {
+            panic!("expected CreateType");
+        };
+        let CreateTypeBody::Enum { identity, .. } = body else {
+            panic!("expected Enum body");
+        };
+        assert_eq!(*identity, Some(u64::MAX));
+        let again = Parser::new(cmd.to_string().as_bytes())
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(cmd, again);
+        assert!(Parser::new(b"CREATE TYPE mood AS ENUM ('sad') IDENTITY -1")
+            .next()
+            .unwrap()
+            .is_err());
+    }
+
+    #[test]
+    fn test_create_type_as_enum_takes_the_smallest_and_the_largest_id() {
+        for (sql, id) in [
+            (
+                "CREATE TYPE e AS ENUM ('a' = -9223372036854775808)",
+                i64::MIN,
+            ),
+            (
+                "CREATE TYPE e AS ENUM ('a' = 9223372036854775807)",
+                i64::MAX,
+            ),
+        ] {
+            let cmd = Parser::new(sql.as_bytes()).next().unwrap().unwrap();
+            let Cmd::Stmt(Stmt::CreateType {
+                body: CreateTypeBody::Enum { labels, .. },
+                ..
+            }) = cmd
+            else {
+                panic!("expected an enum");
+            };
+            assert_eq!(labels[0].id, Some(id));
+        }
+        for sql in [
+            "CREATE TYPE e AS ENUM ('a' = 9223372036854775808)",
+            "CREATE TYPE e AS ENUM ('a' = -9223372036854775809)",
+        ] {
+            assert!(
+                Parser::new(sql.as_bytes()).next().unwrap().is_err(),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_create_type_as_enum_without_labels() {
+        let sql = "CREATE TYPE empty_mood AS ENUM ()";
+        let cmd = Parser::new(sql.as_bytes()).next().unwrap().unwrap();
+        let Cmd::Stmt(Stmt::CreateType { body, .. }) = &cmd else {
+            panic!("expected CreateType");
+        };
+        assert_eq!(
+            *body,
+            CreateTypeBody::Enum {
+                labels: Vec::new(),
+                identity: None
+            }
+        );
+        let again = Parser::new(cmd.to_string().as_bytes())
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(cmd, again);
+    }
+
+    #[test]
+    fn test_create_type_as_enum_round_trips_through_sql() {
+        let sql = "CREATE TYPE mood AS ENUM ('sad' = 3, 'ok', 'it''s' = -7)";
+        let cmd = Parser::new(sql.as_bytes()).next().unwrap().unwrap();
+        let written = cmd.to_string();
+        let again = Parser::new(written.as_bytes()).next().unwrap().unwrap();
+        assert_eq!(cmd, again);
+    }
+
+    #[test]
+    fn test_create_type_as_enum_rejects_a_label_that_is_not_a_string() {
+        for sql in [
+            "CREATE TYPE mood AS ENUM (sad)",
+            "CREATE TYPE mood AS ENUM ('sad' = ok)",
+            "CREATE TYPE mood AS ENUM ('sad',)",
+            "CREATE TYPE mood AS ENUM ('sad'",
+        ] {
+            assert!(
+                Parser::new(sql.as_bytes()).next().unwrap().is_err(),
+                "{sql} was accepted"
+            );
+        }
+    }
+
+    #[test]
     fn test_create_domain_not_null_after_default_is_not_part_of_default() {
         for (sql, expected_default, expected_not_null) in [
             ("CREATE DOMAIN n AS int DEFAULT 3 NOT NULL", "3", true),
@@ -13941,6 +14139,16 @@ mod tests {
             }
             _ => panic!("expected CreateSequence"),
         }
+    }
+
+    #[test]
+    fn test_parse_create_sequence_takes_the_smallest_minvalue() {
+        let sql = b"CREATE SEQUENCE foo MINVALUE -9223372036854775808";
+        let cmd = Parser::new(sql).next().unwrap().unwrap();
+        let Cmd::Stmt(Stmt::CreateSequence { min_value, .. }) = cmd else {
+            panic!("expected CreateSequence");
+        };
+        assert_eq!(min_value, Some(i64::MIN));
     }
 
     #[test]

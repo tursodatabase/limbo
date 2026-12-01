@@ -516,6 +516,15 @@ pub struct TypeDef {
     pub kind: TypeDefKind,
 }
 
+pub(crate) fn enum_types_not_supported() -> crate::LimboError {
+    crate::LimboError::Dialect(Box::new(crate::DialectError {
+        code: "0A000",
+        message: "CREATE TYPE ... AS ENUM is not supported yet".to_string(),
+        detail: None,
+        hint: None,
+    }))
+}
+
 impl TypeDef {
     /// Returns true if this is a STRUCT type.
     pub fn is_struct(&self) -> bool {
@@ -819,6 +828,9 @@ impl TypeDef {
                     default: default.clone(),
                 };
                 Self::from_type(&user_type, false, None, sql)
+            }
+            ast::CreateTypeBody::Enum { .. } => {
+                return Err(enum_types_not_supported());
             }
             ast::CreateTypeBody::Struct(fields) => {
                 let struct_fields: Vec<StructFieldDef> = fields

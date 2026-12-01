@@ -708,6 +708,26 @@ impl WriteSql for Stmt {
                         s.text("UNION")?;
                         write_type_fields(fields, s, context)?;
                     }
+                    CreateTypeBody::Enum { labels, identity } => {
+                        s.keyword("AS")?;
+                        s.text("ENUM")?;
+                        s.punct("(")?;
+                        for (i, label) in labels.iter().enumerate() {
+                            if i > 0 {
+                                s.punct(",")?;
+                            }
+                            s.text(&Name::exact(label.label.clone()).as_literal())?;
+                            if let Some(id) = label.id {
+                                s.punct("=")?;
+                                s.text(&id.to_string())?;
+                            }
+                        }
+                        s.punct(")")?;
+                        if let Some(identity) = identity {
+                            s.text("IDENTITY")?;
+                            s.text(&identity.to_string())?;
+                        }
+                    }
                     CreateTypeBody::CustomType {
                         params,
                         base,
