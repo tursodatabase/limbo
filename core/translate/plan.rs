@@ -1209,6 +1209,9 @@ pub enum DmlSafetyReason {
     /// so writes could invalidate the live iterator.
     IndexMethodNotMaterialized,
     FkCascade,
+    /// Foreign key constraints are on and the UPDATE changes a child key or a parent
+    /// key. SQLite then collects the rowids first and updates the rows in rowid order.
+    ForeignKeyChange,
 }
 
 /// Safety decisions made while planning UPDATE/DELETE.

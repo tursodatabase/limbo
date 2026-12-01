@@ -360,7 +360,7 @@ pub(crate) fn set_update_stmt_journal_flags(
 /// that another table references by a REPLACE conflict resolution. As in SQLite
 /// (sqlite3FkRequired), an UPDATE that changes no key column and deletes no row checks
 /// no foreign key, so a foreign key does not make it abort.
-fn update_checks_fks(
+pub(crate) fn update_checks_fks(
     connection: &Connection,
     resolver: &Resolver,
     plan: &UpdatePlan,
