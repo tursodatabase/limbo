@@ -25,7 +25,7 @@ use crate::translate::sequence::{sequence_backing_table_name, sequence_backing_t
 use crate::translate::ProgramBuilder;
 use crate::util::renamed_automatic_index_name;
 use crate::vdbe::builder::CursorType;
-use crate::vdbe::insn::{to_u32, CmpInsFlags, InsertFlags, Insn, RegisterOrLiteral};
+use crate::vdbe::insn::{to_u32, CmpInsFlags, Cookie, InsertFlags, Insn, RegisterOrLiteral};
 use crate::{CaptureDataChangesExt, Result, MAIN_DB_ID};
 
 /// The catalog of a SQLite database: a row of `sqlite_schema` per object,
@@ -679,6 +679,15 @@ fn emit_delete_temp_triggers_on_table(
                 is_index: false,
             });
             program.preassign_label_to_next_insn(temp_end_label);
+            // As in SQLite's `sqlite3DropTriggerPtr`. This also tells
+            // ROLLBACK to restore the temp triggers that `DropTable`
+            // removes from the in-memory temp schema.
+            program.emit_insn(Insn::SetCookie {
+                db: crate::TEMP_DB_ID,
+                cookie: Cookie::SchemaVersion,
+                value: (temp_schema_cookie + 1) as i32,
+                p5: 0,
+            });
         }
     }
     Ok(())
