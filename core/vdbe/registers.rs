@@ -138,7 +138,8 @@ impl Registers {
 
     /// Decode one column of a record held in a register into a distinct
     /// register. Returns `false`, and leaves `dest` unchanged, when the record
-    /// has no such column.
+    /// has no such column. The register holds a record that SorterData or
+    /// MakeRecord wrote, or a blob that Column read from a recursive CTE queue.
     // Column on a pseudo cursor, such as the rows of a sorter, runs this for
     // each row. The decoder of one column does less work than the decoder of
     // a range, also for a range of one register.
@@ -151,16 +152,20 @@ impl Registers {
     ) -> crate::Result<bool> {
         let nan_policy = self.nan_policy;
         let (source, dests) = self.read_and_write(source, dest..dest + 1);
-        let Register::Record(record) = source else {
-            crate::bail_parse_error!("non-register register in pseudo-record ({source:?})");
+        let payload = match source {
+            Register::Record(record) => record.get_payload(),
+            Register::Value(Value::Blob(blob)) => blob,
+            _ => crate::bail_parse_error!("non-register register in pseudo-record ({source:?})"),
         };
-        Ok(ValueIterator::new(record.get_payload())?
+        Ok(ValueIterator::new(payload)?
             .nth_into_register(column, &mut dests[0], nan_policy)
             .transpose()?
             .is_some())
     }
 
     /// Decode a record held in a register into a distinct range of registers.
+    /// The register holds a record that SorterData or MakeRecord wrote, or a
+    /// blob that Column read from a recursive CTE queue.
     // Column and ColumnRange on a pseudo cursor, such as the rows of a
     // sorter, run this for each row. See decode_column.
     #[inline(always)]
@@ -172,11 +177,12 @@ impl Registers {
     ) -> crate::Result<usize> {
         let nan_policy = self.nan_policy;
         let (source, dests) = self.read_and_write(source, dests);
-        let Register::Record(record) = source else {
-            crate::bail_parse_error!("non-register register in pseudo-record ({source:?})");
+        let payload = match source {
+            Register::Record(record) => record.get_payload(),
+            Register::Value(Value::Blob(blob)) => blob,
+            _ => crate::bail_parse_error!("non-register register in pseudo-record ({source:?})"),
         };
-        ValueIterator::new(record.get_payload())?
-            .decode_into_registers_after(column, dests, nan_policy)
+        ValueIterator::new(payload)?.decode_into_registers_after(column, dests, nan_policy)
     }
 
     /// Decode a field from a blob register, or write NULL for a missing field.
