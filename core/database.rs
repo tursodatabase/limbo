@@ -204,13 +204,20 @@ impl EncryptionOpts {
     /// Checks that the cipher name is known, that the key is valid hex, and that the key has the
     /// size that the cipher needs. It does not check the key against a database.
     ///
-    /// The open functions of [`Database`] call this before they open or create the database file,
-    /// so that invalid options do not leave a new, empty file. A caller that opens the file itself
-    /// and then gives the storage to [`Database::open_async`] must call it first.
+    /// The open functions of [`Database`] do this check before they open or create the database
+    /// file, so that invalid options do not leave a new, empty file. A caller that opens the file
+    /// itself and then gives the storage to [`Database::open_async`] must call it first.
     pub fn validate(&self) -> Result<()> {
+        self.parse().map(|_| ())
+    }
+
+    /// Parses the cipher name and the hex key, and checks that the key has the size that the
+    /// cipher needs. It does not check the key against a database.
+    pub(crate) fn parse(&self) -> Result<(CipherMode, EncryptionKey)> {
         let cipher = CipherMode::try_from(self.cipher.as_str())?;
         let key = EncryptionKey::from_hex_string(&self.hexkey)?;
-        cipher.check_key_size(&key)
+        cipher.check_key_size(&key)?;
+        Ok((cipher, key))
     }
 }
 
@@ -1152,12 +1159,12 @@ impl Database {
     }
 
     /// Checks the encryption options of a database that is not open yet: the opt-in first, and
-    /// then the cipher and the key. VACUUM INTO uses it for its destination, so that both report
-    /// the same error for the same options.
+    /// then the cipher and the key. Returns the cipher and the key that it parsed. VACUUM INTO
+    /// uses it for its destination, so that both report the same error for the same options.
     pub(crate) fn validate_encryption_opts(
         db_opts: &DatabaseOpts,
         encryption: &EncryptionOpts,
-    ) -> Result<()> {
+    ) -> Result<(CipherMode, EncryptionKey)> {
         if !db_opts.enable_encryption {
             return Err(LimboError::InvalidArgument(
                 "encryption is an opt in feature".into(),
@@ -1165,7 +1172,7 @@ impl Database {
         }
         // The open parses the cipher and the key only after it has opened the file. Check
         // them here, before the file is created, so that invalid options leave no empty file.
-        encryption.validate()
+        encryption.parse()
     }
 
     #[cfg(feature = "fs")]

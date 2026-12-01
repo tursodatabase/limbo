@@ -79,9 +79,8 @@ use crate::{
         insn::{IdxInsertFlags, Insn, SavepointOp},
     },
     CaptureDataChangesInfo, CdcVersion, CheckpointMode, Clock, Completion, ConnectOpts, Connection,
-    Database, DatabaseStorage, Double, EncryptionOpts, IOExt, MonotonicInstant, MvCursor,
-    OpenFlags, QueryMode, Statement, TransactionState, ValueRef, WalAutoActions, WallClockInstant,
-    MAIN_DB_ID,
+    Database, DatabaseStorage, Double, IOExt, MonotonicInstant, MvCursor, OpenFlags, QueryMode,
+    Statement, TransactionState, ValueRef, WalAutoActions, WallClockInstant, MAIN_DB_ID,
 };
 use crate::{
     error::{
@@ -191,8 +190,8 @@ use crate::connection::resolve_ext_path;
 use crate::security::roles::SessionRole;
 use crate::vdbe::builder::CursorTypeExt;
 use crate::{
-    bail_constraint_error, must_be_btree_cursor, ConstraintKind, ConstraintViolation,
-    EncryptionKey, MvStore, Pager, Result,
+    bail_constraint_error, must_be_btree_cursor, ConstraintKind, ConstraintViolation, MvStore,
+    Pager, Result,
 };
 
 type MvccCheckpointStateMachine = CheckpointStateMachine<MvccClock, DynAllocator>;
@@ -20192,11 +20191,14 @@ fn op_vacuum_into_inner(
                 // Mirror source feature flags to the output so schema replay
                 // can resolve custom types, generated columns, vtab modules, etc.
                 let output_opts = vacuum_target_opts_from_source(&source_db);
-                if let Some(encryption) = encryption_opts.as_ref() {
-                    // Check the options as the open of the destination does, before the
-                    // source transaction starts.
-                    crate::Database::validate_encryption_opts(&output_opts, encryption)?;
-                }
+                // Check the options as the open of the destination does, before the source
+                // transaction starts. Keep the cipher and the key that the check parsed.
+                let encryption = encryption_opts
+                    .as_ref()
+                    .map(|encryption| {
+                        crate::Database::validate_encryption_opts(&output_opts, encryption)
+                    })
+                    .transpose()?;
                 let output_in_memory = target.path.is_empty()
                     || target.path == crate::util::MEMORY_PATH
                     || target.mode == crate::util::OpenMode::Memory;
@@ -20258,16 +20260,10 @@ fn op_vacuum_into_inner(
                         .io
                         .block(|| pager.with_header(|header| header.reserved_space))?
                 };
-                let (encryption_key, reserved_bytes) =
-                    if let Some(EncryptionOpts { cipher, hexkey }) = encryption_opts.as_ref() {
-                        let cipher_mode = CipherMode::try_from(cipher.as_str())?;
-                        (
-                            Some(EncryptionKey::from_hex_string(hexkey)?),
-                            cipher_mode.metadata_size() as u8,
-                        )
-                    } else {
-                        (None, reserved_space)
-                    };
+                let (encryption_key, reserved_bytes) = match encryption {
+                    Some((cipher_mode, key)) => (Some(key), cipher_mode.metadata_size() as u8),
+                    None => (None, reserved_space),
+                };
                 // Like SQLite, a valid size from the last PRAGMA page_size wins over the
                 // source's, except when the source is in memory. A 512-byte page has too
                 // little usable space for more than 32 reserved bytes, so use 1024.
@@ -20283,6 +20279,13 @@ fn op_vacuum_into_inner(
                 } else {
                     page_size
                 };
+                // Built-in encryption fixes the page layout when the database is opened, so
+                // the open gets the page size. Plaintext and external-codec destinations keep
+                // the prior open-then-reset behavior, including for a live empty database in
+                // the process-wide registry.
+                let open_page_size = encryption_key
+                    .is_some()
+                    .then(|| PageSize::new(page_size).expect("valid vacuum page size"));
 
                 let (io, dest_path): (Arc<dyn crate::IO>, String) = if output_in_memory {
                     (
@@ -20301,16 +20304,10 @@ fn op_vacuum_into_inner(
                 let output_open_options = crate::OpenOptions::new(source_db.dialect())
                     .flags(OpenFlags::Create)
                     .db_opts(output_opts)
-                    .encryption(encryption_opts.clone());
-                // Built-in encryption fixes the page layout when the database is opened.
-                // Plaintext and external-codec destinations can keep the prior
-                // open-then-reset behavior, including for a live empty database in the
-                // process-wide registry.
-                let output_open_options = if encryption_opts.is_some() {
-                    output_open_options
-                        .page_size(PageSize::new(page_size).expect("valid vacuum page size"))
-                } else {
-                    output_open_options
+                    .encryption(encryption_opts);
+                let output_open_options = match open_page_size {
+                    Some(page_size) => output_open_options.page_size(page_size),
+                    None => output_open_options,
                 };
                 let output_db = match &page_codec {
                     Some(codec) => crate::Database::open(
@@ -20328,7 +20325,7 @@ fn op_vacuum_into_inner(
                             .with_encryption_key(encryption_key),
                     )?,
                 };
-                if output_conn.get_encryption_cipher_mode().is_none() {
+                if open_page_size.is_none() {
                     output_conn.reset_page_size(MAIN_DB_ID, page_size)?;
                 }
                 output_conn.set_reserved_bytes(reserved_bytes)?;
