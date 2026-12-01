@@ -449,3 +449,14 @@ test numeric-column-has-no-negative-zero {
 expect {
     0|-0
 }
+
+test json-of-a-float8-expression-writes-the-digits-of-a-float8 {
+    CREATE TABLE json_floats (b float8);
+    INSERT INTO json_floats VALUES (123456789.123);
+    SELECT to_json(b + 1), to_json(b * 2), array_to_json(ARRAY[b + 1]) FROM json_floats;
+    SELECT to_json(123456789.123::float8 + 1), to_jsonb(1e10::float8 + 1);
+}
+expect {
+    123456790.123|246913578.246|[123456790.123]
+    123456790.123|10000000001
+}

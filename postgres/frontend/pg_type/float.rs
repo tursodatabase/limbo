@@ -2,9 +2,10 @@
 
 use super::{FormatName, RegisteredType};
 use crate::error::sqlstate_error;
+use crate::functions::{float4_text, float8_text};
 use turso_core::ast;
 use turso_core::schema::{OperatorArg, OperatorSignature};
-use turso_core::types::{Conversion, TextInput, Type};
+use turso_core::types::{Conversion, TextInput, TextOutput, Type};
 use turso_core::{LimboError, Numeric, Result, Value};
 use turso_pg_parser::sqlstate::{
     SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_INVALID_TEXT_REPRESENTATION,
@@ -38,6 +39,10 @@ impl Type for Float8 {
         Some(|_, text| parse_float_text(text, Precision::Double).map(Value::from_f64))
     }
 
+    fn output(&self) -> Option<TextOutput> {
+        Some(|value| float_output(value, float8_text))
+    }
+
     fn coerce(&self) -> Option<Conversion> {
         Some(Conversion::Function(|value, _params| {
             stored(value, Precision::Double)
@@ -66,6 +71,10 @@ impl Type for Float4 {
         Some(|_, text| parse_float_text(text, Precision::Single).map(Value::from_f64))
     }
 
+    fn output(&self) -> Option<TextOutput> {
+        Some(|value| float_output(value, |number| float4_text(number as f32)))
+    }
+
     fn coerce(&self) -> Option<Conversion> {
         Some(Conversion::Function(|value, _params| {
             stored(value, Precision::Single)
@@ -74,6 +83,17 @@ impl Type for Float4 {
 
     fn operator_signatures(&self) -> Vec<OperatorSignature> {
         float_operators()
+    }
+}
+
+fn float_output(value: &Value, text: fn(f64) -> String) -> Result<String> {
+    match value {
+        Value::Numeric(Numeric::Float(number)) => Ok(text(f64::from(*number))),
+        other => Err(sqlstate_error(
+            SQLSTATE_DATATYPE_MISMATCH,
+            format!("the value {other} is not a float"),
+            None,
+        )),
     }
 }
 

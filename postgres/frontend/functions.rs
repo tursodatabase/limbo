@@ -2014,6 +2014,8 @@ enum JsonElement {
     Boolean,
     /// A JSON number, or a JSON string for Infinity and -Infinity.
     Number,
+    /// Like Number, for a float4, whose digits are those of a float4.
+    Float4,
     /// The value as it is, since it is already JSON.
     Json,
     /// The value as jsonb writes it: `{"a": 1, "b": 2}`.
@@ -2041,8 +2043,9 @@ impl JsonElement {
     fn of_type(name: &str) -> Self {
         match name {
             "boolean" => Self::Boolean,
-            "integer" | "smallint" | "bigint" | "int2" | "int4" | "int8" | "real" | "float4"
-            | "float8" | "numeric" => Self::Number,
+            "integer" | "smallint" | "bigint" | "int2" | "int4" | "int8" | "real" | "float8"
+            | "numeric" => Self::Number,
+            "float4" => Self::Float4,
             "json" => Self::Json,
             "jsonb" => Self::Jsonb,
             // A cast to bytea is a cast to blob, so a blob is a bytea.
@@ -2138,10 +2141,18 @@ fn write_json_element(
         // A numeric value is read as its text, such as `1.50`, and written as
         // numeric writes it, which is also a JSON number. NaN and the
         // infinities are not numbers, so they are strings.
-        (JsonElement::Number, Value::Text(text)) => {
+        (JsonElement::Number | JsonElement::Float4, Value::Text(text)) => {
             match turso_core::format_numeric_text(text.as_str()) {
                 Ok(number) => json.push_str(&number),
                 Err(_) => write_json_string(text.as_str(), json),
+            }
+        }
+        (JsonElement::Float4, Value::Numeric(Numeric::Float(number))) => {
+            let text = float4_text(f64::from(*number) as f32);
+            if number.is_finite() {
+                json.push_str(&text);
+            } else {
+                write_json_string(&text, json);
             }
         }
         (JsonElement::Text, Value::Numeric(number)) => {
