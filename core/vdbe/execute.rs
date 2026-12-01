@@ -3891,22 +3891,6 @@ pub fn halt(
     // counted in n_active_root_statements here.
     let can_autocommit_now = state.can_autocommit_now(connection, true);
 
-    // Check if we're resuming from a FAIL commit I/O wait.
-    // If pending_fail_error is set, we were in the middle of committing partial changes
-    // for FAIL mode and need to continue the commit, then return the stored error.
-    if let Some(pending_error) = state.pending_fail_error.take() {
-        match program.commit_txn(connection, pager.clone(), state, mv_store.as_ref(), false)? {
-            IOResult::Done(_) => {
-                index_method_on_transaction_committed_all(state, connection);
-                return Err(pending_error.into());
-            }
-            IOResult::IO(io) => {
-                state.pending_fail_error = Some(pending_error); // put it back and wait
-                return Ok(state.suspend_on_io(io));
-            }
-        }
-    }
-
     if err_code > 0 {
         vtab_rollback_all(connection)?;
     }
@@ -3955,50 +3939,20 @@ pub fn halt(
         if let Some(resolve_type) = on_error {
             return Err(LimboError::Raise(resolve_type, Box::new(error)).into());
         }
-        // For FAIL mode with autocommit, commit partial changes before returning error.
-        // This matches SQLite behavior where FAIL keeps changes made before the error.
-        // Note: ON CONFLICT FAIL does NOT apply to FK violations, so we check for those first.
-        if program.resolve_type == ResolveType::Fail && can_autocommit_now {
-            // Check for immediate FK violations - FK errors don't respect ON CONFLICT
-            if connection.foreign_keys_enabled()
-                && state.get_fk_immediate_violations_during_stmt() > 0
-            {
-                return Err(state.immediate_foreign_key_error().into());
-            }
-
-            // Maintain materialized views with the kept rows and stage every
-            // custom index before releasing the statement savepoint, then
-            // commit the partial FAIL changes. Yielding for
-            // I/O here is safe because Halt is re-entrant: the whole opcode
-            // runs again on resume, recomputes the same outcome from the same
-            // registers, and `pending_fail_error` carries the decided error
-            // across resumes further down. `halt_in_progress` keeps
-            // interrupt, deadline, and progress-handler requests from
-            // replacing the outcome while the staged work is in flight.
-            return_if_io!(
-                state,
-                program.maintain_views_for_kept_changes(state, connection, pager)
-            );
-            vtab_commit_all(connection)?;
-            return_if_io!(state, index_method_stage_statement_all(state));
-            state.end_statement(connection, pager, EndStatement::ReleaseSavepoint)?;
-
-            // Commit the transaction with partial changes
-            match program.commit_txn(connection, pager.clone(), state, mv_store.as_ref(), false)? {
-                IOResult::Done(_) => {
-                    index_method_on_transaction_committed_all(state, connection);
-                    return Err(error.into());
-                }
-                IOResult::IO(io) => {
-                    // store the error for reentrancy
-                    state.pending_fail_error = Some(error);
-                    return Ok(state.suspend_on_io(io));
-                }
-            }
+        // ON CONFLICT FAIL does not apply to foreign key violations: an
+        // autocommit FAIL statement that has an immediate violation fails
+        // with the foreign key error instead.
+        if program.resolve_type == ResolveType::Fail
+            && can_autocommit_now
+            && connection.foreign_keys_enabled()
+            && state.get_fk_immediate_violations_during_stmt() > 0
+        {
+            return Err(state.immediate_foreign_key_error().into());
         }
 
-        // For non-FAIL modes (or non-autocommit), just return the error.
-        // abort() will handle rollback based on resolve_type.
+        // abort() applies the resolve type. A FAIL error keeps the changes
+        // made before it, and the dispatch loop commits them in autocommit
+        // mode (see `Program::finish_pending_fail`).
         return Err(error.into());
     }
 
@@ -4057,30 +4011,8 @@ pub fn halt(
             }
         }
         if can_autocommit_now {
-            vtab_commit_all(connection)?;
-            return_if_io!(state, index_method_stage_statement_all(state));
-            state.end_statement(connection, pager, EndStatement::ReleaseSavepoint)?;
-            // Sequence backing-table compaction and sqlite_sequence sync
-            // are emitted as straight-line bytecode inside the
-            // nextval / advance_past / setval translators
-            // (`core/translate/sequence.rs`,
-            // `core/translate/expr/functions.rs`). By the time we reach
-            // the commit the backing tables are already single-row and
-            // `sqlite_sequence` is already in sync, so the commit does
-            // not invoke a sequence flush — keeping op_halt within the
-            // vdbe async contract.
-            let result =
-                program.commit_txn(connection, pager.clone(), state, mv_store.as_ref(), false);
-            let result = state.done_or_suspend(result);
-            // Apply deferred CDC state and reset CDC txn ID after successful commit
-            if matches!(result, Ok(InsnFunctionStepResult::Done)) {
-                index_method_on_transaction_committed_all(state, connection);
-                if let Some(cdc_info) = state.pending_cdc_info.take() {
-                    connection.set_capture_data_changes_info(cdc_info);
-                }
-                connection.set_cdc_transaction_id(-1);
-            }
-            result
+            let result = program.commit_kept_changes(state, connection, pager);
+            state.done_or_suspend(result)
         } else {
             // Another root statement may own the implicit autocommit
             // transaction. This statement can finish, but must not commit or
