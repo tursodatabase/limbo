@@ -1744,6 +1744,15 @@ fn update_write_set_reason(
             break 'requires Some(DmlSafetyReason::Trigger);
         }
 
+        // SQLite treats RETURNING as a trigger (update.c), so unless the WHERE
+        // clause finds at most one row, it collects the rowids first and then
+        // updates the rows in rowid order instead of in the order of the scan.
+        if plan.returning.as_ref().is_some_and(|r| !r.is_empty())
+            && !table_ref.op.affects_max_1_row()
+        {
+            break 'requires Some(DmlSafetyReason::Returning);
+        }
+
         // FK cascading actions on the target's parent key may fire writes on
         // other tables (CASCADE / SET NULL / SET DEFAULT). Those writes can in
         // turn fire triggers that mutate the target table while the UPDATE
