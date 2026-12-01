@@ -107,7 +107,32 @@ pub(crate) fn get_expr_affinity(expr: &ast::Expr, metadata: &impl ExprProperties
         } => metadata
             .subquery_affinity(*subquery_id, *result_reg_start)
             .unwrap_or(Affinity::None),
-        _ => Affinity::None,
+        ast::Expr::Between { .. }
+        | ast::Expr::Binary(..)
+        | ast::Expr::Case { .. }
+        | ast::Expr::DoublyQualified(..)
+        | ast::Expr::Exists(_)
+        | ast::Expr::FieldAccess { .. }
+        | ast::Expr::FunctionCall { .. }
+        | ast::Expr::FunctionCallStar { .. }
+        | ast::Expr::Id(_)
+        | ast::Expr::InList { .. }
+        | ast::Expr::InSelect { .. }
+        | ast::Expr::InTable { .. }
+        | ast::Expr::IsNull(_)
+        | ast::Expr::Like { .. }
+        | ast::Expr::Name(_)
+        | ast::Expr::NotNull(_)
+        | ast::Expr::Parenthesized(_)
+        | ast::Expr::Qualified(..)
+        | ast::Expr::Raise(..)
+        | ast::Expr::Subquery(_)
+        | ast::Expr::Unary(..)
+        | ast::Expr::Variable(_)
+        | ast::Expr::SubqueryResult { .. }
+        | ast::Expr::Default
+        | ast::Expr::Array { .. }
+        | ast::Expr::Subscript { .. } => Affinity::None,
     }
 }
 
@@ -169,7 +194,28 @@ pub(crate) fn expr_data_type(expr: &ast::Expr, metadata: &impl ExprProperties) -
             }
             res
         }
-        _ => StorageClassMask::from_numeric(),
+        ast::Expr::Between { .. }
+        | ast::Expr::Binary(..)
+        | ast::Expr::Register { .. }
+        | ast::Expr::DoublyQualified(..)
+        | ast::Expr::Exists(_)
+        | ast::Expr::FieldAccess { .. }
+        | ast::Expr::Id(_)
+        | ast::Expr::InList { .. }
+        | ast::Expr::InSelect { .. }
+        | ast::Expr::InTable { .. }
+        | ast::Expr::IsNull(_)
+        | ast::Expr::Like { .. }
+        | ast::Expr::Name(_)
+        | ast::Expr::NotNull(_)
+        | ast::Expr::Parenthesized(_)
+        | ast::Expr::Qualified(..)
+        | ast::Expr::Raise(..)
+        | ast::Expr::Unary(..)
+        | ast::Expr::SubqueryResult { .. }
+        | ast::Expr::Default
+        | ast::Expr::Array { .. }
+        | ast::Expr::Subscript { .. } => StorageClassMask::from_numeric(),
     }
 }
 
