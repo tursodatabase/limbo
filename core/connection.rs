@@ -2848,7 +2848,7 @@ impl Connection {
             // tables/indices/views from initial parse. We only need to pick up
             // entries that previously failed (e.g. virtual tables whose module
             // wasn't loaded yet). "Already exists" errors are expected and skipped.
-            let mut unbuilt = crate::schema::UnbuiltViewsAndIndexes::new();
+            let mut unbuilt = crate::schema::UnbuiltViewsAndIndexes::default();
 
             let attached_resolver = |name: &str| -> Option<usize> {
                 self.qualifiers

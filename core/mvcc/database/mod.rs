@@ -10351,7 +10351,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .new_schema(connection.db.experimental_custom_types_enabled())?;
         fresh.schema_version = schema_cookie;
         Self::rehydrate_table_valued_functions(&mut fresh, preserved_table_valued_functions);
-        let mut unbuilt = crate::schema::UnbuiltViewsAndIndexes::new();
+        let mut unbuilt = crate::schema::UnbuiltViewsAndIndexes::default();
         let syms = connection.syms.read();
         let mv_store = connection.db.get_mv_store().clone();
 

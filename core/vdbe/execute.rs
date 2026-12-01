@@ -15622,7 +15622,7 @@ fn op_parse_schema_step(state: &mut ProgramState, conn: &Arc<Connection>) -> Ins
                 conn.with_database_schema_mut(db, |schema| {
                     let attached_resolver =
                         |alias: &str| qualifiers.database_id(&crate::util::normalize_ident(alias));
-                    let mut unbuilt = crate::schema::UnbuiltViewsAndIndexes::new();
+                    let mut unbuilt = crate::schema::UnbuiltViewsAndIndexes::default();
                     for row in &rows {
                         schema.handle_schema_row(
                             &row.ty,

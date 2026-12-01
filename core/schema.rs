@@ -1053,19 +1053,13 @@ pub struct UnbuiltViewsAndIndexes {
     views: UnbuiltViews,
 }
 
-impl UnbuiltViewsAndIndexes {
-    pub fn new() -> Self {
+impl Default for UnbuiltViewsAndIndexes {
+    fn default() -> Self {
         Self {
             from_sql_indexes: crate::alloc::vec![],
             automatic_indices: HashMap::default(),
             views: UnbuiltViews::default(),
         }
-    }
-}
-
-impl Default for UnbuiltViewsAndIndexes {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -3525,7 +3519,7 @@ impl Schema {
                     pager.begin_read_tx()?;
                     state.read_tx_active = true;
 
-                    state.unbuilt = Some(UnbuiltViewsAndIndexes::new());
+                    state.unbuilt = Some(UnbuiltViewsAndIndexes::default());
 
                     state.phase = MakeFromBtreePhase::Rewinding;
                 }

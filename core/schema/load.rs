@@ -99,7 +99,7 @@ impl SchemaLoad {
     pub(crate) fn new(schema: Arc<Schema>) -> Self {
         Self {
             schema,
-            unbuilt: Some(UnbuiltViewsAndIndexes::new()),
+            unbuilt: Some(UnbuiltViewsAndIndexes::default()),
             type_sqls: Vec::new(),
         }
     }
