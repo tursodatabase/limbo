@@ -6362,8 +6362,25 @@ impl BTreeTable {
 
     /// Whether `index` is the automatic index that enforces this table's
     /// PRIMARY KEY. An INTEGER PRIMARY KEY is the rowid and has no such index.
+    /// A UNIQUE constraint on the same columns with other collations has its
+    /// own index, which this does not match.
     pub fn is_primary_key_index(&self, index: &Index) -> bool {
-        self.get_rowid_alias_column().is_none()
+        let collations_match = self
+            .unique_sets
+            .iter()
+            .find(|set| set.is_primary_key)
+            .is_none_or(|set| {
+                set.columns.len() == index.columns.len()
+                    && set
+                        .columns
+                        .iter()
+                        .zip(&index.columns)
+                        .all(|(set_col, index_col)| {
+                            set_col.collation == index_col.explicit_collation
+                        })
+            });
+        collations_match
+            && self.get_rowid_alias_column().is_none()
             && index
                 .name
                 .as_str()

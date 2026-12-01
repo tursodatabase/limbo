@@ -219,3 +219,14 @@ expect {
     sqlite_autoindex_t18_2
     ok
 }
+
+# The PRIMARY KEY index is `pk` and the UNIQUE index on the same column with
+# another collation is `u`.
+test index-list-origin-primary-key-and-collated-unique {
+    CREATE TABLE t_origin(a TEXT PRIMARY KEY, b, UNIQUE (a COLLATE nocase));
+    SELECT seq, origin FROM pragma_index_list('t_origin') ORDER BY seq;
+}
+expect {
+    0|u
+    1|pk
+}
