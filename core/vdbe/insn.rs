@@ -1897,10 +1897,15 @@ pub enum Insn {
     /// * `saved_outer_reg` — opaque snapshot of the prior mv_tx for
     ///   `db`. Format is private to the begin/commit pair; consumers
     ///   must not interpret it. `Null` when Skipped.
+    ///
+    /// Fails with `SchemaConflict` when the inner tx sees a schema cookie
+    /// other than `schema_cookie`.
     SequenceBeginInnerTx {
         db: usize,
         path_kind_reg: usize,
         saved_outer_reg: usize,
+        /// The schema cookie of `db` that the program was compiled against.
+        schema_cookie: u32,
     },
     /// Commit the autonomous inner transaction started by a matching
     /// `SequenceBeginInnerTx`. Multi-step: drives the inner's
