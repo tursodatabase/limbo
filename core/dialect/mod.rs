@@ -30,8 +30,8 @@ pub use catalog::{
     CmdContext, CmdOrigin, CreateIndex, CreateMaterializedView, CreateSchema, CreateSequence,
     CreateTable, CreateTrigger, CreateType, CreateView, CreateVirtualTable, Dependent,
     DependentObject, DropColumn, DropIndex, DropSchema, DropSequence, DropTable, DropTrigger,
-    DropType, DropView, NewOwner, OwnerColumn, RelationName, RenameColumn, RenameTable,
-    RewrittenTrigger, RewrittenView, TableText, TempTriggerOfRenamedTable,
+    DropType, DropView, EnumLabelChange, NewOwner, OwnerColumn, RelationName, RenameColumn,
+    RenameTable, RewrittenTrigger, RewrittenView, TableText, TempTriggerOfRenamedTable,
 };
 
 use crate::ast::{self, Cmd, CreateTableBody, IdentityKind, Privilege, QualifiedName, Stmt};

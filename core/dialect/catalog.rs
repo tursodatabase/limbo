@@ -50,6 +50,31 @@ pub trait Catalog: Send + Sync {
         Err(statement.not_supported())
     }
 
+    /// Whether this catalog stores the labels of enum types and gives their
+    /// ids, as PostgreSQL gives each label the oid of its `pg_enum` row. When
+    /// it does, a label in a statement has no id, and the statement calls
+    /// [`Catalog::emit_enum_labels`] while it runs.
+    fn provides_enum_label_ids(&self) -> bool {
+        false
+    }
+
+    /// Emits the bytecode that stores what `change` does to the labels of the
+    /// enum type `type_name`, in the transaction of the statement. It returns
+    /// the registers that hold the ids of the labels that `change` creates,
+    /// in the order of the labels. No id is ever given twice in one database.
+    fn emit_enum_labels(
+        &self,
+        program: &mut ProgramBuilder,
+        ctx: &CmdContext<'_>,
+        type_name: &str,
+        change: EnumLabelChange<'_>,
+    ) -> Result<Vec<usize>> {
+        let _ = (program, ctx, type_name, change);
+        Err(LimboError::InternalError(
+            "this catalog does not store the labels of enum types".to_string(),
+        ))
+    }
+
     /// Steps that read this catalog's own tables while a schema is loaded.
     /// The loader runs them after its own steps, at open and at reload.
     fn load_steps(&self) -> Vec<Box<dyn LoadStep>> {
@@ -459,6 +484,13 @@ pub struct CreateVirtualTable<'a> {
 pub struct CreateType<'a> {
     pub name: &'a str,
     pub sql: &'a TypeText,
+}
+
+/// What a statement does to the labels of an enum type.
+#[derive(Debug, Clone, Copy)]
+pub enum EnumLabelChange<'a> {
+    /// `CREATE TYPE`: these labels, in this order.
+    Create { labels: &'a [&'a str] },
 }
 
 /// A custom type or domain that the statement drops.

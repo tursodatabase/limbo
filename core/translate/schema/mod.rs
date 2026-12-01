@@ -10,7 +10,7 @@ pub(crate) use sqlite_schema_rows::{
 
 use crate::dialect::{
     AutomaticIndex, CatalogCmd, CmdContext, CreateSchema, CreateTable, CreateType,
-    CreateVirtualTable, DropSchema, DropTable, DropType, TableText,
+    CreateVirtualTable, DropSchema, DropTable, DropType, EnumLabelChange, TableText,
 };
 use crate::sync::Arc;
 use crate::LimboError;
@@ -2940,13 +2940,6 @@ pub fn translate_create_type(
     // Build canonical SQL (without IF NOT EXISTS) for persistence.
     let sql = match body {
         ast::CreateTypeBody::Enum { labels, identity } => {
-            let labels = crate::types::resolve_enum_values(labels)?
-                .into_iter()
-                .map(|value| ast::EnumLabel {
-                    label: value.label,
-                    id: Some(value.id),
-                })
-                .collect();
             if let Some(identity) = identity {
                 let holder = resolver
                     .schema()
@@ -2962,24 +2955,55 @@ pub fn translate_create_type(
             }
             let identity = identity
                 .unwrap_or_else(|| connection.get_pager().io.generate_random_number() as u64);
-            build_create_type_sql(
-                type_name,
-                &ast::CreateTypeBody::Enum {
-                    labels,
-                    identity: Some(identity),
-                },
-            )
+            let catalog = resolver.catalog.dialect.catalog();
+            if catalog.provides_enum_label_ids() {
+                if let Some(label) = labels.iter().find(|label| label.id.is_some()) {
+                    bail_parse_error!(
+                        "the id of enum label '{}' comes from the catalog, not from the statement",
+                        label.label
+                    );
+                }
+                let labelled: Vec<ast::EnumLabel> = labels
+                    .iter()
+                    .enumerate()
+                    .map(|(position, label)| ast::EnumLabel {
+                        label: label.label.clone(),
+                        id: Some(position as i64 + 1),
+                    })
+                    .collect();
+                crate::types::resolve_enum_values(&labelled)?;
+                let cmd_context = CmdContext::new(connection, resolver, MAIN_DB_ID);
+                let written: Vec<&str> = labels.iter().map(|label| label.label.as_str()).collect();
+                let id_regs = catalog.emit_enum_labels(
+                    program,
+                    &cmd_context,
+                    type_name,
+                    EnumLabelChange::Create { labels: &written },
+                )?;
+                let pieces = enum_type_sql(
+                    type_name,
+                    labels.iter().enumerate().map(|(position, label)| {
+                        (label.label.as_str(), EnumLabelId::Provided(position))
+                    }),
+                    Some(identity),
+                );
+                TypeText::Register(emit_type_sql(program, &pieces, &id_regs)?)
+            } else {
+                let labels = crate::types::resolve_enum_values(labels)?;
+                let pieces = enum_type_sql(
+                    type_name,
+                    labels
+                        .iter()
+                        .map(|value| (value.label.as_str(), EnumLabelId::Known(value.id))),
+                    Some(identity),
+                );
+                TypeText::Literal(type_sql_text(&pieces)?)
+            }
         }
-        _ => build_create_type_sql(&normalized_name, body),
+        _ => TypeText::Literal(build_create_type_sql(&normalized_name, body)?),
     };
 
-    persist_type_definition(
-        normalized_name,
-        TypeText::Literal(sql),
-        resolver,
-        connection,
-        program,
-    )
+    persist_type_definition(normalized_name, sql, resolver, connection, program)
 }
 
 /// Refuse a DECODE when the kind of value it returns can't be worked out:
@@ -3011,13 +3035,13 @@ fn check_decode_type(type_def: &TypeDef, resolver: &Resolver) -> Result<()> {
 }
 
 /// Build canonical CREATE TYPE SQL from a normalized name and parsed body.
-fn build_create_type_sql(name: &str, body: &ast::CreateTypeBody) -> String {
+fn build_create_type_sql(name: &str, body: &ast::CreateTypeBody) -> Result<String> {
     use crate::util::quote_identifier as quote_ident;
     fn quote_string_literal(s: &str) -> String {
         s.replace('\'', "''")
     }
 
-    match body {
+    Ok(match body {
         ast::CreateTypeBody::CustomType {
             params,
             base,
@@ -3090,20 +3114,17 @@ fn build_create_type_sql(name: &str, body: &ast::CreateTypeBody) -> String {
             )
         }
         ast::CreateTypeBody::Enum { labels, identity } => {
-            let label_strs: Vec<String> = labels
-                .iter()
-                .map(|label| match label.id {
-                    Some(id) => format!("'{}' = {id}", quote_string_literal(&label.label)),
-                    None => format!("'{}'", quote_string_literal(&label.label)),
-                })
-                .collect();
-            let identity =
-                identity.map_or_else(String::new, |identity| format!(" IDENTITY {identity}"));
-            format!(
-                "CREATE TYPE {} AS ENUM ({}){identity}",
-                quote_ident(name),
-                label_strs.join(", ")
-            )
+            let pieces = enum_type_sql(
+                name,
+                labels.iter().map(|label| {
+                    (
+                        label.label.as_str(),
+                        label.id.map_or(EnumLabelId::Unnumbered, EnumLabelId::Known),
+                    )
+                }),
+                *identity,
+            );
+            type_sql_text(&pieces)?
         }
         ast::CreateTypeBody::Union(fields) => {
             let variant_strs: Vec<String> = fields
@@ -3122,7 +3143,105 @@ fn build_create_type_sql(name: &str, body: &ast::CreateTypeBody) -> String {
                 variant_strs.join(", ")
             )
         }
+    })
+}
+
+/// The id of a label in the text of a CREATE TYPE statement.
+enum EnumLabelId {
+    Unnumbered,
+    Known(i64),
+    /// The id that the catalog gives to the label at this position.
+    Provided(usize),
+}
+
+/// A part of the text of a CREATE TYPE statement.
+enum TypeSqlPiece {
+    Text(String),
+    /// The id at this position of the ids that the catalog gave.
+    Id(usize),
+}
+
+/// The text of `CREATE TYPE name AS ENUM (...)`, with a piece for each id that
+/// the catalog gives.
+fn enum_type_sql<'a>(
+    name: &str,
+    labels: impl Iterator<Item = (&'a str, EnumLabelId)>,
+    identity: Option<u64>,
+) -> Vec<TypeSqlPiece> {
+    let mut pieces = Vec::new();
+    let mut text = format!(
+        "CREATE TYPE {} AS ENUM (",
+        crate::util::quote_identifier(name)
+    );
+    for (position, (label, id)) in labels.enumerate() {
+        if position > 0 {
+            text.push_str(", ");
+        }
+        text.push_str(&format!(
+            "'{}'",
+            crate::util::escape_sql_string_literal(label)
+        ));
+        match id {
+            EnumLabelId::Unnumbered => {}
+            EnumLabelId::Known(id) => text.push_str(&format!(" = {id}")),
+            EnumLabelId::Provided(at) => {
+                text.push_str(" = ");
+                pieces.push(TypeSqlPiece::Text(std::mem::take(&mut text)));
+                pieces.push(TypeSqlPiece::Id(at));
+            }
+        }
     }
+    text.push(')');
+    if let Some(identity) = identity {
+        text.push_str(&format!(" IDENTITY {identity}"));
+    }
+    pieces.push(TypeSqlPiece::Text(text));
+    pieces
+}
+
+/// The text of a statement whose pieces are all known.
+fn type_sql_text(pieces: &[TypeSqlPiece]) -> Result<String> {
+    pieces
+        .iter()
+        .map(|piece| match piece {
+            TypeSqlPiece::Text(text) => Ok(text.as_str()),
+            TypeSqlPiece::Id(_) => Err(LimboError::InternalError(
+                "the text of a type has an id that the catalog gives".to_string(),
+            )),
+        })
+        .collect()
+}
+
+/// Emits the bytecode that builds the text of a statement from its pieces,
+/// and returns the register that holds it. `id_regs` hold the ids that the
+/// catalog gave.
+fn emit_type_sql(
+    program: &mut ProgramBuilder,
+    pieces: &[TypeSqlPiece],
+    id_regs: &[usize],
+) -> Result<usize> {
+    let mut built: Option<usize> = None;
+    for piece in pieces {
+        let reg = match piece {
+            TypeSqlPiece::Text(text) => program.emit_string8_new_reg(text.clone()),
+            TypeSqlPiece::Id(at) => *id_regs.get(*at).ok_or_else(|| {
+                LimboError::InternalError(format!("the catalog gave no id at position {at}"))
+            })?,
+        };
+        built = Some(match built {
+            None => reg,
+            Some(lhs) => {
+                let dest = program.alloc_register();
+                program.emit_insn(Insn::Concat {
+                    lhs,
+                    rhs: reg,
+                    dest,
+                });
+                dest
+            }
+        });
+    }
+    built.ok_or_else(|| LimboError::InternalError("a type has no text".to_string()))
 }
 
 #[allow(clippy::too_many_arguments)]
