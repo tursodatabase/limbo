@@ -1955,10 +1955,11 @@ pub(crate) fn float8_text(value: f64) -> String {
     }
 }
 
-/// The nesting limit of the walks of JSON text in the frontend. PostgreSQL
-/// fails with the same error when the nesting uses up its stack, at a depth
-/// that depends on max_stack_depth: about 16000 levels with the default.
-const MAX_JSON_DEPTH: usize = 1000;
+/// The nesting limit of the walks of JSON text in the frontend and of a value
+/// that jsonb stores. PostgreSQL fails with the same error when the nesting
+/// uses up its stack, at a depth that depends on max_stack_depth: about 16000
+/// levels with the default.
+pub(crate) const MAX_JSON_DEPTH: usize = 1000;
 
 /// `detail` is the DETAIL of the error, as `json_errdetail` writes it.
 pub(crate) fn invalid_json(detail: Option<String>) -> LimboError {
@@ -1979,7 +1980,7 @@ pub(crate) fn unsupported_unicode_escape(detail: Option<String>) -> LimboError {
 }
 
 /// The error of a number that numeric cannot hold.
-fn numeric_overflow() -> LimboError {
+pub(crate) fn numeric_overflow() -> LimboError {
     sqlstate_error(
         SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
         "value overflows numeric format",
@@ -2079,7 +2080,7 @@ fn copy_without_null_fields(
 }
 
 /// The error of JSON text nested deeper than `MAX_JSON_DEPTH`.
-fn json_nested_too_deep() -> LimboError {
+pub(crate) fn json_nested_too_deep() -> LimboError {
     sqlstate_error(
         SQLSTATE_STATEMENT_TOO_COMPLEX,
         "stack depth limit exceeded",
@@ -2089,7 +2090,7 @@ fn json_nested_too_deep() -> LimboError {
 
 /// Moves `pos` past the white space that JSON allows: space, tab, line feed
 /// and carriage return.
-fn skip_json_whitespace(bytes: &[u8], pos: &mut usize) {
+pub(crate) fn skip_json_whitespace(bytes: &[u8], pos: &mut usize) {
     while matches!(bytes.get(*pos), Some(b' ' | b'\t' | b'\n' | b'\r')) {
         *pos += 1;
     }
@@ -2575,17 +2576,6 @@ fn hand_written_input_error(
         "timestamp" => check_temporal_input(input, "timestamp"),
         "timestamptz" => check_temporal_input(input, "timestamptz"),
         "time" => check_temporal_input(input, "time"),
-        "json" | "jsonb" => {
-            if is_valid_json(trimmed) {
-                None
-            } else {
-                let type_label = if typname == "jsonb" { "jsonb" } else { "json" };
-                Some((
-                    format!("invalid input syntax for type {type_label}: \"{input}\""),
-                    "22P02".to_string(),
-                ))
-            }
-        }
         "bytea" => {
             // Accept \x hex format
             if let Some(hex) = trimmed.strip_prefix("\\x") {
@@ -2702,62 +2692,6 @@ fn check_temporal_input(input: &str, type_name: &'static str) -> Option<(String,
         }
         Err(other) => unreachable!("temporal_encode of text failed with {other}"),
     }
-}
-
-/// Minimal JSON validation without requiring serde_json.
-fn is_valid_json(s: &str) -> bool {
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    // Quick structural check: must start with {, [, ", digit, true, false, or null
-    let first = trimmed.as_bytes()[0];
-    match first {
-        b'{' => trimmed.ends_with('}') && validate_json_braces(trimmed),
-        b'[' => trimmed.ends_with(']') && validate_json_braces(trimmed),
-        b'"' => trimmed.len() >= 2 && trimmed.ends_with('"'),
-        b't' => trimmed == "true",
-        b'f' => trimmed == "false",
-        b'n' => trimmed == "null",
-        b'0'..=b'9' | b'-' => trimmed.parse::<f64>().is_ok(),
-        _ => false,
-    }
-}
-
-/// Check that braces/brackets are balanced in a JSON string.
-fn validate_json_braces(s: &str) -> bool {
-    let mut stack = Vec::new();
-    let mut in_string = false;
-    let mut escape = false;
-
-    for ch in s.chars() {
-        if escape {
-            escape = false;
-            continue;
-        }
-        if ch == '\\' && in_string {
-            escape = true;
-            continue;
-        }
-        if ch == '"' {
-            in_string = !in_string;
-            continue;
-        }
-        if in_string {
-            continue;
-        }
-        match ch {
-            '{' => stack.push('}'),
-            '[' => stack.push(']'),
-            '}' | ']' => {
-                if stack.pop() != Some(ch) {
-                    return false;
-                }
-            }
-            _ => {}
-        }
-    }
-    stack.is_empty() && !in_string
 }
 
 /// Format a number using PG's to_char numeric format patterns.

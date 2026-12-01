@@ -8,6 +8,7 @@ mod bytea;
 mod bytea_functions;
 mod integer;
 mod integer_operators;
+mod json;
 mod oid;
 mod oid_alias;
 mod regclass;
@@ -18,6 +19,7 @@ mod vector;
 pub(crate) use bytea_functions::{bytea_to_int, int_to_bytea, register_bytea_functions};
 pub use integer::IntegerType;
 pub(crate) use integer_operators::{register_integer_operator_functions, IntegerOperator};
+pub(crate) use json::{jsonb_output, jsonb_value, JsonbValue};
 pub(crate) use oid::{check_oid_range, oid_input};
 pub(crate) use regclass::{parse_regclass, RegClassInput};
 pub(crate) use regtype::{regtype_oid_of_text, regtype_text};
@@ -191,8 +193,7 @@ pub(crate) static BUILT_IN_TYPES: [BuiltInType; 24] = built_in_types! {
     (26, "oid", "N", true, 4, true, "i", "p", 1028, ",", Support::Registered(&oid::Oid), InformationSchemaFacts::None),
     // FIXME(registered-types): oidvector has no array yet: `oidvector[]` is refused, so typarray is 0 and not the 1013 of PostgreSQL.
     (30, "oidvector", "A", false, -1, false, "i", "p", 0, ",", Support::Registered(&vector::Vector::Oid), InformationSchemaFacts::None),
-    // FIXME(registered-types): json: the frontend uses the type that core registers, which reads text in its ENCODE and has no INPUT. A json type registered in the frontend, with its INPUT, replaces this.
-    (114, "json", "U", false, -1, false, "i", "x", 199, ",", Support::NotRegistered(FormatName::Plain("json")), InformationSchemaFacts::None),
+    (114, "json", "U", false, -1, false, "i", "x", 199, ",", Support::Registered(&json::Json), InformationSchemaFacts::None),
     // FIXME(registered-types): cidr: the frontend uses the type that core registers, which does not check its text. A cidr type registered in the frontend, with its INPUT, replaces this.
     (650, "cidr", "I", false, -1, false, "i", "m", 651, ",", Support::NotRegistered(FormatName::Plain("cidr")), InformationSchemaFacts::None),
     // FIXME(registered-types): float4 is stored as the REAL of the engine, so it keeps the digits of a float8. A float4 type registered in the frontend, with its INPUT, replaces this.
@@ -216,8 +217,8 @@ pub(crate) static BUILT_IN_TYPES: [BuiltInType; 24] = built_in_types! {
     (2205, "regclass", "N", false, 4, true, "i", "p", 2210, ",", Support::Registered(&oid_alias::OidAlias::RegClass), InformationSchemaFacts::None),
     (2206, "regtype", "N", false, 4, true, "i", "p", 2211, ",", Support::Registered(&oid_alias::OidAlias::RegType), InformationSchemaFacts::None),
     (2950, "uuid", "U", false, 16, false, "c", "p", 2951, ",", Support::Registered(&uuid::Uuid), InformationSchemaFacts::None),
-    // FIXME(registered-types): jsonb: the frontend uses the type that core registers, which reads text in its ENCODE and has no INPUT. A jsonb type registered in the frontend, with its INPUT, replaces this.
-    (3802, "jsonb", "U", false, -1, false, "i", "x", 3807, ",", Support::NotRegistered(FormatName::Plain("jsonb")), InformationSchemaFacts::None),
+    // FIXME(registered-types): jsonb is stored in the binary form of SQLite's jsonb(), so DECODE gives the text that SQLite's json() writes and not the text of jsonb_out: the keys are not sorted, a duplicate key is kept and there are no spaces. That form also holds at most 500 levels of nesting. A stored form that follows PostgreSQL's JsonbValue, with an OUTPUT, replaces this.
+    (3802, "jsonb", "U", false, -1, false, "i", "x", 3807, ",", Support::Registered(&json::Jsonb), InformationSchemaFacts::None),
 };
 
 impl BuiltInType {

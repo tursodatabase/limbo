@@ -195,12 +195,16 @@ expect {
     1000|998
 }
 
+# The jsonb of core stores at most 500 levels.
+@compat-gap "type:jsonb"
 test jsonb-arrow-of-input-nested-1000-levels {
     SELECT length(((repeat('[', 1000) || repeat(']', 1000))::jsonb -> 0)::text);
 }
 expect {
     1998
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test jsonb-arrow-of-deeply-nested-input-errors {
     SELECT (repeat('[', 50000) || repeat(']', 50000))::jsonb -> 0;
@@ -606,19 +610,27 @@ expect {
     1|0|0
 }
 
+# The jsonb of core stores at most 500 levels.
+@compat-gap "type:jsonb"
 test jsonb-contains-input-nested-1000-levels {
     SELECT ((repeat('[', 1000) || repeat(']', 1000))::jsonb @> (repeat('[', 999) || repeat(']', 999))::jsonb)::int;
 }
 expect {
     1
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+# The jsonb of core stores at most 500 levels.
+@compat-gap "type:jsonb"
 test jsonb-contains-objects-nested-1000-levels {
     SELECT ((repeat('{"a":', 1000) || '1' || repeat('}', 1000))::jsonb @> (repeat('{"a":', 1000) || '1' || repeat('}', 1000))::jsonb)::int;
 }
 expect {
     1
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test jsonb-contains-of-deeply-nested-input-errors {
     SELECT '[1]'::jsonb @> (repeat('[', 50000) || repeat(']', 50000))::jsonb;

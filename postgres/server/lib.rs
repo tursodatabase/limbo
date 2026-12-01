@@ -2475,6 +2475,21 @@ mod tests {
     }
 
     #[test]
+    fn test_pg_bytes_to_value_json_and_jsonb_are_read_by_their_input() {
+        for pg_type in [Type::JSON, Type::JSONB] {
+            let text = r#"{"b": 2,  "a":1}"#;
+            let value = pg_bytes_to_value(text.as_bytes(), &pg_type, None).unwrap();
+            assert_eq!(value, Value::from_text(text.to_owned()), "{pg_type}");
+            let Err(error) = pg_bytes_to_value(b"{a:1}", &pg_type, None) else {
+                panic!("{pg_type}: no error");
+            };
+            assert_eq!(sqlstate(error), SQLSTATE_INVALID_TEXT_REPRESENTATION);
+        }
+        assert!(pg_bytes_to_value(br#""\u0000""#, &Type::JSON, None).is_ok());
+        assert!(pg_bytes_to_value(br#""\u0000""#, &Type::JSONB, None).is_err());
+    }
+
+    #[test]
     fn test_pg_bytes_to_value_integer_parse_error() {
         for text in ["not_a_number", "1.5", "1e2", ""] {
             let Err(error) = pg_bytes_to_value(text.as_bytes(), &Type::INT4, None) else {
