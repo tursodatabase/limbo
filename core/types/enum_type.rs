@@ -43,16 +43,30 @@ pub fn resolve_enum_values(labels: &[ast::EnumLabel]) -> Result<Vec<EnumValue>> 
     Ok(values)
 }
 
+/// Where the id of a label that `ADD VALUE` adds comes from.
+pub enum NewLabelId {
+    /// The id after every id the type has now and the largest id it has had
+    /// in this database, rolled back or not, so an id never means two labels.
+    AfterLargest(Option<i64>),
+    /// The catalog gives it while the statement runs.
+    Provided,
+}
+
+/// The labels of an enum type after `ALTER TYPE`, and which of them has an id
+/// that the catalog gives.
+pub struct AlteredEnum {
+    pub values: Vec<EnumValue>,
+    pub provided_at: Option<usize>,
+}
+
 /// The labels of an enum type after `ALTER TYPE` applies `body`, or None when
-/// it changes nothing (`ADD VALUE IF NOT EXISTS` of a label the type has). A
-/// label that is added gets the id after `largest_id_seen`, the largest id
-/// the type has had in this database, rolled back or not, and after every id
-/// the type has now, so an id never means two labels.
+/// it changes nothing (`ADD VALUE IF NOT EXISTS` of a label the type has).
+/// The id of a label that is added is 0 when the catalog gives it.
 pub fn alter_enum_values(
     values: &[EnumValue],
-    largest_id_seen: Option<i64>,
+    new_id: NewLabelId,
     body: &ast::AlterTypeBody,
-) -> Result<Option<Vec<EnumValue>>> {
+) -> Result<Option<AlteredEnum>> {
     let position_of = |label: &str| {
         values
             .iter()
@@ -62,6 +76,7 @@ pub fn alter_enum_values(
             })
     };
     let mut altered = values.to_vec();
+    let mut provided_at = None;
     match body {
         ast::AlterTypeBody::AddValue {
             label,
@@ -79,17 +94,25 @@ pub fn alter_enum_values(
                 Some(ast::EnumPosition::Before(other)) => position_of(other)?,
                 Some(ast::EnumPosition::After(other)) => position_of(other)? + 1,
             };
-            let id = match values
-                .iter()
-                .map(|value| value.id)
-                .chain(largest_id_seen)
-                .max()
-            {
-                None => 1,
-                Some(largest) => largest.checked_add(1).ok_or_else(|| {
-                    LimboError::ParseError(format!("no id is left for enum label '{label}'"))
-                })?,
+            let id = match new_id {
+                NewLabelId::Provided => 0,
+                NewLabelId::AfterLargest(largest_seen) => {
+                    match values
+                        .iter()
+                        .map(|value| value.id)
+                        .chain(largest_seen)
+                        .max()
+                    {
+                        None => 1,
+                        Some(largest) => largest.checked_add(1).ok_or_else(|| {
+                            LimboError::ParseError(format!(
+                                "no id is left for enum label '{label}'"
+                            ))
+                        })?,
+                    }
+                }
             };
+            provided_at = matches!(new_id, NewLabelId::Provided).then_some(at);
             altered.insert(
                 at,
                 EnumValue {
@@ -106,7 +129,10 @@ pub fn alter_enum_values(
             altered[at].label.clone_from(to);
         }
     }
-    Ok(Some(altered))
+    Ok(Some(AlteredEnum {
+        values: altered,
+        provided_at,
+    }))
 }
 
 fn already_exists(label: &str) -> LimboError {

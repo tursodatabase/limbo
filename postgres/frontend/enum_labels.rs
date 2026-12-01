@@ -26,6 +26,7 @@ use turso_pg_catalog::{CatalogTable, PgEnum};
 
 use crate::catalog::user_type_oid;
 use crate::classes::FIRST_NORMAL_OBJECT_ID;
+use crate::error::not_supported;
 use crate::unique_index::emit_unique_index_insert;
 
 const TYPID_COLUMN: usize = 1;
@@ -55,6 +56,9 @@ pub(crate) fn emit_enum_labels(
                 cursors.insert_label(program, typid_reg, position as i64 + 1, label)
             })
             .collect(),
+        EnumLabelChange::Add { .. } | EnumLabelChange::Rename { .. } => {
+            Err(not_supported("ALTER TYPE of an enum type"))
+        }
     }
 }
 

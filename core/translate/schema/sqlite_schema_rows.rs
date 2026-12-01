@@ -72,6 +72,10 @@ impl Catalog for SqliteCatalog {
                 emit_create_virtual_table_row(program, ctx, table)
             }
             CatalogCmd::CreateType(ty) => emit_create_type_row(program, ctx, ty),
+            CatalogCmd::ReplaceType(ty) => {
+                emit_delete_type_row(program, ctx, &DropType { name: ty.name })?;
+                emit_create_type_row(program, ctx, ty)
+            }
             CatalogCmd::DropType(ty) => emit_delete_type_row(program, ctx, ty),
             CatalogCmd::CreateSchema(schema) => emit_create_schema_row(program, ctx, schema),
             CatalogCmd::DropSchema(schema) => emit_delete_schema_row(program, ctx, schema),

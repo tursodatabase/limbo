@@ -2783,6 +2783,34 @@ fn validate_type_expr(expr: &ast::Expr, kind: &str, resolver: &CatalogContext) -
     Ok(())
 }
 
+/// Stores a type through the catalog, as a new row or in place of the row
+/// it has, and registers it in the schema of the connection.
+fn emit_type_definition(
+    program: &mut ProgramBuilder,
+    cmd_context: &CmdContext<'_>,
+    name: &str,
+    sql: TypeText,
+    replace: bool,
+) -> Result<()> {
+    let create = CreateType { name, sql: &sql };
+    let cmd = if replace {
+        CatalogCmd::ReplaceType(create)
+    } else {
+        CatalogCmd::CreateType(create)
+    };
+    cmd_context
+        .resolver
+        .catalog
+        .dialect
+        .catalog()
+        .emit(program, cmd_context, &cmd)?;
+    program.emit_insn(Insn::AddType {
+        db: MAIN_DB_ID,
+        sql,
+    });
+    Ok(())
+}
+
 /// Stores a new type or domain through the catalog and adds it to the
 /// schema of the connection.
 fn persist_type_definition(
@@ -2800,20 +2828,7 @@ fn persist_type_definition(
         .is_some();
 
     let cmd_context = CmdContext::new(connection, resolver, MAIN_DB_ID);
-    resolver.catalog.dialect.catalog().emit(
-        program,
-        &cmd_context,
-        &CatalogCmd::CreateType(CreateType {
-            name: &normalized_name,
-            sql: &sql,
-        }),
-    )?;
-
-    // Add the type to the in-memory registry
-    program.emit_insn(Insn::AddType {
-        db: MAIN_DB_ID,
-        sql,
-    });
+    emit_type_definition(program, &cmd_context, &normalized_name, sql, false)?;
 
     if types_table_exists {
         // Only when this path emitted no cookie above. `AddType` registers the type in the
@@ -3407,46 +3422,57 @@ pub fn translate_alter_type(
             );
         }
     }
-    let largest_id_seen = resolver.schema().enum_ranks().largest_id(identity);
-    let Some(altered) = crate::types::alter_enum_values(values, largest_id_seen, body)? else {
+    let catalog = resolver.catalog.dialect.catalog();
+    let new_id = if catalog.provides_enum_label_ids() {
+        crate::types::NewLabelId::Provided
+    } else {
+        crate::types::NewLabelId::AfterLargest(resolver.schema().enum_ranks().largest_id(identity))
+    };
+    let Some(altered) = crate::types::alter_enum_values(values, new_id, body)? else {
         return Ok(());
     };
-    let labels = altered
-        .into_iter()
-        .map(|value| ast::EnumLabel {
-            label: value.label,
-            id: Some(value.id),
-        })
-        .collect();
-    let sql = build_create_type_sql(
-        &crate::util::dequote(&type_def.name),
-        &ast::CreateTypeBody::Enum {
-            labels,
-            identity: Some(identity),
-        },
-    )?;
-
     let cmd_context = CmdContext::new(connection, resolver, MAIN_DB_ID);
-    let catalog = resolver.catalog.dialect.catalog();
-    catalog.emit(
-        program,
-        &cmd_context,
-        &CatalogCmd::DropType(DropType {
-            name: &normalized_name,
+    let id_regs = if let Some(at) = altered.provided_at {
+        catalog.emit_enum_labels(
+            program,
+            &cmd_context,
+            &type_def.name,
+            EnumLabelChange::Add {
+                label: &altered.values[at].label,
+                position: at,
+            },
+        )?
+    } else if let (true, ast::AlterTypeBody::RenameValue { from, to }) =
+        (catalog.provides_enum_label_ids(), body)
+    {
+        catalog.emit_enum_labels(
+            program,
+            &cmd_context,
+            &type_def.name,
+            EnumLabelChange::Rename { from, to },
+        )?
+    } else {
+        Vec::new()
+    };
+    let pieces = enum_type_sql(
+        &crate::util::dequote(&type_def.name),
+        altered.values.iter().enumerate().map(|(position, value)| {
+            let id = if altered.provided_at == Some(position) {
+                EnumLabelId::Provided(0)
+            } else {
+                EnumLabelId::Known(value.id)
+            };
+            (value.label.as_str(), id)
         }),
-    )?;
-    catalog.emit(
-        program,
-        &cmd_context,
-        &CatalogCmd::CreateType(CreateType {
-            name: &normalized_name,
-            sql: TypeSql::Text(&sql),
-        }),
-    )?;
-    program.emit_insn(Insn::AddType {
-        db: MAIN_DB_ID,
-        sql: TypeText::Literal(sql),
-    });
+        Some(identity),
+    );
+    let sql = if altered.provided_at.is_some() {
+        TypeText::Register(emit_type_sql(program, &pieces, &id_regs)?)
+    } else {
+        TypeText::Literal(type_sql_text(&pieces)?)
+    };
+
+    emit_type_definition(program, &cmd_context, &normalized_name, sql, true)?;
     emit_schema_cookie(resolver, program);
     Ok(())
 }

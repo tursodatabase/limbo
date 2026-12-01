@@ -209,6 +209,9 @@ pub enum CatalogCmd<'a> {
     DropTrigger(DropTrigger<'a>),
     CreateVirtualTable(CreateVirtualTable<'a>),
     CreateType(CreateType<'a>),
+    /// `ALTER TYPE` of an enum type stores the type again with its new
+    /// labels. The labels themselves are not dropped.
+    ReplaceType(CreateType<'a>),
     DropType(DropType<'a>),
     CreateSchema(CreateSchema<'a>),
     DropSchema(DropSchema<'a>),
@@ -491,6 +494,11 @@ pub struct CreateType<'a> {
 pub enum EnumLabelChange<'a> {
     /// `CREATE TYPE`: these labels, in this order.
     Create { labels: &'a [&'a str] },
+    /// `ALTER TYPE ... ADD VALUE`: `label` at `position` of the labels that
+    /// the type has afterwards, counting from 0.
+    Add { label: &'a str, position: usize },
+    /// `ALTER TYPE ... RENAME VALUE`.
+    Rename { from: &'a str, to: &'a str },
 }
 
 /// A custom type or domain that the statement drops.

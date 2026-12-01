@@ -1076,6 +1076,7 @@ impl Catalog for PostgresCatalog {
             | CatalogCmd::DropTrigger(_)
             | CatalogCmd::CreateVirtualTable(_)
             | CatalogCmd::CreateType(_)
+            | CatalogCmd::ReplaceType(_)
             | CatalogCmd::CreateSchema(_)
             | CatalogCmd::DropSchema(_) => {}
         }
