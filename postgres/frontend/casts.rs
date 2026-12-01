@@ -350,8 +350,10 @@ fn to_oid(value: &Value, source: CastType) -> Result<Value> {
 
 fn to_integer(value: &Value, source: CastType, target: CastType) -> Result<Value> {
     let number = match (value, source) {
+        // A numeric with a type modifier is stored as its text, which is cast
+        // exactly, and not through a float8.
         (Value::Text(text), CastType::Numeric) => {
-            float_to_i64(parse_numeric(text.as_str())?.round(), target)?
+            return numeric_text_to_integer(text.as_str(), target)
         }
         (Value::Numeric(Numeric::Integer(n)), Oid | RegClass | RegType) if target == Int4 => {
             i64::from(*n as u32 as i32)
@@ -371,6 +373,33 @@ fn to_integer(value: &Value, source: CastType, target: CastType) -> Result<Value
         }
         _ => return Ok(value.clone()),
     };
+    check_integer_range(number, target)?;
+    Ok(Value::from_i64(number))
+}
+
+/// The integer of type `target` that the numeric text `text` rounds to, half
+/// away from zero, as PostgreSQL casts a numeric to an integer type:
+/// `9007199254740993` stays exact and `-1.5` is -2.
+fn numeric_text_to_integer(text: &str, target: CastType) -> Result<Value> {
+    // The text is in numeric's output form: a sign, digits and a fraction,
+    // without an exponent.
+    let text = turso_core::format_numeric_text(text).map_err(|_| out_of_range(target))?;
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(digits) => (true, digits),
+        None => (false, text.as_str()),
+    };
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    let rounds_up = fraction
+        .as_bytes()
+        .first()
+        .is_some_and(|digit| *digit >= b'5');
+    let magnitude = whole
+        .parse::<i128>()
+        .ok()
+        .and_then(|whole| whole.checked_add(i128::from(rounds_up)))
+        .ok_or_else(|| out_of_range(target))?;
+    let number = if negative { -magnitude } else { magnitude };
+    let number = i64::try_from(number).map_err(|_| out_of_range(target))?;
     check_integer_range(number, target)?;
     Ok(Value::from_i64(number))
 }
