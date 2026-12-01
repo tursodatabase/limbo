@@ -371,6 +371,18 @@ impl Dialect for PostgresDialect {
         true
     }
 
+    fn unknown_qualifier_is_missing_table(&self) -> bool {
+        true
+    }
+
+    fn cte_body_sees_queries_around_its_use(&self) -> bool {
+        false
+    }
+
+    fn subquery_sees_enclosing_aliases(&self) -> bool {
+        false
+    }
+
     fn binds_names_at_create(&self) -> bool {
         true
     }

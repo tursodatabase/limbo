@@ -2,6 +2,7 @@ use crate::schema::ident::Ident;
 use std::sync::Arc;
 
 use crate::alloc::TursoSliceExt;
+use crate::dialect::SortTermMatching;
 use crate::translate::expr_context::ExprContext;
 
 use crate::ast::{self, SortOrder, SubqueryType, TableInternalId};
@@ -9,6 +10,7 @@ use rustc_hash::FxHashMap as HashMap;
 
 use super::{
     emitter::{OperationMode, Resolver, RowValueSubquery, RowValueSubqueryColumn, TranslateCtx},
+    expand::CteScope,
     plan::{Aggregate, Operation, QueryDestination, Search, SelectPlan},
     planner::{resolve_window_and_aggregate_functions, TableMask},
     select::first_aggregate_without_over_clause,
@@ -34,15 +36,15 @@ use crate::{
         },
         expr::{
             check_custom_types, get_expr_affinity, unwrap_parens, walk_expr, walk_expr_mut,
-            WalkControl,
+            BindScope, WalkControl,
         },
         insert::expr_contains_subquery,
         optimizer::optimize_select_plan,
         plan::{
             plan_has_outer_scope_dependency, plan_is_correlated, ColumnUsedMask, EvalAt, JoinInfo,
-            JoinOrderMember, JoinedTable, NonFromClauseSubquery, OuterQueryReference, Plan,
+            JoinOrderMember, JoinedTable, NonFromClauseSubquery, Plan, ResultSetColumn,
             SubqueryEvalPhase, SubqueryOrigin, SubqueryPosition, SubqueryState, TableReferences,
-            WhereTerm,
+            WhereTerm, WhereTermOrigin,
         },
         select::prepare_select_plan,
     },
@@ -242,12 +244,16 @@ pub(crate) fn mark_shared_cte_materialization_requirements(
 /// The appropriate time is determined by whether the subquery is correlated or uncorrelated;
 /// if it is uncorrelated, it can be evaluated as early as possible, but if it is correlated, it must be evaluated after all of its dependencies from the
 /// outer query are 'in scope', i.e. their cursors are open and rewound.
+///
+/// `scope` is the scope of the query without its aliases. A subquery can name
+/// the aliases of the query where the clause that contains it can.
 #[turso_macros::trace_stack]
 pub fn plan_subqueries_from_select_plan(
     program: &mut ProgramBuilder,
     plan: &mut SelectPlan,
     resolver: &Resolver,
     connection: &Arc<Connection>,
+    scope: &BindScope,
 ) -> Result<()> {
     // Common-subexpression elimination for scalar subqueries shared by GROUP BY and the SELECT
     // list (e.g. `SELECT (subq) AS rs ... GROUP BY rs`, where the GROUP BY term is a copy of the
@@ -285,6 +291,8 @@ pub fn plan_subqueries_from_select_plan(
             &mut plan.non_from_clause_subqueries,
             &mut plan.table_references,
             &mut plan.where_clause,
+            &plan.result_columns,
+            scope,
             resolver,
             connection,
             SubqueryOrigin::SelectWhere,
@@ -300,6 +308,10 @@ pub fn plan_subqueries_from_select_plan(
         }
     }
 
+    let with_aliases = BindScope {
+        aliases: &plan.result_columns,
+        ..*scope
+    };
     // GROUP BY
     if let Some(group_by) = &mut plan.group_by {
         {
@@ -317,6 +329,7 @@ pub fn plan_subqueries_from_select_plan(
                 &mut cse_map,
                 &mut same_query_map,
                 &shared_subqueries,
+                &with_aliases,
             )?;
         }
         if let Some(having) = group_by.having.as_mut() {
@@ -334,11 +347,12 @@ pub fn plan_subqueries_from_select_plan(
                 &mut cse_map,
                 &mut same_query_map,
                 &[],
+                &with_aliases,
             )?;
         }
     }
 
-    // Result columns
+    // Result columns. Like SQLite, a result column cannot name an alias.
     {
         crate::stack::trace_stack!("select_result_columns");
         plan_subqueries_with_outer_query_access(
@@ -354,12 +368,21 @@ pub fn plan_subqueries_from_select_plan(
             &mut cse_map,
             &mut same_query_map,
             &shared_subqueries,
+            scope,
         )?;
     }
 
     // ORDER BY
     {
         crate::stack::trace_stack!("select_order_by");
+        let order_by_scope = BindScope {
+            aliases: if resolver.catalog.dialect.sort_term_matching() == SortTermMatching::Sqlite {
+                &plan.result_columns
+            } else {
+                &[]
+            },
+            ..*scope
+        };
         plan_subqueries_with_outer_query_access(
             program,
             &mut plan.non_from_clause_subqueries,
@@ -373,6 +396,7 @@ pub fn plan_subqueries_from_select_plan(
             &mut cse_map,
             &mut same_query_map,
             &[],
+            &order_by_scope,
         )?;
     }
 
@@ -384,6 +408,7 @@ pub fn plan_subqueries_from_select_plan(
         connection,
         plan.limit.as_deref_mut(),
         plan.offset.as_deref_mut(),
+        scope.ctes,
         &mut cse_map,
         &mut same_query_map,
     )?;
@@ -418,6 +443,9 @@ pub fn plan_subqueries_from_select_plan(
 /// A compound SELECT's LIMIT/OFFSET applies to the compound as a whole instead of to any single
 /// arm, so it is planned by [crate::translate::select::prepare_select_plan_from_arms] rather than
 /// by [plan_subqueries_from_select_plan].
+///
+/// Like SQLite, a subquery in LIMIT or OFFSET cannot name any column or alias
+/// of the queries around it, but it can name the CTEs in `ctes`.
 #[allow(clippy::too_many_arguments)]
 #[turso_macros::trace_stack]
 pub(crate) fn plan_limit_offset_subqueries(
@@ -428,18 +456,21 @@ pub(crate) fn plan_limit_offset_subqueries(
     connection: &Arc<Connection>,
     limit: Option<&mut ast::Expr>,
     offset: Option<&mut ast::Expr>,
+    ctes: Option<&CteScope>,
     cse_map: &mut Vec<(ast::Expr, ast::Expr)>,
     same_query_map: &mut Vec<(ast::Expr, TableInternalId, SubqueryOrigin)>,
 ) -> Result<()> {
-    // LIMIT and OFFSET cannot reference columns from the outer query
-    let get_outer_query_refs = |_: &TableReferences| Ok(crate::alloc::try_vec![]?);
+    let scope = BindScope {
+        ctes,
+        ..BindScope::default()
+    };
     let mut subquery_parser = get_subquery_parser(
         program,
         out_subqueries,
         referenced_tables,
         resolver,
         connection,
-        &get_outer_query_refs,
+        &scope,
         SubqueryPosition::LimitOffset,
         SubqueryOrigin::SelectLimitOffset,
         false,
@@ -470,6 +501,7 @@ pub fn plan_subqueries_from_where_clause(
     non_from_clause_subqueries: &mut Vec<NonFromClauseSubquery>,
     table_references: &mut TableReferences,
     where_clause: &mut [WhereTerm],
+    scope: &BindScope,
     resolver: &Resolver,
     connection: &Arc<Connection>,
 ) -> Result<()> {
@@ -478,6 +510,8 @@ pub fn plan_subqueries_from_where_clause(
         non_from_clause_subqueries,
         table_references,
         where_clause,
+        &[],
+        scope,
         resolver,
         connection,
         SubqueryOrigin::DmlWhere,
@@ -489,31 +523,51 @@ pub fn plan_subqueries_from_where_clause(
     Ok(())
 }
 
-/// Compute query plans for subqueries in WHERE terms. A subquery in an ON
-/// condition cannot name the tables that the condition cannot name, so each run
-/// of terms that hide the same tables is planned together.
+/// Compute query plans for subqueries in WHERE terms. A subquery in a term
+/// can name what the term can name: a subquery in an ON condition cannot name
+/// the tables that the condition cannot name, and in PostgreSQL it cannot name
+/// `aliases`. Each run of terms that can name the same things is planned
+/// together. `scope` is the scope of the query without its aliases.
 #[allow(clippy::too_many_arguments)]
 fn plan_subqueries_from_where_terms(
     program: &mut ProgramBuilder,
     out_subqueries: &mut Vec<NonFromClauseSubquery>,
     table_references: &mut TableReferences,
     where_clause: &mut [WhereTerm],
+    aliases: &[ResultSetColumn],
+    scope: &BindScope,
     resolver: &Resolver,
     connection: &Arc<Connection>,
     origin: SubqueryOrigin,
     cse_map: &mut Vec<(ast::Expr, ast::Expr)>,
     same_query_map: &mut Vec<(ast::Expr, TableInternalId, SubqueryOrigin)>,
 ) -> Result<()> {
+    let term_aliases = |term: &WhereTerm| {
+        if where_term_can_name_aliases(term.origin, resolver) {
+            aliases
+        } else {
+            &[]
+        }
+    };
     let mut start = 0;
     while start < where_clause.len() {
         let hidden_tables = table_references
             .tables_hidden_from_term(where_clause[start].origin)
             .to_vec();
+        let run_aliases = term_aliases(&where_clause[start]);
         let end = where_clause[start..]
             .iter()
-            .position(|term| table_references.tables_hidden_from_term(term.origin) != hidden_tables)
+            .position(|term| {
+                table_references.tables_hidden_from_term(term.origin) != hidden_tables
+                    || term_aliases(term).len() != run_aliases.len()
+            })
             .map_or(where_clause.len(), |len| start + len);
-        plan_subqueries_with_outer_query_access_except(
+        let run_scope = BindScope {
+            aliases: run_aliases,
+            hidden_tables: &hidden_tables,
+            ..*scope
+        };
+        plan_subqueries_with_outer_query_access(
             program,
             out_subqueries,
             table_references,
@@ -526,11 +580,25 @@ fn plan_subqueries_from_where_terms(
             cse_map,
             same_query_map,
             &[],
-            &hidden_tables,
+            &run_scope,
         )?;
         start = end;
     }
     Ok(())
+}
+
+/// Whether a WHERE term from `origin` can name the aliases of the result
+/// columns. In SQLite every term can. In PostgreSQL an ON condition and a
+/// table-function argument cannot.
+fn where_term_can_name_aliases(origin: WhereTermOrigin, resolver: &Resolver) -> bool {
+    let dialect = &resolver.catalog.dialect;
+    match origin {
+        WhereTermOrigin::Join(_) => !dialect.join_condition_reads_only_tables_since_comma(),
+        WhereTermOrigin::TableFunction(_) => {
+            !dialect.table_function_arguments_read_only_earlier_tables()
+        }
+        _ => true,
+    }
 }
 
 /// Compute query plans for subqueries in VALUES expressions.
@@ -542,6 +610,7 @@ pub fn plan_subqueries_from_values(
     non_from_clause_subqueries: &mut Vec<NonFromClauseSubquery>,
     table_references: &mut TableReferences,
     values: &mut [Vec<Box<ast::Expr>>],
+    scope: &BindScope,
     resolver: &Resolver,
     connection: &Arc<Connection>,
 ) -> Result<()> {
@@ -558,6 +627,7 @@ pub fn plan_subqueries_from_values(
         &mut Vec::new(),
         &mut Vec::new(),
         &[],
+        scope,
     )?;
 
     update_column_used_masks(table_references, non_from_clause_subqueries)?;
@@ -572,6 +642,7 @@ pub fn plan_subqueries_from_update_sets(
     non_from_clause_subqueries: &mut Vec<NonFromClauseSubquery>,
     table_references: &mut TableReferences,
     sets: &mut [ast::Set],
+    scope: &BindScope,
     resolver: &Resolver,
     connection: &Arc<Connection>,
 ) -> Result<()> {
@@ -588,6 +659,7 @@ pub fn plan_subqueries_from_update_sets(
         &mut Vec::new(),
         &mut Vec::new(),
         &[],
+        scope,
     )?;
 
     update_column_used_masks(table_references, non_from_clause_subqueries)?;
@@ -603,6 +675,7 @@ pub fn plan_subqueries_from_returning(
     non_from_clause_subqueries: &mut Vec<NonFromClauseSubquery>,
     table_references: &mut TableReferences,
     returning: &mut [ast::ResultColumn],
+    scope: &BindScope,
     resolver: &Resolver,
     connection: &Arc<Connection>,
 ) -> Result<()> {
@@ -625,6 +698,7 @@ pub fn plan_subqueries_from_returning(
         &mut Vec::new(),
         &mut Vec::new(),
         &[],
+        scope,
     )?;
 
     update_column_used_masks(table_references, non_from_clause_subqueries)?;
@@ -634,12 +708,14 @@ pub fn plan_subqueries_from_returning(
 /// Compute query plans for subqueries in an UPSERT's DO UPDATE SET values or
 /// WHERE clause, which can reference the row of the target table that
 /// conflicted and the row that failed to insert.
+#[allow(clippy::too_many_arguments)]
 pub fn plan_subqueries_from_upsert_do_update<'a>(
     program: &mut ProgramBuilder,
     non_from_clause_subqueries: &mut Vec<NonFromClauseSubquery>,
     table_references: &mut TableReferences,
     exprs: impl Iterator<Item = &'a mut ast::Expr>,
     origin: SubqueryOrigin,
+    scope: &BindScope,
     resolver: &Resolver,
     connection: &Arc<Connection>,
 ) -> Result<()> {
@@ -661,6 +737,7 @@ pub fn plan_subqueries_from_upsert_do_update<'a>(
         &mut Vec::new(),
         &mut Vec::new(),
         &[],
+        scope,
     )?;
 
     update_column_used_masks(table_references, non_from_clause_subqueries)?;
@@ -692,11 +769,14 @@ pub fn plan_subqueries_in_expr_without_from_clause(
         &mut Vec::new(),
         &mut Vec::new(),
         &[],
+        &BindScope::default(),
     )
 }
 
-/// Compute query plans for subqueries in the WHERE clause and HAVING clause (both of which have access to the outer query scope)
+/// Compute query plans for the subqueries in `exprs`. `scope` is the scope of
+/// the clause that contains `exprs`, and the subqueries can name what it names.
 #[allow(clippy::too_many_arguments)]
+#[turso_macros::trace_stack]
 fn plan_subqueries_with_outer_query_access<'a>(
     program: &mut ProgramBuilder,
     out_subqueries: &mut Vec<NonFromClauseSubquery>,
@@ -710,48 +790,8 @@ fn plan_subqueries_with_outer_query_access<'a>(
     cse_map: &mut Vec<(ast::Expr, ast::Expr)>,
     same_query_map: &mut Vec<(ast::Expr, TableInternalId, SubqueryOrigin)>,
     shared: &[ast::Expr],
+    scope: &BindScope,
 ) -> Result<()> {
-    plan_subqueries_with_outer_query_access_except(
-        program,
-        out_subqueries,
-        referenced_tables,
-        resolver,
-        exprs,
-        connection,
-        position,
-        origin,
-        allow_correlated,
-        cse_map,
-        same_query_map,
-        shared,
-        &[],
-    )
-}
-
-/// Like [plan_subqueries_with_outer_query_access], but the subqueries cannot
-/// name the joined tables in `hidden_tables`.
-#[allow(clippy::too_many_arguments)]
-#[turso_macros::trace_stack]
-fn plan_subqueries_with_outer_query_access_except<'a>(
-    program: &mut ProgramBuilder,
-    out_subqueries: &mut Vec<NonFromClauseSubquery>,
-    referenced_tables: &mut TableReferences,
-    resolver: &Resolver,
-    exprs: impl Iterator<Item = &'a mut ast::Expr>,
-    connection: &Arc<Connection>,
-    position: SubqueryPosition,
-    origin: SubqueryOrigin,
-    allow_correlated: bool,
-    cse_map: &mut Vec<(ast::Expr, ast::Expr)>,
-    same_query_map: &mut Vec<(ast::Expr, TableInternalId, SubqueryOrigin)>,
-    shared: &[ast::Expr],
-    hidden_tables: &[TableInternalId],
-) -> Result<()> {
-    let outer_query_refs = |referenced_tables: &TableReferences| {
-        let mut outer_refs = outer_query_refs_for_correlated_subquery(referenced_tables)?;
-        outer_refs.retain(|outer_ref| !hidden_tables.contains(&outer_ref.internal_id));
-        Ok(outer_refs)
-    };
     // Only custom types and arrays fail the checks below, and without custom
     // types enabled there are neither.
     let custom_types_enabled = !resolver.schema().type_registry.is_empty();
@@ -763,7 +803,7 @@ fn plan_subqueries_with_outer_query_access_except<'a>(
             referenced_tables,
             resolver,
             connection,
-            &outer_query_refs,
+            scope,
             position,
             origin,
             allow_correlated,
@@ -787,62 +827,6 @@ fn plan_subqueries_with_outer_query_access_except<'a>(
         check_custom_types(expr, Some(referenced_tables), resolver)?;
     }
     Ok(())
-}
-
-/// Most subqueries can reference columns from the outer query,
-/// including nested cases where a subquery inside a subquery references columns from its parent's parent
-/// and so on.
-pub(crate) fn outer_query_refs_for_correlated_subquery(
-    referenced_tables: &TableReferences,
-) -> Result<crate::alloc::Vec<OuterQueryReference>> {
-    let outer_refs = referenced_tables
-        .joined_tables()
-        .iter()
-        .map(|t| {
-            // Extract cte_id from FromClauseSubquery if this is a CTE reference
-            let cte_id = match &t.table {
-                Table::FromClauseSubquery(subq) => subq.cte_id(),
-                _ => None,
-            };
-            let outer_ref = OuterQueryReference {
-                table: t.table.clone(),
-                namespace: t.namespace,
-                identifier: t.identifier.clone(),
-                has_alias: t.has_alias,
-                internal_id: t.internal_id,
-                join_info: t.join_info.clone(),
-                col_used_mask: ColumnUsedMask::default(),
-                cte_select: None,
-                cte_explicit_columns: Vec::new(),
-                cte_id,
-                cte_definition_only: false,
-                rowid_referenced: false,
-                outer_join_may_null_extend: referenced_tables
-                    .outer_join_may_null_extend(t.internal_id),
-                scope_depth: 0,
-            };
-            Ok::<_, crate::LimboError>(outer_ref)
-        })
-        .chain(referenced_tables.outer_query_refs().iter().map(|t| {
-            Ok(OuterQueryReference {
-                table: t.table.clone(),
-                namespace: t.namespace,
-                identifier: t.identifier.clone(),
-                has_alias: t.has_alias,
-                internal_id: t.internal_id,
-                join_info: t.join_info.clone(),
-                col_used_mask: ColumnUsedMask::default(),
-                cte_select: t.cte_select.clone(),
-                cte_explicit_columns: t.cte_explicit_columns.clone(),
-                cte_id: t.cte_id, // Preserve CTE ID from outer query refs
-                cte_definition_only: t.cte_definition_only,
-                rowid_referenced: false,
-                outer_join_may_null_extend: t.outer_join_may_null_extend,
-                scope_depth: t.scope_depth + 1,
-            })
-        }))
-        .try_collect::<Result<crate::alloc::Vec<_>>>()??;
-    Ok(outer_refs)
 }
 
 /// Collect every scalar-subquery (`ast::Expr::Subquery`) node that appears anywhere in `exprs`.
@@ -873,9 +857,7 @@ fn get_subquery_parser<'a>(
     referenced_tables: &'a mut TableReferences,
     resolver: &'a Resolver,
     connection: &'a Arc<Connection>,
-    get_outer_query_refs: &'a dyn Fn(
-        &TableReferences,
-    ) -> Result<crate::alloc::Vec<OuterQueryReference>>,
+    scope: &'a BindScope<'a>,
     position: SubqueryPosition,
     origin: SubqueryOrigin,
     allow_correlated: bool,
@@ -894,6 +876,15 @@ fn get_subquery_parser<'a>(
             Ok(())
         };
 
+    // `scope` is the clause that contains the subquery. Like SQLite, a subquery
+    // in LIMIT or OFFSET cannot name the tables of the queries around it.
+    let get_outer_query_refs = move |referenced_tables: &TableReferences| {
+        if position == SubqueryPosition::LimitOffset {
+            Ok(crate::alloc::try_vec![]?)
+        } else {
+            scope.flatten(referenced_tables)
+        }
+    };
     Box::new(move |expr: &mut ast::Expr| -> Result<WalkControl> {
         match expr {
             ast::Expr::Exists(_) => {
@@ -923,6 +914,7 @@ fn get_subquery_parser<'a>(
                     resolver,
                     program,
                     &outer_query_refs,
+                    Some(scope),
                     QueryDestination::ExistsSubqueryResult { result_reg },
                     connection,
                 )?;
@@ -1022,6 +1014,7 @@ fn get_subquery_parser<'a>(
                     resolver,
                     program,
                     &outer_query_refs,
+                    Some(scope),
                     QueryDestination::Unset,
                     connection,
                 )?;
@@ -1197,7 +1190,7 @@ fn get_subquery_parser<'a>(
                         &mut *referenced_tables,
                         resolver,
                         connection,
-                        get_outer_query_refs,
+                        scope,
                         position,
                         origin,
                         allow_correlated,
@@ -1211,6 +1204,7 @@ fn get_subquery_parser<'a>(
                     resolver,
                     program,
                     &outer_query_refs,
+                    Some(scope),
                     QueryDestination::Unset,
                     connection,
                 )?;

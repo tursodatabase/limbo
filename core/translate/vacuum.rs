@@ -2,9 +2,7 @@
 
 use crate::ast::{Expr, Name, SubqueryType};
 use crate::translate::emitter::Resolver;
-use crate::translate::expr::{
-    bind_and_rewrite_expr, expr_vector_size, translate_expr, BindingBehavior,
-};
+use crate::translate::expr::{bind_and_rewrite_expr, expr_vector_size, translate_expr, BindScope};
 use crate::translate::plan::{EvalAt, TableReferences};
 use crate::translate::subquery::{
     emit_non_from_clause_subquery, plan_subqueries_in_expr_without_from_clause,
@@ -44,9 +42,8 @@ pub fn translate_vacuum(
             bind_and_rewrite_expr(
                 &mut dest_expr,
                 Some(&mut TableReferences::new(vec![], vec![])),
-                None,
+                &BindScope::default(),
                 resolver,
-                BindingBehavior::ResultColumnsNotAllowed,
             )?;
             let mut subqueries = Vec::new();
             plan_subqueries_in_expr_without_from_clause(
