@@ -253,3 +253,130 @@ test from-subquery-of-scalar-subquery-reads-outer-alias {
 expect {
     6
 }
+
+# The ORDER BY of a query with one aggregate row is dropped, but its names are
+# still bound, so a subquery there that names no column is an error.
+@setup aliases
+test order-by-subquery-of-single-row-aggregate-names-unknown-column {
+    SELECT count(*) FROM t ORDER BY (SELECT nosuch);
+}
+expect error {
+    no such column: nosuch
+}
+
+# A subquery in the WHERE clause of a query with a window function can name
+# an alias of the result columns.
+@setup aliases
+test where-subquery-of-window-query-reads-alias {
+    SELECT a AS k, row_number() OVER () FROM t WHERE (SELECT k) = 1;
+}
+expect {
+    1|1
+}
+
+setup subquery_aliases {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE TABLE u(x);
+    INSERT INTO u VALUES (5);
+    CREATE TABLE r(a);
+    INSERT INTO r VALUES (1), (2), (3), (4), (5), (6);
+}
+
+# A subquery can name an alias whose value is itself a subquery.
+@setup subquery_aliases
+test where-subquery-reads-alias-of-a-constant-subquery {
+    SELECT (SELECT 7) AS q FROM t WHERE (SELECT q) = 7;
+}
+expect {
+    7
+    7
+}
+
+@setup subquery_aliases
+test where-subquery-reads-alias-of-a-correlated-subquery {
+    SELECT (SELECT b) AS q FROM t WHERE (SELECT q) = 10;
+}
+expect {
+    10
+}
+
+@setup subquery_aliases
+test order-by-subquery-reads-alias-of-a-correlated-subquery {
+    SELECT (SELECT b) AS q FROM t ORDER BY (SELECT -q);
+}
+expect {
+    20
+    10
+}
+
+@setup subquery_aliases
+test order-by-subquery-reads-alias-of-a-constant-subquery {
+    SELECT (SELECT 7) AS q FROM t ORDER BY (SELECT q);
+}
+expect {
+    7
+    7
+}
+
+@setup subquery_aliases
+test where-subquery-reads-alias-of-an-in-subquery {
+    SELECT a IN (SELECT x FROM u) AS q FROM t WHERE (SELECT q) = 0;
+}
+expect {
+    0
+    0
+}
+
+@setup subquery_aliases
+test where-subquery-reads-alias-of-a-row-value-comparison {
+    SELECT (SELECT 1, 2) = (1, 2) AS q FROM t WHERE (SELECT q);
+}
+expect {
+    1
+    1
+}
+
+@setup subquery_aliases
+test same-subquery-in-result-and-group-by {
+    SELECT (SELECT 1) FROM t GROUP BY (SELECT 1);
+}
+expect {
+    1
+}
+
+@setup subquery_aliases
+test correlated-subquery-next-to-a-window-function {
+    SELECT a, (SELECT x FROM u WHERE x > a), row_number() OVER (ORDER BY a) FROM t;
+}
+expect {
+    1|5|1
+    2|5|2
+}
+
+@setup subquery_aliases
+test window-order-by-holds-a-subquery {
+    SELECT a, sum(a) OVER (ORDER BY (SELECT a)) FROM t;
+}
+expect {
+    1|1
+    2|3
+}
+
+# Each use of an alias whose value is a subquery evaluates the subquery again,
+# as SQLite copies the expression, so the two random() values differ.
+@setup subquery_aliases
+test each-use-of-a-subquery-alias-evaluates-it-again {
+    SELECT count(*) FROM (SELECT (SELECT random()) AS q FROM r WHERE (SELECT q) = q);
+}
+expect {
+    0
+}
+
+@setup subquery_aliases
+test each-use-of-a-correlated-subquery-alias-evaluates-it-again {
+    SELECT count(*) FROM (SELECT (SELECT random() FROM r AS r2 WHERE r2.a = r.a) AS q FROM r WHERE q = q);
+}
+expect {
+    0
+}

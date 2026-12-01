@@ -812,6 +812,10 @@ pub enum SubqueryType {
     RowValue {
         result_reg_start: usize,
         num_regs: usize,
+        /// The first result column of the subquery that this expression reads.
+        /// It is 0 except for one column of a row value that was split into
+        /// its columns, as SQLite's TK_SELECT_COLUMN names its iColumn.
+        column: usize,
         /// When a second row is an error, the register that counts the
         /// subquery's rows: 0, 1, or NULL for more than one. Reading the
         /// result raises the error if it is NULL.

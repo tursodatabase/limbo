@@ -13,7 +13,6 @@ use crate::translate::emitter::{Resolver, TranslateCtx};
 use crate::translate::expr::expr_type::{
     type_of, without_domain, without_wrappers, BuiltinType, ExprType, TypeEnv,
 };
-use crate::translate::expr::BindScope;
 use crate::translate::expr::{
     custom_operator_call, emit_operator_call_on_registers,
     expr_contains_nondeterministic_scalar_function, translate_expr, translate_expr_no_constant_opt,
@@ -35,7 +34,6 @@ use crate::vdbe::insn::{
     to_u32, AggStepData, {IdxInsertFlags, InsertFlags, Insn},
 };
 use crate::vdbe::{BranchOffset, CursorID};
-use crate::Connection;
 use crate::Result;
 use crate::{turso_assert, turso_assert_eq};
 use std::mem;
@@ -107,8 +105,6 @@ pub fn plan_windows(
     program: &mut ProgramBuilder,
     plan: &mut SelectPlan,
     resolver: &Resolver,
-    connection: &Arc<Connection>,
-    scope: &BindScope,
     windows: &mut Vec<Window>,
 ) -> crate::Result<()> {
     // Remove named windows that are not referenced by any function, as they can be ignored.
@@ -122,7 +118,7 @@ pub fn plan_windows(
         );
     }
 
-    prepare_window_subquery(program, plan, resolver, connection, scope, windows, 0)
+    prepare_window_subquery(program, plan, resolver, windows, 0)
 }
 
 /// Plans the subquery of the first window in `windows`, and the subqueries of
@@ -136,17 +132,13 @@ fn prepare_window_subquery(
     program: &mut ProgramBuilder,
     outer_plan: &mut SelectPlan,
     resolver: &Resolver,
-    connection: &Arc<Connection>,
-    scope: &BindScope,
     windows: &mut Vec<Window>,
     processed_window_count: usize,
 ) -> crate::Result<()> {
     if windows.is_empty() {
-        // The innermost plan holds the original FROM/WHERE/GROUP BY plus any
-        // raw subquery expressions pushed down from outer window layers.
-        // Plan them now so they become SubqueryResult nodes with entries in
-        // non_from_clause_subqueries.
-        plan_subqueries_from_select_plan(program, outer_plan, resolver, connection, scope)?;
+        // The innermost plan holds the original FROM/WHERE/GROUP BY and the
+        // bound subqueries that they read.
+        plan_subqueries_from_select_plan(program, outer_plan, resolver)?;
         return Ok(());
     }
 
@@ -164,8 +156,6 @@ fn prepare_window_subquery(
         program,
         &mut inner_plan,
         resolver,
-        connection,
-        scope,
         windows,
         processed_window_count + 1,
     )?;
@@ -292,7 +282,7 @@ fn split_window_layer(
         outer_plan.table_references.outer_query_refs().to_vec(),
     );
 
-    let inner_plan = Box::new(SelectPlan {
+    let mut inner_plan = Box::new(SelectPlan {
         join_order: mem::replace(&mut outer_plan.join_order, new_join_order),
         table_references: mem::replace(&mut outer_plan.table_references, new_table_references),
         result_columns: subquery_result_columns,
@@ -313,7 +303,46 @@ fn split_window_layer(
         estimated_cost: None,
         simple_aggregate: None,
     });
+    move_subqueries_read_by_inner_plan(outer_plan, &mut inner_plan)?;
     Ok((Box::new(current_window), inner_plan, subquery_id))
+}
+
+/// Moves the bound subqueries that the expressions of `inner_plan` read from
+/// `outer_plan` to `inner_plan`, which evaluates them. This is like SQLite's
+/// window.c sqlite3WindowRewrite, which moves the expressions with their
+/// subqueries into the new inner SELECT.
+fn move_subqueries_read_by_inner_plan(
+    outer_plan: &mut SelectPlan,
+    inner_plan: &mut SelectPlan,
+) -> crate::Result<()> {
+    let mut read_ids = Vec::new();
+    let group_by_exprs = inner_plan.group_by.iter().flat_map(|group_by| {
+        group_by
+            .exprs
+            .iter()
+            .chain(group_by.having.iter().flatten())
+    });
+    let exprs = inner_plan
+        .where_clause
+        .iter()
+        .map(|term| &term.expr)
+        .chain(group_by_exprs)
+        .chain(inner_plan.result_columns.iter().map(|column| &column.expr))
+        .chain(inner_plan.order_by.iter().map(|(expr, _, _)| expr.as_ref()));
+    for expr in exprs {
+        walk_expr(expr, &mut |e: &Expr| -> crate::Result<WalkControl> {
+            if let Expr::SubqueryResult { subquery_id, .. } = e {
+                read_ids.push(*subquery_id);
+            }
+            Ok(WalkControl::Continue)
+        })?;
+    }
+    let (read, not_read) = mem::take(&mut outer_plan.non_from_clause_subqueries)
+        .into_iter()
+        .partition(|subquery| read_ids.contains(&subquery.internal_id));
+    inner_plan.non_from_clause_subqueries = read;
+    outer_plan.non_from_clause_subqueries = not_read;
+    Ok(())
 }
 
 /// Adds the subquery of a window, with its planned inner plan, to `outer_plan`.

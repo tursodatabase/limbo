@@ -36,6 +36,7 @@ use crate::translate::collate::check_comparable_results;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::expr_type::ExprType;
 use crate::translate::expr_context::ExprContext;
+use crate::translate::insert::expr_contains_subquery;
 use crate::translate::{roles, row_security};
 use crate::{
     incremental::view::IncrementalView,
@@ -768,6 +769,8 @@ fn prepare_recursive_cte_plan(
         input_table_id,
         recursive_compound_operator,
         resolver,
+        program,
+        connection,
     )
 }
 
@@ -892,6 +895,7 @@ fn set_recursive_input_table(
 /// Makes the plan of a recursive CTE from the plans of its initial and
 /// recursive queries. This function is not inlined, so that its values are not
 /// in the frame of [prepare_recursive_cte_plan] while the queries are planned.
+#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn finish_recursive_cte_plan(
     cte_definition: &CteDefinition,
@@ -900,6 +904,8 @@ fn finish_recursive_cte_plan(
     input_table_id: TableInternalId,
     recursive_compound_operator: ast::CompoundOperator,
     resolver: &Resolver,
+    program: &mut ProgramBuilder,
+    connection: &Arc<crate::Connection>,
 ) -> Result<Plan> {
     if initial_query.select_result_columns().len() != recursive_query.select_result_columns().len()
     {
@@ -917,10 +923,18 @@ fn finish_recursive_cte_plan(
         &recursive_query,
         resolver,
     )?;
-    let (limit, offset) = select
-        .limit
-        .clone()
-        .map_or(Ok((None, None)), |limit| parse_limit(limit, resolver))?;
+    // The emitter of a recursive CTE has no place to evaluate a subquery.
+    if let Some(limit) = &select.limit {
+        if std::iter::once(&limit.expr)
+            .chain(limit.offset.as_ref())
+            .any(|expr| expr_contains_subquery(expr))
+        {
+            crate::bail_parse_error!("Subquery is not supported in this position");
+        }
+    }
+    let (limit, offset) = select.limit.clone().map_or(Ok((None, None)), |limit| {
+        parse_limit(limit, &BindScope::default(), resolver, program, connection)
+    })?;
 
     Ok(Plan::RecursiveCte(Box::new(
         super::plan::RecursiveCtePlan {

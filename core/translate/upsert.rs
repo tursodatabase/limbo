@@ -58,8 +58,7 @@ use crate::{
             TableReferences,
         },
         subquery::{
-            emit_non_from_clause_subquery, plan_subqueries_from_returning,
-            plan_subqueries_from_upsert_do_update,
+            bind_and_plan_subqueries, emit_non_from_clause_subquery, plan_subqueries_from_returning,
         },
     },
     util::{exprs_are_equivalent, normalize_ident},
@@ -1870,7 +1869,7 @@ fn emit_do_update_subqueries<'a>(
     table_references.add_outer_query_reference(excluded);
 
     let mut subqueries = vec![];
-    plan_subqueries_from_upsert_do_update(
+    bind_and_plan_subqueries(
         program,
         &mut subqueries,
         &mut table_references,

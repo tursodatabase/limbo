@@ -15,7 +15,7 @@ use crate::translate::{
         expr_contains_function_that_changes_within_statement,
         expr_contains_nondeterministic_scalar_function, expr_vector_size, BindScope, WalkControl,
     },
-    plan::{NonFromClauseSubquery, SubqueryState},
+    plan::{NonFromClauseSubquery, SubqueryOrigin, SubqueryState},
 };
 use crate::{
     ast::Limit,
@@ -25,7 +25,9 @@ use crate::{
 };
 use crate::{
     function::{AccumulatorFunc, AggFunc, WindowFunc},
-    translate::expr::bind_and_rewrite_expr,
+    sync::Arc,
+    translate::expr::bind_names_and_subqueries,
+    vdbe::builder::ProgramBuilder,
 };
 
 /// Valid ways to refer to the rowid of a btree table.
@@ -726,13 +728,22 @@ pub fn parse_where(
     scope: &BindScope,
     out_where_clause: &mut Vec<WhereTerm>,
     resolver: &Resolver,
+    program: &mut ProgramBuilder,
+    connection: &crate::sync::Arc<crate::Connection>,
 ) -> Result<()> {
     if let Some(where_expr) = where_clause {
         let start_idx = out_where_clause.len();
         break_predicate_at_and_boundaries(*where_expr, out_where_clause);
         for expr in out_where_clause[start_idx..].iter_mut() {
             rewrite_between_exprs(&mut expr.expr, Some(resolver))?;
-            bind_and_rewrite_expr(&mut expr.expr, Some(table_references), scope, resolver)?;
+            bind_names_and_subqueries(
+                &mut expr.expr,
+                Some(table_references),
+                scope,
+                resolver,
+                program,
+                connection,
+            )?;
         }
         // BETWEEN in WHERE is rewritten to binary terms here so each side can be
         // considered independently by constraint extraction and range planning.
@@ -779,6 +790,8 @@ pub(crate) fn bind_join_conditions(
     aliases: &[ResultSetColumn],
     scope: &BindScope,
     resolver: &Resolver,
+    program: &mut ProgramBuilder,
+    connection: &Arc<crate::Connection>,
 ) -> Result<()> {
     let reads_only_tables_since_comma = resolver
         .catalog
@@ -829,11 +842,13 @@ pub(crate) fn bind_join_conditions(
             hidden_tables: &hidden_tables,
             ..*scope
         };
-        bind_and_rewrite_expr(
+        bind_names_and_subqueries(
             &mut term.expr,
             Some(table_references),
             &term_scope,
             resolver,
+            program,
+            connection,
         )?;
         if join.is_outer() || has_right_or_full_join {
             let mut names_table_to_the_right = false;
@@ -1261,6 +1276,8 @@ pub(crate) fn append_vtab_predicates_to_where_clause(
     scope: &BindScope,
     out_where_clause: &mut Vec<WhereTerm>,
     resolver: &Resolver,
+    program: &mut ProgramBuilder,
+    connection: &Arc<crate::Connection>,
 ) -> Result<()> {
     let reads_only_earlier_tables = resolver
         .catalog
@@ -1283,7 +1300,14 @@ pub(crate) fn append_vtab_predicates_to_where_clause(
         } else {
             *scope
         };
-        bind_and_rewrite_expr(&mut expr, Some(table_references), &argument_scope, resolver)?;
+        bind_names_and_subqueries(
+            &mut expr,
+            Some(table_references),
+            &argument_scope,
+            resolver,
+            program,
+            connection,
+        )?;
 
         // SQLite treats a table-function argument as an ON term for that table.
         // This keeps the term with the table when a later RIGHT JOIN adds NULL rows.
@@ -1389,12 +1413,21 @@ where
 #[turso_macros::trace_stack]
 pub fn parse_limit(
     mut limit: Limit,
+    scope: &BindScope,
     resolver: &Resolver,
+    program: &mut ProgramBuilder,
+    connection: &Arc<crate::Connection>,
 ) -> Result<(Option<Box<Expr>>, Option<Box<Expr>>)> {
-    // Like SQLite, LIMIT and OFFSET cannot name any column or alias.
-    bind_and_rewrite_expr(&mut limit.expr, None, &BindScope::default(), resolver)?;
-    if let Some(ref mut off_expr) = limit.offset {
-        bind_and_rewrite_expr(off_expr, None, &BindScope::default(), resolver)?;
+    // Like SQLite, LIMIT and OFFSET cannot name any column or alias. A
+    // subquery in them can read the CTEs of the query.
+    let scope = BindScope {
+        ctes: scope.ctes,
+        clause: SubqueryOrigin::SelectLimitOffset,
+        subqueries: scope.subqueries,
+        ..BindScope::default()
+    };
+    for expr in std::iter::once(&mut limit.expr).chain(limit.offset.as_mut()) {
+        bind_names_and_subqueries(expr, None, &scope, resolver, program, connection)?;
     }
     Ok((Some(limit.expr), limit.offset))
 }

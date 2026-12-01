@@ -444,6 +444,7 @@ pub(crate) fn row_value_component_expr(expr: &Expr, idx: usize) -> Result<Cow<'_
                 ast::SubqueryType::RowValue {
                     result_reg_start,
                     num_regs,
+                    column,
                     row_count_reg,
                 },
         } if *num_regs > 1 && idx < *num_regs => Ok(Cow::Owned(Expr::SubqueryResult {
@@ -451,8 +452,9 @@ pub(crate) fn row_value_component_expr(expr: &Expr, idx: usize) -> Result<Cow<'_
             lhs: None,
             not_in: *not_in,
             query_type: ast::SubqueryType::RowValue {
-                result_reg_start: result_reg_start + idx,
+                result_reg_start: *result_reg_start,
                 num_regs: 1,
+                column: column + idx,
                 row_count_reg: *row_count_reg,
             },
         })),

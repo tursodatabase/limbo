@@ -266,6 +266,8 @@ The IN expression tests whether a value matches any value in a list or subquery 
 ```sql
 expression [NOT] IN (value1, value2, ...)
 expression [NOT] IN (select-statement)
+expression [NOT] IN [schema-name.]table-name
+expression [NOT] IN [schema-name.]table-function(arguments)
 ```
 
 ```sql
@@ -274,6 +276,15 @@ SELECT 'red' NOT IN ('blue', 'green');   -- 1
 
 SELECT name FROM users
 WHERE id IN (SELECT user_id FROM orders WHERE total > 100);
+```
+
+A name after IN is a short form of `(SELECT * FROM name)`. The name can be a table, a view, a common table expression (CTE) or a table-valued function. The table must have one column.
+
+```sql
+SELECT 3 IN generate_series(1, 5);      -- 1
+
+SELECT name FROM users
+WHERE id IN banned_user_ids;            -- banned_user_ids has one column
 ```
 
 ## EXISTS Expression
@@ -392,6 +403,14 @@ FROM users;
 
 SELECT * FROM products
 WHERE price > (SELECT AVG(price) FROM products);
+```
+
+The `ORDER BY` of a subquery cannot name a column of an outer query, as in SQLite. It can name a result column of the subquery, and that result column can read an outer column:
+
+```sql
+SELECT k,
+    (SELECT id FROM (SELECT id, vector_distance_jaccard(t.e, q.v) AS d FROM t ORDER BY d LIMIT 1))
+FROM q;
 ```
 
 ## RAISE Function
