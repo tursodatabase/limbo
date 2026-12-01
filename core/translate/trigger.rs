@@ -409,7 +409,44 @@ impl CrossDbCheckCtx<'_> {
                 } => {
                     self.check_select(rhs)?;
                 }
-                _ => {}
+                // walk_expr visits lhs and args, but not the table name
+                ast::Expr::InTable {
+                    rhs,
+                    lhs: _lhs,
+                    not: _not,
+                    args: _args,
+                } => {
+                    self.check_qname(rhs)?;
+                }
+                ast::Expr::Between { .. }
+                | ast::Expr::Binary(..)
+                | ast::Expr::Register { .. }
+                | ast::Expr::Case { .. }
+                | ast::Expr::Cast { .. }
+                | ast::Expr::Collate(..)
+                | ast::Expr::DoublyQualified(..)
+                | ast::Expr::FieldAccess { .. }
+                | ast::Expr::FunctionCall { .. }
+                | ast::Expr::FunctionCallStar { .. }
+                | ast::Expr::MergedColumn(..)
+                | ast::Expr::Id(..)
+                | ast::Expr::Column { .. }
+                | ast::Expr::RowId { .. }
+                | ast::Expr::InList { .. }
+                | ast::Expr::IsNull(..)
+                | ast::Expr::Like { .. }
+                | ast::Expr::Literal(..)
+                | ast::Expr::Name(..)
+                | ast::Expr::NotNull(..)
+                | ast::Expr::Parenthesized(..)
+                | ast::Expr::Qualified(..)
+                | ast::Expr::Raise(..)
+                | ast::Expr::Unary(..)
+                | ast::Expr::Variable(..)
+                | ast::Expr::SubqueryResult { .. }
+                | ast::Expr::Default
+                | ast::Expr::Array { .. }
+                | ast::Expr::Subscript { .. } => {}
             }
             Ok(WalkControl::Continue)
         })?;
