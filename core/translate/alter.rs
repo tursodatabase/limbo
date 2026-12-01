@@ -4884,8 +4884,8 @@ fn validate_trigger_columns(
                 ..
             } => {
                 let cmd_table_norm = normalize_ident(tbl_name.as_str());
-                let cmd_table_cols = get_table_columns(&cmd_table_norm, cx, None);
-                let mut visible_columns = cmd_table_cols.clone().unwrap_or_default();
+                let mut visible_columns =
+                    bare_columns(get_table_columns(&cmd_table_norm, cx, None));
                 if let Some(from_clause) = from {
                     if let Some(bad) = validate_from_clause_column_refs_after_drop(
                         from_clause,
@@ -4932,13 +4932,11 @@ fn validate_trigger_columns(
                 ..
             } => {
                 let cmd_table_norm = normalize_ident(tbl_name.as_str());
-                let cmd_table_cols = get_table_columns(&cmd_table_norm, cx, None);
+                let visible_columns = bare_columns(get_table_columns(&cmd_table_norm, cx, None));
                 if let Some(ref where_expr) = where_clause {
-                    if let Some(bad) = validate_expr_column_refs_after_drop(
-                        where_expr,
-                        cmd_table_cols.as_deref().unwrap_or(&[]),
-                        cx,
-                    )? {
+                    if let Some(bad) =
+                        validate_expr_column_refs_after_drop(where_expr, &visible_columns, cx)?
+                    {
                         return Ok(Some(bad));
                     }
                 }
@@ -4970,7 +4968,7 @@ struct TriggerColumnScope<'a> {
     owning_table_columns: Option<Vec<String>>,
     /// The CTEs of the enclosing WITH clauses and their column names, the
     /// innermost last.
-    ctes: Vec<(String, Vec<String>)>,
+    ctes: Vec<(String, Vec<ColumnName>)>,
 }
 
 fn validate_trigger_table_refs_after_rename(
@@ -5135,7 +5133,7 @@ fn table_reference_exists_after_rename(
 
 fn validate_expr_column_refs_after_drop(
     expr: &ast::Expr,
-    visible_columns: &[String],
+    visible_columns: &[VisibleColumn],
     cx: &TriggerColumnScope,
 ) -> Result<Option<String>> {
     match expr {
@@ -5188,7 +5186,7 @@ fn validate_expr_column_refs_after_drop(
 
 fn validate_select_column_refs_after_drop(
     select: &ast::Select,
-    outer_visible_columns: &[String],
+    outer_visible_columns: &[VisibleColumn],
     cx: &TriggerColumnScope,
 ) -> Result<Option<String>> {
     let with_scope;
@@ -5240,10 +5238,7 @@ fn validate_select_column_refs_after_drop(
         .map(|compound| &compound.select)
         .chain(std::iter::once(&select.body.select))
         .fold(body_visible_columns, |visible, one_select| {
-            merge_column_lists(
-                &visible,
-                &crate::schema::alter_table::output_column_aliases(one_select),
-            )
+            merge_column_lists(&visible, &result_column_aliases(one_select))
         });
 
     for sorted_col in &select.order_by {
@@ -5283,7 +5278,7 @@ fn scope_with_ctes<'a>(cx: &TriggerColumnScope<'a>, with: &ast::With) -> Trigger
         } else {
             cte.columns
                 .iter()
-                .map(|column| normalize_ident(column.col_name.as_str()))
+                .map(|column| ColumnName::Named(normalize_ident(column.col_name.as_str())))
                 .collect()
         };
         scope
@@ -5295,7 +5290,7 @@ fn scope_with_ctes<'a>(cx: &TriggerColumnScope<'a>, with: &ast::With) -> Trigger
 
 fn validate_one_select_column_refs_after_drop(
     one_select: &ast::OneSelect,
-    outer_visible_columns: &[String],
+    outer_visible_columns: &[VisibleColumn],
     cx: &TriggerColumnScope,
 ) -> Result<Option<String>> {
     match one_select {
@@ -5338,10 +5333,8 @@ fn validate_one_select_column_refs_after_drop(
             // SQLite resolves a name that matches no column of the FROM
             // clause against the aliases of the result columns, in WHERE,
             // GROUP BY and HAVING as well as in ORDER BY.
-            let local_visible_columns = merge_column_lists(
-                &local_visible_columns,
-                &crate::schema::alter_table::output_column_aliases(one_select),
-            );
+            let local_visible_columns =
+                merge_column_lists(&local_visible_columns, &result_column_aliases(one_select));
 
             if let Some(where_clause) = where_clause {
                 if let Some(bad) =
@@ -5416,7 +5409,7 @@ fn validate_one_select_column_refs_after_drop(
 
 fn validate_from_clause_column_refs_after_drop(
     from_clause: &ast::FromClause,
-    outer_visible_columns: &[String],
+    outer_visible_columns: &[VisibleColumn],
     cx: &TriggerColumnScope,
 ) -> Result<Option<String>> {
     let mut visible_columns = outer_visible_columns.to_vec();
@@ -5457,7 +5450,7 @@ fn validate_from_clause_column_refs_after_drop(
 /// `FROM t, json_each(t.a)`.
 fn validate_select_table_column_refs_after_drop(
     select_table: &ast::SelectTable,
-    left_visible_columns: &[String],
+    left_visible_columns: &[VisibleColumn],
     cx: &TriggerColumnScope,
 ) -> Result<Option<String>> {
     match select_table {
@@ -5485,10 +5478,80 @@ fn validate_select_table_column_refs_after_drop(
     }
 }
 
+/// The name of a column of a table, view, CTE, subquery or table-valued
+/// function, as the trigger check sees it.
+#[derive(Clone, Debug, PartialEq)]
+enum ColumnName {
+    /// A column whose normalized name the check knows.
+    Named(String),
+    /// A column whose name the check does not work out: a subquery or CTE
+    /// column that SQLite names after the text of its expression, such as
+    /// `a+1` in `SELECT a+1 FROM t`, or a column of a table-valued function or
+    /// of a FROM item that the check cannot find. Every name resolves to it,
+    /// so the check misses a wrong name there instead of rejecting a trigger
+    /// that SQLite accepts.
+    Unnamed,
+}
+
+impl ColumnName {
+    /// Whether a reference to the normalized name `column` can resolve to
+    /// this column.
+    fn matches(&self, column: &str) -> bool {
+        match self {
+            ColumnName::Named(name) => name == column,
+            ColumnName::Unnamed => true,
+        }
+    }
+}
+
+/// A column that a column reference in a trigger can resolve to, with the
+/// qualifier the reference writes before the column name.
+#[derive(Clone, Debug, PartialEq)]
+struct VisibleColumn {
+    /// The normalized table name or alias, or `database.table`, that the
+    /// reference writes before the column. `None` for a bare column name.
+    qualifier: Option<String>,
+    name: ColumnName,
+}
+
+impl VisibleColumn {
+    fn bare(name: ColumnName) -> Self {
+        Self {
+            qualifier: None,
+            name,
+        }
+    }
+
+    fn qualified(qualifier: &str, name: ColumnName) -> Self {
+        Self {
+            qualifier: Some(qualifier.to_string()),
+            name,
+        }
+    }
+}
+
+/// `columns` as bare column names. `None`, the columns of a table that the
+/// check cannot find, gives one `Unnamed` column, so every bare name resolves.
+fn bare_columns(columns: Option<Vec<ColumnName>>) -> Vec<VisibleColumn> {
+    columns
+        .unwrap_or_else(|| vec![ColumnName::Unnamed])
+        .into_iter()
+        .map(VisibleColumn::bare)
+        .collect()
+}
+
+/// The aliases of the result columns of `one_select`, as bare column names.
+fn result_column_aliases(one_select: &ast::OneSelect) -> Vec<VisibleColumn> {
+    crate::schema::alter_table::output_column_aliases(one_select)
+        .into_iter()
+        .map(|alias| VisibleColumn::bare(ColumnName::Named(alias)))
+        .collect()
+}
+
 fn collect_from_clause_visible_columns(
     from_clause: &ast::FromClause,
     cx: &TriggerColumnScope,
-) -> Vec<String> {
+) -> Vec<VisibleColumn> {
     let mut visible_columns = collect_select_table_visible_columns(&from_clause.select, cx);
     for join in &from_clause.joins {
         visible_columns = merge_column_lists(
@@ -5502,7 +5565,7 @@ fn collect_from_clause_visible_columns(
 fn collect_select_table_visible_columns(
     select_table: &ast::SelectTable,
     cx: &TriggerColumnScope,
-) -> Vec<String> {
+) -> Vec<VisibleColumn> {
     match select_table {
         ast::SelectTable::Table(qualified_name, alias, _) => {
             collect_qualified_table_visible_columns(qualified_name, alias.as_ref(), cx)
@@ -5512,12 +5575,10 @@ fn collect_select_table_visible_columns(
         }
         ast::SelectTable::Select { select, alias, .. } => {
             let columns = subquery_output_column_names(select, cx);
-            let mut visible = columns.clone();
-            if let Some(alias) = alias {
-                let qualifier = normalize_ident(alias.name().as_str());
-                visible.extend(columns.iter().map(|column| format!("{qualifier}.{column}")));
-            }
-            visible
+            let qualifier = alias
+                .as_ref()
+                .map(|alias| normalize_ident(alias.name().as_str()));
+            columns_with_qualifiers(&columns, qualifier.as_slice())
         }
         ast::SelectTable::Sub(from_clause, alias) => {
             // A parenthesized join shows the columns of its tables. With an
@@ -5528,111 +5589,119 @@ fn collect_select_table_visible_columns(
                 return visible;
             };
             let qualifier = normalize_ident(alias.name().as_str());
-            let bare: Vec<String> = visible
+            let columns: Vec<ColumnName> = visible
                 .into_iter()
-                .filter(|name| !name.contains('.'))
+                .filter(|column| column.qualifier.is_none())
+                .map(|column| column.name)
                 .collect();
-            let qualified = bare.iter().map(|name| format!("{qualifier}.{name}"));
-            bare.iter().cloned().chain(qualified).collect()
+            columns_with_qualifiers(&columns, &[qualifier])
         }
     }
 }
 
-/// The names of the result columns of `select`, a subquery in a FROM clause.
-/// A `*` or `t.*` result column expands to the columns of the subquery's FROM
-/// clause, and a VALUES subquery names its columns column1, column2 and so on.
-fn subquery_output_column_names(select: &ast::Select, cx: &TriggerColumnScope) -> Vec<String> {
-    let one_select = &select.body.select;
-    let (columns, from) = match one_select {
+/// `columns` as bare column names and under each of `qualifiers`.
+fn columns_with_qualifiers(columns: &[ColumnName], qualifiers: &[String]) -> Vec<VisibleColumn> {
+    let bare = columns.iter().cloned().map(VisibleColumn::bare);
+    let qualified = qualifiers.iter().flat_map(|qualifier| {
+        columns
+            .iter()
+            .cloned()
+            .map(|column| VisibleColumn::qualified(qualifier, column))
+    });
+    bare.chain(qualified).collect()
+}
+
+/// The names of the result columns of `select`, a subquery in a FROM clause
+/// or the body of a CTE, as SQLite names them: by the alias when there is
+/// one, by the column name for a column reference such as `t.b` or `new.a`,
+/// and after the text of the expression otherwise, which the check does not
+/// work out. A `*` or `t.*` result column expands to the columns of the
+/// subquery's FROM clause, and a VALUES subquery names its columns column1,
+/// column2 and so on.
+fn subquery_output_column_names(select: &ast::Select, cx: &TriggerColumnScope) -> Vec<ColumnName> {
+    let (columns, from) = match &select.body.select {
         ast::OneSelect::Values(rows) => {
             let width = rows.first().map_or(0, Vec::len);
-            return (1..=width).map(|i| format!("column{i}")).collect();
+            return (1..=width)
+                .map(|i| ColumnName::Named(format!("column{i}")))
+                .collect();
         }
         ast::OneSelect::Select { columns, from, .. } => (columns, from),
     };
-    let mut names = crate::schema::alter_table::output_column_aliases(one_select);
     let from_columns = from
         .as_ref()
         .map(|from| collect_from_clause_visible_columns(from, cx))
         .unwrap_or_default();
+    let mut names = Vec::new();
     for column in columns {
         match column {
             ast::ResultColumn::Star => names.extend(
                 from_columns
                     .iter()
-                    .filter(|name| !name.contains('.'))
-                    .cloned(),
+                    .filter(|visible| visible.qualifier.is_none())
+                    .map(|visible| visible.name.clone()),
             ),
             ast::ResultColumn::TableStar(table) => {
-                let prefix = format!("{}.", normalize_ident(table.as_str()));
-                names.extend(
-                    from_columns
-                        .iter()
-                        .filter_map(|name| name.strip_prefix(prefix.as_str()))
-                        .filter(|name| !name.contains('.'))
-                        .map(str::to_string),
-                );
+                let qualifier = normalize_ident(table.as_str());
+                let expanded: Vec<ColumnName> = from_columns
+                    .iter()
+                    .filter(|visible| visible.qualifier.as_deref() == Some(qualifier.as_str()))
+                    .map(|visible| visible.name.clone())
+                    .collect();
+                if expanded.is_empty() {
+                    names.push(ColumnName::Unnamed);
+                } else {
+                    names.extend(expanded);
+                }
             }
             ast::ResultColumn::Expr(expr, alias) => {
-                let named_by_user = alias.as_ref().is_some_and(ast::As::is_explicit);
-                let is_column_ref = matches!(
-                    expr.as_ref(),
-                    ast::Expr::Id(_)
-                        | ast::Expr::Name(_)
-                        | ast::Expr::Qualified(..)
-                        | ast::Expr::DoublyQualified(..)
-                );
-                if !named_by_user && !is_column_ref && !names.iter().any(|n| n == UNNAMED_COLUMN) {
-                    names.push(UNNAMED_COLUMN.to_string());
-                }
+                let name = match (alias, expr.as_ref()) {
+                    (Some(alias), _) if alias.is_explicit() => {
+                        ColumnName::Named(normalize_ident(alias.name().as_str()))
+                    }
+                    (_, ast::Expr::Id(name) | ast::Expr::Name(name))
+                    | (_, ast::Expr::Qualified(_, name))
+                    | (_, ast::Expr::DoublyQualified(_, _, name)) => {
+                        ColumnName::Named(normalize_ident(name.as_str()))
+                    }
+                    _ => ColumnName::Unnamed,
+                };
+                names.push(name);
             }
         }
     }
     names
 }
 
-/// Stands for a result column of a subquery or CTE that SQLite names after the
-/// text of its expression, such as `a+1` in `SELECT a+1 FROM t`. That text is
-/// not kept exactly, so any name resolves against a column list that has this
-/// entry.
-const UNNAMED_COLUMN: &str = "\0unnamed";
-
 fn collect_qualified_table_visible_columns(
     qualified_name: &ast::QualifiedName,
     alias: Option<&ast::As>,
     cx: &TriggerColumnScope,
-) -> Vec<String> {
+) -> Vec<VisibleColumn> {
+    let table = normalize_ident(qualified_name.name.as_str());
     let columns = get_table_columns(
-        &normalize_ident(qualified_name.name.as_str()),
+        &table,
         cx,
         qualified_name.namespace.as_ref().map(|name| name.as_str()),
     )
-    .unwrap_or_default();
-    let qualifier = alias.map_or_else(
-        || normalize_ident(qualified_name.name.as_str()),
+    .unwrap_or_else(|| vec![ColumnName::Unnamed]);
+    let mut qualifiers = vec![alias.map_or_else(
+        || table.clone(),
         |alias| normalize_ident(alias.name().as_str()),
-    );
-    let mut visible = columns.clone();
-    visible.extend(columns.iter().map(|column| format!("{qualifier}.{column}")));
+    )];
     if alias.is_none() {
         if let Some(db_name) = &qualified_name.namespace {
-            let database = normalize_ident(db_name.as_str());
-            let table = normalize_ident(qualified_name.name.as_str());
-            visible.extend(
-                columns
-                    .iter()
-                    .map(|column| format!("{database}.{table}.{column}")),
-            );
+            qualifiers.push(format!("{}.{table}", normalize_ident(db_name.as_str())));
         }
     }
-    visible
+    columns_with_qualifiers(&columns, &qualifiers)
 }
 
 /// Check a single expression node for invalid column references after a DROP COLUMN.
 /// Returns `Some(bad_column_description)` if invalid, `None` if OK.
 fn check_column_ref_valid(
     e: &ast::Expr,
-    valid_columns: &[String],
+    valid_columns: &[VisibleColumn],
     cx: &TriggerColumnScope,
 ) -> Option<String> {
     match e {
@@ -5641,10 +5710,10 @@ fn check_column_ref_valid(
             // With double-quoted string literals enabled, a double-quoted
             // name that is no column is a string, as when the trigger runs.
             let is_string_literal = col.quoted_with('"') && cx.resolver.dqs_dml.is_enabled();
-            if !valid_columns.contains(&col_norm)
-                && !valid_columns.iter().any(|valid| valid == UNNAMED_COLUMN)
-                && !is_string_literal
-            {
+            let resolves = valid_columns
+                .iter()
+                .any(|valid| valid.qualifier.is_none() && valid.name.matches(&col_norm));
+            if !resolves && !is_string_literal {
                 return Some(col.to_string());
             }
         }
@@ -5659,23 +5728,14 @@ fn check_column_ref_valid(
                     }
                 }
             } else {
-                let qualified_col = format!("{ns_norm}.{col_norm}");
-                if valid_columns.contains(&qualified_col)
-                    || valid_columns.contains(&format!("{ns_norm}.{UNNAMED_COLUMN}"))
-                {
-                    return None;
-                }
-                let qualifier_prefix = format!("{ns_norm}.");
-                if valid_columns
-                    .iter()
-                    .any(|valid| valid.starts_with(&qualifier_prefix))
-                {
-                    return Some(format!("{ns}.{col}"));
+                match lookup_qualified_column(valid_columns, &ns_norm, &col_norm) {
+                    QualifiedLookup::Found => return None,
+                    QualifiedLookup::NoSuchColumn => return Some(format!("{ns}.{col}")),
+                    QualifiedLookup::NoSuchQualifier => {}
                 }
                 // table.col — validate against that table's columns
-                let table_cols = get_table_columns(&ns_norm, cx, None);
-                if let Some(cols) = table_cols {
-                    if !cols.contains(&col_norm) && !cols.iter().any(|c| c == UNNAMED_COLUMN) {
+                if let Some(cols) = get_table_columns(&ns_norm, cx, None) {
+                    if !cols.iter().any(|c| c.matches(&col_norm)) {
                         return Some(format!("{ns}.{col}"));
                     }
                 }
@@ -5685,20 +5745,16 @@ fn check_column_ref_valid(
             let database_norm = normalize_ident(db_name.as_str());
             let table_norm = normalize_ident(table_name.as_str());
             let col_norm = normalize_ident(col.as_str());
-            let qualifier_prefix = format!("{database_norm}.{table_norm}.");
-            let qualified_col = format!("{qualifier_prefix}{col_norm}");
-            if valid_columns.contains(&qualified_col) {
-                return None;
+            let qualifier = format!("{database_norm}.{table_norm}");
+            match lookup_qualified_column(valid_columns, &qualifier, &col_norm) {
+                QualifiedLookup::Found => return None,
+                QualifiedLookup::NoSuchColumn => {
+                    return Some(format!("{db_name}.{table_name}.{col}"))
+                }
+                QualifiedLookup::NoSuchQualifier => {}
             }
-            if valid_columns
-                .iter()
-                .any(|valid| valid.starts_with(&qualifier_prefix))
-            {
-                return Some(format!("{db_name}.{table_name}.{col}"));
-            }
-            let table_cols = get_table_columns(&table_norm, cx, Some(db_name.as_str()));
-            if let Some(cols) = table_cols {
-                if !cols.contains(&col_norm) {
+            if let Some(cols) = get_table_columns(&table_norm, cx, Some(db_name.as_str())) {
+                if !cols.iter().any(|c| c.matches(&col_norm)) {
                     return Some(format!("{db_name}.{table_name}.{col}"));
                 }
             }
@@ -5708,12 +5764,42 @@ fn check_column_ref_valid(
     None
 }
 
+/// How a column reference `qualifier.column` resolves in a list of visible
+/// columns.
+enum QualifiedLookup {
+    /// A visible column under `qualifier` matches `column`.
+    Found,
+    /// Columns are visible under `qualifier`, but none matches `column`.
+    NoSuchColumn,
+    /// No column is visible under `qualifier`.
+    NoSuchQualifier,
+}
+
+fn lookup_qualified_column(
+    visible_columns: &[VisibleColumn],
+    qualifier: &str,
+    column: &str,
+) -> QualifiedLookup {
+    let mut under_qualifier = visible_columns
+        .iter()
+        .filter(|visible| visible.qualifier.as_deref() == Some(qualifier))
+        .peekable();
+    if under_qualifier.peek().is_none() {
+        return QualifiedLookup::NoSuchQualifier;
+    }
+    if under_qualifier.any(|visible| visible.name.matches(column)) {
+        QualifiedLookup::Found
+    } else {
+        QualifiedLookup::NoSuchColumn
+    }
+}
+
 /// Get the column names for a table, using the post-drop schema if it's the altered table.
 fn get_table_columns(
     table_name_norm: &str,
     cx: &TriggerColumnScope,
     explicit_db_name: Option<&str>,
-) -> Option<Vec<String>> {
+) -> Option<Vec<ColumnName>> {
     if explicit_db_name.is_none() {
         if let Some((_, columns)) = cx
             .ctes
@@ -5731,10 +5817,10 @@ fn get_table_columns(
         explicit_db_name,
     )?;
 
-    if lookup_namespace.database_id == cx.altered_database_id
+    let names = if lookup_namespace.database_id == cx.altered_database_id
         && table_name_norm == cx.altered_table_norm
     {
-        Some(referenceable_column_names(cx.post_drop_table))
+        referenceable_column_names(cx.post_drop_table)
     } else {
         cx.resolver.with_schema(lookup_namespace.database_id, |s| {
             if let Some(table) = s.get_table(lookup_namespace.id, table_name_norm) {
@@ -5745,8 +5831,9 @@ fn get_table_columns(
             }
             s.get_view(lookup_namespace.id, table_name_norm)
                 .map(|view| column_names(&view.columns))
-        })
-    }
+        })?
+    };
+    Some(names.into_iter().map(ColumnName::Named).collect())
 }
 
 fn trigger_table_namespace(
@@ -5819,7 +5906,7 @@ fn resolve_trigger_command_table_for_alter(
     }
 }
 
-fn merge_column_lists(left: &[String], right: &[String]) -> Vec<String> {
+fn merge_column_lists<T: Clone + PartialEq>(left: &[T], right: &[T]) -> Vec<T> {
     let mut result = left.to_vec();
     for col in right {
         if !result.contains(col) {
