@@ -350,16 +350,13 @@ impl fmt::Display for SelectStatement {
     }
 }
 
-/// Generate a SELECT statement that returns exactly one column.
-/// Used for IN subqueries.
-///
-/// Turso bug: row-value IN, as in (a, b) IN (SELECT x, y ...), was not
-/// supported, so only single-column subqueries are generated. This does not
-/// reproduce now; see the comment in `expression.rs`.
-pub fn select_single_column_for_table(
+/// Generate a SELECT statement that returns exactly `width` distinct columns
+/// of `table`, for a scalar subquery (`width` 1) or an IN subquery.
+pub fn select_columns_for_table(
     table: &TableRef,
     schema: &Schema,
     profile: &StatementProfile,
+    width: usize,
 ) -> BoxedStrategy<SelectStatement> {
     let table_name = table.qualified_name();
     let col_names: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
@@ -368,9 +365,12 @@ pub fn select_single_column_for_table(
     let limit_range = select_profile.limit_range.clone();
     let offset_range = select_profile.offset_range.clone();
 
-    // Generate exactly one column
-    let columns_strategy =
-        proptest::sample::select(col_names).prop_map(|col| vec![Expression::Column(col)]);
+    assert!(
+        (1..=col_names.len()).contains(&width),
+        "a subquery of {width} columns needs a table with at least that many columns"
+    );
+    let columns_strategy = proptest::sample::subsequence(col_names, width)
+        .prop_map(|cols| cols.into_iter().map(Expression::Column).collect());
 
     (
         columns_strategy,
