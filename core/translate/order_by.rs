@@ -56,7 +56,7 @@ fn result_column_custom_type_info<'a>(
 /// the type: the sort key holds the column's stored form, so that the sorter
 /// compares stored values. An array of the type holds the values of its
 /// elements instead, as it does everywhere outside its column.
-fn sort_key_stored_form_type(
+pub(crate) fn sort_key_stored_form_type(
     expr: &ast::Expr,
     referenced_tables: &TableReferences,
     schema: &Schema,

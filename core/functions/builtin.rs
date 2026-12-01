@@ -1118,8 +1118,8 @@ pub fn call_builtin_scalar(
             Ok(match (lhs_val, rhs_val) {
                 (Value::Null, _) | (_, Value::Null) => Value::Null,
                 _ => {
-                    let left = Decimal::from_value(lhs_val)?;
-                    let right = Decimal::from_value(rhs_val)?;
+                    let left = numeric_operand(lhs_val)?;
+                    let right = numeric_operand(rhs_val)?;
                     let result = match func {
                         ScalarFunc::NumericAdd => left.add(&right),
                         ScalarFunc::NumericSub => left.sub(&right),
@@ -1136,7 +1136,7 @@ pub fn call_builtin_scalar(
             check_arg_count(args, 1)?;
             Ok(match args[0].get_value() {
                 Value::Null => Value::Null,
-                val => Value::build_text(Decimal::from_value(val)?.neg().to_string()),
+                val => Value::build_text(numeric_operand(val)?.neg().to_string()),
             })
         }
         ScalarFunc::DatePlus | ScalarFunc::DateMinus | ScalarFunc::DateDiff => {
@@ -1316,6 +1316,14 @@ pub(crate) fn exec_numeric_encode(value: &Value) -> crate::Result<Value> {
         Value::Null => Value::Null,
         other => Value::from_blob(Decimal::from_value(other)?.to_blob()),
     })
+}
+
+/// The operand of a numeric operator: a stored numeric, or a plain value.
+fn numeric_operand(value: &Value) -> crate::Result<Decimal> {
+    match value {
+        Value::Blob(stored) => Decimal::from_blob(stored),
+        other => Decimal::from_value(other),
+    }
 }
 
 /// The stored numeric `value` rounded to `scale`, or an error when it has

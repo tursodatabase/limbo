@@ -13,6 +13,7 @@ use crate::translate::expr::expr_type::{
     dialect_operand_type, same_type_def, sqlite_operand_type, type_of, without_wrappers,
     BuiltinType, ColumnCustomType, ExprType, TypeEnv,
 };
+use crate::translate::order_by::sort_key_stored_form_type;
 
 /// The operators that only the dialect decides: the signatures of a custom type
 /// have none for them, so the engine runs them unless the dialect chooses a
@@ -823,7 +824,9 @@ fn call_for(
         .args
         .iter()
         .map(|arg| match arg {
-            OperatorArg::EncodableLiteral if ty.type_def.encode().is_some() => {
+            OperatorArg::EncodableLiteral | OperatorArg::Exact | OperatorArg::Value
+                if ty.type_def.encode().is_some() =>
+            {
                 Some(Arc::clone(&ty.type_def))
             }
             _ => None,
@@ -890,6 +893,15 @@ pub(super) fn emit_operator_call(
     let start_reg = program.alloc_registers(operands.len());
     for (i, (operand, encode)) in operands.into_iter().zip(&call.encode).enumerate() {
         match encode {
+            Some(to) if reads_stored_column_of(operand, to, referenced_tables, resolver) => {
+                translate_stored_column(
+                    program,
+                    referenced_tables,
+                    operand,
+                    start_reg + i,
+                    resolver,
+                )?;
+            }
             Some(to) => {
                 let value_reg = program.alloc_register();
                 translate_expr(program, referenced_tables, operand, value_reg, resolver)?;
@@ -903,6 +915,34 @@ pub(super) fn emit_operator_call(
     let result_reg = program.alloc_register();
     emit_function(program, call, start_reg, result_reg);
     Ok(result_reg)
+}
+
+/// Whether `operand` is a column of the type `to`, whose stored value an
+/// operator function takes as it is.
+fn reads_stored_column_of(
+    operand: &ast::Expr,
+    to: &Arc<TypeDef>,
+    referenced_tables: Option<&TableReferences>,
+    resolver: &Resolver,
+) -> bool {
+    referenced_tables
+        .and_then(|tables| sort_key_stored_form_type(operand, tables, resolver.schema()))
+        .is_some_and(|ty| same_type_def(&ty, to))
+}
+
+/// Translates the column `operand` into `reg` as the column stores it.
+fn translate_stored_column(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    operand: &ast::Expr,
+    reg: usize,
+    resolver: &Resolver,
+) -> Result<()> {
+    let suppressed = program.flags.suppress_custom_type_decode();
+    program.flags.set_suppress_custom_type_decode(true);
+    let result = translate_expr(program, referenced_tables, operand, reg, resolver);
+    program.flags.set_suppress_custom_type_decode(suppressed);
+    result.map(|_| ())
 }
 
 /// Emits `call` on operands that are already in registers, one register per

@@ -593,10 +593,10 @@ impl Type for Numeric {
     }
 
     /// `numeric op x` and `x op numeric` for `+ - * / %`, and `-numeric`,
-    /// compute exactly, and the result is a numeric. The functions read plain
-    /// values as they are, so nothing is encoded first: encoding a literal to
-    /// the column's type would round it to the column's scale first
-    /// (`n * 0.005` would be `n * 0.01`). With a REAL value `+ - * /` are
+    /// compute exactly, and the result is a numeric. The functions take
+    /// stored numerics, so an exact plain operand is encoded first. ENCODE
+    /// does not apply the column's scale: encoding `0.005` for `n * 0.005`
+    /// does not round it to `0.01`. With a REAL value `+ - * /` are
     /// SQLite's operators and give a REAL, as PostgreSQL gives double
     /// precision; `%` with a REAL value does not exist, as in PostgreSQL. A
     /// numeric has no other operators: `numeric & 1` is an error, as in
