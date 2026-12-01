@@ -1657,3 +1657,161 @@ test upsert-do-update-reads-a-column-named-oid {
 expect {
     1|yxx|111
 }
+
+# `excluded` is a row in registers (SQLite's NC_UUpsert), so an aggregate over
+# it belongs to the subquery, in SET and in the DO UPDATE WHERE.
+@cross-check-integrity
+test upsert-subquery-aggregates-excluded-row {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE TABLE u(x, y);
+    INSERT INTO u VALUES (1, 5), (2, 6);
+    INSERT INTO t VALUES (1, 99) ON CONFLICT(a) DO UPDATE SET b = (SELECT sum(excluded.b));
+    INSERT INTO t VALUES (2, 99) ON CONFLICT(a) DO UPDATE SET b = (SELECT sum(excluded.b) FROM u);
+    INSERT INTO t VALUES (1, 7) ON CONFLICT(a) DO UPDATE SET b = 0 WHERE (SELECT sum(excluded.b)) > 50;
+    SELECT * FROM t;
+}
+expect {
+    1|99
+    2|198
+}
+
+@cross-check-integrity
+test upsert-excluded-no-such-column {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    INSERT INTO t VALUES (1, 99) ON CONFLICT(a) DO UPDATE SET b = excluded.nope;
+}
+expect error {
+    no such column: excluded.nope
+}
+
+# The conflicting row is the UPDATE target, so an aggregate over it in a
+# subquery is a misuse, as in SQLite.
+@cross-check-integrity
+test upsert-subquery-aggregate-of-target-row-misuse {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    INSERT INTO t VALUES (1, 99) ON CONFLICT(a) DO UPDATE SET b = (SELECT sum(t.b));
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+@cross-check-integrity
+test upsert-subquery-aggregate-of-target-and-excluded-misuse {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    INSERT INTO t VALUES (1, 99) ON CONFLICT(a) DO UPDATE SET b = (SELECT sum(excluded.b + t.b));
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+@cross-check-integrity
+test upsert-aggregate-in-set-misuse {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    INSERT INTO t VALUES (1, 99) ON CONFLICT(a) DO UPDATE SET b = sum(excluded.b);
+}
+expect error {
+    misuse of aggregate function sum()
+}
+
+# SQLite binds a DO UPDATE only when it can run (sqlite3UpsertDoUpdate). Here
+# the INSERT does not give the rowid and the table has no other unique key, so
+# none of these errors is raised.
+@cross-check-integrity
+test upsert-unreachable-do-update-is-not-bound {
+    CREATE TABLE t(a, b INTEGER PRIMARY KEY);
+    INSERT INTO t(a) VALUES (1) ON CONFLICT DO UPDATE SET a = (SELECT nosuch);
+    INSERT INTO t(a) VALUES (2) ON CONFLICT DO UPDATE SET a = nosuchfunc(1);
+    INSERT INTO t(a) VALUES (3) ON CONFLICT DO UPDATE SET a = sum(1);
+    SELECT * FROM t;
+}
+expect {
+    1|1
+    2|2
+    3|3
+}
+
+# The INSERT gives the rowid, so the DO UPDATE can run and is bound.
+@cross-check-integrity
+test upsert-reachable-do-update-is-bound {
+    CREATE TABLE t(a, b INTEGER PRIMARY KEY);
+    INSERT INTO t VALUES (1, 1) ON CONFLICT DO UPDATE SET a = (SELECT nosuch);
+}
+expect error {
+    no such column: nosuch
+}
+
+# SQLite reads `excluded.x` from a register with no collation (resolve.c
+# lookupName, EXCLUDED_TABLE_NUMBER). The collation of the other operand
+# decides, or BINARY when it has none. This holds in subqueries too.
+@cross-check-integrity
+test upsert-excluded-has-no-collation {
+    CREATE TABLE t(a INT UNIQUE, b TEXT COLLATE NOCASE, c INT, d TEXT);
+    INSERT INTO t VALUES (1, 'x', 0, 'X'), (2, 'x', 0, 'X'), (3, 'x', 0, 'X'), (4, 'x', 0, 'X'), (5, 'x', 0, 'X');
+    INSERT INTO t VALUES (1, 'X', 0, '') ON CONFLICT(a) DO UPDATE SET c = 1 WHERE excluded.b = t.b;
+    INSERT INTO t VALUES (2, 'x', 0, '') ON CONFLICT(a) DO UPDATE SET c = 1 WHERE excluded.b = t.d;
+    INSERT INTO t VALUES (3, 'X', 0, '') ON CONFLICT(a) DO UPDATE SET c = 1 WHERE excluded.b = 'x';
+    INSERT INTO t VALUES (4, 'x', 0, '') ON CONFLICT(a) DO UPDATE SET c = 1 WHERE (SELECT 1 WHERE excluded.b = t.d);
+    INSERT INTO t VALUES (5, 'X', 0, '') ON CONFLICT(a) DO UPDATE SET c = (SELECT 1 WHERE excluded.b = 'x');
+    SELECT a, c FROM t;
+}
+expect {
+    1|1
+    2|0
+    3|0
+    4|0
+    5|
+}
+
+# `excluded.x` has no affinity either, so (SELECT excluded.c) and '5' compare
+# without a conversion.
+@cross-check-integrity
+test upsert-excluded-has-no-affinity {
+    CREATE TABLE t(a INT UNIQUE, b, c INT);
+    INSERT INTO t VALUES (7, '3', 3);
+    INSERT INTO t VALUES (7, '3', 5) ON CONFLICT(a) DO UPDATE SET c = (SELECT excluded.c) = '5';
+    SELECT c FROM t;
+}
+expect {
+    0
+}
+
+# SQLite binds the SET values of a DO UPDATE before its WHERE (update.c
+# sqlite3Update), so the first unknown name in SET is reported.
+@cross-check-integrity
+test upsert-do-update-binds-set-before-where {
+    CREATE TABLE c(k INTEGER PRIMARY KEY, n INT);
+    INSERT INTO c VALUES (1, 2) ON CONFLICT DO UPDATE SET n = nosuch1 WHERE nosuch2;
+}
+expect error {
+    no such column: nosuch1
+}
+
+# `excluded` is found only by an unqualified table name (resolve.c lookupName).
+@cross-check-integrity
+test upsert-database-qualified-excluded {
+    CREATE TABLE c(k INTEGER PRIMARY KEY, s TEXT, n INT);
+    INSERT INTO c VALUES (1, 'a', 2);
+    INSERT INTO c VALUES (1, 'a', 7) ON CONFLICT DO UPDATE SET n = main.excluded.n;
+}
+expect error {
+    no such column: main.excluded.n
+}
+
+# The SET value and the RETURNING value are both read from the stored row, and
+# `excluded.b` has no collation in both cases.
+@cross-check-integrity
+test upsert-excluded-has-no-collation-returning {
+    CREATE TABLE d(a INT UNIQUE, b TEXT COLLATE NOCASE, c);
+    INSERT INTO d VALUES (1, 'a', 9);
+    INSERT INTO d VALUES (1, 'a', 9) ON CONFLICT(a) DO UPDATE SET c = excluded.b = 'A' RETURNING c;
+    SELECT c FROM d;
+}
+expect {
+    0
+    0
+}

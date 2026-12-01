@@ -460,8 +460,8 @@ pub(crate) fn type_of(expr: &ast::Expr, env: &TypeEnv) -> ExprType {
             type_name: None, ..
         } => affinity_type(expr, env),
         ast::Expr::Id(name) | ast::Expr::Name(name) => env.name_type(name.as_str()),
-        // An upsert's DO UPDATE binds its names and subqueries later, and
-        // `DEFAULT` is not bound.
+        // A name or a subquery that is not bound yet, and `DEFAULT`, which is
+        // not bound.
         ast::Expr::Qualified(..)
         | ast::Expr::DoublyQualified(..)
         | ast::Expr::Subquery(_)

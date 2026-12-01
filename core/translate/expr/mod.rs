@@ -97,9 +97,7 @@ pub(crate) use arrays::{
     emit_custom_type_encode_columns, ArrayInput,
 };
 pub(crate) use binary::{row_value_component_expr, row_value_len};
-pub use binding::{
-    bind_and_rewrite_expr, bind_names_and_subqueries, rewrite_expr_leaving_names_unbound, BindScope,
-};
+pub use binding::{bind_and_rewrite_expr, bind_names_and_subqueries, BindScope};
 pub(super) use binding::{find_unqualified_column, lookup_unqualified_column};
 pub(crate) use columns::emit_encoded_default;
 pub use columns::{emit_stored_column, emit_table_column};
