@@ -745,7 +745,7 @@ pub fn allocation_site(attr: TokenStream, input: TokenStream) -> TokenStream {
 /// function. `scripts/lint/gen-funnel-rules.sh` makes the ast-grep rule
 /// `scripts/lint/rules/funnel-<id>.yml` from it. The rule bans the `bans`
 /// patterns in the `scope` files, outside of the functions that have
-/// `#[funnel(id = ...)]` or `#[funnel_bypass(id = ...)]` with the same `id`.
+/// `#[funnel(id = ...)]` with the same `id` and outside of `funnel_bypass!`.
 /// After you change a mark, run the script again. CI fails if the rule files
 /// are not up to date.
 ///
@@ -767,31 +767,21 @@ pub fn funnel(attr: TokenStream, item: TokenStream) -> TokenStream {
     funnel::passthrough::<funnel::FunnelArgs>(attr.into(), item.into()).into()
 }
 
-/// Lets a function, `impl` block or module do what a funnel bans. Use it only
-/// when the code cannot call the funnel, and say why in `reason`.
+/// Lets one expression do what a funnel bans, and says why in `reason`. It
+/// expands to the expression. Use it only when the code cannot call the
+/// funnel. ast-grep does not parse the arguments of a macro call, so no rule
+/// sees the expression. Rust does not allow an attribute macro on an
+/// expression or a statement, so this is a function-like macro.
 ///
 /// ```ignore
-/// #[turso_macros::funnel_bypass(id = "table-column-read", reason = "reads an ephemeral cursor")]
-/// fn copy_rows(...) { ... }
-/// ```
-#[proc_macro_attribute]
-pub fn funnel_bypass(attr: TokenStream, item: TokenStream) -> TokenStream {
-    funnel::passthrough::<funnel::BypassArgs>(attr.into(), item.into()).into()
-}
-
-/// Lets one expression do what a funnel bans. It expands to the expression.
-/// Rust does not allow an attribute macro on an expression or a statement,
-/// so this is a function-like macro.
-///
-/// ```ignore
-/// turso_macros::funnel_bypass_expr!(
+/// turso_macros::funnel_bypass!(
 ///     id = "table-column-read",
 ///     reason = "reads an ephemeral cursor",
 ///     program.emit_insn(Insn::Column { .. })
 /// );
 /// ```
 #[proc_macro]
-pub fn funnel_bypass_expr(input: TokenStream) -> TokenStream {
+pub fn funnel_bypass(input: TokenStream) -> TokenStream {
     let funnel::BypassExpr { expr } = parse_macro_input!(input as funnel::BypassExpr);
     TokenStream::from(quote!(#expr))
 }

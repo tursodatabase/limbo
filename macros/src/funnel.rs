@@ -1,11 +1,11 @@
-//! Arguments of `#[funnel]`, `#[funnel_bypass]` and `funnel_bypass_expr!`.
+//! Arguments of `#[funnel]` and `funnel_bypass!`.
 //!
 //! The macros do not change the code. They only check their arguments, so that
 //! a typo fails the build. `scripts/lint/gen-funnel-rules.sh` reads the arguments from
 //! the source and makes the ast-grep rules from them.
 //!
-//! `id` must be the first argument, because the script finds an exemption by
-//! the text `funnel(id = "<id>"` or `funnel_bypass(id = "<id>"`.
+//! `id` must be the first argument, because the script finds the funnel
+//! functions by the text `funnel(id = "<id>"`.
 
 use proc_macro2::{Span, TokenStream};
 use syn::parse::{Parse, ParseStream};
@@ -50,18 +50,7 @@ impl Parse for FunnelArgs {
     }
 }
 
-/// The arguments of `#[funnel_bypass(...)]`.
-pub struct BypassArgs;
-
-impl Parse for BypassArgs {
-    fn parse(input: ParseStream) -> syn::Result<Self> {
-        let args = Punctuated::<MetaNameValue, Token![,]>::parse_terminated(input)?;
-        parse_bypass_args(args.into_iter().collect(), input.span())?;
-        Ok(BypassArgs)
-    }
-}
-
-/// The input of `funnel_bypass_expr!(id = "...", reason = "...", <expr>)`.
+/// The input of `funnel_bypass!(id = "...", reason = "...", <expr>)`.
 pub struct BypassExpr {
     pub expr: Expr,
 }
@@ -217,25 +206,6 @@ mod tests {
         ];
         for (input, expected) in cases {
             let got = error::<FunnelArgs>(input);
-            assert!(got.contains(expected), "{input:?}: got {got:?}");
-        }
-    }
-
-    #[test]
-    fn bypass_rejects_bad_arguments() {
-        syn::parse_str::<BypassArgs>(r#"id = "a", reason = "r""#).unwrap();
-        let cases = [
-            (r#"id = "a""#, "expected `reason"),
-            (r#"id = "a", reason = "  ""#, "`reason` is empty"),
-            (r#"id = "a", why = "r""#, "expected `reason`"),
-            (
-                r#"reason = "r", id = "a""#,
-                "`id` must be the first argument",
-            ),
-            (r#"id = "a", reason = "r", x = "y""#, "unexpected argument"),
-        ];
-        for (input, expected) in cases {
-            let got = error::<BypassArgs>(input);
             assert!(got.contains(expected), "{input:?}: got {got:?}");
         }
     }

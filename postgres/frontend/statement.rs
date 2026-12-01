@@ -469,24 +469,24 @@ impl Statement {
         self.inner.bind_at(index, value).map_err(Into::into)
     }
 
-    #[turso_macros::funnel_bypass(
-        id = "pg-nonblocking-step",
-        reason = "a blocking API for callers outside the nonblocking path"
-    )]
     pub fn run_ignore_rows(&mut self) -> Result<()> {
-        self.run_with_row_callback(|_| Ok(()))
+        turso_macros::funnel_bypass!(
+            id = "pg-nonblocking-step",
+            reason = "a blocking API for callers outside the nonblocking path",
+            self.run_with_row_callback(|_| Ok(()))
+        )
     }
 
-    #[turso_macros::funnel_bypass(
-        id = "pg-nonblocking-step",
-        reason = "a blocking API for callers outside the nonblocking path"
-    )]
     pub fn run_collect_rows(&mut self) -> Result<Vec<Vec<Value>>> {
         let mut rows = Vec::new();
-        self.run_with_row_callback(|row| {
-            rows.push(row.get_values().cloned().collect());
-            Ok(())
-        })?;
+        turso_macros::funnel_bypass!(
+            id = "pg-nonblocking-step",
+            reason = "a blocking API for callers outside the nonblocking path",
+            self.run_with_row_callback(|row| {
+                rows.push(row.get_values().cloned().collect());
+                Ok(())
+            })
+        )?;
         Ok(rows)
     }
 

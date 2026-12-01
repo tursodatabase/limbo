@@ -3,7 +3,7 @@
 id: "funnel-table-column-read"
 language: "rust"
 severity: "error"
-message: "Call the funnel 'table-column-read' (core/translate/emitter/mod.rs:2067) instead, or mark this code with #[turso_macros::funnel_bypass(id = \"table-column-read\", reason = \"...\")]."
+message: "Call the funnel 'table-column-read' (core/translate/emitter/mod.rs:2067) instead, or wrap this expression in turso_macros::funnel_bypass!(id = \"table-column-read\", reason = \"...\", <expr>)."
 files:
   - "core/translate/emitter/**/*.rs"
   - "core/translate/insert.rs"
@@ -27,11 +27,7 @@ rule:
     - not:
         inside:
           stopBy: "end"
-          any:
-            - kind: "function_item"
-            - kind: "impl_item"
-            - kind: "mod_item"
-            - kind: "trait_item"
+          kind: "function_item"
           follows:
             stopBy:
               not:
@@ -40,4 +36,4 @@ rule:
                   - kind: "line_comment"
                   - kind: "block_comment"
             kind: "attribute_item"
-            regex: "^#\\[(turso_macros::)?funnel(_bypass)?\\(\\s*id\\s*=\\s*\"table\\-column\\-read\""
+            regex: "^#\\[(turso_macros::)?funnel\\(\\s*id\\s*=\\s*\"table-column-read\""

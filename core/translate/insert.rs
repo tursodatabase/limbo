@@ -2936,7 +2936,7 @@ fn translate_rows_multiple<'short, 'long: 'short>(
     let translate_value_fn =
         |prg: &mut ProgramBuilder, value_index: usize, column_register: usize| {
             if let Some(temp_table_ctx) = temp_table_ctx {
-                turso_macros::funnel_bypass_expr!(
+                turso_macros::funnel_bypass!(
                     id = "table-column-read",
                     reason = "reads the ephemeral table of the VALUES rows, not a table column",
                     prg.emit_insn(Insn::Column {

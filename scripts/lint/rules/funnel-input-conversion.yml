@@ -3,7 +3,7 @@
 id: "funnel-input-conversion"
 language: "rust"
 severity: "error"
-message: "Call the funnel 'input-conversion' (core/translate/emitter/new_values.rs:47) instead, or mark this code with #[turso_macros::funnel_bypass(id = \"input-conversion\", reason = \"...\")]."
+message: "Call the funnel 'input-conversion' (core/translate/emitter/new_values.rs:47) instead, or wrap this expression in turso_macros::funnel_bypass!(id = \"input-conversion\", reason = \"...\", <expr>)."
 files:
   - "core/translate/**/*.rs"
 rule:
@@ -21,11 +21,7 @@ rule:
     - not:
         inside:
           stopBy: "end"
-          any:
-            - kind: "function_item"
-            - kind: "impl_item"
-            - kind: "mod_item"
-            - kind: "trait_item"
+          kind: "function_item"
           follows:
             stopBy:
               not:
@@ -34,4 +30,4 @@ rule:
                   - kind: "line_comment"
                   - kind: "block_comment"
             kind: "attribute_item"
-            regex: "^#\\[(turso_macros::)?funnel(_bypass)?\\(\\s*id\\s*=\\s*\"input\\-conversion\""
+            regex: "^#\\[(turso_macros::)?funnel\\(\\s*id\\s*=\\s*\"input-conversion\""

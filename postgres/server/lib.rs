@@ -368,10 +368,6 @@ impl TursoPgHandler {
     }
 }
 
-#[turso_macros::funnel_bypass(
-    id = "pg-nonblocking-step",
-    reason = "runs each blocking step inside tokio::task::block_in_place"
-)]
 async fn copy_to_stdout<C>(
     client: &mut C,
     conn: &PgConnection,
@@ -385,10 +381,15 @@ where
     let mut stmt = conn.prepare_copy_to_stdout(copy).map_err(pg_error)?;
     // Each step runs synchronously. block_in_place lets tokio move the other
     // tasks of this worker to a different thread meanwhile.
-    let mut has_row =
-        tokio::task::block_in_place(|| stmt.run_one_step_blocking(|| Ok(()), || Ok(())))
-            .map_err(pg_error)?
-            .is_some();
+    let mut has_row = tokio::task::block_in_place(|| {
+        turso_macros::funnel_bypass!(
+            id = "pg-nonblocking-step",
+            reason = "runs inside tokio::task::block_in_place",
+            stmt.run_one_step_blocking(|| Ok(()), || Ok(()))
+        )
+    })
+    .map_err(pg_error)?
+    .is_some();
     let encoder = turso_pg::CopyTextEncoder::new(&stmt);
     let column_count = i16::try_from(stmt.num_columns())
         .map_err(|error| PgWireError::UserError(Box::new(error_info(&error.to_string()))))?;
@@ -407,9 +408,15 @@ where
             .send(PgWireBackendMessage::CopyData(CopyData::new(data.into())))
             .await?;
         row_count += 1;
-        has_row = tokio::task::block_in_place(|| stmt.run_one_step_blocking(|| Ok(()), || Ok(())))
-            .map_err(pg_error)?
-            .is_some();
+        has_row = tokio::task::block_in_place(|| {
+            turso_macros::funnel_bypass!(
+                id = "pg-nonblocking-step",
+                reason = "runs inside tokio::task::block_in_place",
+                stmt.run_one_step_blocking(|| Ok(()), || Ok(()))
+            )
+        })
+        .map_err(pg_error)?
+        .is_some();
     }
     client
         .send(PgWireBackendMessage::CopyDone(CopyDone::new()))
@@ -870,10 +877,6 @@ fn scalar_pg_type_to_array_type(scalar: &Type) -> Type {
 }
 
 /// Execute a query that returns rows and build a Query response.
-#[turso_macros::funnel_bypass(
-    id = "pg-nonblocking-step",
-    reason = "the async callers run this function inside tokio::task::block_in_place"
-)]
 fn execute_query(
     stmt: &mut turso_pg::Statement,
     header: Arc<Vec<FieldInfo>>,
@@ -886,7 +889,7 @@ fn execute_query(
     let connection = stmt.connection().clone();
     let mut encode_failed = false;
 
-    let result = stmt.run_with_row_callback(|row| {
+    let on_row = |row: &turso_core::Row| {
         let mut encoder = DataRowEncoder::new(header_clone.clone());
         for (i, val) in row.get_values().enumerate() {
             let (pg_type, format) = header_clone
@@ -907,7 +910,12 @@ fn execute_query(
         }
         rows.push(encoder.finish());
         Ok(())
-    });
+    };
+    let result = turso_macros::funnel_bypass!(
+        id = "pg-nonblocking-step",
+        reason = "the async caller runs this inside tokio::task::block_in_place",
+        stmt.run_with_row_callback(on_row)
+    );
     if encode_failed {
         stop_statement(stmt)?;
     }
@@ -920,13 +928,14 @@ fn execute_query(
 /// Stops `stmt` after a row it returned could not be sent, and rolls back the
 /// statement's changes. Resetting the statement instead would commit the rows
 /// that an autocommit `INSERT ... RETURNING` has already written.
-#[turso_macros::funnel_bypass(
-    id = "pg-nonblocking-step",
-    reason = "the async callers run this function inside tokio::task::block_in_place"
-)]
 fn stop_statement(stmt: &mut turso_pg::Statement) -> PgWireResult<()> {
     stmt.interrupt();
-    match stmt.run_ignore_rows() {
+    let result = turso_macros::funnel_bypass!(
+        id = "pg-nonblocking-step",
+        reason = "the async caller runs this inside tokio::task::block_in_place",
+        stmt.run_ignore_rows()
+    );
+    match result {
         Err(error) if matches!(error.core_error(), turso_core::LimboError::Interrupt) => Ok(()),
         Err(error) => Err(pg_error(error)),
         Ok(()) => unreachable!("a statement interrupted after returning a row ran to its end"),
@@ -934,15 +943,16 @@ fn stop_statement(stmt: &mut turso_pg::Statement) -> PgWireResult<()> {
 }
 
 /// Execute a non-SELECT statement and build an Execution response.
-#[turso_macros::funnel_bypass(
-    id = "pg-nonblocking-step",
-    reason = "the async callers run this function inside tokio::task::block_in_place"
-)]
 fn execute_non_query(
     stmt: &mut turso_pg::Statement,
     parsed: &ParseResult,
 ) -> PgWireResult<Response> {
-    stmt.run_ignore_rows().map_err(pg_error)?;
+    turso_macros::funnel_bypass!(
+        id = "pg-nonblocking-step",
+        reason = "the async caller runs this inside tokio::task::block_in_place",
+        stmt.run_ignore_rows()
+    )
+    .map_err(pg_error)?;
 
     let affected = stmt.n_change() as usize;
     // A COMMIT that ended an aborted block performed a rollback; its tag

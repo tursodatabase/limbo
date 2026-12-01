@@ -4,10 +4,11 @@
 # other code must call instead of doing the job by hand.
 #
 # A funnel is marked with #[turso_macros::funnel(id, bans, scope)]. Its rule
-# bans the `bans` patterns in the `scope` files, except in `mod tests`, in the
-# funnel itself, and in code marked with
-# #[turso_macros::funnel_bypass(id = ..., reason = ...)] or wrapped in
-# turso_macros::funnel_bypass_expr!(...). scripts/lint/run.sh runs the rules.
+# bans the `bans` patterns in the `scope` files, except in `mod tests` and in
+# the funnel functions. To allow one expression, wrap it in
+# turso_macros::funnel_bypass!(id = ..., reason = ..., <expr>): ast-grep does
+# not parse macro arguments, so no rule sees it. scripts/lint/run.sh runs the
+# rules.
 #
 # Usage: scripts/lint/gen-funnel-rules.sh [--check]
 #   --check  do not write; exit 1 if the rules in scripts/lint/rules/ are not
@@ -49,8 +50,7 @@ rule:
 }
 
 find_marks '^#\[(turso_macros::)?funnel\(' >"$work/funnels.json"
-find_marks '^(#\[(turso_macros::)?funnel_bypass\(|(turso_macros::)?funnel_bypass_expr!)' \
-    >"$work/bypasses.json"
+find_marks '^(turso_macros::)?funnel_bypass!' >"$work/bypasses.json"
 
 python3 -I - "$work" <<'EOF'
 import json, re, sys
@@ -134,13 +134,14 @@ for hit in load("bypasses.json"):
         errors.append(f"{where(hit)}: funnel_bypass names unknown funnel {fid!r}")
 
 for fid, (at, args) in sorted(defs.items()):
-    exempt_mark = r'^#\[(turso_macros::)?funnel(_bypass)?\(\s*id\s*=\s*"' + re.escape(fid) + '"'
+    # The macro accepts only [a-z0-9-] in an id, so the id needs no escape.
+    funnel_mark = r'^#\[(turso_macros::)?funnel\(\s*id\s*=\s*"' + fid + '"'
     rule = {
         "id": f"funnel-{fid}",
         "language": "rust",
         "severity": "error",
-        "message": f"Call the funnel {fid!r} ({at}) instead, or mark this code with "
-        f"#[turso_macros::funnel_bypass(id = \"{fid}\", reason = \"...\")].",
+        "message": f"Call the funnel {fid!r} ({at}) instead, or wrap this expression in "
+        f"turso_macros::funnel_bypass!(id = \"{fid}\", reason = \"...\", <expr>).",
         "files": args["scope"],
     }
     if args.get("ignores"):
@@ -151,13 +152,13 @@ for fid, (at, args) in sorted(defs.items()):
                             "has": {"field": "name", "regex": "^tests$"}}}},
         {"not": {"inside": {
             "stopBy": "end",
-            "any": [{"kind": k} for k in ("function_item", "impl_item", "mod_item", "trait_item")],
+            "kind": "function_item",
             # In tree-sitter, an attribute is a sibling before its item.
             "follows": {
                 "stopBy": {"not": {"any": [{"kind": "attribute_item"}, {"kind": "line_comment"},
                                            {"kind": "block_comment"}]}},
                 "kind": "attribute_item",
-                "regex": exempt_mark,
+                "regex": funnel_mark,
             },
         }}},
     ]}

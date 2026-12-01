@@ -244,14 +244,14 @@ impl PgConnection {
         self.prepare(sql).map(Some)
     }
 
-    #[turso_macros::funnel_bypass(
-        id = "pg-nonblocking-step",
-        reason = "a blocking API for callers outside the nonblocking path"
-    )]
     pub fn execute(&self, sql: impl AsRef<str>) -> crate::Result<()> {
         for stmt in self.query_runner(sql.as_ref().as_bytes()) {
             if let Some(mut stmt) = stmt? {
-                stmt.run_ignore_rows()?;
+                turso_macros::funnel_bypass!(
+                    id = "pg-nonblocking-step",
+                    reason = "a blocking API for callers outside the nonblocking path",
+                    stmt.run_ignore_rows()
+                )?;
             }
         }
         Ok(())
