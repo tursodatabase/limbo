@@ -1960,15 +1960,28 @@ fn emit_notnulls(
                     target_pc: skip_label,
                 });
 
-                // Evaluate default expression into the column register.
-                translate_expr_no_constant_opt(
-                    program,
-                    None,
-                    default_expr,
-                    column_mapping.register,
-                    resolver,
-                    NoConstantOptReason::RegisterReuse,
-                )?;
+                if row_is_encoded && ctx.table.is_strict {
+                    // The input conversion and ENCODE already ran on the
+                    // original (NULL) value, so the default must go through
+                    // them here, as a value that the statement gives does.
+                    crate::translate::expr::emit_encoded_default(
+                        program,
+                        column_mapping.column,
+                        default_expr,
+                        &ctx.table.name.to_ascii_lowercase(),
+                        column_mapping.register,
+                        resolver,
+                    )?;
+                } else {
+                    translate_expr_no_constant_opt(
+                        program,
+                        None,
+                        default_expr,
+                        column_mapping.register,
+                        resolver,
+                        NoConstantOptReason::RegisterReuse,
+                    )?;
+                }
 
                 // The statement-level Affinity insn already ran on the
                 // original (NULL) value, so the substituted default needs the
