@@ -1,0 +1,41 @@
+@database :memory:
+
+test upsert-rowid-conflict-after-check-constraint-excluded-has-affinity {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, d NUMERIC, b TEXT CHECK(b IS NOT NULL));
+    INSERT INTO t VALUES (0, 1, 'x');
+    INSERT INTO t VALUES (0, '-7e8', 'y') ON CONFLICT(a) DO UPDATE SET b = typeof(excluded.d);
+    SELECT * FROM t;
+}
+expect {
+    0|1|integer
+}
+
+test upsert-rowid-conflict-with-generated-column-excluded-has-affinity {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, d NUMERIC, b TEXT, g AS (d + 1));
+    INSERT INTO t VALUES (0, 1, 'x');
+    INSERT INTO t VALUES (0, '-7e8', 'y') ON CONFLICT(a) DO UPDATE SET b = typeof(excluded.d);
+    SELECT * FROM t;
+}
+expect {
+    0|1|integer|2
+}
+
+test upsert-index-conflict-excluded-has-affinity {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, d NUMERIC UNIQUE, b TEXT);
+    INSERT INTO t VALUES (0, 5, 'x');
+    INSERT INTO t VALUES (1, '5', 'y') ON CONFLICT(d) DO UPDATE SET b = typeof(excluded.d);
+    SELECT * FROM t;
+}
+expect {
+    0|5|integer
+}
+
+# The new row stores the values with their affinities.
+test upsert-rowid-no-conflict-stores-values-with-affinity {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, d NUMERIC, b TEXT);
+    INSERT INTO t VALUES (0, '-7e8', 'y') ON CONFLICT(a) DO UPDATE SET b = typeof(excluded.d);
+    SELECT a, d, typeof(d), b FROM t;
+}
+expect {
+    0|-700000000|integer|y
+}
