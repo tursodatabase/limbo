@@ -52,6 +52,7 @@ pub(crate) struct Operator {
 /// `~~` is LIKE, and always has a function of the frontend that runs it: see
 /// `choose_like`.
 pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<OperatorChoice> {
+    check_enum_operands(op, operands)?;
     if op == "~~" {
         return choose_like(operands);
     }
@@ -124,6 +125,52 @@ pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<Oper
         cast_operands: vec![],
         function: integer_operator_function(op, &[ty, ty]),
     }))
+}
+
+/// Fails with 42883 when an operand is an enum and the operator has no row for it. An enum has the
+/// comparisons with the same enum, and `||` takes any type that is not an array. A string literal
+/// or a parameter next to an enum is read as that enum.
+///
+/// FIXME(pg-catalog): This hand-codes the rows of `pg_operator` with the pseudo-type `anyenum`,
+/// whose operands must all be one enum type. `OPERATORS` has no rows for pseudo-types, and
+/// `pg_type` of tursopg has none. Rows for `anyenum`, and a lookup that takes the enum of the
+/// other operand for it, replace this.
+fn check_enum_operands(op: &str, operands: &[OperandType]) -> Result<()> {
+    let Some(enum_type) = operands.iter().find_map(|operand| match operand {
+        OperandType::Enum(ty) => Some(ty),
+        _ => None,
+    }) else {
+        return Ok(());
+    };
+    if op == "||" {
+        return Ok(());
+    }
+    let fits = |operand: &OperandType| match operand {
+        OperandType::Enum(ty) => ty.name.eq_ignore_ascii_case(&enum_type.name),
+        OperandType::StringLiteral(_) | OperandType::Untyped | OperandType::Unnamed => true,
+        OperandType::Registered(_) | OperandType::Engine { .. } => false,
+    };
+    if COMPARISONS.contains(&op) && operands.iter().all(fits) {
+        return Ok(());
+    }
+    let names: Vec<String> = operands.iter().map(operand_type_name).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    Err(undefined_operator_of(op, &names))
+}
+
+/// The name of the type of `operand` in an error message.
+fn operand_type_name(operand: &OperandType) -> String {
+    let named =
+        |name: &str| pg_type_oid(name).map_or_else(|| name.to_string(), |oid| format_type(oid, -1));
+    match operand {
+        OperandType::Enum(ty) => turso_pg_parser::quote_identifier(&ty.name),
+        OperandType::Registered(ty) => named(&ty.name),
+        OperandType::Engine { ty, .. } => engine_type_oid(*ty)
+            .map_or_else(|| ty.sql_name().to_string(), |oid| format_type(oid, -1)),
+        OperandType::StringLiteral(_) | OperandType::Untyped | OperandType::Unnamed => {
+            "unknown".to_string()
+        }
+    }
 }
 
 /// The choice of `~~`, which is `LIKE`. The engine's own LIKE ignores case and
@@ -379,6 +426,11 @@ pub(crate) fn choose_list_operator(
     op: &str,
     operands: &[OperandType],
 ) -> Result<Option<OperatorChoice>> {
+    if let [value, items @ ..] = operands {
+        for item in items {
+            check_enum_operands(op, &[value.clone(), item.clone()])?;
+        }
+    }
     let Some(types) = checked_operand_types(operands) else {
         return Ok(Some(OperatorChoice::LeftToTheEngine));
     };
@@ -633,7 +685,7 @@ fn checked_operand_types(operands: &[OperandType]) -> Option<Vec<Option<Checked>
                 ty,
                 array_dimensions,
             } => checked_engine_type(*ty, *array_dimensions).map(Some),
-            OperandType::Unnamed => None,
+            OperandType::Enum(_) | OperandType::Unnamed => None,
         })
         .collect()
 }

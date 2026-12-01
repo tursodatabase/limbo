@@ -259,24 +259,17 @@ expect error {
 }
 
 @setup moods_and_colors
-@compat-gap "operator:anyenum = anyenum"
 test enum-is-not-compared-with-another-enum {
     SELECT 'sad'::mood = 'red'::color;
 }
 @sqlstate 42883
 expect error {
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @setup moods_and_colors
-@compat-gap "operator:mood = text"
 test enum-is-not-compared-with-text {
     SELECT id FROM t WHERE m = 'sad'::text;
 }
 @sqlstate 42883
 expect error {
-}
-expect @tursopg {
-    1
 }

@@ -1370,6 +1370,13 @@ pub(super) fn dialect_operand_type(expr: &ast::Expr, ty: ExprType, env: &TypeEnv
             _ => OperandType::Untyped,
         },
         ExprType::Builtin(BuiltinType::Any) => OperandType::Untyped,
+        ExprType::Custom { type_def, .. } if type_def.enum_values().is_some() => {
+            OperandType::Enum(ast::Type {
+                name: type_def.name.clone(),
+                size: None,
+                array_dimensions: dimensions,
+            })
+        }
         ExprType::Custom { type_def, .. } => registered(&type_def.name),
         ExprType::Builtin(BuiltinType::Boolean) => match schema.type_of_conditions() {
             Some(type_def) => registered(&type_def.name),

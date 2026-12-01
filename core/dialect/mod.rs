@@ -851,6 +851,8 @@ pub enum OperandType {
     /// A type registered in the schema, such as `smallint`, `date` or `uuid`.
     /// The name is exactly the type of the value.
     Registered(ast::Type),
+    /// An enum type registered in the schema. A domain over an enum is the enum.
+    Enum(ast::Type),
     /// FIXME(registered-types): The engine's own storage type of a value that has no registered type. One engine type stands for several types that the dialect tells apart: see [EngineType]. Once those types are registered, they are `Registered`, and this variant and the workarounds in `postgres/frontend/operators.rs` go away.
     Engine {
         ty: EngineType,
