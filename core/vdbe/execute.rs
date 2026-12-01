@@ -5434,7 +5434,12 @@ pub fn op_transaction_inner(
                                 WriteBaseline::capture(mv_store.as_deref(), connection, &pager);
                         }
                     }
-                    if is_main_db && in_explicit_txn && state.has_stmt_transaction {
+                    // A write to an attached or temp database opens its
+                    // statement savepoint above as well. Without this, an error
+                    // such as SQLITE_FULL that error_forces_txn_rollback lists
+                    // would roll back the whole transaction instead of only
+                    // this statement.
+                    if in_explicit_txn && state.has_stmt_transaction {
                         state.auto_txn_cleanup = TxnCleanup::RollbackSavepoint;
                     }
                 }
