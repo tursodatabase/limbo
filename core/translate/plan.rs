@@ -1192,6 +1192,11 @@ pub enum DmlSafetyReason {
     UpdateFrom,
     /// Triggers exist, so we lock in target rows before writing.
     Trigger,
+    /// The statement has a RETURNING clause. SQLite implements RETURNING as a
+    /// trigger, so it collects the rowids first and then writes the rows in
+    /// rowid order. Matching that order decides which row an OR IGNORE
+    /// conflict keeps and the order of the RETURNING rows.
+    Returning,
     /// WHERE has a subquery, so we lock in target rows before writing.
     SubqueryInWhere,
     /// The plan reads rowids from multiple index branches (multi-index scan).

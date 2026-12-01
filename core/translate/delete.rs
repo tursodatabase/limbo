@@ -476,6 +476,12 @@ fn record_delete_optimizer_safety(
             }
         }
     }
+    // SQLite treats RETURNING as a trigger (delete.c), so unless the WHERE clause
+    // finds at most one row, it collects the rowids into a RowSet first and then
+    // deletes the rows in rowid order instead of in the order of the scan.
+    if !plan.result_columns.is_empty() && !table.op.affects_max_1_row() {
+        plan.safety.require(DmlSafetyReason::Returning);
+    }
     if plan
         .table_references
         .joined_tables()
