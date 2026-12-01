@@ -78,6 +78,7 @@ fn rename_column_rewrites_a_view_against_the_table_of_its_namespace() {
         other,
         "t",
         "main",
+        None,
         "b",
         "x",
     )
@@ -102,6 +103,7 @@ fn test_rewrite_view_sql_select_table_branch() {
         NamespaceId::ROOT,
         "t",
         "main",
+        None,
         "b",
         "c",
     )
@@ -123,6 +125,7 @@ fn test_rewrite_view_sql_sub_branch() {
         NamespaceId::ROOT,
         "t",
         "main",
+        None,
         "b",
         "c",
     )
@@ -144,6 +147,7 @@ fn test_rewrite_view_sql_table_call_branch() {
         NamespaceId::ROOT,
         "t",
         "main",
+        None,
         "b",
         "c",
     )
@@ -165,6 +169,7 @@ fn test_rewrite_view_sql_compound_branch() {
         NamespaceId::ROOT,
         "t",
         "main",
+        None,
         "b",
         "c",
     )
@@ -188,6 +193,7 @@ fn test_rewrite_view_sql_cte_branch() {
         NamespaceId::ROOT,
         "t",
         "main",
+        None,
         "b",
         "c",
     )
@@ -218,6 +224,7 @@ fn test_rewrite_view_sql_cte_branch_with_explicit_columns() {
         NamespaceId::ROOT,
         "t",
         "main",
+        None,
         "b",
         "c",
     )
@@ -331,6 +338,7 @@ fn test_rewrite_view_sql_join_on_branch() {
         NamespaceId::ROOT,
         "t",
         "main",
+        None,
         "b",
         "c",
     )
@@ -357,6 +365,7 @@ fn test_rewrite_view_sql_join_using_branch() {
         NamespaceId::ROOT,
         "t",
         "main",
+        None,
         "b",
         "c",
     )
@@ -379,6 +388,7 @@ fn test_rewrite_view_sql_group_by_having_branch() {
         NamespaceId::ROOT,
         "t",
         "main",
+        None,
         "b",
         "c",
     )
@@ -406,6 +416,7 @@ fn test_rewrite_view_sql_window_clause_branch() {
         NamespaceId::ROOT,
         "t",
         "main",
+        None,
         "b",
         "c",
     )
@@ -438,6 +449,7 @@ fn test_rewrite_view_sql_limit_offset_branch() {
         NamespaceId::ROOT,
         "t",
         "main",
+        None,
         "b",
         "c",
     )
@@ -462,6 +474,7 @@ fn test_rewrite_view_sql_values_branch() {
         NamespaceId::ROOT,
         "t",
         "main",
+        None,
         "b",
         "c",
     )

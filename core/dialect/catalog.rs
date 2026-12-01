@@ -338,6 +338,8 @@ pub struct RenameTable<'a> {
     pub(crate) stored_old_name: &'a str,
     pub(crate) stored_new_name: &'a str,
     pub temp_triggers: &'a [TempTriggerOfRenamedTable],
+    /// The temp views whose text names the table, with their new text.
+    pub temp_views: &'a [RewrittenView],
     pub statement: &'a str,
 }
 
@@ -386,7 +388,7 @@ pub struct RewrittenTrigger {
     pub sql: String,
 }
 
-/// A view whose text names a renamed column, with its new text.
+/// A view whose text names a renamed column or table, with its new text.
 #[derive(Debug, Clone)]
 pub struct RewrittenView {
     pub namespace: NamespaceRef,
