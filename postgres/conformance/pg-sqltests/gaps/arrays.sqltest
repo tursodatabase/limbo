@@ -154,19 +154,12 @@ expect @tursopg error {
     no such function: array_dims
 }
 
-# An array compares its elements by their stored form. An enum is stored as
-# its label, so an array of enums sorts by label and not by the order of the
-# enum. tursopg also compares two enum values by label.
-@compat-gap "operator:mood < mood"
 test enum-comparison-uses-the-order-of-the-labels {
     CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
     SELECT 'sad'::mood < 'happy'::mood, 'ok'::mood > 'sad'::mood;
 }
 expect {
     t|t
-}
-expect @tursopg {
-    f|f
 }
 
 @compat-gap "type:_mood"

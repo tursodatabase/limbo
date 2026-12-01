@@ -3,7 +3,8 @@
 //!
 //! `pg_enum` is a catalog of [`crate::catalog_table`]: the statements of the
 //! engine write its stored table, and the user reads it through its overlay.
-//! An oid comes from the next rowid of the table, never below
+//! The oid of a label is the rowid of its row, so it is also the id that a
+//! column stores. An oid comes from the next rowid of the table, never below
 //! [`FIRST_NORMAL_OBJECT_ID`]. Under MVCC the rowid allocator of a table does
 //! not go back when a transaction is rolled back, so an oid that a
 //! rolled-back statement took is not given again.
@@ -15,12 +16,11 @@
 
 use std::sync::Arc;
 
-use turso_core::ast::{Cmd, CreateTypeBody, Expr, Literal, Stmt};
 use turso_core::namespace::NamespaceId;
 use turso_core::schema::Schema;
 use turso_core::{
-    to_u32, CmpInsFlags, CollationSeq, CursorType, InsertFlags, Insn, LimboError, ProgramBuilder,
-    RegisterOrLiteral, Result, MAIN_DB_ID,
+    to_u32, CmdContext, CmpInsFlags, CollationSeq, CursorType, EnumLabelChange, InsertFlags, Insn,
+    LimboError, ProgramBuilder, RegisterOrLiteral, Result, MAIN_DB_ID,
 };
 use turso_pg_catalog::{CatalogTable, PgEnum};
 
@@ -36,68 +36,26 @@ const LABEL_INDEX: &str = "pg_enum_typid_label_index";
 const SORTORDER_INDEX: &str = "pg_enum_typid_sortorder_index";
 const INDEX_KEY_LEN: usize = 3;
 
-/// Emits the rows of `pg_enum` for the type `type_name` that the statement
-/// `sql` creates. A type that is not an enum has none.
-pub(crate) fn emit_create_enum_labels(
+/// Emits what `change` does to the rows of `pg_enum` of the type `type_name`,
+/// and returns the registers of the oids of the labels it creates.
+pub(crate) fn emit_enum_labels(
     program: &mut ProgramBuilder,
-    schema: &Schema,
+    ctx: &CmdContext<'_>,
     type_name: &str,
-    sql: &str,
-) -> Result<()> {
-    let Some(labels) = labels_of_create_type(sql) else {
-        return Ok(());
-    };
-    let cursors = EnumCursors::open(program, schema)?;
+    change: EnumLabelChange<'_>,
+) -> Result<Vec<usize>> {
+    let cursors = EnumCursors::open(program, ctx.schema)?;
     let typid_reg = program.alloc_register();
     program.emit_int(user_type_oid(type_name), typid_reg);
-    for (position, label) in labels.iter().enumerate() {
-        cursors.insert_label(program, typid_reg, position as i64 + 1, label);
+    match change {
+        EnumLabelChange::Create { labels } => labels
+            .iter()
+            .enumerate()
+            .map(|(position, label)| {
+                cursors.insert_label(program, typid_reg, position as i64 + 1, label)
+            })
+            .collect(),
     }
-    Ok(())
-}
-
-/// The labels of the enum that the `CREATE TYPE` statement `sql` makes, as
-/// the translator of `CREATE TYPE ... AS ENUM` writes them in the check of
-/// the type.
-fn labels_of_create_type(sql: &str) -> Option<Vec<String>> {
-    let mut parser = turso_parser::parser::Parser::new(sql.as_bytes());
-    let Ok(Some(Cmd::Stmt(Stmt::CreateType {
-        body:
-            CreateTypeBody::CustomType {
-                encode: Some(encode),
-                ..
-            },
-        ..
-    }))) = parser.next_cmd()
-    else {
-        return None;
-    };
-    let Expr::Case {
-        when_then_pairs,
-        else_expr: Some(else_expr),
-        ..
-    } = *encode
-    else {
-        return None;
-    };
-    if !matches!(*else_expr, Expr::Raise(..)) {
-        return None;
-    }
-    let [(condition, _)] = when_then_pairs.as_slice() else {
-        return None;
-    };
-    let Expr::InList { rhs, .. } = condition.as_ref() else {
-        return None;
-    };
-    rhs.iter()
-        .map(|label| match label.as_ref() {
-            Expr::Literal(Literal::String(text)) => text
-                .strip_prefix('\'')
-                .and_then(|text| text.strip_suffix('\''))
-                .map(|text| text.replace("''", "'")),
-            _ => None,
-        })
-        .collect()
 }
 
 /// Emits the deletion of the rows of `pg_enum` of the type `type_name`. A
@@ -197,14 +155,15 @@ impl EnumCursors {
         }))
     }
 
-    /// Inserts the row of a new label at `sortorder`.
+    /// Inserts the row of a new label at `sortorder` and returns the register
+    /// of its oid.
     fn insert_label(
         &self,
         program: &mut ProgramBuilder,
         typid_reg: usize,
         sortorder: i64,
         label: &str,
-    ) {
+    ) -> Result<usize> {
         let oid_reg = program.alloc_register();
         program.emit_insn(Insn::NewRowid {
             cursor: self.table,
@@ -286,6 +245,7 @@ impl EnumCursors {
             INDEX_KEY_LEN,
             format!("enum label \"{label}\" has a sort order that is taken"),
         );
+        Ok(oid_reg)
     }
 
     /// Runs `body` for each row of the table. The columns of the row are in

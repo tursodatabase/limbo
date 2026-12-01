@@ -7886,8 +7886,8 @@ fn role_list(
         .collect()
 }
 
-/// Translate `CREATE TYPE <name> AS ENUM (...)` to a Turso `CREATE TYPE` with
-/// an ENCODE expression that validates values against the enum labels.
+/// Translate `CREATE TYPE <name> AS ENUM (...)` to a Turso `CREATE TYPE ... AS
+/// ENUM`, which keeps the labels in the order they are given.
 fn translate_create_enum(
     enum_stmt: &pg_query::protobuf::CreateEnumStmt,
 ) -> Result<ast::Stmt, ParseError> {
@@ -7897,75 +7897,25 @@ fn translate_create_enum(
 
     // check_enum_labels checks the labels once the type's name is known to be
     // free, as PostgreSQL does.
-    let mut labels: Vec<&str> = Vec::new();
+    let mut labels = Vec::with_capacity(enum_stmt.vals.len());
     for val_node in &enum_stmt.vals {
         let Some(Node::String(s)) = &val_node.node else {
             return Err(ParseError::internal_error(
                 "ENUM label must be a string literal",
             ));
         };
-        labels.push(&s.sval);
+        labels.push(ast::EnumLabel {
+            label: s.sval.clone(),
+            id: None,
+        });
     }
-
-    // Build: CASE WHEN value IN ('a','b','c') THEN value
-    //        ELSE RAISE(ABORT, 'invalid input value for enum <name>: "' || value || '"') END
-    // An enum with no labels gets an empty IN list, which matches no value.
-    let string = |text: &str| {
-        Box::new(ast::Expr::Literal(ast::Literal::String(format!(
-            "'{}'",
-            text.replace('\'', "''")
-        ))))
-    };
-    let in_list: Vec<Box<ast::Expr>> = labels.iter().map(|label| string(label)).collect();
-
-    let value = || Box::new(ast::Expr::Id(exact_name("value")));
-    let error_msg = ast::Expr::Binary(
-        Box::new(ast::Expr::Binary(
-            string(&format!(
-                "invalid input value for enum {}: \"",
-                crate::quote_identifier(&type_name)
-            )),
-            ast::Operator::Concat,
-            value(),
-        )),
-        ast::Operator::Concat,
-        string("\""),
-    );
-    let encode = ast::Expr::Case {
-        base: None,
-        when_then_pairs: vec![(
-            Box::new(ast::Expr::InList {
-                lhs: value(),
-                not: false,
-                rhs: in_list,
-            }),
-            value(),
-        )],
-        else_expr: Some(Box::new(ast::Expr::Raise(
-            ast::ResolveType::Abort,
-            Some(Box::new(error_msg)),
-        ))),
-    };
-
-    let decode = ast::Expr::Id(exact_name("value"));
 
     Ok(ast::Stmt::CreateType {
         if_not_exists: false,
         type_name,
-        body: ast::CreateTypeBody::CustomType {
-            params: vec![ast::TypeParam {
-                name: "value".into(),
-                ty: Some("text".into()),
-            }],
-            base: "text".into(),
-            encode: Some(Box::new(encode)),
-            coerce: None,
-            decode: Some(Box::new(decode)),
-            operators: vec![ast::TypeOperator {
-                op: "<".into(),
-                func_name: None,
-            }],
-            default: None,
+        body: ast::CreateTypeBody::Enum {
+            labels,
+            identity: None,
         },
     })
 }

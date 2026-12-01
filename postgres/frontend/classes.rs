@@ -1063,24 +1063,37 @@ impl Catalog for PostgresCatalog {
                     emit_dropped_column_comments(program, ctx, column)?;
                 }
             }
-            CatalogCmd::CreateType(ty) => {
-                let turso_core::TypeText::Literal(sql) = ty.sql else {
-                    unreachable!("the catalog that stores no labels is given the text of the type")
-                };
-                crate::enum_labels::emit_create_enum_labels(program, ctx.schema, ty.name, sql)?;
-            }
             CatalogCmd::DropType(ty) => {
-                crate::enum_labels::emit_delete_enum_labels(program, ctx.schema, ty.name)?;
+                let registered = ctx
+                    .schema
+                    .get_type_def_unchecked(ty.name)
+                    .map_or_else(|| ty.name.to_string(), |type_def| type_def.name.clone());
+                crate::enum_labels::emit_delete_enum_labels(program, ctx.schema, &registered)?;
             }
             // A trigger has no class row, and neither has a virtual table,
             // a domain or a schema.
             CatalogCmd::CreateTrigger(_)
             | CatalogCmd::DropTrigger(_)
             | CatalogCmd::CreateVirtualTable(_)
+            | CatalogCmd::CreateType(_)
             | CatalogCmd::CreateSchema(_)
             | CatalogCmd::DropSchema(_) => {}
         }
         Ok(())
+    }
+
+    fn provides_enum_label_ids(&self) -> bool {
+        true
+    }
+
+    fn emit_enum_labels(
+        &self,
+        program: &mut ProgramBuilder,
+        ctx: &CmdContext<'_>,
+        type_name: &str,
+        change: turso_core::EnumLabelChange<'_>,
+    ) -> turso_core::Result<Vec<usize>> {
+        crate::enum_labels::emit_enum_labels(program, ctx, type_name, change)
     }
 
     fn emit_access(

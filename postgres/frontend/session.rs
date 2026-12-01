@@ -424,13 +424,22 @@ fn prepare_statement_inner(
     let post_run = tx_state_post_run(pg_conn, translated.cmd.stmt(), role);
 
     if translated.prereqs.is_empty() && translated.postreqs.is_empty() {
-        let stmt = pg_conn
+        let labels_checked_first = enum_labels.is_err()
+            && creates_type_with_free_name(&pg_conn.conn, translated.cmd.stmt());
+        let prepared = pg_conn
             .conn
             .prepare_translated_cmd(translated.cmd, &sql)
-            .map_err(schema_error)?;
-        // Preparing CREATE TYPE refuses a taken type name, which PostgreSQL
-        // reports before bad enum labels.
-        enum_labels.map_err(|e| translation_error(&pg_conn.conn, e))?;
+            .map_err(schema_error);
+        let stmt = match (labels_checked_first, enum_labels) {
+            (true, Err(labels_error)) => {
+                return Err(translation_error(&pg_conn.conn, labels_error))
+            }
+            (_, labels) => {
+                let stmt = prepared?;
+                labels.map_err(|e| translation_error(&pg_conn.conn, e))?;
+                stmt
+            }
+        };
         return Ok(crate::Statement::new(stmt)
             .with_result_kind(result_kind)
             .with_tx_tracking(conn, tx, role)
@@ -1735,6 +1744,17 @@ fn foreign_key_table_namespace(
         })
         .or_else(|| candidates.first())
         .cloned()
+}
+
+/// Whether `stmt` is a CREATE TYPE whose type name no type of the connection
+/// has.
+fn creates_type_with_free_name(conn: &Connection, stmt: &ast::Stmt) -> bool {
+    let ast::Stmt::CreateType { type_name, .. } = stmt else {
+        return false;
+    };
+    conn.current_schema()
+        .get_type_def_unchecked(type_name)
+        .is_none()
 }
 
 /// Core reports a name whose namespace does not exist as a missing
