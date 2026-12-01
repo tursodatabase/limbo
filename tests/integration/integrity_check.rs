@@ -380,6 +380,88 @@ fn duplicate_unique_constraints_in_a_database_sqlite_wrote() {
     }
 }
 
+/// Earlier Turso versions merged a UNIQUE or PRIMARY KEY constraint into an earlier one on the
+/// same columns even when the collations differed, and wrote one automatic index for both.
+/// Turso must open such a database, pair each remaining constraint with the index written for
+/// it, and keep enforcing the constraints that have an index. Each case builds the layout
+/// those versions wrote: sqlite3 creates the table without the merged-away constraint, and
+/// the stored CREATE TABLE text is then replaced with the one the user wrote.
+#[test]
+fn duplicate_unique_constraints_with_different_collations_in_a_database_turso_wrote() {
+    // (CREATE TABLE that sqlite3 runs, CREATE TABLE text that Turso stored, inserts that
+    // must fail with the given error)
+    let cases: [(&str, &str, &[(&str, &str)]); 3] = [
+        (
+            "CREATE TABLE t(a, b, UNIQUE (b), UNIQUE (a))",
+            "CREATE TABLE t (a, b, UNIQUE (b), UNIQUE (b COLLATE nocase), UNIQUE (a))",
+            &[
+                (
+                    "INSERT INTO t VALUES (3, 'x')",
+                    "UNIQUE constraint failed: t.b",
+                ),
+                (
+                    "INSERT INTO t VALUES (1, 'y')",
+                    "UNIQUE constraint failed: t.a",
+                ),
+            ],
+        ),
+        (
+            "CREATE TABLE t(a, b UNIQUE)",
+            "CREATE TABLE t (a, b UNIQUE, PRIMARY KEY (b COLLATE nocase))",
+            &[(
+                "INSERT INTO t VALUES (3, 'x')",
+                "UNIQUE constraint failed: t.b",
+            )],
+        ),
+        (
+            "CREATE TABLE t(a, b, UNIQUE (b COLLATE nocase))",
+            "CREATE TABLE t (a, b, UNIQUE (b COLLATE nocase), PRIMARY KEY (b))",
+            &[
+                (
+                    "INSERT INTO t VALUES (3, 'x')",
+                    "UNIQUE constraint failed: t.b",
+                ),
+                (
+                    "INSERT INTO t VALUES (3, 'X')",
+                    "UNIQUE constraint failed: t.b",
+                ),
+            ],
+        ),
+    ];
+    for (created, stored, failing_inserts) in cases {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("merged_unique.db");
+        let sqlite_conn = rusqlite::Connection::open(&path).unwrap();
+        sqlite_conn
+            .execute_batch(&format!(
+                "{created}; INSERT INTO t VALUES (1, 'x');
+                 CREATE TABLE other(v); INSERT INTO other VALUES (7);
+                 PRAGMA writable_schema = ON;
+                 UPDATE sqlite_schema SET sql = '{stored}' WHERE name = 't';
+                 PRAGMA writable_schema = OFF;"
+            ))
+            .unwrap();
+        sqlite_conn.close().unwrap();
+
+        let db = TempDatabase::new_with_existent(&path);
+        let conn = db.connect_limbo();
+        let other: Vec<(i64,)> = conn.exec_rows("SELECT v FROM other");
+        assert_eq!(other, vec![(7,)], "{stored}");
+        for (insert, error) in failing_inserts {
+            let err = conn.execute(insert).unwrap_err().to_string();
+            assert!(err.contains(error), "{stored}: {insert}: {err}");
+        }
+        conn.execute("INSERT INTO t VALUES (2, 'y')").unwrap();
+        assert_eq!(run_integrity_check(&conn), "ok", "{stored}");
+        let rows: Vec<(i64, String)> = conn.exec_rows("SELECT a, b FROM t ORDER BY a");
+        assert_eq!(
+            rows,
+            vec![(1, "x".to_string()), (2, "y".to_string())],
+            "{stored}"
+        );
+    }
+}
+
 fn check_strict_column(schema: &str, ty: &str, value: &str, generated: bool, expected: &str) {
     let db = TempDatabase::new_empty();
     let conn = db.connect_limbo();
