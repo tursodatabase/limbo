@@ -327,6 +327,10 @@ impl Dialect for PostgresDialect {
         )
     }
 
+    fn core_checks_check_constraint_types(&self) -> bool {
+        false
+    }
+
     fn choose_function(
         &self,
         name: &str,

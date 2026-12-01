@@ -736,7 +736,7 @@ fn validate(
         });
         for expr in column_checks.chain(table_checks) {
             let expr = bind(expr, SelfReference::Check)?;
-            if is_strict {
+            if is_strict && resolver.dialect.core_checks_check_constraint_types() {
                 validate_check_types_in_expr(&expr, &col_refs, resolver)?;
             }
         }
