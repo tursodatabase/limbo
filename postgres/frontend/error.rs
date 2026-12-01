@@ -402,7 +402,20 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
 /// example a table named "no such table". A role is not a relation, so a
 /// duplicate role has its own SQLSTATE.
 fn parse_error_sqlstate(msg: &str) -> &'static str {
-    if (msg.starts_with("cannot drop column") && msg.contains(": referenced in VIEW "))
+    if msg.starts_with("enum label \"") && msg.ends_with("\" already exists") {
+        SQLSTATE_DUPLICATE_OBJECT
+    } else if msg.starts_with('"') && msg.ends_with("\" is not an existing enum label") {
+        SQLSTATE_INVALID_PARAMETER_VALUE
+    } else if msg.starts_with("type ") && msg.ends_with(" is not an enum") {
+        SQLSTATE_WRONG_OBJECT_TYPE
+    } else if msg.starts_with("no such type: ") {
+        SQLSTATE_UNDEFINED_OBJECT
+    } else if msg.starts_with("cannot rename value ")
+        || msg.starts_with("cannot index an expression of enum type ")
+        || msg.contains(" cannot be a key: the elements of an array of an enum type")
+    {
+        SQLSTATE_FEATURE_NOT_SUPPORTED
+    } else if (msg.starts_with("cannot drop column") && msg.contains(": referenced in VIEW "))
         || msg.starts_with("cannot drop type")
         || msg.starts_with("cannot drop built-in type: ")
         || (msg.starts_with("cannot change column \"") && msg.contains("\" because policy \""))

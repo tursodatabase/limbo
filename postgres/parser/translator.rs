@@ -281,6 +281,7 @@ impl PostgreSQLTranslator {
             NodeRef::ViewStmt(view) => self.translate_create_view(view)?,
             NodeRef::CreateTableAsStmt(ctas) => self.translate_create_table_as(ctas)?,
             NodeRef::CreateEnumStmt(enum_stmt) => translate_create_enum(enum_stmt)?,
+            NodeRef::AlterEnumStmt(alter) => translate_alter_enum(alter)?,
             NodeRef::CreateDomainStmt(domain) => self.translate_create_domain(domain)?,
             NodeRef::CreateRoleStmt(role) => translate_create_role(role)?,
             NodeRef::CreatePolicyStmt(policy) => self.translate_create_policy(policy)?,
@@ -7918,6 +7919,79 @@ fn translate_create_enum(
             identity: None,
         },
     })
+}
+
+/// The reason that `sql`, which is `ALTER TYPE ... ADD VALUE` or `ALTER TYPE
+/// ... RENAME VALUE`, cannot be run, when its parse tree cannot tell what it
+/// says: the parse tree holds no difference between an empty label and none,
+/// so `RENAME VALUE '' TO 'x'` is the one of `ADD VALUE 'x'`, and so is `ADD
+/// VALUE 'x' BEFORE ''`. `has_position` says whether the parse tree has a
+/// label that the new one goes before or after.
+pub fn unsupported_alter_enum(sql: &str, has_position: bool) -> Option<&'static str> {
+    use pg_query::protobuf::Token;
+    let tokens = pg_query::scan_tokens(sql).ok()?;
+    let tokens: Vec<_> = tokens
+        .into_iter()
+        .filter(|token| {
+            token.token != Token::CComment as i32 && token.token != Token::SqlComment as i32
+        })
+        .collect();
+    if tokens
+        .windows(2)
+        .any(|pair| pair[0].token == Token::Rename as i32 && pair[1].token == Token::ValueP as i32)
+    {
+        return Some("ALTER TYPE ... RENAME VALUE of an empty label is not supported");
+    }
+    let is_string = |token: &pg_query::protobuf::ScanToken| {
+        token.token == Token::Sconst as i32 || token.token == Token::Usconst as i32
+    };
+    if !has_position
+        && tokens.windows(2).any(|pair| {
+            (pair[0].token == Token::Before as i32 || pair[0].token == Token::After as i32)
+                && is_string(&pair[1])
+        })
+    {
+        return Some("ALTER TYPE ... ADD VALUE next to an empty label is not supported");
+    }
+    None
+}
+
+/// Translate `ALTER TYPE <name> ADD VALUE ...` and `ALTER TYPE <name> RENAME
+/// VALUE ... TO ...`.
+fn translate_alter_enum(
+    alter: &pg_query::protobuf::AlterEnumStmt,
+) -> Result<ast::Stmt, ParseError> {
+    let type_name = object_name(&alter.type_name, is_default_schema, "type")?;
+    let check_label = |label: &str| {
+        if label.len() > MAX_IDENTIFIER_BYTES {
+            return Err(ParseError::sqlstate(
+                SQLSTATE_INVALID_NAME,
+                format!("invalid enum label \"{label}\""),
+            ));
+        }
+        Ok(())
+    };
+    check_label(&alter.new_val)?;
+    let body = if alter.old_val.is_empty() {
+        let position = if alter.new_val_neighbor.is_empty() {
+            None
+        } else if alter.new_val_is_after {
+            Some(ast::EnumPosition::After(alter.new_val_neighbor.clone()))
+        } else {
+            Some(ast::EnumPosition::Before(alter.new_val_neighbor.clone()))
+        };
+        ast::AlterTypeBody::AddValue {
+            label: alter.new_val.clone(),
+            if_not_exists: alter.skip_if_new_val_exists,
+            position,
+        }
+    } else {
+        ast::AlterTypeBody::RenameValue {
+            from: alter.old_val.clone(),
+            to: alter.new_val.clone(),
+        }
+    };
+    Ok(ast::Stmt::AlterType { type_name, body })
 }
 
 #[allow(clippy::vec_box)]

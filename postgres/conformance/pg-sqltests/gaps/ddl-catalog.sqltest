@@ -738,15 +738,12 @@ expect error {}
 expect @tursopg error {}
 
 # E-65: ALTER TYPE ADD VALUE
-@compat-gap "syntax:alter-type"
 test alter-type-add-value {
     CREATE TYPE mood AS ENUM ('happy');
     ALTER TYPE mood ADD VALUE 'sad';
 }
 expect {
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # E-66: CHECK constraint on smallint column
 test check-constraint-on-smallint-column {

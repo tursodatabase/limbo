@@ -82,7 +82,6 @@ expect {
 }
 
 @setup moods_by_feeling
-@compat-gap "syntax:alter-type"
 test alter-type-add-value-before-a-label {
     ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok';
     INSERT INTO t VALUES (5, 'meh');
@@ -95,11 +94,8 @@ expect {
     happy
     happy
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @setup moods_by_feeling
-@compat-gap "syntax:alter-type"
 test alter-type-add-value-after-a-label {
     ALTER TYPE mood ADD VALUE 'great' AFTER 'happy';
     INSERT INTO t VALUES (5, 'great');
@@ -112,11 +108,8 @@ expect {
     ok
     sad
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @setup moods_by_feeling
-@compat-gap "syntax:alter-type"
 test alter-type-add-value-if-not-exists-keeps-the-label {
     ALTER TYPE mood ADD VALUE IF NOT EXISTS 'ok';
     SELECT m FROM t ORDER BY m, id;
@@ -127,11 +120,8 @@ expect {
     happy
     happy
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @setup moods_by_feeling
-@compat-gap "syntax:alter-type"
 test alter-type-add-value-rejects-an-existing-label {
     ALTER TYPE mood ADD VALUE 'ok';
 }
@@ -139,11 +129,8 @@ test alter-type-add-value-rejects-an-existing-label {
 expect error {
     enum label "ok" already exists
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @setup moods_by_feeling
-@compat-gap "syntax:alter-type"
 test alter-type-add-value-rejects-a-missing-neighbor {
     ALTER TYPE mood ADD VALUE 'meh' BEFORE 'nope';
 }
@@ -151,11 +138,8 @@ test alter-type-add-value-rejects-a-missing-neighbor {
 expect error {
     "nope" is not an existing enum label
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @setup moods_by_feeling
-@compat-gap "syntax:alter-type"
 test alter-type-rename-value-changes-the-rows-that-hold-it {
     ALTER TYPE mood RENAME VALUE 'sad' TO 'blue';
     SELECT m FROM t ORDER BY m, id;
@@ -166,11 +150,8 @@ expect {
     happy
     happy
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @setup moods_by_feeling
-@compat-gap "syntax:alter-type"
 test alter-type-rename-value-keeps-the-order {
     ALTER TYPE mood RENAME VALUE 'ok' TO 'zzz';
     SELECT m FROM t ORDER BY m, id;
@@ -181,11 +162,8 @@ expect {
     happy
     happy
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @setup moods_by_feeling
-@compat-gap "syntax:alter-type"
 test alter-type-rename-value-rejects-a-missing-label {
     ALTER TYPE mood RENAME VALUE 'nope' TO 'x';
 }
@@ -193,11 +171,8 @@ test alter-type-rename-value-rejects-a-missing-label {
 expect error {
     "nope" is not an existing enum label
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @setup moods_by_feeling
-@compat-gap "syntax:alter-type"
 test alter-type-rename-value-rejects-an-existing-label {
     ALTER TYPE mood RENAME VALUE 'sad' TO 'ok';
 }
@@ -205,8 +180,6 @@ test alter-type-rename-value-rejects-an-existing-label {
 expect error {
     enum label "ok" already exists
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @setup moods_by_feeling
 @compat-gap "function:enum_range"
@@ -286,5 +259,187 @@ test alter-type-new-value-is-unusable-in-the-transaction-that-adds-it {
 expect error {
     unsafe use of new value "meh" of enum type mood
 }
+@sqlstate 25001
+expect @tursopg error {
+    ALTER TYPE ... ADD cannot run inside a transaction block
+}
+
+@compat-gap "syntax:alter-type"
+test alter-type-rename-value-of-an-empty-label {
+    CREATE TYPE e AS ENUM ('', 'b');
+    ALTER TYPE e RENAME VALUE '' TO 'x';
+    SELECT enumlabel FROM pg_enum WHERE enumtypid = 'e'::regtype ORDER BY enumsortorder;
+}
+expect {
+    x
+    b
+}
 @sqlstate 0A000
 expect @tursopg error {}
+
+@setup letters
+@compat-gap "syntax:alter-type"
+test alter-type-rename-value-with-a-default-that-names-the-label {
+    CREATE TABLE d (id int PRIMARY KEY, m mood DEFAULT 'b');
+    ALTER TYPE mood RENAME VALUE 'b' TO 'bee';
+    INSERT INTO d (id) VALUES (1);
+    SELECT m FROM d;
+}
+expect {
+    bee
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup letters
+@compat-gap "syntax:create-index"
+test alter-type-rename-value-with-an-expression-index {
+    CREATE INDEX ex ON t ((m::text));
+    ALTER TYPE mood RENAME VALUE 'b' TO 'bee';
+    SELECT id FROM t WHERE m::text = 'bee';
+}
+@sqlstate 42P17
+expect error {
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup letters
+@compat-gap "syntax:alter-type"
+test alter-type-add-value-before-an-empty-label {
+    CREATE TYPE e AS ENUM ('', 'a', 'b');
+    ALTER TYPE e ADD VALUE 'x' BEFORE '';
+    SELECT enumlabel FROM pg_enum WHERE enumtypid = 'e'::regtype ORDER BY enumsortorder;
+}
+expect {
+    x
+
+    a
+    b
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup letters
+@compat-gap "syntax:alter-type"
+test alter-type-rename-value-with-a-comment-before-value {
+    CREATE TYPE e AS ENUM ('', 'a');
+    ALTER TYPE e RENAME /* comment */ VALUE '' TO 'x';
+    SELECT enumlabel FROM pg_enum WHERE enumtypid = 'e'::regtype ORDER BY enumsortorder;
+}
+expect {
+    x
+    a
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup letters
+@compat-gap "syntax:alter-type"
+test alter-type-rename-value-with-a-domain-that-names-the-label {
+    CREATE DOMAIN dm AS mood DEFAULT 'b';
+    ALTER TYPE mood RENAME VALUE 'b' TO 'bee';
+    CREATE TABLE d (id int PRIMARY KEY, v dm);
+    INSERT INTO d (id) VALUES (1);
+    SELECT v FROM d;
+}
+expect {
+    bee
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup letters
+@compat-gap "type:_mood"
+test enum-array-primary-key-orders-by-the-order-of-the-enum {
+    CREATE TABLE a (ms mood[] PRIMARY KEY);
+    INSERT INTO a VALUES ('{a}'), ('{c,a}'), ('{b}'), ('{a,c}');
+    SELECT ms FROM a ORDER BY ms;
+}
+expect {
+    {a}
+    {a,c}
+    {b}
+    {c,a}
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:alter-type"
+test alter-type-add-value-before-an-empty-label-written-as-an-escape-string {
+    CREATE TYPE e AS ENUM ('', 'a', 'b');
+    ALTER TYPE e ADD VALUE 'x' BEFORE E'';
+    SELECT enumlabel FROM pg_enum WHERE enumtypid = 'e'::regtype ORDER BY enumsortorder;
+}
+expect {
+    x
+
+    a
+    b
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:alter-type"
+test alter-type-add-value-before-an-empty-label-written-with-dollar-quotes {
+    CREATE TYPE e AS ENUM ('', 'a', 'b');
+    ALTER TYPE e ADD VALUE 'x' BEFORE $$$$;
+    SELECT enumlabel FROM pg_enum WHERE enumtypid = 'e'::regtype ORDER BY enumsortorder;
+}
+expect {
+    x
+
+    a
+    b
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:alter-type"
+test alter-type-add-value-after-an-empty-label-written-as-a-unicode-string {
+    CREATE TYPE e AS ENUM ('', 'a', 'b');
+    ALTER TYPE e ADD VALUE 'x' AFTER U&'';
+    SELECT enumlabel FROM pg_enum WHERE enumtypid = 'e'::regtype ORDER BY enumsortorder;
+}
+expect {
+
+    x
+    a
+    b
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:alter-type"
+test alter-type-add-value-before-an-empty-label-written-as-two-strings {
+    CREATE TYPE e AS ENUM ('', 'a', 'b');
+    ALTER TYPE e ADD VALUE 'x' BEFORE ''
+    '';
+    SELECT enumlabel FROM pg_enum WHERE enumtypid = 'e'::regtype ORDER BY enumsortorder;
+}
+expect {
+    x
+
+    a
+    b
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup letters
+@compat-gap "type:mood"
+test index-on-an-expression-of-an-enum-type {
+    CREATE INDEX ti ON t ((coalesce(m, 'a')));
+    SELECT id FROM t WHERE coalesce(m, 'a') = 'b';
+}
+expect {
+    2
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+setup letters {
+    CREATE TYPE mood AS ENUM ('a', 'b', 'c');
+    CREATE TABLE t (id int PRIMARY KEY, m mood);
+    INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c');
+}
