@@ -5434,7 +5434,12 @@ pub fn op_transaction_inner(
                                 WriteBaseline::capture(mv_store.as_deref(), connection, &pager);
                         }
                     }
-                    if is_main_db && in_explicit_txn && state.has_stmt_transaction {
+                    // A write to an attached or temp database opens its
+                    // statement savepoint above as well. Without this, an error
+                    // such as SQLITE_FULL that error_forces_txn_rollback lists
+                    // would roll back the whole transaction instead of only
+                    // this statement.
+                    if in_explicit_txn && state.has_stmt_transaction {
                         state.auto_txn_cleanup = TxnCleanup::RollbackSavepoint;
                     }
                 }
@@ -5712,19 +5717,10 @@ pub fn op_auto_commit(
     };
 
     if mv_store.is_none() {
-        pager.clear_savepoints()?;
-        // Non-main pagers (temp + attached) accumulate savepoints from the
-        // mirror path; they're not cleared by the main pager's commit/
-        // rollback. Without this, a stale savepoint with the same name from
-        // a previous transaction can be matched by a future ROLLBACK TO and
-        // undo unrelated pages. See fuzz regression in
-        // `named_savepoint_differential_fuzz`.
-        conn.with_all_attached_pagers_with_index(|pagers| -> Result<()> {
-            for (_, attached_pager) in pagers {
-                attached_pager.clear_savepoints()?;
-            }
-            Ok(())
-        })?;
+        // A stale savepoint with the same name from a previous transaction
+        // can be matched by a future ROLLBACK TO and undo unrelated pages.
+        // See fuzz regression in `named_savepoint_differential_fuzz`.
+        conn.clear_pager_savepoints(pager)?;
     }
 
     // Clear deferred FK counters only after FINAL success of COMMIT/ROLLBACK.
