@@ -15,6 +15,7 @@ cargo fmt
 cargo clippy --workspace --all-features --all-targets -- --deny=warnings
 make -C sqlite/conformance run-rust ARGS='--snapshot-filter __never__'   # runs the .sqltest tests
 scripts/diff.sh "SQL"   # runs the SQL in sqlite3 and in tursodb and prints PASS, or FAIL with a diff
+scripts/new-definitions.sh   # lists the functions and types that the branch adds or removes
 ```
 
 `scripts/diff.sh` exits with status 0 when it prints FAIL too. Read its output to see
@@ -66,6 +67,10 @@ A release build takes several times longer than a debug build and doubles the si
 
 - In comments, documentation, and PRs, use simple English (ASD-STE100 without the dictionary).
 - In a file, place each function below the functions that call it.
+- Before you open a pull request, run `scripts/new-definitions.sh`. For each new
+  definition, search for an existing function or type that does the same job, and use it
+  instead. Inline a new function that has one caller if its name does not make the
+  caller easier to read.
 - A comment explains why the code does something. A comment on a function or field
   describes that function or field.
 
