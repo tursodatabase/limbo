@@ -3881,18 +3881,8 @@ impl Schema {
                     );
                     pk_index_added = true;
 
-                    if unique_set.columns.len() == 1 {
-                        let col_name = &unique_set.columns.first().unwrap().name;
-                        let Some((_, column)) = table.get_column(col_name) else {
-                            return Err(LimboError::ParseError(format!(
-                                "Column {col_name} not found in table {}",
-                                table.name.to_ascii_lowercase()
-                            )));
-                        };
-                        if column.is_rowid_alias() {
-                            // rowid alias, no index needed
-                            continue;
-                        }
+                    if table.is_rowid_primary_key(unique_set) {
+                        continue;
                     }
 
                     if let Some(index_entry) = automatic_indexes.pop() {
@@ -6454,20 +6444,24 @@ impl BTreeTable {
     pub fn automatic_index_count(&self) -> usize {
         self.unique_sets
             .iter()
-            .filter(|unique_set| {
-                !(unique_set.is_primary_key
-                    && unique_set.columns.len() == 1
-                    && self
-                        .get_column(&unique_set.columns[0].name)
-                        .is_some_and(|(_, column)| column.is_rowid_alias()))
-            })
+            .filter(|unique_set| !self.is_rowid_primary_key(unique_set))
             .count()
+    }
+
+    /// Whether `unique_set` is a PRIMARY KEY on the rowid alias column. Such a PRIMARY KEY has
+    /// no automatic index, because the rowid enforces it.
+    pub fn is_rowid_primary_key(&self, unique_set: &UniqueSet) -> bool {
+        unique_set.is_primary_key
+            && unique_set.columns.len() == 1
+            && self
+                .get_column(&unique_set.columns[0].name)
+                .is_some_and(|(_, column)| column.is_rowid_alias())
     }
 
     /// A copy of the table whose PRIMARY KEY and UNIQUE sets are merged as earlier Turso
     /// versions merged them: two sets on the same columns in the same order are one set even
-    /// when their collations differ. Returns None when this merges no further set, or when
-    /// the merged sets have conflicting ON CONFLICT clauses, which those versions refused.
+    /// when their collations differ, and the set keeps the ON CONFLICT clause of the earlier
+    /// set. Returns None when this merges no further set.
     pub fn with_unique_sets_merged_by_column_names(&self) -> Option<BTreeTable> {
         let mut unique_sets = self.unique_sets.clone();
         merge_duplicate_unique_sets(
@@ -6475,7 +6469,7 @@ impl BTreeTable {
             &self.columns,
             DuplicateUniqueSetMatch::ColumnNames,
         )
-        .ok()?;
+        .expect("merging by column names does not compare ON CONFLICT clauses");
         if unique_sets.len() == self.unique_sets.len() {
             return None;
         }
@@ -8219,7 +8213,8 @@ pub fn create_table(
 /// UNIQUE (a) and UNIQUE (a COLLATE NOCASE) are not the same unless the column's own
 /// collation is NOCASE. `columns` are the table's columns, which give the collation of a
 /// constraint column that has no COLLATE. With `DuplicateUniqueSetMatch::ColumnNames`, the
-/// collations do not matter, as in earlier Turso versions.
+/// collations do not matter and the earlier set keeps its ON CONFLICT clause, as in earlier
+/// Turso versions.
 /// The order of the remaining sets is kept, because automatic index names in sqlite_schema
 /// are numbered in definition order.
 fn merge_duplicate_unique_sets(
@@ -8261,12 +8256,17 @@ fn merge_duplicate_unique_sets(
                 continue;
             }
             let duplicate = unique_sets.remove(j);
-            match (unique_sets[i].conflict_clause, duplicate.conflict_clause) {
-                (Some(a), Some(b)) if a != b => {
-                    crate::bail_parse_error!("conflicting ON CONFLICT clauses specified");
+            // Earlier Turso versions kept the ON CONFLICT clause of the earlier set and did not
+            // compare the clauses of two later sets, so a database they wrote can hold sets
+            // whose clauses conflict.
+            if duplicate_match == DuplicateUniqueSetMatch::ColumnsAndCollations {
+                match (unique_sets[i].conflict_clause, duplicate.conflict_clause) {
+                    (Some(a), Some(b)) if a != b => {
+                        crate::bail_parse_error!("conflicting ON CONFLICT clauses specified");
+                    }
+                    (None, Some(b)) => unique_sets[i].conflict_clause = Some(b),
+                    _ => {}
                 }
-                (None, Some(b)) => unique_sets[i].conflict_clause = Some(b),
-                _ => {}
             }
             // The earlier set now enforces the PRIMARY KEY, as the index in SQLite does.
             if duplicate.is_primary_key {
@@ -8284,7 +8284,8 @@ enum DuplicateUniqueSetMatch {
     /// The same columns in the same order with the same collations, as in SQLite.
     ColumnsAndCollations,
     /// The same columns in the same order, whatever their collations. Earlier Turso versions
-    /// merged sets this way and wrote one automatic index for them.
+    /// merged sets this way, wrote one automatic index for them and enforced it with the ON
+    /// CONFLICT clause of the earlier set.
     ColumnNames,
 }
 
