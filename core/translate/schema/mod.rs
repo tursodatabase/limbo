@@ -730,6 +730,7 @@ fn validate_check_types_in_expr(
         | ast::Expr::Literal(_)
         | ast::Expr::Variable(_)
         | ast::Expr::Register { .. }
+        | ast::Expr::AggregateOfEnclosingQuery(_)
         | ast::Expr::Column { .. }
         | ast::Expr::RowId { .. }
         | ast::Expr::Default

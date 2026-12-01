@@ -1218,13 +1218,17 @@ fn prepare_lateral_subquery_plan(
     from_scope: &BindScope,
     connection: &Arc<crate::Connection>,
 ) -> Result<Plan> {
+    // An aggregate of the subquery that reads only the tables on its left
+    // belongs to the query of this FROM clause. Like PostgreSQL, refuse it.
+    let aggregates_of_the_enclosing_query = RefCell::new(Vec::new());
     let lateral_scope = BindScope {
         parent: Some(from_scope),
+        lateral: true,
         ctes: from_scope.ctes,
+        aggregates: Some(&aggregates_of_the_enclosing_query),
         ..BindScope::default()
     };
     let outer_query_refs = lateral_scope.flatten(table_references)?;
-    resolver.begin_collecting_aggregates_from_subqueries();
     let plan = prepare_select_plan(
         select,
         resolver,
@@ -1233,10 +1237,8 @@ fn prepare_lateral_subquery_plan(
         Some(&lateral_scope),
         QueryDestination::placeholder_for_subquery(),
         connection,
-    );
-    let aggregates_of_the_enclosing_query = resolver.take_aggregates_from_subqueries();
-    let plan = plan?;
-    if !aggregates_of_the_enclosing_query.is_empty() {
+    )?;
+    if !aggregates_of_the_enclosing_query.borrow().is_empty() {
         crate::bail_parse_error!(
             "aggregate functions are not allowed in FROM clause of their own query level"
         );

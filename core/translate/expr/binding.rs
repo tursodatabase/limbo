@@ -12,6 +12,8 @@ use crate::translate::plan::{
     SubqueryOrigin,
 };
 use crate::AggregateClause;
+use crate::translate::planner::resolve_window_and_aggregate_functions;
+use crate::translate::select::aggregate_call_name;
 
 /// What the names of one clause of a SELECT can name besides the tables of the
 /// SELECT: the aliases of its result columns, the CTEs of the WITH clauses
@@ -33,6 +35,15 @@ pub struct BindScope<'a> {
     pub hidden_tables: &'a [TableInternalId],
     /// The clause of the enclosing query that contains this query.
     pub parent: Option<&'a BindScope<'a>>,
+    /// The scope is the tables on the left of a LATERAL subquery, which the
+    /// subquery can name. These tables are in the FROM clause that contains
+    /// the subquery, so they are not an enclosing query of the subquery for
+    /// [crate::dialect::Visibility::enclosing_queries].
+    pub(crate) lateral: bool,
+    /// The clause cannot name the enclosing queries, as
+    /// [crate::dialect::Visibility::enclosing_queries] is false for it. It
+    /// can still name the tables of a LATERAL scope in `parent`.
+    pub(crate) hides_enclosing_queries: bool,
     /// The CTEs that a FROM clause in this clause can name.
     pub(crate) ctes: Option<&'a CteScope<'a>>,
     /// The clause, which decides when the subqueries in it are evaluated.
@@ -46,27 +57,56 @@ pub struct BindScope<'a> {
     #[allow(clippy::type_complexity)]
     pub(crate) first_scalar_subqueries:
         Option<&'a std::cell::RefCell<Vec<(SubqueryOrigin, ast::Select, TableInternalId)>>>,
+    /// The clause can call an aggregate, as SQLite's NC_AllowAgg.
+    pub allows_aggregates: bool,
+    /// The aggregates of the query that the clause belongs to, as SQLite's
+    /// AggInfo. Binding an aggregate call that the query computes adds it here.
+    pub(crate) aggregates: Option<&'a std::cell::RefCell<Vec<crate::translate::plan::Aggregate>>>,
+    /// What the arguments of the aggregate call being bound read, when the
+    /// clause is inside these arguments.
+    pub(crate) outer_reads: Option<&'a std::cell::RefCell<SubqueryOuterReads>>,
+    /// The aggregates of enclosing queries that the subquery this clause
+    /// contains reads. Only the scope that a subquery names as its parent has
+    /// it.
+    pub(crate) subquery_reads_aggregate: Option<&'a std::cell::RefCell<SubqueryOuterReads>>,
+    /// The clause is never evaluated, as the result columns and ORDER BY of
+    /// EXISTS in SQLite's selectInnerLoop (SRT_Exists). An aggregate in it is
+    /// computed by its query but never read.
+    pub(crate) never_evaluated: bool,
 }
 
-impl<'a> BindScope<'a> {
-    /// The scope of the GROUP BY and ORDER BY clauses of a SELECT whose other
-    /// clauses have this scope. SQLite resolves these clauses with no
-    /// enclosing NameContext (resolve.c, resolveSelectStep: "The ORDER BY and
-    /// GROUP BY clauses may not refer to terms in outer queries"), so they and
-    /// their subqueries cannot name the aliases of the enclosing queries.
-    /// PostgreSQL never lets a subquery name them. The columns of the
-    /// enclosing queries are outer query references of the tables, not part
-    /// of this scope, so these clauses can still name them.
-    pub(crate) fn for_group_or_order_by(&self) -> BindScope<'a> {
-        BindScope {
-            parent: None,
-            ..*self
-        }
+/// What the arguments, FILTER and ORDER BY of an aggregate call, or a
+/// subquery, read, counted in queries out from the query of the call or the
+/// query that contains the subquery. Like SQLite's
+/// sqlite3ReferencesSrcList, it also counts what the subqueries in them read
+/// from outside the subqueries.
+#[derive(Debug, Default)]
+pub(crate) struct SubqueryOuterReads {
+    /// The nearest query whose column is read.
+    column_depth: Option<usize>,
+    /// The nearest query that computes an aggregate call in them, and the
+    /// name of that call.
+    aggregate_owner: Option<(usize, String)>,
+}
+
+impl BindScope<'_> {
+    /// The number of queries out from this clause in which a name can find a
+    /// table or an alias. A clause `n` queries out that hides the enclosing
+    /// queries allows `n` queries, and one more when its parent is a LATERAL
+    /// scope. It is [usize::MAX] when no clause hides them.
+    fn queries_named(&self) -> usize {
+        std::iter::successors(Some(self), |scope| scope.parent)
+            .enumerate()
+            .filter(|(_, scope)| scope.hides_enclosing_queries)
+            .map(|(n, scope)| n + usize::from(scope.parent.is_some_and(|p| p.lateral)))
+            .min()
+            .unwrap_or(usize::MAX)
     }
 
     /// The tables that a subquery in this clause can name from outside its own
     /// FROM clause: the joined tables of `tables`, except the hidden ones, at
-    /// scope depth 0, and the outer tables of `tables` one level deeper.
+    /// scope depth 0, and the outer tables of `tables` that this clause can
+    /// name, one level deeper.
     pub(crate) fn flatten(
         &self,
         tables: &TableReferences,
@@ -87,9 +127,11 @@ impl<'a> BindScope<'a> {
                 outer_join_may_null_extend: tables.outer_join_may_null_extend(t.internal_id),
                 scope_depth: 0,
             });
+        let queries_named = self.queries_named();
         let outer = tables
             .outer_query_refs()
             .iter()
+            .filter(|t| t.scope_depth < queries_named)
             .map(|t| OuterQueryReference {
                 col_used_mask: ColumnUsedMask::default(),
                 rowid_referenced: false,
@@ -293,66 +335,58 @@ fn bind_names(
                     };
                     let normalized_id = normalize_ident(id.as_str());
 
-                    if scope.aliases_before_columns {
-                        if let Some(result_column) =
-                            find_result_column_by_alias(scope.aliases, &normalized_id)
+                    let alias = find_result_column_by_alias(scope.aliases, &normalized_id);
+                    if alias.is_none() || !scope.aliases_before_columns {
+                        let joined_tables = referenced_tables.joined_tables();
+                        // First check joined tables
+                        if let Some(resolved_column) =
+                            resolve_unqualified_column_except(joined_tables, id.as_str(), excluded)?
                         {
-                            *expr = result_column.expr.clone();
-                            copy_subqueries_of_alias_value(
-                                expr,
-                                scope,
-                                scope,
-                                0,
-                                Some(referenced_tables),
-                                resolver,
-                                &mut planning,
-                            )?;
-                            return Ok(WalkControl::SkipChildren);
+                            *expr = resolved_column.expr;
+                            // FULL JOIN can make the merged value read several table columns.
+                            for (table_id, column_index) in resolved_column.source_columns {
+                                referenced_tables.mark_column_used(table_id, column_index);
+                            }
+                            return Ok(WalkControl::Continue);
                         }
-                    }
-                    let joined_tables = referenced_tables.joined_tables();
-                    // First check joined tables
-                    if let Some(resolved_column) =
-                        resolve_unqualified_column_except(joined_tables, id.as_str(), excluded)?
-                    {
-                        *expr = resolved_column.expr;
-                        // FULL JOIN can make the merged value read several table columns.
-                        for (table_id, column_index) in resolved_column.source_columns {
-                            referenced_tables.mark_column_used(table_id, column_index);
-                        }
-                        return Ok(WalkControl::Continue);
-                    }
 
-                    // No real column matched. SQLite now tries rowid names before outer scopes.
-                    for joined_table in joined_tables.iter() {
-                        if let Table::BTree(btree) = &joined_table.table {
-                            if let Some(row_id_expr) =
-                                parse_row_id(&normalized_id, joined_tables[0].internal_id, || {
-                                    joined_tables.len() != 1
-                                })?
-                            {
-                                if !btree.has_rowid {
-                                    crate::bail_parse_error!("no such column: {}", id.as_str());
+                        // No real column matched. SQLite now tries rowid names before outer scopes.
+                        for joined_table in joined_tables.iter() {
+                            if let Table::BTree(btree) = &joined_table.table {
+                                if let Some(row_id_expr) = parse_row_id(
+                                    &normalized_id,
+                                    joined_tables[0].internal_id,
+                                    || joined_tables.len() != 1,
+                                )? {
+                                    if !btree.has_rowid {
+                                        crate::bail_parse_error!("no such column: {}", id.as_str());
+                                    }
+                                    *expr = row_id_expr;
+                                    return Ok(WalkControl::Continue);
                                 }
-                                *expr = row_id_expr;
-                                return Ok(WalkControl::Continue);
-                            }
-                        } else if let Table::Virtual(_) = &joined_table.table {
-                            if let Some(row_id_expr) =
-                                parse_row_id(&normalized_id, joined_tables[0].internal_id, || {
-                                    joined_tables.len() != 1
-                                })?
-                            {
-                                *expr = row_id_expr;
-                                return Ok(WalkControl::Continue);
+                            } else if let Table::Virtual(_) = &joined_table.table {
+                                if let Some(row_id_expr) = parse_row_id(
+                                    &normalized_id,
+                                    joined_tables[0].internal_id,
+                                    || joined_tables.len() != 1,
+                                )? {
+                                    *expr = row_id_expr;
+                                    return Ok(WalkControl::Continue);
+                                }
                             }
                         }
                     }
 
-                    // Like SQLite, this query's own aliases come before the enclosing queries.
-                    if let Some(result_column) =
-                        find_result_column_by_alias(scope.aliases, &normalized_id)
-                    {
+                    // Like SQLite, this query's own aliases come after its columns, unless
+                    // the clause names aliases first, and before the enclosing queries.
+                    if let Some(result_column) = alias {
+                        // Like SQLite's lookupName.
+                        if !scope.allows_aggregates && result_column.contains_aggregates {
+                            crate::bail_parse_error!(
+                                "misuse of aliased aggregate {}",
+                                normalized_id
+                            );
+                        }
                         *expr = result_column.expr.clone();
                         copy_subqueries_of_alias_value(
                             expr,
@@ -377,14 +411,9 @@ fn bind_names(
                     //
                     // Ambiguity is only checked within the same scope depth. Once a match
                     // is found at depth N, deeper scopes (N+1, N+2, ...) are not checked.
-                    let enclosing_aliases =
-                        resolver.catalog.dialect.subquery_sees_enclosing_aliases();
-                    if let Some((resolved_column, alias)) = resolve_unqualified_outer_name(
-                        referenced_tables,
-                        scope,
-                        &normalized_id,
-                        enclosing_aliases,
-                    )? {
+                    if let Some((resolved_column, alias)) =
+                        resolve_unqualified_outer_name(referenced_tables, scope, &normalized_id)?
+                    {
                         *expr = resolved_column.expr;
                         for (table_id, column_index) in resolved_column.source_columns {
                             referenced_tables.mark_column_used(table_id, column_index);
@@ -399,6 +428,19 @@ fn bind_names(
                                 resolver,
                                 &mut planning,
                             )?;
+                            // Like SQLite's resolveAlias with incrAggFunctionDepth,
+                            // the query of the alias computes the aggregates of
+                            // the copy. They are bound, so their arguments are
+                            // not walked again.
+                            walk_expr_mut(expr, &mut |copy: &mut Expr| -> Result<WalkControl> {
+                                let Some(name) = aggregate_call_name(copy, resolver) else {
+                                    return Ok(WalkControl::Continue);
+                                };
+                                add_aggregate_of_query(copy, name, scope, depth, resolver)?;
+                                *copy =
+                                    Expr::AggregateOfEnclosingQuery(Box::new(std::mem::take(copy)));
+                                Ok(WalkControl::SkipChildren)
+                            })?;
                         }
                         return Ok(WalkControl::Continue);
                     }
@@ -436,7 +478,7 @@ fn bind_names(
                         None,
                         &normalized_table_name,
                         &normalized_id,
-                        excluded,
+                        scope,
                     )?;
 
                     // --- Error reporting. ---
@@ -545,7 +587,7 @@ fn bind_names(
                             Some(*namespace),
                             &tbl_name_str,
                             &normalized_col_name,
-                            excluded,
+                            scope,
                         )? {
                             QualifiedNameMatch::Found(table_id, column) => {
                                 bind_qualified_name(expr, referenced_tables, table_id, column);
@@ -766,11 +808,215 @@ fn bind_names(
                 }
                 _ => {}
             }
-            Ok(WalkControl::Continue)
+            // Like SQLite's resolveExprStep for TK_FUNCTION, the query that
+            // computes an aggregate call is decided here: the nearest query
+            // whose column its arguments read, or its own query.
+            let Some(name) = aggregate_call_name(expr, resolver).map(str::to_string) else {
+                return Ok(WalkControl::Continue);
+            };
+            let reads = std::cell::RefCell::new(SubqueryOuterReads::default());
+            // The query that computes the aggregate evaluates its arguments.
+            let arguments_scope = BindScope {
+                allows_aggregates: false,
+                outer_reads: Some(&reads),
+                never_evaluated: false,
+                ..*scope
+            };
+            let subqueries_before = scope.subqueries.map_or(0, |list| list.borrow().len());
+            let arguments: Vec<&mut Expr> = match expr {
+                Expr::FunctionCall {
+                    args,
+                    filter_over,
+                    order_by,
+                    within_group,
+                    ..
+                } => args
+                    .iter_mut()
+                    .map(|arg| &mut **arg)
+                    .chain(filter_over.filter_clause.iter_mut().map(|e| &mut **e))
+                    .chain(
+                        order_by
+                            .iter_mut()
+                            .chain(within_group)
+                            .map(|c| &mut *c.expr),
+                    )
+                    .collect(),
+                Expr::FunctionCallStar { filter_over, .. } => filter_over
+                    .filter_clause
+                    .iter_mut()
+                    .map(|e| &mut **e)
+                    .collect(),
+                _ => unreachable!("an aggregate call is a function call"),
+            };
+            for argument in arguments {
+                bind_names(
+                    argument,
+                    referenced_tables.as_deref_mut(),
+                    &arguments_scope,
+                    resolver,
+                    leave_names_unbound,
+                    planning
+                        .as_mut()
+                        .map(|(program, connection)| (&mut **program, *connection)),
+                )?;
+            }
+            // SQLite binds the arguments after it reports this error, and the
+            // last error that it reports wins (resolve.c, sqlite3ErrorMsg).
+            if !scope.allows_aggregates {
+                crate::bail_parse_error!("misuse of aggregate function {}()", name);
+            }
+            let reads = reads.into_inner();
+            let owner = reads.column_depth.unwrap_or(0);
+            if let Some((_, inner)) = reads
+                .aggregate_owner
+                .as_ref()
+                .filter(|(depth, _)| *depth == owner)
+            {
+                crate::bail_parse_error!("misuse of aggregate: {}()", inner);
+            }
+            let owner_clause = add_aggregate_of_query(expr, &name, scope, owner, resolver)?;
+            if owner > 0 {
+                // The subqueries in the arguments are evaluated with the
+                // arguments, by the query that computes the aggregate.
+                if let (Some(subqueries), Some(owner_subqueries)) =
+                    (scope.subqueries, owner_clause.subqueries)
+                {
+                    let moved = subqueries.borrow_mut().split_off(subqueries_before);
+                    if let Some(first) = scope.first_scalar_subqueries {
+                        first
+                            .borrow_mut()
+                            .retain(|(_, _, id)| moved.iter().all(|m| m.internal_id != *id));
+                    }
+                    for mut subquery in moved {
+                        subquery.same_query = None;
+                        subquery.origin = owner_clause.clause;
+                        if let crate::translate::plan::SubqueryState::Unevaluated {
+                            plan: Some(plan),
+                        } = &mut subquery.state
+                        {
+                            // This query reads the aggregate, so it still
+                            // reads the tables of the enclosing queries that
+                            // the subquery reads, as SQLite marks each query
+                            // between them with NC_VarSelect.
+                            if let Some(tables) = referenced_tables.as_deref_mut() {
+                                for read in plan.used_outer_query_refs() {
+                                    if let Some(table) = tables
+                                        .find_outer_query_ref_by_internal_id_mut(read.internal_id)
+                                    {
+                                        table.col_used_mask.union_with(&read.col_used_mask)?;
+                                        table.rowid_referenced |= read.rowid_referenced;
+                                    }
+                                }
+                            }
+                            move_outer_tables_out(plan, -(owner as isize));
+                        }
+                        owner_subqueries.borrow_mut().push(subquery);
+                    }
+                }
+                *expr = Expr::AggregateOfEnclosingQuery(Box::new(std::mem::take(expr)));
+            }
+            Ok(WalkControl::SkipChildren)
         },
     )?;
+    // Like sqlite3ReferencesSrcList, the columns that the arguments of an
+    // aggregate call read decide which query computes it. A column read here
+    // counts for each aggregate call around this expression, in this query
+    // and in the enclosing queries.
+    if let Some(tables) = referenced_tables.as_deref() {
+        walk_expr(top_level_expr, &mut |read: &Expr| -> Result<WalkControl> {
+            let (Expr::Column { table, .. } | Expr::RowId { table, .. }) = read else {
+                return Ok(WalkControl::Continue);
+            };
+            let depth = tables
+                .find_outer_query_ref_by_internal_id(*table)
+                .map_or(0, |outer| outer.scope_depth + 1);
+            let mut clause = Some(scope);
+            for queries_out in 0..=depth {
+                let Some(current) = clause else {
+                    break;
+                };
+                if let Some(outer_reads) = current.outer_reads {
+                    let mut outer_reads = outer_reads.borrow_mut();
+                    let depth = depth - queries_out;
+                    outer_reads.column_depth =
+                        Some(outer_reads.column_depth.map_or(depth, |d| d.min(depth)));
+                }
+                clause = current.parent;
+            }
+            Ok(WalkControl::Continue)
+        })?;
+    }
     read_literal_operands(top_level_expr, referenced_tables.as_deref(), resolver)?;
     check_custom_types(top_level_expr, referenced_tables.as_deref(), resolver)
+}
+
+/// Adds the aggregate call `expr` to the aggregates of the query `owner`
+/// queries out from the query of `scope`, which computes it, as SQLite's
+/// analyzeAggregate adds it to the AggInfo of that query. Each aggregate call
+/// between them that evaluates the call reads the aggregate.
+/// Returns the clause of that query.
+fn add_aggregate_of_query<'s>(
+    expr: &Expr,
+    name: &str,
+    scope: &'s BindScope<'s>,
+    owner: usize,
+    resolver: &Resolver<'_>,
+) -> Result<&'s BindScope<'s>> {
+    let mut owner_clause = scope;
+    for _ in 0..owner {
+        owner_clause = owner_clause
+            .parent
+            .expect("the query that computes an aggregate encloses the clause");
+    }
+    let mut evaluated = true;
+    let mut clause = Some(scope);
+    for queries_out in 0..=owner {
+        let Some(current) = clause else {
+            break;
+        };
+        let reads = [current.outer_reads, current.subquery_reads_aggregate];
+        for outer_reads in reads.into_iter().flatten().filter(|_| evaluated) {
+            let mut outer_reads = outer_reads.borrow_mut();
+            let depth = owner - queries_out;
+            if outer_reads
+                .aggregate_owner
+                .as_ref()
+                .is_none_or(|(d, _)| depth < *d)
+            {
+                outer_reads.aggregate_owner = Some((depth, name.to_string()));
+            }
+        }
+        evaluated &= !current.never_evaluated
+            || resolver
+                .catalog
+                .dialect
+                .exists_checks_aggregates_of_its_result_columns();
+        clause = current.parent;
+    }
+    // SQLite reports an aggregate in WHERE or ON when it generates code that
+    // finds no aggregate to read (expr.c, TK_AGG_FUNCTION). It generates no
+    // code for a clause that is never evaluated.
+    let aggregates = match (owner_clause.clause, owner_clause.aggregates) {
+        (SubqueryOrigin::SelectGroupBy, _) => {
+            crate::bail_parse_error!("aggregate functions are not allowed in the GROUP BY clause")
+        }
+        (SubqueryOrigin::SelectWhere, _) | (_, None) if !evaluated => return Ok(owner_clause),
+        // finish_select_plan reports an aggregate in the ORDER BY of a query
+        // that is not an aggregate query when the term is evaluated.
+        (SubqueryOrigin::SelectOrderBy, None) => return Ok(owner_clause),
+        (SubqueryOrigin::SelectWhere, _) | (_, None) => {
+            crate::bail_parse_error!("misuse of aggregate: {}()", name)
+        }
+        (_, Some(aggregates)) => aggregates,
+    };
+    resolve_window_and_aggregate_functions(
+        expr,
+        resolver,
+        Some(&mut aggregates.borrow_mut()),
+        None,
+        &mut [],
+    )?;
+    Ok(owner_clause)
 }
 
 /// Binds the SELECT of a subquery expression and replaces the expression with
@@ -821,13 +1067,30 @@ fn bind_subquery(
         }
         _ => None,
     };
+    let reads = std::cell::RefCell::new(SubqueryOuterReads::default());
+    // Like SQLite's multiSelect, only a UNION ALL codes its arms as EXISTS
+    // queries. The other compound operators need the values of the columns.
+    let query_destination = if is_exists
+        && select
+            .body
+            .compounds
+            .iter()
+            .all(|compound| compound.operator == ast::CompoundOperator::UnionAll)
+    {
+        crate::translate::plan::QueryDestination::ExistsSubqueryResult { result_reg: 0 }
+    } else {
+        crate::translate::plan::QueryDestination::Unset
+    };
     let plan = crate::translate::select::prepare_select_plan(
         *select,
         resolver,
         program,
         &outer_query_refs,
-        Some(scope),
-        crate::translate::plan::QueryDestination::Unset,
+        Some(&BindScope {
+            subquery_reads_aggregate: Some(&reads),
+            ..*scope
+        }),
+        query_destination,
         connection,
     )?;
     let column_count = plan.select_result_columns().len();
@@ -890,7 +1153,9 @@ fn bind_subquery(
         correlated: false,
         origin: scope.clause,
         eval_phase: scope.clause.phase_floor(),
+        reads_aggregate: reads.into_inner().aggregate_owner,
         preferred_eval_after_table: None,
+        never_evaluated: scope.never_evaluated,
     });
     Ok(())
 }
@@ -949,14 +1214,40 @@ fn copy_subqueries_of_alias_value(
         copy.internal_id = copy_id;
         copy.same_query = None;
         copy.origin = scope.clause;
+        copy.never_evaluated = scope.never_evaluated;
         copy.eval_phase = scope.clause.phase_floor();
+        // The copy reads the aggregate in the clause that names the alias,
+        // as add_aggregate_of_query does for a subquery written there.
+        if let (0, Some((0, name)), false) = (depth, &copy.reads_aggregate, scope.never_evaluated) {
+            match scope.clause {
+                SubqueryOrigin::SelectGroupBy => crate::bail_parse_error!(
+                    "aggregate functions are not allowed in the GROUP BY clause"
+                ),
+                SubqueryOrigin::SelectWhere => {
+                    crate::bail_parse_error!("misuse of aggregate: {}()", name)
+                }
+                _ => {}
+            }
+        }
         if depth > 0 {
+            // Like resolveAlias, incrAggFunctionDepth moves only the
+            // aggregates outside the subqueries of the copy. An aggregate in
+            // a subquery stays with the query that is as many queries out
+            // from the copy as it was from the alias, which does not compute
+            // it, so its code finds no aggregate (expr.c, TK_AGG_FUNCTION).
+            // No code is made for a clause that is never evaluated.
+            let evaluated = std::iter::successors(Some(scope), |clause| clause.parent)
+                .take(depth + 1)
+                .all(|clause| !clause.never_evaluated);
+            if let Some((_, name)) = copy.reads_aggregate.as_ref().filter(|_| evaluated) {
+                crate::bail_parse_error!("misuse of aggregate: {}()", name);
+            }
             let crate::translate::plan::SubqueryState::Unevaluated { plan: Some(plan) } =
                 &mut copy.state
             else {
                 unreachable!("a bound subquery has a plan");
             };
-            move_outer_tables_out(plan, depth);
+            move_outer_tables_out(plan, depth as isize);
         }
         *subquery_id = copy_id;
         scope
@@ -970,24 +1261,29 @@ fn copy_subqueries_of_alias_value(
 }
 
 /// Adds `depth` to the scope depth of each table that `plan` reads from
-/// outside it, in `plan` and in the subqueries of its clauses.
-fn move_outer_tables_out(plan: &mut crate::translate::plan::Plan, depth: usize) {
+/// outside it, in `plan` and in the subqueries of its clauses. A negative
+/// `depth` moves `plan` into an enclosing query. The tables of the queries
+/// that `plan` leaves are removed: an aggregate moves to the nearest query
+/// whose table its arguments read, so `plan` reads none of them.
+fn move_outer_tables_out(plan: &mut crate::translate::plan::Plan, depth: isize) {
     use crate::translate::plan::Plan;
-    let outside: Vec<TableInternalId> = match plan {
+    let (outside, left): (Vec<_>, Vec<_>) = match plan {
         Plan::Select(select) => select.table_references.outer_query_refs(),
         Plan::CompoundSelect { right_most, .. } => right_most.table_references.outer_query_refs(),
         _ => unreachable!("a subquery is a SELECT"),
     }
     .iter()
-    .map(|table| table.internal_id)
-    .collect();
-    move_tables_out(plan, &outside, depth);
+    .partition(|table| table.scope_depth.checked_add_signed(depth).is_some());
+    let outside: Vec<TableInternalId> = outside.iter().map(|table| table.internal_id).collect();
+    let left: Vec<TableInternalId> = left.iter().map(|table| table.internal_id).collect();
+    move_tables_out(plan, &outside, &left, depth);
 }
 
 fn move_tables_out(
     plan: &mut crate::translate::plan::Plan,
     outside: &[TableInternalId],
-    depth: usize,
+    left: &[TableInternalId],
+    depth: isize,
 ) {
     use crate::translate::plan::{Plan, SubqueryState};
     let selects: Vec<&mut crate::translate::plan::SelectPlan> = match plan {
@@ -1002,14 +1298,26 @@ fn move_tables_out(
         _ => unreachable!("a subquery is a SELECT"),
     };
     for select in selects {
-        for table in select.table_references.outer_query_refs_mut() {
+        let tables = select.table_references.outer_query_refs_mut();
+        tables.retain(|table| {
+            let removed = left.contains(&table.internal_id);
+            crate::turso_assert!(
+                !removed || !table.is_used(),
+                "a moved aggregate reads no table of the queries that it leaves"
+            );
+            !removed
+        });
+        for table in tables.iter_mut() {
             if outside.contains(&table.internal_id) {
-                table.scope_depth += depth;
+                table.scope_depth = table
+                    .scope_depth
+                    .checked_add_signed(depth)
+                    .expect("a table outside the moved plan stays outside it");
             }
         }
         for subquery in select.non_from_clause_subqueries.iter_mut() {
             if let SubqueryState::Unevaluated { plan: Some(plan) } = &mut subquery.state {
-                move_tables_out(plan.as_mut(), outside, depth);
+                move_tables_out(plan.as_mut(), outside, left, depth);
             }
         }
     }
@@ -1088,6 +1396,11 @@ pub(crate) fn validate_function_tail(
     }
 }
 
+/// The clause where an alias of an enclosing query was found, and the number
+/// of queries between the query of that clause and the query of the clause
+/// that names the alias.
+type AliasClause<'s> = (&'s BindScope<'s>, usize);
+
 /// Bind an unqualified name to a column or an alias of an enclosing query,
 /// nearest query first. In one query the tables come before the aliases, as in
 /// SQLite's lookupName walking the NameContext chain.
@@ -1097,25 +1410,23 @@ pub(crate) fn validate_function_tail(
 /// `SELECT (SELECT a) FROM t1 FULL JOIN t2 USING(a)`, the inner `a` is the
 /// merged value of `t1.a` and `t2.a`, not just `t1.a`.
 ///
-/// For an alias, it also gives the clause where the alias was found and the
-/// number of queries between that clause's query and the query of `scope`.
-/// Without `enclosing_aliases`, only the tables of the enclosing queries are
-/// searched.
-#[allow(clippy::type_complexity)]
+/// For an alias, it also gives the clause where the alias was found.
 fn resolve_unqualified_outer_name<'s>(
     table_references: &mut TableReferences,
     scope: &'s BindScope<'s>,
     column_name: &str,
-    enclosing_aliases: bool,
-) -> Result<Option<(ResolvedColumn, Option<(&'s BindScope<'s>, usize)>)>> {
+) -> Result<Option<(ResolvedColumn, Option<AliasClause<'s>>)>> {
     let outer_refs = table_references.outer_query_refs();
     let is_rowid_name = crate::translate::planner::ROWID_STRS
         .iter()
         .any(|name| name.eq_ignore_ascii_case(column_name));
     let deepest_table = outer_refs.iter().map(|r| r.scope_depth).max();
+    let queries_named = scope.queries_named();
     let mut enclosing_clause = scope.parent;
     let mut scope_depth = 0;
-    while enclosing_clause.is_some() || deepest_table.is_some_and(|deepest| scope_depth <= deepest)
+    while scope_depth < queries_named
+        && (enclosing_clause.is_some()
+            || deepest_table.is_some_and(|deepest| scope_depth <= deepest))
     {
         let tables: Vec<&OuterQueryReference> = outer_refs
             .iter()
@@ -1148,7 +1459,7 @@ fn resolve_unqualified_outer_name<'s>(
             ));
             return Ok(Some((column, None)));
         }
-        if let Some(clause) = enclosing_clause.filter(|_| enclosing_aliases) {
+        if let Some(clause) = enclosing_clause {
             if let Some(result_column) = find_result_column_by_alias(clause.aliases, column_name) {
                 let value =
                     outer_result_column_value(table_references, result_column, column_name)?;
@@ -1164,8 +1475,10 @@ fn resolve_unqualified_outer_name<'s>(
 /// A copy of an enclosing query's result column, to compute inside a subquery.
 ///
 /// Fails with "no such column" when the copy cannot be computed in the
-/// subquery: aggregates and window functions are computed in the enclosing
-/// query's own loop, and a table the subquery cannot read has no value there.
+/// subquery: window functions are computed in the enclosing query's own loop,
+/// and a table the subquery cannot read has no value there. The binding walk
+/// then gives each aggregate call of the copy to the enclosing query, as
+/// SQLite's resolveAlias does with incrAggFunctionDepth.
 fn outer_result_column_value(
     table_references: &mut TableReferences,
     result_column: &ResultSetColumn,
@@ -1173,7 +1486,7 @@ fn outer_result_column_value(
 ) -> Result<ResolvedColumn> {
     let mut source_columns = smallvec::SmallVec::new();
     let mut rowids = Vec::new();
-    let mut can_compute = !result_column.contains_aggregates;
+    let mut can_compute = true;
     walk_expr(&result_column.expr, &mut |read: &Expr| {
         match read {
             Expr::Column {
@@ -1291,8 +1604,9 @@ fn resolve_qualified_name(
     namespace: Option<NamespaceRef>,
     table_name: &str,
     column_name: &str,
-    excluded: &[TableInternalId],
+    scope: &BindScope<'_>,
 ) -> Result<QualifiedNameMatch> {
+    let excluded = scope.hidden_tables;
     let use_nearest_table_only = resolver
         .catalog
         .dialect
@@ -1348,8 +1662,11 @@ fn resolve_qualified_name(
 
     let mut nearest_scope = None;
     let mut ambiguous = false;
+    let queries_named = scope.queries_named();
     for outer_ref in table_references.outer_query_refs() {
-        if nearest_scope.is_some_and(|scope| outer_ref.scope_depth > scope) {
+        if outer_ref.scope_depth >= queries_named
+            || nearest_scope.is_some_and(|scope| outer_ref.scope_depth > scope)
+        {
             continue;
         }
         let candidate = match_qualified_name_in_table(

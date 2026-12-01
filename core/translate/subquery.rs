@@ -9,9 +9,8 @@ use rustc_hash::FxHashMap as HashMap;
 
 use super::{
     emitter::{OperationMode, Resolver, TranslateCtx},
-    plan::{Aggregate, Operation, QueryDestination, Search, SelectPlan},
-    planner::{resolve_window_and_aggregate_functions, TableMask},
-    select::first_aggregate_without_over_clause,
+    plan::{Operation, QueryDestination, Search, SelectPlan},
+    planner::TableMask,
 };
 use crate::translate::expr::comparison_affinity;
 use crate::turso_assert;
@@ -253,6 +252,7 @@ pub fn plan_subqueries_from_select_plan(
         limit,
         offset,
         non_from_clause_subqueries,
+        aggregates,
         ..
     } = plan;
     let exprs = where_clause
@@ -266,7 +266,16 @@ pub fn plan_subqueries_from_select_plan(
         .chain(result_columns.iter_mut().map(|c| &mut c.expr))
         .chain(order_by.iter_mut().map(|(e, _, _)| &mut **e))
         .chain(limit.iter_mut().map(|e| &mut **e))
-        .chain(offset.iter_mut().map(|e| &mut **e));
+        .chain(offset.iter_mut().map(|e| &mut **e))
+        // The aggregates of enclosing queries are not in this query's
+        // expressions, and the copies in the list must get the same
+        // registers as the expressions they were copied from.
+        .chain(aggregates.iter_mut().flat_map(|a| {
+            a.args
+                .iter_mut()
+                .chain(a.filter_expr.iter_mut())
+                .chain(std::iter::once(&mut a.original_expr))
+        }));
     plan_bound_subqueries(
         program,
         exprs,
@@ -276,19 +285,7 @@ pub fn plan_subqueries_from_select_plan(
         resolver,
     )?;
 
-    // Recollect aggregates after all subquery planning.
-    // This is necessary because:
-    // 1. Aggregates are collected with cloned expressions before subquery planning modifies them
-    //    (e.g., the registers of a SubqueryResult), causing stale args in aggregates.
-    // 2. ORDER BY may be cleared for single-row aggregates AFTER aggregates were collected from it,
-    //    leaving orphaned aggregates.
-    // Recollecting from the current state of result_columns, HAVING, and ORDER BY ensures
-    // aggregates have updated expressions and excludes aggregates from cleared ORDER BY.
-    if !plan.aggregates.is_empty() {
-        recollect_aggregates(plan, resolver)?;
-    }
-
-    assign_select_subquery_eval_phases(plan, resolver)?;
+    assign_select_subquery_eval_phases(plan)?;
     mark_shared_cte_materialization_requirements(
         &mut plan.table_references,
         &mut plan.non_from_clause_subqueries,
@@ -380,8 +377,13 @@ fn plan_bound_subquery(
     let SubqueryState::Unevaluated { plan: Some(plan) } = &mut subquery.state else {
         unreachable!("a bound subquery has a plan");
     };
-    if matches!(subquery.query_type, SubqueryType::Exists { .. }) {
-        drop_order_by_and_distinct_of_exists(plan);
+    // EXISTS only checks whether a row comes out, so SQLite drops the ORDER BY
+    // of a compound (select.c, "dropping superfluous ORDER BY"). Each arm
+    // drops its own in finish_select_plan.
+    if let (SubqueryType::Exists { .. }, Plan::CompoundSelect { order_by, .. }) =
+        (&subquery.query_type, &mut **plan)
+    {
+        *order_by = None;
     }
     let correlated = plan_has_outer_scope_dependency(plan);
     if correlated {
@@ -419,29 +421,6 @@ fn plan_bound_subquery(
     };
     subquery.correlated = correlated;
     Ok(())
-}
-
-/// EXISTS only checks whether a row comes out, so ORDER BY and DISTINCT
-/// cannot change the result and SQLite drops them (select.c, "dropping
-/// superfluous ORDER BY"). Dropping them after the plan is prepared, so name
-/// errors in the ORDER BY still surface, also means their expressions are
-/// never evaluated: an ORDER BY term that would error at runtime (e.g. an
-/// integer overflow) must not fail the query. LIMIT and OFFSET stay: with
-/// DISTINCT gone they count plain rows, which matches SQLite. An OFFSET after
-/// DISTINCT ON counts groups, as in PostgreSQL, so that pair stays whole.
-fn drop_order_by_and_distinct_of_exists(plan: &mut Plan) {
-    match plan {
-        Plan::Select(plan) => {
-            let offset_counts_distinct_on_groups =
-                plan.offset.is_some() && plan.distinctness.is_distinct_on();
-            if !offset_counts_distinct_on_groups {
-                plan.order_by.clear();
-                plan.distinctness = crate::translate::plan::Distinctness::NonDistinct;
-            }
-        }
-        Plan::CompoundSelect { order_by, .. } => *order_by = None,
-        _ => unreachable!("prepare_select_plan cannot return Delete/Update"),
-    }
 }
 
 /// Gives a planned scalar or row-value subquery the registers of its result
@@ -700,7 +679,13 @@ pub fn plan_subqueries_from_values(
         table_references,
         values.iter_mut().flatten().map(|e| e.as_mut()),
         SubqueryOrigin::SelectList,
-        scope,
+        // Like SQLite, a row of VALUES is bound as the result columns of a
+        // SELECT. VALUES computes no aggregate of its own, so only an
+        // aggregate of an enclosing query can be in it.
+        &BindScope {
+            allows_aggregates: true,
+            ..*scope
+        },
         resolver,
         connection,
     )
@@ -773,52 +758,6 @@ fn optimize_subquery_plan(plan: &mut Plan, resolver: &Resolver) -> Result<()> {
         }
         _ => unreachable!("prepare_select_plan cannot return Delete/Update"),
     }
-}
-
-/// Recollect all aggregates after subquery planning.
-///
-/// Aggregates are collected during parsing with cloned expressions. When subquery planning
-/// modifies expressions in place (e.g. replacing EXISTS with SubqueryResult), the aggregate's
-/// cloned original_expr and args become stale. This causes cache misses during translation.
-///
-/// Instead of trying to sync stale clones, this function recollects all aggregates fresh
-/// from the updated expressions in result_columns, HAVING, and ORDER BY.
-fn recollect_aggregates(plan: &mut SelectPlan, resolver: &Resolver) -> Result<()> {
-    let mut new_aggregates: Vec<Aggregate> = Vec::new();
-
-    // Collect from result columns (same order as original collection)
-    for rc in &plan.result_columns {
-        resolve_window_and_aggregate_functions(
-            &rc.expr,
-            resolver,
-            &mut new_aggregates,
-            None,
-            &mut [],
-        )?;
-    }
-
-    // Collect from HAVING
-    if let Some(group_by) = &plan.group_by {
-        if let Some(having) = &group_by.having {
-            for expr in having {
-                resolve_window_and_aggregate_functions(
-                    expr,
-                    resolver,
-                    &mut new_aggregates,
-                    None,
-                    &mut [],
-                )?;
-            }
-        }
-    }
-
-    // Collect from ORDER BY
-    for (expr, _, _) in &plan.order_by {
-        resolve_window_and_aggregate_functions(expr, resolver, &mut new_aggregates, None, &mut [])?;
-    }
-
-    plan.aggregates = new_aggregates;
-    Ok(())
 }
 
 /// We make decisions about when to evaluate expressions or whether to use covering indexes based on
@@ -2270,7 +2209,7 @@ pub fn emit_non_from_clause_subqueries_for_eval_at(
     )
 }
 
-fn assign_select_subquery_eval_phases(plan: &mut SelectPlan, resolver: &Resolver) -> Result<()> {
+fn assign_select_subquery_eval_phases(plan: &mut SelectPlan) -> Result<()> {
     let has_grouped_output = plan
         .group_by
         .as_ref()
@@ -2301,23 +2240,20 @@ fn assign_select_subquery_eval_phases(plan: &mut SelectPlan, resolver: &Resolver
 
     let mut output_phase_subquery_ids: Vec<ast::TableInternalId> = Vec::new();
     for subquery in plan.non_from_clause_subqueries.iter_mut() {
-        // Code generation finds an aggregate by its register, and a subquery
-        // that runs after this query's aggregation loop would find this
-        // query's register for an aggregate in its WHERE clause. SQLite never
-        // allows an aggregate in a WHERE clause, so reject it here.
-        if let Some(func) = aggregate_in_subquery_where(subquery, resolver) {
-            crate::bail_parse_error!("misuse of aggregate function {}()", func);
-        }
-        // A subquery that reads an aggregate the outer query computes must run
-        // in the outer query's aggregate-output phase, after that aggregate has
-        // been finalized into a register; run earlier, the aggregate expression
-        // inside the subquery has no register to read.
-        if let Some(func) = outer_aggregate_read_by_subquery(subquery, resolver) {
-            // An aggregate's arguments are evaluated for each input row, before
-            // this query has computed the aggregate the subquery reads.
-            if aggregate_subquery_ids.contains(&subquery.internal_id) {
-                crate::bail_parse_error!("misuse of aggregate: {}()", func);
-            }
+        // Binding marks a subquery that reads an aggregate this query computes.
+        // It must run in the aggregate-output phase, after that aggregate has
+        // been finalized into a register.
+        // In a query that computes no aggregate the subquery runs as any
+        // other, and finds no value for the aggregate, as in SQLite.
+        if subquery
+            .reads_aggregate
+            .as_ref()
+            .is_some_and(|(depth, _)| *depth == 0)
+            && !plan.aggregates.is_empty()
+        {
+            // Binding refuses an aggregate in the arguments of an aggregate
+            // of the same query.
+            turso_assert!(!aggregate_subquery_ids.contains(&subquery.internal_id));
             subquery.eval_phase = if has_grouped_output {
                 SubqueryEvalPhase::GroupedOutput
             } else {
@@ -2451,78 +2387,5 @@ fn expr_reads_subquery(expr: &ast::Expr, subquery_ids: &[ast::TableInternalId]) 
         }
         Ok(WalkControl::Continue)
     });
-    found
-}
-
-/// The name of an aggregate function, called without an `OVER` clause, in the
-/// WHERE clause of `subquery`. Subqueries nested in that WHERE clause are not
-/// searched: they own their aggregates.
-fn aggregate_in_subquery_where(
-    subquery: &NonFromClauseSubquery,
-    resolver: &Resolver,
-) -> Option<String> {
-    let SubqueryState::Unevaluated { plan: Some(plan) } = &subquery.state else {
-        return None;
-    };
-    let Plan::Select(select) = plan.as_ref() else {
-        return None;
-    };
-    select.where_clause.iter().find_map(|term| {
-        first_aggregate_without_over_clause(&term.expr, resolver)
-            .expect("walking an expression with an infallible visitor cannot fail")
-            .map(str::to_string)
-    })
-}
-
-/// The name of an aggregate in a result column of the subquery whose value the
-/// outer query computes: a plain aggregate call that is not one of the
-/// subquery's own aggregates, because its argument referenced an outer column
-/// and it was moved to the outer query during resolution. The subquery reads
-/// that aggregate back from the register the outer query finalizes it into.
-///
-/// Window functions (an aggregate name with an `OVER` clause) are computed by
-/// the subquery itself, not the outer query, so they are not counted here even
-/// though they also do not appear in `aggregates`.
-fn outer_aggregate_read_by_subquery(
-    subquery: &NonFromClauseSubquery,
-    resolver: &Resolver,
-) -> Option<String> {
-    // EXISTS only checks whether a row comes out and never evaluates its
-    // result columns, as in SQLite.
-    if matches!(subquery.query_type, SubqueryType::Exists { .. }) {
-        return None;
-    }
-    let SubqueryState::Unevaluated { plan: Some(plan) } = &subquery.state else {
-        return None;
-    };
-    let Plan::Select(select) = plan.as_ref() else {
-        return None;
-    };
-    let mut found = None;
-    for rc in &select.result_columns {
-        let _ = walk_expr(&rc.expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
-            if let ast::Expr::FunctionCall {
-                name,
-                args,
-                filter_over,
-                ..
-            } = e
-            {
-                let is_plain_aggregate = filter_over.over_clause.is_none()
-                    && matches!(
-                        resolver.resolve_function(name.as_str(), args.len()),
-                        Ok(Some(func)) if func.is_aggregate()
-                    );
-                if is_plain_aggregate && !select.aggregates.iter().any(|a| a.original_expr == *e) {
-                    found = Some(name.as_str().to_string());
-                    return Ok(WalkControl::SkipChildren);
-                }
-            }
-            Ok(WalkControl::Continue)
-        });
-        if found.is_some() {
-            break;
-        }
-    }
     found
 }

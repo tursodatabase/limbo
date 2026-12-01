@@ -290,6 +290,28 @@ fn translate_expr_by_kind(
         }
         ast::Expr::Variable(_) => translate_variable_expr(program, expr, target_register),
         ast::Expr::Register { .. } => translate_register_expr(program, expr, target_register),
+        // The value that the enclosing query computed for the aggregate. Like
+        // SQLite (expr.c:5487, TK_AGG_FUNCTION), an aggregate whose query
+        // computes no value for it here is misused.
+        ast::Expr::AggregateOfEnclosingQuery(call) => {
+            let Some(cached) = resolver.resolve_cached_expr_reg(call) else {
+                let (ast::Expr::FunctionCall { name, .. }
+                | ast::Expr::FunctionCallStar { name, .. }) = call.as_ref()
+                else {
+                    unreachable!("an aggregate of an enclosing query is a function call");
+                };
+                crate::bail_parse_error!("misuse of aggregate: {}()", name.as_str());
+            };
+            copy_cached_expr_reg(
+                program,
+                referenced_tables,
+                call,
+                target_register,
+                resolver,
+                cached,
+            )?;
+            Ok(target_register)
+        }
         ast::Expr::Default => {
             crate::bail_parse_error!("DEFAULT is only valid in INSERT VALUES");
         }

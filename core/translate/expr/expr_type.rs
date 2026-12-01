@@ -387,6 +387,7 @@ pub(crate) fn type_of(expr: &ast::Expr, env: &TypeEnv) -> ExprType {
             env,
         ),
         ast::Expr::FunctionCall { name, args, .. } => function_type(name, args, env),
+        ast::Expr::AggregateOfEnclosingQuery(call) => type_of(call, env),
         ast::Expr::SubqueryResult {
             subquery_id,
             query_type: ast::SubqueryType::RowValue {

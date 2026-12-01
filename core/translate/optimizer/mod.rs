@@ -4400,6 +4400,7 @@ impl Optimizable for ast::Expr {
             }
             Expr::Variable(..) => false,
             Expr::Register { .. } => false, // Register values can be null
+            Expr::AggregateOfEnclosingQuery(_) => false,
             Expr::Default => false,
             Expr::Array { .. } | Expr::Subscript { .. } => {
                 unreachable!("Array and Subscript are desugared into function calls by the parser")
@@ -4499,7 +4500,7 @@ impl Optimizable for ast::Expr {
             Expr::Subquery(_) => false,
             Expr::Unary(_, expr) => expr.is_constant(resolver),
             Expr::Variable(_) => true,
-            Expr::Register { .. } => false,
+            Expr::Register { .. } | Expr::AggregateOfEnclosingQuery(_) => false,
             Expr::Default => true,
             Expr::Array { .. } | Expr::Subscript { .. } => {
                 unreachable!("Array and Subscript are desugared into function calls by the parser")

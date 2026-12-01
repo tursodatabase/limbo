@@ -625,7 +625,13 @@ fn hidden_count_aggregate(resolver: &Resolver) -> Result<Vec<Aggregate>> {
         },
     };
     let mut aggregates = Vec::new();
-    resolve_window_and_aggregate_functions(&count_star, resolver, &mut aggregates, None, &mut [])?;
+    resolve_window_and_aggregate_functions(
+        &count_star,
+        resolver,
+        Some(&mut aggregates),
+        None,
+        &mut [],
+    )?;
     Ok(aggregates)
 }
 
