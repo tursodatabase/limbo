@@ -243,26 +243,20 @@ expect error {
 }
 
 @setup moods_and_colors
-@compat-gap "cast:mood -> color"
 test enum-does-not-cast-to-another-enum {
     SELECT 'sad'::mood::color;
 }
 @sqlstate 42846
 expect error {
 }
-@sqlstate 22P02
-expect @tursopg error {}
 
 @setup moods_and_colors
-@compat-gap "cast:int4 -> mood"
 test number-does-not-cast-to-enum {
     SELECT 1::mood;
 }
 @sqlstate 42846
 expect error {
 }
-@sqlstate 22P02
-expect @tursopg error {}
 
 @setup moods_and_colors
 @compat-gap "operator:anyenum = anyenum"
