@@ -15622,11 +15622,7 @@ fn op_parse_schema_step(state: &mut ProgramState, conn: &Arc<Connection>) -> Ins
                 conn.with_database_schema_mut(db, |schema| {
                     let attached_resolver =
                         |alias: &str| qualifiers.database_id(&crate::util::normalize_ident(alias));
-                    let mut from_sql_indexes = crate::alloc::Vec::try_with_capacity_ext(10)?;
-                    let mut automatic_indices = crate::HashMap::default();
-                    let mut dbsp_state_roots = crate::HashMap::default();
-                    let mut dbsp_state_index_roots = crate::HashMap::default();
-                    let mut materialized_view_info = crate::HashMap::default();
+                    let mut unbuilt = crate::schema::UnbuiltViewsAndIndexes::default();
                     for row in &rows {
                         schema.handle_schema_row(
                             &row.ty,
@@ -15635,11 +15631,7 @@ fn op_parse_schema_step(state: &mut ProgramState, conn: &Arc<Connection>) -> Ins
                             row.root_page,
                             row.sql.as_deref(),
                             &syms,
-                            &mut from_sql_indexes,
-                            &mut automatic_indices,
-                            &mut dbsp_state_roots,
-                            &mut dbsp_state_index_roots,
-                            &mut materialized_view_info,
+                            &mut unbuilt,
                             &attached_resolver,
                             dialect.as_ref(),
                         )?;
@@ -15661,11 +15653,7 @@ fn op_parse_schema_step(state: &mut ProgramState, conn: &Arc<Connection>) -> Ins
                         dialect.as_ref(),
                         &syms,
                         &[],
-                        materialized_view_info,
-                        dbsp_state_roots,
-                        dbsp_state_index_roots,
-                        from_sql_indexes,
-                        automatic_indices,
+                        unbuilt,
                         has_mv_store,
                     )
                 })??;

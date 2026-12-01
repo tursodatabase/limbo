@@ -1450,11 +1450,7 @@ fn native_module_creation_and_reload_receive_sql_arguments_as_core_values() {
                 "create virtual table reloaded using argument_module{args}"
             )),
             &conn.syms.read(),
-            &mut turso_core::alloc::vec![],
-            &mut turso_core::HashMap::default(),
-            &mut turso_core::HashMap::default(),
-            &mut turso_core::HashMap::default(),
-            &mut turso_core::HashMap::default(),
+            &mut turso_core::schema::UnbuiltViewsAndIndexes::default(),
             &|_| None,
             &SqliteDialect,
         )

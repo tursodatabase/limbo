@@ -153,7 +153,7 @@ use crate::{bail_parse_error, LimboError, MvCursor, Pager, SymbolTable, ValueRef
 use bitflags::bitflags;
 use column_info::{ColumnInfo, NewColumnInfoParams};
 use core::fmt;
-use rustc_hash::{FxBuildHasher, FxHashMap as HashMap, FxHashSet as HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::collections::VecDeque;
 use std::sync::OnceLock;
 use tracing::trace;
@@ -1042,16 +1042,36 @@ pub(crate) fn check_type_param_use(
 /// its SQL text and its root page.
 pub type StoredView = (NamespaceId, String, i64);
 
-/// Accumulators for schema loading - kept separate to avoid moving through state variants
-struct MakeFromBtreeAccumulators {
+/// The indexes and views that [`Schema::handle_schema_row`] met in the schema
+/// rows. They are built after all rows are read, by
+/// [`Schema::populate_types_views_then_indices`].
+pub struct UnbuiltViewsAndIndexes {
+    /// Indexes stored with their CREATE INDEX statement.
     from_sql_indexes: Vec<UnparsedFromSqlIndex>,
+    /// Automatic indexes, by table name: index name and root page.
     automatic_indices: HashMap<String, Vec<(String, i64)>>,
-    /// Store DBSP state table root pages: view_name -> dbsp_state_root_page
-    dbsp_state_roots: HashMap<String, i64>,
-    /// Store DBSP state table index root pages: view_name -> dbsp_state_index_root_page
-    dbsp_state_index_roots: HashMap<String, i64>,
-    /// The deferred views met, by view key: namespace, SQL and root page
+    views: UnbuiltViews,
+}
+
+impl Default for UnbuiltViewsAndIndexes {
+    fn default() -> Self {
+        Self {
+            from_sql_indexes: crate::alloc::vec![],
+            automatic_indices: HashMap::default(),
+            views: UnbuiltViews::default(),
+        }
+    }
+}
+
+/// Views met in the schema rows, with the roots of their state tables.
+#[derive(Debug, Clone, Default)]
+struct UnbuiltViews {
+    /// The views, by view key: namespace, SQL and root page.
     view_info: HashMap<String, StoredView>,
+    /// DBSP state table root pages: view_name -> dbsp_state_root_page
+    dbsp_state_roots: HashMap<String, i64>,
+    /// DBSP state table index root pages: view_name -> dbsp_state_index_root_page
+    dbsp_state_index_roots: HashMap<String, i64>,
 }
 
 /// Phase tracking for async schema loading
@@ -1088,7 +1108,7 @@ pub enum MakeFromBtreePhase {
 pub struct MakeFromBtreeState {
     phase: MakeFromBtreePhase,
     cursor: Option<BTreeCursor>,
-    accumulators: Option<MakeFromBtreeAccumulators>,
+    unbuilt: Option<UnbuiltViewsAndIndexes>,
     read_tx_active: bool,
     /// Backing tables left to walk during the
     /// `PopulatingSequencesRewind`/`PopulatingSequencesFetch` phases.
@@ -1111,7 +1131,7 @@ impl MakeFromBtreeState {
         Self {
             phase: MakeFromBtreePhase::Init,
             cursor: None,
-            accumulators: None,
+            unbuilt: None,
             read_tx_active: false,
             sequence_sources: vec![],
             sequence_cursor: None,
@@ -1126,7 +1146,7 @@ impl MakeFromBtreeState {
             self.read_tx_active = false;
         }
         self.cursor = None;
-        self.accumulators = None;
+        self.unbuilt = None;
     }
 }
 
@@ -1332,8 +1352,9 @@ pub struct Schema {
     namespace_names_loaded: bool,
 
     /// The views met before the names of the namespaces were
-    /// loaded, built once they are.
-    pending_views: Option<PendingViews>,
+    /// loaded, built once they are. A view body names tables by their
+    /// namespace, so a view cannot be built until the names are known.
+    pending_views: Option<UnbuiltViews>,
 
     /// What the dialect loaded from its own tables, such as the classes and
     /// roles of the PostgreSQL frontend. The steps of
@@ -1347,16 +1368,6 @@ pub struct Schema {
 /// [`Schema::user_relations`] lists. The parser defines it, because
 /// `ALTER ... OWNER TO` names a kind.
 pub use crate::ast::RelationKind;
-
-/// Views the loader read before the names of the namespaces,
-/// with the roots of their state tables. A view body names tables by their
-/// namespace, so a view cannot be built until the names are known.
-#[derive(Debug, Clone, Default)]
-struct PendingViews {
-    view_info: HashMap<String, StoredView>,
-    dbsp_state_roots: HashMap<String, i64>,
-    dbsp_state_index_roots: HashMap<String, i64>,
-}
 
 /// The objects of one namespace, by name.
 #[derive(Debug, Default)]
@@ -1708,12 +1719,7 @@ impl Schema {
         }
         self.namespace_names_loaded = true;
         if let Some(pending) = self.pending_views.take() {
-            self.populate_views(
-                dialect,
-                pending.view_info,
-                pending.dbsp_state_roots,
-                pending.dbsp_state_index_roots,
-            )?;
+            self.populate_views(dialect, pending)?;
         }
         Ok(())
     }
@@ -3512,13 +3518,7 @@ impl Schema {
                     pager.begin_read_tx()?;
                     state.read_tx_active = true;
 
-                    state.accumulators = Some(MakeFromBtreeAccumulators {
-                        from_sql_indexes: Vec::try_with_capacity_ext(10)?,
-                        automatic_indices: HashMap::with_capacity_and_hasher(10, FxBuildHasher),
-                        dbsp_state_roots: HashMap::default(),
-                        dbsp_state_index_roots: HashMap::default(),
-                        view_info: HashMap::default(),
-                    });
+                    state.unbuilt = Some(UnbuiltViewsAndIndexes::default());
 
                     state.phase = MakeFromBtreePhase::Rewinding;
                 }
@@ -3589,10 +3589,10 @@ impl Schema {
                     };
                     let sql = sql_textref.map(|s| s.as_str());
 
-                    let acc = state
-                        .accumulators
+                    let unbuilt = state
+                        .unbuilt
                         .as_mut()
-                        .expect("accumulators must be initialized in Init phase");
+                        .expect("unbuilt must be initialized in Init phase");
                     // `make_from_btree` is called during database open before
                     // any connection exists, so there is no attached catalog
                     // to consult. Any `CREATE TEMP TRIGGER ... ON aux.x` row
@@ -3605,11 +3605,7 @@ impl Schema {
                         root_page,
                         sql,
                         syms,
-                        &mut acc.from_sql_indexes,
-                        &mut acc.automatic_indices,
-                        &mut acc.dbsp_state_roots,
-                        &mut acc.dbsp_state_index_roots,
-                        &mut acc.view_info,
+                        unbuilt,
                         &|_| None,
                         dialect,
                     )?;
@@ -3747,20 +3743,16 @@ impl Schema {
                     pager.end_read_tx();
                     state.read_tx_active = false;
 
-                    let acc = state
-                        .accumulators
+                    let unbuilt = state
+                        .unbuilt
                         .take()
-                        .expect("accumulators must be initialized in Init phase");
+                        .expect("unbuilt must be initialized in Init phase");
                     let type_sqls = std::mem::replace(&mut state.type_sqls, vec![]);
                     self.populate_types_views_then_indices(
                         dialect,
                         syms,
                         &type_sqls,
-                        acc.view_info,
-                        acc.dbsp_state_roots,
-                        acc.dbsp_state_index_roots,
-                        acc.from_sql_indexes,
-                        acc.automatic_indices,
+                        unbuilt,
                         mv_cursor.is_some(),
                     )?;
 
@@ -4033,13 +4025,16 @@ impl Schema {
     /// Populate deferred ordinary and materialized views parsed from the schema.
     /// Builds the views the loader met in dependency order, keyed by their view
     /// keys, with the namespace, SQL text and root page of each.
-    pub fn populate_views(
+    fn populate_views(
         &mut self,
         dialect: &dyn crate::dialect::Dialect,
-        view_info: HashMap<String, StoredView>,
-        dbsp_state_roots: HashMap<String, i64>,
-        dbsp_state_index_roots: HashMap<String, i64>,
+        views: UnbuiltViews,
     ) -> Result<()> {
+        let UnbuiltViews {
+            view_info,
+            dbsp_state_roots,
+            dbsp_state_index_roots,
+        } = views;
         for (view_key, (namespace, sql, main_root)) in
             self.order_persisted_views(dialect, view_info)?
         {
@@ -4303,35 +4298,35 @@ impl Schema {
     /// INDEX on a materialized view stores an index row naming the view like
     /// any other table. Indexing it first would fail to find that table and
     /// report the schema as corrupt.
-    #[allow(clippy::too_many_arguments)]
     pub fn populate_types_views_then_indices(
         &mut self,
         dialect: &dyn crate::dialect::Dialect,
         syms: &SymbolTable,
         type_sqls: &[String],
-        view_info: HashMap<String, StoredView>,
-        dbsp_state_roots: HashMap<String, i64>,
-        dbsp_state_index_roots: HashMap<String, i64>,
-        from_sql_indexes: Vec<UnparsedFromSqlIndex>,
-        automatic_indices: HashMap<String, Vec<(String, i64)>>,
+        unbuilt: UnbuiltViewsAndIndexes,
         mvcc_enabled: bool,
     ) -> Result<()> {
+        let UnbuiltViewsAndIndexes {
+            from_sql_indexes,
+            automatic_indices,
+            views,
+        } = unbuilt;
         if !self.custom_types_enabled {
             self.refuse_custom_types()?;
         }
         if !type_sqls.is_empty() {
             self.load_type_definitions(dialect, type_sqls, syms)?;
         }
-        if !self.namespace_names_loaded && !view_info.is_empty() {
+        if !self.namespace_names_loaded && !views.view_info.is_empty() {
             // A view body names tables by their namespace, so the views wait
             // for the names of the namespaces. No index is on a view: CREATE
             // INDEX refuses views.
-            let pending = self.pending_views.get_or_insert_with(PendingViews::default);
-            pending.view_info.extend(view_info);
-            pending.dbsp_state_roots.extend(dbsp_state_roots);
+            let pending = self.pending_views.get_or_insert_with(UnbuiltViews::default);
+            pending.view_info.extend(views.view_info);
+            pending.dbsp_state_roots.extend(views.dbsp_state_roots);
             pending
                 .dbsp_state_index_roots
-                .extend(dbsp_state_index_roots);
+                .extend(views.dbsp_state_index_roots);
             return self.populate_indices(
                 dialect,
                 syms,
@@ -4340,7 +4335,7 @@ impl Schema {
                 mvcc_enabled,
             );
         }
-        self.populate_views(dialect, view_info, dbsp_state_roots, dbsp_state_index_roots)?;
+        self.populate_views(dialect, views)?;
         self.populate_indices(
             dialect,
             syms,
@@ -4471,11 +4466,7 @@ impl Schema {
         root_page: i64,
         maybe_sql: Option<&str>,
         syms: &SymbolTable,
-        from_sql_indexes: &mut Vec<UnparsedFromSqlIndex>,
-        automatic_indices: &mut HashMap<String, Vec<(String, i64)>>,
-        dbsp_state_roots: &mut HashMap<String, i64>,
-        dbsp_state_index_roots: &mut HashMap<String, i64>,
-        view_info: &mut HashMap<String, StoredView>,
+        unbuilt: &mut UnbuiltViewsAndIndexes,
         // Resolves an attached database name (case-insensitive) to its
         // connection-local database id. Used when reparsing temp trigger
         // SQL that qualifies its target with an attached db name like
@@ -4567,7 +4558,10 @@ impl Schema {
                             // and still makes populate_views refuse to
                             // wire the view up for live maintenance.
                             if let Ok(stored_version) = version_str.parse::<u32>() {
-                                dbsp_state_roots.insert(view_name.to_string(), root_page);
+                                unbuilt
+                                    .views
+                                    .dbsp_state_roots
+                                    .insert(view_name.to_string(), root_page);
                                 if stored_version != DBSP_CIRCUIT_VERSION {
                                     tracing::warn!(
                                         "Skipping materialized view '{}' - has version {} but current version is {}. DROP and recreate the view to use it.",
@@ -4613,7 +4607,7 @@ impl Schema {
             "index" => {
                 match maybe_sql {
                     Some(sql) => {
-                        from_sql_indexes.push(UnparsedFromSqlIndex {
+                        unbuilt.from_sql_indexes.push(UnparsedFromSqlIndex {
                             table_name: table_name.to_string(),
                             root_page,
                             sql: sql.to_string(),
@@ -4639,11 +4633,14 @@ impl Schema {
                                 // Record the root regardless of version, for the
                                 // same reason as the state table's own root above.
                                 if version_str.parse::<u32>().is_ok() {
-                                    dbsp_state_index_roots.insert(view_name.to_string(), root_page);
+                                    unbuilt
+                                        .views
+                                        .dbsp_state_index_roots
+                                        .insert(view_name.to_string(), root_page);
                                 }
                             }
                         } else {
-                            match automatic_indices.entry(table_name) {
+                            match unbuilt.automatic_indices.entry(table_name) {
                                 std::collections::hash_map::Entry::Vacant(e) => {
                                     e.insert(vec![(index_name, root_page)]);
                                 }
@@ -4685,7 +4682,7 @@ impl Schema {
                             // Its key is the row's name, namespace and all,
                             // normalized as the keys of its state tables are:
                             // the row keeps the case that CREATE gave the name.
-                            view_info.insert(
+                            unbuilt.views.view_info.insert(
                                 normalize_ident(name),
                                 (namespace, sql.to_string(), root_page),
                             );
@@ -4699,7 +4696,7 @@ impl Schema {
                             if !self.namespace_names_loaded {
                                 // Normalized like the key of a materialized
                                 // view, so the dependencies of views match.
-                                view_info.insert(
+                                unbuilt.views.view_info.insert(
                                     normalize_ident(name),
                                     (namespace, sql.to_string(), root_page),
                                 );

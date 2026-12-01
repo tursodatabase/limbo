@@ -2848,11 +2848,7 @@ impl Connection {
             // tables/indices/views from initial parse. We only need to pick up
             // entries that previously failed (e.g. virtual tables whose module
             // wasn't loaded yet). "Already exists" errors are expected and skipped.
-            let mut from_sql_indexes = crate::alloc::vec![];
-            let mut automatic_indices = HashMap::default();
-            let mut dbsp_state_roots = HashMap::default();
-            let mut dbsp_state_index_roots = HashMap::default();
-            let mut materialized_view_info = HashMap::default();
+            let mut unbuilt = crate::schema::UnbuiltViewsAndIndexes::default();
 
             let attached_resolver = |name: &str| -> Option<usize> {
                 self.qualifiers
@@ -2866,11 +2862,7 @@ impl Connection {
                     *root_page,
                     sql.as_deref(),
                     &syms,
-                    &mut from_sql_indexes,
-                    &mut automatic_indices,
-                    &mut dbsp_state_roots,
-                    &mut dbsp_state_index_roots,
-                    &mut materialized_view_info,
+                    &mut unbuilt,
                     &attached_resolver,
                     self.db.dialect().as_ref(),
                 ) {
@@ -2888,11 +2880,7 @@ impl Connection {
                 self.dialect().as_ref(),
                 &syms,
                 &[],
-                materialized_view_info,
-                dbsp_state_roots,
-                dbsp_state_index_roots,
-                from_sql_indexes,
-                automatic_indices,
+                unbuilt,
                 false,
             ) {
                 Ok(()) => {}
