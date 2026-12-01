@@ -251,6 +251,16 @@ impl RegisterColumn {
         }
     }
 
+    /// `excluded.x` in an upsert's DO UPDATE. It has the type of column x
+    /// but, as in SQLite, neither affinity nor collation.
+    pub fn upsert_excluded_column(column: &Column, is_strict: bool, schema: &Schema) -> Self {
+        Self {
+            affinity: Affinity::None,
+            collation: None,
+            column_type: column_type(column, is_strict, schema),
+        }
+    }
+
     pub fn rowid() -> Self {
         Self {
             affinity: Affinity::Integer,
