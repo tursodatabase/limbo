@@ -49,10 +49,16 @@ pub(crate) struct Operator {
 /// 6. Otherwise the engine runs its own operator.
 ///
 /// `~~` is LIKE, and always has a function of the frontend that runs it: see
-/// `choose_like`.
+/// `choose_like`. `-` with a jsonb value on the left deletes from that value:
+/// see `choose_jsonb_minus`.
 pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<OperatorChoice> {
     if op == "~~" {
         return choose_like(operands);
+    }
+    if let ("-", [left, right]) = (op, operands) {
+        if is_jsonb(left) {
+            return choose_jsonb_minus(right);
+        }
     }
     let Some(types) = checked_operand_types(operands) else {
         return Ok(OperatorChoice::LeftToTheEngine);
@@ -152,6 +158,115 @@ fn choose_like(operands: &[OperandType]) -> Result<OperatorChoice> {
             },
         }),
     }))
+}
+
+/// Whether the operand is a jsonb value. Core gives a value of a domain over
+/// jsonb the type jsonb.
+fn is_jsonb(operand: &OperandType) -> bool {
+    matches!(
+        operand,
+        OperandType::Registered(ty)
+            if ty.array_dimensions == 0 && pg_type_oid(&ty.name) == Some(JSONB)
+    )
+}
+
+/// The choice of `jsonb - x`, which deletes from the jsonb value what `x`
+/// names. PostgreSQL has three rows for it, and jsonb_delete is the function
+/// of each:
+///
+/// - `jsonb - text` deletes a field of an object, or the string elements of
+///   an array that are equal to the text. A varchar casts to text
+///   implicitly. A string literal or a parameter is read as text, the type
+///   that PostgreSQL prefers for an operand of unknown type.
+/// - `jsonb - integer` deletes the element at an index of an array. A
+///   smallint casts to integer implicitly, and a bigint does not.
+/// - `jsonb - text[]` deletes each element of the text array.
+///
+/// No row takes an operand of another type: the operator is refused with
+/// 42883.
+fn choose_jsonb_minus(right: &OperandType) -> Result<OperatorChoice> {
+    let (oid, array_dimensions, name) = match right {
+        // FIXME(pg-catalog): This hand-codes the rule of `func_select_candidate` in parse_func.c that reads an operand of unknown type as the type of the string category (typcategory S) that a row takes, which is text here. The typcategory of the types of the rows replaces it.
+        OperandType::StringLiteral(_) | OperandType::Untyped => (Some(TEXT), 0, None),
+        OperandType::Registered(ty) => (
+            pg_type_oid(&ty.name),
+            ty.array_dimensions,
+            Some(ty.name.as_str()),
+        ),
+        // FIXME(registered-types): An integer without a registered type may be a bigint, such as count(*), which no row takes. A text may be a json or inet value that a cast gives, which no row takes either. See `engine_type_oid`. A type for each value replaces this.
+        // A blob without a registered type, such as the result of jsonb(), is
+        // named bytea in the error, the type of a binary value in PostgreSQL.
+        OperandType::Engine {
+            ty,
+            array_dimensions,
+        } => (
+            Some(engine_type_oid(*ty).unwrap_or(BYTEA)),
+            *array_dimensions,
+            None,
+        ),
+        // FIXME(registered-types): Core names no type for this operand, such as a column of a subquery. jsonb_delete takes its value as it is, and the kind of the value chooses the row when the statement runs: a text is a key, an integer an index, and an array a list of keys. So the count(*) of a subquery, a bigint in PostgreSQL, deletes the element at its index, where PostgreSQL fails with 42883. A type for each value replaces this.
+        OperandType::Unnamed => return Ok(jsonb_minus_choice(TEXT, false)),
+    };
+    // FIXME(pg-catalog): This hand-codes the implicit casts of pg_cast to the right operand types of the rows: varchar to text, smallint to integer, and so varchar[] to text[]. A bigint has only an assignment cast to integer. A lookup of the implicit casts in pg_cast replaces this.
+    let row_type = match (oid, array_dimensions) {
+        (Some(TEXT | VARCHAR), 0) => TEXT,
+        (Some(INT2 | INT4), 0) => INT4,
+        (Some(TEXT | VARCHAR), _) => TEXT_ARRAY,
+        _ => {
+            let element = match (oid, name) {
+                (Some(oid), _) => format_type(oid, -1),
+                (None, Some(name)) => name.to_string(),
+                (None, None) => unreachable!("an engine type has an oid"),
+            };
+            let name = if array_dimensions > 0 {
+                format!("{element}[]")
+            } else {
+                element
+            };
+            return Err(undefined_operator_of("-", &["jsonb", &name]));
+        }
+    };
+    // A parameter is cast to text, so that its value is a key whatever kind of
+    // value binds it, as in PostgreSQL. A string literal is cast in any case.
+    let cast = matches!(right, OperandType::Untyped);
+    Ok(jsonb_minus_choice(row_type, cast))
+}
+
+/// The choice of the row of `jsonb -` whose right operand has the type
+/// `right`. `cast` says whether the right operand is cast to that type.
+fn jsonb_minus_choice(right: i64, cast: bool) -> OperatorChoice {
+    let row = OPERATORS
+        .iter()
+        .find(|row| row.name == "-" && row.left == JSONB && row.right == right)
+        .expect("OPERATORS has the rows of jsonb -");
+    let jsonb = ast::Type {
+        name: "jsonb".to_string(),
+        size: None,
+        array_dimensions: 0,
+    };
+    let right_type = match right {
+        TEXT_ARRAY => ast::Type {
+            name: "text".to_string(),
+            size: None,
+            array_dimensions: 1,
+        },
+        _ => ast::Type {
+            name: pg_type_name(right)
+                .expect("a row names types of pg_type")
+                .to_string(),
+            size: None,
+            array_dimensions: 0,
+        },
+    };
+    OperatorChoice::Chosen(ChosenOperator {
+        id: row.oid,
+        operands: vec![jsonb.clone(), right_type],
+        cast_operands: vec![false, cast],
+        function: Some(OperatorFunction {
+            name: "jsonb_delete".to_string(),
+            result: jsonb,
+        }),
+    })
 }
 
 fn has_bytea(types: &[Option<Checked>]) -> bool {
@@ -684,9 +799,13 @@ fn check_operator(op: &str, types: &[Option<i64>]) -> Result<()> {
         [left, right] => row.left != NONE && fits(*left, row.left) && fits(*right, row.right),
         _ => false,
     };
+    // The rows of jsonb `-` do not count: `fits` takes a type to cast to every
+    // type of its typcategory, which would let a uuid fit jsonb, and an
+    // unknown on the left with a varchar on the right fit `jsonb - text`.
+    // `choose_jsonb_minus` decides these rows.
     if OPERATORS
         .iter()
-        .any(|row| row.name == op && takes_operands(row))
+        .any(|row| row.name == op && row.left != JSONB && takes_operands(row))
     {
         return Ok(());
     }
@@ -701,7 +820,7 @@ fn check_operator(op: &str, types: &[Option<i64>]) -> Result<()> {
     Err(undefined_operator_of(op, &names))
 }
 
-/// FIXME(pg-catalog): `OPERATORS` has no rows for interval, time, json, jsonb, inet, arrays and enums, and for a comparison of date with timestamp or timestamptz (which tursopg refuses with 0A000), so an operand of those types is not checked. Once pg_operator has all 799 rows, every operand is checked and a type with no row is an error.
+/// FIXME(pg-catalog): `OPERATORS` has no rows for interval, time, json, inet, arrays and enums, and for a comparison of date with timestamp or timestamptz (which tursopg refuses with 0A000), so an operand of those types is not checked. Of the operators of jsonb it has the rows of `-` only, which `choose_jsonb_minus` decides, so a jsonb operand is not checked either. Once pg_operator has all 799 rows, every operand is checked and a type with no row is an error.
 /// FIXME(pg-catalog): The rule that regclass and regtype take the operators of oid is hand-coded here and in `fits`, `choose_operator` and `choose_list_operator`, by the type's name. PostgreSQL has no `pg_operator` rows for them: it takes those of oid through the binary-coercible `pg_cast` row from regclass to oid. A lookup of the implicit casts of `pg_cast` from an operand type to a type that has rows replaces this, and the same lookup gives varchar the operators of text.
 /// The types whose operators are decided by the rows of `OPERATORS`. Varchar
 /// has no rows of its own: it takes the operators of text. Regclass and regtype
@@ -804,6 +923,9 @@ const TIMESTAMPTZ: i64 = 1184;
 const NUMERIC: i64 = 1700;
 const UUID: i64 = 2950;
 const VARCHAR: i64 = 1043;
+const JSONB: i64 = 3802;
+/// `_text`, the type `text[]`.
+const TEXT_ARRAY: i64 = 1009;
 
 macro_rules! operators {
     ($((
@@ -1061,6 +1183,9 @@ pub(crate) const OPERATORS: &[Operator] = operators![
     (2975, ">", UUID, UUID, BOOL, 2974, 2976, false, false),
     (2976, "<=", UUID, UUID, BOOL, 2977, 2975, false, false),
     (2977, ">=", UUID, UUID, BOOL, 2976, 2974, false, false),
+    (3285, "-", JSONB, TEXT, JSONB, 0, 0, false, false),
+    (3286, "-", JSONB, INT4, JSONB, 0, 0, false, false),
+    (3398, "-", JSONB, TEXT_ARRAY, JSONB, 0, 0, false, false),
 ];
 
 #[cfg(test)]
@@ -1072,7 +1197,9 @@ mod tests {
         for row in OPERATORS {
             for oid in [row.left, row.right, row.result] {
                 assert!(
-                    oid == NONE || pg_type_category(oid).is_some(),
+                    oid == NONE
+                        || pg_type_category(oid).is_some()
+                        || crate::pg_type::built_in_array_element(oid).is_some(),
                     "operator {} names the type {oid}",
                     row.oid
                 );
@@ -1240,6 +1367,90 @@ mod tests {
         ));
     }
 
+    fn jsonb_minus(right: OperandType) -> Result<ChosenOperator> {
+        match choose_operator("-", &[registered("jsonb"), right])? {
+            OperatorChoice::Chosen(chosen) => Ok(chosen),
+            OperatorChoice::LeftToTheEngine => panic!("jsonb - runs jsonb_delete"),
+        }
+    }
+
+    #[test]
+    fn jsonb_minus_chooses_the_row_that_takes_the_right_operand() {
+        let text_array = |ty: OperandType| match ty {
+            OperandType::Registered(ty) => OperandType::Registered(ast::Type {
+                array_dimensions: 1,
+                ..ty
+            }),
+            OperandType::Engine { ty, .. } => OperandType::Engine {
+                ty,
+                array_dimensions: 1,
+            },
+            _ => unreachable!("an operand with a type"),
+        };
+        for (right, row) in [
+            (OperandType::StringLiteral("a".to_string()), 3285),
+            (OperandType::StringLiteral("{a,b}".to_string()), 3285),
+            (registered("varchar"), 3285),
+            (engine(EngineType::Text), 3285),
+            (engine(EngineType::Integer), 3286),
+            (registered("smallint"), 3286),
+            (text_array(engine(EngineType::Text)), 3398),
+            (text_array(registered("varchar")), 3398),
+        ] {
+            let chosen = jsonb_minus(right.clone()).unwrap();
+            assert_eq!(chosen.id, row, "{right:?}");
+            assert_eq!(chosen.cast_operands, [false, false], "{right:?}");
+            let function = chosen.function.expect("jsonb_delete runs jsonb -");
+            assert_eq!(function.name, "jsonb_delete");
+            assert_eq!(function.result.name, "jsonb");
+        }
+        // A parameter is cast to text, as PostgreSQL reads it as text.
+        let chosen = jsonb_minus(OperandType::Untyped).unwrap();
+        assert_eq!(chosen.id, 3285);
+        assert_eq!(chosen.operands[1].name, "text");
+        assert_eq!(chosen.cast_operands, [false, true]);
+    }
+
+    #[test]
+    fn jsonb_minus_refuses_a_right_operand_that_no_row_takes() {
+        for (right, name) in [
+            (registered("bigint"), "bigint"),
+            (registered("boolean"), "boolean"),
+            (registered("uuid"), "uuid"),
+            (registered("jsonb"), "jsonb"),
+            (engine(EngineType::Decimal), "numeric"),
+            (engine(EngineType::Real), "double precision"),
+            (
+                OperandType::Engine {
+                    ty: EngineType::Integer,
+                    array_dimensions: 1,
+                },
+                "integer[]",
+            ),
+        ] {
+            let error = jsonb_minus(right).expect_err("no row takes the operand");
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("operator does not exist: jsonb - {name}")),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_jsonb_left_operand_takes_the_rows_of_jsonb_minus() {
+        let literal = || OperandType::StringLiteral("a".to_string());
+        for operands in [
+            [registered("uuid"), literal()],
+            [registered("uuid"), engine(EngineType::Integer)],
+            [literal(), registered("varchar")],
+        ] {
+            let error = choose_operator("-", &operands).expect_err("a refusal");
+            assert!(error.to_string().contains("operator does not exist"));
+        }
+    }
+
     #[test]
     fn every_commutator_and_negator_is_a_row() {
         for row in OPERATORS {
@@ -1260,7 +1471,9 @@ mod tests {
                 .iter()
                 .any(|row| row.left == oid || row.right == oid)
         };
-        for row in OPERATORS {
+        // `choose_jsonb_minus` decides the rows of jsonb `-`. jsonb has no rows
+        // for its other operators, so CHECKED_TYPES does not name it.
+        for row in OPERATORS.iter().filter(|row| row.left != JSONB) {
             for oid in [row.left, row.right] {
                 assert!(
                     oid == NONE || CHECKED_TYPES.contains(&oid),

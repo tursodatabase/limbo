@@ -1,0 +1,449 @@
+# The jsonb operator -, which deletes from a jsonb value.
+#
+# jsonb - text deletes a field of an object, or the string elements of an
+# array that are equal to the text. jsonb - integer deletes the element at an
+# index of an array, and jsonb - text[] deletes each element of the text
+# array. Only the top level counts.
+#
+# The left operand of each test is a jsonb column. A cast to jsonb gives text
+# in tursopg, so `'{"a":1}'::jsonb - 'a'` subtracts numbers (B-129 in
+# gaps/operators-functions.sqltest).
+#
+# Most tests compare a result with a jsonb value, or read one of its fields,
+# so that they do not depend on A-45: tursopg writes jsonb without the spaces
+# of PostgreSQL.
+
+@database :memory:
+
+setup docs {
+    CREATE TABLE docs (id int PRIMARY KEY, j jsonb);
+    INSERT INTO docs VALUES
+        (1, '{"a":1,"b":2,"c":{"a":3}}'),
+        (2, '["a","b","a",1,"1",["a"]]'),
+        (3, '[1,2,3]'),
+        (4, '{}'),
+        (5, '[]'),
+        (6, NULL);
+}
+
+setup scalars {
+    CREATE TABLE scalars (j jsonb);
+    INSERT INTO scalars VALUES ('"a"');
+}
+
+test pg-operator-lists-the-rows-of-jsonb-minus {
+    SELECT oid, oprname, oprleft::regtype, oprright::regtype, oprresult::regtype, oprcom, oprnegate, oprcanmerge, oprcanhash
+    FROM pg_operator
+    WHERE oprname = '-' AND oprleft = 'jsonb'::regtype
+    ORDER BY oid;
+}
+expect {
+    3285|-|jsonb|text|jsonb|0|0|f|f
+    3286|-|jsonb|integer|jsonb|0|0|f|f
+    3398|-|jsonb|text[]|jsonb|0|0|f|f
+}
+
+@setup docs
+test jsonb-minus-text-deletes-a-field {
+    SELECT id, (j - 'a') ->> 'b', coalesce((j - 'a') ->> 'a', 'none'), (j - 'a') -> 'c' ->> 'a' FROM docs WHERE j - 'a' = '{"b":2,"c":{"a":3}}';
+}
+expect {
+    1|2|none|3
+}
+
+# A key that the object does not have deletes nothing.
+@setup docs
+test jsonb-minus-text-of-a-missing-key {
+    SELECT id FROM docs WHERE j - 'zz' = j ORDER BY id;
+}
+expect {
+    1
+    2
+    3
+    4
+    5
+}
+
+# A text deletes the string elements of an array that are equal to it. It
+# does not delete a number or a nested array.
+@setup docs
+test jsonb-minus-text-deletes-string-elements {
+    SELECT id FROM docs WHERE j - 'a' = '["b",1,"1",["a"]]' AND j - '1' = '["a","b","a",1,["a"]]';
+}
+expect {
+    2
+}
+
+# A negative index counts from the end. An index past either end deletes
+# nothing.
+@setup docs
+test jsonb-minus-integer-deletes-an-element {
+    SELECT j - 0 = '[2,3]', j - -1 = '[1,2]', j - 1 - 1, j - 3 = j, j - -4 = j, j - (-2147483648) = j FROM docs WHERE id = 3;
+}
+expect {
+    t|t|[1]|t|t|t
+}
+
+# A text array deletes each of its elements, and a NULL element deletes
+# nothing. A string literal is a text, not a text array.
+@setup docs
+test jsonb-minus-text-array-deletes-each-element {
+    SELECT j - '{a,b}'::text[] = '{"c":{"a":3}}', j - ARRAY['c', NULL] = '{"a":1,"b":2}', j - '{a,b}' = j FROM docs WHERE id = 1;
+}
+expect {
+    t|t|t
+}
+
+@setup docs
+test jsonb-minus-text-array-deletes-string-elements {
+    SELECT j - ARRAY['a', '1'] = '["b",1,["a"]]' FROM docs WHERE id = 2;
+}
+expect {
+    t
+}
+
+@setup docs
+test jsonb-minus-from-an-empty-value {
+    SELECT id, j - 'a', j - ARRAY['a'] FROM docs WHERE id IN (4, 5) ORDER BY id;
+}
+expect {
+    4|{}|{}
+    5|[]|[]
+}
+
+@setup docs
+test jsonb-minus-integer-from-an-empty-array {
+    SELECT j - 0 FROM docs WHERE id = 5;
+}
+expect {
+    []
+}
+
+@setup docs
+test jsonb-minus-of-null-is-null {
+    SELECT coalesce((j - NULL::text)::text, 'none'), coalesce((j - NULL::int)::text, 'none'), coalesce((j - NULL)::text, 'none') FROM docs WHERE id = 1;
+}
+expect {
+    none|none|none
+}
+
+@setup docs
+test jsonb-minus-on-a-null-value-is-null {
+    SELECT coalesce((j - 'a')::text, 'none'), coalesce((j - 0)::text, 'none') FROM docs WHERE id = 6;
+}
+expect {
+    none|none
+}
+
+# The result of - is jsonb, so - runs again on it.
+@setup docs
+test jsonb-minus-on-the-result-of-jsonb-minus {
+    SELECT j - 'a' - 'c' = '{"b":2}', j - 'c' - ARRAY['a'] = '{"b":2}' FROM docs WHERE id = 1;
+}
+expect {
+    t|t
+}
+
+# An object that has two fields with the same name: of these fields, the last
+# one counts.
+test jsonb-minus-on-repeated-field-names {
+    CREATE TABLE repeated (j jsonb);
+    INSERT INTO repeated VALUES ('{"b":1,"a":2,"b":3}');
+    SELECT (j - 'zz') ->> 'b', (j - 'a') ->> 'b', coalesce((j - 'b') ->> 'b', 'none'), (j - 'b') ->> 'a' FROM repeated;
+}
+expect {
+    3|3|none|2
+}
+
+@setup scalars
+test jsonb-minus-text-on-a-scalar-errors {
+    SELECT j - 'a' FROM scalars;
+}
+@sqlstate 22023
+expect error {}
+
+@setup scalars
+test jsonb-minus-integer-on-a-scalar-errors {
+    SELECT j - 0 FROM scalars;
+}
+@sqlstate 22023
+expect error {}
+
+@setup docs
+test jsonb-minus-integer-on-an-object-errors {
+    SELECT j - 0 FROM docs WHERE id = 4;
+}
+@sqlstate 22023
+expect error {}
+
+@setup docs
+test jsonb-minus-two-dimensional-array-errors {
+    SELECT j - ARRAY[ARRAY['a']] FROM docs WHERE id = 1;
+}
+@sqlstate 2202E
+expect error {}
+
+# The type of the right operand
+
+# PostgreSQL has `jsonb - integer`, and no `jsonb - bigint` or
+# `jsonb - numeric`. A smallint casts to integer implicitly.
+@setup docs
+test jsonb-minus-smallint {
+    SELECT j - 1::smallint FROM docs WHERE id = 5;
+}
+expect {
+    []
+}
+
+@setup docs
+test jsonb-minus-bigint-errors {
+    SELECT j - 1::bigint FROM docs WHERE id = 3;
+}
+@sqlstate 42883
+expect error {}
+
+@setup docs
+test jsonb-minus-numeric-errors {
+    SELECT j - 1.5 FROM docs WHERE id = 3;
+}
+@sqlstate 42883
+expect error {}
+
+@setup docs
+test jsonb-minus-double-precision-errors {
+    SELECT j - 1.5::float8 FROM docs WHERE id = 3;
+}
+@sqlstate 42883
+expect error {}
+
+# PostgreSQL has no - whose right operand is a boolean, uuid, oid, bytea or
+# jsonb value, or an array of integers.
+@setup docs
+test jsonb-minus-boolean-errors {
+    SELECT j - (1 = 1) FROM docs WHERE id = 3;
+}
+@sqlstate 42883
+expect error {}
+
+@setup docs
+test jsonb-minus-uuid-errors {
+    SELECT j - gen_random_uuid() FROM docs WHERE id = 1;
+}
+@sqlstate 42883
+expect error {}
+
+@setup docs
+test jsonb-minus-oid-errors {
+    SELECT j - 1::oid FROM docs WHERE id = 3;
+}
+@sqlstate 42883
+expect error {}
+
+@setup docs
+test jsonb-minus-bytea-errors {
+    SELECT j - 'a'::bytea FROM docs WHERE id = 1;
+}
+@sqlstate 42883
+expect error {}
+
+@setup docs
+test jsonb-minus-jsonb-errors {
+    SELECT j - j FROM docs WHERE id = 1;
+}
+@sqlstate 42883
+expect error {}
+
+@setup docs
+test jsonb-minus-integer-array-errors {
+    SELECT j - ARRAY[1] FROM docs WHERE id = 3;
+}
+@sqlstate 42883
+expect error {}
+
+# The type of the right operand chooses the row, so a table without rows
+# fails too.
+test jsonb-minus-bigint-column-errors {
+    CREATE TABLE no_rows (j jsonb, b bigint);
+    SELECT j - b FROM no_rows;
+}
+@sqlstate 42883
+expect error {}
+
+# A varchar casts to text implicitly, and a varchar array to a text array.
+@setup docs
+test jsonb-minus-varchar {
+    CREATE TABLE names (v varchar(5), va varchar(5)[]);
+    INSERT INTO names VALUES ('a', '{a,b}');
+    SELECT j - v = '{"b":2,"c":{"a":3}}', j - va = '{"c":{"a":3}}' FROM docs, names WHERE id = 1;
+}
+expect {
+    t|t
+}
+
+# A column of a subquery that gives a text or an integer.
+@setup docs
+test jsonb-minus-column-of-a-subquery {
+    SELECT d.j - k.name = '["b",1,"1",["a"]]', d.j - k.position = '["b","a",1,"1",["a"]]' FROM docs d, (SELECT 'a' AS name, 0 AS position) k WHERE d.id = 2;
+}
+expect {
+    t|t
+}
+
+@setup docs
+test jsonb-minus-scalar-subquery {
+    SELECT j - (SELECT 'a') = '["b",1,"1",["a"]]', j - (SELECT 1) = '["a","a",1,"1",["a"]]' FROM docs WHERE id = 2;
+}
+expect {
+    t|t
+}
+
+@setup docs
+test jsonb-minus-boolean-scalar-subquery-errors {
+    SELECT j - (SELECT 1 < 2) FROM docs WHERE id = 3;
+}
+@sqlstate 42883
+expect error {}
+
+# Statements that write a jsonb value
+
+@setup docs
+test jsonb-minus-in-update {
+    UPDATE docs SET j = j - 'a' - 'c' WHERE id = 1;
+    SELECT j = '{"b":2}' FROM docs WHERE id = 1;
+}
+expect {
+    t
+}
+
+@setup docs
+test jsonb-minus-in-an-index-expression {
+    CREATE INDEX docs_without_a ON docs ((j - 'a'));
+    UPDATE docs SET j = j - 'c' WHERE id = 1;
+    SELECT id FROM docs WHERE j - 'a' = '{"b":2}' OR j - 'a' = '["b",1,"1",["a"]]' ORDER BY id;
+}
+expect {
+    1
+    2
+}
+
+test jsonb-minus-in-a-generated-column {
+    CREATE TABLE gen (id int, j jsonb, rest jsonb GENERATED ALWAYS AS (j - 'a') STORED);
+    INSERT INTO gen (id, j) VALUES (1, '{"a":1,"b":2}'), (2, '["a","b"]');
+    SELECT id, rest ->> 'b', rest ->> 0 FROM gen ORDER BY id;
+}
+expect {
+    1|2|
+    2||b
+}
+
+# jsonb_delete is the function of the three rows. It takes more keys as
+# more arguments.
+@setup docs
+test jsonb-delete-function {
+    SELECT jsonb_delete(j, 'a') = '{"b":2,"c":{"a":3}}', jsonb_delete(j, 'a', 'c') = '{"b":2}' FROM docs WHERE id = 1;
+}
+expect {
+    t|t
+}
+
+test jsonb-delete-function-of-literals {
+    SELECT jsonb_delete('{"a":1,"b":2,"c":3}', 'a', 'b') ->> 'c', jsonb_delete('[1,2]', 0);
+}
+expect {
+    3|[2]
+}
+
+# Known differences of -
+
+# A cast to json gives text in tursopg, so - deletes the key '"a"', which the
+# object does not have.
+@compat-gap "type:json"
+@setup docs
+test jsonb-minus-json-errors {
+    SELECT j - '"a"'::json FROM docs WHERE id = 1;
+}
+@sqlstate 42883
+expect error {}
+expect @tursopg {
+    {"a":1,"b":2,"c":{"a":3}}
+}
+
+# A cast to inet gives text in tursopg, so - deletes the key '10.0.0.1'.
+@compat-gap "type:inet"
+test jsonb-minus-inet-errors {
+    CREATE TABLE hosts (j jsonb);
+    INSERT INTO hosts VALUES ('{"10.0.0.1":1,"b":2}');
+    SELECT j - '10.0.0.1'::inet FROM hosts;
+}
+@sqlstate 42883
+expect error {}
+expect @tursopg {
+    {"b":2}
+}
+
+# count(*) gives an integer in tursopg, so - deletes the element at its
+# index.
+@compat-gap "function:count"
+@setup docs
+test jsonb-minus-count-errors {
+    SELECT j - (SELECT count(*) FROM docs WHERE id > 4) FROM docs WHERE id = 3;
+}
+@sqlstate 42883
+expect error {}
+expect @tursopg {
+    [1,2]
+}
+
+# -> gives text in tursopg, so - subtracts two texts as numbers.
+@compat-gap "operator:jsonb -> text"
+@setup docs
+test jsonb-minus-on-the-result-of-an-arrow {
+    SELECT (j -> 'c') - 'a' FROM docs WHERE id = 1;
+}
+expect {
+    {}
+}
+expect @tursopg {
+    0
+}
+
+# A scalar subquery gives an array as its text, so - deletes the key
+# '{a,b}', which the object does not have.
+@compat-gap "syntax:array of a scalar subquery"
+@setup docs
+test jsonb-minus-array-of-a-scalar-subquery {
+    SELECT j - (SELECT ARRAY['a', 'b']) FROM docs WHERE id = 1;
+}
+expect {
+    {"c": {"a": 3}}
+}
+expect @tursopg {
+    {"a":1,"b":2,"c":{"a":3}}
+}
+
+# The type check of a CHECK constraint takes - to subtract numbers, so it
+# refuses jsonb - text when the table is made, as it refuses date - integer.
+@compat-gap "syntax:check-constraint"
+test jsonb-minus-in-a-check-constraint {
+    CREATE TABLE checked (j jsonb CHECK (j - 'a' <> '{}'));
+    INSERT INTO checked VALUES ('{"a":1,"b":2}');
+    SELECT count(*) FROM checked;
+}
+expect {
+    1
+}
+@sqlstate 42601
+expect @tursopg error {}
+
+@compat-gap "type:jsonb"
+test jsonb-minus-keeps-the-order-of-the-fields {
+    CREATE TABLE ordered (j jsonb);
+    INSERT INTO ordered VALUES ('{"b":1,"a":2}');
+    SELECT j - 'c' FROM ordered;
+}
+expect {
+    {"a": 2, "b": 1}
+}
+expect @tursopg {
+    {"b":1,"a":2}
+}

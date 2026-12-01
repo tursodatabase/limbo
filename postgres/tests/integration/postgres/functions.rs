@@ -971,6 +971,100 @@ fn test_pg_jsonb_arrows_with_parameters(db: TempDatabase) {
     );
 }
 
+/// A parameter on the right of jsonb `-` is text, as in PostgreSQL, so an
+/// integer value deletes a key. A cast to integer deletes by index.
+#[turso_macros::test(mvcc)]
+fn test_pg_jsonb_minus_with_parameters(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE items (id int PRIMARY KEY, data jsonb)")
+        .unwrap();
+    conn.execute(r#"INSERT INTO items VALUES (1, '{"a":1,"-1":2}'), (2, '["x","y"]')"#)
+        .unwrap();
+    let param = |index| std::num::NonZero::new(index).unwrap();
+
+    for (sql, value, expected) in [
+        (
+            "SELECT data - $1 FROM items WHERE id = 1",
+            Value::build_text("a"),
+            r#"{"-1":2}"#,
+        ),
+        (
+            "SELECT data - $1 FROM items WHERE id = 1",
+            Value::from_i64(-1),
+            r#"{"a":1}"#,
+        ),
+        (
+            "SELECT data - $1 FROM items WHERE id = 2",
+            Value::from_i64(-1),
+            r#"["x","y"]"#,
+        ),
+        (
+            "SELECT data - $1::int FROM items WHERE id = 2",
+            Value::from_i64(-1),
+            r#"["x"]"#,
+        ),
+        (
+            "SELECT data - $1::text[] FROM items WHERE id = 1",
+            Value::build_text("{a,-1}"),
+            "{}",
+        ),
+    ] {
+        let mut stmt = conn.prepare(sql).unwrap();
+        stmt.bind_at(param(1), value.clone()).unwrap();
+        assert_eq!(
+            stmt.run_collect_rows().unwrap(),
+            vec![vec![Value::build_text(expected)]],
+            "{sql} with $1 = {value}"
+        );
+    }
+}
+
+/// An index on the result of jsonb `-` stays valid through writes, and the
+/// operator is chosen again when the database opens again.
+#[turso_macros::test]
+fn test_pg_jsonb_minus_in_index_expression(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE items (id int PRIMARY KEY, data jsonb)")
+        .unwrap();
+    conn.execute("CREATE INDEX items_rest ON items ((data - 'a'))")
+        .unwrap();
+    conn.execute(r#"INSERT INTO items VALUES (1, '{"a":1,"b":2}'), (2, '{"a":3,"c":4}')"#)
+        .unwrap();
+    conn.execute(r#"UPDATE items SET data = '{"a":3,"c":4,"d":5}' WHERE id = 2"#)
+        .unwrap();
+    conn.execute("DELETE FROM items WHERE id = 1").unwrap();
+    assert_eq!(integrity_check(&conn), ["ok"]);
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    assert_eq!(
+        query_integer(
+            &conn,
+            r#"SELECT id FROM items WHERE data - 'a' = '{"c":4,"d":5}'"#
+        ),
+        vec![2]
+    );
+    assert_eq!(
+        query_text(&conn, "SELECT data - 'c' FROM items"),
+        vec![r#"{"a":3,"d":5}"#.to_string()]
+    );
+    assert_eq!(integrity_check(&conn), ["ok"]);
+}
+
+/// The result of `PRAGMA integrity_check`, which compares each index with
+/// its table.
+fn integrity_check(conn: &PgConnection) -> Vec<String> {
+    conn.inner()
+        .prepare_sqlite("PRAGMA integrity_check")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap()
+        .into_iter()
+        .map(|row| row[0].to_string())
+        .collect()
+}
+
 #[turso_macros::test(mvcc)]
 fn test_pg_containment_with_parameters(db: TempDatabase) {
     let conn = db.connect_postgres();

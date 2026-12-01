@@ -133,9 +133,10 @@ on what it drops.
 operators `=`, `<>`, `<`, `<=`, `>`, `>=`, `+`, `-`, `*`, `/`, `%`, `&`, `|`,
 `<<`, `>>`, `~`, `!~`, `~*`, `!~*` and `||` whose operand and result types are
 all among boolean, smallint, integer, bigint, real, double precision, numeric,
-text, bytea, date, timestamp, timestamptz and uuid: 233 of PostgreSQL's 799 rows. It
+text, bytea, date, timestamp, timestamptz and uuid, and the three rows of `-`
+that delete from a jsonb value: 236 of PostgreSQL's 799 rows. It
 leaves out the comparisons of two different types among date, timestamp and
-timestamptz, which fail with 0A000, every operator of another type, such as
+timestamptz, which fail with 0A000, every other operator of another type, such as
 time, interval, json, jsonb, inet and the array types, and every other
 operator name, such as `^` and `@`, and `~~` and `!~~` of any type but text and bytea. `oprcode`, `oprrest` and `oprjoin`
 are 0, because `pg_proc` does not have PostgreSQL's functions under their oids.
@@ -165,8 +166,8 @@ run where PostgreSQL has no such operator. A value of type text may be a
 uuid, json, jsonb or inet value that a cast or a function returned, so only
 the comparisons of text are checked: `text_column + 1` runs, and
 `uuid_column = text_column` is compared. An operand of a type without rows
-(time, json, jsonb, inet, arrays, domains over them, enums) is not
-checked. Neither is an operand that is a subquery, or that reads a column of
+(time, json, inet, arrays, domains over them, enums) is not
+checked, and a jsonb operand is checked only on the left of `-`. Neither is an operand that is a subquery, or that reads a column of
 a subquery, a CTE, a view or a catalog table, unless the column has one of the
 types boolean, smallint, bigint, numeric, varchar, date, timestamp,
 timestamptz or uuid: `text_column = (SELECT 1)` is compared. A string literal next to a value of a number type is read as that type when
@@ -549,7 +550,8 @@ that pair, so Turso accepts a comparison that PostgreSQL rejects.
 | JSONB operators `#>` and `#>>` | 🟡 Partial | `#>` and `#>>` find the value at a path of field names and array indexes, and return it as `->` and `->>` do. Thus `#>` returns text, not jsonb. A text value on the right is read as a text array literal, where PostgreSQL fails with `42883`. An unquoted element with a space inside, such as `{- 1}`, fails with `22P02`, and an array literal with two dimensions is read as an array with one dimension. Two string literals around `#>` or `#>>` work, where PostgreSQL fails with `42725`. A `CREATE INDEX` or a stored generated column that uses `#>` or `#>>` fails with `0A000` |
 | JSONB operators `?`, `?\|` and `?&` | 🟡 Partial | `?`, `?\|` and `?&` test the keys at the top level. A json or text value is read as jsonb for these operators too, where PostgreSQL has them only for jsonb and fails with `42883`. The right operand of `?` is read as text, so `j ? 1` tests the key `1`, where PostgreSQL fails with `42883`. A text value on the right of `?\|` and `?&` is read as a text array literal, where PostgreSQL fails with `42883`. An unquoted element with a space inside, such as `{- 1}`, fails with `22P02`, and an array literal with two dimensions is read as an array with one dimension. A `CREATE INDEX` or a stored generated column that uses `?`, `?\|` or `?&` fails with `0A000` |
 | JSONB operator `@@` | ❌ Not supported | It fails to translate |
-| JSONB-modifying operators and functions | ❌ Not supported | |
+| JSONB operator `-` | 🟡 Partial | `jsonb - text`, `jsonb - integer` and `jsonb - text[]` delete from jsonb values, as the function `jsonb_delete` does. The left operand must have the type jsonb, such as a jsonb column: a cast to jsonb and `->` give text, and `-` subtracts two texts as numbers, so `'{"a":1}'::jsonb - 'a'` is `0`, where PostgreSQL gives `{}`. The result has no white space between tokens and keeps the order of the fields. It also keeps two fields with the same name, as a jsonb value does, where PostgreSQL keeps only the last one. A right operand of a type that no `-` of PostgreSQL takes, such as a bigint, a boolean, a uuid or a jsonb value, fails with `42883`. But an integer without a declared type, such as `count(*)`, is read as an integer, and a cast to json or inet as text, so `-` deletes by them, where PostgreSQL fails with `42883`. A value of a subquery is given to `-` as it is: a text deletes a key and an integer the element at its index. An array that a scalar subquery gives is its text, so `-` deletes the key `{a,b}`. A CHECK constraint that uses `-` on a jsonb value fails at CREATE TABLE with `42601`, as `date - 1` does |
+| JSONB-modifying operators and functions | ❌ Not supported | `\|\|` joins the texts of two jsonb values. `#-`, `jsonb_set`, `jsonb_insert` and the other functions that modify jsonb are not supported |
 | JSONB subscripting | ❌ Not supported | |
 | JSON data type | 🟡 Partial | Same as jsonb (see above) |
 | array_to_json | ✅ Supported | |

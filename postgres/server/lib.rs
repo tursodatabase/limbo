@@ -1870,6 +1870,29 @@ mod tests {
         assert_eq!(error.sqlstate, "22007");
     }
 
+    /// PostgreSQL reads an untyped parameter on the right of jsonb `-` as
+    /// text. tursopg binds the number-like text '1' as a number, and the
+    /// choice of `-` casts the parameter to text, so `-` deletes the string
+    /// element "1" and not the element at index 1.
+    #[test]
+    fn untyped_number_like_parameter_of_jsonb_minus_is_text() {
+        let conn = memory_connection();
+        conn.execute("CREATE TABLE w (j jsonb)").unwrap();
+        conn.execute(r#"INSERT INTO w VALUES ('["1","b"]')"#)
+            .unwrap();
+        let mut portal = Portal::<String>::default();
+        portal.statement = Arc::new(StoredStatement::new(
+            String::new(),
+            String::new(),
+            vec![None],
+        ));
+        portal.parameters = vec![Some(b"1".to_vec().into())];
+        let mut stmt = conn.prepare("SELECT j - $1 FROM w").unwrap();
+        bind_portal_parameters(&mut stmt, &portal).unwrap();
+        let rows = stmt.run_collect_rows().unwrap();
+        assert_eq!(rows, [[Value::from_text(r#"["b"]"#)]]);
+    }
+
     #[test]
     fn a_refused_binary_format_aborts_the_transaction_block() {
         let (mut client, _conn) = copy_test_client();

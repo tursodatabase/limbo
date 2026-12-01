@@ -296,6 +296,12 @@ Through the PostgreSQL frontend, `?`, `?|` and `?&` test the keys at the top lev
 
 `?|` is true when the value has one of the keys of a text array, and `?&` is true when the value has all of them. Thus `'{"a":1}'::jsonb ?| '{a,b}'` is true, and `'{"a":1}'::jsonb ?& '{a,b}'` is false. A NULL element of the array does not count. The functions `jsonb_exists`, `jsonb_exists_any` and `jsonb_exists_all` do the same tests. A `CREATE INDEX` or a stored generated column that uses `#>`, `#>>`, `?`, `?|` or `?&` fails with SQLSTATE 0A000.
 
+Through the PostgreSQL frontend, `-` deletes from a jsonb value, as in PostgreSQL. `jsonb - text` deletes a field of an object, or the string elements of an array that are equal to the text: if the jsonb column `j` holds `{"a":1,"b":2}`, `j - 'a'` is `{"b":2}`. `jsonb - integer` deletes the element at an index of an array, and a negative index counts from the end. `jsonb - text[]` deletes each element of the text array. Only the top level counts. A string literal or a parameter on the right is text, so `j - '{a,b}'` deletes the key `{a,b}`. The function `jsonb_delete(json, key, ...)` does the same as `-`, and takes more keys as more arguments.
+
+`-` on a scalar fails with SQLSTATE 22023, and `jsonb - integer` on an object fails with SQLSTATE 22023 too. A right operand of another type, such as a bigint, a boolean or a jsonb value, fails with SQLSTATE 42883. The result has no white space between its tokens and keeps the order of the fields. An object keeps two fields with the same name, as a jsonb column does, where PostgreSQL keeps only the last one.
+
+The left operand must have the type jsonb: a jsonb column, or the result of `-` or `jsonb_delete`. A cast to jsonb and `->` give text at this time, and `-` subtracts two texts as numbers: `'{"a":1}'::jsonb - 'a'` is `0`, where PostgreSQL gives `{}`.
+
 ### json_type
 
 Returns the type of a JSON value as a string: `"null"`, `"true"`, `"false"`, `"integer"`, `"real"`, `"text"`, `"array"`, or `"object"`.
