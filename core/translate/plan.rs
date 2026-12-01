@@ -4414,9 +4414,17 @@ pub struct NonFromClauseSubquery {
     pub correlated: bool,
     pub origin: SubqueryOrigin,
     pub eval_phase: SubqueryEvalPhase,
+    /// The nearest enclosing query whose aggregate the subquery reads,
+    /// counted in queries out from the query of `origin`, and the name of
+    /// that aggregate. A subquery that reads an aggregate of its own query
+    /// (depth 0) runs after the aggregate is computed.
+    pub reads_aggregate: Option<(usize, String)>,
     /// Run after this table, either because a later loop needs fewer calls or
     /// because this table's hash join loads columns the subquery reads.
     pub preferred_eval_after_table: Option<TableInternalId>,
+    /// The subquery is in a clause that is never evaluated (see
+    /// `BindScope::never_evaluated`), so it is never planned or emitted.
+    pub never_evaluated: bool,
 }
 
 impl NonFromClauseSubquery {

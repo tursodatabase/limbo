@@ -526,6 +526,12 @@ pub enum Expr {
         /// that operators on it work as they do on the column.
         custom_type: Option<Box<Type>>,
     },
+    /// An aggregate call that an enclosing query computes, written in a
+    /// subquery that reads its value. Not SQL syntax. Like SQLite's
+    /// TK_AGG_FUNCTION whose AggInfo belongs to an outer query, the subquery
+    /// reads the value that the enclosing query computed for `call`, and
+    /// nothing reads inside `call` from the subquery.
+    AggregateOfEnclosingQuery(Box<Expr>),
     /// `CASE` expression
     Case {
         /// operand

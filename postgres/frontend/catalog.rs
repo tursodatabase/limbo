@@ -13,7 +13,8 @@ use turso_core::schema::RelationKind;
 use turso_core::{
     dialect::{
         call_builtin_scalar, identity_table_sql_marker, split_identity_table_sql_marker,
-        ScalarFuncContext, SortTermMatching, POSTGRES_TABLE_SQL_PREFIX,
+        ClauseKind, ResultAliases, ScalarFuncContext, SortTermMatching, Visibility,
+        POSTGRES_TABLE_SQL_PREFIX,
     },
     namespace::mangle_name,
     native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule},
@@ -374,12 +375,22 @@ impl Dialect for PostgresDialect {
         true
     }
 
-    fn subquery_order_by_sees_outer_queries(&self) -> bool {
-        true
+    fn clause_scope(&self, clause: ClauseKind) -> Visibility {
+        Visibility {
+            result_aliases: match clause {
+                ClauseKind::GroupBy | ClauseKind::OrderBy => ResultAliases::WholeTerm,
+                ClauseKind::Where | ClauseKind::On | ClauseKind::Having => ResultAliases::None,
+            },
+            enclosing_queries: true,
+        }
     }
 
     fn cte_body_sees_queries_around_its_use(&self) -> bool {
         false
+    }
+
+    fn exists_checks_aggregates_of_its_result_columns(&self) -> bool {
+        true
     }
 
     fn binds_names_at_create(&self) -> bool {
