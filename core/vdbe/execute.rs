@@ -17813,17 +17813,39 @@ pub fn op_drop_column(
         if !dependents.is_empty() {
             return Err(LimboError::dependent_objects(dropped, dependents));
         }
-        for (view_name, view) in schema.views(*namespace) {
-            let view_select_sql = select_from_view_sql(&conn, *db, schema, *namespace, view_name);
-            let _ = conn.prepare(view_select_sql.as_str()).map_err(|e| {
-                LimboError::ParseError(format!(
-                    "cannot drop column \"{}\": referenced in VIEW {view_name}: {}. {e}",
-                    column_name, view.sql,
-                ))
-            })?;
+        if !conn.dialect().alter_table_checks_every_view() {
+            for (view_name, view) in schema.views(*namespace) {
+                let view_select_sql =
+                    select_from_view_sql(&conn, *db, schema, *namespace, view_name);
+                let _ = conn.prepare(view_select_sql.as_str()).map_err(|e| {
+                    LimboError::ParseError(format!(
+                        "cannot drop column \"{}\": referenced in VIEW {view_name}: {}. {e}",
+                        column_name, view.sql,
+                    ))
+                })?;
+            }
         }
         Ok(())
     })?;
+    if conn.dialect().alter_table_checks_every_view() {
+        // Like SQLite, check every view of the database and of temp after the
+        // drop, and name the view in SQLite's words.
+        let views = crate::translate::alter::collect_views_for_alter_target(
+            &conn,
+            crate::namespace::NamespaceRef {
+                database_id: *db,
+                id: *namespace,
+            },
+        );
+        if let Some((view_name, message)) =
+            crate::translate::alter::first_view_that_fails_to_prepare(&conn, &views, |_| true)
+        {
+            return Err(LimboError::ParseError(format!(
+                "error in view {view_name} after drop column: {message}"
+            ))
+            .into());
+        }
+    }
 
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
@@ -17874,7 +17896,7 @@ fn views_broken_by_dropped_column(
 /// A statement that reads view `view_name` of `namespace` in database `db`,
 /// named so that it resolves without a search path: by the namespace's name
 /// when the namespace is stored, else by the database's name.
-fn select_from_view_sql(
+pub(crate) fn select_from_view_sql(
     conn: &Connection,
     db: usize,
     schema: &crate::schema::Schema,
@@ -18256,10 +18278,20 @@ pub fn op_alter_column(
                     let view_select_sql =
                         select_from_view_sql(&conn, *db, schema, NamespaceId::ROOT, view_name);
                     let _ = conn.prepare(view_select_sql.as_str()).map_err(|e| {
-                        LimboError::ParseError(format!(
-                            "cannot rename column \"{}\": referenced in VIEW {view_name}: {}. {e}",
-                            old_column_name, view.sql,
-                        ))
+                        if conn.dialect().alter_table_checks_every_view() {
+                            let message = match e {
+                                LimboError::ParseError(message) => message,
+                                other => other.to_string(),
+                            };
+                            LimboError::ParseError(format!(
+                                "error in view {view_name} after rename: {message}"
+                            ))
+                        } else {
+                            LimboError::ParseError(format!(
+                                "cannot rename column \"{}\": referenced in VIEW {view_name}: {}. {e}",
+                                old_column_name, view.sql,
+                            ))
+                        }
                     })?;
                 }
                 Ok(())

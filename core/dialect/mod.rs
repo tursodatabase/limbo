@@ -375,6 +375,15 @@ pub trait Dialect: Send + Sync + 'static {
         false
     }
 
+    /// Whether RENAME TO, RENAME COLUMN and DROP COLUMN re-check every view
+    /// of the altered database and of temp and fail with "error in view V:
+    /// ..." when one does not resolve, as SQLite does. PostgreSQL keeps
+    /// views valid through dependencies instead, and reports a view that
+    /// DROP COLUMN breaks as a dependent object.
+    fn alter_table_checks_every_view(&self) -> bool {
+        true
+    }
+
     /// The name that a message gives the relation `name` of `namespace`.
     fn relation_name_in_messages(
         &self,

@@ -374,6 +374,10 @@ impl Dialect for PostgresDialect {
         true
     }
 
+    fn alter_table_checks_every_view(&self) -> bool {
+        false
+    }
+
     fn relation_name_in_messages(
         &self,
         connection: &Connection,
