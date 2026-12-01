@@ -1106,13 +1106,21 @@ setup hash_build_prefix_with_expression_index {
     INSERT INTO b VALUES(1,10),(2,20),(3,30);
     INSERT INTO c VALUES(10),(20),(30);
     CREATE INDEX ia ON a(lower(x), k);
+    -- These estimates make Turso choose a hash join while the test data stays small.
+    ANALYZE;
+    DELETE FROM sqlite_stat1;
+    INSERT INTO sqlite_stat1(tbl, idx, stat) VALUES
+        ('a', NULL, '3'),
+        ('b', NULL, '100000'),
+        ('c', NULL, '100000');
+    ANALYZE sqlite_schema;
 }
 
 @setup hash_build_prefix_with_expression_index
 @skip-if sqlite "SQLite does not have a hash join plan"
 test hash-build-prefix-with-expression-index-is-materialized {
     EXPLAIN QUERY PLAN
-    SELECT lower(a.x), count(*) FROM a JOIN b ON b.k=a.k AND b.k>0 JOIN c ON c.j=b.j
+    SELECT lower(a.x), count(*) FROM a INDEXED BY ia JOIN b ON b.k=a.k AND b.k>0 JOIN c ON c.j=b.j
     WHERE a.k IN (1,2,3) GROUP BY 1;
 }
 expect {
@@ -1126,13 +1134,13 @@ expect {
 @setup hash_build_prefix_with_expression_index
 @var join_type { JOIN | LEFT JOIN }
 matrix hash-build-prefix-group-by-expression-index-value {
-    SELECT lower(a.x), count(*) FROM a JOIN b ON b.k=a.k AND b.k>0 $join_type c ON c.j=b.j
+    SELECT lower(a.x), count(*) FROM a INDEXED BY ia JOIN b ON b.k=a.k AND b.k>0 $join_type c ON c.j=b.j
     WHERE a.k IN (1,2,3) GROUP BY 1;
 }
 
 @setup hash_build_prefix_with_expression_index
 test hash-build-prefix-order-by-expression-index-value {
-    SELECT quote(lower(a.x)) FROM a JOIN b ON b.k=a.k AND b.k>0 JOIN c ON c.j=b.j
+    SELECT quote(lower(a.x)) FROM a INDEXED BY ia JOIN b ON b.k=a.k AND b.k>0 JOIN c ON c.j=b.j
     WHERE a.k IN (1,2,3) ORDER BY lower(a.x) DESC;
 }
 expect {
@@ -1145,7 +1153,7 @@ expect {
 # must not return that entry.
 @setup hash_build_prefix_with_expression_index
 test hash-build-prefix-range-on-expression-index {
-    SELECT lower(a.x), count(*) FROM a JOIN b ON b.k=a.k AND b.k>0 JOIN c ON c.j=b.j
+    SELECT lower(a.x), count(*) FROM a INDEXED BY ia JOIN b ON b.k=a.k AND b.k>0 JOIN c ON c.j=b.j
     WHERE a.k IN (1,2,3) AND lower(a.x) BETWEEN 'a' AND 'b' GROUP BY 1;
 }
 expect {
