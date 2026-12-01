@@ -28,6 +28,7 @@ use crate::vdbe::array::{
     exec_array_contains_all, exec_array_overlap, exec_array_position, exec_array_prepend,
     exec_array_remove, exec_array_slice, exec_array_to_string, exec_string_to_array,
 };
+use crate::vdbe::value::{sqlite_bytes_prefix, SqliteUtf8Chars};
 use crate::vdbe::{registers_to_ref_values, Register};
 use crate::{LimboError, Value, ValueRef};
 use bigdecimal::Zero;
@@ -507,9 +508,12 @@ pub fn call_builtin_scalar(
             if matches!(pattern_value, Value::Null) || matches!(match_value, Value::Null) {
                 return Ok(Value::Null);
             }
-            let pattern_cow = text_or_cast_to_text(pattern_value)?;
-            let match_cow = text_or_cast_to_text(match_value)?;
-            let matches = Value::exec_glob(&pattern_cow, &match_cow)?;
+            let matches = match (pattern_value, match_value) {
+                (Value::Text(pattern), Value::Text(text)) => {
+                    Value::exec_glob(pattern.as_str(), text.as_str())?
+                }
+                _ => exec_glob_converted(pattern_value, match_value)?,
+            };
             Ok(Value::from_i64(matches as i64))
         }
         ScalarFunc::Instr => Ok(match args[0].get_value().exec_instr(args[1].get_value()) {
@@ -529,8 +533,9 @@ pub fn call_builtin_scalar(
                 if matches!(escape_value, Value::Null) {
                     return Ok(Value::Null);
                 }
-                let escape_cow = text_or_cast_to_text(escape_value)?;
-                let mut chars = escape_cow.chars();
+                // Like SQLite, count the characters before the first NUL only.
+                let escape_bytes = like_operand_bytes(escape_value)?;
+                let mut chars = SqliteUtf8Chars::new(sqlite_bytes_prefix(&escape_bytes));
                 let c = chars.next();
                 if c.is_none() || chars.next().is_some() {
                     return Err(LimboError::SqlError(
@@ -541,7 +546,7 @@ pub fn call_builtin_scalar(
             }
             let matches = match (pattern_value, match_value) {
                 (Value::Text(pattern), Value::Text(text)) => {
-                    Value::exec_like(pattern.as_str(), text.as_str(), escape_char)?
+                    Value::exec_like(pattern.as_str(), text.as_str(), text_escape(escape_char))?
                 }
                 _ => exec_like_converted(pattern_value, match_value, escape_char)?,
             };
@@ -1379,26 +1384,53 @@ pub(crate) fn exec_numeric_decode(value: &Value) -> crate::Result<Value> {
     })
 }
 
-fn text_or_cast_to_text(value: &Value) -> crate::Result<Cow<'_, str>> {
-    match value {
-        Value::Text(s) => Ok(Cow::Borrowed(s.as_str())),
-        v => match v.exec_cast("TEXT")? {
-            Value::Text(s) => Ok(Cow::Owned(s.to_string())),
-            _ => unreachable!("Cast to TEXT should yield Text"),
-        },
-    }
-}
-
 /// LIKE with an operand that is not TEXT: both are converted to TEXT first.
 #[inline(never)]
 fn exec_like_converted(
     pattern_value: &Value,
     match_value: &Value,
-    escape_char: Option<char>,
+    escape_char: Option<u32>,
 ) -> crate::Result<bool> {
-    let pattern_cow = text_or_cast_to_text(pattern_value)?;
-    let match_cow = text_or_cast_to_text(match_value)?;
-    Value::exec_like(&pattern_cow, &match_cow, escape_char)
+    let pattern = like_operand_bytes(pattern_value)?;
+    let text = like_operand_bytes(match_value)?;
+    match (std::str::from_utf8(&pattern), std::str::from_utf8(&text)) {
+        (Ok(pattern), Ok(text)) => Value::exec_like(pattern, text, text_escape(escape_char)),
+        _ => Value::exec_like_bytes(&pattern, &text, escape_char),
+    }
+}
+
+/// GLOB with an operand that is not TEXT: both are converted to TEXT first.
+#[inline(never)]
+fn exec_glob_converted(pattern_value: &Value, match_value: &Value) -> crate::Result<bool> {
+    let pattern = like_operand_bytes(pattern_value)?;
+    let text = like_operand_bytes(match_value)?;
+    match (std::str::from_utf8(&pattern), std::str::from_utf8(&text)) {
+        (Ok(pattern), Ok(text)) => Value::exec_glob(pattern, text),
+        _ => Value::exec_glob_bytes(&pattern, &text),
+    }
+}
+
+/// The bytes that LIKE and GLOB match for an operand. A BLOB keeps its bytes,
+/// which can be invalid UTF-8, because SQLite reads them with its own
+/// character rules (see `Value::exec_like_bytes`). CAST would make one U+FFFD
+/// for each byte of an invalid sequence and so change how many characters
+/// `_` and `?` see.
+fn like_operand_bytes(value: &Value) -> crate::Result<Cow<'_, [u8]>> {
+    match value {
+        Value::Text(s) => Ok(Cow::Borrowed(s.as_str().as_bytes())),
+        Value::Blob(b) => Ok(Cow::Borrowed(b.as_slice())),
+        v => match v.exec_cast("TEXT")? {
+            Value::Text(s) => Ok(Cow::Owned(s.as_str().as_bytes().to_vec())),
+            _ => unreachable!("Cast to TEXT should yield Text"),
+        },
+    }
+}
+
+/// The ESCAPE character for a pattern that is valid UTF-8. A value that is not
+/// a `char` (above U+10FFFF) cannot occur in such a pattern, so it has no
+/// effect there.
+fn text_escape(escape: Option<u32>) -> Option<char> {
+    escape.and_then(char::from_u32)
 }
 
 fn check_arg_count(args: &[Register], expected: usize) -> crate::Result<()> {
