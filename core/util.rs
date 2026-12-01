@@ -2169,26 +2169,33 @@ fn reject_cross_db_qualified_name(
 /// Returns true if the expression tree references a column whose normalized
 /// name equals `col_name_normalized`.
 pub fn check_expr_references_column(expr: &ast::Expr, col_name_normalized: &str) -> bool {
-    let mut found = false;
+    column_reference_spelling(expr, col_name_normalized).is_some()
+}
+
+/// The first reference in `expr` to the column `col_name_normalized`, spelled as
+/// `expr` writes it, with the table in front when `expr` writes one (`q.a`,
+/// also for `main.q.a`), as SQLite's "no such column" message gives it, or
+/// `None` when `expr` does not name the column.
+pub fn column_reference_spelling(expr: &ast::Expr, col_name_normalized: &str) -> Option<String> {
+    let mut found = None;
     // The closure is infallible, so walk_expr cannot fail.
     let _ = walk_expr(expr, &mut |e| {
-        if found {
+        if found.is_some() {
             return Ok(WalkControl::SkipChildren);
         }
-        match e {
-            ast::Expr::Id(name) | ast::Expr::Name(name) => {
-                if name.as_str().eq_ignore_ascii_case(col_name_normalized) {
-                    found = true;
-                    return Ok(WalkControl::SkipChildren);
-                }
-            }
-            ast::Expr::Qualified(_, col) | ast::Expr::DoublyQualified(_, _, col) => {
-                if col.as_str().eq_ignore_ascii_case(col_name_normalized) {
-                    found = true;
-                    return Ok(WalkControl::SkipChildren);
-                }
-            }
-            _ => {}
+        let (table, name) = match e {
+            ast::Expr::Id(name) | ast::Expr::Name(name) => (None, name),
+            ast::Expr::Qualified(table, col) => (Some(table), col),
+            // SQLite's message leaves out the schema.
+            ast::Expr::DoublyQualified(_, table, col) => (Some(table), col),
+            _ => return Ok(WalkControl::Continue),
+        };
+        if name.as_str().eq_ignore_ascii_case(col_name_normalized) {
+            found = Some(match table {
+                Some(table) => format!("{}.{}", table.as_str(), name.as_str()),
+                None => name.as_str().to_string(),
+            });
+            return Ok(WalkControl::SkipChildren);
         }
         Ok(WalkControl::Continue)
     });

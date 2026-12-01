@@ -13,7 +13,7 @@ use turso_core::schema::RelationKind;
 use turso_core::{
     dialect::{
         call_builtin_scalar, identity_table_sql_marker, split_identity_table_sql_marker,
-        ScalarFuncContext, SortTermMatching, POSTGRES_TABLE_SQL_PREFIX,
+        DropColumnRefusal, ScalarFuncContext, SortTermMatching, POSTGRES_TABLE_SQL_PREFIX,
     },
     namespace::mangle_name,
     native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule},
@@ -528,6 +528,74 @@ impl Dialect for PostgresDialect {
                 None,
             ),
         })
+    }
+
+    /// PostgreSQL refuses a column that generated columns use, before anything else, as
+    /// pg_depend records that they need it, and names them in DETAIL. It drops each other
+    /// column that SQLite refuses, with the constraints and indexes on it; the engine cannot,
+    /// so the first such refusal is reported as not supported.
+    fn drop_column_refused(
+        &self,
+        column: &str,
+        refusals: &[(&str, DropColumnRefusal<'_>)],
+    ) -> LimboError {
+        for (_, refusal) in refusals {
+            if let DropColumnRefusal::InGeneratedColumn {
+                dropped,
+                dependents,
+                ..
+            }
+            | DropColumnRefusal::LastNonGeneratedColumn {
+                dropped,
+                dependents,
+                ..
+            } = refusal
+            {
+                if !dependents.is_empty() {
+                    return LimboError::dependent_objects(dropped.to_string(), dependents.to_vec());
+                }
+            }
+        }
+        let Some(&(_, refusal)) = refusals.first() else {
+            return LimboError::InternalError("DROP COLUMN refused for no reason".to_string());
+        };
+        let what = match refusal {
+            // Not reached: the engine gives this refusal only with the generated columns,
+            // which the loop above reports.
+            DropColumnRefusal::InGeneratedColumn { .. } => {
+                "dropping a column that a generated column uses"
+            }
+            // FIXME(pg-empty-tables): PostgreSQL keeps a table whose columns are all generated.
+            // The engine needs a column that is not generated. An engine that can store such a
+            // table replaces this arm.
+            DropColumnRefusal::LastNonGeneratedColumn { .. } => {
+                "dropping the last column that is not generated"
+            }
+            // FIXME(pg-depend): PostgreSQL drops the indexes and the table's own constraints
+            // (PRIMARY KEY, UNIQUE, CHECK, FOREIGN KEY) that use a column with the column, as
+            // pg_depend records. The engine refuses to drop a column that one of them uses. An
+            // engine that drops them with the column replaces these arms.
+            DropColumnRefusal::PrimaryKey => "dropping a PRIMARY KEY column",
+            DropColumnRefusal::Unique | DropColumnRefusal::InTableUnique { .. } => {
+                "dropping a column with a UNIQUE constraint"
+            }
+            DropColumnRefusal::InIndex { .. } => "dropping a column that an index uses",
+            DropColumnRefusal::InTableCheck { .. } => {
+                "dropping a column that a CHECK constraint uses"
+            }
+            DropColumnRefusal::InForeignKey { .. } => {
+                "dropping a column of a FOREIGN KEY constraint"
+            }
+            // FIXME(pg-empty-tables): PostgreSQL drops a table's only column and keeps the table
+            // with no columns. The engine refuses to drop the last column. An engine that can
+            // drop a table's last column replaces this arm.
+            DropColumnRefusal::OnlyColumn => "dropping the only column of a table",
+        };
+        crate::error::sqlstate_error(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            format!("{what} is not supported (column \"{column}\")"),
+            None,
+        )
     }
 
     fn mod_of_integers_is_integer(&self) -> bool {

@@ -689,6 +689,50 @@ pub trait Dialect: Send + Sync + 'static {
         Ok(())
     }
 
+    /// The error for an `ALTER TABLE ... DROP COLUMN` that the engine refuses.
+    /// `column` is the column as the table stores it. `refusals` holds every
+    /// reason to refuse, at least one, in the order SQLite finds them, each
+    /// with the column as SQLite's message for that reason spells it. The
+    /// default gives SQLite's message for the first. PostgreSQL drops such a
+    /// column, with the constraints and indexes on it, which the engine
+    /// cannot do, so a dialect can choose which reason to report and how.
+    fn drop_column_refused(
+        &self,
+        _column: &str,
+        refusals: &[(&str, DropColumnRefusal<'_>)],
+    ) -> LimboError {
+        let Some(&(column, refusal)) = refusals.first() else {
+            return LimboError::InternalError("DROP COLUMN refused for no reason".to_string());
+        };
+        LimboError::ParseError(match refusal {
+            DropColumnRefusal::PrimaryKey => {
+                format!("cannot drop PRIMARY KEY column: \"{column}\"")
+            }
+            DropColumnRefusal::Unique => format!("cannot drop UNIQUE column: \"{column}\""),
+            DropColumnRefusal::OnlyColumn => {
+                format!("cannot drop column \"{column}\": no other columns exist")
+            }
+            DropColumnRefusal::InTableUnique { table } => {
+                format!("error in table {table} after drop column: no such column: {column}")
+            }
+            DropColumnRefusal::InIndex { index } => {
+                format!("error in index {index} after drop column: no such column: {column}")
+            }
+            DropColumnRefusal::InTableCheck { table } => {
+                format!("error in table {table} after drop column: no such column: {column}")
+            }
+            DropColumnRefusal::InForeignKey { table } => format!(
+                "error in table {table} after drop column: unknown column \"{column}\" in foreign key definition"
+            ),
+            DropColumnRefusal::LastNonGeneratedColumn { table, .. } => format!(
+                "error in table {table} after drop column: must have at least one non-generated column"
+            ),
+            DropColumnRefusal::InGeneratedColumn { table, .. } => {
+                format!("error in table {table} after drop column: no such column: {column}")
+            }
+        })
+    }
+
     /// Appends a blob element of an array to the array's text, as in
     /// `{"X'6162'"}`.
     ///
@@ -799,6 +843,45 @@ pub fn undefined_operator_message(op: &str, operand_types: &[String]) -> String 
         [left, right] => format!("operator does not exist: {left} {op} {right}"),
         _ => unreachable!("an operator has one or two operands"),
     }
+}
+
+/// Why `ALTER TABLE ... DROP COLUMN` refuses a column, in the order SQLite
+/// finds them: `sqlite3AlterDropColumn` checks the first three, then SQLite
+/// rewrites the table's statement without the column, then its indexes.
+/// Each carries the names its SQLite message needs besides the column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropColumnRefusal<'a> {
+    /// The column is a PRIMARY KEY column or part of one.
+    PrimaryKey,
+    /// The column has a UNIQUE constraint of its own.
+    Unique,
+    /// The column is the table's only column.
+    OnlyColumn,
+    /// The column is named in a table-level UNIQUE constraint.
+    InTableUnique { table: &'a str },
+    /// The column is used in a CHECK constraint of the table or of another
+    /// column.
+    InTableCheck { table: &'a str },
+    /// The column is a child column of a FOREIGN KEY constraint.
+    InForeignKey { table: &'a str },
+    /// No column that is not generated would be left. `dropped` is the column as
+    /// dependency messages name it ("column a of table t"), and `dependents` says, one line
+    /// each, which generated columns use it; it is empty when none does.
+    LastNonGeneratedColumn {
+        table: &'a str,
+        dropped: &'a str,
+        dependents: &'a [String],
+    },
+    /// Generated columns use the column; `dropped` and `dependents` as for
+    /// `LastNonGeneratedColumn`.
+    InGeneratedColumn {
+        table: &'a str,
+        dropped: &'a str,
+        dependents: &'a [String],
+    },
+    /// An index uses the column: as one of its columns, in an expression or in its
+    /// WHERE clause. SQLite finds it after the table's own statement.
+    InIndex { index: &'a str },
 }
 
 /// What a dialect decided for an operator.

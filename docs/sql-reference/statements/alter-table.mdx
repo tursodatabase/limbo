@@ -201,14 +201,19 @@ A column cannot be dropped if any of the following conditions are true:
 | Condition | Error |
 |-----------|-------|
 | The column is a PRIMARY KEY or part of one | Cannot drop PRIMARY KEY column |
-| The column has a UNIQUE constraint | Cannot drop UNIQUE column |
-| The column is referenced by an index | Cannot drop indexed column |
-| The column is referenced in an expression index | Cannot drop column used in expression index |
-| The column is named in a partial index WHERE clause | Cannot drop column used in partial index |
-| The column is referenced in a CHECK constraint belonging to another column or the table | Cannot drop column used in CHECK constraint |
-| The column is referenced by a foreign key in another table | Cannot drop column used in foreign key |
+| The column has a UNIQUE constraint of its own | Cannot drop UNIQUE column |
 | The table has only one column | Cannot drop the last remaining column |
+| The column is named in a table-level UNIQUE constraint | Error in table after drop column: no such column |
+| The column is in a FOREIGN KEY of the table | Error in table after drop column: unknown column in foreign key definition |
+| Only generated columns would be left | Error in table after drop column: must have at least one non-generated column |
+| The column is referenced in a CHECK constraint belonging to another column or the table | Error in table after drop column: no such column |
+| A generated column uses the column | Error in table after drop column: no such column |
+| An index uses the column, in its columns, an expression or its WHERE clause | Error in index after drop column: no such column |
 | The column appears in a trigger or view | Cannot drop column referenced by trigger or view |
+
+The checks run in this order, which is SQLite's, except that SQLite reports a table-level UNIQUE and a FOREIGN KEY in the order the table's definition writes them. A table-level UNIQUE, a CHECK constraint, an index expression or a WHERE clause gives the column as it writes it, with the table name in front when it writes one (`t.a`); the other errors give it as the table does. Of the CHECK constraints, those of the columns come before the table's, and within an index, its columns come in order and then its WHERE clause.
+
+With the PostgreSQL dialect, a column that a generated column uses is refused with SQLSTATE 2BP01, naming the generated columns, whatever else uses it, as in PostgreSQL. The other reasons are refused with 0A000, because PostgreSQL drops the column with the constraints and indexes that use it.
 
 ### Examples
 

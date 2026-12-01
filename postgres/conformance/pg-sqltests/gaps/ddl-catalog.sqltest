@@ -1195,3 +1195,154 @@ expect {
 }
 @sqlstate 42P01
 expect @tursopg error {}
+
+# PostgreSQL drops a table's only column and keeps the table with no columns,
+# and drops a PRIMARY KEY or UNIQUE column with its constraint and index. The
+# engine refuses each of them, so tursopg says it is not supported.
+
+# E-115: DROP COLUMN of a table's only column
+@compat-gap "syntax:alter-table"
+test drop-column-the-only-column {
+    CREATE TABLE t_only_column (a int);
+    ALTER TABLE t_only_column DROP a;
+}
+expect {
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# E-116: DROP COLUMN of a table's only column, a PRIMARY KEY
+@compat-gap "syntax:alter-table"
+test drop-column-the-only-primary-key-column {
+    CREATE TABLE t_only_pk (a int PRIMARY KEY);
+    ALTER TABLE t_only_pk DROP a;
+}
+expect {
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# E-117: DROP COLUMN of a PRIMARY KEY column
+@compat-gap "syntax:alter-table"
+test drop-column-a-primary-key-column {
+    CREATE TABLE t_pk_column (a int PRIMARY KEY, b int);
+    ALTER TABLE t_pk_column DROP a;
+}
+expect {
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# E-118: DROP COLUMN of a UNIQUE column
+@compat-gap "syntax:alter-table"
+test drop-column-a-unique-column {
+    CREATE TABLE t_unique_column (a int UNIQUE, b int);
+    ALTER TABLE t_unique_column DROP a;
+}
+expect {
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# E-119: DROP COLUMN of a column in a table UNIQUE
+@compat-gap "syntax:alter-table"
+test drop-column-a-column-in-a-table-unique {
+    CREATE TABLE t_table_unique (a int, b int, UNIQUE (a, b));
+    ALTER TABLE t_table_unique DROP a;
+}
+expect {
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# E-120: DROP COLUMN of a mixed case column in a table UNIQUE
+@compat-gap "syntax:alter-table"
+test drop-column-a-mixed-case-column-in-a-table-unique {
+    CREATE TABLE t_mixed_case ("A" int, b int, UNIQUE ("A", b));
+    ALTER TABLE t_mixed_case DROP "A";
+}
+expect {
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# E-121: DROP COLUMN of an indexed column
+@compat-gap "syntax:alter-table"
+test drop-column-an-indexed-column {
+    CREATE TABLE t_indexed (a int, b int);
+    CREATE INDEX t_indexed_a ON t_indexed (a);
+    ALTER TABLE t_indexed DROP a;
+}
+expect {
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# E-122: DROP COLUMN of a column in an index expression
+@compat-gap "syntax:alter-table"
+test drop-column-a-column-in-an-index-expression {
+    CREATE TABLE t_expr_indexed (a int, b int);
+    CREATE INDEX t_expr_indexed_a ON t_expr_indexed ((a + 1));
+    ALTER TABLE t_expr_indexed DROP a;
+}
+expect {
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# E-123: DROP COLUMN of a column in a partial index's WHERE clause
+@compat-gap "syntax:alter-table"
+test drop-column-a-column-in-a-partial-index-where-clause {
+    CREATE TABLE t_partial (a int, b int);
+    CREATE INDEX t_partial_b ON t_partial (b) WHERE a > 0;
+    ALTER TABLE t_partial DROP a;
+}
+expect {
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# E-124: DROP COLUMN of a column in a table CHECK
+@compat-gap "syntax:alter-table"
+test drop-column-a-column-in-a-table-check {
+    CREATE TABLE t_table_check (a int, b int, CHECK (a < b));
+    ALTER TABLE t_table_check DROP a;
+}
+expect {
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# E-125: DROP COLUMN of a FOREIGN KEY column
+@compat-gap "syntax:alter-table"
+test drop-column-a-foreign-key-column {
+    CREATE TABLE t_fk_parent (id int PRIMARY KEY);
+    CREATE TABLE t_fk_child (parent_id int REFERENCES t_fk_parent (id), b int);
+    ALTER TABLE t_fk_child DROP parent_id;
+}
+expect {
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# E-126: DROP COLUMN of the last column that is not generated
+@compat-gap "syntax:alter-table"
+test drop-column-the-last-column-that-is-not-generated {
+    CREATE TABLE t_only_generated (a int, b int GENERATED ALWAYS AS (1) STORED);
+    ALTER TABLE t_only_generated DROP a;
+}
+expect {
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# E-127: DROP COLUMN of a column that a CHECK of another column uses
+@compat-gap "syntax:alter-table"
+test drop-column-used-by-a-check-of-another-column {
+    CREATE TABLE t_other_check (a int, b int CHECK (a > 0));
+    ALTER TABLE t_other_check DROP a;
+}
+expect {
+}
+@sqlstate 0A000
+expect @tursopg error {}
