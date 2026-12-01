@@ -2060,9 +2060,6 @@ pub struct IdentifierConfig {
     /// Whether to generate column aliases.
     pub generate_column_aliases: bool,
 
-    /// Prefix for generated table aliases.
-    pub table_alias_prefix: String,
-
     /// Prefix for generated column aliases.
     pub column_alias_prefix: String,
 
@@ -2071,9 +2068,6 @@ pub struct IdentifierConfig {
 
     /// Maximum length for generated identifiers.
     pub max_identifier_length: usize,
-
-    /// Range for alias suffix numbers (e.g., t0-t999 with range 1000).
-    pub alias_suffix_range: usize,
 
     /// Range for generated name suffix numbers (e.g., trg_users_0 to trg_users_9999 with range 10000).
     pub name_suffix_range: usize,
@@ -2084,11 +2078,9 @@ impl Default for IdentifierConfig {
         Self {
             generate_table_aliases: true,
             generate_column_aliases: true,
-            table_alias_prefix: "t".to_string(),
             column_alias_prefix: "col".to_string(),
             expr_alias_prefix: "expr".to_string(),
             max_identifier_length: 64,
-            alias_suffix_range: 1000,
             name_suffix_range: 10000,
         }
     }

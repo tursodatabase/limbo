@@ -263,11 +263,9 @@ fn generate_select_impl<C: Capabilities>(
         && ident_config.generate_table_aliases
         && ctx.gen_bool_with_prob(select_config.table_alias_probability)
     {
-        Some(format!(
-            "{}{}",
-            ident_config.table_alias_prefix,
-            ctx.gen_range(ident_config.alias_suffix_range)
-        ))
+        // Join aliases come from the same counter, so a joined table never
+        // gets the alias of the FROM table.
+        Some(ctx.next_table_alias())
     } else {
         None
     };
@@ -2223,6 +2221,43 @@ mod tests {
             seen[3] |= sql.contains(", users") || sql.contains(", orders");
         }
         assert!(seen.into_iter().all(|seen| seen), "{seen:?}");
+    }
+
+    #[test]
+    fn from_table_alias_differs_from_join_aliases() {
+        let schema = SchemaBuilder::new()
+            .table(Table::new(
+                "users",
+                vec![
+                    ColumnDef::new("id", DataType::Integer).primary_key(),
+                    ColumnDef::new("name", DataType::Text),
+                ],
+            ))
+            .build();
+        let mut policy = Policy::default();
+        policy.select_config.join_config.join_probability = 1.0;
+        policy.select_config.table_alias_probability = 1.0;
+        let generator: SqlGen<Full> = SqlGen::new(schema, policy);
+        let mut checked = 0;
+        for seed in 0..3000 {
+            let mut ctx = Context::new_with_seed(seed);
+            // A long-running fuzzer context has already handed out many
+            // aliases, so start the counter at different values.
+            for _ in 0..seed % 1000 {
+                ctx.next_table_alias();
+            }
+            let Ok(crate::ast::Stmt::Select(stmt)) = generate_select(&generator, &mut ctx) else {
+                continue;
+            };
+            let Some(from_alias) = stmt.from.as_ref().and_then(|from| from.alias.as_ref()) else {
+                continue;
+            };
+            for join in &stmt.joins {
+                assert_ne!(join.alias.as_ref(), Some(from_alias), "{stmt}");
+            }
+            checked += 1;
+        }
+        assert!(checked > 1000, "only {checked} statements had a FROM alias");
     }
 
     #[test]
