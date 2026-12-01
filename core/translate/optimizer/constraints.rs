@@ -12,7 +12,7 @@ use crate::{
             expr_contains_function_that_changes_within_statement, get_expr_affinity,
             truth_test_rhs, unwrap_parens, SelfReference,
         },
-        expression_index::normalize_expr_for_index_matching,
+        expression_index::index_expression_position,
         plan::{
             is_non_null_literal, JoinInfo, JoinOrderMember, JoinOrigin, JoinedTable,
             NonFromClauseSubquery, Plan, QueryDestination, SubqueryState, TableReferences,
@@ -1187,11 +1187,10 @@ pub fn table_constraints_from_where_clause(
         {
             if let Some(position_in_index) = match constraint.table_col_pos {
                 Some(pos) => index.column_table_pos_to_index_pos(pos),
-                None => constraint.expr.as_ref().and_then(|e| {
-                    let normalized =
-                        normalize_expr_for_index_matching(e, table_reference, table_references);
-                    index.expression_to_index_pos(&normalized)
-                }),
+                None => constraint
+                    .expr
+                    .as_ref()
+                    .and_then(|e| index_expression_position(index, e, table_reference, resolver)),
             } {
                 // An index seek compares keys with the index column's
                 // collation, so the index serves the term only when that
