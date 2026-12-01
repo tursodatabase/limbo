@@ -273,3 +273,18 @@ test enum-is-not-compared-with-text {
 @sqlstate 42883
 expect error {
 }
+
+@setup moods_by_feeling
+@compat-gap "syntax:alter-type"
+test alter-type-new-value-is-unusable-in-the-transaction-that-adds-it {
+    BEGIN;
+    ALTER TYPE mood ADD VALUE 'meh';
+    INSERT INTO t VALUES (5, 'meh');
+    COMMIT;
+}
+@sqlstate 55P04
+expect error {
+    unsafe use of new value "meh" of enum type mood
+}
+@sqlstate 0A000
+expect @tursopg error {}
