@@ -14,7 +14,7 @@ use turso_core::{
     dialect::{
         call_builtin_scalar, identity_table_sql_marker, split_identity_table_sql_marker,
         ClauseKind, DropColumnInTableForeignKey, ExistsQuery, ResultAliases, ScalarFuncContext,
-        SortTermMatching, Visibility, POSTGRES_TABLE_SQL_PREFIX,
+        Visibility, POSTGRES_TABLE_SQL_PREFIX,
     },
     namespace::mangle_name,
     native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule},
@@ -588,8 +588,8 @@ impl Dialect for PostgresDialect {
         out.push_str(&crate::text::encode_bytea(blob, true));
     }
 
-    fn sort_term_matching(&self) -> SortTermMatching {
-        SortTermMatching::Sql92
+    fn distinct_order_by_must_be_result_column(&self) -> bool {
+        true
     }
 
     fn constraint_errors_show_values(&self) -> bool {

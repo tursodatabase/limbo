@@ -706,9 +706,13 @@ pub trait Dialect: Send + Sync + 'static {
         false
     }
 
-    /// How an ORDER BY or DISTINCT ON term is matched to the output columns.
-    fn sort_term_matching(&self) -> SortTermMatching {
-        SortTermMatching::Sqlite
+    /// Whether each ORDER BY term of a SELECT DISTINCT must be a result
+    /// column.
+    ///
+    /// PostgreSQL raises SQLSTATE 42P10 (parse_clause.c,
+    /// transformDistinctClause). SQLite sorts by any expression.
+    fn distinct_order_by_must_be_result_column(&self) -> bool {
+        false
     }
 
     /// Whether integer division by zero raises an error.
@@ -1215,24 +1219,15 @@ pub struct Visibility {
 pub enum ResultAliases {
     /// Nowhere.
     None,
-    /// Only as a term that is only a name. A subquery in the clause cannot
-    /// name them.
+    /// Only as a term that is only a name, with a COLLATE counted as a part
+    /// of the term. A subquery in the clause cannot name them. In ORDER BY it
+    /// is an error when result columns with different expressions have the
+    /// name. This is PostgreSQL's findTargetlistEntrySQL92 (parse_clause.c).
     WholeTerm,
-    /// Anywhere in the clause, the subqueries in it included.
+    /// Anywhere in the clause, the subqueries in it included. In ORDER BY,
+    /// SQLite ignores a COLLATE around a name (resolveOrderGroupBy), and the
+    /// first result column with the name is used.
     AnyName,
-}
-
-/// How an ORDER BY or DISTINCT ON term is matched to the output columns.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SortTermMatching {
-    /// A name anywhere in the term can be an output column name, and the first output
-    /// column with that name is used. A term that is only a name is an output column
-    /// name before it is a table column; in other terms a table column comes first.
-    Sqlite,
-    /// Only a term that is a bare name can be an output column name, and it is an error
-    /// when output columns with different expressions share that name. Every ORDER BY
-    /// term of a SELECT DISTINCT must be an output column.
-    Sql92,
 }
 
 /// What ALTER TABLE DROP COLUMN does with a `FOREIGN KEY (...)` table
