@@ -515,3 +515,34 @@ fn count_rows(conn: &Arc<Connection>, table: &str) -> Result<Value> {
         .run_collect_rows()?;
     Ok(rows.remove(0).remove(0))
 }
+
+/// A statement that went stale because of a schema change on the same
+/// connection is prepared again while an INSERT ... RETURNING has returned
+/// its first row. The INSERT must keep its row, whether it is stepped to the
+/// end or reset.
+#[turso_macros::test(mvcc)]
+fn test_stale_statement_keeps_writes_of_a_suspended_insert(tmp_db: TempDatabase) -> Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, x)")?;
+    conn.execute("CREATE TABLE u (y)")?;
+    for (new_table, reset_insert) in [("v1", false), ("v2", true)] {
+        let mut stale = conn.prepare("SELECT y FROM u")?;
+        conn.execute(format!("CREATE TABLE {new_table} (z)"))?;
+        let mut insert = conn.prepare("INSERT INTO t (x) VALUES (1) RETURNING id")?;
+        assert_eq!(step_to_first_row(&mut insert)?.len(), 1);
+
+        assert_eq!(stale.run_collect_rows()?, Vec::<Vec<Value>>::new());
+        if reset_insert {
+            insert.reset()?;
+        } else {
+            insert.run_ignore_rows()?;
+        }
+    }
+
+    assert_eq!(count_rows(&conn, "t")?, Value::from_i64(2));
+    assert_eq!(
+        count_rows(&tmp_db.connect_limbo(), "t")?,
+        Value::from_i64(2)
+    );
+    Ok(())
+}
