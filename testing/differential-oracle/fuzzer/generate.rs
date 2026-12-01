@@ -765,11 +765,6 @@ mod tests {
                 "seed {seed}: {}",
                 statement.sql
             );
-            assert!(
-                !(statement.sql.contains(" INDEXED BY ") && statement.sql.contains(" RETURNING ")),
-                "seed {seed}: {}",
-                statement.sql
-            );
         }
         assert!(updates > 100, "only {updates} updates");
     }

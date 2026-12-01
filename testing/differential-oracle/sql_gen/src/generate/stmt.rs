@@ -560,15 +560,6 @@ pub fn generate_update<C: Capabilities>(
         // that the UPDATE keeps depend on that order, and the two engines'
         // planners may pick different orders. Fix the order. UPDATE ... FROM
         // already scans NOT INDEXED.
-        //
-        // Turso bug: an UPDATE with RETURNING gets NOT INDEXED because SQLite
-        // collects the rowids of such an UPDATE first and changes the rows in
-        // rowid order, while Turso changes them in index order:
-        //   CREATE TABLE t(a INTEGER PRIMARY KEY, b UNIQUE, c);
-        //   CREATE INDEX ic ON t(c);
-        //   INSERT INTO t VALUES (1,1,20),(2,2,10);
-        //   UPDATE OR IGNORE t SET b = 5 WHERE c > 0 RETURNING a;
-        // SQLite sets b = 5 in row 1; Turso sets it in row 2.
         let depends_on_row_order = conflict.is_some_and(ConflictClause::depends_on_row_order)
             || table.has_order_dependent_conflict;
         let mut indexed_by = None;
@@ -581,21 +572,16 @@ pub fn generate_update<C: Capabilities>(
                 // on an order.
                 let single_row = single_row_condition(generator, ctx, &table);
                 where_clause = Some(and_condition(ctx, single_row, where_clause));
-            } else if let Some((index, seek)) = returning
-                .is_none()
-                .then(|| {
-                    choose_index_scan(
-                        generator,
-                        ctx,
-                        &table,
-                        &sets,
-                        update_config.indexed_by_probability,
-                    )
-                })
-                .flatten()
-            {
+            } else if let Some((index, seek)) = choose_index_scan(
+                generator,
+                ctx,
+                &table,
+                &sets,
+                update_config.indexed_by_probability,
+            ) {
                 // Both engines scan the index from the first key that the
-                // seek term allows, in index order.
+                // seek term allows, in index order. With RETURNING both
+                // collect the rowids first and change the rows in rowid order.
                 indexed_by = Some(index);
                 where_clause = Some(and_condition(ctx, seek, where_clause));
             } else {
