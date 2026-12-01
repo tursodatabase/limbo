@@ -1939,19 +1939,10 @@ fn generate_upsert_update<C: Capabilities>(
             .filter(|c| can_copy_column(table, column, table, c))
             .map(|c| c.name.clone())
             .collect();
-        // An `excluded` value is copied only into a column of the same type,
-        // where storing it applies the same affinity again (see
-        // `generate_upsert_update_where`).
-        let same_type: Vec<String> = table
-            .columns
-            .iter()
-            .filter(|c| c.data_type == column.data_type && copyable.contains(&c.name))
-            .map(|c| c.name.clone())
-            .collect();
-        let value = if !same_type.is_empty()
+        let value = if !copyable.is_empty()
             && ctx.gen_bool_with_prob(config.excluded_reference_probability)
         {
-            let source = ctx.choose(&same_type).unwrap().clone();
+            let source = ctx.choose(&copyable).unwrap().clone();
             Expr::column_ref(ctx, Some("excluded".to_string()), source)
         } else if !copyable.is_empty() && ctx.gen_bool_with_prob(0.2) {
             let source = ctx.choose(&copyable).unwrap().clone();
@@ -1971,17 +1962,16 @@ fn generate_upsert_update<C: Capabilities>(
 }
 
 /// Generate the WHERE of an upsert's DO UPDATE: a column of the existing row
-/// compared with a literal, or whether a column of the `excluded` row is NULL.
+/// or of the `excluded` row compared with a literal, or whether a column of
+/// the `excluded` row is NULL.
 ///
-/// The WHERE does not compare the value of an `excluded` column.
-/// Turso bug: SQLite keeps that value as the INSERT gave it and compares it
-/// with the affinity of the column; Turso applies the affinity to the value
-/// and then compares it with no affinity. With `CREATE TABLE t(a INTEGER PRIMARY KEY, d NUMERIC, b)`
-/// holding (0, 1, 'x'), `INSERT INTO t VALUES (0, '5', 'y') ON CONFLICT (a)
-/// DO UPDATE SET b = typeof(excluded.d)` sets b to 'text' in SQLite and to
-/// 'integer' in Turso, and `... DO UPDATE SET d = 99 WHERE excluded.d < '5'`
-/// changes no row in SQLite and sets d = 99 in Turso. NULL is the same in
-/// both.
+/// In a STRICT table the WHERE does not compare the value of an `excluded`
+/// column with a literal.
+/// Turso bug: SQLite compares an `excluded` column of a STRICT table without
+/// the affinity of the column; Turso applies the affinity. With `CREATE TABLE
+/// t(a INTEGER PRIMARY KEY, b INTEGER) STRICT` holding (0, 2), `INSERT INTO t
+/// VALUES (0, 3) ON CONFLICT (a) DO UPDATE SET b = 9 WHERE excluded.b = '3'`
+/// changes no row in SQLite and sets b = 9 in Turso.
 fn generate_upsert_update_where<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
@@ -2000,7 +1990,12 @@ fn generate_upsert_update_where<C: Capabilities>(
     }
     let ops = [BinOp::Eq, BinOp::Ne, BinOp::Lt, BinOp::Gt];
     let op = *ctx.choose(&ops).unwrap();
-    let left = Expr::column_ref(ctx, None, column.name.clone());
+    let row = if !table.strict && ctx.gen_bool() {
+        Some("excluded".to_string())
+    } else {
+        None
+    };
+    let left = Expr::column_ref(ctx, row, column.name.clone());
     let lit = generate_value_literal(generator, ctx, &table.name, &column, 0.7);
     let right = Expr::literal(ctx, lit);
     Expr::binary_op(ctx, left, op, right)
