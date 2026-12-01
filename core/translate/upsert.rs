@@ -2182,16 +2182,18 @@ fn rewrite_expr_to_registers(
     };
 
     // Map a column name to its register within the row image at `base_start`.
+    // A declared column shadows the rowid names, as in SQLite.
     let col_reg_from_row_image = |name: &str| -> Option<Expr> {
-        if ROWID_STRS.iter().any(|s| s.eq_ignore_ascii_case(name)) {
-            return Some(Expr::register(rowid_reg));
+        if let Some((idx, c)) = table.get_column_by_name(name) {
+            if c.is_rowid_alias() {
+                return Some(Expr::register(rowid_reg));
+            }
+            return Some(decoded_column(base_start + layout.to_reg_offset(idx), idx));
         }
-        let (idx, c) = table.get_column_by_name(name)?;
-        if c.is_rowid_alias() {
-            Some(Expr::register(rowid_reg))
-        } else {
-            Some(decoded_column(base_start + layout.to_reg_offset(idx), idx))
-        }
+        ROWID_STRS
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(name))
+            .then(|| Expr::register(rowid_reg))
     };
 
     walk_expr_mut(
@@ -2216,9 +2218,8 @@ fn rewrite_expr_to_registers(
                     if allow_excluded && ns.eq_ignore_ascii_case("excluded") && !is_target_namespace
                     {
                         if let Some(ins) = insertion {
-                            if ROWID_STRS.iter().any(|s| s.eq_ignore_ascii_case(&c)) {
-                                *expr = Expr::register(ins.key_register());
-                            } else if let Some(cm) = ins.get_col_mapping_by_name(&c) {
+                            // A declared column shadows the rowid names, as in SQLite.
+                            if let Some(cm) = ins.get_col_mapping_by_name(&c) {
                                 if cm.column.is_rowid_alias() {
                                     *expr = Expr::register(ins.key_register());
                                     return Ok(WalkControl::Continue);
@@ -2235,6 +2236,8 @@ fn rewrite_expr_to_registers(
                                 } else {
                                     *expr = Expr::register(cm.register);
                                 }
+                            } else if ROWID_STRS.iter().any(|s| s.eq_ignore_ascii_case(&c)) {
+                                *expr = Expr::register(ins.key_register());
                             } else {
                                 bail_parse_error!("no such column in EXCLUDED: {}", c);
                             }
