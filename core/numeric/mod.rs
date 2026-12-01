@@ -603,54 +603,13 @@ pub fn str_to_f64(input: impl AsRef<str>) -> Option<StrToF64> {
         _ => 1.0,
     };
 
-    let mut had_digits = false;
-    let mut is_fractional = false;
-
-    let mut significant: u64 = 0;
-
-    // Copy as many significant digits as we can
-    while let Some(digit) = digit_at(pos) {
-        had_digits = true;
-
-        match significant
-            .checked_mul(10)
-            .and_then(|v| v.checked_add(u64::from(digit)))
-        {
-            Some(new) => significant = new,
-            None => break,
-        }
-
-        pos += 1;
-    }
-
-    let mut exponent = 0;
-
-    // Increment the exponent for every non significant digit we skipped
-    while digit_at(pos).is_some() {
-        exponent += 1;
-        pos += 1;
-    }
-
-    if input.get(pos) == Some(&b'.') {
-        pos += 1;
-
-        if had_digits {
-            is_fractional = true;
-        }
-
-        if digit_at(pos).is_some() {
-            is_fractional = true;
-        }
-
-        while let Some(digit) = digit_at(pos) {
-            if significant < (u64::MAX - 9) / 10 {
-                significant = significant * 10 + u64::from(digit);
-                exponent -= 1;
-            }
-
-            pos += 1;
-        }
-    };
+    let scanned = scan_significand(input, pos);
+    pos = scanned.end;
+    let had_digits = scanned.has_integer_digits;
+    let mut is_fractional =
+        scanned.has_decimal_point && (had_digits || scanned.has_fraction_digits);
+    let significant = scanned.significand;
+    let mut exponent = scanned.exponent;
 
     let mut valid_exponent = true;
 
@@ -670,19 +629,8 @@ pub fn str_to_f64(input: impl AsRef<str>) -> Option<StrToF64> {
 
         if digit_at(pos).is_some() {
             is_fractional = true;
-            let mut e = 0;
-
-            while let Some(digit) = digit_at(pos) {
-                // The same cap as in sqlite3AtoF. A lower cap changes the result
-                // when many leading zeros offset a large exponent.
-                e = if e < 10000 {
-                    e * 10 + i32::from(digit)
-                } else {
-                    10000
-                };
-                pos += 1;
-            }
-
+            let (e, end) = scan_exponent_digits(input, pos);
+            pos = end;
             exponent += sign * e;
         } else {
             valid_exponent = false;
@@ -713,6 +661,91 @@ pub fn str_to_f64(input: impl AsRef<str>) -> Option<StrToF64> {
     } else {
         StrToF64::Decimal(result)
     })
+}
+
+/// sqlite3AtoF stops adding digits to the significand once it reaches this
+/// value, so that one more digit cannot overflow a u64.
+const SIGNIFICAND_DIGIT_LIMIT: u64 = (u64::MAX - 9) / 10;
+
+/// The digits and the decimal point at the start of a number, read as
+/// sqlite3AtoF reads them.
+pub(crate) struct ScannedSignificand {
+    /// The leading digits, as many as sqlite3AtoF keeps.
+    pub significand: u64,
+    /// The power of ten to multiply `significand` by: plus one for each dropped
+    /// digit before the decimal point and minus one for each kept digit after it.
+    pub exponent: i32,
+    /// True when there is a digit before the decimal point.
+    pub has_integer_digits: bool,
+    /// True when there is a decimal point after the integer digits.
+    pub has_decimal_point: bool,
+    /// True when there is a digit after the decimal point.
+    pub has_fraction_digits: bool,
+    /// The position after the last digit or the decimal point.
+    pub end: usize,
+}
+
+/// Reads the digits, an optional decimal point and more digits from
+/// `bytes[pos..]`. CAST and affinity both use this function, so that a text
+/// converts to the same REAL by both, as in SQLite.
+pub(crate) fn scan_significand(bytes: &[u8], mut pos: usize) -> ScannedSignificand {
+    let mut significand: u64 = 0;
+    let mut exponent: i32 = 0;
+    let mut has_integer_digits = false;
+    let mut has_decimal_point = false;
+    let mut has_fraction_digits = false;
+
+    // Before the decimal point, sqlite3AtoF keeps digits while the significand
+    // is below the limit and increments the exponent for each other digit.
+    while let Some(&byte @ b'0'..=b'9') = bytes.get(pos) {
+        has_integer_digits = true;
+        if significand < SIGNIFICAND_DIGIT_LIMIT {
+            significand = significand * 10 + u64::from(byte - b'0');
+        } else {
+            exponent = exponent.saturating_add(1);
+        }
+        pos += 1;
+    }
+
+    if bytes.get(pos) == Some(&b'.') {
+        has_decimal_point = true;
+        pos += 1;
+        // After the decimal point, sqlite3AtoF drops the digits that do not fit.
+        while let Some(&byte @ b'0'..=b'9') = bytes.get(pos) {
+            has_fraction_digits = true;
+            if significand < SIGNIFICAND_DIGIT_LIMIT {
+                significand = significand * 10 + u64::from(byte - b'0');
+                exponent = exponent.saturating_sub(1);
+            }
+            pos += 1;
+        }
+    }
+
+    ScannedSignificand {
+        significand,
+        exponent,
+        has_integer_digits,
+        has_decimal_point,
+        has_fraction_digits,
+        end: pos,
+    }
+}
+
+/// Reads the digits of an exponent from `bytes[pos..]` and returns their value
+/// and the position after them. The value is capped at 10000 as in
+/// sqlite3AtoF. A lower cap changes the result when many leading zeros offset
+/// a large exponent.
+pub(crate) fn scan_exponent_digits(bytes: &[u8], mut pos: usize) -> (i32, usize) {
+    let mut e: i32 = 0;
+    while let Some(&byte @ b'0'..=b'9') = bytes.get(pos) {
+        e = if e < 10000 {
+            e * 10 + i32::from(byte - b'0')
+        } else {
+            10000
+        };
+        pos += 1;
+    }
+    (e, pos)
 }
 
 /// Returns the double nearest, as SQLite's sqlite3AtoF computes it, to
