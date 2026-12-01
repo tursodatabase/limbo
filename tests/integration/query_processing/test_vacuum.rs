@@ -872,6 +872,45 @@ fn test_vacuum_into_refuses_destination_with_existing_mvcc_log() -> anyhow::Resu
     Ok(())
 }
 
+/// Each handle keeps the auto-vacuum mode that the file had when the handle was opened. A copy
+/// of an auto-vacuum source into an empty file that another handle has open, for example as an
+/// attached database, would leave that handle without auto-vacuum: its writes would put data on
+/// pointer-map pages. VACUUM INTO refuses such a destination.
+#[test]
+fn test_vacuum_into_auto_vacuum_source_refuses_open_destination() -> anyhow::Result<()> {
+    let tmp_db = TempDatabase::builder()
+        .with_opts(DatabaseOpts::new().with_attach(true).with_autovacuum(true))
+        .build();
+    let conn = tmp_db.connect_limbo();
+    conn.execute("PRAGMA auto_vacuum = FULL")?;
+    conn.execute("CREATE TABLE t(x)")?;
+    conn.execute("INSERT INTO t VALUES (1)")?;
+
+    let dir = TempDir::new()?;
+    let dest_path = dir.path().join("open.db");
+    let dest = escape_sqlite_string_literal(dest_path.to_str().unwrap());
+    conn.execute(format!("ATTACH DATABASE '{dest}' AS open_target"))?;
+    let err = conn
+        .execute(format!("VACUUM INTO '{dest}'"))
+        .expect_err("an open handle would keep auto-vacuum NONE");
+    assert!(
+        matches!(
+            err,
+            LimboError::InvalidArgument(ref message)
+                if message.starts_with("VACUUM INTO cannot write an auto-vacuum copy")
+        ),
+        "{err}"
+    );
+    assert_eq!(std::fs::metadata(&dest_path)?.len(), 0);
+
+    conn.execute("DETACH DATABASE open_target")?;
+    conn.execute(format!("VACUUM INTO '{dest}'"))?;
+    conn.execute(format!("ATTACH DATABASE '{dest}' AS copy"))?;
+    assert_eq!(scalar_i64(&conn, "PRAGMA copy.auto_vacuum"), 1);
+    assert_eq!(scalar_i64(&conn, "SELECT x FROM copy.t"), 1);
+    Ok(())
+}
+
 /// Active-statement accounting matrix for VACUUM INTO:
 ///
 /// - active other statement, no reprepare -> reject

@@ -20304,6 +20304,19 @@ fn op_vacuum_into_inner(
                             .into());
                         }
                     }
+                    // Each handle keeps the auto-vacuum mode that the file had when the handle
+                    // was opened, so another handle that has the empty destination open would
+                    // write without auto-vacuum and put data on pointer-map pages.
+                    if source_auto_vacuum_mode != crate::storage::pager::AutoVacuumMode::None
+                        && crate::database::is_file_open_in_process(&dest_path)
+                    {
+                        return Err(LimboError::InvalidArgument(
+                            "VACUUM INTO cannot write an auto-vacuum copy into a database that is \
+                             open in this process; close or detach it first"
+                                .to_string(),
+                        )
+                        .into());
+                    }
                 }
                 let page_codec = source_pager.page_codec_external();
                 let output_db = match &page_codec {

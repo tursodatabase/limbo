@@ -751,6 +751,16 @@ pub(crate) enum RegistryEntry {
     Ready(Weak<Database>),
 }
 
+/// The registry entry of a database file, from [`Database::find_in_registry`].
+enum RegistryLookup {
+    /// No live database for the file.
+    Absent,
+    /// Another caller is opening the file.
+    Opening,
+    /// The live database of the file.
+    Open(Arc<Database>),
+}
+
 /// The database manager ensures that there is a single, shared
 /// `Database` object per a database file. We need because it is not safe
 /// to have multiple independent WAL files open because coordination
@@ -787,6 +797,12 @@ pub(crate) static DATABASE_MANAGER: LazyLock<
 #[cfg(feature = "simulator")]
 pub fn clear_database_registry() {
     DATABASE_MANAGER.lock().clear();
+}
+
+/// Returns true when a database for the file at `path` is open in this process, or another
+/// caller is opening it.
+pub(crate) fn is_file_open_in_process(path: &str) -> bool {
+    !matches!(Database::find_in_registry(path), RegistryLookup::Absent)
 }
 
 #[cfg(test)]
@@ -1270,23 +1286,9 @@ impl Database {
         page_codec: Option<&dyn PageCodec>,
         requested_page_size: Option<PageSize>,
     ) -> Result<Option<Arc<Database>>> {
-        if is_memory_like(path) {
+        let RegistryLookup::Open(db) = Self::find_in_registry(path) else {
             return Ok(None);
-        }
-        let file_id = match io::get_file_id(path) {
-            Ok(id) => id,
-            Err(_) => return Ok(None), // file doesn't exist yet
         };
-        let key = DatabaseKey::File(file_id);
-        let registry = DATABASE_MANAGER.lock();
-        let db = match registry.get(&key) {
-            Some(RegistryEntry::Ready(weak)) => match weak.upgrade() {
-                Some(db) => db,
-                None => return Ok(None),
-            },
-            _ => return Ok(None),
-        };
-        drop(registry);
 
         db.validate_encryption_options(encryption_opts.as_ref())?;
         db.validate_page_codec(page_codec)?;
@@ -1295,6 +1297,26 @@ impl Database {
         db.validate_requested_page_size(requested_page_size)?;
 
         Ok(Some(db))
+    }
+
+    /// Finds the registry entry of the file at `path` by file identity. The registry lock is
+    /// held only while the entry is read, so a returned database is never dropped under it.
+    fn find_in_registry(path: &str) -> RegistryLookup {
+        if is_memory_like(path) {
+            return RegistryLookup::Absent;
+        }
+        // A file that does not exist yet cannot be in the registry.
+        let Ok(file_id) = io::get_file_id(path) else {
+            return RegistryLookup::Absent;
+        };
+        let registry = DATABASE_MANAGER.lock();
+        match registry.get(&DatabaseKey::File(file_id)) {
+            Some(RegistryEntry::Ready(weak)) => weak
+                .upgrade()
+                .map_or(RegistryLookup::Absent, RegistryLookup::Open),
+            Some(RegistryEntry::Opening) => RegistryLookup::Opening,
+            None => RegistryLookup::Absent,
+        }
     }
 
     fn validate_encryption_options(&self, options: Option<&EncryptionOpts>) -> Result<()> {

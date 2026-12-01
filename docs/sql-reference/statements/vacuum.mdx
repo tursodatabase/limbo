@@ -88,6 +88,7 @@ In addition to the [common requirements](#common-requirements):
 
 - The destination file must not already exist, unless it is empty. Delete or move a non-empty file first if you want to overwrite it.
 - If the source uses MVCC, the MVCC log file of the destination must not exist. The log file name replaces the file extension of the database with `.db-log`, so a copy named `app.bak` would use `app.db-log`, the log of `app.db`. Give the copy another base name, such as `app-backup.db`.
+- If the source uses auto-vacuum, the destination must not be open in this process, for example as an attached database.
 - `VACUUM temp INTO filename` is a no-op and does not create a file, matching SQLite's behavior. The `filename` expression is not evaluated.
 - The destination is opened the way `ATTACH` opens a file name, so a `file:` URI such as `'file:backup.db'` writes `backup.db`. URI parameters other than `mode` are ignored, and `cipher` and `hexkey` are rejected.
 - `VACUUM INTO ':memory:'`, `VACUUM INTO ''`, `VACUUM INTO 'file::memory:'`, `VACUUM INTO 'file:'`, and any URI with `mode=memory` build the copy in an in-memory database that is discarded when the statement finishes, so no file is created. Other names, such as `':memory:backup'`, are used as file names.
@@ -160,6 +161,7 @@ VACUUM;
 | `unable to open database: <path>` | The `VACUUM INTO` URI has `mode=ro` or `mode=rw`, which cannot create the destination. |
 | `VACUUM INTO does not support the cipher and hexkey URI parameters` | The `VACUUM INTO` URI asks for an encrypted destination. |
 | `the MVCC log file of the VACUUM INTO destination already exists: <path>` | The source uses MVCC, and the log file that the destination would use already exists, for example because it is the log of the source. |
+| `VACUUM INTO cannot write an auto-vacuum copy into a database that is open in this process; close or detach it first` | The source uses auto-vacuum, and the empty destination is already open in this process, for example as an attached database. |
 | `non-text filename` | The `VACUUM INTO` destination expression did not evaluate to text, for example `NULL`, a number, or a blob. |
 | `no such database: <name>` | `VACUUM <schema> INTO` referenced an unknown schema. |
 
