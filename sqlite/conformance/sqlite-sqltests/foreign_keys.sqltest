@@ -290,6 +290,123 @@ test fk-rowid-alias-parent-missing {
 expect error {
 }
 
+# A parent column named rowid, oid or _rowid_ is the real column when the
+# table has one. Only a name that is not a column of the table means the rowid,
+# and the rowid cannot be a parent key.
+@cross-check-integrity
+test fk-parent-column-named-oid {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(oid int PRIMARY KEY);
+    CREATE TABLE c(x REFERENCES p(oid));
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1);
+    SELECT x FROM c;
+}
+expect {
+    1
+}
+
+test fk-parent-column-named-oid-missing {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(oid int PRIMARY KEY);
+    CREATE TABLE c(x REFERENCES p(oid));
+    INSERT INTO c VALUES (2);
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+@cross-check-integrity
+test fk-parent-text-column-named-rowid {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY, rowid TEXT UNIQUE);
+    CREATE TABLE c(x REFERENCES p(rowid));
+    INSERT INTO p VALUES (1, 'a');
+    INSERT INTO c VALUES ('a');
+    SELECT x FROM c;
+}
+expect {
+    a
+}
+
+test fk-parent-text-column-named-rowid-is-not-the-rowid {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY, rowid TEXT UNIQUE);
+    CREATE TABLE c(x REFERENCES p(rowid));
+    INSERT INTO p VALUES (1, 'a');
+    INSERT INTO c VALUES (1);
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+@cross-check-integrity
+test fk-parent-text-column-named-rowid-update-cascade {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY, rowid TEXT UNIQUE);
+    CREATE TABLE c(x REFERENCES p(rowid) ON UPDATE CASCADE);
+    INSERT INTO p VALUES (1, 'a');
+    INSERT INTO c VALUES ('a');
+    UPDATE p SET rowid = 'b';
+    SELECT x FROM c;
+}
+expect {
+    b
+}
+
+@cross-check-integrity
+test fk-parent-text-column-named-rowid-delete-cascade {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY, rowid TEXT UNIQUE);
+    CREATE TABLE c(x REFERENCES p(rowid) ON DELETE CASCADE);
+    INSERT INTO p VALUES (1, 'a');
+    INSERT INTO c VALUES ('a');
+    DELETE FROM p;
+    SELECT count(*) FROM c;
+}
+expect {
+    0
+}
+
+@cross-check-integrity
+test fk-parent-text-column-named-rowid-deferred-parent-insert {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY, rowid TEXT UNIQUE);
+    CREATE TABLE c(x REFERENCES p(rowid) DEFERRABLE INITIALLY DEFERRED);
+    BEGIN;
+    INSERT INTO c VALUES ('a');
+    INSERT INTO p VALUES (5, 'a');
+    COMMIT;
+    SELECT x FROM c;
+}
+expect {
+    a
+}
+
+@cross-check-integrity
+test fk-parent-rowid-alias-named-rowid {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(rowid INTEGER PRIMARY KEY);
+    CREATE TABLE c(x REFERENCES p(rowid));
+    INSERT INTO p VALUES (7);
+    INSERT INTO c VALUES (7);
+    SELECT x FROM c;
+}
+expect {
+    7
+}
+
+test fk-parent-rowid-without-such-column-is-a-mismatch {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(x REFERENCES p(rowid));
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1);
+}
+expect error {
+    foreign key mismatch - "c" referencing "p"
+}
+
 @cross-check-integrity
 test fk-update-child-noop-ok {
     PRAGMA foreign_keys=ON;
