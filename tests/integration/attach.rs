@@ -1154,3 +1154,107 @@ fn test_attach_same_alias_while_first_attach_waits_for_io() -> anyhow::Result<()
     drop(first);
     Ok(())
 }
+
+/// A statement whose conflict resolution is ROLLBACK ends the transaction.
+/// When it ends a transaction that wrote only to an attached database, the
+/// main pager kept the savepoints of the ended transaction. A later
+/// `SAVEPOINT b` that started a new transaction then sat above a stale
+/// savepoint, so `RELEASE b` did not commit and a later ROLLBACK discarded
+/// the writes made after the error. Each script runs on SQLite and on Turso,
+/// and the result of every statement and the final rows must match.
+#[turso_macros::test]
+fn test_rollback_conflict_on_attached_db_closes_savepoints(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let dir = tmp_db.path.parent().unwrap();
+    let scripts: &[&[&str]] = &[
+        &[
+            "CREATE TABLE aux.t(a INTEGER PRIMARY KEY ON CONFLICT ROLLBACK, b)",
+            "INSERT INTO aux.t VALUES(1,1)",
+            "SAVEPOINT a",
+            "INSERT INTO aux.t VALUES(1,2)",
+            "SAVEPOINT b",
+            "INSERT INTO aux.t VALUES(2,2)",
+            "RELEASE b",
+            "ROLLBACK",
+        ],
+        &[
+            "CREATE TABLE aux.t(a INTEGER PRIMARY KEY, b)",
+            "INSERT INTO aux.t VALUES(1,1)",
+            "BEGIN",
+            "INSERT OR ROLLBACK INTO aux.t VALUES(1,2)",
+            "SAVEPOINT b",
+            "INSERT INTO aux.t VALUES(2,2)",
+            "RELEASE b",
+            "ROLLBACK",
+        ],
+        &[
+            "CREATE TABLE aux.t(a INTEGER PRIMARY KEY, b)",
+            "CREATE TRIGGER aux.tr BEFORE INSERT ON t WHEN new.b < 0 \
+             BEGIN SELECT RAISE(ROLLBACK, 'negative'); END",
+            "INSERT INTO aux.t VALUES(1,1)",
+            "SAVEPOINT a",
+            "INSERT INTO aux.t VALUES(5,-1)",
+            "SAVEPOINT b",
+            "INSERT INTO aux.t VALUES(2,2)",
+            "RELEASE b",
+            "ROLLBACK",
+        ],
+        &[
+            "CREATE TABLE main.m(x)",
+            "CREATE TABLE aux.t(a INTEGER PRIMARY KEY ON CONFLICT ROLLBACK, b)",
+            "INSERT INTO aux.t VALUES(1,1)",
+            "SAVEPOINT a",
+            "INSERT INTO main.m VALUES(1)",
+            "INSERT INTO aux.t VALUES(1,2)",
+            "SAVEPOINT b",
+            "INSERT INTO aux.t VALUES(2,2)",
+            "RELEASE b",
+            "ROLLBACK",
+        ],
+    ];
+    for (i, script) in scripts.iter().enumerate() {
+        for aux_name in [
+            ":memory:".to_string(),
+            format!("rollback_savepoints_{i}.db"),
+        ] {
+            let aux = if aux_name == ":memory:" {
+                aux_name.clone()
+            } else {
+                dir.join(&aux_name).to_string_lossy().to_string()
+            };
+            let sqlite_dir = TempDir::new()?;
+            let sqlite_aux = if aux_name == ":memory:" {
+                aux_name.clone()
+            } else {
+                sqlite_dir
+                    .path()
+                    .join(&aux_name)
+                    .to_string_lossy()
+                    .to_string()
+            };
+            let limbo = tmp_db.connect_limbo();
+            let sqlite = RusqliteConnection::open_in_memory()?;
+            limbo.execute(format!("ATTACH '{aux}' AS aux"))?;
+            sqlite.execute_batch(&format!("ATTACH '{sqlite_aux}' AS aux"))?;
+            for sql in script.iter() {
+                let limbo_ok = limbo.execute(sql).is_ok();
+                let sqlite_ok = sqlite.execute_batch(sql).is_ok();
+                assert_eq!(
+                    limbo_ok, sqlite_ok,
+                    "script {i}, aux {aux_name}: `{sql}` succeeded in only one engine"
+                );
+            }
+            assert_eq!(
+                limbo_exec_rows(&limbo, "SELECT * FROM aux.t ORDER BY a"),
+                sqlite_exec_rows(&sqlite, "SELECT * FROM aux.t ORDER BY a"),
+                "script {i}, aux {aux_name}"
+            );
+            limbo.execute("DETACH aux")?;
+            if script[0].starts_with("CREATE TABLE main.m") {
+                limbo.execute("DROP TABLE main.m")?;
+            }
+        }
+    }
+    Ok(())
+}

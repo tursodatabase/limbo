@@ -4925,6 +4925,29 @@ impl Connection {
         self.named_savepoints.write().clear();
     }
 
+    /// Remove every savepoint of the ended transaction: the connection's
+    /// named savepoint frames and the savepoint stacks of the main, temp and
+    /// attached pagers.
+    pub(crate) fn close_all_savepoints(&self) {
+        self.clear_pager_savepoints(&self.pager.load())
+            .expect("clear_savepoints uses memory IO, which completes immediately");
+        self.clear_named_savepoints();
+    }
+
+    /// Clear the savepoint stacks of `main_pager` and of the temp and
+    /// attached pagers. The non-main pagers accumulate savepoints from the
+    /// mirror path, and the main pager's commit or rollback does not clear
+    /// them.
+    pub(crate) fn clear_pager_savepoints(&self, main_pager: &Pager) -> Result<()> {
+        main_pager.clear_savepoints()?;
+        self.with_all_attached_pagers_with_index(|pagers| -> Result<()> {
+            for (_, attached_pager) in pagers {
+                attached_pager.clear_savepoints()?;
+            }
+            Ok(())
+        })
+    }
+
     /// Park a statement's index-method cursor on the connection until the
     /// transaction's outcome is known. A cursor replaced by a later
     /// statement's cursor for the same attachment is closed immediately and
@@ -5055,6 +5078,12 @@ impl Connection {
         // change.
         self.rollback_temp_schema();
         self.index_methods_on_transaction_rolled_back();
+        // A pager rolls back its savepoints only when it held a write
+        // transaction, so the main pager keeps them when only an attached
+        // database was written, and the reverse. A savepoint left on a pager
+        // makes the next SAVEPOINT that starts a transaction a nested one, and
+        // its RELEASE then does not commit.
+        self.close_all_savepoints();
         self.set_tx_state(TransactionState::None);
         self.set_tx_read_only(false);
         self.clear_tx_poison();
