@@ -3408,6 +3408,30 @@ mod tests {
             select.non_unique_order_by_reason(&schema),
             Some("limit_non_unique_order_by")
         );
+
+        // The same SELECT as a subquery in FROM. Only the check of ORDER BY
+        // ties finds its LIMIT: it has ORDER BY, so it is not unordered.
+        let outer = SelectStmt {
+            with_clause: None,
+            distinct: false,
+            columns: vec![],
+            from: Some(FromClause {
+                source: FromSource::Derived(Box::new(select)),
+                alias: Some("derived".to_string()),
+            }),
+            joins: vec![],
+            where_clause: None,
+            group_by: None,
+            compounds: vec![],
+            order_by: vec![],
+            limit: None,
+            offset: None,
+        };
+        assert_eq!(outer.unordered_limit_reason(), None);
+        assert_eq!(
+            outer.non_unique_order_by_reason(&schema),
+            Some("limit_non_unique_order_by")
+        );
     }
 
     #[test]
