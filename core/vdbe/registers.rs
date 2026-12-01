@@ -2,8 +2,9 @@ use std::ops::{Deref, DerefMut};
 use std::slice::SliceIndex;
 
 use super::{decode_serial_type_into_register, Register, ValueIteratorExt};
-use crate::types::{NanPolicy, ValueIterator};
-use crate::Value;
+use crate::alloc::{TryClone, TryReserveError};
+use crate::types::{AggContext, ImmutableRecord, NanPolicy, RecordBuf, Text, ValueIterator};
+use crate::{Numeric, Value};
 
 /// Registers visible to SQL instructions. Setters and decoders apply the
 /// dialect rule; general mutation uses a guard before another instruction reads it.
@@ -91,15 +92,18 @@ impl Registers {
     }
 
     /// Decode one column.
-    #[inline]
+    // Column runs this for each row. With only a hint, the compiler kept it
+    // out of line, and each call saved and restored six registers.
+    #[inline(always)]
     pub(crate) fn decode_column(
         &mut self,
         payload: &[u8],
         column: usize,
         dest: usize,
     ) -> crate::Result<bool> {
+        let nan_policy = self.nan_policy;
         Ok(ValueIterator::new(payload)?
-            .nth_into_register(column, &mut self.write(dest))
+            .nth_into_register(column, &mut self.values[dest], nan_policy)
             .transpose()?
             .is_some())
     }
@@ -112,7 +116,12 @@ impl Registers {
         column: usize,
         dests: std::ops::Range<usize>,
     ) -> crate::Result<usize> {
-        ValueIterator::new(payload)?.decode_into_registers_after(column, &mut self.write(dests))
+        let nan_policy = self.nan_policy;
+        ValueIterator::new(payload)?.decode_into_registers_after(
+            column,
+            &mut self.values[dests],
+            nan_policy,
+        )
     }
 
     /// Decode a value whose serial type was read separately from its data.
@@ -123,10 +132,38 @@ impl Registers {
         data: &mut &[u8],
         dest: usize,
     ) -> crate::Result<()> {
-        decode_serial_type_into_register(serial_type, data, &mut self.write(dest))
+        let nan_policy = self.nan_policy;
+        decode_serial_type_into_register(serial_type, data, &mut self.values[dest], nan_policy)
+    }
+
+    /// Decode one column of a record held in a register into a distinct
+    /// register. Returns `false`, and leaves `dest` unchanged, when the record
+    /// has no such column.
+    // Column on a pseudo cursor, such as the rows of a sorter, runs this for
+    // each row. The decoder of one column does less work than the decoder of
+    // a range, also for a range of one register.
+    #[inline(always)]
+    pub(crate) fn decode_record_column(
+        &mut self,
+        source: usize,
+        column: usize,
+        dest: usize,
+    ) -> crate::Result<bool> {
+        let nan_policy = self.nan_policy;
+        let (source, dests) = self.read_and_write(source, dest..dest + 1);
+        let Register::Record(record) = source else {
+            crate::bail_parse_error!("non-register register in pseudo-record ({source:?})");
+        };
+        Ok(ValueIterator::new(record.get_payload())?
+            .nth_into_register(column, &mut dests[0], nan_policy)
+            .transpose()?
+            .is_some())
     }
 
     /// Decode a record held in a register into a distinct range of registers.
+    // Column and ColumnRange on a pseudo cursor, such as the rows of a
+    // sorter, run this for each row. See decode_column.
+    #[inline(always)]
     pub(crate) fn decode_record_columns(
         &mut self,
         source: usize,
@@ -138,13 +175,13 @@ impl Registers {
         let Register::Record(record) = source else {
             crate::bail_parse_error!("non-register register in pseudo-record ({source:?})");
         };
-        let result = ValueIterator::new(record.get_payload())
-            .and_then(|mut values| values.decode_into_registers_after(column, dests));
-        dests.normalize(nan_policy);
-        result
+        ValueIterator::new(record.get_payload())?
+            .decode_into_registers_after(column, dests, nan_policy)
     }
 
     /// Decode a field from a blob register, or write NULL for a missing field.
+    // StructField and UnionExtract run this for each row. See decode_column.
+    #[inline(always)]
     pub(crate) fn decode_blob_column(
         &mut self,
         source: usize,
@@ -155,25 +192,25 @@ impl Registers {
         let nan_policy = self.nan_policy;
         let (source, dests) = self.read_and_write(source, dest..dest + 1);
         let dest = &mut dests[0];
-        let result = match source.get_value() {
-            Value::Blob(blob) => ValueIterator::new(&blob[offset..])
-                .map(|mut values| values.nth_into_register(column, dest)),
-            _ => Ok(None),
+        let decoded = match source.get_value() {
+            Value::Blob(blob) => {
+                ValueIterator::new(&blob[offset..])?.nth_into_register(column, dest, nan_policy)
+            }
+            _ => None,
         };
-        let result = match result {
-            Ok(Some(result)) => result,
-            Ok(None) => {
+        match decoded {
+            Some(result) => result,
+            None => {
                 dest.set_null();
                 Ok(())
             }
-            Err(error) => Err(error),
-        };
-        dest.normalize(nan_policy);
-        result
+        }
     }
 
-    // Only the decoders above can borrow unguarded outputs. Each applies this
-    // register file's rule to them, including when decoding stops with an error.
+    // Only the decoders above can borrow unguarded outputs. Each gives this
+    // register file's rule to the record decoder, which applies it to each
+    // REAL as it writes it. A value written before an error follows the rule.
+    #[inline(always)]
     fn read_and_write(
         &mut self,
         source: usize,
@@ -190,6 +227,124 @@ impl Registers {
             let (left, right) = self.values.split_at_mut(range.end);
             (&right[source - range.end], &mut left[range])
         }
+    }
+
+    /// The registers `lhs` and `rhs` to read, and the text that register
+    /// `dest` holds to change in place. Returns `None` when `dest` does not
+    /// hold text, or when the three registers are not distinct. A text is
+    /// never NaN, and a change to it cannot make the register hold another
+    /// type, so this write needs no guard.
+    #[inline]
+    pub(crate) fn read_two_and_text(
+        &mut self,
+        lhs: usize,
+        rhs: usize,
+        dest: usize,
+    ) -> Option<(&Register, &Register, &mut Text)> {
+        match self.values.get_disjoint_mut([lhs, rhs, dest]) {
+            Ok([lhs, rhs, Register::Value(Value::Text(text))]) => Some((lhs, rhs, text)),
+            _ => None,
+        }
+    }
+
+    /// The accumulator of the aggregate in register `index`, or `None` when
+    /// the register holds no aggregate. An accumulator is scratch state, and
+    /// only the value that the aggregate publishes follows the NaN rule, so
+    /// this write needs no guard.
+    #[inline]
+    pub(crate) fn aggregate_mut(&mut self, index: usize) -> Option<&mut AggContext> {
+        match &mut self.values[index] {
+            Register::Aggregate(aggregate) => Some(aggregate),
+            _ => None,
+        }
+    }
+
+    /// The register `arg` to read, and the accumulator of the aggregate in
+    /// register `acc`. Returns `None` when `acc` holds no aggregate, or when
+    /// the two registers are the same. See [Registers::aggregate_mut].
+    #[inline]
+    pub(crate) fn read_and_aggregate(
+        &mut self,
+        arg: usize,
+        acc: usize,
+    ) -> Option<(&Register, &mut AggContext)> {
+        match self.values.get_disjoint_mut([arg, acc]) {
+            Ok([arg, Register::Aggregate(aggregate)]) => Some((arg, aggregate)),
+            _ => None,
+        }
+    }
+
+    /// Copies register `src` into register `dst`. The value of `src` follows
+    /// the NaN rule of this register file, and so does a copy of it, so this
+    /// write needs no guard.
+    #[inline]
+    pub(crate) fn copy(&mut self, src: usize, dst: usize) -> Result<(), TryReserveError> {
+        if src == dst {
+            return Ok(());
+        }
+        // A number or NULL holds no heap memory, so the copy writes it over a
+        // number or NULL in place, without a call to try_clone_from.
+        let heapless = match &self.values[src] {
+            Register::Value(Value::Numeric(n)) => Some(Value::Numeric(*n)),
+            Register::Value(Value::Null) => Some(Value::Null),
+            _ => None,
+        };
+        if let Some(value) = heapless {
+            match &mut self.values[dst] {
+                Register::Value(dst @ (Value::Null | Value::Numeric(_))) => *dst = value,
+                dst => *dst = Register::Value(value),
+            }
+            return Ok(());
+        }
+        let [src, dst] = self
+            .values
+            .get_disjoint_mut([src, dst])
+            .expect("Copy source and destination registers are distinct");
+        dst.try_clone_from(src)
+    }
+
+    /// The integer that register `index` holds, to change in place. Returns
+    /// `None` when the register does not hold an integer. An integer is never
+    /// NaN, and a change to it keeps the register an integer, so this write
+    /// needs no guard.
+    #[inline]
+    pub(crate) fn int_mut(&mut self, index: usize) -> Option<&mut i64> {
+        match &mut self.values[index] {
+            Register::Value(Value::Numeric(Numeric::Integer(value))) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// The texts that the registers in `range` hold, to change in place. The
+    /// registers that do not hold text are skipped. See
+    /// [Registers::read_two_and_text].
+    #[inline]
+    pub(crate) fn texts_mut(
+        &mut self,
+        range: std::ops::Range<usize>,
+    ) -> impl Iterator<Item = &mut Text> {
+        self.values[range]
+            .iter_mut()
+            .filter_map(|register| match register {
+                Register::Value(Value::Text(text)) => Some(text),
+                _ => None,
+            })
+    }
+
+    /// Takes the record buffer of register `index` for reuse, and leaves NULL
+    /// in the register. See [Register::take_buf]. NULL is never NaN, so this
+    /// write needs no guard.
+    #[inline]
+    pub(crate) fn take_record_buf(&mut self, index: usize) -> RecordBuf {
+        self.values[index].take_buf()
+    }
+
+    /// Puts `record` into register `index`, which must hold NULL. See
+    /// [Register::put_record_into_null_register]. The NaN rule applies to
+    /// values, not to records, so this write needs no guard.
+    #[inline]
+    pub(crate) fn put_record(&mut self, index: usize, record: ImmutableRecord) {
+        self.values[index].put_record_into_null_register(record)
     }
 
     pub(crate) fn write_disjoint<const N: usize>(
@@ -424,6 +579,44 @@ mod tests {
         // A truncated REAL must leave its destination untouched too.
         assert!(registers.decode_serial(7, &mut &[0; 7][..], 2).is_err());
         assert_eq!(registers[2].get_value(), &Value::from_i64(99));
+    }
+
+    #[test]
+    fn a_copy_gives_the_value_of_its_source() {
+        for policy in [NanPolicy::Null, NanPolicy::Preserve] {
+            let mut registers = Registers::new(4, policy);
+            registers.set_float(0, Double::new(f64::NAN));
+            registers.set_text(1, Text::new("abc")).unwrap();
+            registers.copy(0, 2).unwrap();
+            registers.copy(1, 3).unwrap();
+            assert_eq!(
+                registers[2].get_value().is_nan(),
+                policy == NanPolicy::Preserve
+            );
+            assert_eq!(registers[2].is_null(), policy == NanPolicy::Null);
+            assert_eq!(registers[3].get_value(), &Value::build_text("abc"));
+            // A number or NULL replaces the text of the destination.
+            registers.copy(0, 3).unwrap();
+            assert_eq!(registers[3].is_null(), policy == NanPolicy::Null);
+            registers.copy(3, 3).unwrap();
+            assert_eq!(registers[3].is_null(), policy == NanPolicy::Null);
+        }
+    }
+
+    #[test]
+    fn in_place_access_skips_registers_of_other_types() {
+        let mut registers = Registers::new(3, NanPolicy::Null);
+        registers.set_int(0, 41);
+        registers.set_text(1, Text::json("{}".to_string())).unwrap();
+        *registers.int_mut(0).unwrap() += 1;
+        assert_eq!(registers[0].get_value(), &Value::from_i64(42));
+        assert!(registers.int_mut(1).is_none());
+        assert!(registers.int_mut(2).is_none());
+        let texts: Vec<_> = registers
+            .texts_mut(0..3)
+            .map(|text| text.as_str().to_string())
+            .collect();
+        assert_eq!(texts, ["{}"]);
     }
 
     #[test]

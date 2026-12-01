@@ -14682,6 +14682,61 @@ mod tests {
         assert_eq!(overflow_pages, 3);
     }
 
+    /// `allocate_overflow_page` does not clear a page that it takes from the
+    /// freelist, and a free page keeps the bytes of its last use. The overflow
+    /// pages of a cell get the payload and zeros, and no byte of the earlier
+    /// page.
+    #[test]
+    pub fn test_overflow_pages_from_the_freelist_hold_no_bytes_of_an_earlier_page() {
+        let (pager, root_page) = empty_btree();
+        let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, 1);
+        // This payload fills two overflow pages and a part of a third one. The
+        // delete puts them in the freelist: the first page is a trunk page, and
+        // the other two are its leaves.
+        let earlier_blob = Value::Blob(crate::alloc::vec![0xAB; 3 * pager.usable_space()]);
+        insert_record(&mut cursor, &pager, 1, earlier_blob).unwrap();
+        run_until_done(
+            || cursor.seek(SeekKey::TableRowId(1), SeekOp::GE { eq_only: true }),
+            pager.deref(),
+        )
+        .unwrap();
+        run_until_done(|| cursor.delete(), pager.deref()).unwrap();
+        let free_pages = pager
+            .io
+            .block(|| pager.with_header(|header| header.freelist_pages.get()))
+            .unwrap();
+        assert_eq!(free_pages, 3);
+
+        // The same payload size takes the two leaves and then the trunk page.
+        // The payload covers only a part of the trunk page, which was full.
+        let blob = Value::Blob(crate::alloc::vec![0x11; 3 * pager.usable_space()]);
+        insert_record(&mut cursor, &pager, 2, blob).unwrap();
+        let free_pages = pager
+            .io
+            .block(|| pager.with_header(|header| header.freelist_pages.get()))
+            .unwrap();
+        assert_eq!(free_pages, 0);
+
+        let (leaf, _c) = cursor.read_page_blocking(root_page).unwrap();
+        let cell = leaf
+            .get_contents()
+            .cell_get(0, pager.usable_space())
+            .unwrap();
+        let mut next_page = cell.first_overflow_page().expect("the cell overflows");
+        let mut overflow_pages = 0;
+        while next_page != 0 {
+            let (page, _c) = cursor.read_page_blocking(next_page as i64).unwrap();
+            let bytes = page.get_contents().as_ptr();
+            assert!(
+                !bytes.contains(&0xAB),
+                "overflow page {next_page} holds bytes of an earlier page"
+            );
+            next_page = u32::from_be_bytes(bytes[..4].try_into().unwrap());
+            overflow_pages += 1;
+        }
+        assert_eq!(overflow_pages, 3);
+    }
+
     fn run_until_done<T>(action: impl FnMut() -> IOResultOr<T>, pager: &Pager) -> Result<T> {
         pager.io.block(action)
     }

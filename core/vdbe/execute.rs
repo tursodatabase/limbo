@@ -2201,10 +2201,9 @@ fn op_column_fetch_pseudo(
         )).into());
     }
     if matches!(state.registers[content_reg], Register::Record(_)) {
-        if state
+        if !state
             .registers
-            .decode_record_columns(content_reg, column, dest..dest + 1)?
-            == 0
+            .decode_record_column(content_reg, column, dest)?
         {
             turso_debug_assert!(
                 false,
@@ -3552,7 +3551,7 @@ pub fn op_make_record<C, P>(
 
     // Serialize into the destination register's spent record buffer: per-row
     // paths become allocation-free once the buffer has grown to the row size.
-    let buf = state.registers.write(dest_reg).take_buf();
+    let buf = state.registers.take_record_buf(dest_reg);
     let regs = &state.registers[start_reg..start_reg + count];
     // Check before the record is written, because a record written with a NaN
     // cannot be undone: SQLite has no NaN, and reads the bits of one as NULL,
@@ -3565,10 +3564,7 @@ pub fn op_make_record<C, P>(
         "a NaN is about to be written to a record in a dialect that has no NaN"
     );
     let record = ImmutableRecord::build_from_registers(regs, buf)?;
-    state
-        .registers
-        .write(dest_reg)
-        .put_record_into_null_register(record);
+    state.registers.put_record(dest_reg, record);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -6584,7 +6580,7 @@ pub fn op_row_data(
 
     // Copy the row into the destination register's spent record buffer: one
     // payload copy, no allocation once the buffer has grown to the row size.
-    let buf = state.registers.write(*dest).take_buf();
+    let buf = state.registers.take_record_buf(*dest);
     let record = {
         let cursor_ref = must_be_btree_cursor!(*cursor_id, program.cursor_ref, state, "RowData");
         let cursor = cursor_ref.as_btree_mut();
@@ -6597,10 +6593,7 @@ pub fn op_row_data(
 
         ImmutableRecord::copy_payload(record.get_payload(), buf)?
     };
-    state
-        .registers
-        .write(*dest)
-        .put_record_into_null_register(record);
+    state.registers.put_record(*dest, record);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -9802,8 +9795,8 @@ pub fn op_agg_step(
         match agg {
             AggFunc::Sum | AggFunc::Total => {
                 if let Register::Value(Value::Numeric(arg)) = state.registers[data.col] {
-                    if let Register::Aggregate(AggContext::Builtin(payload)) =
-                        &mut *state.registers.write(data.acc_reg)
+                    if let Some(AggContext::Builtin(payload)) =
+                        state.registers.aggregate_mut(data.acc_reg)
                     {
                         // payload[2] is the approx flag and payload[3] the overflow flag.
                         match (arg, payload.as_mut_slice()) {
@@ -9865,8 +9858,8 @@ pub fn op_agg_step(
                         }
                         Numeric::Integer(_) => None,
                     };
-                    if let (Some(arg), Register::Aggregate(AggContext::Builtin(payload))) =
-                        (arg, &mut *state.registers.write(data.acc_reg))
+                    if let (Some(arg), Some(AggContext::Builtin(payload))) =
+                        (arg, state.registers.aggregate_mut(data.acc_reg))
                     {
                         if let [Value::Numeric(Numeric::Float(acc)), Value::Numeric(Numeric::Float(r_err)), Value::Numeric(Numeric::Integer(count)), ..] =
                             payload.as_mut_slice()
@@ -9895,8 +9888,8 @@ pub fn op_agg_step(
                         _ => None,
                     }
                 };
-                if let (Some(counts), Register::Aggregate(AggContext::Builtin(payload))) =
-                    (counts, &mut *state.registers.write(data.acc_reg))
+                if let (Some(counts), Some(AggContext::Builtin(payload))) =
+                    (counts, state.registers.aggregate_mut(data.acc_reg))
                 {
                     if let [Value::Numeric(Numeric::Integer(count))] = payload.as_mut_slice() {
                         if !counts {
@@ -9933,17 +9926,12 @@ fn op_agg_step_min_max(
     connection: &Connection,
     is_max: bool,
 ) -> InsnResult {
-    let keeps_best = {
-        let mut registers = state.registers.write_disjoint([data.col, data.acc_reg]);
-        match registers.as_mut().map(|r| &mut **r) {
-            Ok([Register::Value(arg), Register::Aggregate(AggContext::Builtin(payload))]) => {
-                match payload.first_mut() {
-                    Some(best) => Some(step_min_max(is_max, arg, best, data.collation)?),
-                    None => None,
-                }
-            }
-            _ => None,
-        }
+    let keeps_best = match state.registers.read_and_aggregate(data.col, data.acc_reg) {
+        Some((Register::Value(arg), AggContext::Builtin(payload))) => match payload.first_mut() {
+            Some(best) => Some(step_min_max(is_max, arg, best, data.collation)?),
+            None => None,
+        },
+        _ => None,
     };
     if let Some(keeps_best) = keeps_best {
         if let Some(reg) = data.minmax_keeps_best_reg {
@@ -10392,7 +10380,7 @@ pub fn op_sorter_data<C, P>(
     }
     // Move the record into the content register with no allocation or copy;
     // the register's spent buffer seeds the sorter's next row.
-    let buf = state.registers.write(*dest_reg).take_buf();
+    let buf = state.registers.take_record_buf(*dest_reg);
     let record = {
         let cursor = state.get_cursor(*cursor_id);
         cursor
@@ -10400,10 +10388,7 @@ pub fn op_sorter_data<C, P>(
             .take_current(buf)
             .expect("sorter record checked above")
     };
-    state
-        .registers
-        .write(*dest_reg)
-        .put_record_into_null_register(record);
+    state.registers.put_record(*dest_reg, record);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -11894,16 +11879,12 @@ pub fn op_function(
                                         }
                                     }
                                     for col in &mut columns {
-                                        let _before = fk_updated;
-                                        let mut local_col = col.clone();
-                                        rewrite_column_level_fk_parent_columns_if_needed(
-                                            &mut local_col,
+                                        if rewrite_column_level_fk_parent_columns_if_needed(
+                                            col,
                                             &table,
                                             &rename_from,
                                             column_def.col_name.as_str(),
-                                        );
-                                        if local_col != *col {
-                                            *col = local_col;
+                                        ) {
                                             fk_updated = true;
                                         }
                                     }
@@ -12177,11 +12158,10 @@ pub fn op_yield(
         insn
     );
     let next_pc = (state.pc + 1) as i64;
-    let mut yield_register = state.registers.write(*yield_reg);
-    let Register::Value(Value::Numeric(Numeric::Integer(pc_slot))) = &mut *yield_register else {
+    let Some(pc_slot) = state.registers.int_mut(*yield_reg) else {
         unreachable!(
             "yield_reg {} contains non-integer value: {:?}",
-            *yield_reg, yield_register
+            *yield_reg, state.registers[*yield_reg]
         );
     };
     // Only EndCoroutine adds to this list, so it is usually empty. The
@@ -12200,22 +12180,18 @@ pub fn op_yield(
     *pc_slot = next_pc;
     state.pc = pc;
 
-    drop(yield_register);
-
     // Strip JSON subtypes from co-routine output columns so they do not
     // survive the subquery boundary, matching SQLite's OP_Copy P5=0x0002.
     // subtype_clear_count > 0 only for coroutine body yields.
     #[cfg(feature = "json")]
     if *subtype_clear_count > 0 {
         use crate::types::TextSubtype;
-        for reg in &mut *state
+        for text in state
             .registers
-            .write(*subtype_clear_start_reg..*subtype_clear_start_reg + *subtype_clear_count)
+            .texts_mut(*subtype_clear_start_reg..*subtype_clear_start_reg + *subtype_clear_count)
         {
-            if let Register::Value(Value::Text(text)) = reg {
-                if text.subtype == TextSubtype::Json {
-                    text.subtype = TextSubtype::Text;
-                }
+            if text.subtype == TextSubtype::Json {
+                text.subtype = TextSubtype::Text;
             }
         }
     }
@@ -14120,43 +14096,10 @@ pub fn op_copy(
         insn
     );
     if *extra_amount == 0 {
-        copy_one_register(&mut state.registers, *src_reg, *dst_reg)?;
+        state.registers.copy(*src_reg, *dst_reg)?;
     } else {
         for i in 0..=*extra_amount {
-            copy_one_register(&mut state.registers, *src_reg + i, *dst_reg + i)?;
-        }
-    }
-
-    #[inline]
-    fn copy_one_register(
-        registers: &mut super::registers::Registers,
-        src: usize,
-        dst: usize,
-    ) -> Result<(), Box<LimboError>> {
-        if src == dst {
-            return Ok(());
-        }
-        if let Some(value) = heapless_value(&registers[src]) {
-            match &mut *registers.write(dst) {
-                Register::Value(dst @ (Value::Null | Value::Numeric(_))) => *dst = value,
-                dst => *dst = Register::Value(value),
-            }
-            return Ok(());
-        }
-        let mut writes = registers
-            .write_disjoint([src, dst])
-            .expect("Copy source and destination registers are distinct");
-        let [src, dst] = &mut *writes;
-        dst.try_clone_from(src)?;
-        Ok(())
-    }
-
-    #[inline]
-    fn heapless_value(src: &Register) -> Option<Value> {
-        match src {
-            Register::Value(Value::Numeric(n)) => Some(Value::Numeric(*n)),
-            Register::Value(Value::Null) => Some(Value::Null),
-            _ => None,
+            state.registers.copy(*src_reg + i, *dst_reg + i)?;
         }
     }
 
@@ -16475,15 +16418,15 @@ pub fn op_concat(
     // A destination register that holds TEXT, as it does from the second
     // row of a loop on, gets the result in its buffer. A new value for each
     // row costs an allocation and a free.
-    if let Ok(mut registers) = state.registers.write_disjoint([*lhs, *rhs, *dest]) {
-        if let [lhs_reg, rhs_reg, Register::Value(Value::Text(dest_text))] = &mut *registers {
-            if lhs_reg
-                .get_value()
-                .exec_concat_into(rhs_reg.get_value(), dest_text)?
-            {
-                state.pc += 1;
-                return Ok(InsnFunctionStepResult::Step);
-            }
+    if let Some((lhs_reg, rhs_reg, dest_text)) =
+        state.registers.read_two_and_text(*lhs, *rhs, *dest)
+    {
+        if lhs_reg
+            .get_value()
+            .exec_concat_into(rhs_reg.get_value(), dest_text)?
+        {
+            state.pc += 1;
+            return Ok(InsnFunctionStepResult::Step);
         }
     }
     let value = state.registers[*lhs]

@@ -863,6 +863,21 @@ impl Buffer {
         })
     }
 
+    /// Makes a temporary buffer of `size` bytes that are all zero. A buffer
+    /// from the cache keeps the bytes of its last use, so it is set to zero.
+    /// A new buffer is zero when it is allocated, so it is not set to zero
+    /// a second time.
+    pub fn new_temporary_zeroed(size: usize) -> Self {
+        TEMP_BUFFER_CACHE.with(|cache| {
+            if let Some(mut buffer) = cache.borrow_mut().get_buffer(size) {
+                buffer.fill(0);
+                Self::Heap(buffer)
+            } else {
+                Self::Heap(Pin::new(vec![0; size].into_boxed_slice()))
+            }
+        })
+    }
+
     /// Makes a temporary buffer that holds `head` and then `tail`, as
     /// [`Buffer::new_temporary`] and two copies do. When the cache has no
     /// buffer of this size, the new buffer is built from the two slices, so
@@ -967,6 +982,22 @@ mod buffer_tests {
             .expect("failed to allocate shared buffer test data");
         data.extend_from_slice(bytes);
         Arc::new(data.into_boxed_slice())
+    }
+
+    #[test]
+    fn new_temporary_zeroed_sets_a_reused_buffer_to_zero() {
+        let size = BufferPool::DEFAULT_PAGE_SIZE;
+        {
+            let buffer = Buffer::new_temporary(size);
+            buffer.as_mut_slice().fill(0xAB);
+            // The drop puts the buffer in the cache of this thread.
+        }
+        let buffer = Buffer::new_temporary_zeroed(size);
+        assert_eq!(buffer.len(), size);
+        assert!(buffer.as_slice().iter().all(|&byte| byte == 0));
+        // A new buffer, not from the cache, is zero too.
+        let other = Buffer::new_temporary_zeroed(size);
+        assert!(other.as_slice().iter().all(|&byte| byte == 0));
     }
 
     #[test]
