@@ -7,7 +7,7 @@ use super::plan::{
 use crate::ast::ResultColumn;
 use crate::ast::SortOrder;
 use crate::ast::{self, CompoundSelect, Expr};
-use crate::dialect::{ClauseKind, ResultAliases, SortTermMatching};
+use crate::dialect::{ClauseKind, ResultAliases};
 use crate::schema::{Column, Table};
 use crate::stack::trace_stack;
 use crate::sync::Arc;
@@ -894,14 +894,10 @@ fn finish_select_plan(
             program,
             connection,
         )?;
-        let (where_aliases, enclosing_queries) =
-            clause_visibility(resolver, ClauseKind::Where, false, &plan.result_columns);
-        assert!(
-            enclosing_queries,
-            "WHERE is bound with the enclosing queries"
-        );
+        let names = clause_visibility(resolver, ClauseKind::Where, false, &plan.result_columns);
         let where_scope = BindScope {
-            aliases: where_aliases,
+            aliases: names.aliases,
+            hides_enclosing_queries: names.hides_enclosing_queries,
             ..where_scope
         };
         parse_where(
@@ -932,7 +928,7 @@ fn finish_select_plan(
             let mut predicates = vec![];
             break_predicate_at_and_boundaries(*having, &mut predicates);
             for expr in predicates.iter_mut() {
-                let (aliases, enclosing_queries) = clause_visibility(
+                let names = clause_visibility(
                     resolver,
                     ClauseKind::Having,
                     bare_name(expr).is_some(),
@@ -944,8 +940,8 @@ fn finish_select_plan(
                     &BindScope {
                         clause: SubqueryOrigin::SelectHaving,
                         allows_aggregates,
-                        aliases,
-                        hides_enclosing_queries: !enclosing_queries,
+                        aliases: names.aliases,
+                        hides_enclosing_queries: names.hides_enclosing_queries,
                         ..*scope
                     },
                     resolver,
@@ -981,7 +977,7 @@ fn finish_select_plan(
                         );
                     }
                 } else {
-                    let (aliases, enclosing_queries) = clause_visibility(
+                    let names = clause_visibility(
                         resolver,
                         ClauseKind::GroupBy,
                         bare_name(expr).is_some(),
@@ -992,8 +988,8 @@ fn finish_select_plan(
                         Some(&mut plan.table_references),
                         &BindScope {
                             clause: SubqueryOrigin::SelectGroupBy,
-                            aliases,
-                            hides_enclosing_queries: !enclosing_queries,
+                            aliases: names.aliases,
+                            hides_enclosing_queries: names.hides_enclosing_queries,
                             ..*scope
                         },
                         resolver,
@@ -1502,16 +1498,12 @@ fn bind_sort_term(
         return Ok(());
     }
     check_sort_name_is_one_output_column(expr, clause, plan, resolver)?;
-    let is_name = match resolver.catalog.dialect.sort_term_matching() {
-        SortTermMatching::Sqlite => bare_name(skip_collate(expr)).is_some(),
-        SortTermMatching::Sql92 => bare_name(expr).is_some(),
-    };
-    let (aliases, enclosing_queries) =
-        clause_visibility(resolver, ClauseKind::OrderBy, is_name, &plan.result_columns);
+    let is_name = sort_term_is_name(expr, resolver);
+    let names = clause_visibility(resolver, ClauseKind::OrderBy, is_name, &plan.result_columns);
     let scope = BindScope {
-        aliases,
+        aliases: names.aliases,
         aliases_before_columns: is_name,
-        hides_enclosing_queries: !enclosing_queries,
+        hides_enclosing_queries: names.hides_enclosing_queries,
         ..*scope
     };
     bind_names_and_subqueries(
@@ -1524,22 +1516,43 @@ fn bind_sort_term(
     )
 }
 
-/// Returns the result aliases that a term of `clause` can name, and whether
-/// the term can name the enclosing queries. `is_name` is true when the term
-/// is only a name.
+/// Whether an ORDER BY or DISTINCT ON term is only a name, so that it names a
+/// result alias before a column. See [ResultAliases] for COLLATE.
+pub(crate) fn sort_term_is_name(expr: &ast::Expr, resolver: &Resolver) -> bool {
+    let dialect = &resolver.catalog.dialect;
+    match dialect.clause_scope(ClauseKind::OrderBy).result_aliases {
+        ResultAliases::WholeTerm => bare_name(expr).is_some(),
+        ResultAliases::None | ResultAliases::AnyName => bare_name(skip_collate(expr)).is_some(),
+    }
+}
+
+/// The names that a term of a clause can read besides the FROM clause, as
+/// [BindScope] fields.
+pub(crate) struct ClauseNames<'a> {
+    /// The result columns whose aliases the term can name.
+    pub aliases: &'a [ResultSetColumn],
+    /// The term cannot name the enclosing queries.
+    pub hides_enclosing_queries: bool,
+}
+
+/// Returns the names that a term of `clause` can read besides the FROM
+/// clause. `is_name` is true when the term is only a name.
 pub(crate) fn clause_visibility<'a>(
     resolver: &Resolver,
     clause: ClauseKind,
     is_name: bool,
     result_columns: &'a [ResultSetColumn],
-) -> (&'a [ResultSetColumn], bool) {
+) -> ClauseNames<'a> {
     let visibility = resolver.catalog.dialect.clause_scope(clause);
     let aliases = match visibility.result_aliases {
         ResultAliases::None => &[][..],
         ResultAliases::WholeTerm if !is_name => &[],
         ResultAliases::WholeTerm | ResultAliases::AnyName => result_columns,
     };
-    (aliases, visibility.enclosing_queries)
+    ClauseNames {
+        aliases,
+        hides_enclosing_queries: !visibility.enclosing_queries,
+    }
 }
 
 /// Asserts that the clauses of a SELECT core have no name or subquery left to
@@ -1719,7 +1732,8 @@ fn check_order_by_of_distinct_is_in_select_list(
     plan: &SelectPlan,
     resolver: &Resolver,
 ) -> Result<()> {
-    if resolver.catalog.dialect.sort_term_matching() == SortTermMatching::Sqlite {
+    let dialect = &resolver.catalog.dialect;
+    if !dialect.distinct_order_by_must_be_result_column() {
         return Ok(());
     }
     let is_in_select_list = |expr: &ast::Expr| {
@@ -1741,7 +1755,9 @@ fn check_sort_name_is_one_output_column(
     plan: &SelectPlan,
     resolver: &Resolver,
 ) -> Result<()> {
-    if resolver.catalog.dialect.sort_term_matching() == SortTermMatching::Sqlite {
+    let dialect = &resolver.catalog.dialect;
+    let aliases = dialect.clause_scope(ClauseKind::OrderBy).result_aliases;
+    if aliases != ResultAliases::WholeTerm {
         return Ok(());
     }
     let Some(name) = bare_name(expr) else {
@@ -1770,7 +1786,7 @@ pub(crate) fn bare_name(expr: &ast::Expr) -> Option<&ast::Name> {
 
 /// `expr` without the COLLATE operators and parentheses around it, like
 /// SQLite's sqlite3ExprSkipCollate.
-fn skip_collate(expr: &ast::Expr) -> &ast::Expr {
+pub(crate) fn skip_collate(expr: &ast::Expr) -> &ast::Expr {
     match expr {
         ast::Expr::Collate(inner, _) => skip_collate(inner),
         ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => skip_collate(&exprs[0]),

@@ -674,15 +674,15 @@ pub(crate) fn bind_join_conditions(
                     .map(|table| table.internal_id),
             );
         }
-        let (aliases, enclosing_queries) = clause_visibility(
+        let names = clause_visibility(
             resolver,
             ClauseKind::On,
             bare_name(&term.expr).is_some(),
             aliases,
         );
-        assert!(enclosing_queries, "ON is bound with the enclosing queries");
         let term_scope = BindScope {
-            aliases,
+            aliases: names.aliases,
+            hides_enclosing_queries: names.hides_enclosing_queries,
             hidden_tables: &hidden_tables,
             ..*scope
         };
