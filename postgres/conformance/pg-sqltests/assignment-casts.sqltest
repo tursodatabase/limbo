@@ -537,9 +537,6 @@ expect {
     -Infinity|Infinity
 }
 
-# A product of a numeric and an integer is a REAL in the engine, which
-# rounds half to even.
-@compat-gap "operator:numeric * int4"
 test insert-a-numeric-product-that-is-a-tie-into-an-integer-column {
     CREATE TABLE t (c int);
     INSERT INTO t VALUES (4.5 * 1);
@@ -547,9 +544,6 @@ test insert-a-numeric-product-that-is-a-tie-into-an-integer-column {
 }
 expect {
     5
-}
-expect @tursopg {
-    4
 }
 
 test insert-a-decimal-literal-that-rounds-above-bigint-fails {
@@ -561,9 +555,6 @@ expect error {
     bigint out of range
 }
 
-# The literal reads as the REAL 2^63 before the cast sees it, so a write
-# cannot tell it from 9223372036854775807.5 and refuses both.
-@compat-gap "cast:numeric -> int8"
 test insert-a-decimal-literal-that-rounds-to-the-largest-bigint {
     CREATE TABLE t (i int8);
     INSERT INTO t VALUES (9223372036854775807.4);
@@ -572,8 +563,6 @@ test insert-a-decimal-literal-that-rounds-to-the-largest-bigint {
 expect {
     9223372036854775807
 }
-@sqlstate 22003
-expect @tursopg error {}
 
 test add-column-default-of-nan-for-the-rows-that-exist {
     CREATE TABLE t (id int);

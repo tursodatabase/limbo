@@ -529,9 +529,6 @@ expect {
     3
 }
 
-# A numeric without a type modifier is a REAL, which is cast to text in the
-# form of a float8.
-@compat-gap "cast:numeric -> text"
 test numeric-without-a-modifier-cast-to-text {
     CREATE TABLE n (a numeric);
     INSERT INTO n VALUES (1.0);
@@ -539,9 +536,6 @@ test numeric-without-a-modifier-cast-to-text {
 }
 expect {
     1.0|3|1.0|2.0
-}
-expect @tursopg {
-    1|3|1|2
 }
 
 test float8-input-of-a-value-too-small {

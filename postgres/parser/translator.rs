@@ -4140,7 +4140,19 @@ impl PostgreSQLTranslator {
                 pg_query::protobuf::a_const::Val::Fval(f) => {
                     let text =
                         non_decimal_literal_as_decimal(&f.fval).unwrap_or_else(|| f.fval.clone());
-                    Ok(ast::Expr::Literal(ast::Literal::Numeric(text)))
+                    if text.parse::<i64>().is_ok() {
+                        return Ok(ast::Expr::Literal(ast::Literal::Numeric(text)));
+                    }
+                    Ok(ast::Expr::Cast {
+                        expr: Box::new(ast::Expr::Literal(ast::Literal::String(format!(
+                            "'{text}'"
+                        )))),
+                        type_name: Some(ast::Type {
+                            name: "numeric".to_string(),
+                            size: None,
+                            array_dimensions: 0,
+                        }),
+                    })
                 }
                 pg_query::protobuf::a_const::Val::Boolval(b) => Ok(ast::Expr::Cast {
                     expr: Box::new(ast::Expr::Literal(ast::Literal::Numeric(
@@ -5039,6 +5051,30 @@ impl PostgreSQLTranslator {
             (translated_order, vec![])
         };
 
+        let args = if func_call.agg_within_group
+            && ["percentile_cont", "percentile_disc"]
+                .iter()
+                .any(|name| func_name.eq_ignore_ascii_case(name))
+        {
+            args.into_iter()
+                .map(|fraction| {
+                    if matches!(*fraction, ast::Expr::Array { .. }) {
+                        return fraction;
+                    }
+                    Box::new(ast::Expr::Cast {
+                        expr: fraction,
+                        type_name: Some(ast::Type {
+                            name: "float8".to_string(),
+                            size: None,
+                            array_dimensions: 0,
+                        }),
+                    })
+                })
+                .collect()
+        } else {
+            args
+        };
+
         Ok(ast::Expr::FunctionCall {
             name: exact_name(func_name),
             distinctness,
@@ -5662,6 +5698,14 @@ impl PostgreSQLTranslator {
             }
             _ => {}
         }
+        let value = ast::Expr::Cast {
+            expr: Box::new(value),
+            type_name: Some(ast::Type {
+                name: "bigint".to_string(),
+                size: None,
+                array_dimensions: 0,
+            }),
+        };
         let checked_value = function_call(
             "pg_limit_value",
             vec![
@@ -11981,12 +12025,16 @@ mod tests {
                     panic!("Expected expression result column");
                 }
 
-                // Check float literal
+                // A decimal literal is a numeric, as in PostgreSQL
                 if let ast::ResultColumn::Expr(expr, _) = &columns[2] {
-                    if let ast::Expr::Literal(ast::Literal::Numeric(n)) = &**expr {
-                        assert_eq!(n, "3.14");
+                    if let ast::Expr::Cast { expr, type_name } = &**expr {
+                        assert!(matches!(
+                            &**expr,
+                            ast::Expr::Literal(ast::Literal::String(s)) if s == "'3.14'"
+                        ));
+                        assert_eq!(type_name.as_ref().unwrap().name, "numeric");
                     } else {
-                        panic!("Expected numeric literal");
+                        panic!("Expected a cast to numeric");
                     }
                 } else {
                     panic!("Expected expression result column");

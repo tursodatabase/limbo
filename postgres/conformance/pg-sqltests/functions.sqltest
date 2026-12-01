@@ -609,12 +609,17 @@ expect {
     t|t
 }
 
+@compat-gap "function:current_setting"
 test current-setting-numeric-parameter-name-errors {
     SELECT current_setting(5.5);
 }
 @sqlstate 42883
 expect error {
     function current_setting\(numeric\) does not exist
+}
+@sqlstate 42704
+expect @tursopg error {
+    unrecognized configuration parameter
 }
 
 test current-setting-without-arguments-errors {

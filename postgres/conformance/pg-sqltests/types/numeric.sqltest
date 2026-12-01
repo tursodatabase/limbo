@@ -5,7 +5,7 @@
 
 test numeric-without-modifier-keeps-every-digit {
     CREATE TABLE t (n numeric, m numeric(8, 2));
-    INSERT INTO t VALUES ('1.50', 2.255), ('123456789012345678901234567890.123456789', 7);
+    INSERT INTO t VALUES (1.50, 2.255), ('123456789012345678901234567890.123456789', 7);
     SELECT n, m FROM t ORDER BY m;
 }
 expect {
@@ -86,4 +86,11 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {
     numeric\[\]
+}
+
+test decimal-literal-is-a-numeric-and-keeps-its-digits {
+    SELECT 1.50, 0.1 + 0.2, 123456789012345678901234567890.5, 1e3, 5.;
+}
+expect {
+    1.50|0.3|123456789012345678901234567890.5|1000|5
 }
