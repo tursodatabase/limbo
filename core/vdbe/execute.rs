@@ -20188,6 +20188,21 @@ fn op_vacuum_into_inner(
                 let dest_path = dest_path.as_str().to_string();
                 let target = crate::util::OpenOptions::parse(&dest_path)?;
                 let encryption_opts = target.encryption_opts()?;
+                let source_db = connection.get_source_database(source_db_id);
+                // Mirror source feature flags to the output so schema replay
+                // can resolve custom types, generated columns, vtab modules, etc.
+                let output_opts = vacuum_target_opts_from_source(&source_db);
+                if let Some(encryption) = encryption_opts.as_ref() {
+                    // Check the opt-in before the cipher and the key, in the same order as the
+                    // open, so that the error does not depend on which parameter is wrong.
+                    if !output_opts.enable_encryption {
+                        return Err(LimboError::InvalidArgument(
+                            "encryption is an opt in feature".to_string(),
+                        )
+                        .into());
+                    }
+                    encryption.validate()?;
+                }
                 let output_in_memory = target.path.is_empty()
                     || target.path == crate::util::MEMORY_PATH
                     || target.mode == crate::util::OpenMode::Memory;
@@ -20213,7 +20228,6 @@ fn op_vacuum_into_inner(
                 // async work starts with the schema scan in vacuum_target_build_step.
                 // Spelled BEGIN DEFERRED so a non-SQLite dialect (postgres maps
                 // plain BEGIN to BEGIN CONCURRENT) cannot reinterpret it.
-                let source_db = connection.get_source_database(source_db_id);
                 connection.execute("BEGIN DEFERRED")?;
                 state.auto_txn_cleanup = TxnCleanup::RollbackTxn;
                 let page_size: u32 = extract_pragma_int(
@@ -20275,10 +20289,6 @@ fn op_vacuum_into_inner(
                 } else {
                     page_size
                 };
-
-                // Mirror source feature flags to the output so schema replay
-                // can resolve custom types, generated columns, vtab modules, etc.
-                let output_opts = vacuum_target_opts_from_source(&source_db);
 
                 let (io, dest_path): (Arc<dyn crate::IO>, String) = if output_in_memory {
                     (

@@ -7536,6 +7536,56 @@ fn test_vacuum_into_encryption_requires_opt_in() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Without the encryption opt-in, a destination with cipher and hexkey gets the opt-in error,
+/// whichever parameter is wrong. With the opt-in, the error names the wrong parameter. No case
+/// creates a file.
+#[test]
+fn test_vacuum_into_encryption_checks_opt_in_before_key() -> anyhow::Result<()> {
+    let short_key = "00112233445566778899aabbccddeeff";
+    let cases = [
+        (
+            format!("cipher=foo&hexkey={VACUUM_ENC_HEXKEY}"),
+            "Unknown cipher name: foo",
+        ),
+        (
+            "cipher=aegis256&hexkey=zz".to_string(),
+            "Invalid hex string: Invalid character 'z' at position 0",
+        ),
+        (
+            format!("cipher=aegis256&hexkey={short_key}"),
+            "Invalid key size for Aegis256: expected 32 bytes, got 16",
+        ),
+    ];
+    for enable_encryption in [false, true] {
+        let tmp_db = TempDatabase::builder()
+            .with_opts(DatabaseOpts::new().with_encryption(enable_encryption))
+            .build();
+        let conn = tmp_db.connect_limbo();
+        conn.execute("CREATE TABLE t(x)")?;
+        let dir = TempDir::new()?;
+        for (params, message_with_opt_in) in &cases {
+            let dest_path = dir.path().join("encrypted.db");
+            let err = conn
+                .execute(format!(
+                    "VACUUM INTO 'file:{}?{params}'",
+                    dest_path.display()
+                ))
+                .expect_err("invalid encryption parameters must be refused");
+            let expected = if enable_encryption {
+                *message_with_opt_in
+            } else {
+                "encryption is an opt in feature"
+            };
+            assert!(
+                matches!(err, LimboError::InvalidArgument(ref message) if message == expected),
+                "opt-in {enable_encryption}, {params}: {err}"
+            );
+            assert!(!dest_path.exists(), "{params}");
+        }
+    }
+    Ok(())
+}
+
 /// An empty destination that another connection in this process has open as plaintext cannot
 /// become encrypted. The error names that cause, also when that connection did not opt in to
 /// encryption.
