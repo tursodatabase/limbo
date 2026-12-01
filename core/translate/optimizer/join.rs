@@ -1533,7 +1533,7 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
                 joined_tables,
                 constraints,
                 order_target,
-                schema,
+                planning_context.resolver,
             ),
             _ => false,
         };
@@ -1765,7 +1765,7 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
                                     joined_tables,
                                     constraints,
                                     order_target,
-                                    schema,
+                                    planning_context.resolver,
                                 )
                             } else {
                                 false
@@ -1816,7 +1816,7 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
                                 joined_tables,
                                 constraints,
                                 order_target,
-                                schema,
+                                planning_context.resolver,
                             )
                         } else {
                             false
