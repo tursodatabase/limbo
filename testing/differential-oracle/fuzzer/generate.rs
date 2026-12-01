@@ -683,7 +683,7 @@ mod tests {
     }
 
     #[test]
-    fn updates_that_can_choose_different_rows_are_disabled() {
+    fn self_join_updates_are_disabled() {
         let sql_gen = SqlGenBackend::new(1);
         assert_eq!(sql_gen.policy.update_config.self_join_probability, 0.0);
     }
