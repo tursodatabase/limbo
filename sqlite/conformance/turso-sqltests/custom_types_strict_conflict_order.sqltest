@@ -1,0 +1,52 @@
+@database :memory:
+@requires-file custom_types "uses custom types"
+
+# A STRICT table with a custom type column type checks a row after the rowid uniqueness check,
+# like a table without one, unless a DO UPDATE needs the encoded excluded values.
+@requires strict "uses STRICT tables"
+test custom-type-strict-insert-or-ignore-rowid-conflict-before-type-check {
+    CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100;
+    CREATE TABLE t1(a INTEGER PRIMARY KEY, b INT, c cents) STRICT;
+    INSERT INTO t1 VALUES (1, 1, 5);
+    INSERT OR IGNORE INTO t1 VALUES (1, 'x', 6);
+    SELECT * FROM t1;
+}
+expect {
+    1|1|5
+}
+
+@requires strict "uses STRICT tables"
+test custom-type-strict-do-nothing-rowid-conflict-before-type-check {
+    CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100;
+    CREATE TABLE t2(a INTEGER PRIMARY KEY, b INT, c cents) STRICT;
+    INSERT INTO t2 VALUES (1, 1, 5);
+    INSERT INTO t2 VALUES (1, 'x', 6) ON CONFLICT DO NOTHING;
+    INSERT INTO t2 VALUES (1, 'x', 6) ON CONFLICT(a) DO NOTHING;
+    SELECT * FROM t2;
+}
+expect {
+    1|1|5
+}
+
+@requires strict "uses STRICT tables"
+test custom-type-strict-insert-rowid-conflict-error-before-type-error {
+    CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100;
+    CREATE TABLE t3(a INTEGER PRIMARY KEY, b INT, c cents) STRICT;
+    INSERT INTO t3 VALUES (1, 1, 5);
+    INSERT INTO t3 VALUES (1, 'x', 6);
+}
+expect error {
+    UNIQUE constraint failed: t3.a
+}
+
+@requires strict "uses STRICT tables"
+test custom-type-strict-do-update-decodes-excluded-value {
+    CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100;
+    CREATE TABLE t4(a INTEGER PRIMARY KEY, b INT, c cents) STRICT;
+    INSERT INTO t4 VALUES (1, 1, 5);
+    INSERT INTO t4 VALUES (1, 2, 6) ON CONFLICT(a) DO UPDATE SET c = excluded.c, b = b + 10;
+    SELECT * FROM t4;
+}
+expect {
+    1|11|6
+}

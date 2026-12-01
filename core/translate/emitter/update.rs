@@ -1679,18 +1679,65 @@ fn emit_update_insns<'a>(
             .insert(effective_rowid_reg, RegisterColumn::rowid());
     }
 
+    // SQLite only evaluates CHECK constraints that reference at least one
+    // column in the SET clause.
+    let relevant_checks: Vec<CheckConstraint> = match target_table.table.btree() {
+        Some(btree) if !btree.check_constraints.is_empty() => {
+            let mut updated_col_names: HashSet<String> = btree
+                .columns()
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| affected_columns.get(*idx))
+                .filter_map(|(_, col)| col.name.as_deref())
+                .map(normalize_ident)
+                .collect();
+
+            // If the rowid is being updated (either directly via ROWID_SENTINEL or
+            // through a rowid alias column), also include the rowid pseudo-column
+            // names so that CHECK(rowid > 0) etc. are properly triggered.
+            if updates_rowid {
+                for name in ROWID_STRS {
+                    updated_col_names.insert(name.to_string());
+                }
+            }
+
+            btree
+                .check_constraints
+                .iter()
+                .filter(|cc| check_expr_references_columns(&cc.expr, &updated_col_names))
+                .cloned()
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    // Without generated columns or CHECK constraints to evaluate, SQLite type checks the new
+    // values of a STRICT table after the rowid uniqueness check, so a row that the rowid
+    // conflict skips (OR IGNORE) is not type checked.
+    let converts_after_rowid_check = target_table.table.btree().is_some_and(|btree| {
+        btree.is_strict
+            && !btree.columns().iter().any(|c| c.is_generated())
+            && !t_ctx
+                .resolver
+                .catalog
+                .dialect
+                .converts_values_before_not_null()
+            && (relevant_checks.is_empty() || connection.check_constraints_ignored())
+    });
+
     let update_affects_virtual_columns = affected_columns.count() > updated_column_indices.count();
     let has_returning = returning.as_ref().is_some_and(|r| !r.is_empty());
     if let Table::BTree(ref btree) = target_table.table {
-        emit_input_conversion(
-            program,
-            &t_ctx.resolver,
-            btree,
-            start,
-            &layout,
-            StatementValues::Only(&user_value_columns),
-            set_value_sources,
-        )?;
+        if !converts_after_rowid_check {
+            emit_input_conversion(
+                program,
+                &t_ctx.resolver,
+                btree,
+                start,
+                &layout,
+                StatementValues::Only(&user_value_columns),
+                set_value_sources,
+            )?;
+        }
         if notnull_checks_follow_type_check {
             // Before the generated columns are computed again below, so that
             // they read the DEFAULT that OR REPLACE put in place of a NULL.
@@ -1839,6 +1886,17 @@ fn emit_update_insns<'a>(
     // Evaluate STRICT type checks and CHECK constraints before any index mutations.
     // This ensures that if a constraint fails, indexes remain consistent.
     if let Some(btree_table) = target_table.table.btree() {
+        if converts_after_rowid_check {
+            emit_input_conversion(
+                program,
+                &t_ctx.resolver,
+                &btree_table,
+                start,
+                &layout,
+                StatementValues::Only(&user_value_columns),
+                set_value_sources,
+            )?;
+        }
         if btree_table.is_strict {
             // Encode updated columns (the others are already encoded)
             crate::translate::expr::emit_custom_type_encode_columns(
@@ -1913,34 +1971,7 @@ fn emit_update_insns<'a>(
             }),
         )?;
 
-        if !btree_table.check_constraints.is_empty() {
-            // SQLite only evaluates CHECK constraints that reference at least one
-            // column in the SET clause. Build a set of updated column names to filter.
-            let mut updated_col_names: HashSet<String> = btree_table
-                .columns()
-                .iter()
-                .enumerate()
-                .filter(|(idx, _)| affected_columns.get(*idx))
-                .filter_map(|(_, col)| col.name.as_deref())
-                .map(normalize_ident)
-                .collect();
-
-            // If the rowid is being updated (either directly via ROWID_SENTINEL or
-            // through a rowid alias column), also include the rowid pseudo-column
-            // names so that CHECK(rowid > 0) etc. are properly triggered.
-            if updates_rowid {
-                for name in ROWID_STRS {
-                    updated_col_names.insert(name.to_string());
-                }
-            }
-
-            let relevant_checks: Vec<CheckConstraint> = btree_table
-                .check_constraints
-                .iter()
-                .filter(|cc| check_expr_references_columns(&cc.expr, &updated_col_names))
-                .cloned()
-                .collect();
-
+        if !relevant_checks.is_empty() {
             let check_constraint_tables =
                 TableReferences::new(vec![target_table.as_ref().clone()], vec![]);
             let check_halt_on_error = program.constraint_halt_on_error(or_conflict);
