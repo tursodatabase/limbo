@@ -74,7 +74,7 @@ When the database uses MVCC (`PRAGMA journal_mode = mvcc`), additional rules app
 - Custom index methods (for example FTS and vector) rebuild their backing structures from the copied data.
 - `sqlite_sequence` counters used by `AUTOINCREMENT` columns are preserved.
 - Text encoding, user version, and application ID are copied from the source. Reserved space is also copied unless destination encryption is requested, in which case it is set to the space required by that cipher.
-- The page size is copied from the source, unless a valid `PRAGMA page_size = N` ran earlier on the same connection. Then the destination uses `N` and the source keeps its own page size. An in-memory source always uses its own page size. A requested size of 512 becomes 1024 when the source has more than 32 reserved bytes per page. An in-place `VACUUM` drops the requested size.
+- The page size is copied from the source, unless a valid `PRAGMA page_size = N` ran earlier on the same connection. Then the destination uses `N` and the source keeps its own page size. An in-memory source always uses its own page size. A requested size of 512 becomes 1024 when the destination needs more than 32 reserved bytes per page, including space used by its encryption cipher. An in-place `VACUUM` drops the requested size.
 - If the source uses MVCC, the destination is created with MVCC enabled but with fresh state. The source's MVCC metadata table is not copied across.
 - The file is fully synced and a TRUNCATE checkpoint is performed before the statement returns, so the destination is durable without further action.
 
@@ -118,11 +118,13 @@ tursodb backup.db
 
 ### Write an Encrypted Compacted Copy
 
-Specify the destination cipher and key in a `file:` URI. Replace the example key with your own key:
+Prepare a statement with a bound destination parameter:
 
 ```sql
-VACUUM INTO 'file:backup-encrypted.db?cipher=aegis256&hexkey=b1bbfda4f589dc9daaf004fe21111e00dc00c98237102f5c7002a5669fc76327';
+VACUUM INTO ?1;
 ```
+
+Bind `?1` to `file:backup-encrypted.db?cipher=aegis256&hexkey=YOUR_HEX_KEY` through the client API. Do not put a real key directly in the SQL text because SQL statements can appear in debug logs and command history. Applications should also avoid logging expanded SQL or bound parameter values that contain keys.
 
 Open `backup-encrypted.db` using the same cipher and key. The destination key can differ from the source key, and the source can also be unencrypted.
 

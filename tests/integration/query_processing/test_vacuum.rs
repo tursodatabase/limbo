@@ -7629,3 +7629,56 @@ fn test_vacuum_into_uri_only_hexkey_errors(tmp_db: TempDatabase) -> anyhow::Resu
     assert!(matches!(err, LimboError::InvalidArgument(_)));
     Ok(())
 }
+
+#[turso_macros::test]
+fn test_vacuum_into_invalid_mode_does_not_expose_hexkey(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    let dest_dir = TempDir::new()?;
+    let dest_path = dest_dir.path().join("read-only.db");
+    let uri = format!(
+        "file:{}?mode=ro&cipher={VACUUM_ENC_CIPHER}&hexkey={VACUUM_ENC_HEXKEY}",
+        dest_path.display()
+    );
+
+    let err = conn.execute(format!("VACUUM INTO '{uri}'")).unwrap_err();
+
+    assert_eq!(
+        err.to_string(),
+        format!("unable to open database: {}", dest_path.display())
+    );
+    assert!(!err.to_string().contains(VACUUM_ENC_HEXKEY));
+    Ok(())
+}
+
+#[turso_macros::test(mvcc)]
+fn test_vacuum_into_encryption_expands_512_byte_page(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, value TEXT)")?;
+    conn.execute("INSERT INTO t VALUES (1, 'encrypted value')")?;
+    conn.execute("PRAGMA page_size = 512")?;
+
+    let dest_dir = TempDir::new()?;
+    let dest_path = dest_dir.path().join("encrypted.db");
+    let uri = format!(
+        "file:{}?cipher={VACUUM_ENC_CIPHER}&hexkey={VACUUM_ENC_HEXKEY}",
+        dest_path.display()
+    );
+    let mut stmt = conn.prepare("VACUUM INTO ?")?;
+    stmt.bind_at(1.try_into()?, Value::build_text(uri.clone()))?;
+    stmt.run_ignore_rows()?;
+    drop(stmt);
+
+    let (_io, dest_conn) = Connection::from_uri(
+        &uri,
+        turso_core::DatabaseOpts::new().with_encryption(true),
+        Arc::new(SqliteDialect),
+    )?;
+    let page_size: Vec<(i64,)> = dest_conn.exec_rows("PRAGMA page_size");
+    assert_eq!(page_size, vec![(1024,)]);
+    let rows: Vec<(i64, String)> = dest_conn.exec_rows("SELECT id, value FROM t");
+    assert_eq!(rows, vec![(1, "encrypted value".to_string())]);
+    assert_eq!(run_integrity_check(&dest_conn), "ok");
+    Ok(())
+}

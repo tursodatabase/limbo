@@ -80,8 +80,8 @@ use crate::{
     },
     CaptureDataChangesInfo, CdcVersion, CheckpointMode, Clock, Completion, ConnectOpts, Connection,
     Database, DatabaseStorage, Double, EncryptionOpts, IOExt, MonotonicInstant, MvCursor,
-    OpenFlags, QueryMode,
-    Statement, TransactionState, ValueRef, WalAutoActions, WallClockInstant, MAIN_DB_ID,
+    OpenFlags, QueryMode, Statement, TransactionState, ValueRef, WalAutoActions, WallClockInstant,
+    MAIN_DB_ID,
 };
 use crate::{
     error::{
@@ -20194,7 +20194,8 @@ fn op_vacuum_into_inner(
                 if !output_in_memory {
                     if target.mode != crate::util::OpenMode::ReadWriteCreate {
                         return Err(LimboError::InvalidArgument(format!(
-                            "unable to open database: {dest_path}"
+                            "unable to open database: {}",
+                            target.path
                         ))
                         .into());
                     }
@@ -20249,9 +20250,19 @@ fn op_vacuum_into_inner(
                         .io
                         .block(|| pager.with_header(|header| header.reserved_space))?
                 };
+                let (encryption_key, reserved_bytes) =
+                    if let Some(EncryptionOpts { cipher, hexkey }) = encryption_opts.as_ref() {
+                        let cipher_mode = CipherMode::try_from(cipher.as_str())?;
+                        (
+                            Some(EncryptionKey::from_hex_string(hexkey)?),
+                            cipher_mode.metadata_size() as u8,
+                        )
+                    } else {
+                        (None, reserved_space)
+                    };
                 // Like SQLite, a valid size from the last PRAGMA page_size wins over the
                 // source's, except when the source is in memory. A 512-byte page has too
-                // little usable space for more than 32 reserved bytes, so SQLite uses 1024.
+                // little usable space for more than 32 reserved bytes, so use 1024.
                 let next_page_size = connection.next_page_size.load(Ordering::SeqCst);
                 let page_size =
                     if PageSize::new(next_page_size).is_some() && !source_db.is_in_memory_db() {
@@ -20259,7 +20270,7 @@ fn op_vacuum_into_inner(
                     } else {
                         page_size
                     };
-                let page_size = if reserved_space > 32 && page_size == 512 {
+                let page_size = if reserved_bytes > 32 && page_size == 512 {
                     1024
                 } else {
                     page_size
@@ -20306,19 +20317,6 @@ fn op_vacuum_into_inner(
                             .page_size(PageSize::new(page_size).expect("valid vacuum page size")),
                     )?,
                 };
-                // set reserved_space on destination to match source or use encryption parameters,
-                // if specified. This is important for databases using encryption or checksums.
-                // Must be set before page 1 is allocated (before any schema operations)
-                let (encryption_key, reserved_bytes) =
-                    if let Some(EncryptionOpts { cipher, hexkey }) = encryption_opts {
-                        let cipher_mode = CipherMode::try_from(cipher.as_str())?;
-                        (
-                            Some(EncryptionKey::from_hex_string(&hexkey)?),
-                            cipher_mode.metadata_size() as u8,
-                        )
-                    } else {
-                        (None, reserved_space)
-                    };
                 let output_conn = match page_codec {
                     Some(codec) => output_db
                         .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec))?,
