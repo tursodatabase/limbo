@@ -10,12 +10,13 @@ use super::{
     },
 };
 use crate::alloc::{TursoIteratorExt, TursoVecExt};
-use crate::ast::RefAct;
 use crate::ast::{self, Expr, SortOrder, SubqueryType, TableInternalId, TriggerEvent};
+use crate::ast::{RefAct, ResolveType};
 use crate::schema::ident::Ident;
 use crate::schema::GeneratedType;
 use crate::translate::plan::{BitSet, ColumnMask, MultiIndexBranchAccess};
 use crate::translate::planner::{table_mask_from_expr, TableMask};
+use crate::translate::stmt_journal::any_effective_replace;
 use crate::{
     function::{AggFunc, Deterministic, Func},
     index_method::{IndexMethodAttachment, IndexMethodCostContext, IndexMethodCostEstimate},
@@ -1778,12 +1779,6 @@ fn update_write_set_reason(
             break 'requires Some(DmlSafetyReason::SubqueryInWhere);
         }
 
-        // REPLACE mode requires ephemeral table because REPLACE deletes conflicting rows,
-        // which can corrupt the iteration order when iterating via an index.
-        if matches!(plan.or_conflict, Some(crate::ast::ResolveType::Replace)) {
-            break 'requires Some(DmlSafetyReason::ReplaceMode);
-        }
-
         let rowid_alias_used = plan.set_clauses.iter().any(|set_clause| {
             set_clause.column_index != ROWID_SENTINEL
                 && btree_table.columns()[set_clause.column_index].is_rowid_alias()
@@ -1792,7 +1787,25 @@ fn update_write_set_reason(
             .set_clauses
             .iter()
             .any(|set_clause| set_clause.column_index == ROWID_SENTINEL);
-        if rowid_alias_used || direct_rowid_update {
+        let updates_rowid = rowid_alias_used || direct_rowid_update;
+
+        // REPLACE deletes the conflicting rows from the table and from all of its
+        // indexes, also from the index that the scan iterates. The REPLACE can come
+        // from the statement (UPDATE OR REPLACE) or from the ON CONFLICT clause of
+        // a constraint that the UPDATE checks. SQLite also turns off its one-pass
+        // UPDATE for both cases (bReplace in update.c).
+        if any_effective_replace(
+            plan.or_conflict.is_some(),
+            plan.or_conflict.unwrap_or(ResolveType::Abort),
+            btree_table
+                .rowid_alias_conflict_clause
+                .filter(|_| updates_rowid),
+            plan.indexes_to_update.iter().map(|idx| idx.on_conflict),
+        ) {
+            break 'requires Some(DmlSafetyReason::ReplaceMode);
+        }
+
+        if updates_rowid {
             break 'requires Some(DmlSafetyReason::KeyMutation);
         }
 
