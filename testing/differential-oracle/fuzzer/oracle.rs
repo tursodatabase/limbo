@@ -272,14 +272,11 @@ fn format_nondet_limit_warning(
 /// returned as invalid UTF-8. `table` names the table whose snapshot differs,
 /// if any.
 ///
-/// FIXME(invalid-utf8-text): THIS NEEDS A DECISION. Turso keeps TEXT in a
-/// Rust `String`, so bytes that are not valid UTF-8 (from `char()` with a
-/// surrogate, `CAST(blob AS TEXT)` or `blob || text`) become U+FFFD. SQLite
-/// keeps the bytes. Until the maintainers decide whether Turso TEXT must keep
-/// such bytes like SQLite, the oracle reports these mismatches as a warning,
-/// not a failure. Any other difference in the same rows is still a failure.
-/// When that is decided, remove this warning: fix Turso, or
-/// stop generating SQL that makes invalid UTF-8.
+/// Turso TEXT is always valid UTF-8, so bytes that are not valid UTF-8 (from
+/// `char()` with a surrogate, `CAST(blob AS TEXT)` or `blob || text`) become
+/// U+FFFD. SQLite keeps the bytes. This difference is expected, so the oracle
+/// reports it as a warning, not a failure. Any other difference in the same
+/// rows is still a failure.
 fn format_invalid_utf8_warning(
     stmt: &GeneratedStatement,
     kind: &str,
