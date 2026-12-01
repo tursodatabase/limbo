@@ -7779,3 +7779,42 @@ fn test_vacuum_into_encryption_expands_512_byte_page(tmp_db: TempDatabase) -> an
     assert_eq!(run_integrity_check(&dest_conn), "ok");
     Ok(())
 }
+
+/// A 512-byte page size that is copied from the source, with no PRAGMA page_size request, also
+/// becomes 1024 when the destination cipher needs more than 32 reserved bytes per page.
+#[test]
+fn test_vacuum_into_encryption_expands_512_byte_source_page() -> anyhow::Result<()> {
+    let tmp_db = TempDatabase::builder()
+        .with_opts(DatabaseOpts::new().with_encryption(true))
+        .with_page_size(512)
+        .build();
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, value TEXT)")?;
+    conn.execute("INSERT INTO t VALUES (1, 'small page')")?;
+    assert_eq!(scalar_i64(&conn, "PRAGMA page_size"), 512);
+
+    let dir = TempDir::new()?;
+    // 48, 28 and 32 reserved bytes.
+    for (cipher, hexkey, expected_page_size) in [
+        ("aegis256", VACUUM_ENC_HEXKEY, 1024),
+        ("aes256gcm", VACUUM_ENC_HEXKEY, 512),
+        ("aegis128l", "00112233445566778899aabbccddeeff", 512),
+    ] {
+        let uri = format!(
+            "file:{}?cipher={cipher}&hexkey={hexkey}",
+            dir.path().join(format!("{cipher}.db")).display()
+        );
+        conn.execute(format!("VACUUM INTO '{uri}'"))?;
+        let (_io, dest_conn) = Connection::from_uri(
+            &uri,
+            DatabaseOpts::new().with_encryption(true),
+            Arc::new(SqliteDialect),
+        )?;
+        let page_size: Vec<(i64,)> = dest_conn.exec_rows("PRAGMA page_size");
+        assert_eq!(page_size, vec![(expected_page_size,)], "{cipher}");
+        let rows: Vec<(i64, String)> = dest_conn.exec_rows("SELECT id, value FROM t");
+        assert_eq!(rows, vec![(1, "small page".to_string())], "{cipher}");
+        assert_eq!(run_integrity_check(&dest_conn), "ok", "{cipher}");
+    }
+    Ok(())
+}
