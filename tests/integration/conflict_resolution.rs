@@ -1098,6 +1098,55 @@ fn test_ipk_replace_with_index_fail(tmp_db: TempDatabase) -> anyhow::Result<()> 
     Ok(())
 }
 
+/// With an UPSERT clause that does not handle rowid conflicts, the INTEGER
+/// PRIMARY KEY ON CONFLICT REPLACE check still runs after the UNIQUE ON
+/// CONFLICT FAIL check, so FAIL fires before the old row is deleted. SQLite
+/// 3.50, which rusqlite bundles, removes the old row's index entries first,
+/// so this test does not compare with it.
+#[turso_macros::test]
+fn test_ipk_replace_with_index_fail_and_upsert(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    use rusqlite::types::Value::{Integer, Text};
+    drop(tmp_db);
+
+    let label = "ipk_replace_index_fail_upsert";
+    let limbo_db = TempDatabase::builder()
+        .with_db_name(format!("{label}.db"))
+        .build();
+    let limbo_conn = limbo_db.connect_limbo();
+    limbo_conn.prepare_execute_batch(
+        "CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT REPLACE, \
+                        b UNIQUE ON CONFLICT FAIL, c UNIQUE); \
+         INSERT INTO t VALUES (1, 'x', 1), (2, 'y', 2);",
+    )?;
+
+    // Conflicts on the rowid (2) and on b ('x'); the upsert targets c.
+    let err = limbo_try_exec(
+        &limbo_conn,
+        "INSERT INTO t VALUES (2, 'x', 3) ON CONFLICT(c) DO NOTHING",
+    )
+    .expect_err("the FAIL constraint on b must fire");
+    assert!(
+        err.contains("UNIQUE constraint failed: t.b"),
+        "[{label}] unexpected error: {err}"
+    );
+    assert_eq!(
+        limbo_exec_rows(&limbo_conn, "SELECT * FROM t ORDER BY a"),
+        vec![
+            vec![Integer(1), Text("x".into()), Integer(1)],
+            vec![Integer(2), Text("y".into()), Integer(2)],
+        ],
+        "[{label}] the old row must stay"
+    );
+
+    let db_path = limbo_db.path.clone();
+    drop(limbo_conn);
+    drop(limbo_db);
+    let ic = sqlite_integrity_check(&db_path);
+    assert_eq!(ic, "ok", "[{label}] integrity_check: {ic}");
+
+    Ok(())
+}
+
 /// Index ON CONFLICT REPLACE + another index ON CONFLICT ABORT on different
 /// columns: ABORT should fire before REPLACE deletes (REPLACE-last ordering).
 #[turso_macros::test]
