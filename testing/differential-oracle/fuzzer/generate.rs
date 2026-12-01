@@ -328,14 +328,18 @@ impl SqlGenerator for SqlGenBackend {
             // SQLite re-resolves every stored index and trigger during a table
             // rename, column rename, or column drop, and rejects the ALTER if
             // one no longer resolves. Two situations hit this:
-            //   - Turso bug: a trigger body refers to a table that was dropped
-            //     earlier, and Turso accepted an ALTER that SQLite rejects.
-            //     The fuzzer records the table a trigger belongs to, but not
-            //     every table and column its body uses, so it cannot tell
-            //     whether a DROP left a trigger broken. This does not
-            //     reproduce now: after `CREATE TRIGGER tr AFTER INSERT ON a
-            //     BEGIN INSERT INTO b VALUES (new.x); END; DROP TABLE b`,
-            //     both engines reject `ALTER TABLE a RENAME COLUMN x TO z`.
+            //   - Turso bug: Turso does not check the triggers during these
+            //     ALTER actions, so it accepts an ALTER that SQLite rejects
+            //     when some trigger no longer resolves:
+            //       CREATE TABLE t(a, b);
+            //       CREATE TRIGGER tr AFTER DELETE ON t WHEN b BEGIN SELECT 1; END;
+            //       CREATE TABLE u(x);
+            //       ALTER TABLE u RENAME COLUMN x TO y;
+            //     SQLite 3.50.4 and 3.54.1 reject the ALTER with "error in
+            //     trigger tr: no such column: b"; Turso accepts it. The
+            //     generator can write such a trigger (a bare column in WHEN,
+            //     or a body that uses a table dropped later), so no ALTER
+            //     action of this kind is generated while any trigger exists.
             //   - SQLite bug, in 3.50.4 and still in 3.54.1: a TEMP table
             //     shadows a permanent table of the same name, and SQLite
             //     re-resolves an index on the permanent table against the temp
