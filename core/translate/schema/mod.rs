@@ -865,7 +865,7 @@ pub(crate) fn check_column_type(
         Some(ast::TypeSize::MaxSize(_)) => 1,
         None => 0,
     };
-    if provided != expected {
+    if provided != expected && !(provided == 0 && td.params_optional) {
         bail_parse_error!(
             "type \"{}\" requires {} parameter(s), got {}",
             type_name,
@@ -3668,6 +3668,7 @@ pub(crate) fn type_def_uses_type(type_def: &TypeDef, registry_key: &str) -> Resu
         output: _,
         representation: _,
         subscript: _,
+        params_optional: _,
         can_be_rowid_alias: _,
         array_element: _,
         sql: _,
