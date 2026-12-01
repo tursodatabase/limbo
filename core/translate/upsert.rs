@@ -12,7 +12,7 @@ use super::emitter::gencol::{
 };
 use super::emitter::new_values::{emit_input_conversion, StatementValues};
 use super::insert::column_default_expr;
-use crate::alloc::{TryClone, TursoIteratorExt};
+use crate::alloc::{TryClone, TursoFromIterator, TursoIteratorExt};
 use crate::error::{SQLITE_CONSTRAINT_PRIMARYKEY, SQLITE_ERROR};
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{
@@ -625,16 +625,48 @@ pub fn emit_upsert(
                 extra_amount: num_cols - 1,
             });
             // A rowid conflict can start this DO UPDATE before the values are
-            // converted and encoded. The copy then already holds the values
-            // the user gave, so it is not decoded. The SET values are converted
-            // and type checked as in an UPDATE.
-            let not_encoded = program.allocate_label();
+            // converted and encoded. Convert, type check and encode the values
+            // of the columns with a custom type in the copy then, as the INSERT
+            // would, so that excluded.column is the decoded encoded value
+            // whichever conflict starts the DO UPDATE.
             if let Some(row_encoded_reg) = ctx.row_encoded_reg {
-                program.emit_insn(Insn::IfNot {
+                let encoded = program.allocate_label();
+                program.emit_insn(Insn::If {
                     reg: row_encoded_reg,
-                    target_pc: not_encoded,
+                    target_pc: encoded,
                     jump_if_null: false,
                 });
+                let custom_type_columns = ColumnMask::try_from_iter(
+                    bt.columns()
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, column)| {
+                            !column.is_generated()
+                                && resolver
+                                    .schema()
+                                    .column_has_custom_type(column, bt.is_strict)
+                        })
+                        .map(|(i, _)| i),
+                )?;
+                emit_input_conversion(
+                    program,
+                    resolver,
+                    &bt,
+                    decoded_excluded,
+                    &layout,
+                    StatementValues::Only(&custom_type_columns),
+                    &[],
+                )?;
+                crate::translate::expr::emit_custom_type_encode_columns(
+                    program,
+                    resolver,
+                    bt.columns(),
+                    decoded_excluded,
+                    Some(&custom_type_columns),
+                    &bt.name.to_ascii_lowercase(),
+                    &layout,
+                )?;
+                program.preassign_label_to_next_insn(encoded);
             }
             crate::translate::expr::emit_custom_type_decode_columns(
                 program,
@@ -644,7 +676,6 @@ pub fn emit_upsert(
                 None,
                 &layout,
             )?;
-            program.preassign_label_to_next_insn(not_encoded);
             (Some(decoded_current), Some(decoded_excluded))
         } else {
             (None, None)
