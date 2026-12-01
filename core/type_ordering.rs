@@ -10,7 +10,9 @@
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 
-use crate::numeric::decimal::{numeric_compare, numeric_compare_operands, numeric_hash};
+use crate::numeric::decimal::{
+    numeric_check_stored, numeric_compare, numeric_compare_operands, numeric_hash,
+};
 use crate::numeric::Numeric;
 use crate::types::AsValueRef;
 use crate::vdbe::array::{parse_text_array_of_texts_value, parse_text_array_value};
@@ -142,6 +144,15 @@ impl TypeOrdering {
 
     pub fn hash<H: Hasher>(self, value: ValueRef, mut state: &mut H) {
         (self.0.hash)(value, &mut state)
+    }
+
+    /// Fails for a stored value that the type cannot read and so cannot order.
+    pub fn check_stored(self, value: ValueRef) -> crate::Result<()> {
+        if self == Self::NUMERIC {
+            numeric_check_stored(value)
+        } else {
+            Ok(())
+        }
     }
 }
 

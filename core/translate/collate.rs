@@ -125,6 +125,15 @@ impl CollationSeq {
         }
     }
 
+    /// Fails for a stored value that the order of its type cannot read.
+    #[inline(always)]
+    pub fn check_stored(self, value: ValueRef) -> Result<()> {
+        match self {
+            Self::Type(ordering) => ordering.check_stored(value),
+            Self::Text(_) => Ok(()),
+        }
+    }
+
     /// [Self::compare] for the two sides of a comparison operator, which
     /// fails where the type's [TypeOrdering::compare_operands] does.
     #[inline(always)]

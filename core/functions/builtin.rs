@@ -14,10 +14,7 @@ use crate::info;
 #[cfg(feature = "json")]
 use crate::json;
 use crate::namespace::{mangle_name, NamespaceId};
-use crate::numeric::decimal::{
-    bigdecimal_to_blob, blob_to_bigdecimal, check_numeric_limits, format_numeric,
-    numeric_from_value, validate_precision_scale, MAX_FRACTION_DIGITS,
-};
+use crate::numeric::decimal::Decimal;
 use crate::numeric::Numeric;
 use crate::stats::StatAccum;
 use crate::translate::roles;
@@ -31,7 +28,6 @@ use crate::vdbe::array::{
 use crate::vdbe::value::{sqlite_bytes_prefix, SqliteUtf8Chars};
 use crate::vdbe::{registers_to_ref_values, Register};
 use crate::{LimboError, Value, ValueRef};
-use bigdecimal::Zero;
 use branches::{mark_unlikely, unlikely};
 use std::borrow::Cow;
 use std::sync::atomic::Ordering;
@@ -1122,31 +1118,17 @@ pub fn call_builtin_scalar(
             Ok(match (lhs_val, rhs_val) {
                 (Value::Null, _) | (_, Value::Null) => Value::Null,
                 _ => {
-                    let a = numeric_from_value(lhs_val)?;
-                    let b = numeric_from_value(rhs_val)?;
-                    let (a_scale, b_scale) =
-                        (a.fractional_digit_count(), b.fractional_digit_count());
-                    let res = match func {
-                        ScalarFunc::NumericAdd => (a + b).with_scale(a_scale.max(b_scale)),
-                        ScalarFunc::NumericSub => (a - b).with_scale(a_scale.max(b_scale)),
-                        ScalarFunc::NumericMul => (a * b).with_scale_round(
-                            (a_scale + b_scale).min(MAX_FRACTION_DIGITS),
-                            bigdecimal::RoundingMode::HalfUp,
-                        ),
-                        ScalarFunc::NumericDiv | ScalarFunc::NumericMod => {
-                            if b.is_zero() {
-                                return Err(LimboError::DivisionByZero);
-                            }
-                            if matches!(func, ScalarFunc::NumericDiv) {
-                                a / b
-                            } else {
-                                (a % b).with_scale(a_scale.max(b_scale))
-                            }
-                        }
+                    let left = Decimal::from_value(lhs_val)?;
+                    let right = Decimal::from_value(rhs_val)?;
+                    let result = match func {
+                        ScalarFunc::NumericAdd => left.add(&right),
+                        ScalarFunc::NumericSub => left.sub(&right),
+                        ScalarFunc::NumericMul => left.mul(&right),
+                        ScalarFunc::NumericDiv => left.div(&right),
+                        ScalarFunc::NumericMod => left.rem(&right),
                         _ => unreachable!(),
-                    };
-                    check_numeric_limits(&res)?;
-                    Value::build_text(format_numeric(&res))
+                    }?;
+                    Value::build_text(result.to_string())
                 }
             })
         }
@@ -1154,7 +1136,7 @@ pub fn call_builtin_scalar(
             check_arg_count(args, 1)?;
             Ok(match args[0].get_value() {
                 Value::Null => Value::Null,
-                val => Value::build_text(format_numeric(&-numeric_from_value(val)?)),
+                val => Value::build_text(Decimal::from_value(val)?.neg().to_string()),
             })
         }
         ScalarFunc::DatePlus | ScalarFunc::DateMinus | ScalarFunc::DateDiff => {
@@ -1332,10 +1314,7 @@ pub(crate) fn exec_validate_ipaddr(value: &Value) -> crate::Result<Value> {
 pub(crate) fn exec_numeric_encode(value: &Value) -> crate::Result<Value> {
     Ok(match value {
         Value::Null => Value::Null,
-        other => {
-            let bd = numeric_from_value(other)?;
-            Value::from_blob(bigdecimal_to_blob(&bd))
-        }
+        other => Value::from_blob(Decimal::from_value(other)?.to_blob()),
     })
 }
 
@@ -1349,7 +1328,7 @@ pub(crate) fn exec_numeric_fit(
     Ok(match value {
         Value::Null => Value::Null,
         Value::Blob(stored) => {
-            let bd = blob_to_bigdecimal(stored)?;
+            let value = Decimal::from_blob(stored)?;
             let (
                 Value::Numeric(Numeric::Integer(precision)),
                 Value::Numeric(Numeric::Integer(scale)),
@@ -1359,8 +1338,7 @@ pub(crate) fn exec_numeric_fit(
                     "numeric_fit: precision and scale must be integers".to_string(),
                 ));
             };
-            let fitted = validate_precision_scale(&bd, *precision, *scale)?;
-            Value::from_blob(bigdecimal_to_blob(&fitted))
+            Value::from_blob(value.fit(*precision, *scale)?.to_blob())
         }
         other => {
             return Err(LimboError::InternalError(format!(
@@ -1375,7 +1353,7 @@ pub(crate) fn exec_numeric_fit(
 pub(crate) fn exec_numeric_decode(value: &Value) -> crate::Result<Value> {
     Ok(match value {
         Value::Null => Value::Null,
-        Value::Blob(b) => Value::build_text(format_numeric(&blob_to_bigdecimal(b)?)),
+        Value::Blob(b) => Value::build_text(Decimal::from_blob(b)?.to_string()),
         other => {
             return Err(LimboError::Constraint(format!(
                 "numeric_decode: expected blob, got \"{other}\""

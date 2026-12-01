@@ -2904,12 +2904,19 @@ where
             Some(v) => v,
             None => break,
         };
-        let cmp = cmp_in_column(&l?.as_value_ref(), &r?.as_value_ref(), col_info);
+        let cmp = try_cmp_in_column(&l?.as_value_ref(), &r?.as_value_ref(), col_info)?;
         if !cmp.is_eq() {
             return Ok(cmp);
         }
     }
     Ok(std::cmp::Ordering::Equal)
+}
+
+/// [cmp_in_column] that fails for a stored value its type cannot read.
+pub fn try_cmp_in_column(a: &ValueRef, b: &ValueRef, key: &KeyInfo) -> Result<Ordering> {
+    key.collation.check_stored(*a)?;
+    key.collation.check_stored(*b)?;
+    Ok(cmp_in_column(a, b, key))
 }
 
 pub fn cmp_in_column(a: &ValueRef, b: &ValueRef, key: &KeyInfo) -> Ordering {
@@ -3447,6 +3454,8 @@ where
         };
 
         let key_info = &index_info.key_info[field_idx];
+        key_info.collation.check_stored(lhs_value)?;
+        key_info.collation.check_stored(*rhs_value)?;
         let comparison = key_info.collation.compare(lhs_value, *rhs_value);
 
         let final_comparison = cmp_with_sort(comparison, &lhs_value, rhs_value, key_info);

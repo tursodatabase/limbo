@@ -145,7 +145,7 @@ Turso provides several built-in custom types available in STRICT tables:
 | `time` | TEXT | ISO 8601 time (HH:MM:SS) |
 | `timestamp` | TEXT | ISO 8601 datetime |
 | `varchar(N)` | TEXT | Text with maximum length constraint |
-| `numeric(P,S)` | BLOB | Fixed-point decimal with precision and scale |
+| `numeric(P,S)` | BLOB | Exact decimal with precision and scale, with the rules of PostgreSQL's `numeric` |
 | `smallint` | INTEGER | Integer constrained to -32768..32767 |
 | `boolean` | INTEGER | Integer constrained to 0 or 1 |
 | `uuid` | BLOB | UUID stored as 16-byte blob, displayed as string |
