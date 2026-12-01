@@ -74,16 +74,15 @@ impl TursoDatabaseAsyncOperation {
         let result = self.generator.lock().unwrap().resume()?;
         Ok(result.status)
     }
-    pub fn take_result(&self) -> Result<TursoAsyncOperationResult, TursoError> {
-        match self.response.lock().unwrap().take() {
-            Some(response) => Ok(response),
-            None => Err(TursoError::Misuse("operation has no result".to_string())),
-        }
+    /// Takes the result of a finished operation. Returns `None` if the
+    /// operation has no result or the result was already taken.
+    pub fn take_result(&self) -> Option<TursoAsyncOperationResult> {
+        self.response.lock().unwrap().take()
     }
     pub fn take_connection_to_capi(
         &self,
     ) -> Result<*const turso_sdk_kit::capi::c::turso_connection_t, TursoError> {
-        match self.take_result()? {
+        match self.take_result().ok_or_else(no_result_error)? {
             TursoAsyncOperationResult::Connection { connection } => Ok(connection.to_capi()),
             _ => Err(TursoError::Misuse(
                 "unexpected async operation result".to_string(),
@@ -91,7 +90,7 @@ impl TursoDatabaseAsyncOperation {
         }
     }
     pub fn take_changes_to_capi(&self) -> Result<*const c::turso_sync_changes_t, TursoError> {
-        match self.take_result()? {
+        match self.take_result().ok_or_else(no_result_error)? {
             TursoAsyncOperationResult::Changes { changes } => {
                 if changes.empty() {
                     Ok(std::ptr::null())
@@ -221,6 +220,10 @@ impl<F: std::future::Future<Output = turso_sync_engine::Result<()>>> TursoAsyncO
             }
         }
     }
+}
+
+fn no_result_error() -> TursoError {
+    TursoError::Misuse("operation has no result".to_string())
 }
 
 /// A database error keeps its kind, so that the caller can tell Busy from
