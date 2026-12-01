@@ -2419,9 +2419,9 @@ fn check_aliased_aggregate_misuse(
                 name,
                 args,
                 distinctness: _distinctness,
-                order_by: _order_by,
+                order_by,
                 within_group: _within_group,
-                filter_over: _filter_over,
+                filter_over,
             } => {
                 let is_agg = matches!(
                     crate::function::Func::resolve_function(name.as_str(), args.len()),
@@ -2431,17 +2431,23 @@ fn check_aliased_aggregate_misuse(
                     for arg in args.iter() {
                         find_aliased_aggregate_ref(arg, result_columns)?;
                     }
+                    for sorted in order_by.iter() {
+                        find_aliased_aggregate_ref(&sorted.expr, result_columns)?;
+                    }
+                    if let Some(filter) = &filter_over.filter_clause {
+                        find_aliased_aggregate_ref(filter, result_columns)?;
+                    }
                     return Ok(WalkControl::SkipChildren);
                 }
             }
-            Expr::FunctionCallStar {
-                name,
-                filter_over: _filter_over,
-            } => {
+            Expr::FunctionCallStar { name, filter_over } => {
                 if matches!(
                     crate::function::Func::resolve_function(name.as_str(), 0),
                     Ok(Some(crate::function::Func::Agg(_)))
                 ) {
+                    if let Some(filter) = &filter_over.filter_clause {
+                        find_aliased_aggregate_ref(filter, result_columns)?;
+                    }
                     return Ok(WalkControl::SkipChildren);
                 }
             }
