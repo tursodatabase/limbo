@@ -7478,6 +7478,36 @@ impl YieldInjector for YieldOnEveryOtherTransactionStart {
 const VACUUM_ENC_CIPHER: &str = "aegis256";
 const VACUUM_ENC_HEXKEY: &str = "b1bbfda4f589dc9daaf004fe21111e00dc00c98237102f5c7002a5669fc76327";
 
+#[test]
+fn test_vacuum_into_encryption_requires_opt_in() -> anyhow::Result<()> {
+    let tmp_db = TempDatabase::builder()
+        .with_opts(DatabaseOpts::new())
+        .build();
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, value TEXT)")?;
+    conn.execute("INSERT INTO t VALUES (1, 'secret')")?;
+
+    let dest_dir = TempDir::new()?;
+    let dest_path = dest_dir.path().join("encrypted.db");
+    let uri = format!(
+        "file:{}?cipher={VACUUM_ENC_CIPHER}&hexkey={VACUUM_ENC_HEXKEY}",
+        dest_path.display()
+    );
+    let err = conn
+        .execute(format!("VACUUM INTO '{uri}'"))
+        .expect_err("destination encryption should require the encryption feature");
+
+    assert!(matches!(
+        err,
+        LimboError::InvalidArgument(ref message) if message == "encryption is an opt in feature"
+    ));
+    assert!(
+        !dest_path.exists(),
+        "invalid encryption options must not create a destination file"
+    );
+    Ok(())
+}
+
 /// VACUUM INTO with cipher+hexkey produces an encrypted destination: the rows
 /// can be read back with the matching key, and the on-disk bytes do not contain
 /// the plaintext sentinel string.

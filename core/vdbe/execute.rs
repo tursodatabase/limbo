@@ -20279,8 +20279,6 @@ fn op_vacuum_into_inner(
                 // Mirror source feature flags to the output so schema replay
                 // can resolve custom types, generated columns, vtab modules, etc.
                 let output_opts = vacuum_target_opts_from_source(&source_db);
-                let output_opts = output_opts
-                    .with_encryption(output_opts.enable_encryption || encryption_opts.is_some());
 
                 let (io, dest_path): (Arc<dyn crate::IO>, String) = if output_in_memory {
                     (

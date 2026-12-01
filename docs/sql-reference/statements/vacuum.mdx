@@ -126,6 +126,8 @@ VACUUM INTO ?1;
 
 Bind `?1` to `file:backup-encrypted.db?cipher=aegis256&hexkey=YOUR_HEX_KEY` through the client API. Do not put a real key directly in the SQL text because SQL statements can appear in debug logs and command history. Applications should also avoid logging expanded SQL or bound parameter values that contain keys.
 
+Built-in encryption is experimental and must be [enabled before use](/docs/sql-reference/experimental-features). For the CLI, pass `--experimental-encryption` when opening the source database.
+
 Open `backup-encrypted.db` using the same cipher and key. The destination key can differ from the source key, and the source can also be unencrypted.
 
 ### Vacuum an Attached Database Into a New File
@@ -173,6 +175,7 @@ VACUUM;
 | `unable to open database: <path>` | The `VACUUM INTO` URI has `mode=ro` or `mode=rw`, which cannot create the destination. |
 | `hexkey is required when cipher is provided` | The destination URI specifies a cipher without a key. |
 | `cipher is required when hexkey is provided` | The destination URI specifies a key without a cipher. |
+| `encryption is an opt in feature` | The destination URI requests encryption, but encryption was not enabled when opening the source database. |
 | `non-text filename` | The `VACUUM INTO` destination expression did not evaluate to text, for example `NULL`, a number, or a blob. |
 | `no such database: <name>` | `VACUUM <schema> INTO` referenced an unknown schema. |
 
