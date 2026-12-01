@@ -50,9 +50,8 @@ test app-checkpoint-of-conflicting-update {
     }
 }
 
-# After the app truncates the WAL, the WAL watermark of the sync engine is past the end of
-# the WAL, and every later pull fails.
-@skip "fails on main: a pull after PRAGMA wal_checkpoint(TRUNCATE) fails with unable to checkpoint synced portion of WAL"
+# The app checkpoint only copies frames that are synced with the remote, so the WAL watermark
+# of the sync engine stays inside the WAL and later pulls work.
 test app-checkpoint-after-pull-then-second-pull {
     server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
     a init
@@ -83,5 +82,35 @@ test app-checkpoint-after-pull-then-second-pull {
         1|remote1
         2|remote2
         3|remote3
+    }
+}
+
+test app-checkpoint-passive-and-full-then-pull {
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    a init
+    server exec INSERT INTO t VALUES (1, 'remote1');
+    a pull
+    a.w exec INSERT INTO t VALUES (10, 'local');
+    a.w exec PRAGMA wal_checkpoint(PASSIVE);
+    a.w exec PRAGMA wal_checkpoint(FULL);
+    a.w exec PRAGMA wal_checkpoint(PASSIVE);
+    server exec INSERT INTO t VALUES (2, 'remote2');
+    a pull
+    a.w exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|remote1
+        2|remote2
+        10|local
+    }
+    a.w exec PRAGMA integrity_check;
+    expect {
+        ok
+    }
+    a push
+    server exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|remote1
+        2|remote2
+        10|local
     }
 }
