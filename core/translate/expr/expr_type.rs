@@ -17,7 +17,7 @@ use crate::translate::emitter::Resolver;
 use crate::translate::expr_context::TableMetadata;
 use crate::translate::plan::{Plan, SelectPlan, TableReferences};
 use crate::type_ordering::TypeOrdering;
-use crate::types::{Conversion, StorageClass, StrictType};
+use crate::types::{Conversion, StorageClass, StrictType, TextOutput};
 use crate::vdbe::affinity::Affinity;
 use crate::{Result, SymbolTable};
 
@@ -120,6 +120,31 @@ impl ExprType {
                 element: Box::new(element),
                 dimensions,
             },
+        }
+    }
+
+    /// The OUTPUT of the element type of a one-dimensional array. A condition
+    /// is a value of the schema's type for conditions, and a domain has the
+    /// OUTPUT of its base type.
+    pub(crate) fn element_output(&self, schema: &Schema) -> Option<TextOutput> {
+        let Self::Array {
+            element,
+            dimensions: 1,
+        } = self
+        else {
+            return None;
+        };
+        element.output(schema)
+    }
+
+    /// The OUTPUT of a value of this type, when the type is not an array.
+    pub(crate) fn output(&self, schema: &Schema) -> Option<TextOutput> {
+        match self {
+            Self::Custom { type_def, .. } => schema.type_output(&type_def.name, true),
+            Self::Builtin(BuiltinType::Boolean) => {
+                schema.type_output(&schema.type_of_conditions()?.name, true)
+            }
+            _ => None,
         }
     }
 
@@ -679,16 +704,33 @@ fn base_table_column_type(
         ) {
             return None;
         }
-        return Some(column_type(
-            table.get_column_at(column)?,
-            table.is_strict(),
-            env.schema(),
-        ));
+        return Some(table_column_type(table, table.get_column_at(column)?, env));
     }
     if table.is_self_table() {
         return env.self_table_column_type(column);
     }
     None
+}
+
+/// The type of a column of `table`, which for a virtual table is its declared registered type.
+fn table_column_type(table: &Table, column: &Column, env: &TypeEnv) -> ExprType {
+    let schema = env.schema();
+    let declared = matches!(table, Table::Virtual(_))
+        && env.resolver().is_some_and(|resolver| {
+            resolver
+                .catalog
+                .dialect
+                .virtual_columns_have_declared_types()
+        });
+    if declared {
+        if let Some(type_def) = schema.get_type_def_unchecked(&column.ty_str) {
+            return ExprType::Custom {
+                type_def: Arc::clone(type_def),
+                params: column.ty_params.clone(),
+            };
+        }
+    }
+    column_type(column, table.is_strict(), schema)
 }
 
 /// The type of a struct field or union variant, as declared in CREATE TYPE.
@@ -735,9 +777,9 @@ pub(crate) fn type_ordering(ty: &ExprType, schema: &Schema) -> Option<TypeOrderi
                 ExprType::Builtin(BuiltinType::Text) | ExprType::Untyped
             );
             Some(if element_is_text {
-                TypeOrdering::TextArray
+                TypeOrdering::TEXT_ARRAY
             } else {
-                TypeOrdering::Array
+                TypeOrdering::ARRAY
             })
         }
         ExprType::Builtin(_)
@@ -863,11 +905,14 @@ fn binary_type(
         | Operator::ArrayOverlap => ExprType::Builtin(BuiltinType::Boolean),
         // `||` joins arrays when either side is an array.
         Operator::Concat => {
-            let lhs = type_of(lhs, env);
+            let types = [type_of(lhs, env), type_of(rhs, env)];
+            if let Some(ty) = custom_operator_type(expr, &types, env) {
+                return ty;
+            }
+            let [lhs, rhs] = types.map(|ty| array_valued_type(ty, env.schema()));
             if lhs.is_array() {
                 return lhs;
             }
-            let rhs = type_of(rhs, env);
             if rhs.is_array() {
                 return rhs;
             }
@@ -885,6 +930,24 @@ fn binary_type(
         // `->>` gives the SQL value it extracts, whose kind varies.
         Operator::ArrowRightShift => affinity_type(expr, env),
     }
+}
+
+/// The array that a value of `ty` is when its type has arrays as values, else `ty`.
+pub(crate) fn array_valued_type(ty: ExprType, schema: &Schema) -> ExprType {
+    let ExprType::Custom { type_def, .. } = &ty else {
+        return ty;
+    };
+    let Some(element) = type_def.array_element.as_deref() else {
+        return ty;
+    };
+    let scalar = match schema.get_type_def_unchecked(element) {
+        Some(type_def) => ExprType::Custom {
+            type_def: Arc::clone(type_def),
+            params: Vec::new(),
+        },
+        None => ExprType::Builtin(builtin_type_of_affinity(Affinity::of_written_type(element))),
+    };
+    ExprType::array(scalar, 1)
 }
 
 /// The type of the operator expression `expr` when a custom type's function runs
@@ -1906,6 +1969,7 @@ mod tests {
             Arc::new(DialectThatCannotParse),
             None,
             crate::security::roles::RoleId::SUPERUSER,
+            crate::statement::StatementOrigin::InternalHelper,
         );
         let env = TypeEnv::new(None, &resolver);
         let mismatches: Vec<String> = cases

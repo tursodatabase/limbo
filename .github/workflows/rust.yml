@@ -357,6 +357,48 @@ jobs:
       - name: Run conn_raw_api-gated core tests
         run: cargo nextest run -p turso_core --features conn_raw_api --locked --no-fail-fast --failure-output=final
 
+  synctest:
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Setup mold linker
+        uses: "./.github/shared/setup-mold"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: "v1-rust-synctest"
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: useblacksmith/setup-node@v5
+        with:
+          node-version: 24
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: testing/synctest/drivers/go/go.sum
+      - name: Build tursodb and synctest
+        run: cargo build --locked --bin tursodb --bin synctest
+      - name: Run sync scenarios (rust)
+        run: target/debug/synctest run testing/synctest/tests
+      - name: Build the JavaScript driver
+        working-directory: bindings/javascript
+        run: |
+          node .yarn/releases/yarn-4.9.2.cjs install
+          node .yarn/releases/yarn-4.9.2.cjs workspace @tursodatabase/database-common build
+          node .yarn/releases/yarn-4.9.2.cjs workspace @tursodatabase/sync-common build
+          cd sync/packages/native
+          npx napi build --platform --esm --manifest-path ../../Cargo.toml --output-dir .
+          npm exec tsc
+      - name: Run sync scenarios (js)
+        run: target/debug/synctest run --runner js testing/synctest/tests
+      - name: Build the Go driver
+        run: |
+          cargo build --locked -p turso_sync_sdk_kit
+          go -C testing/synctest/drivers/go build -o ../../../../target/synctest-go-driver .
+      - name: Run sync scenarios (go)
+        run: target/debug/synctest run --runner go testing/synctest/tests
+
   # stress-nondeterminism-check:
   #   runs-on: blacksmith-4vcpu-ubuntu-2404
   #   timeout-minutes: 15

@@ -356,7 +356,7 @@ pub fn is_memory_like(path: &str) -> bool {
     path.starts_with(":memory:") || path.starts_with("file::memory:") || path.is_empty()
 }
 
-/// Creates a read completion for database header reads that checks for short reads.
+/// Creates a read completion for a read of page 1 that fails on a short read.
 /// The header is always on page 1, so this function hardcodes that page index.
 fn new_header_read_completion(buf: Arc<Buffer>) -> Completion {
     let expected = buf.len();
@@ -440,6 +440,9 @@ pub(crate) enum DbHeaderReadState {
     Reading {
         buf: Arc<Buffer>,
         completion: Completion,
+        /// The number of bytes that the read got from the file. It is set
+        /// when the read completes.
+        bytes_read: Arc<AtomicUsize>,
     },
 }
 
@@ -2469,21 +2472,13 @@ impl Database {
                             let flags = self.open_flags;
                             let shared_authority = self.open_shared_wal_coordination_for_open()?;
                             if let Some(authority) = shared_authority.as_ref() {
-                                if !authority.frame_index_overflowed() {
-                                    WalFileShared::open_shared_from_authority_if_exists(
-                                        &self.io,
-                                        &self.wal_path,
-                                        flags,
-                                        authority,
-                                        &self.db_file,
-                                    )?
-                                } else {
-                                    WalFileShared::open_shared_if_exists(
-                                        &self.io,
-                                        &self.wal_path,
-                                        flags,
-                                    )?
-                                }
+                                WalFileShared::open_shared_from_authority_if_exists(
+                                    &self.io,
+                                    &self.wal_path,
+                                    flags,
+                                    authority,
+                                    &self.db_file,
+                                )?
                             } else {
                                 WalFileShared::open_shared_if_exists(
                                     &self.io,
@@ -2627,17 +2622,13 @@ impl Database {
             #[cfg(host_shared_wal)]
             {
                 if let Some(authority) = shared_authority.as_ref() {
-                    if !authority.frame_index_overflowed() {
-                        WalFileShared::open_shared_from_authority_if_exists(
-                            &self.io,
-                            &self.wal_path,
-                            flags,
-                            authority,
-                            &self.db_file,
-                        )?
-                    } else {
-                        WalFileShared::open_shared_if_exists(&self.io, &self.wal_path, flags)?
-                    }
+                    WalFileShared::open_shared_from_authority_if_exists(
+                        &self.io,
+                        &self.wal_path,
+                        flags,
+                        authority,
+                        &self.db_file,
+                    )?
                 } else {
                     WalFileShared::open_shared_if_exists(&self.io, &self.wal_path, flags)?
                 }
@@ -3113,6 +3104,7 @@ impl Database {
             enable_load_extension: AtomicBool::new(self.can_load_extensions()),
             fk_pragma: AtomicBool::new(false),
             namespace_being_dropped: RwLock::new(None),
+            defer_fk_pragma: AtomicBool::new(false),
             fk_deferred_violations: AtomicIsize::new(0),
             triggers_enabled: AtomicBool::new(true),
             writes_stored_values: AtomicBool::new(false),
@@ -3121,6 +3113,7 @@ impl Database {
             n_active_blob_statements: AtomicI32::new(0),
             n_active_read_statements: AtomicI32::new(0),
             n_active_destroy_statements: AtomicI32::new(0),
+            n_active_mvcc_commits: AtomicI32::new(0),
             statement_activity: Arc::new(Mutex::new(
                 crate::connection::StatementActivity::default(),
             )),
@@ -3161,30 +3154,55 @@ impl Database {
                         "header read must be a multiple of 512 for O_DIRECT"
                     );
                     let buf = Arc::new(Buffer::new_temporary(PageSize::MIN as usize));
-                    let c = new_header_read_completion(buf.clone());
+                    let bytes_read = Arc::new(AtomicUsize::new(0));
+                    // A short read is not an error of the completion here. An
+                    // I/O back end that completes the read later, such as
+                    // io_uring, gives the error of the completion to the caller
+                    // that waits for it, and then this state machine does not
+                    // run again to return `DbHeaderRead::Short`.
+                    let c = {
+                        let bytes_read = bytes_read.clone();
+                        Completion::new_read(buf.clone(), move |res| {
+                            if let Ok((_buf, n)) = res {
+                                bytes_read.store(n as usize, Ordering::Release);
+                            }
+                            None
+                        })
+                    };
                     let c = self.db_file.read_header(c)?;
-                    *st = DbHeaderReadState::Reading { buf, completion: c };
+                    *st = DbHeaderReadState::Reading {
+                        buf,
+                        completion: c,
+                        bytes_read,
+                    };
                 }
                 DbHeaderReadState::Reading { completion, .. } => {
-                    let err = completion.get_error();
-                    if err.is_none() && !completion.succeeded() {
-                        let c = completion.clone();
-                        io_yield_one!(c);
+                    if let Some(err) = completion.get_error() {
+                        return Err(err.into());
                     }
-                    let DbHeaderReadState::Reading { buf, .. } = std::mem::take(st) else {
+                    if !completion.succeeded() {
+                        io_yield_one!(completion.clone());
+                    }
+                    let DbHeaderReadState::Reading {
+                        buf, bytes_read, ..
+                    } = std::mem::take(st)
+                    else {
                         unreachable!("header read state must be Reading here");
                     };
-                    return match err {
-                        None => Ok(IOResult::Done(DbHeaderRead::Full(buf))),
-                        Some(err @ CompletionError::ShortRead { actual, .. }) => {
-                            Ok(IOResult::Done(DbHeaderRead::Short {
-                                buf,
-                                len: actual,
-                                err,
-                            }))
-                        }
-                        Some(err) => Err(err.into()),
-                    };
+                    let expected = buf.len();
+                    let actual = bytes_read.load(Ordering::Acquire);
+                    if actual >= expected {
+                        return Ok(IOResult::Done(DbHeaderRead::Full(buf)));
+                    }
+                    return Ok(IOResult::Done(DbHeaderRead::Short {
+                        buf,
+                        len: actual,
+                        err: CompletionError::ShortRead {
+                            page_idx: 1, // header is on page 1
+                            expected,
+                            actual,
+                        },
+                    }));
                 }
             }
         }
@@ -3737,7 +3755,18 @@ impl Database {
                         if let Some(page_size) =
                             self.pager_state.page_size().filter(|_| use_cached_header)
                         {
+                            // The key check needs no I/O, so a wrong key fails before any read.
                             let mut context = self.pager_state.verify_encryption_key(key)?;
+                            // Then read the header of an initialized database, although the page
+                            // size is cached. A connect then first waits for this read, before
+                            // its pager takes the WAL read lock for page 1, as for a plaintext
+                            // database. A host that suspends a connect in its first read
+                            // suspends it without that lock, so a blocking checkpoint that runs
+                            // meanwhile does not find a WAL reader. An MVCC checkpoint checks for
+                            // WAL readers only at its WAL step, after it has started.
+                            if self.initialized() {
+                                return_if_io!(self.read_db_header_buf(hdr_st));
+                            }
                             context.set_page_size(page_size);
                             let mut io_ctx = IOContext::default();
                             io_ctx.set_encryption(context);
@@ -4013,6 +4042,22 @@ impl Database {
         *self.schema.lock() = schema;
     }
 
+    /// Replaces the shared schema with `schema` if it is still `expected`, the schema that was
+    /// read earlier. Returns whether it replaced it.
+    #[cfg(feature = "conn_raw_api")]
+    pub(crate) fn replace_schema_if_unchanged(
+        &self,
+        expected: &Arc<Schema>,
+        schema: Arc<Schema>,
+    ) -> bool {
+        let mut current = self.schema.lock();
+        if !Arc::ptr_eq(&current, expected) {
+            return false;
+        }
+        *current = schema;
+        true
+    }
+
     /// Register an `InternalVirtualTable` into this database's catalog. The
     /// table is visible to connections opened after this call and is queryable
     /// like any other table.
@@ -4029,6 +4074,11 @@ impl Database {
         T: InternalVirtualTable + 'static,
     {
         self.with_schema_mut(|schema| schema.register_internal_vtab(table))
+    }
+
+    /// Whether a REAL can be NaN in this database, from its dialect.
+    pub(crate) fn nan_policy(&self) -> crate::types::NanPolicy {
+        crate::types::NanPolicy::for_dialect(self.dialect.as_ref())
     }
 
     /// The SQL dialect this database was opened with.

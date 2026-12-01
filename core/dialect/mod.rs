@@ -321,6 +321,12 @@ pub trait Dialect: Send + Sync + 'static {
         false
     }
 
+    /// Whether a column of a virtual table that declares a registered type
+    /// holds values of that type, as the columns of PostgreSQL's catalogs do.
+    fn virtual_columns_have_declared_types(&self) -> bool {
+        false
+    }
+
     /// Whether a comparison of a `timestamp` with a `timestamptz` is allowed.
     ///
     /// FIXME(pg-catalog): HACK. This stands in for pg_operator's comparison
@@ -349,6 +355,16 @@ pub trait Dialect: Send + Sync + 'static {
     /// `json_each.value` and `json_each(t.x), t` is accepted. PostgreSQL only
     /// lets a function in FROM read the tables to its left.
     fn table_function_arguments_read_only_earlier_tables(&self) -> bool {
+        false
+    }
+
+    /// Whether the ON, USING or NATURAL condition of a join can only name the
+    /// tables listed since the last comma in FROM.
+    ///
+    /// In SQLite a comma is one more join operator, so the condition of
+    /// `a, b JOIN c ON ...` sees `a`. In PostgreSQL JOIN binds tighter than a
+    /// comma: the condition only sees `b` and `c`.
+    fn join_condition_reads_only_tables_since_comma(&self) -> bool {
         false
     }
 
@@ -512,6 +528,11 @@ pub trait Dialect: Send + Sync + 'static {
         &[]
     }
 
+    /// Checks whether this dialect permits ATTACH and DETACH.
+    fn validate_attach(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Whether `PRAGMA capture_data_changes_conn` may create its change
     /// tables in a database of this dialect.
     ///
@@ -562,6 +583,16 @@ pub trait Dialect: Send + Sync + 'static {
         false
     }
 
+    /// Whether a constant expression that can raise an error, such as
+    /// `abs(-9223372036854775808)`, is evaluated only when the statement reaches it.
+    ///
+    /// SQLite evaluates it the first time it is reached, so
+    /// `SELECT abs(-9223372036854775808) FROM t` returns no rows when t is empty.
+    /// PostgreSQL evaluates constants when it plans the statement and raises the error.
+    fn evaluates_failing_constants_when_reached(&self) -> bool {
+        true
+    }
+
     /// FIXME(pg-catalog): This hand-codes prorettype of the pg_proc entries mod(smallint, smallint), mod(integer, integer) and mod(bigint, bigint), which return their argument type. A lookup in a pg_proc table replaces this.
     /// Whether `mod` of two integers returns an integer.
     ///
@@ -579,6 +610,16 @@ pub trait Dialect: Send + Sync + 'static {
     /// infinite value leaves, the total is `Inf - Inf`, which is NaN, and
     /// the result stays NULL.
     fn sum_counts_infinite_inputs(&self) -> bool {
+        false
+    }
+
+    /// Whether a REAL can be NaN.
+    ///
+    /// SQLite cannot: a result that is not a number is NULL, and the bits of a
+    /// NaN in a database file are read as NULL. So the SQLite dialect never
+    /// writes a NaN to a record, and reads one from a record as NULL.
+    /// PostgreSQL's float4 and float8 have NaN as a value.
+    fn nan_is_a_value(&self) -> bool {
         false
     }
 
@@ -672,7 +713,8 @@ pub trait Dialect: Send + Sync + 'static {
 
     /// Chooses the operator `op` for operands of the given types: one type
     /// for a prefix operator, two for the others. `op` is an arithmetic, bit
-    /// or comparison operator. An error refuses the operator. `operands` gives
+    /// or comparison operator, `||`, `~~` (LIKE) or `@>`. An error refuses the
+    /// operator. `operands` gives
     /// the types, and is only called by a dialect that needs them.
     fn choose_operator(
         &self,
@@ -680,6 +722,17 @@ pub trait Dialect: Send + Sync + 'static {
         _operands: &dyn Fn() -> Vec<OperandType>,
     ) -> Result<OperatorChoice> {
         Ok(OperatorChoice::LeftToTheEngine)
+    }
+
+    /// Called when a string literal that nothing read is compared with a value
+    /// of a registered type that is stored as a blob and converts no operand.
+    /// The engine compares the literal as written, which is text, and a blob
+    /// is never equal to text, so the comparison is false for every row. A
+    /// dialect may refuse it. A string literal in a statement is read by
+    /// [Dialect::choose_operator] before this, so this is reached only for an
+    /// expression that is compiled without that step.
+    fn check_string_literal_comparison(&self, _type_name: &str) -> Result<()> {
+        Ok(())
     }
 
     /// Chooses the `=` of `x IN (a, b, ...)` for the values that read no

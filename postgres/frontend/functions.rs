@@ -56,6 +56,7 @@ macro_rules! scalar_functions {
 pub(crate) fn register_functions(options: OpenOptions) -> OpenOptions {
     let options = register_scalar_functions(options);
     let options = crate::pg_type::register_integer_operator_functions(options);
+    let options = crate::pg_type::register_bytea_functions(options);
     options
         .extension_function(
             pg_scalar_function(
@@ -353,7 +354,10 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
         "pg_get_userbyid"(FunctionArity::Exact(1), false) => {
             oid_arg(args, 0)?.map(|oid| exec_pg_get_user_by_id(connection, oid))
         },
-        "pg_table_is_visible" | "pg_function_is_visible" | "pg_type_is_visible"(
+        "pg_table_is_visible"(FunctionArity::Exact(1), false) => {
+            oid_arg(args, 0)?.and_then(|oid| exec_pg_table_is_visible(connection, oid))
+        },
+        "pg_function_is_visible" | "pg_type_is_visible"(
             FunctionArity::Exact(1), true
         ) => oid_arg(args, 0)?.map(exec_pg_is_visible),
         "pg_encoding_to_char"(FunctionArity::Exact(1), true) => {
@@ -404,7 +408,7 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
             exec_jsonb_exists_keys(args[0].get_value(), args[1].get_value(), true)?
         },
         "format_type"(FunctionArity::OneOf(&[1, 2]), true) => oid_arg(args, 0)?
-            .map(|type_oid| format_type(type_oid, int_arg(args, 1, -1))),
+            .map(|type_oid| format_type_in(connection, type_oid, int_arg(args, 1, -1))),
         "pg_get_constraintdef"(FunctionArity::OneOf(&[1, 2]), false) => oid_arg(args, 0)?
             .and_then(|oid| crate::catalog::pg_get_constraintdef(connection, oid)),
         "pg_get_indexdef"(FunctionArity::OneOf(&[1, 2]), false) => oid_arg(args, 0)?
@@ -434,7 +438,7 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
             SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
             "bigint out of range", None,
         ))?,
-        "pg_cast"(FunctionArity::Exact(3), true) => crate::cast_planning::exec_pg_cast(args)?,
+        "pg_cast"(FunctionArity::Exact(3), true) => crate::cast_planning::exec_pg_cast(connection, args)?,
         "textlike"(FunctionArity::Exact(2), true) => exec_textlike(args)?,
         "like_escape"(FunctionArity::Exact(2), true) => exec_like_escape(args)?,
         "similar_to_escape"(FunctionArity::OneOf(&[1, 2]), true) => exec_similar_to_escape(args)?,
@@ -475,6 +479,13 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
         // A double precision number in [0, 1), unlike SQLite's random integer.
         "random"(FunctionArity::Exact(0), false) => {
             exec_random(connection.get_pager().io.generate_random_number())
+        },
+        "gen_random_uuid"(FunctionArity::Exact(0), false) => {
+            let io = &connection.get_pager().io;
+            Uuid(crate::pg_type::random_uuid_text(
+                io.generate_random_number(),
+                io.generate_random_number(),
+            ))
         },
         // The time the transaction started, or the statement outside a
         // transaction.
@@ -952,6 +963,31 @@ pub(crate) fn role_name_in(roles: &RoleCatalog, role: RoleId) -> Result<String> 
 
 fn exec_pg_get_user_by_id(conn: &Connection, oid: i64) -> String {
     role_name_by_oid(&connection_roles(conn), oid).unwrap_or_else(|| format!("unknown (OID={oid})"))
+}
+
+fn exec_pg_table_is_visible(conn: &Connection, oid: i64) -> Option<Boolean> {
+    let schema = conn.current_schema();
+    let catalog = crate::classes::class_catalog(&schema)?;
+    let relation = catalog.get_by_oid(oid)?;
+    for name in crate::session::current_schemas(conn, true) {
+        let namespace = if name == "pg_catalog" {
+            turso_core::namespace::NamespaceId::ROOT
+        } else {
+            let Some(qualifier) = conn.qualifier(&name) else {
+                continue;
+            };
+            qualifier.target.id
+        };
+        if namespace == relation.relnamespace {
+            return Some(Boolean(true));
+        }
+        // Any earlier relation with the same SQL name hides this one, even
+        // when the earlier relation has a different kind.
+        if catalog.name_is_taken(namespace, &relation.relname) {
+            return Some(Boolean(false));
+        }
+    }
+    Some(Boolean(false))
 }
 
 fn exec_pg_is_visible(_oid: i64) -> Boolean {
@@ -2020,18 +2056,38 @@ fn exec_textlike(args: &[Register]) -> Result<Option<Boolean>> {
     ) else {
         return Ok(None);
     };
-    Ok(Some(Boolean(like_matches(&text, &pattern)?)))
+    Ok(Some(Boolean(like_matches(
+        text.as_bytes(),
+        pattern.as_bytes(),
+        utf8_char_len,
+    )?)))
+}
+
+/// The length of the UTF-8 character that starts at `text[at]`.
+fn utf8_char_len(text: &[u8], at: usize) -> usize {
+    let len = match text[at] {
+        0xC0..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xFF => 4,
+        _ => 1,
+    };
+    len.min(text.len() - at)
 }
 
 /// PostgreSQL's LIKE (MatchText in like_match.c): case-sensitive, `%` and `_`
 /// wildcards, and `\` makes the next pattern character literal. Literals are
-/// compared byte by byte, and `_` steps over one UTF-8 character. A `%` with
+/// compared byte by byte, and `_` steps over what `char_len` gives for the
+/// position: one UTF-8 character for text and one byte for bytea. A `%` with
 /// the wildcards after it is skipped at once; on a later mismatch, matching
 /// resumes after it at the next text position that starts with the literal
 /// following it. Only the last `%` needs this: once the pattern after it
 /// reaches another `%`, no other position for the earlier one can do better.
-fn like_matches(text: &str, pattern: &str) -> Result<bool> {
-    let next_char = |t: usize| t + text[t..].chars().next().map_or(1, char::len_utf8);
+pub(crate) fn like_matches(
+    text: &[u8],
+    pattern: &[u8],
+    char_len: fn(&[u8], usize) -> usize,
+) -> Result<bool> {
+    let next_char = |t: usize| t + char_len(text, t);
     let trailing_escape = || {
         sqlstate_error(
             SQLSTATE_INVALID_ESCAPE_SEQUENCE,
@@ -2039,19 +2095,18 @@ fn like_matches(text: &str, pattern: &str) -> Result<bool> {
             None,
         )
     };
-    let (text_bytes, pattern_bytes) = (text.as_bytes(), pattern.as_bytes());
     let (mut p, mut t) = (0, 0);
     // The pattern position after the last `%` and the text position from
     // which to look for its next match.
     let mut resume: Option<(usize, usize)> = None;
     loop {
         if t == text.len() {
-            return Ok(pattern_bytes[p..].iter().all(|&b| b == b'%'));
+            return Ok(pattern[p..].iter().all(|&b| b == b'%'));
         }
-        let matched = match pattern_bytes.get(p) {
+        let matched = match pattern.get(p) {
             Some(b'%') => {
                 p += 1;
-                while let Some(&wildcard @ (b'%' | b'_')) = pattern_bytes.get(p) {
+                while let Some(&wildcard @ (b'%' | b'_')) = pattern.get(p) {
                     if wildcard == b'_' {
                         if t == text.len() {
                             return Ok(false);
@@ -2060,7 +2115,7 @@ fn like_matches(text: &str, pattern: &str) -> Result<bool> {
                     }
                     p += 1;
                 }
-                match &pattern_bytes[p..] {
+                match &pattern[p..] {
                     [] => return Ok(true),
                     [b'\\'] => return Err(trailing_escape()),
                     _ => {}
@@ -2074,17 +2129,17 @@ fn like_matches(text: &str, pattern: &str) -> Result<bool> {
                 true
             }
             Some(b'\\') => {
-                let Some(&literal) = pattern_bytes.get(p + 1) else {
+                let Some(&literal) = pattern.get(p + 1) else {
                     return Err(trailing_escape());
                 };
                 p += 2;
                 t += 1;
-                literal == text_bytes[t - 1]
+                literal == text[t - 1]
             }
             Some(&literal) => {
                 p += 1;
                 t += 1;
-                literal == text_bytes[t - 1]
+                literal == text[t - 1]
             }
             None => false,
         };
@@ -2094,12 +2149,12 @@ fn like_matches(text: &str, pattern: &str) -> Result<bool> {
         let Some((resume_p, search_from)) = resume else {
             return Ok(false);
         };
-        let first = match pattern_bytes[resume_p] {
-            b'\\' => pattern_bytes[resume_p + 1],
+        let first = match pattern[resume_p] {
+            b'\\' => pattern[resume_p + 1],
             literal => literal,
         };
         // `first` starts a character, so a text byte equal to it does too.
-        let Some(offset) = text_bytes[search_from..].iter().position(|&b| b == first) else {
+        let Some(offset) = text[search_from..].iter().position(|&b| b == first) else {
             return Ok(false);
         };
         p = resume_p;
@@ -2177,61 +2232,25 @@ fn exec_pg_encoding_to_char(encoding: i64) -> &'static str {
     }
 }
 
-/// FIXME(pg-catalog): This table of oids and names was copied by hand from pg_type. It prints unknown for an oid it does not list, where PostgreSQL prints the name of that pg_type row, and character for bpchar with typemod -1, where PostgreSQL prints bpchar. A lookup in a pg_type table replaces this.
-/// The name of a type as `format_type` prints it.
-pub(crate) fn format_type(type_oid: i64, typemod: i64) -> String {
-    match type_oid {
-        16 => "boolean".to_string(),
-        17 => "bytea".to_string(),
-        18 => "\"char\"".to_string(),
-        19 => "name".to_string(),
-        20 => "bigint".to_string(),
-        21 => "smallint".to_string(),
-        23 => "integer".to_string(),
-        25 => "text".to_string(),
-        26 => "oid".to_string(),
-        114 => "json".to_string(),
-        700 => "real".to_string(),
-        701 => "double precision".to_string(),
-        1000 => "boolean[]".to_string(),
-        1007 => "integer[]".to_string(),
-        1009 => "text[]".to_string(),
-        1022 => "double precision[]".to_string(),
-        1042 => {
-            if typemod > 4 {
-                format!("character({})", typemod - 4)
-            } else {
-                "character".to_string()
-            }
+/// The name of a type as `format_type` prints it, where the connection also
+/// knows the types made by CREATE TYPE and CREATE DOMAIN.
+fn format_type_in(connection: &Connection, type_oid: i64, typemod: i64) -> String {
+    if crate::pg_type::type_format_name(type_oid, typemod).is_none() {
+        if let Some(name) = crate::catalog::custom_type_name(connection, type_oid) {
+            return name;
         }
-        1043 => {
-            if typemod > 4 {
-                format!("character varying({})", typemod - 4)
-            } else {
-                "character varying".to_string()
-            }
-        }
-        1082 => "date".to_string(),
-        1083 => "time without time zone".to_string(),
-        1114 => "timestamp without time zone".to_string(),
-        1184 => "timestamp with time zone".to_string(),
-        1186 => "interval".to_string(),
-        1700 => {
-            if typemod > 4 {
-                let precision = ((typemod - 4) >> 16) & 0xffff;
-                let scale = (typemod - 4) & 0xffff;
-                format!("numeric({precision},{scale})")
-            } else {
-                "numeric".to_string()
-            }
-        }
-        2205 => "regclass".to_string(),
-        2206 => "regtype".to_string(),
-        2278 => "void".to_string(),
-        2950 => "uuid".to_string(),
-        3802 => "jsonb".to_string(),
-        _ => "unknown".to_string(),
     }
+    format_type(type_oid, typemod)
+}
+
+/// FIXME(pg-catalog): The name of each type comes from the type that tursopg registers, or from its row in `BUILT_IN_TYPES`, because pg_type does not say how `format_type` prints a type. A rule in pg_type for that replaces both.
+/// The name of a type as `format_type` prints it: `-` for the oid 0 and `???`
+/// for an oid that no type of tursopg has.
+pub(crate) fn format_type(type_oid: i64, typemod: i64) -> String {
+    if type_oid == 0 {
+        return "-".to_string();
+    }
+    crate::pg_type::type_format_name(type_oid, typemod).unwrap_or_else(|| "???".to_string())
 }
 
 /// Simplified to_char: formats a number with the given format pattern.
@@ -2384,7 +2403,7 @@ pub(crate) fn validate_pg_input(
         return Err(not_supported());
     }
     if let Some(read) = type_input(oid) {
-        return Ok(input_error_of(read(input)));
+        return Ok(input_error_of(read(Some(conn), input)));
     }
     let modifier = ty
         .modifiers
@@ -2394,13 +2413,15 @@ pub(crate) fn validate_pg_input(
 }
 
 /// What is wrong with `text` as input of the built-in type whose pg_type row
-/// is named `typname`, for a caller that already holds the type.
+/// is named `typname`, for a caller that already holds the type. The caller
+/// has no connection, so only a type that does not look at the database is
+/// read by its INPUT.
 pub(crate) fn built_in_input_error(typname: &str, text: &str) -> Option<InputError> {
     let read = built_in_type_named(typname)
         .filter(|(_, _, dimensions_of_name)| *dimensions_of_name == 0)
         .and_then(|(oid, _, _)| type_input(oid));
     match read {
-        Some(read) => input_error_of(read(text)),
+        Some(read) => input_error_of(read(None, text)),
         None => hand_written_input_error(typname, None, text).flatten(),
     }
 }
@@ -2462,17 +2483,6 @@ fn hand_written_input_error(
                 }
             }
             None
-        }
-        "uuid" => {
-            let hex: String = trimmed.chars().filter(|c| *c != '-').collect();
-            if hex.len() != 32 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
-                Some((
-                    format!("invalid input syntax for type uuid: \"{input}\""),
-                    "22P02".to_string(),
-                ))
-            } else {
-                None
-            }
         }
         "date" => check_temporal_input(input, "date"),
         "timestamp" => check_temporal_input(input, "timestamp"),

@@ -10,11 +10,13 @@ use super::{
     },
 };
 use crate::alloc::{TursoIteratorExt, TursoVecExt};
-use crate::ast::RefAct;
 use crate::ast::{self, Expr, SortOrder, SubqueryType, TableInternalId, TriggerEvent};
+use crate::ast::{RefAct, ResolveType};
+use crate::schema::ident::Ident;
 use crate::schema::GeneratedType;
 use crate::translate::plan::{BitSet, ColumnMask, MultiIndexBranchAccess};
 use crate::translate::planner::{table_mask_from_expr, TableMask};
+use crate::translate::stmt_journal::any_effective_replace;
 use crate::{
     function::{AggFunc, Deterministic, Func},
     index_method::{IndexMethodAttachment, IndexMethodCostContext, IndexMethodCostEstimate},
@@ -109,7 +111,7 @@ impl AvailableIndexes {
                 let indexes: VecDeque<_> =
                     resolver.with_schema(jt.namespace.database_id, |schema| {
                         schema
-                            .indices_including_backing(jt.namespace.id, jt.table.get_name())
+                            .indices_including_backing(jt.namespace.id, &jt.table.legacy_name())
                             .cloned()
                             .collect()
                     });
@@ -169,7 +171,7 @@ impl AvailableIndexes {
     ) {
         let table_ref = joined_tables
             .iter()
-            .find(|table_ref| table_ref.table.get_name() == table_name)
+            .find(|table_ref| table_ref.table.name().eq_ignore_ascii_case(table_name))
             .expect("test table should exist");
         self.indexes_by_table_id
             .insert(table_ref.internal_id, indexes);
@@ -184,7 +186,7 @@ impl AvailableIndexes {
     ) {
         let table_ref = joined_tables
             .iter()
-            .find(|table_ref| table_ref.table.get_name() == table_name)
+            .find(|table_ref| table_ref.table.name().eq_ignore_ascii_case(table_name))
             .expect("test table should exist");
         self.indexes_by_table_id
             .entry(table_ref.internal_id)
@@ -368,7 +370,7 @@ fn try_match_index_method_pattern(
         }
     }
 
-    if name.name.as_str() != table.table.get_name() {
+    if name.name.as_str() != table.table.legacy_name() {
         return None;
     }
 
@@ -792,7 +794,7 @@ fn transform_match_to_fts_match(
             .and_then(|t| {
                 if let Table::BTree(btree) = &t.table {
                     Some(resolver.with_schema(t.namespace.database_id, |schema| {
-                        schema.has_fts_index(t.namespace.id, &btree.name)
+                        schema.has_fts_index(t.namespace.id, btree.name.as_str())
                     }))
                 } else {
                     None
@@ -1215,7 +1217,7 @@ fn distinct_is_redundant(plan: &SelectPlan, resolver: &Resolver) -> Result<bool>
     }
     Ok(resolver.with_schema(table.namespace.database_id, |schema| {
         schema
-            .indices_including_backing(table.namespace.id, table.table.get_name())
+            .indices_including_backing(table.namespace.id, &table.table.legacy_name())
             .any(|index| {
                 index.unique
                     && index.where_clause.is_none()
@@ -1750,7 +1752,7 @@ fn update_write_set_reason(
         // target during the scan. Materialize target rowids first to keep
         // the write set stable. (See issue #6460.)
         let referencing_fks = resolver.with_schema(table_ref.namespace.database_id, |s| {
-            s.resolved_fks_referencing(table_ref.namespace.id, &btree_table.name)
+            s.resolved_fks_referencing(table_ref.namespace.id, btree_table.name.as_str())
         })?;
         for fk in &referencing_fks {
             if matches!(fk.fk.on_update, RefAct::NoAction | RefAct::Restrict) {
@@ -1777,12 +1779,6 @@ fn update_write_set_reason(
             break 'requires Some(DmlSafetyReason::SubqueryInWhere);
         }
 
-        // REPLACE mode requires ephemeral table because REPLACE deletes conflicting rows,
-        // which can corrupt the iteration order when iterating via an index.
-        if matches!(plan.or_conflict, Some(crate::ast::ResolveType::Replace)) {
-            break 'requires Some(DmlSafetyReason::ReplaceMode);
-        }
-
         let rowid_alias_used = plan.set_clauses.iter().any(|set_clause| {
             set_clause.column_index != ROWID_SENTINEL
                 && btree_table.columns()[set_clause.column_index].is_rowid_alias()
@@ -1791,7 +1787,25 @@ fn update_write_set_reason(
             .set_clauses
             .iter()
             .any(|set_clause| set_clause.column_index == ROWID_SENTINEL);
-        if rowid_alias_used || direct_rowid_update {
+        let updates_rowid = rowid_alias_used || direct_rowid_update;
+
+        // REPLACE deletes the conflicting rows from the table and from all of its
+        // indexes, also from the index that the scan iterates. The REPLACE can come
+        // from the statement (UPDATE OR REPLACE) or from the ON CONFLICT clause of
+        // a constraint that the UPDATE checks. SQLite also turns off its one-pass
+        // UPDATE for both cases (bReplace in update.c).
+        if any_effective_replace(
+            plan.or_conflict.is_some(),
+            plan.or_conflict.unwrap_or(ResolveType::Abort),
+            btree_table
+                .rowid_alias_conflict_clause
+                .filter(|_| updates_rowid),
+            plan.indexes_to_update.iter().map(|idx| idx.on_conflict),
+        ) {
+            break 'requires Some(DmlSafetyReason::ReplaceMode);
+        }
+
+        if updates_rowid {
             break 'requires Some(DmlSafetyReason::KeyMutation);
         }
 
@@ -1802,7 +1816,7 @@ fn update_write_set_reason(
         if plan
             .indexes_to_update
             .iter()
-            .any(|updated| updated.name == index.name)
+            .any(|updated| updated.name.eq_ignore_ascii_case(index.name.as_str()))
         {
             break 'requires Some(DmlSafetyReason::KeyMutation);
         }
@@ -2367,7 +2381,7 @@ fn base_row_estimate(
         Table::BTree(btree) => {
             if let Some(stats) = schema
                 .analyze_stats
-                .table_stats(table.namespace.id, &btree.name)
+                .table_stats(table.namespace.id, btree.name.as_str())
             {
                 if let Some(rows) = stats.row_count.or_else(|| {
                     stats
@@ -2451,13 +2465,13 @@ fn group_count_from_analyze(plan: &SelectPlan, group_by: &GroupBy, schema: &Sche
     let btree = table.btree()?;
     let table_stats = schema
         .analyze_stats
-        .table_stats(table.namespace.id, &btree.name)?;
+        .table_stats(table.namespace.id, btree.name.as_str())?;
 
     table_stats
         .index_stats
         .iter()
         .filter_map(|(index_name, index_stats)| {
-            let index = schema.get_index(table.namespace.id, &btree.name, index_name)?;
+            let index = schema.get_index(table.namespace.id, btree.name.as_str(), index_name)?;
             if index.where_clause.is_some() || index.columns.len() < columns.len() {
                 return None;
             }
@@ -3859,6 +3873,30 @@ fn apply_table_access_plan(
         }
     }
 
+    // A hash build whose input is not materialized reads every row of the build
+    // table's b-tree with its own cursor, so the access method chosen for the
+    // build table never runs. Replace it with a table scan. Otherwise the cursor
+    // of that access method is opened but never positioned, and an expression
+    // that an index of the access method stores is read from it as NULL.
+    let scanned_build_tables: Vec<usize> = table_references
+        .joined_tables()
+        .iter()
+        .filter_map(|table| match &table.op {
+            Operation::HashJoin(hash_join_op) if !hash_join_op.materialize_build_input => {
+                Some(hash_join_op.build_table_idx)
+            }
+            _ => None,
+        })
+        .collect();
+    for build_table_idx in scanned_build_tables {
+        let build_table = &mut table_references.joined_tables_mut()[build_table_idx];
+        turso_assert!(
+            !matches!(build_table.op, Operation::HashJoin(_)),
+            "a hash join probe table cannot be a build table whose input is not materialized"
+        );
+        build_table.op = Operation::default_scan_for(&build_table.table);
+    }
+
     Ok(best_join_order)
 }
 
@@ -4562,7 +4600,7 @@ fn ephemeral_index_build(
             let (pos, column) = btree.get_column(pk_name).ok_or_else(|| {
                 LimboError::InternalError(format!(
                     "PRIMARY KEY column {pk_name} not found in table {}",
-                    btree.name
+                    btree.name.to_ascii_lowercase()
                 ))
             })?;
             if ephemeral_columns.iter().all(|c| c.pos_in_table != pos) {
@@ -4571,15 +4609,15 @@ fn ephemeral_index_build(
         }
     }
     let ephemeral_index = Index {
-        name: format!(
+        name: Ident::new(format!(
             "ephemeral_{}_{}",
-            table_reference.table.get_name(),
+            table_reference.table.legacy_name(),
             table_reference.internal_id
-        ),
+        )),
         columns: ephemeral_columns,
         unique: false,
         ephemeral: true,
-        table_name: table_reference.table.get_name().to_string(),
+        table_name: table_reference.table.legacy_name(),
         root_page: 0,
         where_clause: autoindex_prefilter(
             table_reference,
@@ -5148,6 +5186,7 @@ mod tests {
             crate::sync::Arc::new(crate::dialect::cannot_parse::DialectThatCannotParse),
             None,
             crate::security::roles::RoleId::SUPERUSER,
+            crate::statement::StatementOrigin::InternalHelper,
         )
     }
 

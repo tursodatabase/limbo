@@ -13,7 +13,6 @@ use crate::{
     },
     manual,
     opcodes_dictionary::OPCODE_DESCRIPTIONS,
-    read_state_machine::ReadState,
     HISTORY_FILE,
 };
 use anyhow::{anyhow, Context};
@@ -39,6 +38,7 @@ use turso_core::{
     io_error, ConnectOpts, Connection, Database, EqpFormat, LimboError, Numeric, OpenFlags,
     QueryMode, SessionRole, Statement, Value,
 };
+use turso_parser::complete::CompletionScanner;
 use turso_sqlite::SqliteDialect;
 use turso_sync_engine::sync_encryption::SyncEncryption;
 
@@ -167,7 +167,7 @@ pub struct Limbo {
     pub(crate) opts: Settings,
     pub(crate) db_opts: turso_core::DatabaseOpts,
     pub(crate) sync_encryption: Option<SyncEncryption>,
-    read_state: ReadState,
+    read_state: CompletionScanner,
     pub rl: Option<Editor<LimboHelper, DefaultHistory>>,
     config: Option<Config>,
     had_query_error: bool,
@@ -360,7 +360,7 @@ impl Limbo {
             conn,
             interrupt_count,
             input_buff: ManuallyDrop::new(sql.unwrap_or_default()),
-            read_state: ReadState::default(),
+            read_state: CompletionScanner::default(),
             opts: Settings::from(opts),
             db_opts,
             sync_encryption,
@@ -490,7 +490,7 @@ impl Limbo {
     pub fn reset_input(&mut self) {
         self.prompt = PROMPT.to_string();
         self.input_buff.clear();
-        self.read_state = ReadState::default();
+        self.read_state = CompletionScanner::default();
     }
 
     pub fn close_conn(&mut self) -> Result<(), LimboError> {
@@ -1561,8 +1561,9 @@ impl Limbo {
             }
             _ => {}
         }
+        let table_condition = schema_pattern_condition(table_name);
         let sql = format!(
-            "SELECT sql, type, name FROM {db_prefix}.sqlite_schema WHERE type IN ('table', 'index', 'view', 'trigger') AND (tbl_name = '{table_name}' OR name = '{table_name}') AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '__turso_internal_%' ORDER BY CASE type WHEN 'table' THEN 1 WHEN 'view' THEN 2 WHEN 'index' THEN 3 WHEN 'trigger' THEN 4 END, rowid"
+            "SELECT sql, type, name FROM {db_prefix}.sqlite_schema WHERE type IN ('table', 'index', 'view', 'trigger') AND {table_condition} AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '__turso_internal_%' ORDER BY CASE type WHEN 'table' THEN 1 WHEN 'view' THEN 2 WHEN 'index' THEN 3 WHEN 'trigger' THEN 4 END, rowid"
         );
 
         let mut found = false;
@@ -1672,9 +1673,11 @@ impl Limbo {
 
         for name in self.database_names()? {
             let prefix = (name != "main").then_some(&name);
+            // Like sqlite3, match the table with LIKE, which ignores case.
             let sql = match maybe_table {
                 Some(ref tbl_name) => format!(
-                    "SELECT name FROM {name}.sqlite_schema WHERE type='index' AND tbl_name = '{tbl_name}' ORDER BY 1"
+                    "SELECT name FROM {name}.sqlite_schema WHERE type='index' AND tbl_name LIKE '{}' ORDER BY 1",
+                    tbl_name.replace('\'', "''")
                 ),
                 None => format!("SELECT name FROM {name}.sqlite_schema WHERE type='index' ORDER BY 1"),
             };
@@ -1841,22 +1844,23 @@ impl Limbo {
     pub fn readline(&mut self) -> Result<(), ReadlineError> {
         use std::fmt::Write;
 
+        let prev_len = self.input_buff.len();
         if let Some(rl) = &mut self.rl {
             let result = rl.readline(&self.prompt)?;
-            self.read_state.process(&result);
             let _ = self.input_buff.write_str(result.as_str());
         } else {
             let mut reader = std::io::stdin().lock();
-            let prev_len = self.input_buff.len();
             if reader.read_line(&mut self.input_buff)? == 0 {
                 return Err(ReadlineError::Eof);
             }
-            self.read_state.process(&self.input_buff[prev_len..]);
         }
 
-        if !self.input_buff.ends_with(char::is_whitespace) {
+        // rustyline drops the newline, and a `--` comment only ends at one.
+        if !self.input_buff.ends_with('\n') {
             let _ = self.input_buff.write_char('\n');
         }
+        self.read_state
+            .feed(&self.input_buff.as_bytes()[prev_len..]);
         Ok(())
     }
 
@@ -2114,7 +2118,7 @@ impl Limbo {
         let reader = BufReader::new(file);
 
         let mut query_buffer = String::new();
-        let mut state = ReadState::default();
+        let mut state = CompletionScanner::default();
 
         for line in reader.lines() {
             let line = line
@@ -2122,15 +2126,15 @@ impl Limbo {
 
             if !query_buffer.is_empty() {
                 query_buffer.push('\n');
+                state.feed(b"\n");
             }
             query_buffer.push_str(&line);
-
-            state.process(&line);
+            state.feed(line.as_bytes());
 
             if state.is_complete() {
                 self.run_query(&query_buffer);
                 query_buffer.clear();
-                state = ReadState::default();
+                state = CompletionScanner::default();
             }
         }
 
@@ -2533,6 +2537,18 @@ impl EqpTreeEntry {
                 &format!("{children_prefix}{continuation}"),
             );
         }
+    }
+}
+
+/// The condition with which sqlite3 matches the PATTERN of `.schema` to the
+/// rows of `sqlite_schema`: `lower(tbl_name)` with LIKE, or with GLOB when
+/// the pattern has a GLOB wildcard. LIKE ignores case.
+fn schema_pattern_condition(pattern: &str) -> String {
+    let quoted = pattern.replace('\'', "''");
+    if pattern.contains(['*', '?', '[']) {
+        format!("lower(tbl_name) GLOB '{quoted}'")
+    } else {
+        format!("lower(tbl_name) LIKE '{quoted}' ESCAPE '\\'")
     }
 }
 

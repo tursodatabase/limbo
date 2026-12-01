@@ -4254,8 +4254,8 @@ fn test_schema_frame_recovery_rename_column_then_drop_index_checkpoints_after_re
 ///    enabled, making the index schema row durable after the delayed checkpoint's
 ///    schema snapshot.
 /// 3. A later INSERT writes a fresh index row version for that now-durable index.
-/// 4. The background connection observes the new schema through normal SQL, so
-///    the resumed checkpoint no longer fails early as a stale-schema write.
+/// 4. The background connection adopts the new schema, so the resumed
+///    checkpoint no longer fails early as a stale-schema write.
 /// 5. Resuming the delayed checkpoint refreshes its durable watermark, skips the
 ///    durable CREATE INDEX schema row, but still collects the fresh index row.
 ///    The checkpoint-local `index_id_to_index` map must have been refreshed
@@ -4308,11 +4308,9 @@ fn test_auto_checkpoint_refreshes_index_metadata_after_schema_change() {
         .execute("PRAGMA mvcc_checkpoint_threshold = 1000000")
         .unwrap();
     conn_a.execute("INSERT INTO t VALUES (2, 'b')").unwrap();
-    let rows = get_rows(
-        &conn_b,
-        "SELECT name FROM sqlite_schema WHERE type = 'index' AND name = 'idx'",
-    );
-    assert_eq!(rows.len(), 1);
+    // A statement of conn_b cannot run while conn_b's commit is unfinished,
+    // so conn_b adopts the new schema directly.
+    conn_b.maybe_update_schema();
 
     delayed_ckpt.run_ignore_rows().unwrap();
 
@@ -4753,6 +4751,257 @@ fn test_passive_checkpoint_preserves_late_dropped_root_tracking() {
         integrity_after_checkpoint, expected_integrity,
         "checkpoint lost the late DROP's still-allocated root {keep_root}"
     );
+}
+
+/// Runs `during` while an auto-checkpoint that materializes `t` is paused before its pager
+/// commit, then lets the checkpoint finish. `t` (and every table or index created with it)
+/// has a negative placeholder rootpage until that checkpoint publishes its real root.
+fn run_while_checkpoint_creating_t_is_paused(
+    db: &MvccTestDbNoConn,
+    create_sql: &[&str],
+    during: impl FnOnce(),
+) {
+    let setup = db.connect();
+    setup
+        .execute("PRAGMA mvcc_checkpoint_threshold = -1")
+        .unwrap();
+    setup
+        .execute("CREATE TABLE anchor(id INTEGER PRIMARY KEY, v TEXT)")
+        .unwrap();
+    setup
+        .execute("INSERT INTO anchor VALUES (1, 'seed')")
+        .unwrap();
+    setup.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+    for sql in create_sql {
+        setup.execute(*sql).unwrap();
+    }
+    assert!(
+        get_rows(
+            &setup,
+            "SELECT rootpage FROM sqlite_schema WHERE type = 'table' AND name = 't'",
+        )[0][0]
+            .as_int()
+            .unwrap()
+            < 0,
+        "t must not have a B-tree before the paused checkpoint"
+    );
+
+    let checkpoint_conn = db.connect();
+    checkpoint_conn
+        .execute("PRAGMA mvcc_checkpoint_threshold = 0")
+        .unwrap();
+    let injector = FixedYieldInjector::new([CheckpointYieldPoint::BeforePagerCommit.point()]);
+    checkpoint_conn.set_yield_injector(Some(injector.clone()));
+    let mut checkpoint = checkpoint_conn
+        .prepare("UPDATE anchor SET v = v WHERE id = 1")
+        .unwrap();
+    let pager_io = checkpoint_conn.get_pager().io.clone();
+    let mut paused = false;
+    for _ in 0..200_000 {
+        match checkpoint.step().unwrap() {
+            StepResult::IO | StepResult::Yield => {
+                if injector.is_empty() {
+                    paused = true;
+                    break;
+                }
+                pager_io.step().unwrap();
+            }
+            StepResult::Done => break,
+            other => panic!("unexpected checkpoint step: {other:?}"),
+        }
+    }
+    assert!(paused, "the checkpoint must pause before its pager commit");
+
+    during();
+
+    checkpoint.run_ignore_rows().unwrap();
+    checkpoint_conn.set_yield_injector(None);
+    assert!(
+        get_rows(
+            &setup,
+            "SELECT rootpage FROM sqlite_schema WHERE type = 'table' AND name = 't'",
+        )[0][0]
+            .as_int()
+            .unwrap()
+            > 0,
+        "the paused checkpoint must publish a real rootpage for t"
+    );
+}
+
+/// Repro for https://github.com/tursodatabase/turso/issues/8077.
+///
+/// An ALTER TABLE that commits while the checkpoint that creates the table's B-tree is
+/// paused must not make the next checkpoint replace that B-tree with an empty one.
+#[test]
+fn test_followup_checkpoint_keeps_table_altered_during_checkpoint() {
+    let mut db = MvccTestDbNoConn::new_with_random_db_passive();
+    let alter = db.connect();
+    run_while_checkpoint_creating_t_is_paused(
+        &db,
+        &[
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)",
+            "INSERT INTO t VALUES (1, 'before-alter')",
+        ],
+        || {
+            alter
+                .execute("ALTER TABLE t ADD COLUMN extra TEXT DEFAULT 'added'")
+                .unwrap();
+        },
+    );
+
+    let expected = vec![vec![
+        Value::from_i64(1),
+        Value::build_text("before-alter"),
+        Value::build_text("added"),
+    ]];
+    let ok = vec![vec![Value::build_text("ok")]];
+    let observer = db.connect();
+    assert_eq!(get_rows(&observer, "SELECT id, v, extra FROM t"), expected);
+    observer.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+    assert_eq!(get_rows(&observer, "SELECT id, v, extra FROM t"), expected);
+    assert_eq!(get_rows(&observer, "PRAGMA integrity_check"), ok);
+    drop(observer);
+    drop(alter);
+
+    db.restart();
+    let reopened = db.connect();
+    assert_eq!(get_rows(&reopened, "SELECT id, v, extra FROM t"), expected);
+    assert_eq!(get_rows(&reopened, "PRAGMA integrity_check"), ok);
+}
+
+/// Same as `test_followup_checkpoint_keeps_table_altered_during_checkpoint`, for an index:
+/// RENAME COLUMN rewrites the sqlite_schema rows of the table and of its index.
+#[test]
+fn test_followup_checkpoint_keeps_index_rewritten_during_checkpoint() {
+    let mut db = MvccTestDbNoConn::new_with_random_db_passive();
+    let alter = db.connect();
+    run_while_checkpoint_creating_t_is_paused(
+        &db,
+        &[
+            "CREATE TABLE x(a)",
+            "DROP TABLE x",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)",
+            "CREATE INDEX t_v ON t(v)",
+            "INSERT INTO t VALUES (1, 'a'), (2, 'b')",
+            "CREATE TABLE u(id INTEGER PRIMARY KEY, v TEXT)",
+            "INSERT INTO u VALUES (7, 'uu')",
+        ],
+        || {
+            alter.execute("ALTER TABLE t RENAME COLUMN v TO w").unwrap();
+        },
+    );
+
+    let expected = vec![vec![Value::from_i64(2), Value::build_text("b")]];
+    let u_rows = vec![vec![Value::from_i64(7), Value::build_text("uu")]];
+    let ok = vec![vec![Value::build_text("ok")]];
+    let observer = db.connect();
+    observer.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+    assert_eq!(
+        get_rows(&observer, "SELECT id, w FROM t WHERE w = 'b'"),
+        expected
+    );
+    assert_eq!(get_rows(&observer, "SELECT id, v FROM u"), u_rows);
+    assert_eq!(get_rows(&observer, "PRAGMA integrity_check"), ok);
+    drop(observer);
+    drop(alter);
+
+    db.restart();
+    let reopened = db.connect();
+    assert_eq!(
+        get_rows(&reopened, "SELECT id, w FROM t WHERE w = 'b'"),
+        expected
+    );
+    assert_eq!(
+        get_rows(
+            &reopened,
+            "SELECT count(*) FROM t INDEXED BY t_v WHERE w > ''"
+        ),
+        vec![vec![Value::from_i64(2)]]
+    );
+    assert_eq!(get_rows(&reopened, "SELECT id, v FROM u"), u_rows);
+    assert_eq!(get_rows(&reopened, "PRAGMA integrity_check"), ok);
+}
+
+/// An ALTER TABLE that has written its sqlite_schema row but not committed when the
+/// checkpoint publishes the real rootpage must keep the table's rows whether it commits
+/// or rolls back.
+#[test]
+fn test_followup_checkpoint_keeps_table_after_uncommitted_alter_during_checkpoint() {
+    for end in ["COMMIT", "ROLLBACK"] {
+        let mut db = MvccTestDbNoConn::new_with_random_db_passive();
+        let alter = db.connect();
+        run_while_checkpoint_creating_t_is_paused(
+            &db,
+            &[
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)",
+                "INSERT INTO t VALUES (1, 'kept')",
+            ],
+            || {
+                alter.execute("BEGIN CONCURRENT").unwrap();
+                alter
+                    .execute("ALTER TABLE t ADD COLUMN extra TEXT DEFAULT 'added'")
+                    .unwrap();
+            },
+        );
+        alter.execute(end).unwrap();
+
+        let ok = vec![vec![Value::build_text("ok")]];
+        let observer = db.connect();
+        observer.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+        assert_eq!(
+            get_rows(&observer, "SELECT id, v FROM t"),
+            vec![vec![Value::from_i64(1), Value::build_text("kept")]],
+            "{end}"
+        );
+        assert_eq!(get_rows(&observer, "PRAGMA integrity_check"), ok, "{end}");
+        drop(observer);
+        drop(alter);
+
+        db.restart();
+        let reopened = db.connect();
+        assert_eq!(
+            get_rows(&reopened, "SELECT id, v FROM t"),
+            vec![vec![Value::from_i64(1), Value::build_text("kept")]],
+            "{end}"
+        );
+        assert_eq!(get_rows(&reopened, "PRAGMA integrity_check"), ok, "{end}");
+    }
+}
+
+/// A table altered while the checkpoint that creates its B-tree is paused, and dropped
+/// after it, must have that B-tree freed by the next checkpoint.
+#[test]
+fn test_followup_checkpoint_frees_table_altered_during_checkpoint_then_dropped() {
+    let mut db = MvccTestDbNoConn::new_with_random_db_passive();
+    let alter = db.connect();
+    run_while_checkpoint_creating_t_is_paused(
+        &db,
+        &[
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)",
+            "INSERT INTO t VALUES (1, 'x')",
+        ],
+        || {
+            alter
+                .execute("ALTER TABLE t ADD COLUMN extra TEXT")
+                .unwrap();
+        },
+    );
+    alter.execute("DROP TABLE t").unwrap();
+
+    let ok = vec![vec![Value::build_text("ok")]];
+    let observer = db.connect();
+    observer.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+    assert_eq!(get_rows(&observer, "PRAGMA integrity_check"), ok);
+    drop(observer);
+    drop(alter);
+
+    db.restart();
+    let reopened = db.connect();
+    assert_eq!(
+        get_rows(&reopened, "SELECT name FROM sqlite_schema WHERE name = 't'"),
+        Vec::<Vec<Value>>::new()
+    );
+    assert_eq!(get_rows(&reopened, "PRAGMA integrity_check"), ok);
 }
 
 #[test]
@@ -6513,4 +6762,97 @@ fn checkpoint_with_queued_log_truncate_resets_log_offset() {
         get_rows(&conn, "SELECT id, v FROM t"),
         vec![vec![Value::from_i64(1), Value::build_text("a")]]
     );
+}
+
+/// With the passive checkpoint flag on, an explicit TRUNCATE that finds another checkpoint
+/// in progress must return Busy. Before, it did no work and returned `0|0|0`, which is also
+/// the result of a TRUNCATE that empties the logical log.
+#[test]
+fn truncate_returns_busy_while_another_checkpoint_runs() {
+    let (db, other) = run_while_auto_checkpoint_paused("PRAGMA wal_checkpoint(TRUNCATE)");
+
+    other.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    assert_eq!(
+        db.get_mvcc_store().get_logical_log_file().size().unwrap(),
+        0
+    );
+}
+
+/// An explicit PASSIVE checkpoint must also return Busy. Only the commit auto-checkpoint
+/// does no work when another checkpoint is in progress.
+#[test]
+fn explicit_passive_returns_busy_while_another_checkpoint_runs() {
+    let (db, other) = run_while_auto_checkpoint_paused("PRAGMA wal_checkpoint(PASSIVE)");
+
+    let rows = get_rows(&other, "PRAGMA wal_checkpoint(PASSIVE)");
+    assert_eq!(rows[0][0].as_int(), Some(0), "busy column: {rows:?}");
+    assert_eq!(
+        db.get_mvcc_store().get_logical_log_file().size().unwrap(),
+        0
+    );
+}
+
+/// `PRAGMA journal_mode = wal` runs a TRUNCATE checkpoint before it leaves MVCC. Before,
+/// the contended checkpoint did no work, the mode changed with the row still only in the
+/// logical log, and the paused INSERT then panicked.
+#[test]
+fn journal_mode_wal_returns_busy_while_another_checkpoint_runs() {
+    let (_db, other) = run_while_auto_checkpoint_paused("PRAGMA journal_mode = 'wal'");
+
+    let rows = get_rows(&other, "PRAGMA journal_mode");
+    assert_eq!(rows[0][0].to_string(), "mvcc");
+    let rows = get_rows(&other, "PRAGMA journal_mode = 'wal'");
+    assert_eq!(rows[0][0].to_string(), "wal");
+    let rows = get_rows(&other, "SELECT id, v FROM t");
+    assert_eq!(rows.len(), 1, "row lost after journal_mode = wal: {rows:?}");
+}
+
+/// Commits a row on one connection and stops the commit's auto-checkpoint after it sets
+/// `checkpoint_in_progress`. Runs `sql` on a second connection and checks that it returns
+/// Busy. Then lets the auto-checkpoint finish and checks that the row is there. Returns the
+/// database and the second connection.
+fn run_while_auto_checkpoint_paused(sql: &str) -> (MvccTestDbNoConn, Arc<Connection>) {
+    use turso_core::StepResult;
+
+    let db = MvccTestDbNoConn::new_with_random_db_passive();
+    let conn = db.connect();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+        .unwrap();
+    conn.execute("PRAGMA mvcc_checkpoint_threshold = 0")
+        .unwrap();
+
+    let injector = FixedYieldInjector::new([CheckpointYieldPoint::BeforeCollectTableRows.point()]);
+    conn.set_yield_injector(Some(injector.clone()));
+    let mut insert = conn.prepare("INSERT INTO t VALUES (1, 'x')").unwrap();
+    let pager_io = conn.get_pager().io.clone();
+    while !injector.is_empty() {
+        match insert.step().unwrap() {
+            StepResult::IO => pager_io.step().unwrap(),
+            StepResult::Yield => {}
+            other => panic!("INSERT finished before its auto-checkpoint stopped: {other:?}"),
+        }
+    }
+
+    let other = db.connect();
+    let result = other
+        .prepare(sql)
+        .and_then(|mut stmt| stmt.run_collect_rows());
+    // `journal_mode = wal` drops the MV store when it succeeds.
+    let log_size = db
+        .get_db()
+        .get_mv_store()
+        .as_ref()
+        .map(|store| store.get_logical_log_file().size().unwrap());
+    assert!(
+        matches!(result, Err(LimboError::Busy)),
+        "contended `{sql}` must return Busy, got {result:?}, logical log size {log_size:?}"
+    );
+
+    drive_statement_to_done(&mut insert, &pager_io);
+    conn.set_yield_injector(None);
+    drop(insert);
+
+    let rows = get_rows(&other, "SELECT id, v FROM t");
+    assert_eq!(rows.len(), 1, "row lost: {rows:?}");
+    (db, other)
 }

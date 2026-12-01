@@ -1071,3 +1071,86 @@ fn test_savepoint_loads_evicted_attached_header_before_mirroring() {
     conn.execute("SAVEPOINT s").unwrap();
     conn.execute("RELEASE s").unwrap();
 }
+
+/// Two `ATTACH ... AS aux` statements on one connection, where the first one
+/// waits for I/O after its alias check and the second one runs to completion
+/// in that window. The first one must fail with the same error as a plain
+/// duplicate alias when it resumes, and the second database must stay
+/// attached as `aux`. Before the fix, the first one panicked in
+/// `Namespace::add` with "namespace name already exists".
+#[test]
+fn test_attach_same_alias_while_first_attach_waits_for_io() -> anyhow::Result<()> {
+    use crate::queued_io::QueuedIo;
+    use turso_core::{OpenOptions, PlatformIO, StepResult, IO};
+
+    let dir = TempDir::new()?;
+    let mut paths = Vec::new();
+    for name in ["first", "second"] {
+        let path = dir.path().join(format!("{name}.db"));
+        let path = path.to_str().context("non-UTF-8 temp path")?.to_string();
+        let db = Database::open_file(Arc::new(PlatformIO::new()?), &path, Arc::new(SqliteDialect))?;
+        let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+        conn.execute("CREATE TABLE t (v TEXT)")?;
+        conn.execute(format!("INSERT INTO t VALUES ('{name}')"))?;
+        conn.close()?;
+        paths.push(path);
+    }
+
+    let io = Arc::new(QueuedIo::new_with_io(Arc::new(PlatformIO::new()?)));
+    let main_path = dir.path().join("main.db");
+    let db = Database::open(
+        io.clone(),
+        main_path.to_str().context("non-UTF-8 temp path")?,
+        OpenOptions::new(Arc::new(SqliteDialect)).db_opts(DatabaseOpts::new().with_attach(true)),
+    )?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+
+    // Step the first ATTACH until it waits for I/O. Its alias check has
+    // already passed at this point.
+    let mut first = conn.prepare(format!("ATTACH '{}' AS aux", paths[0]))?;
+    loop {
+        match first.step()? {
+            StepResult::IO => break,
+            StepResult::Done => panic!("the first ATTACH finished without waiting for I/O"),
+            _ => {}
+        }
+    }
+
+    // The second ATTACH takes the alias while the first one waits.
+    conn.execute(format!("ATTACH '{}' AS aux", paths[1]))?;
+
+    let err = loop {
+        match first.step() {
+            Ok(StepResult::IO) => io.step()?,
+            Ok(StepResult::Done) => panic!("the first ATTACH took an alias that is in use"),
+            Ok(_) => {}
+            Err(err) => break err,
+        }
+    };
+    assert_eq!(err.to_string(), "database aux is already in use");
+
+    // `aux` still names the second database, and only once.
+    let aux_rows: Vec<_> = limbo_exec_rows(&conn, "PRAGMA database_list")
+        .into_iter()
+        .filter(|row| row[1] == rusqlite::types::Value::Text("aux".to_string()))
+        .collect();
+    assert_eq!(aux_rows.len(), 1);
+    let rows = limbo_exec_rows(&conn, "SELECT v FROM aux.t");
+    assert_eq!(
+        rows,
+        vec![vec![rusqlite::types::Value::Text("second".to_string())]]
+    );
+
+    // The failed ATTACH left nothing behind, even while its statement is
+    // still alive: the alias can be detached, and the first file can be
+    // attached under it.
+    conn.execute("DETACH aux")?;
+    conn.execute(format!("ATTACH '{}' AS aux", paths[0]))?;
+    let rows = limbo_exec_rows(&conn, "SELECT v FROM aux.t");
+    assert_eq!(
+        rows,
+        vec![vec![rusqlite::types::Value::Text("first".to_string())]]
+    );
+    drop(first);
+    Ok(())
+}

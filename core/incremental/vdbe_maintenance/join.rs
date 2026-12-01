@@ -543,6 +543,7 @@ pub(super) fn emit_inner_join(
         connection.dialect().get_internal_dialect(),
         None,
         RoleId::SUPERUSER,
+        crate::statement::StatementOrigin::InternalHelper,
     );
 
     let emit_eph_insert = |program: &mut ProgramBuilder| {
@@ -795,6 +796,7 @@ pub(super) fn emit_semi_or_anti_join(
         connection.dialect().get_internal_dialect(),
         None,
         RoleId::SUPERUSER,
+        crate::statement::StatementOrigin::InternalHelper,
     );
 
     let state_cursor = program.alloc_cursor_id(CursorType::BTreeTable(state_table.clone()));
@@ -1200,11 +1202,7 @@ pub(super) fn emit_semi_or_anti_join(
         cursor: state_cursor,
         key_reg: row_reg,
         record_reg: state_record_reg,
-        flag: InsertFlags(
-            InsertFlags::REQUIRE_SEEK
-                | InsertFlags::SKIP_LAST_ROWID
-                | InsertFlags::SKIP_STATEMENT_CHANGE_COUNT,
-        ),
+        flag: InsertFlags(InsertFlags::REQUIRE_SEEK | InsertFlags::SKIP_STATEMENT_CHANGE_COUNT),
         table_name: state_name.clone(),
     });
     program.emit_insn(Insn::Goto {

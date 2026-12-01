@@ -624,8 +624,13 @@ pub(crate) fn emit_materialized_build_inputs(
         );
     }
 
-    for build_table_idx in build_inputs.keys() {
-        plan.table_references.joined_tables_mut()[*build_table_idx].clear_expression_index_usages();
+    // The main plan reads the build table and the other tables of a materialized
+    // join prefix from the ephemeral table, not through their access methods, so an
+    // index cursor of those access methods is not positioned on the current row.
+    for (build_table_idx, input) in build_inputs.iter() {
+        for table_idx in std::iter::once(*build_table_idx).chain(input.prefix_tables.iter()) {
+            plan.table_references.joined_tables_mut()[table_idx].clear_expression_index_usages();
+        }
     }
 
     // Drop any join-prefix tables already captured by key+payload materializations.

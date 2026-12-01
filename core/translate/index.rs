@@ -6,6 +6,7 @@ use crate::function::Func;
 use crate::index_method::IndexMethodConfiguration;
 use crate::namespace::{is_reserved_object_name, NamespaceRef};
 use crate::numeric::Numeric;
+use crate::schema::ident::Ident;
 use crate::schema::{
     Column, GeneratedType, Schema, Table, EXPR_INDEX_SENTINEL, RESERVED_TABLE_PREFIXES,
 };
@@ -17,7 +18,8 @@ use crate::translate::{
     expr::expr_type::{column_type, type_of, type_ordering, ExprType, TypeEnv},
     expr::{
         bind_and_rewrite_expr, emit_stored_column, emit_table_column, translate_condition_expr,
-        translate_expr, unwrap_parens, walk_expr, BindingBehavior, ConditionMetadata, WalkControl,
+        translate_expr, unwrap_parens, walk_expr, walk_expr_mut, BindingBehavior,
+        ConditionMetadata, WalkControl,
     },
     insert::format_unique_violation_desc,
     plan::{ColumnUsedMask, IterationDirection, JoinedTable, Operation, Scan, TableReferences},
@@ -198,21 +200,26 @@ pub fn translate_create_index(
     if !tbl.has_rowid {
         bail_parse_error!("CREATE INDEX on WITHOUT ROWID tables is not supported");
     }
+    // A schema or database name in a qualified column must name the index's own
+    // namespace, resolved as the binder resolves `db.table.column`.
+    let names_index_namespace =
+        |name: &str| resolver.catalog.namespace_named(&normalize_ident(name)) == Some(namespace);
     // Not checked when the schema loads or when a nested statement such as VACUUM
     // replays the stored schema, so databases that already have such an index keep
     // working.
-    let reject_qualified_columns_in_db = (!resolver
-        .catalog
-        .dialect
-        .allows_qualified_columns_in_index_terms()
-        && !connection.is_nested_stmt())
-    .then_some(db_name.as_str());
+    let qualified_columns = (!connection.is_nested_stmt()).then_some(QualifiedColumns {
+        names_index_namespace: &names_index_namespace,
+        rejected: !resolver
+            .catalog
+            .dialect
+            .allows_qualified_columns_in_index_terms(),
+    });
     let columns = resolver.with_schema(database_id, |schema| {
         resolve_sorted_columns_with_catalog(
             &tbl,
             &columns,
             Some(&resolver.catalog),
-            reject_qualified_columns_in_db,
+            qualified_columns,
             schema,
             resolver.catalog.symbol_table,
         )
@@ -287,7 +294,7 @@ pub fn translate_create_index(
             index_method = Some(index_module.attach(
                 connection.dialect().as_ref(),
                 &IndexMethodConfiguration {
-                    table_name: tbl.name.clone(),
+                    table_name: tbl.name.to_ascii_lowercase(),
                     index_name: idx_name.clone(),
                     columns: columns.try_clone()?,
                     parameters,
@@ -296,8 +303,9 @@ pub fn translate_create_index(
         }
     }
     let idx = Arc::new(Index {
-        name: idx_name.clone(),
-        table_name: tbl.name.clone(),
+        // The name as the statement wrote it, as in SQLite.
+        name: Ident::new(original_idx_name.name.as_str().to_string()),
+        table_name: tbl.name.to_ascii_lowercase(),
         root_page: 0, //  we dont have access till its created, after we parse the schema table
         columns,
         unique,
@@ -351,6 +359,7 @@ pub fn translate_create_index(
             written_name: &original_idx_name.name,
             table: &tbl_name,
             written_table: &original_tbl_name,
+            declared_table: tbl.name.as_str(),
             statement: &written_stmt,
             root_reg: root_page_reg,
         }),
@@ -375,7 +384,10 @@ pub fn translate_create_index(
         p5: 0,
     });
     // Parse the schema table to get the index root page and add new index to Schema
-    let escaped_idx_name = escape_sql_string_literal(&resolver.mangle_name(namespace, &idx_name));
+    // The row of the index has the name as the statement wrote it.
+    let escaped_idx_name = escape_sql_string_literal(
+        &resolver.mangle_name(namespace, original_idx_name.name.as_str()),
+    );
     let parse_schema_where_clause = format!("name = '{escaped_idx_name}' AND type = 'index'");
     program.emit_insn(Insn::ParseSchema {
         db: database_id,
@@ -444,7 +456,7 @@ pub(crate) fn emit_refill_index(
         column_count: tbl.columns().len(),
     }));
     let columns = &idx.columns;
-    let tbl_name = normalize_ident(tbl.name.as_str());
+    let tbl_name = tbl.name.to_ascii_lowercase();
 
     let mut table_references = TableReferences::new(
         vec![JoinedTable {
@@ -537,7 +549,7 @@ pub(crate) fn emit_refill_index(
             start_reg: to_u32(start_reg),
             count: to_u32(columns.len() + 1),
             dest_reg: to_u32(record_reg),
-            index_name: Some(idx.name.clone()),
+            index_name: Some(idx.name.as_str().to_string()),
             affinity_str: None,
         });
 
@@ -637,7 +649,7 @@ pub(crate) fn emit_refill_index(
             start_reg: to_u32(start_reg),
             count: to_u32(columns.len() + 1),
             dest_reg: to_u32(record_reg),
-            index_name: Some(idx.name.clone()),
+            index_name: Some(idx.name.as_str().to_string()),
             affinity_str: None,
         });
         program.emit_insn(Insn::SorterInsert {
@@ -948,7 +960,7 @@ fn find_reindex_table_in_namespace(
         };
         Some(
             schema
-                .indices_including_backing(namespace.id, table.name.as_str())
+                .indices_including_backing(namespace.id, &table.name.to_ascii_lowercase())
                 .cloned()
                 .map(|index| (namespace, table.clone(), index))
                 .collect(),
@@ -1040,18 +1052,30 @@ pub fn reject_explicit_nulls(cols: &[SortedColumn]) -> crate::Result<()> {
     Ok(())
 }
 
+/// How CREATE INDEX checks the qualified column names in its indexed terms.
+#[derive(Clone, Copy)]
+struct QualifiedColumns<'a> {
+    /// Whether a schema or database name names the index's own namespace.
+    names_index_namespace: &'a dyn Fn(&str) -> bool,
+    /// Whether a qualified column name is an error even when it names a column
+    /// of the table, as in SQLite.
+    rejected: bool,
+}
+
 /// The index columns of `cols`. A column, or an expression, whose type has an
 /// order is kept in that order, so the index is in the order comparisons on
 /// it use; an explicit COLLATE on it is an error.
 ///
-/// When `reject_qualified_columns_in_db` names the index's database, a qualified
-/// column name in an indexed term is an error, as in SQLite. The WHERE clause of a
-/// partial index is not checked: SQLite allows qualified names there.
+/// With `qualified_columns`, a qualified column name in an indexed term must
+/// name a column of the table, and of the index's own namespace when it gives
+/// one; a stored expression is written without the qualifiers, so this is
+/// where they are checked. The WHERE clause of a partial index is not checked
+/// here: it is bound like any other condition.
 fn resolve_sorted_columns_with_catalog(
     table: &BTreeTable,
     cols: &[SortedColumn],
     resolver: Option<&CatalogContext>,
-    reject_qualified_columns_in_db: Option<&str>,
+    qualified_columns: Option<QualifiedColumns<'_>>,
     schema: &Schema,
     syms: &SymbolTable,
 ) -> crate::Result<crate::alloc::Vec<IndexColumn>> {
@@ -1060,8 +1084,10 @@ fn resolve_sorted_columns_with_catalog(
             cols.len(),
         )?;
     for sc in cols {
-        let has_qualified_column = match reject_qualified_columns_in_db {
-            Some(db_name) => has_qualified_columns(&sc.expr, table, db_name)?,
+        let rejected_qualified_column = match qualified_columns {
+            Some(q) => {
+                has_qualified_columns(&sc.expr, table, q.names_index_namespace)? && q.rejected
+            }
             None => false,
         };
         let order = sc.order.unwrap_or(SortOrder::Asc);
@@ -1095,19 +1121,20 @@ fn resolve_sorted_columns_with_catalog(
             }
             let ty = expression_type(unwrapped_expr, table, schema, syms)?;
             let collation = key_collation(explicit_collation, &ty, schema)?;
+            let expr = without_table_qualifiers(&sc.expr)?;
             IndexColumn {
-                name: sc.expr.to_string(),
+                name: expr.to_string(),
                 order,
                 nulls_order: nulls,
                 pos_in_table: EXPR_INDEX_SENTINEL,
                 collation: collation.unwrap_or(CollationSeq::BINARY),
                 explicit_collation,
                 default: None,
-                expr: Some(sc.expr.clone()),
+                expr: Some(expr),
             }
         };
         // SQLite reports any other error in the same term instead of this one.
-        if has_qualified_column {
+        if rejected_qualified_column {
             crate::bail_parse_error!("the \".\" operator prohibited in index expressions");
         }
         resolved
@@ -1117,10 +1144,35 @@ fn resolve_sorted_columns_with_catalog(
     Ok(resolved)
 }
 
+/// `expr` with each qualified column name written as the bare column name.
+/// An index expression can only name columns of its own table (see
+/// `validate_index_expression`), and a statement on the table can give the
+/// table another name (`DELETE FROM t AS x`), so the stored expression must
+/// not depend on the table's name. PostgreSQL stores index expressions the
+/// same way.
+fn without_table_qualifiers(expr: &Expr) -> crate::Result<Box<Expr>> {
+    let mut expr = Box::new(expr.clone());
+    walk_expr_mut(
+        &mut expr,
+        &mut |e: &mut Expr| -> crate::Result<WalkControl> {
+            if let Expr::Qualified(_, column) | Expr::DoublyQualified(_, _, column) = e {
+                *e = Expr::Id(column.clone());
+            }
+            Ok(WalkControl::Continue)
+        },
+    )?;
+    Ok(expr)
+}
+
 /// Returns whether `expr` contains a qualified column name. A qualified name that
-/// does not name a column of `table` is reported as `no such column`, which SQLite
-/// reports before any other error in the term.
-fn has_qualified_columns(expr: &Expr, table: &BTreeTable, db_name: &str) -> crate::Result<bool> {
+/// does not name a column of `table`, in the index's own namespace when it names
+/// one, is reported as `no such column`, which SQLite reports before any other
+/// error in the term.
+fn has_qualified_columns(
+    expr: &Expr,
+    table: &BTreeTable,
+    names_index_namespace: &dyn Fn(&str) -> bool,
+) -> crate::Result<bool> {
     let mut has_qualified_column = false;
     walk_expr(expr, &mut |e: &Expr| -> crate::Result<WalkControl> {
         let (db_qualifier, table_qualifier, column) = match e {
@@ -1130,8 +1182,8 @@ fn has_qualified_columns(expr: &Expr, table: &BTreeTable, db_name: &str) -> crat
             }
             _ => return Ok(WalkControl::Continue),
         };
-        let resolves = db_qualifier.is_none_or(|db| db.as_str().eq_ignore_ascii_case(db_name))
-            && table_qualifier.as_str().eq_ignore_ascii_case(&table.name)
+        let resolves = db_qualifier.is_none_or(|db| names_index_namespace(db.as_str()))
+            && table.name.eq_ignore_ascii_case(table_qualifier.as_str())
             && table.get_column(column.as_str()).is_some();
         if !resolves {
             let table_column = format!("{}.{}", table_qualifier.as_str(), column.as_str());
@@ -1250,7 +1302,7 @@ fn validate_index_expression(expr: &Expr, table: &BTreeTable) -> bool {
         return false;
     }
 
-    let tbl_norm = normalize_ident(table.name.as_str());
+    let tbl_norm = table.name.to_ascii_lowercase();
     let has_col = |name: &str| {
         let n = normalize_ident(name);
         table
@@ -1440,7 +1492,7 @@ pub fn translate_drop_index(
     let mut maybe_index = None;
     let indexes: Vec<_> = resolver.with_schema(database_id, |s| {
         s.indexes(namespace.id)
-            .filter(|idx| idx.name == idx_name)
+            .filter(|idx| idx.name.eq_ignore_ascii_case(&idx_name))
             .cloned()
             .collect()
     });
@@ -1465,6 +1517,7 @@ pub fn translate_drop_index(
     if let Some(ref idx) = maybe_index {
         if idx
             .name
+            .as_str()
             .starts_with(PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX)
         {
             return Err(crate::error::LimboError::InvalidArgument(
@@ -1548,7 +1601,7 @@ pub fn translate_optimize(
 
         resolver.with_schema(database_id, |schema| {
             for idx in schema.indexes(namespace.id) {
-                if idx.name == idx_name {
+                if idx.name.eq_ignore_ascii_case(&idx_name) {
                     if idx.index_method.is_some() && !idx.is_backing_btree_index() {
                         indexes_to_optimize.push((database_id, idx.clone()));
                     } else {

@@ -36,7 +36,7 @@ use crate::translate::expr::expr_type::{
     value_type, BuiltinType, ExprType,
 };
 use crate::translate::expr::{takes_input_of_type, walk_expr, WalkControl};
-use crate::translate::fkeys::emit_fk_drop_table_check;
+use crate::translate::fkeys::{emit_fk_drop_child_table_check, emit_fk_drop_table_check};
 use crate::translate::plan::{compound_column_affinity, Plan, QueryDestination};
 use crate::translate::planner::ROWID_STRS;
 use crate::translate::select::{emit_select_plan, prepare_select_plan};
@@ -193,6 +193,7 @@ pub(crate) fn validate_default_expr(expr: &ast::Expr, col: &ColumnDefinition) ->
 /// Resolved type of an expression node for strict type checking of CHECK constraints.
 /// In STRICT tables, every comparison operand must have a determinable, compatible type.
 /// If a type cannot be determined (e.g. function calls), the user must use an explicit CAST.
+// FIXME(registered-types): This checks the kinds of values that the engine has, not the types of the dialect, so it refuses `bytea_column = '\x6162'` where PostgreSQL reads the literal as bytea. A typed expression tree gives the check the types it needs.
 #[derive(Debug, Clone, PartialEq)]
 enum CheckExprType {
     Integer,
@@ -987,8 +988,8 @@ fn derive_ctas_schema(
         // Names come from the leftmost arm, but compound affinity can weaken its type.
         let ty = compound_arms
             .as_ref()
-            .map(|arms| compound_column_affinity(arms, column_index).short_type_name())
-            .unwrap_or_else(|| col.declared_type(table_refs));
+            .map(|arms| compound_column_affinity(arms, column_index, resolver).short_type_name())
+            .unwrap_or_else(|| col.declared_type(table_refs, resolver));
 
         let quoted = quote_identifier(name);
         if ty.is_empty() {
@@ -1624,7 +1625,9 @@ pub fn translate_create_table(
         p5: 0,
     });
 
-    let escaped_tbl_name = escape_sql_string_literal(&mangled_tbl_name);
+    // The rows of the table have the name as the statement wrote it.
+    let escaped_tbl_name =
+        escape_sql_string_literal(&resolver.mangle_name(namespace, tbl_name.name.as_str()));
     let mut parse_schema_where_clause = String::with_capacity(
         "tbl_name = '' AND type != 'trigger'".len()
             + escaped_tbl_name.len()
@@ -1790,7 +1793,10 @@ fn collect_autoindexes(
         }
         let col_name = &us.columns.first().unwrap().name;
         let Some((_pos, col)) = table.get_column(col_name) else {
-            bail_parse_error!("Column {col_name} not found in table {}", table.name);
+            bail_parse_error!(
+                "Column {col_name} not found in table {}",
+                table.name.to_ascii_lowercase()
+            );
         };
 
         let needs_index = if us.is_primary_key {
@@ -1907,7 +1913,7 @@ pub fn translate_create_virtual_table(
     let opts = ProgramBuilderOpts::new(2, 40, 2);
     program.extend(&opts);
     let module_name_reg = program.emit_string8_new_reg(module_name_str.clone());
-    let table_name_reg = program.emit_string8_new_reg(table_name.clone());
+    let table_name_reg = program.emit_string8_new_reg(table_name);
     let args_reg = if !args_vec.is_empty() {
         let args_start = program.alloc_registers(args_vec.len());
 
@@ -1952,7 +1958,8 @@ pub fn translate_create_virtual_table(
         value: resolver.schema().schema_version as i32 + 1,
         p5: 0,
     });
-    let escaped_table_name = escape_sql_string_literal(&table_name);
+    // The row of the table has the name as the statement wrote it.
+    let escaped_table_name = escape_sql_string_literal(tbl_name.name.as_str());
     let parse_schema_where_clause =
         format!("tbl_name = '{escaped_table_name}' AND type != 'trigger'");
     program.emit_insn(Insn::ParseSchema {
@@ -2083,6 +2090,11 @@ pub fn translate_drop_table(
         })
     {
         emit_fk_drop_table_check(program, resolver, name, connection, namespace)?;
+    }
+    if connection.foreign_keys_enabled()
+        && resolver.with_schema(database_id, |s| s.has_child_fks(namespace.id, name))
+    {
+        emit_fk_drop_child_table_check(program, resolver, name, namespace)?;
     }
     // r1 and r2. The catalog may overwrite both while it deletes its rows.
     // r2 then gets the root page that `Destroy` moved, as in SQLite's
@@ -2448,12 +2460,13 @@ pub fn translate_drop_table(
         program.emit_column_or_rowid(ver_cursor_id, 0, ver_table_name_reg);
 
         let continue_ver_label = program.allocate_label();
+        // The table can have one version row for each spelling of its name.
         program.emit_insn(Insn::Ne {
             lhs: ver_table_name_reg,
             rhs: dropped_name_reg,
             target_pc: continue_ver_label,
             flags: CmpInsFlags::default(),
-            collation: CollationSeq::for_internal_values(),
+            collation: CollationSeq::NOCASE,
         });
 
         if let (Some(index), Some(cursor_id)) = (&version_index, ver_index_cursor_id) {
@@ -2594,15 +2607,15 @@ pub(crate) fn find_object_using_sequence(
         }
         match owner {
             SchemaExprOwner::ColumnDefault { table, column } => {
-                is_dropped_table(owner_namespace, table.get_name())
+                is_dropped_table(owner_namespace, &table.legacy_name())
                     || column.name.as_deref().is_some_and(|column| {
-                        is_dropped_column(owner_namespace, table.get_name(), column)
+                        is_dropped_column(owner_namespace, &table.legacy_name(), column)
                     })
             }
             SchemaExprOwner::CheckConstraint { table, constraint } => {
-                is_dropped_table(owner_namespace, table.get_name())
+                is_dropped_table(owner_namespace, &table.legacy_name())
                     || constraint.column.as_deref().is_some_and(|column| {
-                        is_dropped_column(owner_namespace, table.get_name(), column)
+                        is_dropped_column(owner_namespace, &table.legacy_name(), column)
                             && check_expr_references_column(
                                 &constraint.expr,
                                 &normalize_ident(column),
@@ -2611,7 +2624,7 @@ pub(crate) fn find_object_using_sequence(
             }
             SchemaExprOwner::GeneratedColumn { table, .. }
             | SchemaExprOwner::Policy { table, .. } => {
-                is_dropped_table(owner_namespace, table.get_name())
+                is_dropped_table(owner_namespace, &table.legacy_name())
             }
             SchemaExprOwner::Index(index) => is_dropped_table(owner_namespace, &index.table_name),
             SchemaExprOwner::Trigger(trigger) => {
@@ -3214,7 +3227,7 @@ fn find_type_use(
                     return Ok(Some(format!(
                         "column {} in table {}",
                         column.name.as_deref().unwrap_or("?"),
-                        table.get_name()
+                        table.legacy_name()
                     )));
                 }
             }
@@ -3267,7 +3280,9 @@ pub(crate) fn type_def_uses_type(type_def: &TypeDef, registry_key: &str) -> Resu
         stored_form_sorts_in_value_order: _,
         is_type_of_conditions: _,
         casts_to_numbers_and_booleans: _,
+        output: _,
         can_be_rowid_alias: _,
+        array_element: _,
         sql: _,
         domain_checks,
         kind,

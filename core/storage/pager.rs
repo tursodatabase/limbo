@@ -38,7 +38,6 @@ use crate::{
 use arc_swap::ArcSwapOption;
 use roaring::RoaringBitmap;
 use std::cell::UnsafeCell;
-use std::collections::HashMap;
 use tracing::{instrument, trace, Level};
 
 use super::btree::offset::{
@@ -1709,8 +1708,9 @@ pub struct Pager {
     /// `cache_insert` has not yet succeeded because the cache was full and we
     /// yielded waiting for a spill to complete. The next call to
     /// `read_page_nonblock(idx)` reuses the stored `(page, disk_read)` pair
-    /// instead of issuing a duplicate disk read.
-    pending_reads: RwLock<HashMap<i64, PendingRead>>,
+    /// instead of issuing a duplicate disk read. Each read from disk adds and
+    /// removes an entry, so the map hashes with FxHash, not SipHash.
+    pending_reads: RwLock<rustc_hash::FxHashMap<i64, PendingRead>>,
     /// True while `pending_reads` may hold an entry. Set before an entry is
     /// added and cleared after the last one is removed, both under the write
     /// lock, so a reader that sees false can skip the lock: every page read
@@ -2028,7 +2028,7 @@ impl Pager {
             wal,
             page_cache: Arc::new(RwLock::new(page_cache)),
             io,
-            pending_reads: RwLock::new(HashMap::new()),
+            pending_reads: RwLock::new(rustc_hash::FxHashMap::default()),
             has_pending_reads: AtomicBool::new(false),
             #[cfg(any(test, feature = "test_helper"))]
             spill_yield: SpillYieldHook::new(),
@@ -2344,17 +2344,20 @@ impl Pager {
         let buffer = {
             let page_id = page.get().id() as u32;
             let contents = page.get_contents();
-            let buffer = self.buffer_pool.allocate(page_size + 4);
             let contents_buffer = contents.as_ptr();
             turso_assert!(
                 contents_buffer.len() == page_size,
                 "contents buffer length should be equal to page size"
             );
 
-            buffer.as_mut_slice()[0..4].copy_from_slice(&page_id.to_be_bytes());
-            buffer.as_mut_slice()[4..4 + page_size].copy_from_slice(contents_buffer);
-
-            Arc::new(buffer)
+            // The record is larger than a slot of the buffer pool, so
+            // `BufferPool::allocate` gave a heap buffer of zeros, and the two
+            // copies then wrote over all of it. The record is built from the
+            // copies instead.
+            let mut record = Vec::with_capacity(page_size + 4);
+            record.extend_from_slice(&page_id.to_be_bytes());
+            record.extend_from_slice(contents_buffer);
+            Arc::new(Buffer::new(record))
         };
 
         let savepoints = self.savepoints.clone();
@@ -6472,6 +6475,7 @@ pub fn allocate_new_page(page_id: i64, buffer_pool: &Arc<BufferPool>) -> PageRef
     let page = Arc::new(Page::new(page_id));
     {
         let buffer = buffer_pool.get_page();
+        buffer.as_mut_slice().fill(0);
         let inner = page.get();
         inner.set_buffer(Arc::new(buffer));
         page.set_loaded();
@@ -6913,6 +6917,27 @@ mod tests {
             *pager.cacheflush_state.read(),
             CacheFlushState::Init
         ));
+    }
+
+    #[test]
+    fn allocate_new_page_zeros_buffer() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let pool = BufferPool::begin_init(&io, 65536);
+        // Allocate and poison a page to dirty a pool slot
+        {
+            let page = super::allocate_new_page(2, &pool);
+            let inner = page.get();
+            let buf = inner.as_ptr();
+            buf.fill(0xAB);
+        }
+        // Allocate a new page and verify it is completely zeroed
+        let page = super::allocate_new_page(3, &pool);
+        let inner = page.get();
+        let buf = inner.as_ptr();
+        assert!(
+            buf.iter().all(|&b| b == 0),
+            "allocated new page buffer must be zeroed"
+        );
     }
 
     #[test]

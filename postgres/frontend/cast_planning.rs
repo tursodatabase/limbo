@@ -3,12 +3,15 @@
 //! FIXME(pg-catalog): This file is temporary. An expression does not carry its type, so this file reads the type of a cast operand from the type core gives it, which for a type that is not registered is only a name (`cast_rule`, `named_cast_type`), and it has no way to convert a value where the cast is but to rewrite the expression into a call of the function `pg_cast` (`conversion_call`). Once float4, float8 and text are registered types and the expression tree is typed, the engine asks the target type for the cast with the source type in hand, calls `resolve` and `convert` of casts.rs itself, and this file goes away.
 
 use crate::casts::{convert, resolve, CastType, CastType::*, Resolution};
-use crate::error::sqlstate_error;
+use crate::error::{sqlstate_error, sqlstate_error_with_hint};
 use crate::functions::format_type;
+use std::sync::Arc;
 use turso_core::ast;
 use turso_core::dialect::{CastContext, CastDecision, CastSource, TypeIdentity, TypeRef};
-use turso_core::{DialectError, LimboError, Register, Result, Value};
-use turso_pg_parser::sqlstate::{SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_FEATURE_NOT_SUPPORTED};
+use turso_core::{Connection, DialectError, LimboError, Register, Result, Value};
+use turso_pg_parser::sqlstate::{
+    SQLSTATE_CANNOT_COERCE, SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_FEATURE_NOT_SUPPORTED,
+};
 
 /// Decides a CAST of `operand` to `target` as PostgreSQL does when `CASTS`
 /// covers both types, and fails when PostgreSQL has no such cast.
@@ -21,13 +24,39 @@ pub(crate) fn apply_cast(
     let Some(cast) = table_cast(source, target, context)? else {
         return Ok(CastDecision::EngineRules);
     };
-    let operand = match resolve(cast.source, cast.target, cast.context)? {
+    let resolution = resolve(cast.source, cast.target, cast.context)?;
+    // FIXME(registered-types): The type of an integer that has no registered type is a guess, int4, and the bytes of a cast to bytea are the width of the source type. The guess is exact for a literal that fits in 32 bits, and is refused for any other. PostgreSQL types a literal by its value and a function by the prorettype of its pg_proc row, so `4294967296::bytea` is 8 bytes there. A typed expression tree replaces this.
+    if cast.target == Bytea
+        && cast.source.is_integer()
+        && cast.source_is_a_guess
+        && !is_int4_literal(operand)
+    {
+        return Err(sqlstate_error_with_hint(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            "cannot cast an integer of unknown type to bytea",
+            "Cast the integer to smallint, integer or bigint first.",
+        ));
+    }
+    let operand = match resolution {
         Resolution::Convert if needs_conversion(cast.source, cast.target) => {
             conversion_call(operand, cast.source, cast.target)
         }
         _ => operand.clone(),
     };
     Ok(CastDecision::Applied(operand))
+}
+
+/// Whether `expr` is an integer written in the statement that PostgreSQL types
+/// integer, which is one that fits in 32 bits.
+fn is_int4_literal(expr: &ast::Expr) -> bool {
+    match expr {
+        ast::Expr::Parenthesized(inner) if inner.len() == 1 => is_int4_literal(&inner[0]),
+        ast::Expr::Unary(ast::UnaryOperator::Negative, inner) => is_int4_literal(inner),
+        ast::Expr::Literal(ast::Literal::Numeric(text)) => {
+            text.parse::<i64>().is_ok_and(|n| i32::try_from(n).is_ok())
+        }
+        _ => false,
+    }
 }
 
 /// Fails as PostgreSQL does when the DEFAULT of the column `column_name` has a
@@ -63,6 +92,9 @@ struct TableCast {
     source: CastType,
     target: CastType,
     context: CastContext,
+    /// Whether `source` is the type that the engine gives an integer that has
+    /// no registered type, which is not the type PostgreSQL gives it.
+    source_is_a_guess: bool,
 }
 
 /// The cast from the type `source` gives to `target`, written in `context`,
@@ -79,12 +111,24 @@ fn table_cast(
     let CastRule::Table(target) = cast_rule(target, target_place)? else {
         return Ok(None);
     };
+    let mut source_is_a_guess = false;
     let (source, context) = match source() {
         // A string literal or a parameter takes the input of the target type.
         CastSource::Untyped => (Text, CastContext::Explicit),
         CastSource::Typed(source) => match cast_rule(&source, NamePlace::Value)? {
-            CastRule::Table(source) => (source, context),
-            CastRule::Engine => return Ok(None),
+            CastRule::Table(cast_type) => {
+                source_is_a_guess = matches!(
+                    &source.identity,
+                    TypeIdentity::Name(name) if name.eq_ignore_ascii_case("integer")
+                );
+                (cast_type, context)
+            }
+            CastRule::Engine => {
+                if matches!(target, Int2Vector | OidVector) && source.array_dimensions > 0 {
+                    return Err(array_to_vector_error(&source, target));
+                }
+                return Ok(None);
+            }
         },
         // FIXME(pg-catalog): Core cannot name the type of every expression, such as the result of most functions, so such a value is cast by the rules of the engine. `bool_cast` of pg_type/boolean.rs still decides its cast to boolean. A typed expression tree, where every expression has a registered type, removes this case.
         CastSource::Unnamed => return Ok(None),
@@ -93,7 +137,19 @@ fn table_cast(
         source,
         target,
         context,
+        source_is_a_guess,
     }))
+}
+
+/// PostgreSQL has no cast from an array to int2vector or oidvector.
+fn array_to_vector_error(source: &TypeRef, target: CastType) -> LimboError {
+    let element = crate::catalog::pg_type_oid(source.name())
+        .map_or_else(|| source.name().to_string(), |oid| format_type(oid, -1));
+    sqlstate_error(
+        SQLSTATE_CANNOT_COERCE,
+        format!("cannot cast type {element}[] to {}", target.name()),
+        None,
+    )
 }
 
 fn conversion_call(operand: &ast::Expr, source: CastType, target: CastType) -> ast::Expr {
@@ -117,7 +173,7 @@ fn conversion_call(operand: &ast::Expr, source: CastType, target: CastType) -> a
 
 /// `pg_cast(value, source, target)`: the value converted from the type named
 /// `source` to the type named `target`.
-pub(crate) fn exec_pg_cast(args: &[Register]) -> Result<Value> {
+pub(crate) fn exec_pg_cast(connection: &Arc<Connection>, args: &[Register]) -> Result<Value> {
     let value = args[0].get_value();
     let (Some(source), Some(target)) = (type_arg(&args[1]), type_arg(&args[2])) else {
         return Err(LimboError::InternalError(
@@ -127,7 +183,7 @@ pub(crate) fn exec_pg_cast(args: &[Register]) -> Result<Value> {
     if matches!(value, Value::Null) {
         return Ok(Value::Null);
     }
-    convert(value, source, target)
+    convert(connection, value, source, target)
 }
 
 fn type_arg(arg: &Register) -> Option<CastType> {
@@ -203,6 +259,12 @@ fn registered_cast_type(name: &str) -> Option<CastType> {
         "bigint" => Int8,
         "boolean" => Bool,
         "oid" => Oid,
+        "regclass" => RegClass,
+        "uuid" => Uuid,
+        "regtype" => RegType,
+        "int2vector" => Int2Vector,
+        "oidvector" => OidVector,
+        "bytea" => Bytea,
         "timestamp" => Timestamp,
         "timestamptz" => TimestampTz,
         // FIXME(pg-catalog): numeric is registered only with a type modifier. Without one it is REAL, which `is_lowered_type_name` leaves to the engine. A numeric type that needs no modifier lets every numeric go through CASTS.
@@ -234,6 +296,7 @@ fn named_cast_type(name: &str, place: NamePlace) -> Option<CastType> {
     Some(match (name, place) {
         // FIXME(pg-catalog): An integer written in the statement and the result of a function have no registered type, and core types them INTEGER. They are read as int4, also when PostgreSQL types them bigint, so `count(*)::boolean` is accepted where PostgreSQL has no cast from bigint. The target type still checks its range. Result types from pg_proc, and a literal typed by its size, give the expression its real type.
         ("integer", Value) => Int4,
+        ("bytea", _) => Bytea,
         ("float4", _) => Float4,
         ("float8", _) => Float8,
         // FIXME(pg-catalog): A float4 column is REAL in the schema, so it is only checked for the range of float8, and a float4 expression is typed float8. A registered float4 type fixes both.
@@ -246,21 +309,17 @@ fn named_cast_type(name: &str, place: NamePlace) -> Option<CastType> {
     })
 }
 
-/// FIXME(pg-catalog): These built-in types have no rows in `CASTS`, so the engine decides their casts by `Dialect::text_input_types_refuse_other_kinds` and `check_cast_from_text_input_type` of core, and by the CAST function of the type. A type moves from this list to `CASTS` when its pg_cast rows and their conversions are written: date and time first, then json and jsonb, then inet, cidr and the macaddr types. bytea and the reg types need a registered type first. The list is empty when every built-in type is in pg_type and pg_cast.
+/// FIXME(pg-catalog): These built-in types have no rows in `CASTS`, so the engine decides their casts by `Dialect::text_input_types_refuse_other_kinds` and `check_cast_from_text_input_type` of core, and by the CAST function of the type. A type moves from this list to `CASTS` when its pg_cast rows and their conversions are written: date and time first, then json and jsonb, then inet, cidr and the macaddr types. bytea and the reg types other than regclass and regtype need a registered type first. The list is empty when every built-in type is in pg_type and pg_cast.
 /// The built-in types whose casts the engine decides.
 const ENGINE_RULE_TYPES: &[&str] = &[
     "date",
     "time",
     "json",
     "jsonb",
-    "uuid",
-    "bytea",
     "inet",
     "cidr",
     "macaddr",
     "macaddr8",
-    "regclass",
-    "regtype",
     "regproc",
     "regprocedure",
     "regoper",

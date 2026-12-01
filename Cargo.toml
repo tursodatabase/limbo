@@ -62,7 +62,10 @@ members = [
     "testing/differential-oracle/sql_gen",
     "testing/differential-oracle/fuzzer",
     "testing/query-result-oracle",
-    "testing/sqltest"
+    "testing/sqltest",
+    "testing/sqltest-sqlite",
+    "testing/sqltest-pg",
+    "testing/synctest"
 ]
 
 default-members = [
@@ -108,7 +111,10 @@ default-members = [
     "testing/differential-oracle/sql_gen",
     "testing/differential-oracle/fuzzer",
     "testing/query-result-oracle",
-    "testing/sqltest"
+    "testing/sqltest",
+    "testing/sqltest-sqlite",
+    "testing/sqltest-pg",
+    "testing/synctest"
 ]
 
 [workspace.package]

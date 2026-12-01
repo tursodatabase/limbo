@@ -17,13 +17,16 @@
 //!
 //! <https://www.sqlite.org/opcode.html>
 
+pub(crate) mod registers;
+
 use crate::alloc::{TryReserveError, TursoFromIterator};
 use crate::translate::plan::BitSet;
 use crate::types::IOResultOr;
-use crate::types::{Extendable, Text, ValueBlob};
-use crate::{turso_assert, turso_assert_ne, turso_debug_assert, NonNan};
+use crate::types::{Extendable, NanPolicy, Text, ValueBlob};
+use crate::{turso_assert, turso_assert_ne, turso_debug_assert, Double};
 pub mod affinity;
 pub mod array;
+pub mod array_value;
 pub mod bloom_filter;
 pub mod builder;
 pub mod execute;
@@ -93,8 +96,11 @@ use explain::{
     insn_to_row_with_comment, ExplainInfo, EXPLAIN_COLUMNS, EXPLAIN_QUERY_PLAN_COLUMNS,
     EXPLAIN_QUERY_PLAN_JSON_COLUMNS,
 };
+// The maps of ProgramState have keys that are register, cursor or instruction
+// numbers, and some opcodes read them for each row. SipHash, the hash of the
+// standard HashMap, costs much more than FxHash for these keys.
+use rustc_hash::FxHashMap;
 use std::{
-    collections::HashMap,
     num::NonZero,
     ops::Deref,
     sync::{
@@ -602,7 +608,7 @@ impl Register {
     /// Set the value of the register to a floating point,
     /// reusing Register::Value(Value::Numeric(Numeric::Float(_))) if possible.
     #[inline(always)]
-    pub fn set_float(&mut self, val: NonNan) {
+    pub fn set_float(&mut self, val: Double) {
         match self {
             Register::Value(Value::Numeric(Numeric::Float(existing))) => {
                 *existing = val;
@@ -1119,7 +1125,7 @@ pub struct ProgramState {
     pub(crate) index_method_finalize_subprogram: usize,
     pub(crate) index_methods_finalized: bool,
     cursor_seqs: Vec<i64>,
-    registers: Box<[Register]>,
+    registers: registers::Registers,
     /// Trace state: register snapshot for diffing.
     pre_op_registers: Option<Box<[String]>>,
     pub(crate) result_row: Option<Row>,
@@ -1193,10 +1199,10 @@ pub struct ProgramState {
     pub explain_state: RwLock<ExplainState>,
     /// Scratch buffer for [Insn::HashDistinct] to avoid per-row allocations.
     distinct_key_values: Vec<Value>,
-    hash_tables: HashMap<usize, HashTable>,
+    hash_tables: FxHashMap<usize, HashTable>,
     /// TempFile handles for ephemeral cursors, keyed by cursor_id.
     /// Dropping removes the temp file from disk.
-    ephemeral_temp_files: HashMap<usize, TempFile>,
+    ephemeral_temp_files: FxHashMap<usize, TempFile>,
     /// Attached pagers that have open savepoints for statement rollback.
     attached_savepoint_pagers: Vec<Arc<Pager>>,
     /// Pending error to return after FAIL mode commit completes.
@@ -1224,17 +1230,17 @@ pub struct ProgramState {
     pub(crate) pending_cdc_info: Option<Option<CaptureDataChangesInfo>>,
     /// Cached subprogram Statements keyed by the PC of the Program instruction.
     /// Avoids re-allocating ProgramState on each trigger/FK-action fire.
-    pub(crate) subprogram_stmt_cache: HashMap<usize, crate::alloc::DynBox<Statement>>,
+    pub(crate) subprogram_stmt_cache: FxHashMap<usize, crate::alloc::DynBox<Statement>>,
     /// Number of trigger and foreign key action programs that execute this
     /// program, one inside the other. It is 0 for the program of a statement.
     pub(crate) subprogram_depth: usize,
     /// RowSet objects stored by register index
-    rowsets: HashMap<usize, RowSet>,
+    rowsets: FxHashMap<usize, RowSet>,
     // Cache of unused allocated Vecs
     pub(crate) spare_agg_payloads: Vec<crate::alloc::Vec<Value>>,
     /// Bloom filters stored by cursor ID for probabilistic set membership testing
     /// Used to avoid unnecessary seeks on ephemeral indexes and hash tables
-    pub(crate) bloom_filters: HashMap<usize, BloomFilter>,
+    pub(crate) bloom_filters: FxHashMap<usize, BloomFilter>,
     /// Number of deferred foreign key violations when the statement started.
     /// When a statement subtransaction rolls back, the connection's deferred foreign key violations counter
     /// is reset to this value.
@@ -1304,14 +1310,20 @@ unsafe impl Sync for ProgramState {}
 crate::assert::assert_send_sync!(ProgramState);
 
 impl ProgramState {
+    #[cfg(test)]
     pub fn new(max_registers: usize, max_cursors: usize) -> Self {
+        Self::new_with_nan_policy(max_registers, max_cursors, NanPolicy::Null)
+    }
+
+    pub(crate) fn new_with_nan_policy(
+        max_registers: usize,
+        max_cursors: usize,
+        nan_policy: NanPolicy,
+    ) -> Self {
         let cursors: Vec<Option<Cursor>> = (0..max_cursors).map(|_| None).collect();
         let cursor_databases = vec![None; max_cursors];
         let cursor_seqs = vec![0i64; max_cursors];
-        let registers = (0..max_registers)
-            .map(|_| Register::Value(Value::Null))
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
+        let registers = registers::Registers::new(max_registers, nan_policy);
         Self {
             check_countdown: 1,
             countdown_synced: 1,
@@ -1360,11 +1372,11 @@ impl ProgramState {
             fk_deferred_violations_when_stmt_started: AtomicIsize::new(0),
             fk_immediate_violations_during_stmt: AtomicIsize::new(0),
             fk_immediate_violation: None,
-            rowsets: HashMap::default(),
+            rowsets: FxHashMap::default(),
             spare_agg_payloads: Vec::new(),
-            bloom_filters: HashMap::default(),
-            hash_tables: HashMap::default(),
-            ephemeral_temp_files: HashMap::default(),
+            bloom_filters: FxHashMap::default(),
+            hash_tables: FxHashMap::default(),
+            ephemeral_temp_files: FxHashMap::default(),
             uses_subjournal: false,
             is_active_write: false,
             is_active_read: false,
@@ -1380,7 +1392,7 @@ impl ProgramState {
             pending_fail_prepare_error: None,
             halt_in_progress: false,
             pending_cdc_info: None,
-            subprogram_stmt_cache: HashMap::default(),
+            subprogram_stmt_cache: FxHashMap::default(),
             subprogram_depth: 0,
             mv_store_cache: None,
             pending_fresh_tx: None,
@@ -1388,7 +1400,7 @@ impl ProgramState {
     }
 
     pub fn set_register(&mut self, idx: usize, value: Register) {
-        self.registers[idx] = value;
+        *self.registers.write(idx) = value;
     }
 
     pub fn get_register(&self, idx: usize) -> &Register {
@@ -1423,7 +1435,8 @@ impl ProgramState {
         matches!(self.execution_state, ProgramExecutionState::Interrupting)
     }
 
-    pub fn bind_at(&mut self, index: NonZero<usize>, value: Value) -> Result<()> {
+    pub fn bind_at(&mut self, index: NonZero<usize>, mut value: Value) -> Result<()> {
+        self.registers.nan_policy().normalize(&mut value);
         let i = index.get() - 1;
         if i >= self.parameters.len() {
             self.parameters.resize(i + 1, Value::Null);
@@ -1453,6 +1466,16 @@ impl ProgramState {
         self.parameters.get(i).cloned().unwrap_or(Value::Null)
     }
 
+    /// Whether this statement is stepping an MVCC commit state machine: its
+    /// own commit, or the commit of the transaction `nextval()` opens.
+    pub(crate) fn has_active_mvcc_commit(&self) -> bool {
+        self.sequence_inner_commit.is_some()
+            || matches!(
+                self.commit_state,
+                CommitState::CommittingMvcc { .. } | CommitState::CommittingAttachedMvcc { .. }
+            )
+    }
+
     pub fn reset(&mut self, max_registers: Option<usize>, max_cursors: Option<usize>) {
         turso_assert!(
             !self.is_active_read && !self.is_active_destroy,
@@ -1471,11 +1494,8 @@ impl ProgramState {
         }
         self.result_row = None;
         if let Some(max_registers) = max_registers {
-            // into_vec and into_boxed_slice do not allocate
-            let mut registers = std::mem::take(&mut self.registers).into_vec();
-            // As we are dropping whatever is in the result row, we can be sure that no one is referencing values from `*const Register` inside `Row`.
-            registers.resize_with(max_registers, || Register::Value(Value::Null));
-            self.registers = registers.into_boxed_slice();
+            // The previous result row was cleared, so its pointers are no longer used.
+            self.registers.resize(max_registers);
         }
         // reset cursors as they can have cached information which will be no longer relevant on next program execution
         self.cursor_databases.fill(None);
@@ -1508,12 +1528,7 @@ impl ProgramState {
         self.index_method_finalize_subprogram_keys = None;
         self.index_method_finalize_subprogram = 0;
         self.index_methods_finalized = false;
-        for r in self.registers.iter_mut() {
-            match r {
-                Register::Value(v) => *v = Value::Null,
-                _ => r.set_null(),
-            }
-        }
+        self.registers.clear(..);
         self.last_compare = None;
         self.deferred_seeks.iter_mut().for_each(|s| *s = None);
         self.ended_coroutine.clear();
@@ -2253,6 +2268,9 @@ pub struct PreparedProgram {
     /// Flag that detect if the sqlite statement will directly manipulate the database file.\
     /// mirrors: <https://sqlite.org/c3ref/stmt_readonly.html>.
     pub readonly: bool,
+    /// Whether the program reads or writes a database file, like SQLite's
+    /// `Vdbe.bIsReader`.
+    pub reads_database_file: bool,
     pub result_columns: Vec<ResultSetColumn>,
     pub result_column_types: Vec<Option<crate::statement::ColumnTypeInfo>>,
     pub table_references: TableReferences,
@@ -2537,14 +2555,14 @@ impl Program {
         }
         let (opcode, p1, p2, p3, p4, p5, comment) = row;
 
-        state.registers[0].set_int(state.pc as i64);
-        state.registers[1].set_value(Value::from_text(opcode));
-        state.registers[2].set_int(p1);
-        state.registers[3].set_int(p2);
-        state.registers[4].set_int(p3);
-        state.registers[5].set_value(p4);
-        state.registers[6].set_int(p5);
-        state.registers[7].set_value(Value::from_text(comment));
+        state.registers.set_int(0, state.pc as i64);
+        state.registers.set_value(1, Value::from_text(opcode));
+        state.registers.set_int(2, p1);
+        state.registers.set_int(3, p2);
+        state.registers.set_int(4, p3);
+        state.registers.set_value(5, p4);
+        state.registers.set_int(6, p5);
+        state.registers.set_value(7, Value::from_text(comment));
         state.result_row = Some(Row {
             values: &state.registers[0] as *const Register,
             count: EXPLAIN_COLUMNS.len(),
@@ -2591,11 +2609,13 @@ impl Program {
                 continue;
             };
 
-            state.registers[0].set_int(*p1 as i64);
-            state.registers[1] =
+            state.registers.set_int(0, *p1 as i64);
+            *state.registers.write(1) =
                 Register::Value(Value::from_i64(p2.as_ref().map(|p| *p).unwrap_or(0) as i64));
-            state.registers[2].set_int(0);
-            state.registers[3].set_value(Value::from_text(detail.to_string()));
+            state.registers.set_int(2, 0);
+            state
+                .registers
+                .set_value(3, Value::from_text(detail.to_string()));
             state.result_row = Some(Row {
                 values: &state.registers[0] as *const Register,
                 count: EXPLAIN_QUERY_PLAN_COLUMNS.len(),
@@ -2634,9 +2654,10 @@ impl Program {
         if state.pc != 0 {
             return Ok(StepResult::Done);
         }
-        state.registers[0].set_value(Value::from_text(crate::translate::eqp::program_plan_json(
-            self,
-        )));
+        state.registers.set_value(
+            0,
+            Value::from_text(crate::translate::eqp::program_plan_json(self)),
+        );
         state.result_row = Some(Row {
             values: &state.registers[0] as *const Register,
             count: EXPLAIN_QUERY_PLAN_JSON_COLUMNS.len(),
@@ -3172,8 +3193,7 @@ impl Program {
             {
                 Some(ProgramStep::Busy)
             }
-            err if ((matches!(err, LimboError::Constraint(_))
-                || matches!(err, LimboError::ConstraintViolation(_)))
+            err if (err.is_constraint_failure()
                 && !err.is_foreign_key_constraint()
                 && self.resolve_type == ResolveType::Fail)
                 || matches!(err, LimboError::Raise(ResolveType::Fail, _)) =>
@@ -3312,6 +3332,21 @@ impl Program {
             }
         }
         Ok(res)
+    }
+
+    /// Like SQLite's `sqlite3VdbeHalt`, `PRAGMA defer_foreign_keys` turns off
+    /// when a statement that reads a database file ends and no transaction is
+    /// left open. That covers COMMIT, ROLLBACK, autocommit statements, and
+    /// statements such as `PRAGMA journal_mode` or EXPLAIN that start no
+    /// transaction.
+    pub(crate) fn reset_defer_foreign_keys_after_statement(&self, connection: &Connection) {
+        if self.reads_database_file
+            && !connection.is_nested_stmt()
+            && connection.auto_commit.load(Ordering::SeqCst)
+            && connection.get_tx_state() == TransactionState::None
+        {
+            connection.set_defer_foreign_keys(false);
+        }
     }
 
     fn commit_txn_wal(
@@ -3753,7 +3788,7 @@ impl Program {
             capture_abort_error(&mut abort_error, err, "Failed to abort active subprogram");
         }
         state.extension_state = crate::native_ext::ExtensionState::None;
-        crate::native_ext::abort_aggregates(&mut state.registers);
+        crate::native_ext::abort_aggregates(&mut state.registers.write(..));
         state.explicit_checkpoint_guard = None;
         // PRAGMA journal_mode owns its MVCC checkpoint in active_op_state rather
         // than commit_state. Clean it before transaction abort logic inspects
@@ -3824,7 +3859,7 @@ impl Program {
         let keeps_prior_changes = match err {
             Some(LimboError::RaiseIgnore) => true,
             Some(LimboError::Raise(ResolveType::Fail, _)) => true,
-            Some(error @ (LimboError::Constraint(_) | LimboError::ConstraintViolation(_))) => {
+            Some(error) if error.is_constraint_failure() => {
                 !error.is_foreign_key_constraint() && self.resolve_type == ResolveType::Fail
             }
             _ => false,
@@ -3922,8 +3957,7 @@ impl Program {
                 // For ON CONFLICT FAIL, do NOT rollback the statement savepoint —
                 // changes made before the error should persist.
                 // For all other resolve types (ABORT, ROLLBACK, etc.), rollback the statement.
-                let is_fail_constraint = ((matches!(err, Some(LimboError::Constraint(_)))
-                    || matches!(err, Some(LimboError::ConstraintViolation(_))))
+                let is_fail_constraint = (err.is_some_and(LimboError::is_constraint_failure)
                     && !err.is_some_and(LimboError::is_foreign_key_constraint)
                     && self.resolve_type == ResolveType::Fail)
                     || matches!(err, Some(LimboError::Raise(ResolveType::Fail, _)));
@@ -3993,9 +4027,10 @@ impl Program {
                 // - ROLLBACK: rollback the entire transaction regardless of autocommit mode
                 // - FAIL: don't rollback anything - changes persist, transaction stays active
                 // - ABORT (default): rollback statement, rollback txn if autocommit
-                Some(LimboError::Constraint(_))
-                | Some(LimboError::ConstraintViolation(_))
-                | Some(LimboError::Raise(_, _)) => {
+                Some(error)
+                    if error.is_constraint_failure()
+                        || matches!(error, LimboError::Raise(_, _)) =>
+                {
                     let effective_resolve = match err {
                         Some(LimboError::Raise(rt, _)) => *rt,
                         _ => self.resolve_type,
@@ -4079,11 +4114,8 @@ impl Program {
                                 // delivered it before returning the error;
                                 // only the trigger RAISE(FAIL) shape reaches
                                 // the commit through this arm.
-                                let halt_already_delivered = matches!(
-                                    err,
-                                    Some(LimboError::Constraint(_))
-                                        | Some(LimboError::ConstraintViolation(_))
-                                );
+                                let halt_already_delivered =
+                                    err.is_some_and(LimboError::is_constraint_failure);
                                 if committed && !halt_already_delivered {
                                     execute::index_method_on_transaction_committed_all(
                                         state, connection,
@@ -4293,22 +4325,6 @@ fn add_to_change_count(count: &AtomicI64, amount: i64) {
         count.load(Ordering::Relaxed).wrapping_add(amount),
         Ordering::Relaxed,
     );
-}
-
-/// Split a register slice into an immutable ref and a mutable ref at two distinct indices.
-pub(crate) fn split_registers(
-    registers: &mut [Register],
-    src: usize,
-    dst: usize,
-) -> (&Register, &mut Register) {
-    debug_assert_ne!(src, dst, "split_registers: src and dst must differ");
-    if src < dst {
-        let (left, right) = registers.split_at_mut(dst);
-        (&left[src], &mut right[0])
-    } else {
-        let (left, right) = registers.split_at_mut(src);
-        (&right[0], &mut left[dst])
-    }
 }
 
 pub fn registers_to_ref_values<'a>(
@@ -4528,6 +4544,41 @@ fn read_serial_type(header: &mut &[u8]) -> Result<u64> {
     Ok(serial_type)
 }
 
+/// The type of the value that the record `payload` stores in `column`, read
+/// from its serial type, or `None` when the record has fewer columns.
+pub(crate) fn record_column_type(
+    payload: &[u8],
+    column: usize,
+) -> Result<Option<crate::types::ValueType>> {
+    let mut header = crate::types::ValueIterator::new(payload)?.header_section_ref();
+    for _ in 0..column {
+        if header.is_empty() {
+            return Ok(None);
+        }
+        read_serial_type(&mut header)?;
+    }
+    if header.is_empty() {
+        return Ok(None);
+    }
+    use crate::types::{SerialType, SerialTypeKind, ValueType};
+    // Serial type 7 is a REAL even when its bits are a NaN, which reads as NULL.
+    let value_type = match SerialType::try_from(read_serial_type(&mut header)?)?.kind() {
+        SerialTypeKind::Null => ValueType::Null,
+        SerialTypeKind::I8
+        | SerialTypeKind::I16
+        | SerialTypeKind::I24
+        | SerialTypeKind::I32
+        | SerialTypeKind::I48
+        | SerialTypeKind::I64
+        | SerialTypeKind::ConstInt0
+        | SerialTypeKind::ConstInt1 => ValueType::Integer,
+        SerialTypeKind::F64 => ValueType::Float,
+        SerialTypeKind::Text => ValueType::Text,
+        SerialTypeKind::Blob => ValueType::Blob,
+    };
+    Ok(Some(value_type))
+}
+
 /// Puts a TEXT value in a register that does not hold text yet.
 #[cold]
 #[inline(never)]
@@ -4627,13 +4678,11 @@ pub(crate) fn decode_serial_type_into_register(
             if unlikely(data.len() < 8) {
                 return Err(LimboError::Corrupt("Invalid 8-byte float".into()));
             }
-            let val = f64::from_be_bytes([
+            match crate::Double::from_record_bytes([
                 data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7],
-            ]);
-            if let Some(nn) = NonNan::new(val) {
-                dest.set_float(nn);
-            } else {
-                dest.set_null();
+            ]) {
+                Some(real) => dest.set_float(real),
+                None => dest.set_null(),
             }
             *data = &data[8..];
         }
@@ -5003,8 +5052,8 @@ mod shuttle_tests {
                 let mut state = create_test_state(10, 2);
 
                 // Write some data to registers
-                state.registers[0].set_int(42);
-                state.registers[1].set_text(Text::new("test".to_string()));
+                state.registers.set_int(0, 42);
+                state.registers.set_text(1, Text::new("test".to_string()));
 
                 // Send state to another thread
                 let handle = thread::spawn(move || {
@@ -5020,7 +5069,7 @@ mod shuttle_tests {
                     }
 
                     // Modify in new thread
-                    state.registers[2].set_int(100);
+                    state.registers.set_int(2, 100);
                     state
                 });
 
@@ -5043,9 +5092,9 @@ mod shuttle_tests {
                 let mut state = create_test_state(10, 2);
 
                 // Set up registers with test data
-                state.registers[0].set_int(1);
-                state.registers[1].set_int(2);
-                state.registers[2].set_int(3);
+                state.registers.set_int(0, 1);
+                state.registers.set_int(1, 2);
+                state.registers.set_int(2, 3);
 
                 // Create a result_row pointing to registers
                 state.result_row = Some(Row {
@@ -5087,8 +5136,8 @@ mod shuttle_tests {
                 let mut state = create_test_state(10, 2);
 
                 // Set up registers
-                state.registers[0].set_int(42);
-                state.registers[1].set_int(43);
+                state.registers.set_int(0, 42);
+                state.registers.set_int(1, 43);
 
                 // Create result_row
                 state.result_row = Some(Row {
@@ -5139,7 +5188,7 @@ mod shuttle_tests {
 
                 // Set up registers with distinct values
                 for i in 0..5 {
-                    state.registers[i].set_int(i as i64 * 10);
+                    state.registers.set_int(i, i as i64 * 10);
                 }
 
                 state.result_row = Some(Row {
@@ -5181,7 +5230,7 @@ mod shuttle_tests {
             || {
                 let mut state = create_test_state(10, 2);
 
-                state.registers[0].set_int(100);
+                state.registers.set_int(0, 100);
                 state.result_row = Some(Row {
                     values: &state.registers[0] as *const Register,
                     count: 1,
@@ -5212,7 +5261,7 @@ mod shuttle_tests {
             || {
                 let mut state = create_test_state(10, 2);
 
-                state.registers[0].set_int(1);
+                state.registers.set_int(0, 1);
                 state.result_row = Some(Row {
                     values: &state.registers[0] as *const Register,
                     count: 1,
@@ -5222,7 +5271,7 @@ mod shuttle_tests {
                 let _ = state.result_row.take();
 
                 // Now safe to modify registers
-                state.registers[0].set_int(999);
+                state.registers.set_int(0, 999);
 
                 // Create new row pointing to modified registers
                 state.result_row = Some(Row {
@@ -5247,14 +5296,14 @@ mod shuttle_tests {
         shuttle::check_random(
             || {
                 let mut state = create_test_state(10, 2);
-                state.registers[0].set_int(0);
+                state.registers.set_int(0, 0);
 
                 // Thread 1: increment
                 let h1 = thread::spawn(move || {
                     if let Register::Value(Value::Numeric(Numeric::Integer(v))) =
                         &state.registers[0]
                     {
-                        state.registers[0].set_int(v + 1);
+                        state.registers.set_int(0, v + 1);
                     }
                     state
                 });
@@ -5266,7 +5315,7 @@ mod shuttle_tests {
                     if let Register::Value(Value::Numeric(Numeric::Integer(v))) =
                         &state.registers[0]
                     {
-                        state.registers[0].set_int(v + 1);
+                        state.registers.set_int(0, v + 1);
                     }
                     state
                 });
@@ -5278,7 +5327,7 @@ mod shuttle_tests {
                     if let Register::Value(Value::Numeric(Numeric::Integer(v))) =
                         &state.registers[0]
                     {
-                        state.registers[0].set_int(v + 1);
+                        state.registers.set_int(0, v + 1);
                     }
                     state
                 });
@@ -5305,7 +5354,7 @@ mod shuttle_tests {
 
                 // Initialize with test data
                 for i in 0..5 {
-                    state.registers[i].set_int(i as i64);
+                    state.registers.set_int(i, i as i64);
                 }
 
                 let state = Arc::new(state);
@@ -5343,9 +5392,9 @@ mod shuttle_tests {
             || {
                 let mut state = create_test_state(10, 2);
 
-                state.registers[0].set_int(10);
-                state.registers[1].set_int(20);
-                state.registers[2].set_int(30);
+                state.registers.set_int(0, 10);
+                state.registers.set_int(1, 20);
+                state.registers.set_int(2, 30);
 
                 state.result_row = Some(Row {
                     values: &state.registers[0] as *const Register,
@@ -5390,7 +5439,7 @@ mod shuttle_tests {
 
                 // Fill registers with identifiable data
                 for i in 0..20 {
-                    state.registers[i].set_int(i as i64 * 100);
+                    state.registers.set_int(i, i as i64 * 100);
                 }
 
                 state.result_row = Some(Row {

@@ -374,7 +374,7 @@ fn a_foreign_key_finds_its_parent_in_the_parent_namespace() {
         .unwrap();
     assert_eq!(children.len(), 1);
     assert_eq!(children[0].child_namespace, other);
-    assert_eq!(children[0].child_table.name, "c");
+    assert_eq!(children[0].child_table.name.to_ascii_lowercase(), "c");
     assert!(schema.any_resolved_fks_referencing(NamespaceId::ROOT, "p"));
 
     assert!(schema
@@ -414,8 +414,8 @@ fn schema_wide_scans_see_every_namespace() {
         )
         .unwrap();
 
-    assert!(schema.all_tables().any(|table| table.get_name() == "t"));
-    assert!(schema.all_indexes().any(|index| index.name == "i"));
+    assert!(schema.all_tables().any(|table| table.name() == "t"));
+    assert!(schema.all_indexes().any(|index| index.name.as_str() == "i"));
     assert!(schema
         .all_tables_mut()
         .any(|(namespace, name, _)| namespace == other && name == "t"));
@@ -897,7 +897,7 @@ fn test_automatic_index_composite_key() -> Result<()> {
         None,
     )?;
 
-    assert_eq!(index.name, "sqlite_autoindex_t1_1");
+    assert_eq!(index.name.as_str(), "sqlite_autoindex_t1_1");
     assert_eq!(index.table_name, "t1");
     assert_eq!(index.root_page, 2);
     assert!(index.unique);
@@ -939,7 +939,7 @@ fn test_automatic_index_unique_column() -> Result<()> {
         None,
     )?;
 
-    assert_eq!(index.name, "sqlite_autoindex_t1_1");
+    assert_eq!(index.name.as_str(), "sqlite_autoindex_t1_1");
     assert_eq!(index.table_name, "t1");
     assert_eq!(index.root_page, 2);
     assert!(index.unique);
@@ -972,7 +972,7 @@ fn test_automatic_index_pkey_unique_column() -> Result<()> {
         )?,
     ];
 
-    assert_eq!(indices[0].name, "sqlite_autoindex_t1_1");
+    assert_eq!(indices[0].name.as_str(), "sqlite_autoindex_t1_1");
     assert_eq!(indices[0].table_name, "t1");
     assert_eq!(indices[0].root_page, 2);
     assert!(indices[0].unique);
@@ -980,7 +980,7 @@ fn test_automatic_index_pkey_unique_column() -> Result<()> {
     assert_eq!(indices[0].columns[0].name, "x");
     assert!(matches!(indices[0].columns[0].order, SortOrder::Asc));
 
-    assert_eq!(indices[1].name, "sqlite_autoindex_t1_2");
+    assert_eq!(indices[1].name.as_str(), "sqlite_autoindex_t1_2");
     assert_eq!(indices[1].table_name, "t1");
     assert_eq!(indices[1].root_page, 3);
     assert!(indices[1].unique);
@@ -1031,7 +1031,7 @@ fn test_automatic_index_pkey_many_unique_columns() -> Result<()> {
 
     for (pos, index) in indices.iter().enumerate() {
         let (index_name, root_page) = &auto_indices[pos];
-        assert_eq!(index.name, *index_name);
+        assert_eq!(index.name.as_str(), index_name.as_str());
         assert_eq!(index.table_name, "t1");
         assert_eq!(index.root_page, *root_page);
         assert!(index.unique);
@@ -1067,7 +1067,7 @@ fn test_automatic_index_unique_set_dedup() -> Result<()> {
         None,
     )?;
 
-    assert_eq!(index.name, "sqlite_autoindex_t1_1");
+    assert_eq!(index.name.as_str(), "sqlite_autoindex_t1_1");
     assert_eq!(index.table_name, "t1");
     assert_eq!(index.root_page, 2);
     assert!(index.unique);
@@ -1093,7 +1093,7 @@ fn test_automatic_index_primary_key_is_unique() -> Result<()> {
         None,
     )?;
 
-    assert_eq!(index.name, "sqlite_autoindex_t1_1");
+    assert_eq!(index.name.as_str(), "sqlite_autoindex_t1_1");
     assert_eq!(index.table_name, "t1");
     assert_eq!(index.root_page, 2);
     assert!(index.unique);
@@ -1117,7 +1117,7 @@ fn test_automatic_index_primary_key_is_unique_and_composite() -> Result<()> {
         None,
     )?;
 
-    assert_eq!(index.name, "sqlite_autoindex_t1_1");
+    assert_eq!(index.name.as_str(), "sqlite_autoindex_t1_1");
     assert_eq!(index.table_name, "t1");
     assert_eq!(index.root_page, 2);
     assert!(index.unique);
@@ -1236,7 +1236,7 @@ fn test_automatic_index_unique_and_a_pk() -> Result<()> {
 
     assert!(indexes.len() == 2);
     let index = indexes.pop().unwrap();
-    assert_eq!(index.name, "sqlite_autoindex_t1_2");
+    assert_eq!(index.name.as_str(), "sqlite_autoindex_t1_2");
     assert_eq!(index.table_name, "t1");
     assert_eq!(index.root_page, 3);
     assert!(index.unique);
@@ -1245,7 +1245,7 @@ fn test_automatic_index_unique_and_a_pk() -> Result<()> {
     assert!(matches!(index.columns[0].order, SortOrder::Asc));
 
     let index = indexes.pop().unwrap();
-    assert_eq!(index.name, "sqlite_autoindex_t1_1");
+    assert_eq!(index.name.as_str(), "sqlite_autoindex_t1_1");
     assert_eq!(index.table_name, "t1");
     assert_eq!(index.root_page, 2);
     assert!(index.unique);

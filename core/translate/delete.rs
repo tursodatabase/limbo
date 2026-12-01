@@ -41,6 +41,9 @@ fn validate_delete(
     {
         crate::bail_parse_error!("table {tbl_name} may not be modified");
     }
+    if resolver.table_overlay(namespace, tbl_name).is_some() {
+        crate::bail_parse_error!("table {tbl_name} may not be modified");
+    }
     let table = match resolver.with_schema(namespace.database_id, |s| {
         s.get_table(namespace.id, tbl_name)
     }) {
@@ -147,11 +150,12 @@ pub fn translate_delete(
         }
         let reads_target_columns = delete_reads_target_columns(delete_plan_inner)?;
         let target = &delete_plan_inner.table_references.joined_tables()[0];
+        let lowercase_name = target.table.legacy_name();
         roles::check_write_privileges(
             resolver,
             connection,
             target.namespace,
-            target.table.get_name(),
+            &lowercase_name,
             privilege,
             reads_target_columns,
         )?;
@@ -160,7 +164,7 @@ pub fn translate_delete(
             resolver,
             connection,
             target.namespace,
-            target.table.get_name(),
+            &lowercase_name,
         );
         filter_deleted_rows(
             delete_plan_inner,
@@ -304,7 +308,7 @@ pub fn prepare_delete_plan(
     };
     let indexes = resolver.with_schema(database_id, |schema| {
         schema
-            .get_indices(namespace.id, table.get_name())
+            .get_indices(namespace.id, table.name())
             .cloned()
             .collect()
     });
@@ -463,7 +467,7 @@ fn record_delete_optimizer_safety(
         if let Some(bt) = table.btree() {
             let has_fk_actions = resolver
                 .with_schema(table.namespace.database_id, |s| {
-                    s.resolved_fks_referencing(table.namespace.id, &bt.name)
+                    s.resolved_fks_referencing(table.namespace.id, bt.name.as_str())
                 })?
                 .iter()
                 .any(|fk_ref| !matches!(fk_ref.fk.on_delete, RefAct::NoAction | RefAct::Restrict));

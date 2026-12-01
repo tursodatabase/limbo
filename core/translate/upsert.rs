@@ -260,8 +260,7 @@ fn index_expression_cols(table: &Table, out: &mut ColumnMask, expr: &ast::Expr) 
             }
             Expr::Qualified(ns, c) | Expr::DoublyQualified(_, ns, c) => {
                 let nsn = normalize_ident(ns.as_str());
-                let tname = normalize_ident(table.get_name());
-                if nsn.eq_ignore_ascii_case(&tname) {
+                if nsn.eq_ignore_ascii_case(table.name()) {
                     if let Some((i, _)) = table.get_column_by_name(&normalize_ident(c.as_str())) {
                         out.set(i)?;
                     }
@@ -275,7 +274,7 @@ fn index_expression_cols(table: &Table, out: &mut ColumnMask, expr: &ast::Expr) 
 }
 
 fn bind_partial_index_where_expr(expr: &mut ast::Expr, table: &Table) {
-    let table_name = normalize_ident(table.get_name());
+    let table_name = normalize_ident(table.name());
 
     let _ = walk_expr_mut(
         expr,
@@ -457,7 +456,7 @@ pub fn resolve_upsert_target(
     }
 
     // Otherwise match a UNIQUE index, also covering non-rowid PRIMARY KEYs
-    for idx in schema.get_indices(namespace, table.get_name()) {
+    for idx in schema.get_indices(namespace, table.name()) {
         if idx.unique && upsert_matches_index(upsert, idx, table) {
             return Ok(ResolvedUpsertTarget::Index(Arc::clone(idx)));
         }
@@ -510,6 +509,8 @@ pub fn emit_upsert(
     row_checks: &UpsertRowChecks,
 ) -> crate::Result<()> {
     let constraint_on_error = do_update_constraint_on_error(program);
+    // The messages and the instructions below have the lowercase name.
+    let table_name = table.legacy_name();
 
     // Seek & snapshot CURRENT
     program.emit_insn(Insn::SeekRowid {
@@ -680,7 +681,7 @@ pub fn emit_upsert(
             table,
             expr_current_start,
             ctx.conflict_rowid_reg,
-            Some(table.get_name()),
+            Some(&table_name),
             table_alias,
             Some(insertion),
             true,
@@ -737,7 +738,7 @@ pub fn emit_upsert(
             table,
             expr_current_start,
             ctx.conflict_rowid_reg,
-            Some(table.get_name()),
+            Some(&table_name),
             table_alias,
             Some(insertion),
             true,
@@ -911,7 +912,7 @@ pub fn emit_upsert(
                 bt.columns(),
                 new_start,
                 None,
-                &bt.name,
+                &bt.name.to_ascii_lowercase(),
                 &layout,
             )?;
 
@@ -1004,12 +1005,9 @@ pub fn emit_upsert(
         }
         _ => crate::alloc::vec![],
     };
-    let has_parent_fk_checks = affected_parent_fks.iter().any(|fk| {
-        matches!(
-            fk.fk.on_update,
-            ast::RefAct::NoAction | ast::RefAct::Restrict
-        )
-    });
+    let has_parent_fk_checks = affected_parent_fks
+        .iter()
+        .any(|fk| resolver.fk_counts_children_of_old_parent_key(&fk.fk, fk.fk.on_update));
     let has_parent_fk_actions = affected_parent_fks.iter().any(|fk| {
         matches!(
             fk.fk.on_update,
@@ -1192,7 +1190,7 @@ pub fn emit_upsert(
                 emit_fk_child_update_counters(
                     program,
                     &bt,
-                    table.get_name(),
+                    &table_name,
                     ctx.cursor_id,
                     new_start,
                     rowid_new_reg,
@@ -1204,7 +1202,7 @@ pub fn emit_upsert(
                 )?;
             }
             let upsert_indices: Vec<_> = resolver.with_schema(upsert_database_id, |s| {
-                s.get_indices(ctx.namespace.id, table.get_name())
+                s.get_indices(ctx.namespace.id, table.name())
                     .cloned()
                     .collect()
             });
@@ -1268,7 +1266,7 @@ pub fn emit_upsert(
             err_code: SQLITE_CONSTRAINT_PRIMARYKEY,
             description: format!(
                 "{}.{}",
-                table.get_name(),
+                table.name(),
                 table
                     .columns()
                     .iter()
@@ -1299,7 +1297,7 @@ pub fn emit_upsert(
         for (idx_name, _root, idx_cid) in &ctx.idx_cursors {
             let idx_meta = resolver
                 .with_schema(ctx.namespace.database_id, |s| {
-                    s.get_index(ctx.namespace.id, table.get_name(), idx_name)
+                    s.get_index(ctx.namespace.id, table.name(), idx_name)
                         .cloned()
                 })
                 .expect("index exists");
@@ -1566,18 +1564,15 @@ pub fn emit_upsert(
         // Now replace the row
         program.emit_insn(Insn::Delete {
             cursor_id: ctx.cursor_id,
-            table_name: table.get_name().to_string(),
+            table_name: table_name.clone(),
             is_part_of_update: true,
         });
         program.emit_insn(Insn::Insert {
             cursor: ctx.cursor_id,
             key_reg: rnew,
             record_reg,
-            flag: InsertFlags::new()
-                .require_seek()
-                .update_rowid_change()
-                .skip_last_rowid(),
-            table_name: table.get_name().to_string(),
+            flag: InsertFlags::new().require_seek().update_rowid_change(),
+            table_name: table_name.clone(),
         });
 
         // MVCC AUTOINCREMENT: an ON CONFLICT DO UPDATE that moves the rowid
@@ -1593,7 +1588,7 @@ pub fn emit_upsert(
             && connection.mv_store_for_db(upsert_database_id).is_some()
         {
             let seq_name = crate::schema::autoincrement_sequence_name(
-                &resolver.mangle_name(upsert_namespace, table.get_name()),
+                &resolver.mangle_name(upsert_namespace, &table_name),
             );
             let seq = resolver
                 .with_schema(upsert_database_id, |s| {
@@ -1601,8 +1596,7 @@ pub fn emit_upsert(
                 })
                 .ok_or_else(|| {
                     crate::LimboError::InternalError(format!(
-                        "missing implicit sequence for AUTOINCREMENT table \"{}\"",
-                        table.get_name()
+                        "missing implicit sequence for AUTOINCREMENT table \"{table_name}\""
                     ))
                 })?;
             crate::translate::sequence::emit_disk_advance_past(
@@ -1633,8 +1627,8 @@ pub fn emit_upsert(
             cursor: ctx.cursor_id,
             key_reg: ctx.conflict_rowid_reg,
             record_reg,
-            flag: InsertFlags::new().skip_last_rowid(),
-            table_name: table.get_name().to_string(),
+            flag: InsertFlags::new(),
+            table_name: table_name.clone(),
         });
         cdc_before_rec
     };
@@ -1659,7 +1653,7 @@ pub fn emit_upsert(
                 cdc_before_rec,
                 None,
                 None,
-                table.get_name(),
+                &table_name,
             )?;
 
             // INSERT (after)
@@ -1679,7 +1673,7 @@ pub fn emit_upsert(
                 None,
                 after_rec,
                 None,
-                table.get_name(),
+                &table_name,
             )?;
         } else {
             let after_rec = if program.capture_data_changes_info().has_after() {
@@ -1703,7 +1697,7 @@ pub fn emit_upsert(
                 cdc_before_rec,
                 after_rec,
                 None,
-                table.get_name(),
+                &table_name,
             )?;
         }
     }
@@ -1976,7 +1970,7 @@ fn emit_set_value_notnull_check(
             constraint_info: None,
             target_reg: set_value_reg,
             err_code: SQLITE_CONSTRAINT_NOTNULL,
-            description: String::from(table.get_name()) + "." + column.name.as_ref().unwrap(),
+            description: table.name().to_string() + "." + column.name.as_ref().unwrap(),
             on_error,
         });
     }
@@ -2028,7 +2022,7 @@ fn emit_generated_column_notnull_checks(
             err_code: SQLITE_CONSTRAINT_NOTNULL,
             description: format!(
                 "{}.{}",
-                ctx.table.name,
+                ctx.table.name.as_str(),
                 column.name.as_deref().expect("table columns have names")
             ),
             on_error,

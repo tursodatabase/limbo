@@ -52,8 +52,12 @@ use super::expr::expr_type::{query_column_type, type_ordering, ExprType};
 ///
 /// The affinity (and whether it's a real declared one) determines comparison
 /// behavior in IN expressions, etc.
-fn infer_type_from_expr(expr: &ast::Expr, tables: Option<&TableReferences>) -> Affinity {
-    get_expr_affinity(expr, &TableMetadata::new(tables))
+fn infer_type_from_expr(
+    expr: &ast::Expr,
+    tables: Option<&TableReferences>,
+    resolver: &Resolver,
+) -> Affinity {
+    get_expr_affinity(expr, &ExprContext::new(tables, resolver))
 }
 
 /// Computes the affinity of column `i` of a compound (UNION/INTERSECT/EXCEPT)
@@ -66,14 +70,23 @@ fn infer_type_from_expr(expr: &ast::Expr, tables: Option<&TableReferences>) -> A
 /// (TEXT affinity + a numeric arm, or numeric affinity + a text arm), in which
 /// case it is downgraded to BLOB (none) so the column is compared by storage
 /// class.
-pub(super) fn compound_column_affinity(arms: &[&SelectPlan], i: usize) -> Affinity {
+pub(super) fn compound_column_affinity(
+    arms: &[&SelectPlan],
+    i: usize,
+    resolver: &Resolver,
+) -> Affinity {
     if arms.is_empty() {
         return Affinity::None;
     }
     let col_affinities = |arm: &SelectPlan| {
         arm.result_columns
             .get(i)
-            .map(|rc| get_expr_affinity(&rc.expr, &TableMetadata::new(Some(&arm.table_references))))
+            .map(|rc| {
+                get_expr_affinity(
+                    &rc.expr,
+                    &ExprContext::new(Some(&arm.table_references), resolver),
+                )
+            })
             .unwrap_or(Affinity::None)
     };
     let col_data_type = |arm: &SelectPlan| {
@@ -176,8 +189,8 @@ impl ResultSetColumn {
 
     /// Returns the canonical short type name for this column's affinity,
     /// matching SQLite's `azType[]` in `createTableStmt()` (build.c).
-    pub fn declared_type(&self, tables: &TableReferences) -> &'static str {
-        get_expr_affinity(&self.expr, &TableMetadata::new(Some(tables))).short_type_name()
+    pub fn declared_type(&self, tables: &TableReferences, resolver: &Resolver) -> &'static str {
+        get_expr_affinity(&self.expr, &ExprContext::new(Some(tables), resolver)).short_type_name()
     }
 }
 
@@ -2172,7 +2185,7 @@ impl OuterQueryReference {
 
     pub fn is_cte_name_in_scope(&self) -> bool {
         (self.cte_id.is_some() || matches!(self.table, Table::RecursiveCteInput(_)))
-            && self.identifier == self.table.get_name()
+            && self.identifier == self.table.legacy_name()
     }
 
     /// Marks a column as used; used means that the column is referenced in the query.
@@ -2210,6 +2223,10 @@ pub struct TableReferences {
     outer_query_refs: Vec<OuterQueryReference>,
     /// The affinity of each single-column scalar subquery in this query scope.
     scalar_subquery_affinities: Vec<(TableInternalId, Affinity)>,
+    /// The right table of each join whose ON condition cannot name some joined
+    /// tables, with those tables. Subqueries in the ON condition are planned
+    /// after all tables are joined, so they read this to leave the tables out.
+    join_condition_hidden_tables: Vec<(TableInternalId, Vec<TableInternalId>)>,
 }
 
 impl Default for TableReferences {
@@ -2230,6 +2247,7 @@ impl TableReferences {
             joined_tables,
             outer_query_refs,
             scalar_subquery_affinities: Vec::new(),
+            join_condition_hidden_tables: Vec::new(),
         }
     }
 
@@ -2243,6 +2261,7 @@ impl TableReferences {
             joined_tables: vec![target_table],
             outer_query_refs: from_tables.outer_query_refs.to_vec(),
             scalar_subquery_affinities: from_tables.scalar_subquery_affinities.clone(),
+            join_condition_hidden_tables: Vec::new(),
         }
     }
 
@@ -2251,6 +2270,7 @@ impl TableReferences {
             joined_tables: Vec::new(),
             outer_query_refs: Vec::new(),
             scalar_subquery_affinities: Vec::new(),
+            join_condition_hidden_tables: Vec::new(),
         }
     }
 
@@ -2292,6 +2312,27 @@ impl TableReferences {
             .iter()
             .find(|(id, _)| *id == subquery_id)
             .map(|(_, affinity)| *affinity)
+    }
+
+    /// Record that the ON condition of the join with `right_table` cannot name `hidden`.
+    pub(crate) fn hide_tables_from_join_condition(
+        &mut self,
+        right_table: TableInternalId,
+        hidden: Vec<TableInternalId>,
+    ) {
+        self.join_condition_hidden_tables
+            .push((right_table, hidden));
+    }
+
+    /// The tables that a WHERE term from `origin` cannot name.
+    pub(crate) fn tables_hidden_from_term(&self, origin: WhereTermOrigin) -> &[TableInternalId] {
+        let WhereTermOrigin::Join(join) = origin else {
+            return &[];
+        };
+        self.join_condition_hidden_tables
+            .iter()
+            .find(|(id, _)| *id == join.right_table())
+            .map_or(&[], |(_, hidden)| hidden)
     }
 
     /// Returns an immutable reference to the [JoinedTable]s in the query plan.
@@ -2488,12 +2529,12 @@ impl TableReferences {
     pub fn find_table_by_table_name(&self, name: &str) -> Option<&Table> {
         self.joined_tables
             .iter()
-            .find(|t| t.table.get_name() == name)
+            .find(|t| t.table.legacy_name() == name)
             .map(|t| &t.table)
             .or_else(|| {
                 self.outer_query_refs
                     .iter()
-                    .find(|t| t.table.get_name() == name)
+                    .find(|t| t.table.legacy_name() == name)
                     .map(|t| &t.table)
             })
     }
@@ -2639,6 +2680,7 @@ impl TableReferences {
             joined_tables,
             outer_query_refs,
             scalar_subquery_affinities,
+            join_condition_hidden_tables,
         } = other;
 
         // Avoid `Vec::extend` here: `JoinedTable` is large, and many prepare
@@ -2650,6 +2692,10 @@ impl TableReferences {
         take_or_append(
             &mut self.scalar_subquery_affinities,
             scalar_subquery_affinities,
+        );
+        take_or_append(
+            &mut self.join_condition_hidden_tables,
+            join_condition_hidden_tables,
         );
     }
 }
@@ -3467,9 +3513,9 @@ pub(super) fn query_output_columns(
                 .or_else(|| result_column.name(table_references).map(String::from));
             let affinity = compound_arms
                 .as_ref()
-                .map(|arms| compound_column_affinity(arms, column_index))
+                .map(|arms| compound_column_affinity(arms, column_index, resolver))
                 .unwrap_or_else(|| {
-                    infer_type_from_expr(&result_column.expr, Some(table_references))
+                    infer_type_from_expr(&result_column.expr, Some(table_references), resolver)
                 });
             let column_type = affinity.to_type();
             let mut column = Column::new(
@@ -3570,7 +3616,7 @@ impl JoinedTable {
     fn matches(&self, namespace: NamespaceRef, table_name: &str) -> bool {
         self.namespace == namespace
             && matches!(self.table, Table::BTree(_) | Table::Virtual(_))
-            && self.table.get_name().eq_ignore_ascii_case(table_name)
+            && self.table.name().eq_ignore_ascii_case(table_name)
     }
 
     /// Creates a new TableReference for a subquery from a SelectPlan.
@@ -3869,7 +3915,7 @@ impl JoinedTable {
                     // attached database can share a name with a materialized
                     // view in a different database.
                     let cursor_type = match resolver.with_schema(self.namespace.database_id, |s| {
-                        s.get_materialized_view(self.namespace.id, &btree.name)
+                        s.get_materialized_view(self.namespace.id, btree.name.as_str())
                     }) {
                         Some(view_mutex) => CursorType::MaterializedView(btree.clone(), view_mutex),
                         None => CursorType::BTreeTable(btree.clone()),
@@ -3970,6 +4016,33 @@ impl JoinedTable {
         }
     }
 
+    pub fn index_covers_columns_except(
+        &self,
+        index: &Index,
+        ignored: impl Iterator<Item = usize> + Clone,
+    ) -> bool {
+        let Table::BTree(btree) = &self.table else {
+            return false;
+        };
+        let rowid_alias_pos = if btree.has_rowid {
+            btree.get_rowid_alias_column().map(|(pos, _)| pos)
+        } else {
+            None
+        };
+        self.col_used_mask.iter().all(|column| {
+            let uses = self.column_use_counts.get(column).copied().unwrap_or(0);
+            let ignored_uses = ignored.clone().filter(|ignored| *ignored == column).count();
+            rowid_alias_pos == Some(column)
+                || uses <= ignored_uses
+                || Self::index_provides_column(index, btree, column)
+        })
+    }
+
+    fn index_provides_column(index: &Index, btree: &BTreeTable, column: usize) -> bool {
+        index.column_table_pos_to_index_pos(column).is_some()
+            && !btree.columns()[column].is_virtual_generated()
+    }
+
     fn index_covers_columns(
         index: &Index,
         btree: &BTreeTable,
@@ -3996,13 +4069,7 @@ impl JoinedTable {
                 // rowid is always implicitly covered by the index
                 continue;
             }
-            let covered_by_index = index.column_table_pos_to_index_pos(required_col).is_some()
-                && !btree
-                    .columns()
-                    .get(required_col)
-                    .expect("column should be in table")
-                    .is_virtual_generated();
-            if !covered_by_index {
+            if !Self::index_provides_column(index, btree, required_col) {
                 return false;
             }
         }

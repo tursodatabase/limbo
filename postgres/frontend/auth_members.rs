@@ -406,7 +406,7 @@ fn open_cursors(program: &mut ProgramBuilder, schema: &Schema) -> turso_core::Re
     };
     let role_member_index = schema
         .get_indices(NamespaceId::ROOT, AUTH_MEMBERS_TABLE_NAME)
-        .find(|index| index.name == AUTH_MEMBERS_ROLE_MEMBER_INDEX_NAME)
+        .find(|index| index.name.as_str() == AUTH_MEMBERS_ROLE_MEMBER_INDEX_NAME)
         .cloned()
         .ok_or_else(|| {
             LimboError::Corrupt(format!(
@@ -476,7 +476,7 @@ fn emit_membership_insert(
         cursor: cursors.table,
         key_reg: id_reg,
         record_reg,
-        flag: InsertFlags::new().skip_last_rowid(),
+        flag: InsertFlags::new(),
         table_name: AUTH_MEMBERS_TABLE_NAME.to_string(),
     });
     emit_role_member_index_insert(program, cursors, membership, id_reg);

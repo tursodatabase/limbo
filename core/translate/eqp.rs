@@ -26,10 +26,10 @@ pub struct EqpTable {
 
 impl EqpTable {
     pub(crate) fn from_joined(table: &JoinedTable) -> Self {
-        let name = table.table.get_name();
+        let name = table.table.legacy_name();
         Self {
-            name: name.to_string(),
             alias: (name != table.identifier).then(|| table.identifier.clone()),
+            name,
         }
     }
 
@@ -480,7 +480,7 @@ pub(crate) fn seek_constraint_parts(index: Option<&Index>, seek_def: &SeekDef) -
 
 fn eqp_index(index: &Index, covering: bool) -> EqpIndex {
     EqpIndex {
-        name: index.name.clone(),
+        name: index.name.as_str().to_string(),
         covering,
         ephemeral: index.ephemeral,
     }
@@ -570,7 +570,7 @@ pub(crate) fn eqp_detail_for_table_op(
                 .map(|b| {
                     b.index
                         .as_ref()
-                        .map(|i| i.name.clone())
+                        .map(|i| i.name.as_str().to_string())
                         .unwrap_or_else(|| "PRIMARY KEY".to_string())
                 })
                 .collect(),

@@ -184,7 +184,7 @@ fn emit_table_list_rows_for_schema(
             };
             emit_table_row(
                 program,
-                table.get_name(),
+                table.name(),
                 "table",
                 table.columns().len(),
                 wr,
@@ -209,7 +209,7 @@ fn emit_table_list_rows_for_schema(
         };
         emit_table_row(
             program,
-            &bt.name,
+            bt.name.as_str(),
             "table",
             bt.columns().len(),
             !bt.has_rowid,
@@ -616,32 +616,6 @@ fn update_pragma(
                 ));
             };
             pager.persist_auto_vacuum_mode(auto_vacuum_mode)?;
-            let largest_root_page_number_reg = program.alloc_register();
-            program.emit_insn(Insn::ReadCookie {
-                db: database_id,
-                dest: largest_root_page_number_reg,
-                cookie: Cookie::LargestRootPageNumber,
-            });
-            let set_cookie_label = program.allocate_label();
-            program.emit_insn(Insn::If {
-                reg: largest_root_page_number_reg,
-                target_pc: set_cookie_label,
-                jump_if_null: false,
-            });
-            program.emit_insn(Insn::Halt {
-                constraint_info: None,
-                err_code: 0,
-                description: "Early halt because auto vacuum mode is not enabled".to_string(),
-                on_error: None,
-                description_reg: None,
-            });
-            program.preassign_label_to_next_insn(set_cookie_label);
-            program.emit_insn(Insn::SetCookie {
-                db: database_id,
-                cookie: Cookie::IncrementalVacuum,
-                value: i32::from(u8::from(auto_vacuum_mode)) - 1,
-                p5: 0,
-            });
             Ok(TransactionMode::None)
         }
         PragmaName::IntegrityCheck => unreachable!("integrity_check cannot be set"),
@@ -784,6 +758,11 @@ fn update_pragma(
         PragmaName::CountChanges => {
             let enabled = parse_pragma_enabled(&value);
             connection.set_count_changes(enabled);
+            Ok(TransactionMode::None)
+        }
+        PragmaName::DeferForeignKeys => {
+            let enabled = parse_pragma_enabled(&value);
+            connection.set_defer_foreign_keys(enabled);
             Ok(TransactionMode::None)
         }
         PragmaName::IgnoreCheckConstraints => {
@@ -1291,14 +1270,14 @@ fn query_pragma(
                                 .is_some_and(|bt| bt.is_primary_key_index(index))
                             {
                                 "pk"
-                            } else if index.name.starts_with("sqlite_autoindex_") {
+                            } else if index.name.as_str().starts_with("sqlite_autoindex_") {
                                 "u"
                             } else {
                                 "c"
                             };
 
                             program.emit_int(seq as i64, base_reg);
-                            program.emit_string8(index.name.clone(), base_reg + 1);
+                            program.emit_string8(index.name.as_str().to_string(), base_reg + 1);
                             program.emit_int(index.unique as i64, base_reg + 2);
                             program.emit_string8(origin.to_string(), base_reg + 3);
                             program.emit_int(index.where_clause.is_some() as i64, base_reg + 4);
@@ -1379,17 +1358,20 @@ fn query_pragma(
                                 || fk.parent_columns.len() == fk.child_columns.len()
                         );
                         for (idx, child_column) in fk.child_columns.iter().enumerate() {
-                            let parent_column = fk
-                                .parent_columns
-                                .get(idx)
-                                .map(String::as_str)
-                                .unwrap_or_default();
-
                             program.emit_int(id as i64, base_reg);
                             program.emit_int(idx as i64, base_reg + 1);
-                            program.emit_string8(fk.parent_table.clone(), base_reg + 2);
+                            // SQLite shows the name as the REFERENCES clause wrote it.
+                            program
+                                .emit_string8(fk.parent_table.as_str().to_string(), base_reg + 2);
                             program.emit_string8(child_column.clone(), base_reg + 3);
-                            program.emit_string8(parent_column.to_string(), base_reg + 4);
+                            // A foreign key that names no parent column refers to the
+                            // primary key of the parent. SQLite reports NULL in "to" for it.
+                            match fk.parent_columns.get(idx) {
+                                Some(parent_column) => {
+                                    program.emit_string8(parent_column.clone(), base_reg + 4)
+                                }
+                                None => program.emit_null(base_reg + 4, None),
+                            }
                             program.emit_string8(
                                 foreign_key_action_name(fk.on_update).to_string(),
                                 base_reg + 5,
@@ -1833,6 +1815,14 @@ fn query_pragma(
             program.add_pragma_result_column(pragma.to_string());
             Ok(TransactionMode::None)
         }
+        PragmaName::DeferForeignKeys => {
+            let enabled = connection.defer_foreign_keys();
+            let register = program.alloc_register();
+            program.emit_int(enabled as i64, register);
+            program.emit_result_row(register, 1);
+            program.add_pragma_result_column(pragma.to_string());
+            Ok(TransactionMode::None)
+        }
         PragmaName::IgnoreCheckConstraints => {
             let ignored = connection.check_constraints_ignored();
             let register = program.alloc_register();
@@ -1985,7 +1975,10 @@ fn without_rowid_primary_key_index(table: &BTreeTable) -> Result<Option<Index>> 
     let index = Index::automatic_from_primary_key(
         table,
         (
-            format!("{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{}_1", table.name),
+            format!(
+                "{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{}_1",
+                table.name.to_ascii_lowercase()
+            ),
             table.root_page,
         ),
         table.primary_key_columns.len(),

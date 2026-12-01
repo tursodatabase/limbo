@@ -3,7 +3,7 @@ use crate::ast::TriggerEvent;
 use crate::namespace::NamespaceRef;
 use crate::{
     emit_explain,
-    schema::{BTreeTable, ColumnLayout},
+    schema::{BTreeTable, ColumnLayout, ForeignKey, ResolvedFkRef},
     sync::Arc,
     translate::{
         emitter::{
@@ -76,7 +76,7 @@ fn emit_row_loop_delete(
         let table_ref = plan.table_references.joined_tables().first().unwrap();
         Some(ReturningBufferCtx::open(
             program,
-            table_ref.table.get_name(),
+            &table_ref.table.legacy_name(),
             &plan.result_columns,
             &plan.table_references,
         )?)
@@ -166,7 +166,7 @@ fn emit_row_loop_delete(
             // Open all indexes for writing (needed for DELETE)
             let write_indices: Vec<_> =
                 resolver.with_schema(table_ref.namespace.database_id, |s| {
-                    s.get_indices(table_ref.namespace.id, table_ref.table.get_name())
+                    s.get_indices(table_ref.namespace.id, table_ref.table.name())
                         .cloned()
                         .collect()
                 });
@@ -321,10 +321,10 @@ fn emit_clear_btree_delete(
         return Ok(false);
     }
 
-    let table_name = table_ref.table.get_name();
+    let table_name = table_ref.table.legacy_name();
     let has_dependent_views = resolver.with_schema(table_ref.namespace.database_id, |schema| {
         !schema
-            .get_dependent_materialized_views(table_ref.namespace.id, table_name)
+            .get_dependent_materialized_views(table_ref.namespace.id, &table_name)
             .is_empty()
     });
     if has_dependent_views {
@@ -332,8 +332,8 @@ fn emit_clear_btree_delete(
     }
     if connection.foreign_keys_enabled() {
         let has_foreign_keys = resolver.with_schema(table_ref.namespace.database_id, |schema| {
-            schema.any_resolved_fks_referencing(table_ref.namespace.id, table_name)
-                || schema.has_child_fks(table_ref.namespace.id, table_name)
+            schema.any_resolved_fks_referencing(table_ref.namespace.id, &table_name)
+                || schema.has_child_fks(table_ref.namespace.id, &table_name)
         });
         if has_foreign_keys {
             return Ok(false);
@@ -369,112 +369,143 @@ pub fn emit_fk_child_decrement_on_delete(
     for fk_ref in resolver.with_schema(database_id, |s| {
         s.resolved_fks_for_child(namespace.id, child_table_name, None)
     })? {
-        if !fk_ref.fk.deferred {
+        if !resolver.fk_is_deferred(&fk_ref.fk) {
             continue;
         }
-        let child_positions: Vec<usize> = fk_ref
-            .fk
-            .child_columns
-            .iter()
-            .map(|cname| child_tbl.get_column(cname).unwrap().0)
-            .collect();
-        let child_key = emit_columns_and_dependencies(
+        emit_fk_child_decrement_for_key(
             program,
             child_tbl,
             child_cursor_id,
             child_rowid_reg,
-            child_positions.iter().copied(),
+            &fk_ref.fk,
+            Some(&fk_ref),
+            database_id,
             resolver,
         )?;
+    }
+    Ok(())
+}
 
-        // Fast path: if any FK column is NULL can't be a violation
-        let null_skip = program.allocate_label();
-        for &pos in &child_positions {
-            program.emit_insn(Insn::IsNull {
-                reg: child_key.to_column_reg(pos),
-                target_pc: null_skip,
-            });
-        }
+/// Subtracts one from the deferred counter when the key of `fk` in the
+/// current child row is not NULL and no parent row matches it. `fk_ref` is
+/// `None` when the parent table does not exist, so no parent row can match.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_fk_child_decrement_for_key(
+    program: &mut ProgramBuilder,
+    child_tbl: &BTreeTable,
+    child_cursor_id: usize,
+    child_rowid_reg: usize,
+    fk: &ForeignKey,
+    fk_ref: Option<&ResolvedFkRef>,
+    database_id: usize,
+    resolver: &Resolver,
+) -> crate::Result<()> {
+    let child_positions: Vec<usize> = fk
+        .child_columns
+        .iter()
+        .map(|cname| child_tbl.get_column(cname).unwrap().0)
+        .collect();
+    let child_key = emit_columns_and_dependencies(
+        program,
+        child_tbl,
+        child_cursor_id,
+        child_rowid_reg,
+        child_positions.iter().copied(),
+        resolver,
+    )?;
 
-        if fk_ref.parent_uses_rowid {
-            // Probe parent table by rowid
-            let parent_tbl = resolver
-                .with_schema(database_id, |s| {
-                    s.get_btree_table(fk_ref.fk.parent_namespace, &fk_ref.fk.parent_table)
-                })
-                .expect("parent btree");
-            let pcur = open_read_table(program, &parent_tbl, database_id);
+    // Fast path: if any FK column is NULL can't be a violation
+    let null_skip = program.allocate_label();
+    for &pos in &child_positions {
+        program.emit_insn(Insn::IsNull {
+            reg: child_key.to_column_reg(pos),
+            target_pc: null_skip,
+        });
+    }
 
-            let tmpi = program.alloc_register();
+    let Some(fk_ref) = fk_ref else {
+        emit_guarded_fk_decrement(program, null_skip, true);
+        program.preassign_label_to_next_insn(null_skip);
+        return Ok(());
+    };
+    if fk_ref.parent_uses_rowid {
+        // Probe parent table by rowid
+        let parent_tbl = resolver
+            .with_schema(database_id, |s| {
+                s.get_btree_table(fk_ref.fk.parent_namespace, fk_ref.fk.parent_table.as_str())
+            })
+            .expect("parent btree");
+        let pcur = open_read_table(program, &parent_tbl, database_id);
+
+        let tmpi = program.alloc_register();
+        program.emit_insn(Insn::Copy {
+            src_reg: child_key.to_column_reg(child_positions[0]),
+            dst_reg: tmpi,
+            extra_amount: 0,
+        });
+        // A key that is not an integer cannot match a parent rowid, so the
+        // parent is missing, and NotExists jumps there too
+        let missing = program.allocate_label();
+        let done = program.allocate_label();
+        program.emit_insn(Insn::MustBeInt {
+            reg: tmpi,
+            target_pc: Some(missing),
+        });
+
+        program.emit_insn(Insn::NotExists {
+            cursor: pcur,
+            rowid_reg: tmpi,
+            target_pc: missing,
+        });
+
+        // Parent FOUND, no decrement
+        program.emit_insn(Insn::Close { cursor_id: pcur });
+        program.emit_insn(Insn::Goto { target_pc: done });
+
+        // Parent MISSING, decrement is guarded by FkIfZero to avoid underflow
+        program.preassign_label_to_next_insn(missing);
+        program.emit_insn(Insn::Close { cursor_id: pcur });
+        emit_guarded_fk_decrement(program, done, true);
+        program.preassign_label_to_next_insn(done);
+    } else {
+        // Probe parent unique index
+        let parent_tbl = resolver
+            .with_schema(database_id, |s| {
+                s.get_btree_table(fk_ref.fk.parent_namespace, fk_ref.fk.parent_table.as_str())
+            })
+            .expect("parent btree");
+        let idx = fk_ref.parent_unique_index.as_ref().expect("unique index");
+        let icur = open_read_index(program, idx, database_id);
+
+        // Build probe from current child row
+        let n = fk_ref.fk.child_columns.len();
+        let probe = program.alloc_registers(n);
+        for (i, &pos) in child_positions.iter().enumerate() {
             program.emit_insn(Insn::Copy {
-                src_reg: child_key.to_column_reg(child_positions[0]),
-                dst_reg: tmpi,
+                src_reg: child_key.to_column_reg(pos),
+                dst_reg: probe + i,
                 extra_amount: 0,
             });
-            // A key that is not an integer cannot match a parent rowid, so the
-            // parent is missing, and NotExists jumps there too
-            let missing = program.allocate_label();
-            let done = program.allocate_label();
-            program.emit_insn(Insn::MustBeInt {
-                reg: tmpi,
-                target_pc: Some(missing),
-            });
-
-            program.emit_insn(Insn::NotExists {
-                cursor: pcur,
-                rowid_reg: tmpi,
-                target_pc: missing,
-            });
-
-            // Parent FOUND, no decrement
-            program.emit_insn(Insn::Close { cursor_id: pcur });
-            program.emit_insn(Insn::Goto { target_pc: done });
-
-            // Parent MISSING, decrement is guarded by FkIfZero to avoid underflow
-            program.preassign_label_to_next_insn(missing);
-            program.emit_insn(Insn::Close { cursor_id: pcur });
-            emit_guarded_fk_decrement(program, done, true);
-            program.preassign_label_to_next_insn(done);
-        } else {
-            // Probe parent unique index
-            let parent_tbl = resolver
-                .with_schema(database_id, |s| {
-                    s.get_btree_table(fk_ref.fk.parent_namespace, &fk_ref.fk.parent_table)
-                })
-                .expect("parent btree");
-            let idx = fk_ref.parent_unique_index.as_ref().expect("unique index");
-            let icur = open_read_index(program, idx, database_id);
-
-            // Build probe from current child row
-            let n = fk_ref.fk.child_columns.len();
-            let probe = program.alloc_registers(n);
-            for (i, &pos) in child_positions.iter().enumerate() {
-                program.emit_insn(Insn::Copy {
-                    src_reg: child_key.to_column_reg(pos),
-                    dst_reg: probe + i,
-                    extra_amount: 0,
-                });
-            }
-            program.emit_insn(Insn::Affinity {
-                start_reg: probe,
-                count: std::num::NonZeroUsize::new(n).unwrap(),
-                affinities: build_index_affinity_string(idx, &parent_tbl),
-            });
-
-            let ok = program.allocate_label();
-            program.emit_insn(Insn::Found {
-                cursor_id: icur,
-                target_pc: ok,
-                record_reg: probe,
-                num_regs: n,
-            });
-            program.emit_insn(Insn::Close { cursor_id: icur });
-            emit_guarded_fk_decrement(program, ok, true);
-            program.preassign_label_to_next_insn(ok);
-            program.emit_insn(Insn::Close { cursor_id: icur });
         }
-        program.preassign_label_to_next_insn(null_skip);
+        program.emit_insn(Insn::Affinity {
+            start_reg: probe,
+            count: std::num::NonZeroUsize::new(n).unwrap(),
+            affinities: build_index_affinity_string(idx, &parent_tbl),
+        });
+
+        let ok = program.allocate_label();
+        program.emit_insn(Insn::Found {
+            cursor_id: icur,
+            target_pc: ok,
+            record_reg: probe,
+            num_regs: n,
+        });
+        program.emit_insn(Insn::Close { cursor_id: icur });
+        emit_guarded_fk_decrement(program, ok, true);
+        program.preassign_label_to_next_insn(ok);
+        program.emit_insn(Insn::Close { cursor_id: icur });
     }
+    program.preassign_label_to_next_insn(null_skip);
     Ok(())
 }
 
@@ -666,7 +697,7 @@ fn emit_delete_row_common(
     returning_buffer: Option<&ReturningBufferCtx>,
 ) -> Result<()> {
     let internal_id = unsafe { (*table_reference).internal_id };
-    let table_name = unsafe { &*table_reference }.table.get_name();
+    let table_name = unsafe { &*table_reference }.table.legacy_name();
 
     // Phase 1: Before Delete - build parent key registers and handle NoAction/Restrict.
     // CASCADE/SetNull/SetDefault actions are prepared but deferred until after Delete.
@@ -676,12 +707,12 @@ fn emit_delete_row_common(
             let prepared = if t_ctx
                 .resolver
                 .with_schema(delete_namespace.database_id, |s| {
-                    s.any_resolved_fks_referencing(delete_namespace.id, table_name)
+                    s.any_resolved_fks_referencing(delete_namespace.id, &table_name)
                 }) {
                 ForeignKeyActions::prepare_fk_delete_actions(
                     program,
                     &mut t_ctx.resolver,
-                    table_name,
+                    &table_name,
                     main_table_cursor_id,
                     rowid_reg,
                     None,
@@ -693,13 +724,13 @@ fn emit_delete_row_common(
             if t_ctx
                 .resolver
                 .with_schema(delete_namespace.database_id, |s| {
-                    s.has_child_fks(delete_namespace.id, table_name)
+                    s.has_child_fks(delete_namespace.id, &table_name)
                 })
             {
                 emit_fk_child_decrement_on_delete(
                     program,
                     &table,
-                    table_name,
+                    &table_name,
                     main_table_cursor_id,
                     rowid_reg,
                     delete_namespace,
@@ -730,7 +761,7 @@ fn emit_delete_row_common(
         let all_indices: Vec<_> = t_ctx
             .resolver
             .with_schema(delete_namespace.database_id, |s| {
-                s.get_indices(delete_namespace.id, table_name)
+                s.get_indices(delete_namespace.id, &table_name)
                     .cloned()
                     .collect()
             });
@@ -821,7 +852,7 @@ fn emit_delete_row_common(
                 before_record_reg,
                 None,
                 None,
-                table_name,
+                &table_name,
             )?;
         }
 
@@ -856,7 +887,7 @@ fn emit_delete_row_common(
                 .filter(|s| !s.has_been_evaluated() && s.is_post_write_returning())
             {
                 let rerun_for_target_scan =
-                    subquery.reads_table(delete_table.namespace, delete_table.table.get_name());
+                    subquery.reads_table(delete_table.namespace, delete_table.table.name());
                 let subquery_plan = subquery.consume_plan(EvalAt::Loop(0));
                 emit_non_from_clause_subquery(
                     program,

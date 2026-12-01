@@ -27,7 +27,6 @@ use crate::{
     },
     type_ordering::TypeOrdering,
     types::ValueRef,
-    vdbe::hash_table::normalized_f64_bits,
     LimboError, Numeric, Result,
 };
 
@@ -92,60 +91,6 @@ impl CollationSeq {
         Self::BINARY
     }
 
-    /// The value [Self::to_bits] never returns for a built-in or locale
-    /// collation, so stored bits can use it for "no collation".
-    pub const NO_COLLATION_BITS: u16 = 0;
-
-    /// A compact number for the collation, for storing it in column flags and
-    /// aggregate state. A custom collation has none and gets
-    /// [Self::NO_COLLATION_BITS].
-    #[inline]
-    pub const fn to_bits(self) -> u16 {
-        match self {
-            Self::Text(TextCollation::Binary) => 1,
-            Self::Text(TextCollation::NoCase) => 2,
-            Self::Text(TextCollation::Rtrim) => 3,
-            Self::Text(TextCollation::Locale(id)) => id.to_bits(),
-            Self::Text(TextCollation::Custom(_)) => Self::NO_COLLATION_BITS,
-            Self::Type(ordering) => Self::FIRST_TYPE_ORDERING_BITS + ordering as u16,
-        }
-    }
-
-    /// Type orderings take the numbers from here up to the first number of a
-    /// locale collation.
-    const FIRST_TYPE_ORDERING_BITS: u16 = 4;
-
-    /// The collation [Self::to_bits] turned into `bits`. Any other value,
-    /// including [Self::NO_COLLATION_BITS], is an error.
-    pub fn from_bits(bits: u16) -> Result<Self> {
-        match bits {
-            1 => Ok(Self::BINARY),
-            2 => Ok(Self::NOCASE),
-            3 => Ok(Self::RTRIM),
-            bits if (Self::FIRST_TYPE_ORDERING_BITS..LocaleCollationId::FIRST_STORAGE_BIT)
-                .contains(&bits) =>
-            {
-                let ordering = TypeOrdering::ALL
-                    .get(usize::from(bits - Self::FIRST_TYPE_ORDERING_BITS))
-                    .ok_or_else(|| {
-                        LimboError::InternalError(format!("no collation has the number {bits}"))
-                    })?;
-                Ok(Self::Type(*ordering))
-            }
-            bits if bits >= LocaleCollationId::FIRST_STORAGE_BIT
-                && LocaleCollationRegistry::global()
-                    .is_registered(LocaleCollationId::from_bits(bits)) =>
-            {
-                Ok(Self::Text(TextCollation::Locale(
-                    LocaleCollationId::from_bits(bits),
-                )))
-            }
-            bits => Err(LimboError::InternalError(format!(
-                "no collation has the number {bits}"
-            ))),
-        }
-    }
-
     #[inline]
     pub const fn is_custom(self) -> bool {
         matches!(self, Self::Text(TextCollation::Custom(_)))
@@ -180,6 +125,15 @@ impl CollationSeq {
         }
     }
 
+    /// Fails for a stored value that the order of its type cannot read.
+    #[inline(always)]
+    pub fn check_stored(self, value: ValueRef) -> Result<()> {
+        match self {
+            Self::Type(ordering) => ordering.check_stored(value),
+            Self::Text(_) => Ok(()),
+        }
+    }
+
     /// [Self::compare] for the two sides of a comparison operator, which
     /// fails where the type's [TypeOrdering::compare_operands] does.
     #[inline(always)]
@@ -209,7 +163,7 @@ impl CollationSeq {
                 let f = i as f64;
                 if (f as i64) == i && f.is_finite() {
                     hasher.write_u8(FLOAT_HASH);
-                    hasher.write(&normalized_f64_bits(f).to_le_bytes());
+                    hasher.write(&crate::Double::new(f).canonical_bits().to_le_bytes());
                 } else {
                     // The REAL would lose precision, so no REAL can equal this integer.
                     hasher.write_u8(INT_HASH);
@@ -218,7 +172,7 @@ impl CollationSeq {
             }
             ValueRef::Numeric(Numeric::Float(f)) => {
                 hasher.write_u8(FLOAT_HASH);
-                hasher.write(&normalized_f64_bits(f64::from(f)).to_le_bytes());
+                hasher.write(&f.canonical_bits().to_le_bytes());
             }
             ValueRef::Text(text) => {
                 hasher.write_u8(TEXT_HASH);
@@ -370,24 +324,13 @@ impl std::fmt::Display for CollationSeq {
 pub struct LocaleCollationId(u16);
 
 impl LocaleCollationId {
-    const FIRST_STORAGE_BIT: u16 =
-        CollationSeq::FIRST_TYPE_ORDERING_BITS + TypeOrdering::ALL.len() as u16;
-
     fn from_index(index: usize) -> Result<Self> {
-        if index > (u16::MAX - Self::FIRST_STORAGE_BIT) as usize {
+        if index > u16::MAX as usize {
             return Err(crate::LimboError::ParseError(
                 "too many locale collation sequences".to_string(),
             ));
         }
         Ok(Self(index as u16))
-    }
-
-    const fn from_bits(bits: u16) -> Self {
-        Self(bits - Self::FIRST_STORAGE_BIT)
-    }
-
-    const fn to_bits(self) -> u16 {
-        self.0 + Self::FIRST_STORAGE_BIT
     }
 }
 
@@ -460,10 +403,6 @@ impl LocaleCollationRegistry {
                 .expect("Vec collation key sink should be infallible");
             key
         })
-    }
-
-    fn is_registered(&self, id: LocaleCollationId) -> bool {
-        (id.0 as usize) < self.collations.read().len()
     }
 
     fn name(&self, id: LocaleCollationId) -> String {
@@ -786,9 +725,9 @@ fn common_ordering(
         }
     }
     match (found, array_of_unknown_elements) {
-        (None, Some(_)) => Ok(Some(TypeOrdering::Array)),
+        (None, Some(_)) => Ok(Some(TypeOrdering::ARRAY)),
         (Some((other, other_ty)), Some(array_ty))
-            if !matches!(other, TypeOrdering::Array | TypeOrdering::TextArray) =>
+            if ![TypeOrdering::ARRAY, TypeOrdering::TEXT_ARRAY].contains(&other) =>
         {
             Err(cannot_compare(other_ty, array_ty))
         }
@@ -1487,27 +1426,6 @@ mod tests {
             TextCollation::Locale(_)
         ));
         assert!(TextCollation::new("compile_options").is_err());
-    }
-
-    #[test]
-    fn collation_bits_round_trip_and_unknown_bits_are_an_error() {
-        let locale = CollationSeq::new("fr-FR").unwrap();
-        for collation in [
-            CollationSeq::BINARY,
-            CollationSeq::NOCASE,
-            CollationSeq::RTRIM,
-            locale,
-        ]
-        .into_iter()
-        .chain(TypeOrdering::ALL.map(CollationSeq::Type))
-        {
-            assert_eq!(
-                CollationSeq::from_bits(collation.to_bits()).unwrap(),
-                collation
-            );
-        }
-        assert!(CollationSeq::from_bits(CollationSeq::NO_COLLATION_BITS).is_err());
-        assert!(CollationSeq::from_bits(u16::MAX).is_err());
     }
 
     #[test]

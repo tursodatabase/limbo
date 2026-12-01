@@ -162,7 +162,7 @@ impl InsertFlags {
     pub const UPDATE_ROWID_CHANGE: u8 = 0x01; // Flag indicating this is part of an UPDATE statement where the row's rowid is changed
     pub const REQUIRE_SEEK: u8 = 0x02; // Flag indicating that a seek is required to insert the row
     pub const EPHEMERAL_TABLE_INSERT: u8 = 0x04; // Flag indicating that this is an insert into an ephemeral table
-    pub const SKIP_LAST_ROWID: u8 = 0x08; // Flag indicating that last_insert_rowid() must not be updated
+    pub const SET_LAST_ROWID: u8 = 0x08; // Flag indicating that this insert sets last_insert_rowid(). As in SQLite, only INSERT sets it
     pub const SKIP_STATEMENT_CHANGE_COUNT: u8 = 0x10; // Flag indicating that changes() must not count this insert
     pub const SKIP_ALL_CHANGE_COUNTS: u8 = 0x20; // Flag indicating that neither changes() nor total_changes() must count this insert
 
@@ -189,8 +189,8 @@ impl InsertFlags {
         self
     }
 
-    pub fn skip_last_rowid(mut self) -> Self {
-        self.0 |= InsertFlags::SKIP_LAST_ROWID;
+    pub fn set_last_rowid(mut self) -> Self {
+        self.0 |= InsertFlags::SET_LAST_ROWID;
         self
     }
 
@@ -506,8 +506,8 @@ impl ConstraintInfo {
         Self {
             kind,
             constraint_name: index.constraint_name.clone(),
-            index_name: Some(index.name.clone()),
-            table_name: table.name.clone(),
+            index_name: Some(index.name.as_str().to_string()),
+            table_name: table.name.to_ascii_lowercase(),
             column_names: index.columns.iter().map(|col| col.name.clone()).collect(),
             violation_regs: regs,
             row_col_names: vec![],
@@ -993,9 +993,14 @@ pub enum Insn {
         target_pc: BranchOffset,
     },
 
-    /// Jump if the register is NULL or has type `value_type`.
+    /// Jump if the value is NULL or has type `value_type`. The value is the
+    /// one in `reg`, except when `column` names a cursor and a record column
+    /// that the cursor's current row stores: then the serial type in the
+    /// record header gives the type, as in SQLite's OP_IsType. A NaN REAL
+    /// reads into a register as NULL, so only the header shows it is a REAL.
     IsType {
         reg: usize,
+        column: Option<(CursorID, usize)>,
         target_pc: BranchOffset,
         value_type: crate::types::ValueType,
     },
@@ -1042,6 +1047,14 @@ pub enum Insn {
     /// Input: reg = record-format BLOB. Output: reg = PG array text like '{1,2,3}'.
     ArrayDecode {
         reg: usize,
+        /// Writes each element, when the type of the elements has an OUTPUT.
+        element_output: Option<crate::types::TextOutput>,
+    },
+
+    /// Replace a non-NULL value with its text written by the OUTPUT of its type.
+    ValueOutput {
+        reg: usize,
+        output: crate::types::TextOutput,
     },
 
     /// Access element at index from a record-format array BLOB.
@@ -1057,6 +1070,19 @@ pub enum Insn {
     ArrayLength {
         reg: usize,
         dest: usize,
+    },
+
+    /// Get the subscript of the first element of an array.
+    /// If the value is not an array, dest = NULL.
+    ArrayLowerBound {
+        reg: usize,
+        dest: usize,
+    },
+
+    /// Give the array in `reg` the lower bound in `bound_reg`.
+    ArraySetLowerBound {
+        reg: usize,
+        bound_reg: usize,
     },
 
     /// Create an array from contiguous registers (static count).
@@ -1444,6 +1470,7 @@ pub enum Insn {
     AggFinal {
         register: usize,
         func: AccumulatorFunc,
+        collation: Option<CollationSeq>,
     },
 
     /// Similar to AggFinal, but instead of writing the result back into the
@@ -1453,6 +1480,7 @@ pub enum Insn {
         acc_reg: usize,
         dest_reg: usize,
         func: AccumulatorFunc,
+        collation: Option<CollationSeq>,
     },
 
     /// Materialize an aggregate accumulator register from its persisted state
@@ -2512,8 +2540,11 @@ impl InsnVariants {
             InsnVariants::TypeConversion => execute::op_type_conversion,
             InsnVariants::ArrayEncode => execute::op_array_encode,
             InsnVariants::ArrayDecode => execute::op_array_decode,
+            InsnVariants::ValueOutput => execute::op_value_output,
             InsnVariants::ArrayElement => execute::op_array_element,
             InsnVariants::ArrayLength => execute::op_array_length,
+            InsnVariants::ArrayLowerBound => execute::op_array_lower_bound,
+            InsnVariants::ArraySetLowerBound => execute::op_array_set_lower_bound,
             InsnVariants::MakeArray => execute::op_make_array,
             InsnVariants::StructField => execute::op_struct_field,
             InsnVariants::UnionPack => execute::op_union_pack,
@@ -2706,6 +2737,9 @@ impl Insn {
                 .map(|(_, collation, _)| *collation)
                 .collect(),
             Insn::AggStep { data } => vec![data.collation],
+            Insn::AggFinal { collation, .. } | Insn::AggValue { collation, .. } => {
+                collation.iter().copied().collect()
+            }
             Insn::HashBuild { data } => data.collations.clone(),
             Insn::HashDistinct { data } => data.collations.clone(),
             Insn::Function { func, .. } => vec![func.collation],
@@ -2785,6 +2819,21 @@ impl Insn {
             },
             _ => true,
         }
+    }
+
+    /// Returns true if this opcode reads or writes a database file. These are
+    /// the opcodes that set SQLite's `Vdbe.bIsReader`.
+    pub fn reads_database_file(&self) -> bool {
+        matches!(
+            self,
+            Self::Transaction { .. }
+                | Self::AutoCommit { .. }
+                | Self::Savepoint { .. }
+                | Self::Checkpoint { .. }
+                | Self::JournalMode { .. }
+                | Self::Vacuum { .. }
+                | Self::VacuumInto { .. }
+        )
     }
 }
 

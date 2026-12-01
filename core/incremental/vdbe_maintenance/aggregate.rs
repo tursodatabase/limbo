@@ -183,6 +183,7 @@ fn emit_group_aggregate_rows(
         connection.dialect().get_internal_dialect(),
         None,
         RoleId::SUPERUSER,
+        crate::statement::StatementOrigin::InternalHelper,
     );
 
     turso_assert!(
@@ -398,7 +399,7 @@ fn emit_group_aggregate_rows(
         start_reg: to_u32(index_rec_start),
         count: to_u32(k + 1),
         dest_reg: to_u32(index_record_reg),
-        index_name: Some(state_index.name.clone()),
+        index_name: Some(state_index.name.as_str().to_string()),
         affinity_str: None,
     });
     program.emit_insn(Insn::IdxInsert {
@@ -710,11 +711,7 @@ fn emit_group_aggregate_rows(
         cursor: state_cursor_id,
         key_reg: state_rowid_reg,
         record_reg: state_record_reg,
-        flag: InsertFlags(
-            InsertFlags::REQUIRE_SEEK
-                | InsertFlags::SKIP_LAST_ROWID
-                | InsertFlags::SKIP_STATEMENT_CHANGE_COUNT,
-        ),
+        flag: InsertFlags(InsertFlags::REQUIRE_SEEK | InsertFlags::SKIP_STATEMENT_CHANGE_COUNT),
         table_name: state_table_name.clone(),
     });
 
@@ -769,7 +766,7 @@ fn emit_group_aggregate_rows(
                 start_reg: to_u32(index_rec_start),
                 count: to_u32(k + 1),
                 dest_reg: to_u32(index_record_reg),
-                index_name: Some(state_index.name.clone()),
+                index_name: Some(state_index.name.as_str().to_string()),
                 affinity_str: None,
             });
             program.emit_insn(Insn::IdxInsert {
@@ -907,11 +904,7 @@ fn emit_group_aggregate_rows(
             cursor: state_cursor_id,
             key_reg: state_rowid_reg,
             record_reg: state_record_reg,
-            flag: InsertFlags(
-                InsertFlags::REQUIRE_SEEK
-                    | InsertFlags::SKIP_LAST_ROWID
-                    | InsertFlags::SKIP_STATEMENT_CHANGE_COUNT,
-            ),
+            flag: InsertFlags(InsertFlags::REQUIRE_SEEK | InsertFlags::SKIP_STATEMENT_CHANGE_COUNT),
             table_name: state_table_name.clone(),
         });
 
@@ -1095,7 +1088,7 @@ fn emit_group_aggregate_rows(
             start_reg: to_u32(index_rec_start),
             count: to_u32(k + 1),
             dest_reg: to_u32(index_record_reg),
-            index_name: Some(state_index.name.clone()),
+            index_name: Some(state_index.name.as_str().to_string()),
             affinity_str: None,
         });
         program.emit_insn(Insn::IdxInsert {

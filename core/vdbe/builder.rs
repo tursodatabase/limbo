@@ -101,7 +101,9 @@ impl CursorKey {
             return false;
         }
         match (self.index.as_ref(), other.index.as_ref()) {
-            (Some(self_index), Some(other_index)) => self_index.name == other_index.name,
+            (Some(self_index), Some(other_index)) => self_index
+                .name
+                .eq_ignore_ascii_case(other_index.name.as_str()),
             (None, None) => true,
             _ => false,
         }
@@ -368,6 +370,9 @@ pub struct ProgramBuilder {
     /// True once any `Insn::Function` or `Insn::TypeConversion` has been
     /// emitted. See [`Self::may_abort`].
     emitted_function_call: bool,
+    /// True once code that may raise an ABORT was emitted. See
+    /// [`Self::mark_may_abort`].
+    emitted_abort: bool,
     next_free_register: usize,
     free_register_ranges: Vec<Range<usize>>,
     next_free_cursor_id: usize,
@@ -433,6 +438,7 @@ impl ProgramBuilderFlags {
     const READS_STORED_VALUES: u16 = 1 << 9;
     const WRITES_STORED_VALUES: u16 = 1 << 10;
     const HIDES_CONSTRAINT_VALUES: u16 = 1 << 11;
+    const READS_DATABASE_FILE: u16 = 1 << 12;
 
     const fn new(is_subprogram: bool) -> Self {
         let mut new = Self(0);
@@ -504,6 +510,17 @@ impl ProgramBuilderFlags {
     #[inline]
     pub const fn set_readonly(&mut self, v: bool) {
         self.set(Self::READONLY, v)
+    }
+
+    #[inline]
+    /// Whether the builder emitted an opcode that reads or writes a database
+    /// file, mirroring SQLite's `Vdbe.bIsReader`.
+    pub const fn reads_database_file(self) -> bool {
+        self.get(Self::READS_DATABASE_FILE)
+    }
+    #[inline]
+    pub const fn set_reads_database_file(&mut self, v: bool) {
+        self.set(Self::READS_DATABASE_FILE, v)
     }
 
     #[inline]
@@ -925,6 +942,7 @@ impl ProgramBuilder {
             reg_result_cols_start: None,
             flags: ProgramBuilderFlags::new(is_subprogram),
             emitted_function_call: false,
+            emitted_abort: false,
             trigger,
             resolve_type: ResolveType::Abort,
             trigger_conflict_override: None,
@@ -1153,11 +1171,21 @@ impl ProgramBuilder {
     /// True if this statement may throw an ABORT exception. Combines the
     /// translate paths' constraint analysis with emission taint: any emitted
     /// function call can raise at runtime, like SQLite's
-    /// sqlite3VdbeAddFunctionCall() → sqlite3MayAbort(). The taint is a
-    /// separate monotonic bit (not folded into the flag) because the analysis
-    /// assigns the flag mid-translation and would clobber it.
+    /// sqlite3VdbeAddFunctionCall() → sqlite3MayAbort(), and so can the code
+    /// that [`Self::mark_may_abort`] records. The taint is a separate
+    /// monotonic bit (not folded into the flag) because the analysis assigns
+    /// the flag mid-translation and would clobber it.
     pub const fn may_abort(&self) -> bool {
-        self.flags.may_abort() || self.emitted_function_call
+        self.flags.may_abort() || self.emitted_function_call || self.emitted_abort
+    }
+
+    /// Record that code emitted into this program may raise an ABORT: a call
+    /// to a trigger subprogram whose body may abort. `emit_insn` records the
+    /// halts that raise an error by itself (see [`Self::halt_may_abort`]).
+    /// Mirrors the sqlite3MayAbort() calls that SQLite makes while it codes
+    /// these, which set the flag on the top-level statement.
+    pub const fn mark_may_abort(&mut self) {
+        self.emitted_abort = true;
     }
 
     pub const fn capture_data_changes_info(&self) -> &Option<CaptureDataChangesInfo> {
@@ -1325,6 +1353,12 @@ impl ProgramBuilder {
     pub fn constant_spans_invalidate_after(&mut self, idx: usize) {
         self.constants_in_place_depth -= 1;
         self.constant_spans.truncate(idx);
+    }
+
+    /// Whether constant expressions stay where they are emitted, see
+    /// [Self::constants_in_place_start].
+    pub const fn constants_in_place(&self) -> bool {
+        self.constants_in_place_depth > 0
     }
 
     /// Whether the register of a constant can be given to an equal constant.
@@ -1554,10 +1588,23 @@ impl ProgramBuilder {
         tracing::trace!("");
         self.flags
             .set_readonly(self.flags.readonly() & insn.is_readonly());
+        self.flags
+            .set_reads_database_file(self.flags.reads_database_file() | insn.reads_database_file());
         // Any function can raise at runtime, and so can the conversion of a
         // type; see Self::may_abort.
         if matches!(insn, Insn::Function { .. } | Insn::TypeConversion { .. }) {
             self.emitted_function_call = true;
+        }
+        if let Insn::Halt {
+            err_code, on_error, ..
+        }
+        | Insn::HaltIfNull {
+            err_code, on_error, ..
+        } = &insn
+        {
+            if self.halt_may_abort(*err_code, *on_error) {
+                self.emitted_abort = true;
+            }
         }
         if let Insn::Column {
             cursor_id,
@@ -1570,6 +1617,33 @@ impl ProgramBuilder {
             return;
         }
         self.insns.push((insn, self.insns.len()));
+    }
+
+    /// Whether a Halt or HaltIfNull with these operands raises an error that
+    /// undoes the statement (ABORT), so the statement needs a savepoint.
+    /// SQLite calls sqlite3MayAbort() for each halt it codes with OE_Abort:
+    /// constraint halts (sqlite3HaltConstraint), window frame and nth_value
+    /// argument checks (window.c windowCheckValue), and RAISE(ABORT). Turso
+    /// halts that carry no resolve type use the program's: a constraint
+    /// error takes the statement's OR clause, and any other error (or a
+    /// foreign key violation) ignores it and undoes the statement.
+    /// SQLITE_FULL (AUTOINCREMENT out of rowids) is left out: SQLite raises
+    /// it from OP_NewRowid without sqlite3MayAbort(), and without a statement
+    /// journal it rolls back the transaction.
+    fn halt_may_abort(&self, err_code: usize, on_error: Option<ResolveType>) -> bool {
+        use crate::error::{SQLITE_CONSTRAINT, SQLITE_CONSTRAINT_FOREIGNKEY, SQLITE_FULL};
+        if err_code == 0 || err_code == SQLITE_FULL {
+            return false;
+        }
+        match on_error {
+            Some(resolve_type) => resolve_type == ResolveType::Abort,
+            None if err_code & 0xff == SQLITE_CONSTRAINT
+                && err_code != SQLITE_CONSTRAINT_FOREIGNKEY =>
+            {
+                self.resolve_type == ResolveType::Abort
+            }
+            None => true,
+        }
     }
 
     /// Emit a deferred table seek when the index can identify a table row.
@@ -2781,6 +2855,7 @@ impl ProgramBuilder {
             parameters: self.parameters,
             change_cnt_on,
             readonly: self.flags.readonly(),
+            reads_database_file: self.flags.reads_database_file(),
             result_columns: self.result_columns,
             result_column_types: self.result_column_types,
             table_references: self.table_references,

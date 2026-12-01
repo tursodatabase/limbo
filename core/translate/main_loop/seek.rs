@@ -42,7 +42,8 @@ pub(super) fn encode_seek_keys_for_custom_types<'e>(
         .ok_or_else(|| {
             crate::LimboError::InternalError(format!(
                 "seek index {} is on table {}, which is not in the query",
-                seek_index.name, seek_index.table_name
+                seek_index.name.as_str(),
+                seek_index.table_name
             ))
         })?;
     for (i, key) in keys.into_iter().enumerate() {
@@ -131,7 +132,7 @@ fn index_column_value_type(
             let btree = table.btree().ok_or_else(|| {
                 crate::LimboError::InternalError(format!(
                     "expression index on {}, which is not a B-tree table",
-                    table.get_name()
+                    table.name()
                 ))
             })?;
             crate::translate::index::expression_type(
@@ -154,7 +155,7 @@ fn index_table_column<'a>(table: &'a Table, idx_col: &IndexColumn) -> crate::Res
         crate::LimboError::InternalError(format!(
             "index column {} is not a column of table {}",
             idx_col.pos_in_table,
-            table.get_name()
+            table.legacy_name()
         ))
     })
 }

@@ -81,7 +81,6 @@ pub enum ValueBlobAllocationSite {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum MvStoreAllocationSite {
     RootpageMappingInsert,
-    TxInsert,
     FinalizedTxStateInsert,
     TableRowsEntry,
     IndexRowsEntry,

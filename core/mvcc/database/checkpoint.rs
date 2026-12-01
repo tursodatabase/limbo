@@ -1946,9 +1946,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
         // flushed to the physical database.
         for (sqlite_schema_rowid, created_btree) in self.created_btrees.drain() {
             let CreatedBtree {
+                table_id,
                 root_page,
                 sqlite_schema_row: row_version,
-                ..
             } = created_btree;
             let key = RowID {
                 table_id: SQLITE_SCHEMA_MVCC_TABLE_ID,
@@ -1960,7 +1960,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                 .get(&key)
                 .expect("sqlite_schema row not found");
             let mut row_versions = sqlite_schema_row.value().write();
-            // Patch payload in place (same version id), don't append: a duplicate
+            // Patch payloads in place (same version ids), don't append: a duplicate
             // (id, begin, end) would leave a phantom current version after a later
             // DELETE (which ends only the first match), causing spurious write-write
             // conflicts at commit time.
@@ -1968,15 +1968,38 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
             // Only replace the row payload (positive rootpage). Preserve begin/end so a
             // DROP that committed after our snapshot keeps its end stamp — wholesale
             // replace of the collected clone would resurrect the table (#7956).
-            let vid = row_version.id;
-            if let Some(existing) = row_versions.iter_mut().find(|rv| rv.id == vid) {
-                existing.data = row_version.data;
-                if existing.end().is_some() {
+            //
+            // Patch every version that still has the placeholder rootpage, not only the
+            // collected one: an ALTER TABLE that wrote this row after our snapshot copied
+            // the placeholder into its version. If that version kept it, the next checkpoint
+            // would take the patched version for a DROP and the ALTER's version for a CREATE,
+            // and replace the B-tree with an empty one (#8077).
+            let mut newest_patched_ended = None;
+            for existing in row_versions.iter_mut() {
+                let refers_to_created_btree = existing.id == row_version.id
+                    || sqlite_schema_btree_identity(SQLITE_SCHEMA_MVCC_TABLE_ID, existing)
+                        .expect("sqlite_schema rows in the MVCC store are valid records")
+                        .is_some_and(|identity| identity.root_page == i64::from(table_id));
+                if !refers_to_created_btree {
+                    continue;
+                }
+                let record = SqliteSchemaRow::from_record_bytes(existing.payload(&key))
+                    .and_then(|row| row.with_root_page(root_page as i64).to_record())
+                    .expect("sqlite_schema rows in the MVCC store are valid records");
+                existing.data = Some(crate::alloc::try_arc_slice_from_slice_in(
+                    record.get_payload(),
+                    self.mvstore.allocator(),
+                )?);
+                newest_patched_ended = Some(existing.end().is_some());
+            }
+            match newest_patched_ended {
+                Some(true) => {
                     self.ended_created_roots.insert(root_page as i64);
                 }
-            } else {
-                self.mvstore
-                    .insert_version_raw(&mut row_versions, row_version)?;
+                Some(false) => {}
+                None => self
+                    .mvstore
+                    .insert_version_raw(&mut row_versions, row_version)?,
             }
         }
 
@@ -2186,7 +2209,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
         };
         let mut index = next_index;
         let mut processed = 0;
-        let drop_current_if_in_btree = true;
         let total = self.write_set.len() + self.unwritten_table_rows.len();
         while index < total {
             let current = index;
@@ -2216,13 +2238,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                         snapshot_ts,
                     );
                 }
-                let dropped = self.mvstore.gc_chain_now(
-                    &mut versions,
-                    lwm,
-                    ckpt_max,
-                    min_reader_mark,
-                    drop_current_if_in_btree,
-                );
+                let dropped =
+                    self.mvstore
+                        .gc_chain_now(&mut versions, lwm, ckpt_max, min_reader_mark);
                 self.mvstore.dec_live_version_count_approx(dropped);
             } else {
                 // The MVCC metadata table row (persistent_tx_ts_max) is staged
@@ -2262,7 +2280,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
         };
         let mut index = next_index;
         let mut processed = 0;
-        let drop_current_if_in_btree = true;
         let total = self.index_write_set.len() + self.unwritten_index_rows.len();
         while index < total {
             let current = index;
@@ -2300,13 +2317,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                         snapshot_ts,
                     );
                 }
-                let dropped = self.mvstore.gc_chain_now(
-                    &mut versions,
-                    lwm,
-                    ckpt_max,
-                    min_reader_mark,
-                    drop_current_if_in_btree,
-                );
+                let dropped =
+                    self.mvstore
+                        .gc_chain_now(&mut versions, lwm, ckpt_max, min_reader_mark);
                 self.mvstore.dec_live_version_count_approx(dropped);
             }
             processed += 1;
@@ -2406,15 +2419,25 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                     // collection, so it needs an explicit single-orchestrator gate. The
                     // blocking (flag-off) path takes the lock up front and gets that
                     // invariant — plus Busy-on-contention — from the lock itself, so it
-                    // must NOT use this gate, which would turn a contended explicit
-                    // TRUNCATE into a silent no-op.
+                    // does not use this gate.
                     if self
                         .mvstore
                         .checkpoint_in_progress
                         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                         .is_err()
                     {
-                        // Another checkpoint is already running: no-op (no work, no resources).
+                        // Another checkpoint is already running. Only the commit
+                        // auto-checkpoint (PASSIVE, `update_transaction_state` false) does
+                        // no work, because the running checkpoint moves the rows. An
+                        // explicit checkpoint returns Busy, as on the flag-off path. A
+                        // no-op result would be `0|0|0`, the same result as a checkpoint
+                        // that empties the log, so the caller could not see that nothing
+                        // occurred.
+                        let auto_checkpoint = matches!(self.mode, CheckpointMode::Passive { .. })
+                            && !self.update_transaction_state;
+                        if !auto_checkpoint {
+                            return Err(crate::LimboError::Busy);
+                        }
                         self.state = CheckpointState::Finalize;
                         return Ok(TransitionResult::Done(CheckpointResult::default()));
                     }
@@ -3458,7 +3481,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                 if self.lock_states.blocking_checkpoint_lock_held {
                     // Truncate: under the blocking lock, drop last SkipMap copies and empty slots.
                     // That lock waits out open MVCC txs, so no old reader can see a later rewrite.
-                    self.mvstore.drop_unused_row_versions_and_slots();
+                    self.mvstore
+                        .drop_unused_row_versions_unlink_empty_at(WalPos::STAGED);
                 } else {
                     // Passive: drop superseded history and empty slots. Rule 3 also
                     // drops last currents when idle (`lwm == MAX`); with open

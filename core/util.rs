@@ -224,15 +224,19 @@ pub const PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX: &str = "sqlite_autoindex_";
 /// The name of automatic index `index_name` of table `old_table` once the
 /// table is named `new_table`, the tables by the names their schema rows
 /// have; None when the index is not an automatic index of `old_table`.
+/// The case of ASCII letters in `old_table` does not count, because the
+/// index name has the table name as CREATE TABLE wrote it.
 pub fn renamed_automatic_index_name(
     index_name: &str,
     old_table: &str,
     new_table: &str,
 ) -> Option<String> {
-    let ordinal = index_name
-        .strip_prefix(PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX)?
-        .strip_prefix(old_table)?
-        .strip_prefix('_')?;
+    let rest = index_name.strip_prefix(PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX)?;
+    let table = rest.get(..old_table.len())?;
+    if !table.eq_ignore_ascii_case(old_table) {
+        return None;
+    }
+    let ordinal = rest[old_table.len()..].strip_prefix('_')?;
     Some(format!(
         "{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{new_table}_{ordinal}"
     ))
@@ -1464,6 +1468,16 @@ pub trait AstVisitor {
     fn report_target_tables(&self) -> bool {
         false
     }
+
+    /// A trigger's own table, when `report_target_tables` is on. By default it
+    /// goes to `table()` by its bare name. `trigger.target_database_id` holds
+    /// the database an `ON db.t` qualifier resolved to, for a visitor that
+    /// needs to look the table up there.
+    fn trigger_table(&mut self, trigger: &Trigger) -> Result<()> {
+        self.table(&ast::QualifiedName::single(ast::Name::exact(
+            trigger.table_name.clone(),
+        )))
+    }
 }
 
 impl<F> AstVisitor for F
@@ -1508,21 +1522,21 @@ impl std::fmt::Display for SchemaExprOwner<'_> {
                 f,
                 "the default of column {} in table {}",
                 column_name(column),
-                table.get_name()
+                table.legacy_name()
             ),
             Self::GeneratedColumn { table, column } => write!(
                 f,
                 "generated column {} in table {}",
                 column_name(column),
-                table.get_name()
+                table.legacy_name()
             ),
             Self::CheckConstraint { table, .. } => {
-                write!(f, "a CHECK constraint in table {}", table.get_name())
+                write!(f, "a CHECK constraint in table {}", table.legacy_name())
             }
             Self::Policy { table, policy } => {
-                write!(f, "policy {} on table {}", policy.name, table.get_name())
+                write!(f, "policy {} on table {}", policy.name, table.legacy_name())
             }
-            Self::Index(index) => write!(f, "index {}", index.name),
+            Self::Index(index) => write!(f, "index {}", index.name.as_str()),
             Self::View(name) => write!(f, "view {name}"),
             Self::MaterializedView(name) => write!(f, "materialized view {name}"),
             Self::Trigger(trigger) => write!(f, "trigger {}", trigger.name),
@@ -1577,7 +1591,7 @@ where
                     })?;
                 }
             }
-            for policy in dialect.row_security_policies(schema, namespace, table.get_name()) {
+            for policy in dialect.row_security_policies(schema, namespace, &table.legacy_name()) {
                 for policy_expr in [&policy.using_expr, &policy.check_expr]
                     .into_iter()
                     .flatten()
@@ -1587,13 +1601,10 @@ where
                     })?;
                 }
             }
-            if let Some(view) = schema.get_materialized_view(namespace, table.get_name()) {
+            if let Some(view) = schema.get_materialized_view(namespace, table.name()) {
+                let name = table.legacy_name();
                 walk_select_expressions(&view.lock().select_stmt, &mut |expr| {
-                    func(
-                        namespace,
-                        SchemaExprOwner::MaterializedView(table.get_name()),
-                        expr,
-                    )
+                    func(namespace, SchemaExprOwner::MaterializedView(&name), expr)
                 })?;
             }
         }
@@ -1737,9 +1748,7 @@ pub fn visit_stmt<V: AstVisitor>(stmt: &ast::Stmt, visitor: &mut V) -> Result<()
 /// when the visitor asks for target tables.
 pub fn visit_trigger<V: AstVisitor>(trigger: &Trigger, visitor: &mut V) -> Result<()> {
     if visitor.report_target_tables() {
-        visitor.table(&ast::QualifiedName::single(ast::Name::exact(
-            trigger.table_name.clone(),
-        )))?;
+        visitor.trigger_table(trigger)?;
     }
     if let Some(when_clause) = &trigger.when_clause {
         visit_expr_with_subqueries(when_clause, visitor)?;

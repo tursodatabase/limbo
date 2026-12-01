@@ -536,6 +536,8 @@ pub struct Connection {
     /// The namespace whose objects this connection is dropping one statement
     /// at a time.
     pub(super) namespace_being_dropped: RwLock<Option<NamespaceId>>,
+    /// Whether pragma defer_foreign_keys=ON for this connection
+    pub(super) defer_fk_pragma: AtomicBool,
     pub(crate) fk_deferred_violations: AtomicIsize,
     /// Whether non-TEMP triggers fire for statements prepared on this
     /// connection. TEMP triggers always fire, matching SQLite's
@@ -574,6 +576,10 @@ pub struct Connection {
     /// How many of `n_active_read_statements` free a b-tree
     /// (`PreparedProgram::destroys_btree`), as DROP TABLE and DROP INDEX do.
     pub(crate) n_active_destroy_statements: AtomicI32,
+    /// How many MVCC commit state machines of this connection exist, from
+    /// `CommitStateMachine::new` until they are dropped. While it is above 0,
+    /// only the statement stepping the commit may step (see `Statement::_step`).
+    pub(crate) n_active_mvcc_commits: AtomicI32,
     /// Prevents root statements and explicit checkpoints from overlapping on this connection.
     pub(crate) statement_activity: Arc<Mutex<StatementActivity>>,
     /// Whether pragma ignore_check_constraints=ON for this connection
@@ -1256,12 +1262,34 @@ impl Connection {
             .store(true, Ordering::SeqCst);
     }
 
+    /// Reads the schema cookie that is committed in the database file. Must be called outside of
+    /// any transaction, because it starts a read transaction by itself.
+    fn read_committed_schema_cookie(&self) -> Result<u32> {
+        if self.mv_store().is_some() {
+            return self.read_current_schema_cookie().or_else(|err| match err {
+                LimboError::Page1NotAlloc => Ok(0),
+                other => Err(other),
+            });
+        }
+        let pager = self.pager.load().clone();
+        pager.begin_read_tx()?;
+        let cookie = pager
+            .io
+            .block(|| pager.with_header(|header| header.schema_cookie));
+        pager.end_read_tx();
+        match cookie {
+            Ok(cookie) => Ok(cookie.get()),
+            // A fresh database has no page 1, so its schema version is 0.
+            Err(LimboError::Page1NotAlloc) => Ok(0),
+            Err(err) => Err(err),
+        }
+    }
+
     /// Parse schema from scratch if version of schema for the connection differs from the schema cookie in the root page.
     /// This function must be called outside of any transaction because internally it will start transaction session by itself.
     /// In multi-process mode, this is the only way to discover schema changes made by other processes.
     pub fn maybe_reparse_schema(self: &Arc<Connection>) -> Result<()> {
         let pager = self.pager.load().clone();
-        let mv_store = self.mv_store();
 
         // maybe_reparse_schema must be called outside any explicit transaction
         // because it starts its own read transaction to load a fresh view of
@@ -1279,32 +1307,7 @@ impl Connection {
             pager.set_schema_cookie(None);
         }
 
-        let on_disk_schema_version = if mv_store.as_ref().is_some() {
-            self.read_current_schema_cookie().or_else(|err| match err {
-                LimboError::Page1NotAlloc => Ok(0),
-                other => Err(other),
-            })?
-        } else {
-            // first, quickly read schema_version from the root page in order to check if schema changed
-            pager.begin_read_tx()?;
-            let on_disk_schema_version = pager
-                .io
-                .block(|| pager.with_header(|header| header.schema_cookie));
-
-            let on_disk_schema_version = match on_disk_schema_version {
-                Ok(db_schema_version) => db_schema_version.get(),
-                Err(LimboError::Page1NotAlloc) => {
-                    // this means this is a fresh db, so return a schema version of 0
-                    0
-                }
-                Err(err) => {
-                    pager.end_read_tx();
-                    return Err(err);
-                }
-            };
-            pager.end_read_tx();
-            on_disk_schema_version
-        };
+        let on_disk_schema_version = self.read_committed_schema_cookie()?;
 
         let db_schema_version = self.db.schema.lock().schema_version;
         tracing::debug!(
@@ -1739,6 +1742,21 @@ impl Connection {
 
     pub(crate) fn writes_stored_values(&self) -> bool {
         self.writes_stored_values.load(Ordering::Acquire)
+    }
+
+    /// Like SQLite, turning the pragma off also drops every counted foreign
+    /// key violation, including those of DEFERRABLE INITIALLY DEFERRED keys.
+    pub fn set_defer_foreign_keys(&self, enable: bool) {
+        if self.defer_fk_pragma.swap(enable, Ordering::AcqRel) != enable {
+            self.bump_prepare_context_generation();
+        }
+        if !enable {
+            self.clear_deferred_foreign_key_violations();
+        }
+    }
+
+    pub fn defer_foreign_keys(&self) -> bool {
+        self.defer_fk_pragma.load(Ordering::Acquire)
     }
 
     pub fn set_check_constraints_ignored(&self, ignore: bool) {
@@ -2244,10 +2262,18 @@ impl Connection {
         }
     }
 
-    /// Close a connection and checkpoint.
+    /// Close a connection and checkpoint. Fails with `StatementsInProgress`
+    /// while an MVCC commit of this connection is in progress.
     pub fn close(&self) -> Result<()> {
         if self.is_closed() {
             return Ok(());
+        }
+        // Rolling back a transaction whose commit has built its log record
+        // would remove its rows in memory while recovery still replays them.
+        if self.n_active_mvcc_commits.load(Ordering::SeqCst) > 0 {
+            return Err(LimboError::StatementsInProgress(
+                "cannot close a connection while a commit is in progress",
+            ));
         }
         self.closed.store(true, Ordering::SeqCst);
         let pager = self.pager.load();
@@ -2351,6 +2377,45 @@ impl Connection {
             *current = schema.as_ref().try_clone()?;
             Ok(())
         })?;
+        Ok(())
+    }
+
+    /// Like [`Self::publish_schema_after_external_restore`], for a caller that published its
+    /// last commit and released the write lock before it calls this.
+    ///
+    /// Another connection can commit DDL after that commit. Replacing the shared schema with this
+    /// connection's schema would then hide the other connection's change from every connection
+    /// that opens later, until something forces a reparse. So this reparses first when the
+    /// committed schema cookie differs from the version of this connection's schema. It replaces
+    /// the shared schema only if nothing published a schema since the cookie was read. A commit
+    /// that lands after the replace publishes its own, newer schema.
+    #[cfg(feature = "conn_raw_api")]
+    pub fn publish_schema_after_external_restore_if_current(self: &Arc<Self>) -> Result<()> {
+        const ATTEMPTS: usize = 8;
+        for _ in 0..ATTEMPTS {
+            if self.get_tx_state() != TransactionState::None {
+                return Err(LimboError::Busy);
+            }
+            if self.get_mv_tx().is_some() || self.next_attached_mv_tx().is_some() {
+                return Err(LimboError::Busy);
+            }
+
+            let shared_before = self.db.clone_schema();
+            let schema = self.schema.read().clone();
+            if self.read_committed_schema_cookie()? != schema.schema_version {
+                self.force_reparse_schema_without_publish()?;
+                continue;
+            }
+            let schema = Arc::new(schema.as_ref().try_clone()?);
+            if self.db.replace_schema_if_unchanged(&shared_before, schema) {
+                return Ok(());
+            }
+        }
+        // Other connections kept committing and publishing schemas. Their schemas are newer
+        // than this connection's, so leaving the shared schema alone is correct.
+        tracing::warn!(
+            "schema publish skipped: the shared schema kept changing during {ATTEMPTS} attempts"
+        );
         Ok(())
     }
 
@@ -2865,6 +2930,11 @@ impl Connection {
         let pragma = format!("PRAGMA {pragma_name} = {pragma_value}");
         let mut stmt = self.prepare(pragma)?;
         stmt.run_collect_rows()
+    }
+
+    /// The NaN rule of the database this connection belongs to.
+    pub(crate) fn nan_policy(&self) -> crate::types::NanPolicy {
+        self.db.nan_policy()
     }
 
     /// The SQL dialect of the database this connection belongs to.
@@ -4210,7 +4280,23 @@ impl Connection {
                     }
                     match sub {
                         SyncRowStep::Start => {
-                            let sequence_name = autoincrement_sequence_name(&rows[*idx].0);
+                            // The row has the table name as CREATE TABLE
+                            // wrote it, or the normalized name when an older
+                            // Turso version wrote the row. The sequence has
+                            // the normalized name. A row with another
+                            // spelling names no table, as in SQLite.
+                            let row_name = &rows[*idx].0;
+                            let normalized_name = crate::util::normalize_ident(row_name);
+                            let names_table = *row_name == normalized_name
+                                || self.with_schema(MAIN_DB_ID, |s| {
+                                    s.written_table_row_name(&normalized_name).as_ref()
+                                        == Some(row_name)
+                                });
+                            if !names_table {
+                                *idx += 1;
+                                continue;
+                            }
+                            let sequence_name = autoincrement_sequence_name(&normalized_name);
                             let backing_table_name = sequence_backing_table_name(&sequence_name);
                             let has_backing = self.with_schema(MAIN_DB_ID, |s| {
                                 s.get_btree_table(NamespaceId::ROOT, &backing_table_name)
@@ -4962,10 +5048,17 @@ impl Connection {
             self.auto_commit.store(true, Ordering::SeqCst);
         }
         self.rollback_attached_wal_txns();
+        // The temp pager was rolled back with the attached pagers above, so
+        // its schema cookie is back at the committed value. The in-memory temp
+        // schema must go back to the committed snapshot too; otherwise it keeps
+        // DDL from this transaction and every later temp read reports a schema
+        // change.
+        self.rollback_temp_schema();
         self.index_methods_on_transaction_rolled_back();
         self.set_tx_state(TransactionState::None);
         self.set_tx_read_only(false);
         self.clear_tx_poison();
+        self.set_defer_foreign_keys(false);
         // The entire transaction is being rolled back, so every materialized
         // view delta captured within it is void. Leaving them behind would
         // apply phantom changes to the views at the next successful commit.
@@ -4995,13 +5088,14 @@ impl Connection {
                 self.rollback_attached_mvcc_txs(clear_attached_schemas);
             }
             self.rollback_attached_wal_txns();
+            self.rollback_temp_schema();
             self.index_methods_on_transaction_rolled_back();
             self.set_tx_state(TransactionState::None);
             self.auto_commit.store(true, Ordering::SeqCst);
             self.set_tx_read_only(false);
+            self.set_defer_foreign_keys(false);
         }
 
-        self.rollback_temp_schema();
         self.clear_tx_poison();
         self.set_cdc_transaction_id(-1);
         self.clear_named_savepoints();
@@ -5129,6 +5223,10 @@ pub struct SymbolTable {
     pub vtabs: HashMap<String, Arc<VirtualTable>>,
     pub vtab_modules: HashMap<String, Arc<crate::ext::VTabImpl>>,
     pub index_methods: HashMap<String, Arc<dyn IndexMethod>>,
+    /// The overlay of each stored table of the root namespace of the main
+    /// database that has one, by the normalized name of the table. See
+    /// [`crate::OpenOptions::table_overlay`].
+    pub table_overlays: HashMap<String, Arc<VirtualTable>>,
 }
 
 impl std::fmt::Debug for SymbolTable {
@@ -5170,6 +5268,7 @@ impl SymbolTable {
             vtabs: HashMap::default(),
             vtab_modules: HashMap::default(),
             index_methods: HashMap::default(),
+            table_overlays: HashMap::default(),
         }
     }
     pub fn resolve_function(
@@ -5209,6 +5308,9 @@ impl SymbolTable {
         }
         for (name, module) in &other.index_methods {
             self.index_methods.insert(name.clone(), module.clone());
+        }
+        for (name, overlay) in &other.table_overlays {
+            self.table_overlays.insert(name.clone(), overlay.clone());
         }
     }
 }

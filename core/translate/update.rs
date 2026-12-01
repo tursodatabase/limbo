@@ -208,7 +208,7 @@ fn prepare_and_optimize_update_plan(
             resolver,
             connection,
             target.namespace,
-            target.table.get_name(),
+            &target.table.legacy_name(),
             ast::Privilege::Update,
             reads_target_columns,
         )?;
@@ -224,7 +224,7 @@ fn prepare_and_optimize_update_plan(
             resolver,
             connection,
             update_plan.target_table.namespace,
-            update_plan.target_table.table.get_name(),
+            &update_plan.target_table.table.legacy_name(),
         );
     }
     mark_shared_cte_materialization_requirements(
@@ -276,7 +276,7 @@ fn apply_update_policies(
     plan.row_checks = row_security::new_row_checks(
         resolver,
         target_table.namespace,
-        target_table.table.get_name(),
+        &target_table.table.legacy_name(),
         Command::Update,
         reads_target_columns,
     );
@@ -308,6 +308,9 @@ fn validate_update(
         && !conn.is_mvcc_bootstrap_connection()
         && !crate::schema::allow_user_dml(table_name)
     {
+        crate::bail_parse_error!("table {} may not be modified", table_name);
+    }
+    if !is_internal_schema_change && resolver.table_overlay(namespace, table_name).is_some() {
         crate::bail_parse_error!("table {} may not be modified", table_name);
     }
     // Check if this is a materialized view. Must look up the schema of the
@@ -382,7 +385,7 @@ fn prepare_update_plan(
     let or_conflict = body.or_conflict.take();
     let indexed = body.indexed.take();
 
-    let table_name = table.get_name();
+    let table_name = table.legacy_name();
 
     let target_table = JoinedTable {
         table: table.as_ref().clone(),
@@ -452,7 +455,7 @@ fn prepare_update_plan(
     let illegal_target_reference = from_tables.joined_tables().iter().any(|joined| {
         joined.namespace == namespace
             && normalize_ident(joined.identifier.as_str()) == target_identifier
-            && normalize_ident(joined.table.get_name()) == target_table_name
+            && joined.table.name().eq_ignore_ascii_case(&target_table_name)
     });
     if illegal_target_reference {
         bail_parse_error!(
@@ -497,7 +500,7 @@ fn prepare_update_plan(
         connection,
     )?;
 
-    let set_clauses = collect_update_set_clauses(&mut body.sets, &table, table_name, resolver)?;
+    let set_clauses = collect_update_set_clauses(&mut body.sets, &table, &table_name, resolver)?;
 
     let result_columns = if !body.returning.is_empty() {
         // Plan subqueries in RETURNING expressions before processing
@@ -550,7 +553,7 @@ fn prepare_update_plan(
 
     let indexes_to_update = collect_indexes_to_update(
         &table,
-        table_name,
+        &table_name,
         namespace,
         columns,
         &set_clauses,

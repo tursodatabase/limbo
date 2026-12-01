@@ -762,9 +762,9 @@ checksum = "baf1de4339761588bc0619e3cbc0120ee582ebb74b53b4efbf79117bd2da40fd"
 
 [[package]]
 name = "cfg_aliases"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "613afe47fcd5fac7ccf1db93babcb082c5994d996f20b8b159f2ad1658eb5724"
+checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
 name = "cfg_block"
@@ -5493,6 +5493,7 @@ dependencies = [
  "aws-lc-rs",
  "log",
  "once_cell",
+ "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
@@ -6118,6 +6119,7 @@ dependencies = [
  "anarchist-readable-name-generator-lib",
  "proptest",
  "serde",
+ "sql_gen",
  "strum",
 ]
 
@@ -6148,11 +6150,9 @@ dependencies = [
  "async-trait",
  "chumsky",
  "clap",
- "fake",
  "futures",
  "glob",
  "indicatif",
- "itertools 0.14.0",
  "logos",
  "miette",
  "num_cpus",
@@ -6161,7 +6161,6 @@ dependencies = [
  "pretty_assertions",
  "query-result-oracle",
  "rand 0.9.4",
- "rand_chacha 0.9.0",
  "regex",
  "rusqlite",
  "serde",
@@ -6171,11 +6170,41 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.16",
  "tokio",
+ "turso_ast",
+ "turso_parser",
+ "turso_pg_client",
+]
+
+[[package]]
+name = "sqltest-pg"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "sqltest",
+ "tempfile",
+ "tokio",
+ "turso_core",
+ "turso_pg",
+]
+
+[[package]]
+name = "sqltest-sqlite"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "fake",
+ "owo-colors 4.2.3",
+ "pretty_assertions",
+ "query-result-oracle",
+ "rand 0.9.4",
+ "rand_chacha 0.9.0",
+ "sqltest",
+ "tempfile",
+ "tokio",
  "turso",
  "turso_ast",
  "turso_parser",
- "turso_pg",
- "turso_pg_client",
 ]
 
 [[package]]
@@ -6337,6 +6366,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0bf256ce5efdfa370213c1dabab5935a12e49f2c58d15e9eac2870d3b4f27263"
 dependencies = [
  "futures-core",
+]
+
+[[package]]
+name = "synctest"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "regex",
+ "serde_json",
+ "shuttle",
+ "similar",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
+ "turso_core",
+ "turso_parser",
+ "turso_sdk_kit",
+ "turso_sync_sdk_kit",
 ]
 
 [[package]]
@@ -7220,7 +7268,6 @@ dependencies = [
  "arc-swap",
  "aristo",
  "asserting",
- "bigdecimal",
  "bitflags 2.9.4",
  "branches",
  "bumpalo",
@@ -7249,7 +7296,6 @@ dependencies = [
  "loom",
  "memory-stats",
  "miette",
- "num-bigint 0.4.6",
  "num-traits",
  "pack1",
  "parking_lot",
@@ -7356,7 +7402,6 @@ version = "0.9.0-pre.6"
 dependencies = [
  "bitflags 2.9.4",
  "chrono",
- "chumsky",
  "hex",
  "parking_lot",
  "rustc-hash 2.1.1",
@@ -7369,9 +7414,9 @@ dependencies = [
  "turso_core",
  "turso_ext",
  "turso_parser",
+ "turso_pg_catalog",
  "turso_pg_parser",
  "turso_sqlite",
- "uuid",
 ]
 
 [[package]]
@@ -7480,13 +7525,11 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
- "turso",
- "turso-dbhash",
  "turso_core",
  "turso_ext",
  "turso_macros",
  "turso_pg",
- "turso_sdk_kit",
+ "turso_pg_catalog",
  "twox-hash",
  "zerocopy",
 ]
@@ -7526,10 +7569,13 @@ dependencies = [
  "bytes",
  "futures",
  "reqwest",
+ "rustls",
+ "rustls-platform-verifier",
  "serde",
  "serde_json",
  "thiserror 2.0.16",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
@@ -7579,6 +7625,7 @@ dependencies = [
  "tracing-subscriber",
  "turso_core",
  "turso_ext",
+ "turso_parser",
  "turso_sqlite",
  "vcpkg",
 ]
@@ -7655,15 +7702,19 @@ name = "turso_sync_sdk_kit"
 version = "0.9.0-pre.6"
 dependencies = [
  "bindgen 0.69.5",
+ "bytes",
  "env_logger",
  "genawaiter",
  "parking_lot",
+ "prost 0.14.1",
+ "tempfile",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
  "turso_core",
  "turso_sdk_kit",
  "turso_sdk_kit_macros",
+ "turso_sqlite",
  "turso_sync_engine",
 ]
 

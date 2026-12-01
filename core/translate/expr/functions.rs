@@ -26,27 +26,38 @@ pub(super) fn translate_like_base(
     else {
         crate::bail_parse_error!("expected Like expression");
     };
+    if let Some(result_reg) = emit_custom_type_operator(program, referenced_tables, expr, resolver)?
+    {
+        if result_reg != target_register {
+            program.emit_insn(Insn::Copy {
+                src_reg: result_reg,
+                dst_reg: target_register,
+                extra_amount: 0,
+            });
+        }
+        return Ok(target_register);
+    }
     match op {
         ast::LikeOperator::Like | ast::LikeOperator::Glob => {
-            let arg_count = if escape.is_some() { 3 } else { 2 };
-            let start_reg = program.alloc_registers(arg_count);
-            let mut constant_mask = 0;
-            translate_expr(program, referenced_tables, lhs, start_reg + 1, resolver)?;
-            let _ = translate_expr(program, referenced_tables, rhs, start_reg, resolver)?;
-            if arg_count == 3 {
-                if let Some(escape) = escape {
-                    translate_expr(program, referenced_tables, escape, start_reg + 2, resolver)?;
-                }
-            }
-            if matches!(rhs.as_ref(), ast::Expr::Literal(_)) {
-                program.mark_last_insn_constant();
-                constant_mask = 1;
-            }
-            let func = match op {
-                ast::LikeOperator::Like => ScalarFunc::Like,
-                ast::LikeOperator::Glob => ScalarFunc::Glob,
+            let (func, name) = match op {
+                ast::LikeOperator::Like => (ScalarFunc::Like, "LIKE"),
+                ast::LikeOperator::Glob => (ScalarFunc::Glob, "GLOB"),
                 _ => unreachable!(),
             };
+            let arg_count = if escape.is_some() { 3 } else { 2 };
+            // As in SQLite, `x GLOB y ESCAPE z` is the call glob(y, x, z), so it has
+            // the same argument count check as the function.
+            if !func.arities().contains(&(arg_count as i32)) {
+                crate::bail_parse_error!("wrong number of arguments to function {name}()");
+            }
+            let start_reg = program.alloc_registers(arg_count);
+            translate_expr(program, referenced_tables, lhs, start_reg + 1, resolver)?;
+            // translate_expr moves a literal pattern to the init block itself.
+            let _ = translate_expr(program, referenced_tables, rhs, start_reg, resolver)?;
+            if let Some(escape) = escape {
+                translate_expr(program, referenced_tables, escape, start_reg + 2, resolver)?;
+            }
+            let constant_mask = i32::from(matches!(rhs.as_ref(), ast::Expr::Literal(_)));
             program.emit_insn(Insn::Function {
                 constant_mask,
                 start_reg,
@@ -323,10 +334,7 @@ pub(super) fn translate_sequence_function(
             cursor: cursor_id,
             key_reg: start_reg + 1,
             record_reg,
-            flag: InsertFlags::new()
-                .require_seek()
-                .skip_last_rowid()
-                .skip_all_change_counts(),
+            flag: InsertFlags::new().require_seek().skip_all_change_counts(),
             table_name: normalized_name.clone(),
         });
         program.emit_insn(Insn::SetSequenceCurrval {

@@ -9,8 +9,9 @@ use super::StorageClass;
 use crate::ast;
 use crate::schema::{OperatorSignature, RangeOffsets};
 use crate::type_ordering::TypeOrdering;
-use crate::{Result, Value};
+use crate::{Connection, Result, Value};
 use std::fmt::Debug;
+use std::sync::Arc;
 
 /// A Rust function that converts `value`, which is never NULL. `params` are
 /// the values written after the type name, such as 10 and 2 in
@@ -18,8 +19,16 @@ use std::fmt::Debug;
 /// them. An ENCODE and a DECODE get none.
 pub type ConversionFn = fn(value: &Value, params: &[Value]) -> Result<Value>;
 
-/// A Rust function that reads `text` as a value of a type.
-pub type TextInput = fn(text: &str) -> Result<Value>;
+/// A Rust function that reads `text` as a value of a type. `connection` is
+/// the connection that reads the text, for a type whose text names an object
+/// of the database, such as a relation. It is `None` where the caller has no
+/// connection, and then only a type that does not look at the database reads
+/// the text.
+pub type TextInput = fn(connection: Option<&Arc<Connection>>, text: &str) -> Result<Value>;
+
+/// A Rust function that writes `value`, a value of a type as it is read, as
+/// the text of that type.
+pub type TextOutput = fn(value: &Value) -> Result<String>;
 
 /// How a type converts a value when it stores the value or reads it back.
 #[derive(Debug, Clone)]
@@ -107,6 +116,15 @@ pub trait Type: Debug + Send + Sync {
         None
     }
 
+    /// OUTPUT: writes a value of the type as text, as the output function of a
+    /// PostgreSQL type does (`typoutput` in pg_type). A dialect calls it where
+    /// its rules write a value as the type, such as an element of an array.
+    ///
+    /// FIXME(pg-catalog): Only a type written in Rust has an OUTPUT. PostgreSQL's CREATE TYPE names the output function of a new type (`CREATE TYPE name (INPUT = function, OUTPUT = function, ...)`). When the PostgreSQL frontend supports that statement, the function it names is the OUTPUT of the type it creates, as for INPUT. Do not add another way to write the text of a type.
+    fn output(&self) -> Option<TextOutput> {
+        None
+    }
+
     /// ENCODE: turns a value that is written into the stored form.
     fn encode(&self) -> Option<Conversion> {
         None
@@ -178,6 +196,11 @@ pub trait Type: Debug + Send + Sync {
     /// no ENCODE or DECODE, so the rowid is the value.
     fn can_be_rowid_alias(&self) -> bool {
         false
+    }
+
+    /// The type of the elements, when values of the type are arrays.
+    fn array_element(&self) -> Option<&str> {
+        None
     }
 
     /// How values of the type compare, when the stored forms do not compare

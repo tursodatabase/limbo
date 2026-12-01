@@ -25,13 +25,17 @@ use super::{
     window::WindowMetadata,
 };
 use crate::alloc::{TryClone, TursoIteratorExt};
-use crate::ast::{self, Expr, Literal, ResolveType, SubqueryType, TableInternalId, TriggerTime};
+use crate::ast::{
+    self, Expr, Literal, RefAct, ResolveType, SubqueryType, TableInternalId, TriggerTime,
+};
 use crate::instrument;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{
-    BTreeTable, CheckConstraint, Column, ColumnLayout, Index, IndexColumn, Schema, Table,
+    BTreeTable, CheckConstraint, Column, ColumnLayout, ForeignKey, Index, IndexColumn, Schema,
+    Table,
 };
 use crate::security::roles::RoleId;
+use crate::statement::StatementOrigin;
 use crate::translate::expr::expr_type::{column_type, BuiltinType, ExprType};
 use crate::translate::fkeys::FkActionCompileStack;
 use crate::translate::plan::{Aggregate, ColumnMask};
@@ -40,7 +44,7 @@ use crate::vdbe::{
     builder::{
         CursorKey, CursorType, DmlColumnContext, DmlRowForm, ProgramBuilder, SelfTableContext,
     },
-    insn::{to_u32, ConstraintInfo, InsertFlags, Insn},
+    insn::{to_u32, CmpInsFlags, ConstraintInfo, InsertFlags, Insn},
     BranchOffset, CursorID,
 };
 use crate::{
@@ -172,6 +176,8 @@ pub struct Resolver<'a> {
     /// literals (SQLite's DQS misfeature) in DML statements.
     pub dqs_dml: DoubleQuotedDml,
     pub(crate) automatic_index: bool,
+    /// Whether `PRAGMA defer_foreign_keys` is on for the connection.
+    pub defer_foreign_keys: bool,
     #[cfg(feature = "simulator")]
     subquery_unnesting_mode: crate::SubqueryUnnestingMode,
     /// Foreign-key action programs currently being compiled by this resolver.
@@ -194,6 +200,9 @@ pub struct Resolver<'a> {
     /// engine makes it for the statements it runs on its own behalf and
     /// inside [`Resolver::as_superuser`].
     pub(crate) row_security_role: RoleId,
+    /// Who prepared the statement being compiled: the connection's user or
+    /// the engine. Every caller of [`Resolver::new`] says which.
+    pub(crate) origin: StatementOrigin,
 }
 
 /// The column a register stands for in [Resolver::register_columns].
@@ -392,6 +401,7 @@ impl Resolver<'static> {
             Arc::new(crate::dialect::cannot_parse::DialectThatCannotParse),
             None,
             RoleId::SUPERUSER,
+            StatementOrigin::InternalHelper,
         )
     }
 }
@@ -421,6 +431,7 @@ impl<'a> Resolver<'a> {
         dialect: Arc<dyn crate::dialect::Dialect>,
         search_path: Option<&[String]>,
         row_security_role: RoleId,
+        origin: StatementOrigin,
     ) -> Self {
         Self {
             catalog: CatalogContext::new(
@@ -443,12 +454,14 @@ impl<'a> Resolver<'a> {
             enclosing_query_aggregates: RefCell::new(Vec::new()),
             dqs_dml,
             automatic_index: true,
+            defer_foreign_keys: false,
             #[cfg(feature = "simulator")]
             subquery_unnesting_mode: crate::SubqueryUnnestingMode::Auto,
             fk_action_compile_stack: FkActionCompileStack::default(),
             query_nesting_depth: Rc::default(),
             role_is_not_superuser: false,
             row_security_role,
+            origin,
         }
     }
 
@@ -464,6 +477,26 @@ impl<'a> Resolver<'a> {
     #[cfg(feature = "simulator")]
     pub(crate) fn subquery_unnesting_mode(&self) -> crate::SubqueryUnnestingMode {
         self.subquery_unnesting_mode
+    }
+
+    /// Whether violations of `fk` are counted until the transaction commits
+    /// instead of failing the statement.
+    pub fn fk_is_deferred(&self, fk: &ForeignKey) -> bool {
+        fk.deferred || self.defer_foreign_keys
+    }
+
+    /// Whether `action` makes a foreign key violation fail at once. Like
+    /// SQLite, `PRAGMA defer_foreign_keys` defers RESTRICT actions too.
+    pub fn fk_action_is_restrict(&self, action: RefAct) -> bool {
+        action == RefAct::Restrict && !self.defer_foreign_keys
+    }
+
+    /// Whether removing or changing a parent key counts the child rows that
+    /// still reference the old key. Like SQLite, a deferred key counts them
+    /// even when a CASCADE, SET NULL or SET DEFAULT action then changes those
+    /// rows, because each such change subtracts one from the deferred count.
+    pub fn fk_counts_children_of_old_parent_key(&self, fk: &ForeignKey, action: RefAct) -> bool {
+        matches!(action, RefAct::NoAction | RefAct::Restrict) || self.fk_is_deferred(fk)
     }
 
     pub fn has_temp_database(&self) -> bool {
@@ -482,12 +515,14 @@ impl<'a> Resolver<'a> {
             enclosing_query_aggregates: RefCell::new(Vec::new()),
             dqs_dml: self.dqs_dml,
             automatic_index: self.automatic_index,
+            defer_foreign_keys: self.defer_foreign_keys,
             #[cfg(feature = "simulator")]
             subquery_unnesting_mode: self.subquery_unnesting_mode,
             fk_action_compile_stack: self.fk_action_compile_stack.clone(),
             query_nesting_depth: self.query_nesting_depth.clone(),
             role_is_not_superuser: self.role_is_not_superuser,
             row_security_role: self.row_security_role,
+            origin: self.origin,
         }
     }
 
@@ -503,12 +538,14 @@ impl<'a> Resolver<'a> {
             enclosing_query_aggregates: RefCell::new(Vec::new()),
             dqs_dml: self.dqs_dml,
             automatic_index: self.automatic_index,
+            defer_foreign_keys: self.defer_foreign_keys,
             #[cfg(feature = "simulator")]
             subquery_unnesting_mode: self.subquery_unnesting_mode,
             fk_action_compile_stack: self.fk_action_compile_stack.clone(),
             query_nesting_depth: self.query_nesting_depth.clone(),
             role_is_not_superuser: self.role_is_not_superuser,
             row_security_role: self.row_security_role,
+            origin: self.origin,
         }
     }
 
@@ -771,6 +808,33 @@ impl<'a> Resolver<'a> {
         qualified_name: &ast::QualifiedName,
     ) -> Result<NamespaceRef> {
         self.catalog.resolve_queried_table(qualified_name)
+    }
+
+    /// The overlay that a statement reads where it names `table_name` of
+    /// `namespace` (see [`crate::OpenOptions::table_overlay`]). None when
+    /// the statement is a statement of the engine, which reads and writes
+    /// the stored table, or when the name is not that of a stored table with
+    /// an overlay.
+    pub(crate) fn table_overlay(
+        &self,
+        namespace: NamespaceRef,
+        table_name: &str,
+    ) -> Option<Arc<crate::vtab::VirtualTable>> {
+        if self.origin.is_engine()
+            || namespace.database_id != crate::MAIN_DB_ID
+            || !namespace.id.is_root()
+        {
+            return None;
+        }
+        let overlay = self
+            .catalog
+            .symbol_table
+            .table_overlays
+            .get(&normalize_ident(table_name))?;
+        self.with_schema(namespace.database_id, |schema| {
+            schema.get_btree_table(namespace.id, table_name)
+        })?;
+        Some(overlay.clone())
     }
 
     pub(crate) fn resolve_existing_table_named(&self, table_name: &str) -> Result<NamespaceRef> {
@@ -1588,9 +1652,7 @@ fn emit_cdc_insns_v1(
         cursor: cdc_cursor_id,
         key_reg: rowid_reg,
         record_reg,
-        flag: InsertFlags::new()
-            .skip_last_rowid()
-            .skip_statement_change_count(),
+        flag: InsertFlags::new().skip_statement_change_count(),
         table_name: "".to_string(),
     });
     Ok(())
@@ -1716,9 +1778,7 @@ fn emit_cdc_insns_v2(
         cursor: cdc_cursor_id,
         key_reg: candidate_reg,
         record_reg,
-        flag: InsertFlags::new()
-            .skip_last_rowid()
-            .skip_statement_change_count(),
+        flag: InsertFlags::new().skip_statement_change_count(),
         table_name: "".to_string(),
     });
     Ok(())
@@ -1799,9 +1859,7 @@ pub fn emit_cdc_commit_insns(
         cursor: cdc_cursor_id,
         key_reg: rowid_reg,
         record_reg,
-        flag: InsertFlags::new()
-            .skip_last_rowid()
-            .skip_statement_change_count(),
+        flag: InsertFlags::new().skip_statement_change_count(),
         table_name: "".to_string(),
     });
     Ok(())
@@ -1952,6 +2010,36 @@ pub fn emit_cdc_explicit_commit_insns(
     program.preassign_label_to_next_insn(skip_label);
     Ok(())
 }
+
+/// Emits a jump to `target_pc` when the text in `name_reg` is `spelling`.
+/// Emits nothing when `spelling` is the same as `other_spelling`, which the
+/// caller compares.
+///
+/// A row of `sqlite_sequence` or `sqlite_stat1` names a table or an index
+/// in one of two spellings: the name as the CREATE statement wrote it, which
+/// SQLite and Turso write, or the normalized name, which older Turso
+/// versions wrote. A row with a third spelling names no object, as in SQLite.
+pub(crate) fn emit_jump_if_other_spelling(
+    program: &mut ProgramBuilder,
+    name_reg: usize,
+    spelling: &str,
+    other_spelling: &str,
+    target_pc: BranchOffset,
+) {
+    if spelling == other_spelling {
+        return;
+    }
+    let spelling_reg = program.emit_string8_new_reg(spelling.to_string());
+    program.mark_last_insn_constant();
+    program.emit_insn(Insn::Eq {
+        lhs: name_reg,
+        rhs: spelling_reg,
+        target_pc,
+        flags: CmpInsFlags::default(),
+        collation: CollationSeq::for_internal_values(),
+    });
+}
+
 /// Initialize the limit/offset counters and registers.
 /// In case of compound SELECTs, the limit counter is initialized only once,
 /// hence [LimitCtx::initialize_counter] being false in those cases.
@@ -2506,7 +2594,7 @@ pub(crate) fn emit_check_constraints<'a>(
                 halt_on_error,
                 skip_row_label,
                 referenced_tables,
-                table.name.as_str(),
+                &table.name.to_ascii_lowercase(),
                 stored_column_mappings,
             )
         },
@@ -2530,7 +2618,7 @@ pub(crate) fn with_columns_in_registers<'a>(
     is_read: impl Fn(&str) -> bool,
     emit: impl FnOnce(&mut ProgramBuilder, &mut Resolver, &[(&'a str, usize)]) -> Result<()>,
 ) -> Result<()> {
-    let table_name = table.name.as_str();
+    let table_name = table.name.to_ascii_lowercase();
     let mut stored_column_mappings = Vec::new();
     // An expression sees the values a SELECT reads, so it reads a custom-type
     // column after DECODE, as `ceil(n)` on a numeric must compute from 4.50,
