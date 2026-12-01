@@ -122,6 +122,14 @@ impl Stmt {
 }
 
 impl SelectStmt {
+    /// The SELECT of a derived table in the FROM clause, if there is one.
+    fn derived_from(&self) -> Option<&SelectStmt> {
+        match self.from.as_ref().map(|f| &f.source) {
+            Some(FromSource::Derived(select)) => Some(select),
+            _ => None,
+        }
+    }
+
     /// Returns true if this SELECT or any nested subquery has a potentially
     /// non-deterministic LIMIT result set.
     ///
@@ -143,6 +151,11 @@ impl SelectStmt {
                 if let Some(reason) = cte.query.unordered_limit_reason() {
                     return Some(reason);
                 }
+            }
+        }
+        if let Some(derived) = self.derived_from() {
+            if let Some(reason) = derived.unordered_limit_reason() {
+                return Some(reason);
             }
         }
         if self.limit.is_some() {
@@ -245,6 +258,11 @@ impl SelectStmt {
                 }
             }
         }
+        if let Some(derived) = self.derived_from() {
+            if let Some(r) = derived.non_unique_order_by_reason(schema) {
+                return Some(r);
+            }
+        }
         for col in &self.columns {
             if let Some(r) = col.expr.non_unique_order_by_reason(schema) {
                 return Some(r);
@@ -295,14 +313,18 @@ impl SelectStmt {
         if !self.joins.is_empty() {
             return false;
         }
-        let Some(table) = schema.get_table(&from.table) else {
+        // A derived table has no schema table.
+        let FromSource::Table(from_name) = &from.source else {
+            return false;
+        };
+        let Some(table) = schema.get_table(from_name) else {
             return false;
         };
         self.order_by.iter().any(|item| {
             if let Expr::ColumnRef(col_ref) = &item.expr {
                 // If table-qualified, verify it matches the FROM table
                 if let Some(ref tbl) = col_ref.table {
-                    if *tbl != from.table && from.alias.as_deref() != Some(tbl) {
+                    if tbl != from_name && from.alias.as_deref() != Some(tbl) {
                         return false;
                     }
                 }
@@ -670,8 +692,26 @@ impl fmt::Display for WithClause {
 /// The FROM clause of a SELECT statement.
 #[derive(Debug, Clone)]
 pub struct FromClause {
-    pub table: String,
+    pub source: FromSource,
     pub alias: Option<String>,
+}
+
+/// What a FROM clause reads from.
+#[derive(Debug, Clone)]
+pub enum FromSource {
+    /// A table, view or CTE name.
+    Table(String),
+    /// A derived table. The AST is kept so that AST walkers can see inside it.
+    Derived(Box<SelectStmt>),
+}
+
+impl fmt::Display for FromSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FromSource::Table(name) => write!(f, "{name}"),
+            FromSource::Derived(select) => write!(f, "({select})"),
+        }
+    }
 }
 
 /// A JOIN clause.
@@ -772,7 +812,7 @@ impl fmt::Display for CompoundSelectArm {
             write!(f, "{col}")?;
         }
         if let Some(from) = &self.from {
-            write!(f, " FROM {}", from.table)?;
+            write!(f, " FROM {}", from.source)?;
             if let Some(alias) = &from.alias {
                 write!(f, " AS {alias}")?;
             }
@@ -831,7 +871,7 @@ impl fmt::Display for SelectStmt {
         }
 
         if let Some(from) = &self.from {
-            write!(f, " FROM {}{}", group_starts(&self.joins), from.table)?;
+            write!(f, " FROM {}{}", group_starts(&self.joins), from.source)?;
             if let Some(alias) = &from.alias {
                 write!(f, " AS {alias}")?;
             }
@@ -1072,8 +1112,8 @@ impl fmt::Display for UpdateStmt {
         // FROM/JOIN table, per the qualified-table-name grammar. It only
         // applies to real tables: a subquery source (`(SELECT ...)`) cannot
         // take it, so skip those.
-        let not_indexed = |table: &str| -> &'static str {
-            if self.not_indexed && !table.trim_start().starts_with('(') {
+        let not_indexed = |is_subquery: bool| -> &'static str {
+            if self.not_indexed && !is_subquery {
                 " NOT INDEXED"
             } else {
                 ""
@@ -1084,7 +1124,11 @@ impl fmt::Display for UpdateStmt {
         if let Some(alias) = &self.alias {
             write!(f, " AS {alias}")?;
         }
-        write!(f, "{}", not_indexed(&self.table))?;
+        write!(
+            f,
+            "{}",
+            not_indexed(self.table.trim_start().starts_with('('))
+        )?;
         write!(f, " SET ")?;
 
         for (i, (col, val)) in self.sets.iter().enumerate() {
@@ -1095,11 +1139,15 @@ impl fmt::Display for UpdateStmt {
         }
 
         if let Some(from) = &self.from {
-            write!(f, " FROM {}{}", group_starts(&self.joins), from.table)?;
+            write!(f, " FROM {}{}", group_starts(&self.joins), from.source)?;
             if let Some(alias) = &from.alias {
                 write!(f, " AS {alias}")?;
             }
-            write!(f, "{}", not_indexed(&from.table))?;
+            write!(
+                f,
+                "{}",
+                not_indexed(matches!(from.source, FromSource::Derived(_)))
+            )?;
         }
 
         for join in &self.joins {
@@ -1114,7 +1162,11 @@ impl fmt::Display for UpdateStmt {
             if let Some(alias) = &join.alias {
                 write!(f, " AS {alias}")?;
             }
-            write!(f, "{}", not_indexed(&join.table))?;
+            write!(
+                f,
+                "{}",
+                not_indexed(join.table.trim_start().starts_with('('))
+            )?;
             if let Some(constraint) = &join.constraint {
                 write!(f, " {constraint}")?;
             }
@@ -2619,7 +2671,7 @@ mod tests {
                 alias: None,
             }],
             from: Some(FromClause {
-                table: "users".to_string(),
+                source: FromSource::Table("users".to_string()),
                 alias: None,
             }),
             joins: vec![],
@@ -2635,6 +2687,58 @@ mod tests {
     }
 
     #[test]
+    fn derived_table_unordered_limit_is_reported() {
+        let column = |name: &str| SelectColumn {
+            expr: Expr::ColumnRef(ColumnRef {
+                table: None,
+                column: name.to_string(),
+            }),
+            alias: None,
+        };
+        let inner = SelectStmt {
+            with_clause: None,
+            distinct: false,
+            columns: vec![column("name")],
+            from: Some(FromClause {
+                source: FromSource::Table("users".to_string()),
+                alias: None,
+            }),
+            joins: vec![],
+            where_clause: None,
+            group_by: None,
+            compounds: vec![],
+            order_by: vec![],
+            limit: Some(1),
+            offset: Some(1),
+        };
+        let outer = SelectStmt {
+            with_clause: None,
+            distinct: false,
+            columns: vec![column("name")],
+            from: Some(FromClause {
+                source: FromSource::Derived(Box::new(inner)),
+                alias: Some("derived".to_string()),
+            }),
+            joins: vec![],
+            where_clause: None,
+            group_by: None,
+            compounds: vec![],
+            order_by: vec![],
+            limit: None,
+            offset: None,
+        };
+
+        assert_eq!(
+            outer.to_string(),
+            "SELECT name FROM (SELECT name FROM users LIMIT 1 OFFSET 1) AS derived"
+        );
+        assert_eq!(
+            outer.unordered_limit_reason(),
+            Some("limit_without_order_by")
+        );
+    }
+
+    #[test]
     fn test_select_distinct_display() {
         let select = SelectStmt {
             with_clause: None,
@@ -2647,7 +2751,7 @@ mod tests {
                 alias: None,
             }],
             from: Some(FromClause {
-                table: "users".to_string(),
+                source: FromSource::Table("users".to_string()),
                 alias: None,
             }),
             joins: vec![],
@@ -2669,7 +2773,7 @@ mod tests {
             distinct: false,
             columns: vec![],
             from: Some(FromClause {
-                table: "users".to_string(),
+                source: FromSource::Table("users".to_string()),
                 alias: Some("u".to_string()),
             }),
             joins: vec![JoinClause {
@@ -2704,7 +2808,7 @@ mod tests {
             distinct: false,
             columns: vec![],
             from: Some(FromClause {
-                table: "a".to_string(),
+                source: FromSource::Table("a".to_string()),
                 alias: None,
             }),
             joins: vec![
@@ -2771,7 +2875,7 @@ mod tests {
                 Expr::literal(&mut ctx, Literal::Integer(1)),
             )],
             from: Some(FromClause {
-                table: "s".to_string(),
+                source: FromSource::Table("s".to_string()),
                 alias: None,
             }),
             joins: vec![JoinClause {
@@ -2807,7 +2911,28 @@ mod tests {
                 Expr::literal(&mut ctx, Literal::Integer(1)),
             )],
             from: Some(FromClause {
-                table: "(SELECT k FROM s)".to_string(),
+                source: FromSource::Derived(Box::new(SelectStmt {
+                    with_clause: None,
+                    distinct: false,
+                    columns: vec![SelectColumn {
+                        expr: Expr::ColumnRef(ColumnRef {
+                            table: None,
+                            column: "k".to_string(),
+                        }),
+                        alias: None,
+                    }],
+                    from: Some(FromClause {
+                        source: FromSource::Table("s".to_string()),
+                        alias: None,
+                    }),
+                    joins: vec![],
+                    where_clause: None,
+                    group_by: None,
+                    compounds: vec![],
+                    order_by: vec![],
+                    limit: None,
+                    offset: None,
+                })),
                 alias: Some("x".to_string()),
             }),
             joins: vec![],
@@ -2858,7 +2983,7 @@ mod tests {
                 alias: None,
             }],
             from: Some(FromClause {
-                table: "t".to_string(),
+                source: FromSource::Table("t".to_string()),
                 alias: None,
             }),
             joins: vec![],
@@ -2890,7 +3015,7 @@ mod tests {
                 alias: None,
             }],
             from: Some(FromClause {
-                table: "t".to_string(),
+                source: FromSource::Table("t".to_string()),
                 alias: None,
             }),
             joins: vec![],
@@ -2925,7 +3050,7 @@ mod tests {
                 alias: None,
             }],
             from: Some(FromClause {
-                table: "t".to_string(),
+                source: FromSource::Table("t".to_string()),
                 alias: None,
             }),
             joins: vec![],
@@ -2984,7 +3109,7 @@ mod tests {
                 alias: None,
             }],
             from: Some(FromClause {
-                table: "t".to_string(),
+                source: FromSource::Table("t".to_string()),
                 alias: None,
             }),
             joins: vec![],
@@ -3117,7 +3242,7 @@ mod tests {
             distinct: false,
             columns: vec![],
             from: Some(FromClause {
-                table: "cte_0".to_string(),
+                source: FromSource::Table("cte_0".to_string()),
                 alias: None,
             }),
             joins: vec![],
@@ -3201,7 +3326,7 @@ mod tests {
                             alias: None,
                         }],
                         from: Some(FromClause {
-                            table: "t".to_string(),
+                            source: FromSource::Table("t".to_string()),
                             alias: None,
                         }),
                         joins: vec![],
@@ -3217,7 +3342,7 @@ mod tests {
             distinct: false,
             columns: vec![],
             from: Some(FromClause {
-                table: "cte_0".to_string(),
+                source: FromSource::Table("cte_0".to_string()),
                 alias: None,
             }),
             joins: vec![],
@@ -3260,7 +3385,7 @@ mod tests {
             distinct: false,
             columns: vec![],
             from: Some(FromClause {
-                table: "t".to_string(),
+                source: FromSource::Table("t".to_string()),
                 alias: None,
             }),
             joins: vec![],
@@ -3308,7 +3433,7 @@ mod tests {
             distinct: false,
             columns: vec![],
             from: Some(FromClause {
-                table: "t".to_string(),
+                source: FromSource::Table("t".to_string()),
                 alias: None,
             }),
             joins: vec![],
@@ -3363,7 +3488,7 @@ mod tests {
                 })
                 .collect(),
             from: Some(FromClause {
-                table: "t".to_string(),
+                source: FromSource::Table("t".to_string()),
                 alias: None,
             }),
             joins: vec![],
@@ -3445,7 +3570,7 @@ mod tests {
                 alias: None,
             }],
             from: Some(FromClause {
-                table: "t".to_string(),
+                source: FromSource::Table("t".to_string()),
                 alias: None,
             }),
             joins: vec![],
@@ -3470,7 +3595,7 @@ mod tests {
             distinct: false,
             columns: vec![],
             from: Some(FromClause {
-                table: "t".to_string(),
+                source: FromSource::Table("t".to_string()),
                 alias: None,
             }),
             joins: vec![],

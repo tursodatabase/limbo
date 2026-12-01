@@ -3,9 +3,9 @@
 use crate::SqlGen;
 use crate::ast::{
     BinOp, CompoundOperator, CompoundSelectArm, CteDefinition, CteMaterialization, Expr,
-    FromClause, GroupByClause, JoinClause, JoinConstraint, JoinType, Literal, NullsOrder,
-    OrderByItem, OrderDirection, SelectColumn, SelectStmt, WindowFrame, WindowFrameBoundary,
-    WindowFrameExclude, WindowFrameMode, WithClause,
+    FromClause, FromSource, GroupByClause, JoinClause, JoinConstraint, JoinType, Literal,
+    NullsOrder, OrderByItem, OrderDirection, SelectColumn, SelectStmt, WindowFrame,
+    WindowFrameBoundary, WindowFrameExclude, WindowFrameMode, WithClause,
 };
 use crate::capabilities::Capabilities;
 use crate::context::{Context, ScopedTable};
@@ -283,7 +283,7 @@ fn generate_select_impl<C: Capabilities>(
 
     if let Some(derived_select) = derived_select {
         select.from = Some(FromClause {
-            table: format!("({derived_select})"),
+            source: FromSource::Derived(Box::new(derived_select)),
             alias: Some(DERIVED_TABLE_ALIAS.to_string()),
         });
     }
@@ -438,7 +438,7 @@ fn generate_select_impl_inner<C: Capabilities>(
         };
         ctx.scope(Origin::From, |_ctx| {
             Some(FromClause {
-                table: primary_qualified,
+                source: FromSource::Table(primary_qualified),
                 alias: from_alias,
             })
         })
@@ -1810,7 +1810,7 @@ fn generate_compound_arms<C: Capabilities>(
                 distinct: false,
                 columns,
                 from: Some(FromClause {
-                    table: table_name,
+                    source: FromSource::Table(table_name),
                     alias: None,
                 }),
                 where_clause,
@@ -1980,16 +1980,20 @@ fn derive_effective_columns<C: Capabilities>(
     let cols = if select.columns.is_empty() {
         // SELECT * — expand from the FROM table
         if let Some(from) = &select.from {
-            let table_name = &from.table;
+            // A derived table is not in the schema or CTE lists, so it gets the fallback.
+            let table_name = match &from.source {
+                FromSource::Table(name) => name.as_str(),
+                FromSource::Derived(_) => "",
+            };
             // Check schema tables
             if let Some(t) = generator
                 .schema()
                 .tables
                 .iter()
-                .find(|t| &t.name == table_name)
+                .find(|t| t.name == table_name)
             {
                 t.columns.clone()
-            } else if let Some(t) = cte_tables.iter().find(|t| &t.name == table_name) {
+            } else if let Some(t) = cte_tables.iter().find(|t| t.name == table_name) {
                 // Check CTE tables
                 t.columns.clone()
             } else {
@@ -2705,7 +2709,7 @@ mod tests {
                 .unwrap();
 
         for arm in arms {
-            assert_eq!(arm.from.unwrap().table, "mixed");
+            assert_eq!(arm.from.unwrap().source.to_string(), "mixed");
             assert_eq!(arm.columns[0].expr.to_string(), "integer_value");
             assert_eq!(arm.columns[1].expr.to_string(), "real_value");
         }
@@ -3843,7 +3847,7 @@ mod tests {
             if let Ok(select) = generate_select_impl(&generator, &mut ctx, SelectMode::Full) {
                 if select.with_clause.is_some() {
                     if let Some(from) = &select.from {
-                        if from.table.starts_with("cte_") {
+                        if from.source.to_string().starts_with("cte_") {
                             found_cte_from = true;
                             break;
                         }
