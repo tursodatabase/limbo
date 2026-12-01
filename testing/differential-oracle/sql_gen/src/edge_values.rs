@@ -4,13 +4,16 @@
 
 /// 0, ±1 and the values just outside the i32 range.
 ///
-/// The i64 limits are left out. i64::MAX, stored as a rowid, makes the next
-/// automatic rowid random in both engines, so the databases would differ
-/// without a bug. i64::MIN and i64::MIN + 1 make ABS, negation and SUM
-/// overflow, and Turso evaluates some uncorrelated subqueries that SQLite never
+/// The i64 limits are left out.
+/// Unspecified by SQL: the rowid that an INSERT picks after i64::MAX is used
+/// as a rowid. Both engines pick a random one, so the databases would differ.
+/// Turso bug: i64::MIN and i64::MIN + 1 make ABS, negation and SUM overflow,
+/// and Turso evaluates some uncorrelated subqueries that SQLite never
 /// evaluates: in a select-list column of a query that returns no rows, in a
 /// CASE branch that is not taken, and in the FILTER clause of an aggregate over
-/// no rows. Turso then fails with "integer overflow" where SQLite succeeds.
+/// no rows. Turso then fails with "integer overflow" where SQLite succeeds:
+/// `SELECT CASE WHEN 1 THEN 0 ELSE (SELECT abs(-9223372036854775808)) END`
+/// returns 0 in SQLite and fails in Turso.
 pub const INTEGERS: &[i64] = &[0, 1, -1, i32::MAX as i64 + 1, i32::MIN as i64 - 1];
 
 /// Zero of both signs, the extremes of the f64 range, the smallest normal and

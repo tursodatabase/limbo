@@ -111,8 +111,8 @@ impl Stmt {
     }
 
     /// Returns a reason code when this statement contains a `LIMIT` query whose
-    /// `ORDER BY` does not include a unique column (primary key or non-nullable unique),
-    /// meaning ties may be broken differently across engines.
+    /// `ORDER BY` does not include a unique column (primary key or non-nullable unique).
+    /// Unspecified by SQL: the order of rows that tie on every ORDER BY term.
     pub fn non_unique_order_by_reason(&self, schema: &Schema) -> Option<&'static str> {
         match self {
             Stmt::Select(s) => s.non_unique_order_by_reason(schema),
@@ -123,7 +123,8 @@ impl Stmt {
 
 impl SelectStmt {
     /// Returns true if this SELECT or any nested subquery has a potentially
-    /// non-deterministic LIMIT result set.
+    /// non-deterministic LIMIT result set. Unspecified by SQL: which rows LIMIT
+    /// keeps when ORDER BY does not order them.
     ///
     /// This includes:
     /// - `LIMIT` without `ORDER BY`
@@ -220,8 +221,8 @@ impl SelectStmt {
     }
 
     /// Returns a reason code when this SELECT (or any nested subquery) has `LIMIT`
-    /// with `ORDER BY` that doesn't include a unique column, meaning tie-breaking
-    /// is engine-dependent.
+    /// with `ORDER BY` that doesn't include a unique column. Unspecified by SQL:
+    /// the order of rows that tie on every ORDER BY term.
     pub fn non_unique_order_by_reason(&self, schema: &Schema) -> Option<&'static str> {
         // Compound SELECTs with LIMIT always flag as non-unique: ORDER BY uses
         // positional indices so unique-column checking doesn't apply.
@@ -1019,6 +1020,7 @@ impl fmt::Display for ConstraintConflict {
 
 /// The SELECT of an `INSERT ... SELECT`. It reads one table and orders its
 /// rows completely, so that both engines insert them in the same order.
+/// Unspecified by SQL: the order of the rows of a SELECT without ORDER BY.
 #[derive(Debug, Clone)]
 pub struct InsertSelect {
     pub columns: Vec<Expr>,
@@ -1175,8 +1177,9 @@ pub struct UpdateStmt {
     pub conflict: Option<ConflictClause>,
     pub returning: Option<Vec<Expr>>,
     /// Emit `NOT INDEXED` on the target and every FROM/JOIN table, forcing a
-    /// rowid-order table scan. An `UPDATE ... FROM` where a target row matches
-    /// several source rows uses one of them, and which one depends on the scan
+    /// rowid-order table scan. Unspecified by SQL: which source row an
+    /// `UPDATE ... FROM` uses when a target row matches several source rows.
+    /// The engine uses one of them, and which one depends on the scan
     /// order the planner picks — Turso favors a covering index, SQLite a table
     /// scan, so the results differ. Pinning both engines to a table scan makes
     /// the choice deterministic.

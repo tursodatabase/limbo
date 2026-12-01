@@ -259,6 +259,9 @@ impl SelectStatement {
     /// Returns true if this SELECT or any nested subquery has a potentially
     /// non-deterministic LIMIT result set.
     ///
+    /// Unspecified by SQL: which rows LIMIT keeps when ORDER BY does not
+    /// order every row.
+    ///
     /// This includes:
     /// - `LIMIT` without `ORDER BY`
     /// - `LIMIT` with `ORDER BY` terms that are all constant expressions
@@ -348,8 +351,11 @@ impl fmt::Display for SelectStatement {
 }
 
 /// Generate a SELECT statement that returns exactly one column.
-/// Used for IN subqueries. SQL supports row-value IN like (a,b) IN (SELECT x,y ...)
-/// but Turso doesn't yet, so we generate single-column subqueries for now.
+/// Used for IN subqueries.
+///
+/// Turso bug: row-value IN, as in (a, b) IN (SELECT x, y ...), was not
+/// supported, so only single-column subqueries are generated. This does not
+/// reproduce now; see the comment in `expression.rs`.
 pub fn select_single_column_for_table(
     table: &TableRef,
     schema: &Schema,

@@ -420,11 +420,12 @@ fn generate_select_impl_inner<C: Capabilities>(
     // --- DISTINCT ---
     let distinct = match mode {
         SelectMode::Full => ctx.gen_bool_with_prob(select_config.distinct_probability),
-        // Scalar subqueries carry LIMIT 1, and DISTINCT makes that pick
-        // undecidable: when duplicates collapse, which duplicate's ORDER BY
-        // key survives is the engine's choice, so SQLite and Turso can return
-        // different rows and both are allowed. No tiebreaker can help because
-        // a unique column cannot be added through the deduplication.
+        // Unspecified by SQL: which duplicate DISTINCT keeps. Scalar
+        // subqueries carry LIMIT 1, and when duplicates collapse, which
+        // duplicate's ORDER BY key survives is the engine's choice, so SQLite
+        // and Turso can return different rows and both are allowed. No
+        // tiebreaker can help because a unique column cannot be added through
+        // the deduplication.
         SelectMode::Scalar | SelectMode::Exists | SelectMode::In => false,
     };
 
@@ -479,7 +480,7 @@ fn generate_select_impl_inner<C: Capabilities>(
             (None, None)
         };
 
-        // Enforce deterministic LIMIT semantics when configured.
+        // Unspecified by SQL: which rows LIMIT keeps without ORDER BY.
         if limit.is_some() && order_by.is_empty() && select_config.require_order_by_with_limit {
             order_by = generate_compound_order_by(ctx, num_result_cols, select_config)?;
         }
@@ -519,7 +520,7 @@ fn generate_select_impl_inner<C: Capabilities>(
             SelectMode::Exists | SelectMode::In => (None, None),
         };
 
-        // Enforce deterministic LIMIT semantics when configured.
+        // Unspecified by SQL: which rows LIMIT keeps without ORDER BY.
         if limit.is_some() && order_by.is_empty() && select_config.require_order_by_with_limit {
             order_by = if let Some(gb) = &group_by {
                 generate_grouped_order_by(generator, ctx, &gb.exprs)?
@@ -638,7 +639,8 @@ fn generate_group_by_clause<C: Capabilities>(
 /// Generate an aggregate function call on a random column.
 ///
 /// The function policy controls which aggregates are available. The default
-/// policy disables array aggregates because SQLite does not support them.
+/// policy disables array aggregates because they are Turso extensions that
+/// SQLite does not have.
 fn generate_aggregate_call<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
@@ -1104,10 +1106,11 @@ fn generate_window_function(
         .map(|_| pick_scoped_column_ref(ctx).map(|e| (e, dir)))
         .collect::<Result<_, _>>()?;
 
-    // Some functions return floats whose default formatting differs
-    // between SQLite and Turso (e.g. percent_rank = 1/3). Wrap them in
-    // `printf('%.4f', ...)` so the textual comparison agrees while
-    // still exercising the same semantics.
+    // Unspecified by SQL: how a float such as percent_rank = 1/3 is written
+    // as text. percent_rank and cume_dist are wrapped in `printf('%.4f', ...)`
+    // so that a text comparison agrees. The oracle compares typed values, and
+    // over 7 rows Turso and SQLite 3.50.4 return the same values to the last
+    // bit, so the wrapping may be unneeded.
     let win = Expr::window_function(ctx, name.to_string(), args, partition_by, order_by, frame);
     if matches!(name, "percent_rank" | "cume_dist") {
         let fmt_str = Expr::literal(ctx, Literal::Text("%.4f".to_string()));
@@ -1305,11 +1308,12 @@ fn generate_order_by<C: Capabilities>(
                 // ORDER BY as column-ordinal positions (e.g. ORDER BY 2).
                 // Also catch unary wrappers like -478008 or +3.
                 //
-                // Also avoid any term without a column reference: it computes
-                // the same value for every row, so all keys tie and the order
-                // is whatever scan order the engine used. With a LIMIT that
-                // makes the surviving rows engine-specific, and both answers
-                // are allowed.
+                // Also avoid any term without a column reference. Unspecified
+                // by SQL: the order of rows that tie on every ORDER BY term.
+                // Such a term computes the same value for every row, so all
+                // keys tie and the order is whatever scan order the engine
+                // used. With a LIMIT that makes the surviving rows
+                // engine-specific, and both answers are allowed.
                 if looks_like_literal(&e) || !e.contains_column_ref() {
                     pick_scoped_column_ref(ctx)?
                 } else {
@@ -1712,8 +1716,9 @@ fn compound_column_types(columns: &[SelectColumn], ctx: &Context) -> Option<Vec<
 /// Generate compound arms for a compound SELECT.
 ///
 /// Each arm picks a table, generates columns matching `column_types`, and
-/// optionally generates a WHERE clause. SQLite is free to choose the declared
-/// type of a compound result column from any SELECT arm. If the arms use
+/// optionally generates a WHERE clause. Unspecified by SQL: which arm gives a
+/// compound result column its declared type; SQLite is free to choose any
+/// SELECT arm. If the arms use
 /// different types, SQLite may turn an integer into a real while Turso leaves it
 /// unchanged, and both results are allowed. Using the same type in every arm
 /// gives the fuzzer one result to compare.

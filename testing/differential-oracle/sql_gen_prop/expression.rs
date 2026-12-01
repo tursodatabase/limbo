@@ -1502,8 +1502,11 @@ fn in_subquery_expression_strategy(
             let profile = inner_profile;
             move |(col_name, table)| {
                 let schema = schema.clone();
-                // FIXME: SQL supports row-value IN like (a,b) IN (SELECT x,y ...) but Turso
-                // doesn't yet. For now, generate only single-column subqueries.
+                // Turso bug: row-value IN, as in (a, b) IN (SELECT x, y ...),
+                // was not supported, so only single-column subqueries are
+                // generated. This does not reproduce now: Turso returns the
+                // same rows as SQLite for `SELECT * FROM t WHERE (a, b) IN
+                // (SELECT x, y FROM u)`.
                 crate::select::select_single_column_for_table(&table, &schema, &profile)
                     .prop_map(move |select| (col_name.clone(), select))
             }

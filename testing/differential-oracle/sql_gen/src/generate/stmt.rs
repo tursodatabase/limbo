@@ -334,15 +334,17 @@ pub fn generate_insert<C: Capabilities>(
         (values, None)
     };
 
-    // Turso bug: with an upsert, Turso replaces the row that has the same
-    // INTEGER PRIMARY KEY before it checks the UNIQUE constraints, so a later
-    // ON CONFLICT IGNORE or FAIL on a UNIQUE leaves the old row deleted.
-    // SQLite checks the UNIQUE constraints first and keeps the old row:
+    // No upsert on a table whose INTEGER PRIMARY KEY has ON CONFLICT REPLACE:
     //   CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT REPLACE,
     //     b UNIQUE ON CONFLICT IGNORE, c UNIQUE);
     //   INSERT INTO t VALUES (1,'x',1),(2,'y',2);
     //   INSERT INTO t VALUES (2,'x',3) ON CONFLICT(c) DO NOTHING;
-    // SQLite keeps both rows; Turso deletes row 2.
+    // SQLite 3.50.4 bug, fixed in 3.54.1: 3.50.4 keeps both rows but removes
+    // row 2's index entries before the IGNORE on b, so PRAGMA integrity_check
+    // reports missing index entries. 3.54.1 checks the rowid after the UNIQUE
+    // constraints and keeps both rows with their index entries.
+    // Turso bug: Turso replaces row 2 before it checks the UNIQUE constraints,
+    // so the IGNORE on b leaves row 2 deleted.
     let upsert = if !table.rowid_conflict_replace
         && ctx.gen_bool_with_prob(insert_config.upsert_probability)
     {
@@ -517,10 +519,11 @@ pub fn generate_update<C: Capabilities>(
 
     let in_trigger = in_trigger_body(ctx);
     ctx.with_table_scope(scope_tables, |ctx| {
-        // Generate conflict clause. With OR FAIL a multi-row UPDATE keeps the
-        // rows changed before the conflicting one. Outside a trigger body the
-        // statement fixes the order of the rows below, so OR FAIL is allowed
-        // there. A trigger body cannot fix the order: it gets no OR FAIL.
+        // Unspecified by SQL: the order in which an UPDATE visits rows. With
+        // OR FAIL a multi-row UPDATE keeps the rows changed before the
+        // conflicting one. Outside a trigger body the statement fixes the
+        // order of the rows below, so OR FAIL is allowed there. A trigger body
+        // cannot fix the order: it gets no OR FAIL.
         let conflict = generate_conflict_clause(
             ctx,
             update_config.or_replace_probability,
@@ -556,14 +559,20 @@ pub fn generate_update<C: Capabilities>(
             None
         };
 
-        // When a constraint resolves conflicts with REPLACE, IGNORE or FAIL,
-        // the rows that the UPDATE keeps depend on the order in which it
-        // visits them, and the two engines' planners may pick different
-        // orders. Fix the order. UPDATE ... FROM already scans NOT INDEXED.
+        // Unspecified by SQL: the order in which an UPDATE visits rows. When a
+        // constraint resolves conflicts with REPLACE, IGNORE or FAIL, the rows
+        // that the UPDATE keeps depend on that order, and the two engines'
+        // planners may pick different orders. Fix the order. UPDATE ... FROM
+        // already scans NOT INDEXED.
         //
-        // An UPDATE with RETURNING gets NOT INDEXED: SQLite collects the
-        // rowids of such an UPDATE first and changes the rows in rowid order,
-        // while Turso changes them in index order.
+        // Turso bug: an UPDATE with RETURNING gets NOT INDEXED because SQLite
+        // collects the rowids of such an UPDATE first and changes the rows in
+        // rowid order, while Turso changes them in index order:
+        //   CREATE TABLE t(a INTEGER PRIMARY KEY, b UNIQUE, c);
+        //   CREATE INDEX ic ON t(c);
+        //   INSERT INTO t VALUES (1,1,20),(2,2,10);
+        //   UPDATE OR IGNORE t SET b = 5 WHERE c > 0 RETURNING a;
+        // SQLite sets b = 5 in row 1; Turso sets it in row 2.
         let depends_on_row_order = conflict.is_some_and(ConflictClause::depends_on_row_order)
             || table.has_order_dependent_conflict;
         let mut indexed_by = None;
@@ -609,8 +618,9 @@ pub fn generate_update<C: Capabilities>(
             where_clause,
             conflict,
             returning,
-            // An UPDATE ... FROM whose join matches a target row against several
-            // source rows uses one of them, chosen by scan order. Force a table
+            // Unspecified by SQL: which source row an UPDATE ... FROM uses
+            // when its join matches a target row against several source rows.
+            // The engine picks one by scan order. Force a table
             // scan on the target and sources so SQLite and Turso pick the same
             // one. An UPDATE whose result depends on the order of the rows
             // also gets NOT INDEXED or INDEXED BY (see above).
@@ -662,8 +672,9 @@ fn single_row_condition<C: Capabilities>(
 /// rowids before it changes rows, and an UPDATE that does not write one can
 /// change rows while it scans; the preference keeps the second kind common.
 ///
-/// The term is a plain comparison, not an IN list: an engine may visit the
-/// values of an IN list in list order or in sorted order.
+/// The term is a plain comparison, not an IN list. Unspecified by SQL: the
+/// order in which an engine visits the values of an IN list (list order or
+/// sorted order).
 fn choose_index_scan<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
@@ -917,15 +928,16 @@ fn generate_from_column_ref(
 /// plus equal weights for Abort, Fail, and Rollback. If neither or_replace nor or_ignore
 /// has any probability, no conflict clause is generated.
 ///
-/// `allow_fail` gates OR FAIL. OR FAIL keeps the rows updated before the
-/// conflicting one, so for a multi-row UPDATE the surviving rows depend on the
-/// order rows are visited — which SQLite and Turso need not share. Callers
-/// whose result would then be order-dependent pass `false`.
+/// `allow_fail` gates OR FAIL. Unspecified by SQL: the order in which a
+/// multi-row UPDATE visits rows. OR FAIL keeps the rows updated before the
+/// conflicting one, so the surviving rows depend on that order. Callers whose
+/// result would then be order-dependent pass `false`.
 ///
 /// `allow_rollback` gates OR ROLLBACK. Callers pass `false` for a STRICT
-/// table because of a Turso bug: Turso applies OR ROLLBACK to the error for a
-/// value of the wrong type in a STRICT column and rolls back the transaction.
-/// SQLite ends only the statement for that error, as for ABORT:
+/// table.
+/// Turso bug: Turso applies OR ROLLBACK to the error for a value of the wrong
+/// type in a STRICT column and rolls back the transaction. SQLite ends only
+/// the statement for that error, as for ABORT:
 ///   CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER) STRICT;
 ///   BEGIN; INSERT INTO t VALUES (1, 1);
 ///   INSERT OR ROLLBACK INTO t VALUES (2, 'x'); COMMIT;
@@ -1107,10 +1119,15 @@ pub fn generate_create_table<C: Capabilities>(
         };
 
         // Generated columns cannot have DEFAULT, NOT NULL, or UNIQUE.
-        // A generated column without a declared type is not generated: the
-        // bundled SQLite 3.50.2 stores an integral REAL that such a column
-        // copies from a REAL column as an INTEGER, while Turso and SQLite 3.54
-        // keep the REAL.
+        // A generated column without a declared type is not generated.
+        // SQLite bug, in 3.50.4 and still in 3.54.1: an index on such a column
+        // stores an integral REAL that the column copies from a REAL column as
+        // an INTEGER, so the value read through the index has another type:
+        //   CREATE TABLE t(a REAL, c AS (a)); INSERT INTO t(a) VALUES (2.0);
+        //   CREATE INDEX i ON t(c);
+        //   SELECT typeof(c) FROM t INDEXED BY i WHERE c > 0;
+        // SQLite returns 'integer', and 'real' with NOT INDEXED. Turso returns
+        // 'real' in both.
         let generated = if default.is_none()
             && !matches!(
                 data_type,
@@ -1178,9 +1195,9 @@ pub fn generate_create_table<C: Capabilities>(
         for _ in 0..count {
             unique_columns.push(pool.swap_remove(ctx.gen_range(pool.len())));
         }
-        // SQLite merges a UNIQUE constraint over the same columns as an
-        // earlier PRIMARY KEY or UNIQUE constraint into the earlier one, and
-        // the earlier one takes the ON CONFLICT clause of the later one.
+        // Turso bug: SQLite merges a UNIQUE constraint over the same columns
+        // as an earlier PRIMARY KEY or UNIQUE constraint into the earlier one,
+        // and the earlier one takes the ON CONFLICT clause of the later one.
         // Turso keeps the earlier clause: with `CREATE TABLE t(a INTEGER
         // PRIMARY KEY, b UNIQUE, UNIQUE (b) ON CONFLICT IGNORE)`, `INSERT INTO
         // t VALUES (1, 7), (2, 7)` inserts one row in SQLite and fails in
@@ -1237,7 +1254,12 @@ pub fn generate_create_table<C: Capabilities>(
 
     // STRICT tables allow only INT, INTEGER, REAL, TEXT, BLOB and ANY:
     // convert the other types to Integer and declare an untyped column ANY.
-    // The bundled SQLite does not type-check generated columns in STRICT tables, so drop them.
+    // A STRICT table gets no generated columns.
+    // SQLite 3.50.4 bug, fixed in 3.54.1: 3.50.4 does not type-check a
+    // generated column of a STRICT table. `CREATE TABLE t(a TEXT, b INTEGER
+    // AS (a)) STRICT; INSERT INTO t(a) VALUES ('x')` succeeds in 3.50.4 and
+    // fails in 3.54.1 and Turso with "cannot store TEXT value in INTEGER
+    // column t.b".
     if strict {
         for col in &mut columns {
             if matches!(col.data_type, DataType::Null | DataType::Numeric) {
@@ -1803,8 +1825,8 @@ pub fn generate_drop_trigger<C: Capabilities>(
 ///
 /// The SELECT orders the rows by rowid. With OR REPLACE, OR IGNORE, OR FAIL or
 /// an upsert, the rows that the INSERT keeps depend on the order in which it
-/// inserts them, and without ORDER BY the two engines may return the rows in
-/// different orders.
+/// inserts them. Unspecified by SQL: the order of the rows of a SELECT without
+/// ORDER BY.
 #[trace_gen(Origin::InsertSelect)]
 fn generate_insert_select<C: Capabilities>(
     generator: &SqlGen<C>,
@@ -1860,12 +1882,13 @@ fn generate_insert_select<C: Capabilities>(
 /// True when an INSERT or upsert may copy a value of column `source` of
 /// `source_table` into column `target` of `table`.
 ///
-/// - An INTEGER PRIMARY KEY gets a copy only from itself. A copied value can
-///   be 9223372036854775807, the largest rowid, and then the next INSERT that
-///   leaves the rowid out gets a random rowid, which differs between the two
-///   engines. The generator does not write that value as an integer literal.
+/// - An INTEGER PRIMARY KEY gets a copy only from itself. Unspecified by SQL:
+///   the rowid that an INSERT picks after the largest rowid,
+///   9223372036854775807, is used; both engines pick a random one. A copied
+///   value can be that largest rowid. The generator does not write that value
+///   as an integer literal.
 /// - A STRICT table gets a copy only from a column of the same type of a
-///   STRICT table. A value of the wrong type makes Turso fail with "cannot
+///   STRICT table. Turso bug: a value of the wrong type makes Turso fail with "cannot
 ///   store BLOB value in TEXT column" before it checks the rowid, while
 ///   SQLite first checks the rowid and, with OR IGNORE, skips the row:
 ///   `CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT) STRICT;
@@ -2000,10 +2023,10 @@ fn generate_upsert_update<C: Capabilities>(
 /// Generate the WHERE of an upsert's DO UPDATE: a column of the existing row
 /// compared with a literal, or whether a column of the `excluded` row is NULL.
 ///
-/// The WHERE does not compare the value of an `excluded` column. SQLite keeps
-/// that value as the INSERT gave it and compares it with the affinity of the
-/// column; Turso applies the affinity to the value and then compares it with
-/// no affinity. With `CREATE TABLE t(a INTEGER PRIMARY KEY, d NUMERIC, b)`
+/// The WHERE does not compare the value of an `excluded` column.
+/// Turso bug: SQLite keeps that value as the INSERT gave it and compares it
+/// with the affinity of the column; Turso applies the affinity to the value
+/// and then compares it with no affinity. With `CREATE TABLE t(a INTEGER PRIMARY KEY, d NUMERIC, b)`
 /// holding (0, 1, 'x'), `INSERT INTO t VALUES (0, '5', 'y') ON CONFLICT (a)
 /// DO UPDATE SET b = typeof(excluded.d)` sets b to 'text' in SQLite and to
 /// 'integer' in Turso, and `... DO UPDATE SET d = 99 WHERE excluded.d < '5'`

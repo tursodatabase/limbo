@@ -1147,7 +1147,7 @@ pub struct SelectConfig {
     pub limit_probability: f64,
 
     /// When true, any SELECT that has a LIMIT will also include ORDER BY.
-    /// This avoids undefined row-order behavior from unordered LIMIT queries.
+    /// Unspecified by SQL: which rows LIMIT keeps without ORDER BY.
     pub require_order_by_with_limit: bool,
 
     /// Probability of generating OFFSET clause (only if LIMIT exists).
@@ -2351,6 +2351,9 @@ impl FunctionConfig {
     }
 
     /// Create a config with only deterministic functions.
+    ///
+    /// Unspecified by SQL: the value a non-deterministic function such as
+    /// random() returns.
     ///
     /// Array functions are excluded by default (Turso-only, not in SQLite).
     pub fn deterministic() -> Self {

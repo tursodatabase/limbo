@@ -941,7 +941,8 @@ fn compose_relation(
         3..=5 => {
             let mut left = compose_relation(tables, rng, data_type, depth - 1, next_alias)?;
             let mut right = compose_relation(tables, rng, data_type, depth - 1, next_alias)?;
-            // The view checker compares the value column under the one
+            // Unspecified by SQL: which of several equal values a compound
+            // operator keeps. The view checker compares the value column under the one
             // collation that the view reports for it (see `check_views`). A
             // value that an arm chose among equal values under NOCASE or
             // RTRIM ('x' or 'x  ') must be compared under that collation.
@@ -981,6 +982,7 @@ fn compose_relation(
         6 | 7 => {
             let left = compose_relation(tables, rng, data_type, depth - 1, next_alias)?;
             let right = compose_relation(tables, rng, data_type, depth - 1, next_alias)?;
+            // Unspecified by SQL: which of several equal values a side keeps.
             // A side may hold a value chosen among values equal under its
             // NOCASE or RTRIM collation ('B' or 'b'). A comparison under
             // another collation can match one choice and not the other

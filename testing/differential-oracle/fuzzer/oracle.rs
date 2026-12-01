@@ -128,9 +128,9 @@ impl DifferentialOracle {
             (QueryResult::Rows(turso_rows), QueryResult::Rows(sqlite_rows)) => {
                 let diff = diff_result_sets_with_chosen_values(turso_rows, sqlite_rows, chosen);
                 if !diff.is_empty() {
-                    // For non-deterministic LIMIT queries, the result set may legitimately differ
-                    // since the chosen rows are not stable across engines. Return a warning instead
-                    // of failure.
+                    // Unspecified by SQL: which rows LIMIT keeps without ORDER BY.
+                    // The two engines may keep different rows, so return a
+                    // warning instead of a failure.
                     if has_unordered_limit {
                         return OracleResult::Warning(format_nondet_limit_warning(
                             stmt,
@@ -151,7 +151,8 @@ impl DifferentialOracle {
             }
             (QueryResult::Ok, QueryResult::Ok) => OracleResult::Pass,
             (QueryResult::Error(turso_err), QueryResult::Error(_sqlite_err)) => {
-                // Both errored - this is acceptable (both rejected invalid SQL)
+                // Unspecified by SQL: the text of an error message. Both
+                // engines rejected the statement, which is what matters.
                 tracing::debug!("Both databases errored on: {stmt}: {turso_err}");
                 OracleResult::Pass
             }
@@ -518,8 +519,9 @@ pub fn check_differential(
     stmt: &GeneratedStatement,
     reexecution_check: bool,
 ) -> OracleResult {
-    // Generated SQL can contain an error in a branch that never runs. SQLite
-    // may remove that branch before checking it, while Turso may reject it.
+    // Unspecified by SQL: whether an error in a branch that never runs is
+    // raised. Generated SQL can contain one. SQLite may remove that branch
+    // before checking it, while Turso may reject it.
     // If the accepted statement writes data, running it in only one database
     // would spoil every comparison that follows. EXPLAIN asks each engine to
     // prepare the statement without changing data. Run it only if both agree
@@ -637,9 +639,9 @@ pub fn transaction_ended(
 /// statement shows in it one value chosen from several that compare equal;
 /// `None` when the value is exact.
 ///
-/// DISTINCT, GROUP BY and the compound operators UNION, INTERSECT and EXCEPT
-/// keep one member of each class of equal values, and SQL leaves open which
-/// one: under RTRIM 'x' or 'x  ', and in a column without type affinity the
+/// Unspecified by SQL: which of several equal values DISTINCT, GROUP BY and
+/// the compound operators UNION, INTERSECT and EXCEPT keep. They keep one
+/// member of each class of equal values, and SQL leaves open which one: under RTRIM 'x' or 'x  ', and in a column without type affinity the
 /// integer 2 or the real 2.0. Two engines whose plans read the rows in
 /// different orders keep different members. Such a construct chooses values
 /// in the result columns of the top-level SELECT, and in the columns of a
@@ -1299,8 +1301,9 @@ fn with_scope(select: &Select, with: Option<&With>) -> Select {
 }
 
 /// The lowercase `name(` of every function that sql_gen or sql_gen_prop defines
-/// as non-deterministic. A call to one can return a different value on each
-/// run of the same statement, so `check_reexecution` skips a statement that
+/// as non-deterministic. Unspecified by SQL: the value such a call returns.
+/// A call to one can return a different value on each run of the same
+/// statement, so `check_reexecution` skips a statement that
 /// contains one. The list is read from the generators' function definitions so
 /// that a new non-deterministic function needs no edit here.
 /// The date and time functions are defined as deterministic. They depend on the
@@ -1400,7 +1403,8 @@ fn parse_select(sql: &str) -> Option<Select> {
 /// Whether the ORDER BY fixes the order of the result completely. That holds
 /// when every result column appears as an ORDER BY term (by position or by
 /// identical text). Two rows can still tie and differ, for example 'a' and 'A'
-/// under NOCASE, or 1 and 1.0. Their order is not fixed by SQL, but the same
+/// under NOCASE, or 1 and 1.0. Unspecified by SQL: the order of such rows. The
+/// same
 /// prepared statement runs the same plan each time, so `check_reexecution`
 /// still compares such results as sequences.
 /// A `*` column, a compound SELECT, or a missing ORDER BY is not total.

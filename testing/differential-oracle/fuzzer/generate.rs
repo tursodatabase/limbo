@@ -250,6 +250,14 @@ impl SqlGenBackend {
             stmt_weights.alter_table = 0;
         }
         tracing::info!("Statement weight profile {profile:?}: {stmt_weights:?}");
+        // Unspecified by SQL: the value of a non-deterministic function such
+        // as random(), and the order in which an aggregate such as
+        // group_concat reads its input without an aggregate ORDER BY. Both are
+        // left out.
+        //
+        // LIKELY and UNLIKELY are left out for no recorded reason. Turso and
+        // SQLite 3.50.4 return the same results for them on integers, reals,
+        // text and NULL, so this may be unneeded.
         let mut policy = Policy::default()
             .with_stmt_weights(stmt_weights)
             .with_function_config(
@@ -257,12 +265,15 @@ impl SqlGenBackend {
                     .disable(&["LIKELY", "UNLIKELY"])
                     .without_order_dependent_aggregates(),
             );
+        // Unspecified by SQL: which rows LIMIT keeps without ORDER BY.
         policy.select_config.require_order_by_with_limit = true;
         profile.configure_policy(&mut policy);
         policy.select_config.window_function_probability = window_function_probability;
         if window_function_probability > 0.0 {
             policy.select_config.window_frame_policy = WindowFramePolicy::Exclude;
         }
+        // Expressions in INSERT VALUES and UPDATE SET are left out for no
+        // recorded reason.
         policy.insert_config.expression_value_probability = 0.0;
         policy.update_config.expression_value_probability = 0.0;
         // Conflict resolution: OR clauses, upserts, and ON CONFLICT on the
@@ -294,8 +305,9 @@ impl SqlGenBackend {
         // Boost UPDATE FROM coverage
         policy.update_config.from_probability = 0.4;
         policy.update_config.returning_probability = 0.2;
-        // An UPDATE ... FROM whose source matches a target row several times
-        // uses one of them, chosen by scan order. For a single source table the
+        // Unspecified by SQL: which source row an UPDATE ... FROM uses when
+        // its source matches a target row several times. The engine picks one
+        // by scan order. For a single source table the
         // generator forces NOT INDEXED so both engines do a rowid-order table
         // scan and agree. That does not extend to joins: Turso builds an
         // ephemeral index to evaluate a JOIN while SQLite scans, so the match
@@ -320,15 +332,23 @@ impl SqlGenerator for SqlGenBackend {
         let mut policy = self.policy.clone();
         if !schema.triggers.is_empty() || schema_has_a_shadowed_table_name(schema) {
             // SQLite re-resolves every stored index and trigger during a table
-            // rename, column rename, or column drop. Turso does not, so it may
-            // accept an ALTER that SQLite rejects. Two situations hit this:
-            //   - A trigger body refers to a table that was dropped earlier.
+            // rename, column rename, or column drop, and rejects the ALTER if
+            // one no longer resolves. Two situations hit this:
+            //   - Turso bug: a trigger body refers to a table that was dropped
+            //     earlier, and Turso accepted an ALTER that SQLite rejects.
             //     The fuzzer records the table a trigger belongs to, but not
             //     every table and column its body uses, so it cannot tell
-            //     whether a DROP left a trigger broken.
-            //   - A TEMP table shadows a permanent table of the same name.
-            //     SQLite re-resolves an index or trigger on the permanent table
-            //     against the temp table, which lacks the column.
+            //     whether a DROP left a trigger broken. This does not
+            //     reproduce now: after `CREATE TRIGGER tr AFTER INSERT ON a
+            //     BEGIN INSERT INTO b VALUES (new.x); END; DROP TABLE b`,
+            //     both engines reject `ALTER TABLE a RENAME COLUMN x TO z`.
+            //   - SQLite bug, in 3.50.4 and still in 3.54.1: a TEMP table
+            //     shadows a permanent table of the same name, and SQLite
+            //     re-resolves an index on the permanent table against the temp
+            //     table, which lacks the column. After `CREATE TABLE t(x, y);
+            //     CREATE INDEX i ON t(y); CREATE TEMP TABLE t(z)`, SQLite
+            //     rejects `ALTER TABLE main.t RENAME COLUMN x TO w` with
+            //     "error in index i: no such column: y"; Turso accepts it.
             // Do not generate these ALTER actions in either case. Separate
             // tests still cover them with schemas that are known to be valid.
             disable_alter_actions_that_revalidate_schema(&mut policy);
@@ -391,6 +411,9 @@ impl PropTestBackend {
             ),
         );
         let mut profile = sql_gen_prop::StatementProfile::default();
+        // Unspecified by SQL: the order of rows that tie on every ORDER BY
+        // term. A literal ORDER BY term is either a column number or a
+        // constant that every row ties on; neither is generated.
         profile
             .generation
             .expression
@@ -401,6 +424,8 @@ impl PropTestBackend {
             .expression
             .base
             .function_profile
+            // Unspecified by SQL: the order in which an aggregate such as
+            // group_concat reads its input without an aggregate ORDER BY.
             .allow_order_dependent_aggregates = false;
         if recursive_cte_focus {
             profile = profile.read_only();
@@ -443,11 +468,16 @@ impl SqlGenerator for PropTestBackend {
             .new_tree(&mut self.test_runner)
             .map_err(|e| anyhow::anyhow!("Failed to generate statement: {e}"))?;
         let mut stmt = value_tree.current();
-        // SQLite 3.50.2, currently bundled by rusqlite in this workspace,
-        // has an ORDER BY elision regression for recursive CTEs that was
-        // fixed in later SQLite versions. Avoid an outer LIMIT/OFFSET on any
-        // statement with a recursive CTE - the default profile generates them
-        // too - so that this oracle bug cannot change the compared row set.
+        // SQLite 3.50.4 bug, fixed in 3.54.1: the outer ORDER BY of a SELECT
+        // from a recursive CTE is skipped, so the outer LIMIT/OFFSET keeps the
+        // wrong rows:
+        //   WITH RECURSIVE c(x) AS MATERIALIZED (VALUES(8) UNION
+        //     SELECT (x + 3) % 10 FROM c ORDER BY 1 LIMIT 20 OFFSET 2)
+        //   SELECT x FROM c ORDER BY x LIMIT 20 OFFSET 2;
+        // returns 0 3 6 9 2 5 in 3.50.4 and 3 4 5 6 7 9 in 3.54.1 and Turso.
+        // The fuzzer runs the SQLite 3.50.2 that rusqlite bundles. Avoid an
+        // outer LIMIT/OFFSET on any statement with a recursive CTE - the
+        // default profile generates them too.
         // Recursive LIMIT/OFFSET and priority ordering remain fully generated
         // inside the CTE.
         if let sql_gen_prop::SqlStatement::Select(select) = &mut stmt {

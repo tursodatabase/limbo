@@ -586,9 +586,10 @@ fn correlated_recursive_subquery(
         "correlated recursive subquery requires an outer table with columns"
     );
 
-    // SQLite 3.50.2, currently bundled by rusqlite in this workspace, drops
-    // rows from a recursive CTE that combines ORDER BY with placement inside
-    // a scalar subquery (fixed in later SQLite versions), so no ORDER BY is
+    // SQLite 3.50.4 bug, fixed in 3.54.1: a recursive CTE with ORDER BY
+    // inside a scalar subquery returns the wrong row. A correlated query of
+    // this shape returns -8|-8 in 3.50.4 and -7|-7 in 3.54.1 and Turso. The
+    // fuzzer runs the SQLite 3.50.2 that rusqlite bundles, so no ORDER BY is
     // generated here. recursive-cte.sqltest covers that combination against
     // current SQLite instead.
     (

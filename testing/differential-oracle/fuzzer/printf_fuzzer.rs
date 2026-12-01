@@ -87,6 +87,12 @@ fn floats_close(a: f64, b: f64) -> bool {
 ///
 /// When strings diverge inside a numeric literal, this function extracts the
 /// full numeric span from both, parses them as f64, and checks equality.
+///
+/// The tolerance exists because Turso formats floats with a different
+/// algorithm than SQLite. It is not an SQL rule: SQLite defines the digits
+/// printf writes. A spot check of %e, %f, %g and %.17e on edge values found no
+/// difference between the engines, so the tolerance may hide a Turso
+/// difference that an exact comparison would report.
 fn fuzzy_text_eq(a: &str, b: &str) -> bool {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
@@ -306,8 +312,10 @@ impl FuzzerState {
         let turso_result = DifferentialOracle::execute_turso(&self.turso_conn, sql);
         let sqlite_result = DifferentialOracle::execute_sqlite(&self.sqlite_conn, sql);
 
-        // Turso is UTF-8 only; blob-to-string conversion differs from SQLite's raw
-        // byte handling. When blobs are involved, just verify both produce results.
+        // Turso limitation, listed under "Limitations" in COMPAT.md: Turso
+        // stores text as UTF-8 only, so converting a blob that is not valid
+        // UTF-8 to text differs from SQLite's raw byte handling. When blobs
+        // are involved, only check that both engines return rows.
         let has_blob = sql.contains("X'");
 
         match (&turso_result, &sqlite_result) {
