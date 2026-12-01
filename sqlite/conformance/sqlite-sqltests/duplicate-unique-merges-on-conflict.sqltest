@@ -230,3 +230,12 @@ expect {
     0|u
     1|pk
 }
+
+# The first constraint has no clause and takes IGNORE from the second, which then
+# differs from the REPLACE of the third.
+test reject-two-later-constraints-with-conflicting-clauses {
+    CREATE TABLE t_later(a, b UNIQUE, UNIQUE (b) ON CONFLICT IGNORE, UNIQUE (b) ON CONFLICT REPLACE);
+}
+expect error {
+    conflicting ON CONFLICT clauses
+}

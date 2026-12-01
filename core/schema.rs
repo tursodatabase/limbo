@@ -6443,16 +6443,23 @@ impl BTreeTable {
         }
     }
 
-    /// Build a table definition from an already-parsed `CREATE TABLE`
-    /// statement. This is the single AST-to-table lowering path shared by
-    /// [`BTreeTable::from_stored_sql`] and callers that hold a translated AST.
+    /// Build the definition of a table the database already has from an already-parsed
+    /// `CREATE TABLE` statement read from its schema. This is the AST-to-table lowering path
+    /// shared by [`BTreeTable::from_stored_sql`] and frontends that parse stored SQL
+    /// themselves.
     pub fn from_create_table_ast(
         tbl_name: &ast::QualifiedName,
         body: &CreateTableBody,
         root_page: i64,
         supports_namespaces: bool,
     ) -> Result<BTreeTable> {
-        create_table(tbl_name.name.as_str(), body, root_page, supports_namespaces)
+        create_table(
+            tbl_name.name.as_str(),
+            body,
+            root_page,
+            supports_namespaces,
+            true,
+        )
     }
 
     /// The number of `sqlite_autoindex_*` entries that the schema loader pairs with the
@@ -7613,12 +7620,15 @@ fn constraint_column_collation(expr: &Expr) -> Result<(&Expr, Option<TextCollati
 }
 
 /// `supports_namespaces` says whether the database supports namespaces, so that
-/// a foreign key may name the mangled name of a table of one.
+/// a foreign key may name the mangled name of a table of one. `existing_table` says whether
+/// the statement is that of a table the database already has: one read from sqlite_schema, or
+/// one that VACUUM creates again.
 pub fn create_table(
     tbl_name: &str,
     body: &CreateTableBody,
     root_page: i64,
     supports_namespaces: bool,
+    existing_table: bool,
 ) -> Result<BTreeTable> {
     let table_name = normalize_ident(tbl_name);
     trace!("Creating table {}", table_name);
@@ -8140,11 +8150,26 @@ pub fn create_table(
             }
         }
     }
-    merge_duplicate_unique_sets(
-        &mut unique_sets,
+    // Earlier Turso versions compared the ON CONFLICT clause of a later set only with that of
+    // the first set on the same columns, so a table they created can hold two later sets
+    // whose clauses conflict. A table the database already has keeps the sets as those
+    // versions merged them, so that the database opens and each set has the index those
+    // versions wrote for it. A new table with such sets fails, as in SQLite.
+    let mut merged_unique_sets = unique_sets.clone();
+    match merge_duplicate_unique_sets(
+        &mut merged_unique_sets,
         &cols,
         DuplicateUniqueSetMatch::ColumnsAndCollations,
-    )?;
+    ) {
+        Ok(()) => unique_sets = merged_unique_sets,
+        Err(_) if existing_table => merge_duplicate_unique_sets(
+            &mut unique_sets,
+            &cols,
+            DuplicateUniqueSetMatch::ColumnNames,
+        )
+        .expect("merging by column names does not compare ON CONFLICT clauses"),
+        Err(e) => return Err(e),
+    }
     take_primary_key_sort_orders(&unique_sets, &mut primary_key_columns);
     // The conflict clause of the PRIMARY KEY applies to the rowid only when the PRIMARY KEY is
     // the rowid (an INTEGER PRIMARY KEY) or the table has no rowid. Any other PRIMARY KEY is

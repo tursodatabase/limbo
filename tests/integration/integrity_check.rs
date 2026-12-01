@@ -404,7 +404,7 @@ fn duplicate_unique_constraints_with_different_collations_in_an_mvcc_database_tu
 fn check_duplicate_unique_constraints_turso_wrote(mvcc: bool) {
     // (CREATE TABLE that sqlite3 runs, CREATE TABLE text that Turso stored, inserts that
     // must fail with the given error)
-    let cases: [(&str, &str, &[FailingInsert]); 5] = [
+    let cases: [(&str, &str, &[FailingInsert]); 6] = [
         (
             "CREATE TABLE t(a, b, UNIQUE (b), UNIQUE (a))",
             "CREATE TABLE t (a, b, UNIQUE (b), UNIQUE (b COLLATE nocase), UNIQUE (a))",
@@ -455,6 +455,16 @@ fn check_duplicate_unique_constraints_turso_wrote(mvcc: bool) {
         (
             "CREATE TABLE t(a, b UNIQUE)",
             "CREATE TABLE t (a, b UNIQUE, UNIQUE (b COLLATE nocase) ON CONFLICT REPLACE)",
+            &[(
+                "INSERT INTO t VALUES (3, 'x')",
+                "UNIQUE constraint failed: t.b",
+            )],
+        ),
+        // The same for constraints with the same collation: SQLite and Turso refuse to
+        // create this table, because the two later clauses conflict.
+        (
+            "CREATE TABLE t(a, b UNIQUE)",
+            "CREATE TABLE t (a, b UNIQUE, UNIQUE (b) ON CONFLICT IGNORE, UNIQUE (b) ON CONFLICT REPLACE)",
             &[(
                 "INSERT INTO t VALUES (3, 'x')",
                 "UNIQUE constraint failed: t.b",
