@@ -687,17 +687,49 @@ pub fn str_to_f64(input: impl AsRef<str>) -> Option<StrToF64> {
         return None;
     }
 
-    while exponent.is_positive() && significant < MAX_EXACT / 10 {
-        significant *= 10;
-        exponent -= 1;
+    let result = Double::non_nan(significand_exponent_to_f64(
+        significant,
+        exponent,
+        sign < 0.0,
+    ))
+    .expect("significand_exponent_to_f64 never returns NaN");
+
+    if !valid_exponent || pos < input.len() {
+        if is_fractional {
+            return Some(StrToF64::FractionalPrefix(result));
+        } else {
+            return Some(StrToF64::DecimalPrefix(result));
+        }
     }
 
-    while exponent.is_negative() && significant % 10 == 0 {
-        significant /= 10;
+    Some(if is_fractional {
+        StrToF64::Fractional(result)
+    } else {
+        StrToF64::Decimal(result)
+    })
+}
+
+/// Returns the double nearest, as SQLite's sqlite3AtoF computes it, to
+/// `significand * 10^exponent`, negated when `negative` is true. The result is
+/// never NaN: an overflow gives an infinity.
+pub(crate) fn significand_exponent_to_f64(
+    mut significand: u64,
+    mut exponent: i32,
+    negative: bool,
+) -> f64 {
+    // SQLite moves the exponent toward zero before the Dekker multiplications.
+    // Fewer multiplications by powers of ten change the rounding of the
+    // result, so the steps here must be the same as in sqlite3AtoF.
+    while exponent > 0 && significand < MAX_EXACT / 10 {
+        significand *= 10;
+        exponent -= 1;
+    }
+    while exponent < 0 && significand % 10 == 0 {
+        significand /= 10;
         exponent += 1;
     }
 
-    let mut result = DoubleDouble::from(significant);
+    let mut result = DoubleDouble::from(significand);
 
     if exponent > 0 {
         while exponent >= 100 {
@@ -727,22 +759,15 @@ pub fn str_to_f64(input: impl AsRef<str>) -> Option<StrToF64> {
         }
     }
 
-    let result = Double::non_nan(f64::from(result) * sign)
-        .unwrap_or_else(|| Double::non_nan(sign * f64::INFINITY).unwrap());
-
-    if !valid_exponent || pos < input.len() {
-        if is_fractional {
-            return Some(StrToF64::FractionalPrefix(result));
-        } else {
-            return Some(StrToF64::DecimalPrefix(result));
-        }
+    let mut result = f64::from(result);
+    if result.is_nan() {
+        result = f64::INFINITY;
     }
-
-    Some(if is_fractional {
-        StrToF64::Fractional(result)
+    if negative {
+        -result
     } else {
-        StrToF64::Decimal(result)
-    })
+        result
+    }
 }
 
 pub fn round_half_away_from_zero_tie(f: f64, precision: usize) -> Option<f64> {
