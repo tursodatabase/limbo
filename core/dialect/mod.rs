@@ -883,6 +883,11 @@ pub enum OperandType {
     StringLiteral(String),
     /// A parameter. Its type comes from where it is used.
     Untyped,
+    /// FIXME(registered-types): Every function declares the type of its result, so this variant goes away.
+    /// A value of a type that core does not know, such as the result of
+    /// `count(*)` or `string_agg`. Its type does not come from where it is
+    /// used, as the type of a parameter does.
+    UntypedResult,
     /// A type registered in the schema, such as `smallint`, `date` or `uuid`.
     /// The name is exactly the type of the value.
     Registered(ast::Type),

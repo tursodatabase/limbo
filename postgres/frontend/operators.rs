@@ -151,7 +151,10 @@ fn check_enum_operands(op: &str, operands: &[OperandType]) -> Result<()> {
     }
     let fits = |operand: &OperandType| match operand {
         OperandType::Enum(ty) => ty.name.eq_ignore_ascii_case(&enum_type.name),
-        OperandType::StringLiteral(_) | OperandType::Untyped | OperandType::Unnamed => true,
+        OperandType::StringLiteral(_)
+        | OperandType::Untyped
+        | OperandType::UntypedResult
+        | OperandType::Unnamed => true,
         OperandType::Registered(_) | OperandType::Engine { .. } => false,
     };
     if COMPARISONS.contains(&op) && operands.iter().all(fits) {
@@ -224,8 +227,11 @@ fn is_jsonb(operand: &OperandType) -> bool {
 fn jsonb_delete_choice(right: &OperandType) -> Result<OperatorChoice> {
     let (right_oid, cast_right) = match right {
         OperandType::StringLiteral(_) => (TEXT, false),
-        // FIXME(registered-types): Core gives no type to a parameter and to some function results, such as `count(*)`. Such an operand is cast to text, as PostgreSQL reads a parameter, also one that the server binds as a number. PostgreSQL fails with 42883 for `jsonb - count(*)`, because count(*) is a bigint. A type for each expression replaces this.
+        // A parameter is cast to text, as PostgreSQL reads it, also one that
+        // the server binds as a number.
         OperandType::Untyped => (TEXT, true),
+        // FIXME(registered-types): Core gives no type to some function results, such as `count(*)`. Such an operand is cast to text, as a parameter is. PostgreSQL fails with 42883 for `jsonb - count(*)`, because count(*) is a bigint. A type for each expression replaces this.
+        OperandType::UntypedResult => (TEXT, true),
         // FIXME(registered-types): Core gives no type to NULL, to a scalar subquery and to a column of a subquery that reads a table. Such an operand goes to jsonb_delete as it is, and the function chooses by the value what it deletes: an integer deletes an element. PostgreSQL chooses by the type of the operand. A type for each expression replaces this.
         OperandType::Unnamed => (TEXT, false),
         other => match jsonb_delete_right_type(other) {
@@ -321,9 +327,10 @@ fn operand_type_name(operand: &OperandType) -> String {
             pg_type_oid(&ty.name).map_or_else(|| ty.name.clone(), |oid| format_type(oid, -1)),
             ty.array_dimensions,
         ),
-        OperandType::StringLiteral(_) | OperandType::Untyped | OperandType::Unnamed => {
-            return "unknown".to_string()
-        }
+        OperandType::StringLiteral(_)
+        | OperandType::Untyped
+        | OperandType::UntypedResult
+        | OperandType::Unnamed => return "unknown".to_string(),
     };
     let brackets = if array_dimensions > 0 { "[]" } else { "" };
     format!("{name}{brackets}")
@@ -799,7 +806,9 @@ fn checked_operand_types(operands: &[OperandType]) -> Option<Vec<Option<Checked>
     operands
         .iter()
         .map(|operand| match operand {
-            OperandType::StringLiteral(_) | OperandType::Untyped => Some(None),
+            OperandType::StringLiteral(_) | OperandType::Untyped | OperandType::UntypedResult => {
+                Some(None)
+            }
             OperandType::Registered(ty) => checked_registered_type(ty).map(Some),
             OperandType::Engine {
                 ty,

@@ -812,6 +812,7 @@ impl Dialect for NoMinusForTextDialect {
                 OperandType::Engine { ty, .. } => ty.sql_name().to_ascii_lowercase(),
                 OperandType::StringLiteral(_) => "literal".to_string(),
                 OperandType::Untyped => "untyped".to_string(),
+                OperandType::UntypedResult => "untyped result".to_string(),
                 OperandType::Unnamed => "unnamed".to_string(),
             })
             .collect();
