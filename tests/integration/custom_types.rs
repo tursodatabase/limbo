@@ -442,21 +442,21 @@ mod tests {
     fn test_types_table_without_index_from_older_version() {
         let temp_dir = TempDir::new().unwrap();
         let path = temp_dir.path().join("types_table_without_index.db");
-        {
-            let db = TempDatabase::new_with_existent_with_opts(
-                &path,
-                turso_core::DatabaseOpts::new().with_custom_types(true),
-            );
-            let conn = db.connect_limbo();
-            conn.execute("CREATE DOMAIN pos AS integer").unwrap();
-            conn.close().unwrap();
-        }
+        // Write the file with SQLite and not with Turso: SQLite cannot update
+        // the page checksums that Turso writes with the `checksum` feature.
+        // SQLite makes the index of a PRIMARY KEY, so create the table without
+        // it and then change its SQL to what older versions wrote.
         {
             let sqlite = rusqlite::Connection::open(&path).unwrap();
             sqlite
                 .execute_batch(
-                    "PRAGMA writable_schema = ON;
-                     DELETE FROM sqlite_schema WHERE type = 'index';",
+                    "CREATE TABLE __turso_internal_types(name TEXT, sql TEXT);
+                     INSERT INTO __turso_internal_types
+                      VALUES ('pos', 'CREATE DOMAIN pos AS integer');
+                     PRAGMA writable_schema = ON;
+                     UPDATE sqlite_schema
+                      SET sql = 'CREATE TABLE __turso_internal_types(name TEXT PRIMARY KEY, sql TEXT)'
+                      WHERE name = '__turso_internal_types';",
                 )
                 .unwrap();
         }
