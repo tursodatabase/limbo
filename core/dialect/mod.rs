@@ -377,6 +377,17 @@ pub trait Dialect: Send + Sync + 'static {
         false
     }
 
+    /// Whether RETURNING of an UPDATE or DELETE names the target table by its
+    /// table name when the target has an alias.
+    ///
+    /// SQLite resolves RETURNING through the table name, so with
+    /// `DELETE FROM t AS x` the term `t.a` works and `x.a` fails. PostgreSQL
+    /// resolves it through the alias, so `x.a` works and `t.a` is an invalid
+    /// reference to a FROM-clause entry.
+    fn returning_uses_table_name(&self) -> bool {
+        true
+    }
+
     /// Whether a sequence named without a schema in an expression stored in
     /// the schema is bound to the schema it is found in when the expression
     /// is created.

@@ -126,20 +126,20 @@ pub fn emit_function_call(
 pub fn process_returning_clause(
     returning: &mut [ast::ResultColumn],
     table_references: &mut TableReferences,
-    resolver: &Resolver<'_>,
 ) -> Result<Vec<ResultSetColumn>> {
     let mut result_columns = Vec::with_capacity(returning.len());
+    // plan_subqueries_from_returning bound the names, so they are not bound
+    // here again.
+    crate::translate::select::debug_assert_exprs_bound(returning.iter().filter_map(
+        |rc| match rc {
+            ast::ResultColumn::Expr(expr, _) => Some(expr.as_ref()),
+            ast::ResultColumn::Star | ast::ResultColumn::TableStar(_) => None,
+        },
+    ));
 
     for rc in returning.iter_mut() {
         match rc {
             ast::ResultColumn::Expr(expr, alias) => {
-                bind_and_rewrite_expr(
-                    expr,
-                    Some(table_references),
-                    &BindScope::default(),
-                    resolver,
-                )?;
-
                 let vec_size = expr_vector_size(expr)?;
                 if vec_size != 1 {
                     crate::bail_parse_error!(

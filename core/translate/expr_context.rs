@@ -147,6 +147,20 @@ impl ExprProperties for ExprContext<'_, '_> {
                 .ok_or_else(|| LimboError::ParseError("column not found".to_string()))?;
             return Ok(column_collation(column));
         }
+        // A column that a register holds has the collation of the register.
+        // SQLite reads an upsert's `excluded.x` from a register with no
+        // collation (resolve.c lookupName, EXCLUDED_TABLE_NUMBER).
+        let column_expr = Expr::Column {
+            database: None,
+            table: source,
+            column,
+            is_rowid_alias: false,
+        };
+        if let Some((register, _)) = self.resolver.resolve_cached_expr_reg(&column_expr) {
+            if let Some(register_column) = self.resolver.register_columns.get(&register) {
+                return Ok(register_column.collation);
+            }
+        }
         self.tables.column_collation(source, column)
     }
 

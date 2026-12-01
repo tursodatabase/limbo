@@ -1,0 +1,42 @@
+@database :memory:
+
+# In PostgreSQL, the alias of an UPDATE or DELETE target hides the table
+# name, also in RETURNING. SQLite resolves RETURNING through the table name
+# (see sqlite/conformance/sqlite-sqltests/returning.sqltest).
+
+setup data {
+    CREATE TABLE t(a INT, b INT);
+    CREATE TABLE u(a INT);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    INSERT INTO u VALUES (1), (1), (2);
+}
+
+@setup data
+test delete-returning-names-target-by-alias {
+    DELETE FROM t AS x WHERE a = 1 RETURNING x.a, a, x.b, (SELECT count(*) FROM u WHERE u.a = x.a);
+}
+expect {
+    1|1|10|2
+}
+
+@setup data
+test delete-returning-cannot-name-aliased-target-by-table-name {
+    DELETE FROM t AS x WHERE a = 1 RETURNING t.a;
+}
+@sqlstate 42P01
+expect error {}
+
+@setup data
+test update-returning-names-target-by-alias {
+    UPDATE t AS x SET b = 11 WHERE a = 1 RETURNING x.a, b, x.b, (SELECT count(*) FROM u WHERE u.a = x.a);
+}
+expect {
+    1|11|11|2
+}
+
+@setup data
+test update-returning-cannot-name-aliased-target-by-table-name {
+    UPDATE t AS x SET b = 11 WHERE a = 1 RETURNING t.a;
+}
+@sqlstate 42P01
+expect error {}

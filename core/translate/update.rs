@@ -522,9 +522,11 @@ fn prepare_update_plan(
         // SQLite resolves RETURNING columns for an aliased UPDATE target through the
         // base table name, not the UPDATE alias. Keep the target table in scope, but
         // under its schema name so `RETURNING t.col` works while `RETURNING alias.col`
-        // still fails.
-        returning_target.identifier = table_name.to_string();
-        returning_target.has_alias = false;
+        // still fails. PostgreSQL keeps the alias.
+        if resolver.catalog.dialect.returning_uses_table_name() {
+            returning_target.identifier = table_name.to_string();
+            returning_target.has_alias = false;
+        }
         let mut returning_table_references = TableReferences::new(
             vec![returning_target],
             read_scope_tables.outer_query_refs().to_vec(),
@@ -539,11 +541,7 @@ fn prepare_update_plan(
             connection,
         )?;
 
-        process_returning_clause(
-            &mut body.returning,
-            &mut returning_table_references,
-            resolver,
-        )?
+        process_returning_clause(&mut body.returning, &mut returning_table_references)?
     } else {
         vec![]
     };

@@ -32,6 +32,11 @@ pub struct BindScope<'a> {
     pub aliases_before_columns: bool,
     /// Joined tables of the query that the clause cannot name.
     pub hidden_tables: &'a [TableInternalId],
+    /// Tables of the clause that are a row in registers, in no FROM clause:
+    /// the `excluded` row of an upsert's DO UPDATE (SQLite's NC_UUpsert in
+    /// resolve.c lookupName) and the row of RETURNING (NC_UBaseReg in
+    /// trigger.c codeReturningTrigger).
+    pub pseudo_tables: &'a [TableInternalId],
     /// The clause of the enclosing query that contains this query.
     pub parent: Option<&'a BindScope<'a>>,
     /// The scope is the tables on the left of a LATERAL subquery, which the
@@ -253,14 +258,7 @@ pub fn bind_and_rewrite_expr(
     scope: &BindScope<'_>,
     resolver: &Resolver<'_>,
 ) -> Result<()> {
-    bind_names(
-        top_level_expr,
-        referenced_tables,
-        scope,
-        resolver,
-        false,
-        None,
-    )
+    bind_names(top_level_expr, referenced_tables, scope, resolver, None)
 }
 
 /// Like [bind_and_rewrite_expr], and also binds each subquery expression and
@@ -278,24 +276,7 @@ pub fn bind_names_and_subqueries(
         referenced_tables,
         scope,
         resolver,
-        false,
         Some((program, connection)),
-    )
-}
-
-/// Runs the checks of [bind_and_rewrite_expr] on an expression whose names are
-/// bound later, when the tables it reads are known: an upsert's DO UPDATE.
-pub fn rewrite_expr_leaving_names_unbound(
-    top_level_expr: &mut ast::Expr,
-    resolver: &Resolver<'_>,
-) -> Result<()> {
-    bind_names(
-        top_level_expr,
-        None,
-        &BindScope::default(),
-        resolver,
-        true,
-        None,
     )
 }
 
@@ -305,7 +286,6 @@ fn bind_names(
     mut referenced_tables: Option<&mut TableReferences>,
     scope: &BindScope<'_>,
     resolver: &Resolver<'_>,
-    leave_names_unbound: bool,
     mut planning: Option<(&mut ProgramBuilder, &Arc<crate::Connection>)>,
 ) -> Result<()> {
     let excluded = scope.hidden_tables;
@@ -314,10 +294,6 @@ fn bind_names(
         &mut |expr: &mut ast::Expr| -> Result<WalkControl> {
             match expr {
                 Expr::Subquery(_) | Expr::Exists(_) | Expr::InSelect { .. } => {
-                    // DO UPDATE binds its subqueries later, with the tables of the upsert.
-                    if leave_names_unbound {
-                        return Ok(WalkControl::Continue);
-                    }
                     // Callers that pass no ProgramBuilder refuse subqueries before
                     // binding, as SQLite's resolve.c notValidImpl does for CHECK
                     // constraints, generated columns and index expressions.
@@ -338,9 +314,6 @@ fn bind_names(
                 Expr::Id(id) => {
                     crate::stack::trace_stack!("bind_id");
                     let Some(referenced_tables) = &mut referenced_tables else {
-                        if leave_names_unbound {
-                            return Ok(WalkControl::Continue);
-                        }
                         crate::bail_parse_error!("no such column: {}", id.as_str());
                     };
                     let normalized_id = normalize_ident(id.as_str());
@@ -477,9 +450,6 @@ fn bind_names(
                     // not hide a matching column in an outer scope.
                     tracing::debug!("bind_and_rewrite_expr({:?}, {:?})", tbl, id);
                     let Some(referenced_tables) = &mut referenced_tables else {
-                        if leave_names_unbound {
-                            return Ok(WalkControl::Continue);
-                        }
                         crate::bail_parse_error!(
                             "no such column: {}.{}",
                             tbl.as_str(),
@@ -573,9 +543,6 @@ fn bind_names(
                     let db_name_clone = db_name.clone();
 
                     let Some(referenced_tables) = &mut referenced_tables else {
-                        if leave_names_unbound {
-                            return Ok(WalkControl::Continue);
-                        }
                         crate::bail_parse_error!(
                             "no such column: {}.{}.{}",
                             db_name_str,
@@ -606,16 +573,23 @@ fn bind_names(
                             &normalized_col_name,
                             scope,
                         )? {
-                            QualifiedNameMatch::Found(table_id, column) => {
+                            // SQLite finds a pseudo table only by an
+                            // unqualified table name (resolve.c lookupName).
+                            QualifiedNameMatch::Found(table_id, column)
+                                if !std::iter::successors(Some(scope), |s| s.parent)
+                                    .any(|s| s.pseudo_tables.contains(&table_id)) =>
+                            {
                                 bind_qualified_name(expr, referenced_tables, table_id, column);
                                 return Ok(WalkControl::Continue);
                             }
-                            QualifiedNameMatch::NoColumn => crate::bail_parse_error!(
-                                "no such column: {}.{}.{}",
-                                db_name_str,
-                                tbl_name_str,
-                                col_name_str
-                            ),
+                            QualifiedNameMatch::Found(..) | QualifiedNameMatch::NoColumn => {
+                                crate::bail_parse_error!(
+                                    "no such column: {}.{}.{}",
+                                    db_name_str,
+                                    tbl_name_str,
+                                    col_name_str
+                                )
+                            }
                             QualifiedNameMatch::Ambiguous => crate::bail_parse_error!(
                                 "ambiguous column name: {}.{}.{}",
                                 db_name_str,
@@ -843,7 +817,6 @@ fn bind_names(
                         referenced_tables.as_deref_mut(),
                         &components_scope,
                         resolver,
-                        leave_names_unbound,
                         planning
                             .as_mut()
                             .map(|(program, connection)| (&mut **program, *connection)),
@@ -904,7 +877,6 @@ fn bind_names(
                     referenced_tables.as_deref_mut(),
                     &arguments_scope,
                     resolver,
-                    leave_names_unbound,
                     planning
                         .as_mut()
                         .map(|(program, connection)| (&mut **program, *connection)),
@@ -977,6 +949,14 @@ fn bind_names(
             let (Expr::Column { table, .. } | Expr::RowId { table, .. }) = read else {
                 return Ok(WalkControl::Continue);
             };
+            // sqlite3ReferencesSrcList looks only in FROM clauses, so a read
+            // of a pseudo table (NC_UUpsert, NC_UBaseReg) does not move an
+            // aggregate call out of its query.
+            if std::iter::successors(Some(scope), |scope| scope.parent)
+                .any(|scope| scope.pseudo_tables.contains(table))
+            {
+                return Ok(WalkControl::Continue);
+            }
             let depth = tables
                 .find_outer_query_ref_by_internal_id(*table)
                 .map_or(0, |outer| outer.scope_depth + 1);

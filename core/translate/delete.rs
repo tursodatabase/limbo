@@ -350,6 +350,17 @@ pub fn prepare_delete_plan(
     // Plan subqueries in RETURNING expressions before processing
     // (so SubqueryResult nodes are cloned into result_columns)
     let mut non_from_clause_subqueries = vec![];
+    // As for UPDATE, SQLite resolves RETURNING through the table name, not
+    // through the alias of the target, so `RETURNING alias.col` fails.
+    // PostgreSQL keeps the alias.
+    let uses_table_name = resolver.catalog.dialect.returning_uses_table_name();
+    let target = &mut table_references.joined_tables_mut()[0];
+    let alias = target.identifier.clone();
+    let has_alias = target.has_alias;
+    if uses_table_name {
+        target.identifier = target.table.name().to_string();
+        target.has_alias = false;
+    }
     plan_subqueries_from_returning(
         program,
         &mut non_from_clause_subqueries,
@@ -359,8 +370,11 @@ pub fn prepare_delete_plan(
         resolver,
         connection,
     )?;
+    let target = &mut table_references.joined_tables_mut()[0];
+    target.identifier = alias;
+    target.has_alias = has_alias;
 
-    let result_columns = process_returning_clause(&mut returning, &mut table_references, resolver)?;
+    let result_columns = process_returning_clause(&mut returning, &mut table_references)?;
 
     // Check if there are DELETE triggers. If so, we need to materialize the write set into a RowSet first.
     // This is done in SQLite for all DELETE triggers on the affected table even if the trigger would not have an impact

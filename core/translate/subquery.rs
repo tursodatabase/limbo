@@ -707,13 +707,23 @@ pub fn plan_subqueries_from_returning(
         ast::ResultColumn::Expr(expr, _) => Some(expr.as_mut()),
         ast::ResultColumn::Star | ast::ResultColumn::TableStar(_) => None,
     });
+    // RETURNING reads the row the statement wrote, from registers, as
+    // SQLite's NC_UBaseReg.
+    let returned_row: Vec<_> = table_references
+        .joined_tables()
+        .iter()
+        .map(|table| table.internal_id)
+        .collect();
     bind_and_plan_subqueries(
         program,
         non_from_clause_subqueries,
         table_references,
         exprs,
         SubqueryOrigin::DmlReturning,
-        scope,
+        &BindScope {
+            pseudo_tables: &returned_row,
+            ..*scope
+        },
         resolver,
         connection,
     )

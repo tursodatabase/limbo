@@ -1581,6 +1581,14 @@ fn debug_assert_bound(
         .chain(distinct_on.iter().map(|expr| expr.as_ref()))
         .chain(plan.limit.as_deref())
         .chain(plan.offset.as_deref());
+    debug_assert_exprs_bound(exprs);
+}
+
+/// Asserts that `exprs` have no name or subquery left to bind.
+pub(crate) fn debug_assert_exprs_bound<'a>(exprs: impl Iterator<Item = &'a ast::Expr>) {
+    if !cfg!(debug_assertions) {
+        return;
+    }
     for expr in exprs {
         let _ = walk_expr(expr, &mut |e: &ast::Expr| {
             assert!(
