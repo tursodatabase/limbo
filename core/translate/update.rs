@@ -20,16 +20,14 @@ use crate::{
 };
 
 use super::emitter::emit_program;
+use super::expand::{collect_subquery_table_refs_in_expr, parse_from};
 use super::expr::process_returning_clause;
 use super::insert::column_default_expr;
 use super::optimizer::optimize_plan;
 use super::plan::{
     ColumnUsedMask, DmlSafety, JoinedTable, Plan, TableReferences, UpdatePlan, UpdateSetClause,
 };
-use super::planner::{
-    append_vtab_predicates_to_where_clause, collect_subquery_table_refs_in_expr, parse_from,
-    parse_where,
-};
+use super::planner::{append_vtab_predicates_to_where_clause, parse_where};
 use super::subquery::{
     mark_shared_cte_materialization_requirements, plan_subqueries_from_returning,
     plan_subqueries_from_update_sets, plan_subqueries_from_where_clause,

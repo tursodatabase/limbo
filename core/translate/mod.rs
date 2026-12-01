@@ -17,6 +17,7 @@ pub(crate) mod delete;
 pub(crate) mod display;
 pub(crate) mod emitter;
 pub mod eqp;
+pub(crate) mod expand;
 pub(crate) mod expr;
 pub(crate) mod expr_context;
 pub(crate) mod expression_index;

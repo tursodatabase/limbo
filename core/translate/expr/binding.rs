@@ -4,9 +4,10 @@ use crate::schema::{
     SCHEMA_TABLE_NAME, SCHEMA_TABLE_NAME_ALT, TEMP_SCHEMA_TABLE_NAME, TEMP_SCHEMA_TABLE_NAME_ALT,
 };
 use crate::translate::catalog::CatalogContext;
+use crate::translate::expand::expand_star;
 use crate::translate::plan::{
-    expand_star, is_schema_table, merge_columns, resolve_unqualified_column_except,
-    unqualified_column_sources, ColumnLookup, OuterQueryReference, ResolvedColumn,
+    is_schema_table, merge_columns, resolve_unqualified_column_except, unqualified_column_sources,
+    ColumnLookup, OuterQueryReference, ResolvedColumn,
 };
 
 /// The precedence of binding identifiers to columns.
@@ -558,13 +559,20 @@ pub fn bind_and_rewrite_expr_except<'a>(
                                     )?;
                                     let mut args: Vec<Box<ast::Expr>> = Vec::new();
                                     for column in star_columns {
-                                        let column_name = column
-                                            .alias
-                                            .expect("star expansion names every column");
+                                        let ast::ResultColumn::Expr(
+                                            column_expr,
+                                            Some(ast::As::As(column_name)),
+                                        ) = column
+                                        else {
+                                            unreachable!("star expansion names every column");
+                                        };
                                         args.push(Box::new(ast::Expr::Literal(
-                                            ast::Literal::String(format!("'{column_name}'")),
+                                            ast::Literal::String(format!(
+                                                "'{}'",
+                                                column_name.as_str()
+                                            )),
                                         )));
-                                        args.push(Box::new(column.expr));
+                                        args.push(column_expr);
                                     }
 
                                     // Replace FunctionCallStar with expanded FunctionCall
