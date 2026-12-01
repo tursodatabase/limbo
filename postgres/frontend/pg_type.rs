@@ -12,6 +12,7 @@ mod oid;
 mod oid_alias;
 mod regclass;
 mod regtype;
+mod temporal;
 mod uuid;
 mod vector;
 
@@ -21,6 +22,10 @@ pub(crate) use integer_operators::{register_integer_operator_functions, IntegerO
 pub(crate) use oid::{check_oid_range, oid_input};
 pub(crate) use regclass::{parse_regclass, RegClassInput};
 pub(crate) use regtype::{regtype_oid_of_text, regtype_text};
+pub(crate) use temporal::{
+    date_text, days_of_micros, micros_of_days, micros_of_timestamp, register_temporal_functions,
+    timestamp_of_micros, timestamp_text, Timestamptz,
+};
 pub(crate) use uuid::{canonical_uuid, random_uuid_text};
 pub(crate) use vector::{int2vector_value, oidvector_value, vector_text};
 
@@ -28,7 +33,7 @@ use crate::error::sqlstate_error;
 use crate::session::relation_lookup_namespaces;
 use std::sync::Arc;
 use turso_core::schema::{RelationKind, SchemaBuilder};
-use turso_core::types::{TextInput, Type};
+use turso_core::types::{TextInput, TextOutput, Type};
 use turso_core::{Connection, Result};
 use turso_pg_parser::sqlstate::{
     SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_SCHEMA_NAME, SQLSTATE_SYNTAX_ERROR,
@@ -205,12 +210,9 @@ pub(crate) static BUILT_IN_TYPES: [BuiltInType; 24] = built_in_types! {
     (869, "inet", "I", true, -1, false, "i", "m", 1041, ",", Support::NotRegistered(FormatName::Plain("inet")), InformationSchemaFacts::None),
     // FIXME(registered-types): varchar with a length is the type that core registers, and without a length it is the TEXT of the engine. A varchar type registered in the frontend, with its INPUT, replaces this.
     (1043, "varchar", "S", false, -1, false, "i", "x", 1015, ",", Support::NotRegistered(FormatName::Length("character varying")), InformationSchemaFacts::CharacterWithLength),
-    // FIXME(registered-types): date: the frontend uses the type that core registers, which reads text in its ENCODE and has no INPUT. A date type registered in the frontend, with its INPUT, replaces this. It has no array yet: `date[]` is refused, so typarray is 0 and not the 1182 of PostgreSQL.
-    (1082, "date", "D", false, 4, true, "i", "p", 0, ",", Support::NotRegistered(FormatName::Plain("date")), InformationSchemaFacts::Date),
-    // FIXME(registered-types): timestamp: the frontend uses the type that core registers, which reads text in its ENCODE and has no INPUT. A timestamp type registered in the frontend, with its INPUT, replaces this. It has no array yet: `timestamp[]` is refused, so typarray is 0 and not the 1115 of PostgreSQL.
-    (1114, "timestamp", "D", false, 8, true, "d", "p", 0, ",", Support::NotRegistered(FormatName::Plain("timestamp without time zone")), InformationSchemaFacts::Timestamp),
-    // FIXME(registered-types): timestamptz: the frontend uses the type that core registers, which reads text in its ENCODE and has no INPUT. A timestamptz type registered in the frontend, with its INPUT, replaces this. It has no array yet: `timestamptz[]` is refused, so typarray is 0 and not the 1185 of PostgreSQL.
-    (1184, "timestamptz", "D", true, 8, true, "d", "p", 0, ",", Support::NotRegistered(FormatName::Plain("timestamp with time zone")), InformationSchemaFacts::Timestamp),
+    (1082, "date", "D", false, 4, true, "i", "p", 0, ",", Support::Registered(&temporal::DATE), InformationSchemaFacts::Date),
+    (1114, "timestamp", "D", false, 8, true, "d", "p", 0, ",", Support::Registered(&temporal::TIMESTAMP), InformationSchemaFacts::Timestamp),
+    (1184, "timestamptz", "D", true, 8, true, "d", "p", 0, ",", Support::Registered(&temporal::TIMESTAMPTZ), InformationSchemaFacts::Timestamp),
     // FIXME(registered-types): numeric with a precision is the type that core registers, and without one it is the REAL of the engine, which does not keep all its digits. A numeric type registered in the frontend, with its INPUT, replaces this.
     (1700, "numeric", "N", false, -1, false, "i", "m", 1231, ",", Support::NotRegistered(FormatName::Numeric), InformationSchemaFacts::Numeric),
     (2205, "regclass", "N", false, 4, true, "i", "p", 2210, ",", Support::Registered(&oid_alias::OidAlias::RegClass), InformationSchemaFacts::None),
@@ -293,6 +295,16 @@ pub(crate) fn register_builtin_types(builder: SchemaBuilder) -> Result<SchemaBui
 pub fn type_input(oid: i64) -> Option<TextInput> {
     match built_in_type(oid)?.support {
         Support::Registered(registered) => registered.input(),
+        Support::NotRegistered(_) => None,
+    }
+}
+
+/// The OUTPUT of the built-in type whose pg_type row has `oid`: the function
+/// that writes a value of the type as text. None for a type that has no OUTPUT
+/// yet.
+pub fn type_output(oid: i64) -> Option<TextOutput> {
+    match built_in_type(oid)?.support {
+        Support::Registered(registered) => registered.output(),
         Support::NotRegistered(_) => None,
     }
 }

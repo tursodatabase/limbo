@@ -59,6 +59,9 @@ pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<Oper
     };
     // FIXME(pg-catalog): `OPERATORS` has the row of `||` for text and bytea only, and none for `@>`, where PostgreSQL has rows for arrays, jsonb and a text next to any non-array type. Until it has them all, the engine runs these operators when no operand is bytea.
     if matches!(op, "||" | "@>") && !has_bytea(&types) {
+        if op == "||" && has_temporal(&types) {
+            return temporal_concat_choice(&types);
+        }
         return Ok(OperatorChoice::LeftToTheEngine);
     }
     if !is_run_by_core(op, &types) {
@@ -158,6 +161,26 @@ fn has_bytea(types: &[Option<Checked>]) -> bool {
     types.iter().flatten().any(|ty| ty.oid == BYTEA)
 }
 
+fn has_temporal(types: &[Option<Checked>]) -> bool {
+    types
+        .iter()
+        .flatten()
+        .any(|ty| matches!(ty.oid, DATE | TIMESTAMP | TIMESTAMPTZ))
+}
+
+/// The choice of `||` when an operand is a date, a timestamp or a
+/// timestamptz: the other operand is text, or a string literal or parameter,
+/// and the date or time is written as text with its output function before
+/// the engine joins the two texts. Any other operand is refused with 42883.
+fn temporal_concat_choice(types: &[Option<Checked>]) -> Result<OperatorChoice> {
+    let [left, right] = types else {
+        return Ok(OperatorChoice::LeftToTheEngine);
+    };
+    let oids = [left, right].map(|ty| ty.as_ref().map(|ty| ty.oid));
+    let is_temporal = |oid: Option<i64>| matches!(oid, Some(DATE | TIMESTAMP | TIMESTAMPTZ));
+    text_join_choice("||", oids, is_temporal(oids[0]))
+}
+
 /// The choice of the operator `op` when an operand is of type bytea:
 ///
 /// - The operands are bytea, or a string literal or parameter: the row of
@@ -178,10 +201,20 @@ fn bytea_operator_choice(op: &str, types: &[Option<Checked>]) -> Option<Result<O
             .find(|row| row.name == op && row.left == BYTEA && row.right == BYTEA)?;
         return Some(Ok(bytea_row_choice(row)));
     }
-    let bytea_is_left = oids[0] == Some(BYTEA);
-    let other = if bytea_is_left { oids[1] } else { oids[0] };
-    // FIXME(pg-catalog): PostgreSQL has the rows `anynonarray || text` (2780, `anytextcat`) and `text || anynonarray` (2779, `textanycat`) for this, and their functions convert the operand with its output function. Their operand type is a pseudo-type, which pg_type of tursopg does not have, so the rows are not in `OPERATORS` and this hand-codes them for bytea. A pg_type with the pseudo-types lets the rows decide, for every type.
-    let joins_text = op == "||" && other.is_some_and(|oid| implicitly_casts(oid, TEXT));
+    Some(text_join_choice(op, oids, oids[0] == Some(BYTEA)))
+}
+
+/// The choice of `||` for an operand that is not text, bytea or a date or
+/// time, which the other operand, text or of unknown type, joins as text.
+/// `converted_is_left` says which operand is the one that is written as text.
+fn text_join_choice(
+    op: &str,
+    oids: [Option<i64>; 2],
+    converted_is_left: bool,
+) -> Result<OperatorChoice> {
+    let other = if converted_is_left { oids[1] } else { oids[0] };
+    // FIXME(pg-catalog): PostgreSQL has the rows `anynonarray || text` (2780, `anytextcat`) and `text || anynonarray` (2779, `textanycat`) for this, and their functions convert the operand with its output function. Their operand type is a pseudo-type, which pg_type of tursopg does not have, so the rows are not in `OPERATORS` and this hand-codes them for bytea, date, timestamp and timestamptz. A pg_type with the pseudo-types lets the rows decide, for every type.
+    let joins_text = op == "||" && other.is_none_or(|oid| implicitly_casts(oid, TEXT));
     if !joins_text {
         let names: Vec<String> = oids
             .iter()
@@ -191,19 +224,19 @@ fn bytea_operator_choice(op: &str, types: &[Option<Checked>]) -> Option<Result<O
             })
             .collect();
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
-        return Some(Err(undefined_operator_of(op, &names)));
+        return Err(undefined_operator_of(op, &names));
     }
     let text = ast::Type {
         name: "text".to_string(),
         size: None,
         array_dimensions: 0,
     };
-    Some(Ok(OperatorChoice::Chosen(ChosenOperator {
-        id: if bytea_is_left { 2780 } else { 2779 },
+    Ok(OperatorChoice::Chosen(ChosenOperator {
+        id: if converted_is_left { 2780 } else { 2779 },
         operands: vec![text.clone(), text],
-        cast_operands: vec![bytea_is_left, !bytea_is_left],
+        cast_operands: vec![converted_is_left, !converted_is_left],
         function: None,
-    })))
+    }))
 }
 
 /// The choice of the row `row` of bytea: both operands are read as bytea.

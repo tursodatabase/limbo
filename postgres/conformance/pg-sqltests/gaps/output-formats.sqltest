@@ -525,7 +525,7 @@ test json-object-two-arguments-of-timestamptz {
 @sqlstate 42883
 expect error {}
 expect @tursopg {
-    {"ts":"2026-10-08 12:00:00.123456"}
+    {"ts":844776000123456}
 }
 
 # json_group_array is a SQLite aggregate. PostgreSQL has no such function and
@@ -540,7 +540,7 @@ test json-group-array-of-timestamptz {
 @sqlstate 42883
 expect error {}
 expect @tursopg {
-    ["2026-10-08 12:00:00.123456"]
+    [844776000123456]
 }
 
 # json_object(keys text[], values text[]) is PostgreSQL's json_object.

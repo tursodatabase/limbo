@@ -25,7 +25,6 @@ expect {
 }
 
 # Concatenation converts the value with the same cast.
-@compat-gap "cast:timestamptz -> text"
 test stored-timestamptz-concat {
     CREATE TABLE t (id int, created_at timestamptz);
     INSERT INTO t VALUES (1, '2026-01-01 10:00:00.25+02');
@@ -33,9 +32,6 @@ test stored-timestamptz-concat {
 }
 expect {
     at 2026-01-01 08:00:00.25+00
-}
-expect @tursopg {
-    at 2026-01-01 08:00:00.25
 }
 
 test where-timestamptz-text-compare {
@@ -49,15 +45,11 @@ expect {
     3
 }
 
-@compat-gap "type:_timestamptz"
 test array-agg-timestamptz-output {
     SELECT (SELECT array_agg(x) FROM (VALUES (timestamptz '2026-01-31 10:00Z')) v(x));
 }
 expect {
     {"2026-01-31 10:00:00+00"}
-}
-expect @tursopg {
-    {"2026-01-31 10:00:00"}
 }
 
 @compat-gap "function:format"
@@ -68,7 +60,7 @@ expect {
     2026-01-31 10:00:00+00
 }
 expect @tursopg {
-    2026-01-31 10:00:00
+    823168800000000
 }
 
 @compat-gap "function:concat"
@@ -79,7 +71,7 @@ expect {
     at 2026-01-31 10:00:00+00
 }
 expect @tursopg {
-    at 2026-01-31 10:00:00
+    at 823168800000000
 }
 
 test insert-integer-into-timestamptz {
@@ -422,7 +414,7 @@ test avg-timestamptz {
 @sqlstate 42883
 expect error {}
 expect @tursopg {
-    2026.0
+    820590000000000.0
 }
 
 @compat-gap "function:percentile_disc"
@@ -435,7 +427,7 @@ expect {
     2026-01-01 09:00:00+00
 }
 expect @tursopg {
-    2026-01-01 09:00:00
+    820573200000000
 }
 
 test date-trunc-day {
@@ -793,15 +785,11 @@ test insert-integer-into-timestamp-column {
 expect error {}
 
 # PostgreSQL has no casts between date or time types and numbers.
-@compat-gap "cast:int4 -> date"
 test cast-integer-to-date {
     SELECT 20200101::date;
 }
 @sqlstate 42846
 expect error {}
-expect @tursopg {
-    2020-01-01
-}
 
 # PostgreSQL finds no common type for an integer and a timestamp in one VALUES
 # column; tursopg accepts them.
@@ -813,9 +801,8 @@ test in-values-mixing-integer-and-timestamp {
 }
 @sqlstate 42804
 expect error {}
-expect @tursopg {
-    t
-}
+@sqlstate 42883
+expect @tursopg error {}
 
 # tursopg refuses at compile time with 0A000 because it cannot tell which types
 # have the operator.
@@ -860,7 +847,7 @@ expect error {
     function sum\(date\) does not exist
 }
 expect @tursopg {
-    2020.0
+    7305
 }
 
 @compat-gap "function:avg"
@@ -874,7 +861,7 @@ expect error {
     function avg\(date\) does not exist
 }
 expect @tursopg {
-    2020.0
+    7305.0
 }
 
 @compat-gap "function:abs"
@@ -886,7 +873,7 @@ expect error {
     function abs\(date\) does not exist
 }
 expect @tursopg {
-    2020.0
+    7305
 }
 
 # length has no date version in PostgreSQL. tursopg applies it to the text
@@ -900,7 +887,7 @@ expect error {
     function length\(date\) does not exist
 }
 expect @tursopg {
-    10
+    4
 }
 
 # PostgreSQL has no LIKE operator for a date.

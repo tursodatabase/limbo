@@ -11,15 +11,19 @@
 use crate::catalog::regclass_text;
 use crate::error::sqlstate_error;
 use crate::functions::{built_in_input_error, float8_text};
-use crate::pg_type::{bytea_to_int, check_oid_range, int_to_bytea, type_input, IntegerType};
+use crate::pg_type::{
+    bytea_to_int, check_oid_range, days_of_micros, int_to_bytea, micros_of_days, type_input,
+    type_output, IntegerType,
+};
 use crate::pg_type::{regtype_text, vector_text};
-use crate::text::{encode_bytea, value_text, TextType};
+use crate::text::encode_bytea;
 use std::sync::Arc;
 use turso_core::dialect::CastContext;
 use turso_core::{Connection, LimboError, Numeric, Result, Value};
 use turso_pg_parser::sqlstate::{
-    SQLSTATE_CANNOT_COERCE, SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_FEATURE_NOT_SUPPORTED,
-    SQLSTATE_INVALID_TEXT_REPRESENTATION, SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+    SQLSTATE_CANNOT_COERCE, SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_DATETIME_FIELD_OVERFLOW,
+    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_TEXT_REPRESENTATION,
+    SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +43,7 @@ pub(crate) enum CastType {
     Int2Vector,
     OidVector,
     Bytea,
+    Date,
     Timestamp,
     TimestampTz,
 }
@@ -61,6 +66,7 @@ impl CastType {
             Self::Int2Vector => "int2vector",
             Self::OidVector => "oidvector",
             Self::Bytea => "bytea",
+            Self::Date => "date",
             Self::Timestamp => "timestamp",
             Self::TimestampTz => "timestamptz",
         }
@@ -88,6 +94,7 @@ impl CastType {
             "int2vector" => Self::Int2Vector,
             "oidvector" => Self::OidVector,
             "bytea" => Self::Bytea,
+            "date" => Self::Date,
             "timestamp" => Self::Timestamp,
             "timestamptz" => Self::TimestampTz,
             _ => return None,
@@ -210,6 +217,10 @@ const CASTS: &[Cast] = &[
     cast(Numeric, Float8, I),
     cast(Timestamp, TimestampTz, I),
     cast(TimestampTz, Timestamp, A),
+    cast(Date, Timestamp, I),
+    cast(Date, TimestampTz, I),
+    cast(Timestamp, Date, A),
+    cast(TimestampTz, Date, A),
 ];
 
 /// The `oid` of the first row of `pg_cast`.
@@ -298,16 +309,24 @@ pub(crate) fn convert(
     source: CastType,
     target: CastType,
 ) -> Result<Value> {
-    if let (Value::Text(text), CastType::Text, Some(read)) =
-        (value, source, type_input(target.oid()))
-    {
-        return read(Some(connection), text.as_str());
+    if let (CastType::Text, Some(read)) = (source, type_input(target.oid())) {
+        match value {
+            Value::Text(text) => return read(Some(connection), text.as_str()),
+            // FIXME(pg-catalog): The server binds a parameter of unknown type whose text is a number as a number, so a cast of it to a date or time reads the number as its text. A typed expression tree gives the parameter the type of its context, and its text reaches the INPUT.
+            Value::Numeric(_) if matches!(target, Date | Timestamp | TimestampTz) => {
+                return read(Some(connection), &value.to_string())
+            }
+            _ => {}
+        }
     }
     if let (Bytea, Some(target)) = (source, target.integer_type()) {
         return from_bytea(value, target);
     }
     if let (Some(source), Bytea) = (source.integer_type(), target) {
         return to_bytea(value, source);
+    }
+    if let (Date | Timestamp | TimestampTz, Date | Timestamp | TimestampTz) = (source, target) {
+        return between_date_and_timestamp(value, source, target);
     }
     if target.is_integer() {
         return to_integer(value, source, target);
@@ -323,6 +342,27 @@ pub(crate) fn convert(
         Bool => to_bool(value),
         _ => Ok(value.clone()),
     }
+}
+
+/// A date is the days since 2000-01-01 and a timestamp or timestamptz the
+/// microseconds since then, so a date is the start of its day and a
+/// timestamp is in the day that it falls in. A timestamp and a timestamptz are
+/// the same number, because the session time zone is UTC.
+fn between_date_and_timestamp(value: &Value, source: CastType, target: CastType) -> Result<Value> {
+    let Value::Numeric(Numeric::Integer(stored)) = value else {
+        return Ok(value.clone());
+    };
+    Ok(Value::from_i64(match (source, target) {
+        (Date, _) => micros_of_days(*stored).ok_or_else(|| {
+            sqlstate_error(
+                SQLSTATE_DATETIME_FIELD_OVERFLOW,
+                "date out of range for timestamp",
+                None,
+            )
+        })?,
+        (_, Date) => days_of_micros(*stored),
+        _ => *stored,
+    }))
 }
 
 fn from_bytea(value: &Value, target: IntegerType) -> Result<Value> {
@@ -532,6 +572,13 @@ fn to_text(connection: &Arc<Connection>, value: &Value, source: CastType) -> Res
         }
         (Value::Numeric(Numeric::Integer(n)), CastType::RegClass) => regclass_text(connection, *n),
         (Value::Numeric(Numeric::Integer(n)), CastType::RegType) => regtype_text(connection, *n),
+        (
+            Value::Numeric(Numeric::Integer(_)),
+            CastType::Date | CastType::Timestamp | CastType::TimestampTz,
+        ) => {
+            let output = type_output(source.oid()).expect("the temporal types have an OUTPUT");
+            output(value)?
+        }
         (Value::Numeric(Numeric::Integer(n)), _) => n.to_string(),
         // FIXME(pg-catalog): A numeric without a type modifier is REAL, which is read as float8, so `1.0::numeric::text` is `1` where PostgreSQL gives `1.0`. A registered numeric type that needs no modifier gives the value its own output function.
         // FIXME(pg-catalog): Core types a float4 expression REAL, which is read as float8, so no float4 value gets here and `1e6::float4::text` is `1000000` where PostgreSQL gives `1e+06`. A registered float4 type gives the value its own output function.
@@ -542,12 +589,6 @@ fn to_text(connection: &Arc<Connection>, value: &Value, source: CastType) -> Res
         (Value::Blob(bytes), CastType::Int2Vector | CastType::OidVector) => {
             match vector_text(bytes) {
                 Some(text) => text,
-                None => return Ok(value.clone()),
-            }
-        }
-        (Value::Text(_), CastType::TimestampTz) => {
-            match value_text(value, TextType::TimestampTz, connection) {
-                Some(text) => text.into_owned(),
                 None => return Ok(value.clone()),
             }
         }

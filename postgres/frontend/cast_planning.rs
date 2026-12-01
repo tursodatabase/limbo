@@ -108,9 +108,11 @@ fn table_cast(
         CastContext::Assignment => NamePlace::Column,
         _ => NamePlace::CastTarget,
     };
-    let CastRule::Table(target) = cast_rule(target, target_place)? else {
+    let CastRule::Table(target_type) = cast_rule(target, target_place)? else {
+        refuse_temporal_to_lowered_numeric(source, target, context)?;
         return Ok(None);
     };
+    let target = target_type;
     let mut source_is_a_guess = false;
     let (source, context) = match source() {
         // A string literal or a parameter takes the input of the target type.
@@ -139,6 +141,30 @@ fn table_cast(
         context,
         source_is_a_guess,
     }))
+}
+
+/// FIXME(pg-catalog): A CAST to numeric without a type modifier is a CAST to REAL, which the engine decides, so the cast table does not see the target. This reads the target as numeric to refuse the casts from date, timestamp and timestamptz, which pg_cast has no row for. A registered numeric type that needs no modifier lets `CASTS` decide every cast to numeric.
+/// Fails as PostgreSQL does when a date, timestamp or timestamptz is cast to
+/// the REAL that stands for numeric, decimal or money.
+fn refuse_temporal_to_lowered_numeric(
+    source: &dyn Fn() -> CastSource,
+    target: &TypeRef,
+    context: CastContext,
+) -> Result<()> {
+    let is_lowered_real = target.array_dimensions == 0
+        && matches!(&target.identity, TypeIdentity::Name(name) if name.eq_ignore_ascii_case("real"));
+    if !is_lowered_real {
+        return Ok(());
+    }
+    let CastSource::Typed(source) = source() else {
+        return Ok(());
+    };
+    if let CastRule::Table(source @ (Date | Timestamp | TimestampTz)) =
+        cast_rule(&source, NamePlace::Value)?
+    {
+        resolve(source, Numeric, context)?;
+    }
+    Ok(())
 }
 
 /// PostgreSQL has no cast from an array to int2vector or oidvector.
@@ -194,12 +220,12 @@ fn type_arg(arg: &Register) -> Option<CastType> {
 }
 
 /// Whether the engine's own store of the value as the target type gives the
-/// right value, which makes the conversion function unnecessary: the type
-/// checks and encodes a value that is text.
+/// right value, which makes the conversion function unnecessary: a timestamp
+/// is the same number as a timestamptz.
 fn needs_conversion(source: CastType, target: CastType) -> bool {
     !matches!(
         (source, target),
-        (Text, Timestamp | TimestampTz) | (Timestamp | TimestampTz, Timestamp | TimestampTz)
+        (Timestamp | TimestampTz, Timestamp | TimestampTz)
     )
 }
 
@@ -265,6 +291,7 @@ fn registered_cast_type(name: &str) -> Option<CastType> {
         "int2vector" => Int2Vector,
         "oidvector" => OidVector,
         "bytea" => Bytea,
+        "date" => Date,
         "timestamp" => Timestamp,
         "timestamptz" => TimestampTz,
         // FIXME(pg-catalog): numeric is registered only with a type modifier. Without one it is REAL, which `is_lowered_type_name` leaves to the engine. A numeric type that needs no modifier lets every numeric go through CASTS.
@@ -309,10 +336,9 @@ fn named_cast_type(name: &str, place: NamePlace) -> Option<CastType> {
     })
 }
 
-/// FIXME(pg-catalog): These built-in types have no rows in `CASTS`, so the engine decides their casts by `Dialect::text_input_types_refuse_other_kinds` and `check_cast_from_text_input_type` of core, and by the CAST function of the type. A type moves from this list to `CASTS` when its pg_cast rows and their conversions are written: date and time first, then json and jsonb, then inet, cidr and the macaddr types. bytea and the reg types other than regclass and regtype need a registered type first. The list is empty when every built-in type is in pg_type and pg_cast.
+/// FIXME(pg-catalog): These built-in types have no rows in `CASTS`, so the engine decides their casts by `Dialect::text_input_types_refuse_other_kinds` and `check_cast_from_text_input_type` of core, and by the CAST function of the type. A type moves from this list to `CASTS` when its pg_cast rows and their conversions are written: time first, then json and jsonb, then inet, cidr and the macaddr types. bytea and the reg types other than regclass and regtype need a registered type first. The list is empty when every built-in type is in pg_type and pg_cast.
 /// The built-in types whose casts the engine decides.
 const ENGINE_RULE_TYPES: &[&str] = &[
-    "date",
     "time",
     "json",
     "jsonb",

@@ -12,16 +12,14 @@ use turso_core::types::TextOutput;
 use turso_core::{ColumnTypeKind, Connection, Numeric, Value};
 
 /// How the values of a column are written as PostgreSQL text. turso_pg stores
-/// a boolean as an integer and a timestamptz as text without its offset, so
-/// for these columns the stored value is not the text.
+/// a boolean as an integer and a timestamptz as microseconds, so for these
+/// columns the stored value is not the text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextType {
     /// The stored value as it is.
     Plain,
     /// The value prints as the OUTPUT of its type.
     Output(TextOutput),
-    /// Text without an offset gets `+00`.
-    TimestampTz,
     /// An integer prints as the name of the relation that has it as oid.
     RegClass,
     /// An integer prints as the name of the type that has it as oid.
@@ -49,7 +47,6 @@ impl TextType {
             .chain(info.base_type.as_deref())
             .find_map(
                 |name| match (name.to_ascii_uppercase().as_str(), info.array_dimensions) {
-                    ("TIMESTAMPTZ", 0) => Some(TextType::TimestampTz),
                     ("REGCLASS", 0) => Some(TextType::RegClass),
                     ("REGTYPE", 0) => Some(TextType::RegType),
                     ("INT2VECTOR" | "OIDVECTOR", 0) => Some(TextType::Vector),
@@ -82,20 +79,7 @@ pub fn value_text<'a>(
         }
         Value::Numeric(Numeric::Integer(i)) => Cow::Owned(pgwire_text::encode_integer(*i)),
         Value::Numeric(Numeric::Float(f)) => Cow::Owned(pgwire_text::format_f64(f64::from(*f))),
-        Value::Text(text) => {
-            let text = text.as_str();
-            // A timestamptz stored without an offset is in UTC. The `+00`
-            // makes clients read it as UTC, not as local time.
-            if text_type == TextType::TimestampTz
-                && !text.contains('+')
-                && !text.contains('Z')
-                && !text.ends_with("-00")
-            {
-                Cow::Owned(format!("{text}+00"))
-            } else {
-                Cow::Borrowed(text)
-            }
-        }
+        Value::Text(text) => Cow::Borrowed(text.as_str()),
         Value::Blob(bytes) if text_type == TextType::Vector => match vector_text(bytes) {
             Some(text) => Cow::Owned(text),
             None => Cow::Owned(pgwire_text::encode_bytea(bytes, false)),
