@@ -270,11 +270,6 @@ impl SqlGenBackend {
         // give a column a value whose type or size literals never have, which
         // hits these differences (a 60-run matrix with expressions enabled
         // failed 8 runs, all of them for these reasons):
-        //   - Turso bug: Turso applies the statement's conflict clause to a
-        //     STRICT type error. `CREATE TABLE t(a INTEGER PRIMARY KEY, b
-        //     BLOB) STRICT; INSERT OR FAIL INTO t VALUES (1, x'01'), (2, 5);`
-        //     leaves row 1 in Turso; SQLite removes it. Fixed on branch
-        //     fix-strict-type-check-conflict-order.
         //   - SQLite 3.50.4 bug, fixed in 3.54.1: inside a transaction,
         //     `INSERT INTO p(id, tag) VALUES (1, 'a'), ('zz', 'c') ON CONFLICT
         //     DO NOTHING` on `p(id INTEGER PRIMARY KEY, tag)` fails with

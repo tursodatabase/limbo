@@ -317,7 +317,6 @@ pub fn generate_insert<C: Capabilities>(
         insert_config.or_replace_probability,
         insert_config.or_ignore_probability,
         true,
-        !table.strict,
     );
 
     // The rows come from VALUES or from a SELECT of another table.
@@ -529,7 +528,6 @@ pub fn generate_update<C: Capabilities>(
             update_config.or_replace_probability,
             update_config.or_ignore_probability,
             !in_trigger,
-            !table.strict,
         );
 
         // Generate SET clause
@@ -932,22 +930,11 @@ fn generate_from_column_ref(
 /// multi-row UPDATE visits rows. OR FAIL keeps the rows updated before the
 /// conflicting one, so the surviving rows depend on that order. Callers whose
 /// result would then be order-dependent pass `false`.
-///
-/// `allow_rollback` gates OR ROLLBACK. Callers pass `false` for a STRICT
-/// table.
-/// Turso bug: Turso applies OR ROLLBACK to the error for a value of the wrong
-/// type in a STRICT column and rolls back the transaction. SQLite ends only
-/// the statement for that error, as for ABORT:
-///   CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER) STRICT;
-///   BEGIN; INSERT INTO t VALUES (1, 1);
-///   INSERT OR ROLLBACK INTO t VALUES (2, 'x'); COMMIT;
-/// SQLite keeps row 1; Turso loses it and COMMIT fails.
 fn generate_conflict_clause(
     ctx: &mut Context,
     or_replace_prob: f64,
     or_ignore_prob: f64,
     allow_fail: bool,
-    allow_rollback: bool,
 ) -> Option<ConflictClause> {
     // Total probability of getting any conflict clause
     let total_prob = or_replace_prob + or_ignore_prob;
@@ -966,14 +953,13 @@ fn generate_conflict_clause(
     let ignore_w = (or_ignore_prob * 100.0) as u32;
     let other_w = ((replace_w + ignore_w) / 3).max(1);
     let fail_w = if allow_fail { other_w } else { 0 };
-    let rollback_w = if allow_rollback { other_w } else { 0 };
 
     let items = [
         (ConflictClause::Replace, replace_w),
         (ConflictClause::Ignore, ignore_w),
         (ConflictClause::Abort, other_w),
         (ConflictClause::Fail, fail_w),
-        (ConflictClause::Rollback, rollback_w),
+        (ConflictClause::Rollback, other_w),
     ];
 
     let weights: Vec<u32> = items.iter().map(|(_, w)| *w).collect();
