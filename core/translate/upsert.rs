@@ -35,6 +35,7 @@ use crate::translate::trigger_exec::{
     fire_trigger, get_triggers_including_temp, has_triggers_including_temp, TriggerContext,
 };
 use crate::translate::update::{rowid_name_column_index, split_update_set_values};
+use crate::vdbe::affinity::Affinity;
 use crate::vdbe::insn::{to_u32, CmpInsFlags, ConstraintInfo};
 use crate::{
     bail_parse_error,
@@ -537,6 +538,17 @@ pub fn emit_upsert(
     }
     let num_cols = ctx.table.columns().len();
     let layout = ctx.table.column_layout()?;
+
+    // A conflict on the rowid starts DO UPDATE before the new values get their
+    // column affinities, but SQLite still turns an integer in a REAL column
+    // into a real for excluded.x (sqlite3UpsertDoUpdate in upsert.c).
+    for (idx, column) in ctx.table.columns().iter().enumerate() {
+        if column.affinity() == Affinity::Real && !column.is_rowid_alias() {
+            program.emit_insn(Insn::RealAffinity {
+                register: layout.to_register(insertion.first_col_register(), idx),
+            });
+        }
+    }
 
     let table_ref_id = table_references
         .joined_tables()

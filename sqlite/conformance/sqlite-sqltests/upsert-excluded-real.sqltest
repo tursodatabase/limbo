@@ -1,0 +1,13 @@
+@database :memory:
+
+# DO UPDATE turns an integer for a REAL column into a real for excluded.x, also
+# when a rowid conflict starts it before the other column affinities.
+test upsert-rowid-conflict-excluded-real-column-holds-real {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b REAL, c TEXT);
+    INSERT INTO t VALUES (0, 2, 'x');
+    INSERT INTO t VALUES (0, 3, 'y') ON CONFLICT(a) DO UPDATE SET c = typeof(excluded.b) || ',' || excluded.b || ',' || (SELECT typeof(excluded.b));
+    SELECT a, quote(b), c FROM t;
+}
+expect {
+    0|2.0|real,3.0,real
+}
