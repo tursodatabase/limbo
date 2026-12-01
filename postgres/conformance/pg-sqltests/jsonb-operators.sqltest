@@ -183,6 +183,18 @@ expect {
     4
 }
 
+# 500 levels is the most that the jsonb of core stores. Its code recurses
+# once for each level, and in a debug build a value of 500 levels needs more
+# stack than tokio gives a thread by default.
+test jsonb-arrow-of-column-nested-500-levels {
+    CREATE TABLE deep (j jsonb);
+    INSERT INTO deep VALUES ((repeat('[', 500) || repeat(']', 500))::jsonb);
+    SELECT length(j::text), length((j -> 0)::text) FROM deep;
+}
+expect {
+    1000|998
+}
+
 test jsonb-arrow-of-input-nested-1000-levels {
     SELECT length(((repeat('[', 1000) || repeat(']', 1000))::jsonb -> 0)::text);
 }

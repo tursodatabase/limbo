@@ -49,6 +49,13 @@ use pgwire::messages::{PgWireBackendMessage, PgWireFrontendMessage};
 use pgwire::tokio::process_socket;
 use pgwire::types::format::FormatOptions;
 
+/// The size of the stack of each thread of the server, on which statements
+/// run. It is the size of the stack of a main thread on Linux and macOS.
+/// tokio gives a thread 2 MiB, which is not sufficient: the jsonb code of
+/// core recurses once for each level of nesting, and in a debug build a value
+/// of 500 levels, the most that the jsonb of core stores, needs about 3 MiB.
+const THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;
+
 pub struct TursoPgServer {
     address: String,
     db_file: String,
@@ -79,7 +86,10 @@ impl TursoPgServer {
     }
 
     pub fn run(&self) -> anyhow::Result<()> {
-        let rt = tokio::runtime::Runtime::new()?;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_stack_size(THREAD_STACK_SIZE)
+            .build()?;
         rt.block_on(self.run_async())
     }
 
