@@ -662,11 +662,7 @@ async fn drive_operation_result(
 }
 
 fn is_sync_busy_error(error: &Error) -> bool {
-    match error {
-        Error::Busy(_) => true,
-        Error::Error(message) => message.contains("Database is busy"),
-        _ => false,
-    }
+    matches!(error, Error::Busy(_))
 }
 
 // Custom Future that integrates with TursoDatabaseAsyncOperation and our IO worker.
@@ -701,15 +697,7 @@ impl Future for AsyncOpFuture {
         // Try to resume the operation.
         match op.resume() {
             Ok(turso_sdk_kit::rsapi::TursoStatusCode::Done) => {
-                // Try to take the result (may be None).
-                let result = op.take_result().map(Some).or_else(|err| match err {
-                    turso_sdk_kit::rsapi::TursoError::Misuse(msg)
-                        if msg.contains("operation has no result") =>
-                    {
-                        Ok(None)
-                    }
-                    other => Err(Error::from(other)),
-                })?;
+                let result = op.take_result();
                 // Drop the op and complete.
                 this.op.take();
                 Poll::Ready(Ok(result))

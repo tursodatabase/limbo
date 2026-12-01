@@ -787,19 +787,16 @@ fn sync_operation_active(sync_busy: Option<&Arc<SyncBusyGate>>, connection: &Con
 
 fn map_sync_transient_error(
     sync_busy: Option<&Arc<SyncBusyGate>>,
-    error: TursoError,
+    error: LimboError,
 ) -> TursoError {
-    if sync_busy.is_none() {
-        return error;
-    }
     match error {
-        TursoError::Error(message)
-            if message == "Database schema changed"
-                || message.starts_with("I/O error: short read on page") =>
+        LimboError::SchemaUpdated
+        | LimboError::CompletionError(turso_core::CompletionError::ShortRead { .. })
+            if sync_busy.is_some() =>
         {
             sync_busy_error()
         }
-        other => other,
+        other => TursoError::from(other),
     }
 }
 
@@ -1193,7 +1190,7 @@ impl TursoConnection {
         sync_operation_active(self.sync_busy.as_ref(), &self.connection)
     }
 
-    fn map_sync_transient_error(&self, error: TursoError) -> TursoError {
+    fn map_sync_transient_error(&self, error: LimboError) -> TursoError {
         map_sync_transient_error(self.sync_busy.as_ref(), error)
     }
     /// Set busy timeout for the connection
@@ -1360,7 +1357,6 @@ impl TursoConnection {
         let statement = self
             .connection
             .prepare(sql)
-            .map_err(TursoError::from)
             .map_err(|error| self.map_sync_transient_error(error))?;
         Ok(self.new_statement(statement))
     }
@@ -1391,7 +1387,6 @@ impl TursoConnection {
         let statement = self
             .connection
             .prepare(sql_str)
-            .map_err(TursoError::from)
             .map_err(|error| self.map_sync_transient_error(error))?;
 
         // Cache it for future use
@@ -1419,7 +1414,6 @@ impl TursoConnection {
         match self
             .connection
             .consume_stmt(sql)
-            .map_err(TursoError::from)
             .map_err(|error| self.map_sync_transient_error(error))?
         {
             Some((statement, position)) => Ok(Some((self.new_statement(statement), position))),
@@ -1523,6 +1517,7 @@ fn step_inner(
     stmt: &mut Statement,
     async_io: bool,
     waker: Option<&Waker>,
+    sync_busy: Option<&Arc<SyncBusyGate>>,
 ) -> Result<TursoStatusCode, TursoError> {
     loop {
         let result = if let Some(waker) = waker {
@@ -1530,7 +1525,8 @@ fn step_inner(
         } else {
             stmt.step()
         };
-        return match result? {
+        let result = result.map_err(|error| map_sync_transient_error(sync_busy, error))?;
+        return match result {
             StepResult::Done => Ok(TursoStatusCode::Done),
             StepResult::Row => Ok(TursoStatusCode::Row),
             StepResult::Busy => Err(TursoError::Busy("database is locked".to_string())),
@@ -1539,7 +1535,9 @@ fn step_inner(
                 if async_io {
                     Ok(TursoStatusCode::Io)
                 } else {
-                    stmt._io().step()?;
+                    stmt._io()
+                        .step()
+                        .map_err(|error| map_sync_transient_error(sync_busy, error))?;
                     continue;
                 }
             }
@@ -1665,8 +1663,7 @@ impl TursoStatement {
         if sync_operation_active(self.sync_busy.as_ref(), stmt.get_connection()) {
             return Err(sync_busy_error());
         }
-        step_inner(stmt, self.async_io, waker)
-            .map_err(|error| map_sync_transient_error(self.sync_busy.as_ref(), error))
+        step_inner(stmt, self.async_io, waker, self.sync_busy.as_ref())
     }
 
     /// execute statement to completion
@@ -1684,8 +1681,7 @@ impl TursoStatement {
         }
 
         loop {
-            let status = step_inner(stmt, self.async_io, waker)
-                .map_err(|error| map_sync_transient_error(self.sync_busy.as_ref(), error))?;
+            let status = step_inner(stmt, self.async_io, waker, self.sync_busy.as_ref())?;
             if status == TursoStatusCode::Row {
                 continue;
             } else if status == TursoStatusCode::Io {
@@ -1803,7 +1799,7 @@ impl TursoStatement {
             // that stopped earlier, for example on Busy, must not run further: dropping it
             // below rolls it back, as `sqlite3_finalize` would.
             while stmt.has_returned_row() && stmt.execution_state().is_running() {
-                let status = step_inner(stmt, self.async_io, waker)?;
+                let status = step_inner(stmt, self.async_io, waker, None)?;
                 if status == TursoStatusCode::Io {
                     return Ok(status);
                 }

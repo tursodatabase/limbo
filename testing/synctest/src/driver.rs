@@ -191,7 +191,7 @@ impl Client {
             port,
             timeout,
         });
-        run_operation(&io, io.sync.create()).context("failed to create the client database")?;
+        run_operation(&io, &io.sync.create()).context("failed to create the client database")?;
         Ok(Self {
             path: path.to_string(),
             ungated,
@@ -206,7 +206,7 @@ impl Client {
         } else {
             self.io.sync.connect()
         };
-        match run_operation(&self.io, op)? {
+        match run_operation(&self.io, &op)? {
             Some(TursoAsyncOperationResult::Connection { connection }) => Ok(connection),
             _ => bail!("connect returned no connection"),
         }
@@ -226,22 +226,14 @@ impl Client {
 /// Runs an operation to its end without yielding.
 fn run_operation(
     io: &ClientIo,
-    op: Box<TursoDatabaseAsyncOperation>,
+    op: &TursoDatabaseAsyncOperation,
 ) -> Result<Option<TursoAsyncOperationResult>> {
     loop {
         match op.resume().map_err(sdk_error)? {
-            TursoStatusCode::Done => return take_result(&op),
+            TursoStatusCode::Done => return Ok(op.take_result()),
             TursoStatusCode::Io => io.pump()?,
             TursoStatusCode::Row => bail!("unexpected row from a sync operation"),
         }
-    }
-}
-
-fn take_result(op: &TursoDatabaseAsyncOperation) -> Result<Option<TursoAsyncOperationResult>> {
-    match op.take_result() {
-        Ok(result) => Ok(Some(result)),
-        Err(TursoError::Misuse(message)) if message.contains("operation has no result") => Ok(None),
-        Err(error) => Err(sdk_error(error)),
     }
 }
 
@@ -331,7 +323,7 @@ impl SyncTask {
                 TursoStatusCode::Done => {}
             }
             let step = *step;
-            let result = take_result(op)?;
+            let result = op.take_result();
             self.current = None;
             if step != SyncStep::Pull || self.pulled.is_some() {
                 continue;
