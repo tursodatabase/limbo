@@ -1285,9 +1285,11 @@ fn expr_collation_if_any(
 }
 
 /// A column has its declared collation, BINARY when it declares none. A rowid
-/// alias (INTEGER PRIMARY KEY) is the rowid and has none, as in SQLite.
+/// alias (INTEGER PRIMARY KEY) is the rowid and has none, as in SQLite, and
+/// neither has a column of `excluded` in an upsert.
 pub(crate) fn column_collation(column: &crate::schema::Column) -> Option<TextCollation> {
-    (!column.is_rowid_alias()).then(|| column.text_collation().unwrap_or(TextCollation::Binary))
+    (!column.is_rowid_alias() && !column.compares_without_collation())
+        .then(|| column.text_collation().unwrap_or(TextCollation::Binary))
 }
 
 /// Whether the expression contains a COLLATE operator outside of a subquery

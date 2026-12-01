@@ -107,3 +107,46 @@ test upsert-subquery-excluded-in-where-compared-without-affinity {
 expect {
     0|2|0
 }
+
+# excluded.x has no collation, not even BINARY, so a comparison with a column
+# that has one uses that column's collation, whichever side excluded.x is on.
+test upsert-excluded-takes-collation-of-other-operand {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT COLLATE NOCASE, d);
+    INSERT INTO t VALUES (0, 'x', 0);
+    INSERT INTO t VALUES (0, 'X', 0) ON CONFLICT(a) DO UPDATE SET d = (excluded.b = b) * 10 + (b = excluded.b);
+    SELECT * FROM t;
+}
+expect {
+    0|x|11
+}
+
+test upsert-subquery-excluded-takes-collation-of-other-operand {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT COLLATE NOCASE, d);
+    INSERT INTO t VALUES (0, 'x', 0);
+    INSERT INTO t VALUES (0, 'X', 0) ON CONFLICT(a) DO UPDATE SET d = (SELECT excluded.b = t.b) + 10 * (SELECT excluded.b IN (SELECT t.b)) + 100 * (SELECT excluded.b BETWEEN t.b AND t.b);
+    SELECT * FROM t;
+}
+expect {
+    0|x|111
+}
+
+test upsert-subquery-excluded-in-where-takes-collation-of-other-operand {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT COLLATE NOCASE, d);
+    INSERT INTO t VALUES (0, 'x', 0);
+    INSERT INTO t VALUES (0, 'X', 0) ON CONFLICT(a) DO UPDATE SET d = 5 WHERE EXISTS (SELECT 1 WHERE excluded.b = t.b);
+    SELECT * FROM t;
+}
+expect {
+    0|x|5
+}
+
+@requires strict "uses STRICT tables"
+test upsert-strict-subquery-excluded-takes-collation-of-other-operand {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT COLLATE NOCASE, d INTEGER) STRICT;
+    INSERT INTO t VALUES (0, 'x', 0);
+    INSERT INTO t VALUES (0, 'X', 0) ON CONFLICT(a) DO UPDATE SET d = (SELECT excluded.b = t.b) + 10 * (excluded.b = b) + 100 * (SELECT excluded.b IN (SELECT t.b)) + 1000 * (SELECT excluded.b BETWEEN t.b AND t.b);
+    SELECT * FROM t;
+}
+expect {
+    0|x|1111
+}

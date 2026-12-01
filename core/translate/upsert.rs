@@ -1953,12 +1953,12 @@ fn emit_do_update_subqueries<'a>(
 /// register has neither.
 fn upsert_excluded_table(target: &Table) -> Table {
     let Table::BTree(btree) = target else {
-        return target.clone();
+        unreachable!("an upsert target is a B-tree table");
     };
     let mut excluded = (**btree).clone();
     for column in excluded.columns_mut().iter_mut() {
         column.clear_comparison_affinity();
-        column.set_collation(None);
+        column.clear_comparison_collation();
     }
     Table::BTree(Arc::new(excluded))
 }
