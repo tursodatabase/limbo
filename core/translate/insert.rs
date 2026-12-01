@@ -4740,10 +4740,8 @@ pub fn emit_fk_child_insert_checks(
 }
 
 /// Build NEW parent key image in FK parent-column order into a contiguous register block.
-/// Handles 3 shapes:
-/// - parent_uses_rowid: the INTEGER PRIMARY KEY alias, read from the insertion key
-/// - explicit fk.parent_columns
-/// - fk.parent_columns empty => use parent's declared PK columns (order-preserving)
+/// A column that is the INTEGER PRIMARY KEY alias reads the insertion key, which
+/// holds the rowid also when the INSERT does not give the column.
 fn build_parent_key_image_for_insert(
     program: &mut ProgramBuilder,
     parent_table: &BTreeTable,
@@ -4755,7 +4753,7 @@ fn build_parent_key_image_for_insert(
     let start = program.alloc_registers(ncols);
     // Copy from the would-be parent insertion
     for (i, pname) in parent_cols.iter().enumerate() {
-        let src = if pref.parent_uses_rowid {
+        let src = if pref.parent_is_rowid[i] {
             insertion.key_register()
         } else {
             insertion

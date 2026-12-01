@@ -407,6 +407,23 @@ expect error {
     foreign key mismatch - "c" referencing "p"
 }
 
+# The parent insert does not give a, so the rowid is generated. The new parent
+# key must use that rowid for a.
+@cross-check-integrity
+test fk-composite-parent-key-with-generated-rowid-deferred-parent-insert {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE q(a INTEGER PRIMARY KEY, b, UNIQUE(a, b));
+    CREATE TABLE c(x, y, FOREIGN KEY(x, y) REFERENCES q(a, b) DEFERRABLE INITIALLY DEFERRED);
+    BEGIN;
+    INSERT INTO c VALUES (1, 'z');
+    INSERT INTO q(b) VALUES ('z');
+    COMMIT;
+    SELECT x, y FROM c;
+}
+expect {
+    1|z
+}
+
 @cross-check-integrity
 test fk-update-child-noop-ok {
     PRAGMA foreign_keys=ON;
