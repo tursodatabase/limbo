@@ -69,3 +69,14 @@ expect {
     1.0e-300|2
     1.797693134862315692e+308|2
 }
+
+# sqlite3AtoF caps the exponent at 10000, so many leading zeros can offset
+# an exponent larger than 1000.
+test text-to-real-with-exponent-above-1000 {
+    CREATE TABLE t(r REAL, n NUMERIC);
+    INSERT INTO t VALUES ('0.' || hex(zeroblob(500)) || '1e1050', '0.' || hex(zeroblob(500)) || '1e1050');
+    SELECT quote(CAST('0.' || hex(zeroblob(500)) || '1e1050' AS REAL)), quote(r), quote(n) FROM t;
+}
+expect {
+    1.0e+49|1.0e+49|1.0e+49
+}

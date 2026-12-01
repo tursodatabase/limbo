@@ -673,7 +673,13 @@ pub fn str_to_f64(input: impl AsRef<str>) -> Option<StrToF64> {
             let mut e = 0;
 
             while let Some(digit) = digit_at(pos) {
-                e = (e * 10 + i32::from(digit)).min(1000);
+                // The same cap as in sqlite3AtoF. A lower cap changes the result
+                // when many leading zeros offset a large exponent.
+                e = if e < 10000 {
+                    e * 10 + i32::from(digit)
+                } else {
+                    10000
+                };
                 pos += 1;
             }
 
