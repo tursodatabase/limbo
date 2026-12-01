@@ -798,6 +798,65 @@ impl Dialect for NoMinusForTextDialect {
         Ok(None)
     }
 
+    fn choose_function(
+        &self,
+        name: &str,
+        args: &dyn Fn() -> Vec<OperandType>,
+    ) -> Result<FunctionChoice> {
+        let args = args();
+        let is_integer = |arg: &OperandType| {
+            matches!(
+                arg,
+                OperandType::Engine {
+                    ty: EngineType::Integer,
+                    ..
+                }
+            )
+        };
+        let is_text = |arg: &OperandType| {
+            matches!(
+                arg,
+                OperandType::Engine {
+                    ty: EngineType::Text,
+                    ..
+                }
+            )
+        };
+        match name.to_ascii_lowercase().as_str() {
+            "lower" if args.iter().any(is_integer) => Ok(FunctionChoice::Chosen(ChosenFunction {
+                function: None,
+                cast_args: vec![Some(turso_core::ast::Type {
+                    name: "REAL".to_string(),
+                    size: None,
+                    array_dimensions: 0,
+                })],
+                cast_result: None,
+            })),
+            "upper" if args.iter().any(is_integer) => Ok(FunctionChoice::Chosen(ChosenFunction {
+                function: Some("typeof".to_string()),
+                cast_args: vec![],
+                cast_result: Some(turso_core::ast::Type {
+                    name: "BLOB".to_string(),
+                    size: None,
+                    array_dimensions: 0,
+                }),
+            })),
+            "abs" if args.iter().any(is_integer) => Ok(FunctionChoice::Chosen(ChosenFunction {
+                function: None,
+                cast_args: vec![],
+                cast_result: Some(turso_core::ast::Type {
+                    name: "REAL".to_string(),
+                    size: None,
+                    array_dimensions: 0,
+                }),
+            })),
+            "trim" if args.iter().any(is_text) => Err(LimboError::ParseError(
+                "no function trim for text".to_string(),
+            )),
+            _ => Ok(FunctionChoice::LeftToTheEngine),
+        }
+    }
+
     fn choose_operator(
         &self,
         op: &str,
@@ -954,6 +1013,49 @@ fn dialect_refuses_an_operator_by_the_types_of_its_operands() {
             Value::from_i64(1),
             Value::from_i64(1),
             Value::from_i64(1),
+        ]]
+    );
+    conn.close().unwrap();
+}
+
+#[test]
+fn dialect_chooses_a_function_by_the_types_of_its_arguments() {
+    let options = OpenOptions::new(Arc::new(NoMinusForTextDialect))
+        .db_opts(DatabaseOpts::new().with_custom_types(true));
+    let db = Database::open(Arc::new(MemoryIO::new()), ":memory:", options).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE t (s TEXT, i INTEGER) STRICT")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES ('Ab', 7)").unwrap();
+
+    let error = conn
+        .prepare("SELECT trim(s) FROM t")
+        .err()
+        .map(|error| error.to_string())
+        .expect("the dialect refuses trim of a text");
+    assert!(error.contains("no function trim for text"), "{error}");
+
+    // The dialect casts the argument of lower, replaces upper by typeof and
+    // casts its result to a BLOB, and casts the result of abs, which keeps
+    // its name. It leaves the calls whose arguments it does not choose on.
+    let rows = conn
+        .prepare("SELECT lower(i), upper(i), lower(s), upper(s), trim(i), abs(i) FROM t")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![vec![
+            Value::build_text("7.0"),
+            turso_core::types::value_blob_from_slice(b"integer")
+                .map(Value::from_blob)
+                .expect(turso_core::alloc::ALLOC_ERR_MSG),
+            Value::build_text("ab"),
+            Value::build_text("AB"),
+            Value::build_text("7"),
+            Value::from_f64(7.0),
         ]]
     );
     conn.close().unwrap();

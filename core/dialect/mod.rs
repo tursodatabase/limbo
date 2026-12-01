@@ -759,6 +759,18 @@ pub trait Dialect: Send + Sync + 'static {
         Ok(OperatorChoice::LeftToTheEngine)
     }
 
+    /// Chooses how the call of function `name` runs, from the types of its
+    /// arguments. `args` gives the types, and is only called by a dialect that
+    /// needs them. An error refuses the call. A function that the dialect does
+    /// not choose runs as the engine runs it, whatever the arguments are.
+    fn choose_function(
+        &self,
+        _name: &str,
+        _args: &dyn Fn() -> Vec<OperandType>,
+    ) -> Result<FunctionChoice> {
+        Ok(FunctionChoice::LeftToTheEngine)
+    }
+
     /// Called when a string literal that nothing read is compared with a value
     /// of a registered type that is stored as a blob and converts no operand.
     /// The engine compares the literal as written, which is text, and a blob
@@ -874,6 +886,31 @@ pub struct OperatorFunction {
     pub name: String,
     /// The type of the value the function returns.
     pub result: ast::Type,
+}
+
+/// What a dialect decided for the call of a function.
+#[derive(Debug, Clone)]
+pub enum FunctionChoice {
+    /// The engine's own rules run the call. SQLite always gives this.
+    LeftToTheEngine,
+    /// The call runs with the changes of the choice.
+    Chosen(ChosenFunction),
+}
+
+/// How a dialect changes the call of a function: the function that runs, and
+/// the type each argument is cast to before the call.
+#[derive(Debug, Clone)]
+pub struct ChosenFunction {
+    /// The function that runs in place of the one that was written, with the
+    /// same arguments. `None` keeps the function.
+    pub function: Option<String>,
+    /// For each argument in order, the type it is cast to, or `None` to leave
+    /// it. Arguments after the last entry are left.
+    pub cast_args: Vec<Option<ast::Type>>,
+    /// The type the call is cast to, which gives the result the type of the
+    /// function that runs. The engine does not ask the dialect about the
+    /// call that it has cast.
+    pub cast_result: Option<ast::Type>,
 }
 
 /// What is known about the type of an operand.
