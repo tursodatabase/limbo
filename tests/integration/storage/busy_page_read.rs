@@ -1,18 +1,24 @@
-//! A page read that fails with `Busy` in the middle of a B-tree scan. After
-//! `Busy`, an application retries the same `step()`. The scan must then return
-//! every row exactly once, as a scan with no `Busy` does.
+//! A page read that fails with `Busy` in the middle of a B-tree walk. After
+//! `Busy`, an application retries the same `step()`. The statement must then
+//! give the same result as with no `Busy`: a scan returns every row exactly
+//! once, `count(*)` counts every row once, and `DELETE` and `DROP` free every
+//! page of the tree.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use turso_core::{
     io::{FileId, FileSyncType},
-    Buffer, Clock, Completion, ConnectOpts, Database, File, LimboError, MemoryIO, MonotonicInstant,
-    OpenFlags, OpenOptions, SessionRole, StepResult, WallClockInstant, IO,
+    Buffer, Clock, Completion, ConnectOpts, Connection, Database, File, LimboError, MemoryIO,
+    MonotonicInstant, OpenFlags, OpenOptions, SessionRole, StepResult, Value, WallClockInstant, IO,
 };
 use turso_sqlite::SqliteDialect;
 
 const ROWS: i64 = 200;
+
+/// Gives each database its own path. The process shares one `Database` per
+/// path, and the tests run in parallel.
+static NEXT_DB: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
 struct BusyRead {
@@ -116,21 +122,21 @@ impl File for BusyReadFile {
     }
 }
 
-/// Runs `sql` on a cold page cache. The `busy_at`-th page read of the scan
-/// fails with `Busy`, and the scan retries the step. Returns the ids, or
-/// `None` if the scan has fewer than `busy_at` page reads.
-fn scan_with_busy_read(sql: &str, busy_at: u64) -> Option<Vec<i64>> {
+/// Runs `sql` on a new connection, whose page cache is cold. The `busy_at`-th
+/// page read of the statement fails with `Busy`, and the statement retries the
+/// step. Returns the database, the connection and column 0 of each row, or
+/// `None` if the statement has fewer than `busy_at` page reads.
+fn run_with_busy_read(
+    sql: &str,
+    busy_at: u64,
+) -> Option<(Arc<Database>, Arc<Connection>, Vec<Value>)> {
     let fault = Arc::new(BusyRead::default());
     let io: Arc<dyn IO> = Arc::new(BusyReadIo {
         inner: Arc::new(MemoryIO::new()),
         fault: fault.clone(),
     });
-    let db = Database::open(
-        io,
-        "busy-read.db",
-        OpenOptions::new(Arc::new(SqliteDialect)),
-    )
-    .unwrap();
+    let path = format!("busy-read-{}.db", NEXT_DB.fetch_add(1, Ordering::Relaxed));
+    let db = Database::open(io, &path, OpenOptions::new(Arc::new(SqliteDialect))).unwrap();
     let conn = db
         .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
@@ -138,13 +144,13 @@ fn scan_with_busy_read(sql: &str, busy_at: u64) -> Option<Vec<i64>> {
         .unwrap();
     conn.execute("CREATE INDEX tk ON t(k)").unwrap();
     for i in 1..=ROWS {
-        // 100-byte keys put about 35 rows on a page, so the scans cross
-        // several leaf pages and descend from interior pages.
+        // 100-byte keys put about 35 rows on a page, so the trees have
+        // several leaf pages below an interior page.
         conn.execute(format!("INSERT INTO t VALUES ({i}, '{i:0>100}')"))
             .unwrap();
     }
     // Move the pages to the database file. A new connection has a cold page
-    // cache, so its scan reads each page with `pread`.
+    // cache, so it reads each page with `pread`.
     conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
     let reader = db
         .connect(ConnectOpts::new(SessionRole::Superuser))
@@ -152,17 +158,33 @@ fn scan_with_busy_read(sql: &str, busy_at: u64) -> Option<Vec<i64>> {
     let mut stmt = reader.prepare(sql).unwrap();
 
     fault.countdown.store(busy_at, Ordering::SeqCst);
-    let mut ids = Vec::new();
+    let mut rows = Vec::new();
     for _ in 0..10_000 {
         match stmt.step() {
-            Ok(StepResult::Row) => ids.push(stmt.row().unwrap().get_value(0).as_int().unwrap()),
+            Ok(StepResult::Row) => rows.push(stmt.row().unwrap().get_value(0).clone()),
             Ok(StepResult::IO) => stmt._io().step().unwrap(),
             Ok(StepResult::Busy) | Err(LimboError::Busy) => {}
-            Ok(StepResult::Done) => return fault.fired.load(Ordering::SeqCst).then_some(ids),
+            Ok(StepResult::Done) => {
+                drop(stmt);
+                return fault
+                    .fired
+                    .load(Ordering::SeqCst)
+                    .then_some((db, reader, rows));
+            }
             other => panic!("{sql}: unexpected {other:?}"),
         }
     }
-    panic!("{sql}: the scan did not finish");
+    panic!("{sql}: the statement did not finish");
+}
+
+/// The integers in column 0 of the rows of `sql`.
+fn query_ints(conn: &Arc<Connection>, sql: &str) -> Vec<i64> {
+    let mut stmt = conn.prepare(sql).unwrap();
+    stmt.run_collect_rows()
+        .unwrap()
+        .into_iter()
+        .map(|row| row[0].as_int().unwrap())
+        .collect()
 }
 
 #[test]
@@ -186,11 +208,72 @@ fn test_scan_returns_all_rows_after_a_retried_busy_page_read() {
         }
         let mut faults = 0;
         for busy_at in 1..=8 {
-            let Some(ids) = scan_with_busy_read(sql, busy_at) else {
+            let Some((_db, _conn, rows)) = run_with_busy_read(sql, busy_at) else {
                 continue;
             };
             faults += 1;
+            let ids: Vec<i64> = rows.iter().map(|v| v.as_int().unwrap()).collect();
             assert_eq!(ids, want, "{sql}: page read {busy_at} failed with Busy");
+        }
+        assert!(faults > 0, "{sql}: no page read failed with Busy");
+    }
+}
+
+#[test]
+fn test_count_is_exact_after_a_retried_busy_page_read() {
+    // `count(*)` with no WHERE clause walks the pages and adds their cell
+    // counts. It does not use the scan of the test above.
+    let sql = "SELECT count(*) FROM t";
+    let mut faults = 0;
+    for busy_at in 1..=8 {
+        let Some((_db, _conn, rows)) = run_with_busy_read(sql, busy_at) else {
+            continue;
+        };
+        faults += 1;
+        assert_eq!(
+            rows,
+            [Value::from_i64(ROWS)],
+            "{sql}: page read {busy_at} failed with Busy"
+        );
+    }
+    assert!(faults > 0, "{sql}: no page read failed with Busy");
+}
+
+#[test]
+fn test_delete_and_drop_free_every_page_after_a_retried_busy_page_read() {
+    // Each statement frees whole B-trees. `check` shows that the statement
+    // did its work. `PRAGMA integrity_check` shows that it freed every page
+    // of the trees: a page that is in no tree and not on the freelist is
+    // "never used".
+    let cases = [
+        ("DELETE FROM t", "SELECT count(*) FROM t", 0),
+        ("DROP INDEX tk", "SELECT count(*) FROM sqlite_schema", 1),
+        ("DROP TABLE t", "SELECT count(*) FROM sqlite_schema", 0),
+    ];
+    for (sql, check, want) in cases {
+        let mut faults = 0;
+        for busy_at in 1..=20 {
+            let Some((_db, conn, _)) = run_with_busy_read(sql, busy_at) else {
+                continue;
+            };
+            faults += 1;
+            assert_eq!(
+                query_ints(&conn, check),
+                [want],
+                "{sql}: page read {busy_at} failed with Busy"
+            );
+            let mut stmt = conn.prepare("PRAGMA integrity_check").unwrap();
+            let report: Vec<String> = stmt
+                .run_collect_rows()
+                .unwrap()
+                .into_iter()
+                .map(|row| row[0].to_string())
+                .collect();
+            assert_eq!(
+                report,
+                ["ok"],
+                "{sql}: page read {busy_at} failed with Busy"
+            );
         }
         assert!(faults > 0, "{sql}: no page read failed with Busy");
     }
