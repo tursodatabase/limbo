@@ -12,7 +12,7 @@ use crate::storage::pager::CreateBTreeFlags;
 use crate::sync::Arc;
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::{
-    emit_cdc_autocommit_commit, emit_cdc_full_record, emit_cdc_insns, prepare_cdc_if_necessary,
+    emit_cdc_autocommit_commit, emit_cdc_delete, emit_cdc_insns, prepare_cdc_if_necessary,
     OperationMode, Resolver,
 };
 use crate::translate::index::canonical_create_index_sql;
@@ -92,7 +92,7 @@ fn emit_create_table_rows(
     let sql = table_sql(resolver, namespace, table)?;
 
     let sqlite_schema_cursor_id = ctx.sqlite_schema_cursor(program);
-    let cdc_table = prepare_cdc_if_necessary(
+    let cdc_cursor_id = prepare_cdc_if_necessary(
         program,
         resolver.schema(),
         ctx.database_id,
@@ -102,7 +102,7 @@ fn emit_create_table_rows(
         program,
         resolver,
         sqlite_schema_cursor_id,
-        cdc_table.as_ref().map(|x| x.0),
+        cdc_cursor_id,
         SchemaEntryType::Table,
         &stored_name,
         &stored_name,
@@ -179,7 +179,7 @@ fn emit_create_index_row(
     );
 
     let sqlite_schema_cursor_id = ctx.sqlite_schema_cursor(program);
-    let cdc_table = prepare_cdc_if_necessary(
+    let cdc_cursor_id = prepare_cdc_if_necessary(
         program,
         resolver.schema(),
         ctx.database_id,
@@ -189,7 +189,7 @@ fn emit_create_index_row(
         program,
         resolver,
         sqlite_schema_cursor_id,
-        cdc_table.map(|x| x.0),
+        cdc_cursor_id,
         SchemaEntryType::Index,
         &stored_name,
         &resolver.mangle_name(namespace, index.declared_table),
@@ -320,7 +320,7 @@ fn emit_delete_index_row(
         id: index.namespace,
     };
 
-    let cdc_table = prepare_cdc_if_necessary(
+    let cdc_cursor_id = prepare_cdc_if_necessary(
         program,
         resolver.schema(),
         ctx.database_id,
@@ -393,27 +393,14 @@ fn emit_delete_index_row(
     });
     program.preassign_label_to_next_insn(label_once_end);
 
-    if let Some((cdc_cursor_id, _)) = cdc_table {
-        let before_record_reg = if program.capture_data_changes_info().has_before() {
-            Some(emit_cdc_full_record(
-                program,
-                resolver,
-                sqlite_table.columns(),
-                sqlite_schema_cursor_id,
-                row_id_reg,
-            )?)
-        } else {
-            None
-        };
-        emit_cdc_insns(
+    if let Some(cdc_cursor_id) = cdc_cursor_id {
+        emit_cdc_delete(
             program,
             resolver,
-            OperationMode::DELETE,
             cdc_cursor_id,
+            sqlite_table.columns(),
+            sqlite_schema_cursor_id,
             row_id_reg,
-            before_record_reg,
-            None,
-            None,
             SQLITE_TABLEID,
         )?;
     }
@@ -433,7 +420,7 @@ fn emit_delete_index_row(
     });
 
     program.preassign_label_to_next_insn(loop_end_label);
-    if let Some((cdc_cursor_id, _)) = cdc_table {
+    if let Some(cdc_cursor_id) = cdc_cursor_id {
         emit_cdc_autocommit_commit(program, resolver, Some(cdc_cursor_id))?;
     }
 
@@ -467,7 +454,7 @@ fn emit_delete_rows_of_table(
         },
         table.name,
     );
-    let cdc_table = prepare_cdc_if_necessary(
+    let cdc_cursor_id = prepare_cdc_if_necessary(
         program,
         resolver.schema(),
         database_id,
@@ -512,7 +499,7 @@ fn emit_delete_rows_of_table(
         cursor_id: sqlite_schema_cursor_id_0,
         dest: row_id_reg,
     });
-    if let Some((cdc_cursor_id, _)) = cdc_table {
+    if let Some(cdc_cursor_id) = cdc_cursor_id {
         let table_type = program.emit_string8_new_reg("table".to_string()); // r4
         program.mark_last_insn_constant();
 
@@ -527,26 +514,13 @@ fn emit_delete_rows_of_table(
             flags: crate::vdbe::insn::CmpInsFlags::default(),
             collation: crate::translate::collate::CollationSeq::for_internal_values(),
         });
-        let before_record_reg = if program.capture_data_changes_info().has_before() {
-            Some(crate::translate::emitter::emit_cdc_full_record(
-                program,
-                resolver,
-                schema_table.columns(),
-                sqlite_schema_cursor_id_0,
-                row_id_reg,
-            )?)
-        } else {
-            None
-        };
-        emit_cdc_insns(
+        emit_cdc_delete(
             program,
             resolver,
-            OperationMode::DELETE,
             cdc_cursor_id,
+            schema_table.columns(),
+            sqlite_schema_cursor_id_0,
             row_id_reg,
-            before_record_reg,
-            None,
-            None,
             SQLITE_TABLEID,
         )?;
         program.preassign_label_to_next_insn(skip_cdc_label);
@@ -566,7 +540,7 @@ fn emit_delete_rows_of_table(
     });
     program.preassign_label_to_next_insn(end_metadata_label);
     // end of loop on schema table
-    if let Some((cdc_cursor_id, _)) = cdc_table {
+    if let Some(cdc_cursor_id) = cdc_cursor_id {
         emit_cdc_autocommit_commit(program, resolver, Some(cdc_cursor_id))?;
     }
     Ok(())
@@ -983,7 +957,7 @@ fn emit_create_virtual_table_row(
 ) -> Result<()> {
     let resolver = ctx.resolver;
     let sqlite_schema_cursor_id = ctx.sqlite_schema_cursor(program);
-    let cdc_table = prepare_cdc_if_necessary(
+    let cdc_cursor_id = prepare_cdc_if_necessary(
         program,
         resolver.schema(),
         ctx.database_id,
@@ -993,7 +967,7 @@ fn emit_create_virtual_table_row(
         program,
         resolver,
         sqlite_schema_cursor_id,
-        cdc_table.map(|x| x.0),
+        cdc_cursor_id,
         SchemaEntryType::Table,
         table.name,
         table.name,

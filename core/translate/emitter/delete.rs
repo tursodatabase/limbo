@@ -7,10 +7,10 @@ use crate::{
     sync::Arc,
     translate::{
         emitter::{
-            emit_cdc_autocommit_commit, emit_cdc_full_record, emit_cdc_insns,
-            emit_index_column_value_old_image, emit_partial_index_where_old_image,
-            emit_program_for_select, gencol::emit_row_from_cursor, get_triggers_including_temp,
-            has_triggers_including_temp, OperationMode, TriggerTime,
+            emit_cdc_autocommit_commit, emit_cdc_delete, emit_index_column_value_old_image,
+            emit_partial_index_where_old_image, emit_program_for_select,
+            gencol::emit_row_from_cursor, get_triggers_including_temp, has_triggers_including_temp,
+            OperationMode, TriggerTime,
         },
         eqp::eqp_detail_for_table_op,
         expr::{
@@ -34,7 +34,7 @@ use crate::{
         builder::{CursorKey, DmlRowForm, ProgramBuilder},
         insn::{ClearBtreeCount, Insn, RegisterOrLiteral},
     },
-    CaptureDataChangesExt, Connection,
+    Connection,
 };
 use tracing::{instrument, Level};
 
@@ -830,28 +830,17 @@ fn emit_delete_row_common(
 
         // Emit update in the CDC table if necessary (before DELETE updated the table)
         if let Some(cdc_cursor_id) = t_ctx.cdc_cursor_id {
-            let cdc_has_before = program.capture_data_changes_info().has_before();
-            let before_record_reg = if cdc_has_before {
+            let columns = {
                 let table_reference = unsafe { &*table_reference };
-                Some(emit_cdc_full_record(
-                    program,
-                    &t_ctx.resolver,
-                    table_reference.table.columns(),
-                    main_table_cursor_id,
-                    rowid_reg,
-                )?)
-            } else {
-                None
+                table_reference.table.columns()
             };
-            emit_cdc_insns(
+            emit_cdc_delete(
                 program,
                 &t_ctx.resolver,
-                OperationMode::DELETE,
                 cdc_cursor_id,
+                columns,
+                main_table_cursor_id,
                 rowid_reg,
-                before_record_reg,
-                None,
-                None,
                 &table_name,
             )?;
         }

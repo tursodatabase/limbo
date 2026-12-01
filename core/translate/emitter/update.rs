@@ -20,9 +20,9 @@ use crate::{
     translate::{
         emitter::{
             check_expr_references_columns, delete::emit_fk_child_decrement_on_delete,
-            emit_cdc_autocommit_commit, emit_cdc_full_record, emit_cdc_insns,
-            emit_cdc_patch_record, emit_check_constraints, emit_index_column_value_new_image,
-            emit_index_column_value_old_image, emit_make_record,
+            emit_cdc_after_record, emit_cdc_autocommit_commit, emit_cdc_before_record,
+            emit_cdc_delete, emit_cdc_insns, emit_check_constraints,
+            emit_index_column_value_new_image, emit_index_column_value_old_image, emit_make_record,
             emit_partial_index_where_old_image, emit_program_for_select, OperationMode, Resolver,
             UpdateRowSource,
         },
@@ -774,26 +774,13 @@ fn emit_replace_delete<'a>(
     }
 
     if let Some(cdc_cursor_id) = t_ctx.cdc_cursor_id {
-        let before_record_reg = if program.capture_data_changes_info().has_before() {
-            Some(emit_cdc_full_record(
-                program,
-                &t_ctx.resolver,
-                target_table.table.columns(),
-                target_table_cursor_id,
-                conflicting_rowid_reg,
-            )?)
-        } else {
-            None
-        };
-        emit_cdc_insns(
+        emit_cdc_delete(
             program,
             &t_ctx.resolver,
-            OperationMode::DELETE,
             cdc_cursor_id,
+            target_table.table.columns(),
+            target_table_cursor_id,
             conflicting_rowid_reg,
-            before_record_reg,
-            None,
-            None,
             &table_name,
         )?;
     }
@@ -2573,16 +2560,14 @@ fn emit_update_insns<'a>(
             };
 
             // create full CDC record before update if necessary
-            let cdc_before_reg = if t_ctx.cdc_cursor_id.is_some()
-                && program.capture_data_changes_info().has_before()
-            {
-                Some(emit_cdc_full_record(
+            let cdc_before_reg = if t_ctx.cdc_cursor_id.is_some() {
+                emit_cdc_before_record(
                     program,
                     &t_ctx.resolver,
                     target_table.table.columns(),
                     target_table_cursor_id,
                     cdc_rowid_before_reg.expect("cdc_rowid_before_reg must be set"),
-                )?)
+                )?
             } else {
                 None
             };
@@ -2627,17 +2612,15 @@ fn emit_update_insns<'a>(
             // action or AFTER trigger this UPDATE fires can write further CDC rows of
             // their own (an FK CASCADE/SET NULL/SET DEFAULT action on a child table, or
             // the AFTER trigger below), so build the full post-update CDC record now.
-            let cdc_after_reg = if t_ctx.cdc_cursor_id.is_some()
-                && program.capture_data_changes_info().has_after()
-            {
-                Some(emit_cdc_patch_record(
+            let cdc_after_reg = if t_ctx.cdc_cursor_id.is_some() {
+                emit_cdc_after_record(
                     program,
                     &target_table.table,
                     start,
                     record_reg,
                     cdc_rowid_after_reg,
                     &layout,
-                ))
+                )
             } else {
                 None
             };

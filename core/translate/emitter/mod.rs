@@ -1305,12 +1305,14 @@ fn build_rowid_column() -> Column {
     Column::new_default_integer(Some("build_rowid".to_string()), "INTEGER".to_string(), None)
 }
 
+/// Opens the CDC table for writing and returns its cursor, or returns `None`
+/// when this statement must not write CDC rows for `changed_table_name`.
 pub fn prepare_cdc_if_necessary(
     program: &mut ProgramBuilder,
     schema: &Schema,
     database_id: usize,
     changed_table_name: Option<&str>,
-) -> Result<Option<(usize, Arc<BTreeTable>)>> {
+) -> Result<Option<usize>> {
     let mode = program.capture_data_changes_info();
     let cdc_table = mode.table();
     let Some(cdc_table) = cdc_table else {
@@ -1341,44 +1343,37 @@ pub fn prepare_cdc_if_necessary(
         root_page: cdc_btree.root_page.into(),
         db: crate::MAIN_DB_ID, // CDC table always lives in the main database
     });
-    Ok(Some((cursor_id, cdc_btree)))
+    Ok(Some(cursor_id))
 }
 
-pub fn emit_cdc_patch_record(
+/// Builds the after image of a written row for the CDC table, and returns its
+/// register, or `None` when the CDC mode does not capture after images.
+/// `record_reg` holds the record that was written to the table. That record
+/// has NULL in the rowid alias column, so the after image is a new record with
+/// the rowid copied into that column.
+pub fn emit_cdc_after_record(
     program: &mut ProgramBuilder,
     table: &Table,
     columns_reg: usize,
     record_reg: usize,
     rowid_reg: usize,
     layout: &ColumnLayout,
-) -> usize {
-    let columns = table.columns();
-    let rowid_alias_position = columns.iter().position(|x| x.is_rowid_alias());
-    if let Some(rowid_alias_position) = rowid_alias_position {
-        let record_reg = program.alloc_register();
-        program.emit_insn(Insn::Copy {
-            src_reg: rowid_reg,
-            dst_reg: layout.to_register(columns_reg, rowid_alias_position),
-            extra_amount: 0,
-        });
-        let storable_count = columns.iter().filter(|c| !c.is_virtual_generated()).count();
-        let affinity_str = columns
-            .iter()
-            .filter(|col| !col.is_virtual_generated())
-            .map(|col| col.affinity().aff_mask())
-            .collect::<String>();
-
-        program.emit_insn(Insn::MakeRecord {
-            start_reg: to_u32(columns_reg),
-            count: to_u32(storable_count),
-            dest_reg: to_u32(record_reg),
-            index_name: None,
-            affinity_str: Some(affinity_str),
-        });
-        record_reg
-    } else {
-        record_reg
+) -> Option<usize> {
+    if !program.capture_data_changes_info().has_after() {
+        return None;
     }
+    let columns = table.columns();
+    let Some(rowid_alias_position) = columns.iter().position(|x| x.is_rowid_alias()) else {
+        return Some(record_reg);
+    };
+    let record_reg = program.alloc_register();
+    program.emit_insn(Insn::Copy {
+        src_reg: rowid_reg,
+        dst_reg: layout.to_register(columns_reg, rowid_alias_position),
+        extra_amount: 0,
+    });
+    emit_make_record(program, columns, columns_reg, record_reg);
+    Some(record_reg)
 }
 
 pub(super) fn emit_make_record<'a>(
@@ -1407,13 +1402,19 @@ pub(super) fn emit_make_record<'a>(
     });
 }
 
-pub fn emit_cdc_full_record(
+/// Reads the row at `rowid_reg` from `table_cursor_id` into a record for the
+/// before image of the CDC table, and returns its register, or `None` when the
+/// CDC mode does not capture before images.
+pub fn emit_cdc_before_record(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     columns: &[Column],
     table_cursor_id: usize,
     rowid_reg: usize,
-) -> Result<usize> {
+) -> Result<Option<usize>> {
+    if !program.capture_data_changes_info().has_before() {
+        return Ok(None);
+    }
     let storable_count = columns.iter().filter(|c| !c.is_virtual_generated()).count();
     let columns_reg = program.alloc_registers(storable_count + 1);
     let mut slot = 0;
@@ -1438,20 +1439,8 @@ pub fn emit_cdc_full_record(
         }
         slot += 1;
     }
-    let affinity_str = columns
-        .iter()
-        .filter(|col| !col.is_virtual_generated())
-        .map(|col| col.affinity().aff_mask())
-        .collect::<String>();
-
-    program.emit_insn(Insn::MakeRecord {
-        start_reg: to_u32(columns_reg + 1),
-        count: to_u32(storable_count),
-        dest_reg: to_u32(columns_reg),
-        index_name: None,
-        affinity_str: Some(affinity_str),
-    });
-    Ok(columns_reg)
+    emit_make_record(program, columns, columns_reg + 1, columns_reg);
+    Ok(Some(columns_reg))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1510,6 +1499,35 @@ fn emit_cdc_change_id(
     )
 }
 
+/// Writes the CDC row of a deleted row. The row must still be in the table at
+/// `table_cursor_id`, because the before image is read from it.
+pub fn emit_cdc_delete(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    cdc_cursor_id: usize,
+    columns: &[Column],
+    table_cursor_id: usize,
+    rowid_reg: usize,
+    table_name: &str,
+) -> Result<()> {
+    let before_record_reg =
+        emit_cdc_before_record(program, resolver, columns, table_cursor_id, rowid_reg)?;
+    emit_cdc_insns(
+        program,
+        resolver,
+        OperationMode::DELETE,
+        cdc_cursor_id,
+        rowid_reg,
+        before_record_reg,
+        None,
+        None,
+        table_name,
+    )
+}
+
+/// Writes one CDC row. Each CDC version has its own columns:
+/// - v1: (change_id, change_time, change_type, table_name, id, before, after, updates)
+/// - v2: (change_id, change_time, change_txn_id, change_type, table_name, id, before, after, updates)
 #[allow(clippy::too_many_arguments)]
 pub fn emit_cdc_insns(
     program: &mut ProgramBuilder,
@@ -1530,157 +1548,21 @@ pub fn emit_cdc_insns(
         !matches!(operation_mode, OperationMode::DELETE) || after_record_reg.is_none(),
         "a CDC DELETE record has no after image"
     );
-    let cdc_info = program.capture_data_changes_info().as_ref();
-    match cdc_info.map(|info| info.cdc_version()) {
-        Some(crate::CdcVersion::V2) => emit_cdc_insns_v2(
-            program,
-            resolver,
-            operation_mode,
-            cdc_cursor_id,
-            rowid_reg,
-            before_record_reg,
-            after_record_reg,
-            updates_record_reg,
-            table_name,
-        ),
-        Some(crate::CdcVersion::V1) => emit_cdc_insns_v1(
-            program,
-            operation_mode,
-            cdc_cursor_id,
-            rowid_reg,
-            before_record_reg,
-            after_record_reg,
-            updates_record_reg,
-            table_name,
-        ),
-        None => Err(crate::LimboError::InternalError(
-            "cdc info not set".to_string(),
-        )),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_cdc_insns_v1(
-    program: &mut ProgramBuilder,
-    operation_mode: OperationMode,
-    cdc_cursor_id: usize,
-    rowid_reg: usize,
-    before_record_reg: Option<usize>,
-    after_record_reg: Option<usize>,
-    updates_record_reg: Option<usize>,
-    table_name: &str,
-) -> Result<()> {
-    // v1: (change_id, change_time, change_type, table_name, id, before, after, updates)
-    let turso_cdc_registers = program.alloc_registers(8);
-    program.emit_insn(Insn::Null {
-        dest: turso_cdc_registers,
-        dest_end: None,
-    });
-    program.mark_last_insn_constant();
-
-    let unixepoch_fn_ctx = crate::function::FuncCtx {
-        func: Func::Scalar(crate::function::ScalarFunc::UnixEpoch),
-        arg_count: 0,
-        collation: CollationSeq::BINARY,
+    let has_txn_id = match program
+        .capture_data_changes_info()
+        .as_ref()
+        .map(|info| info.cdc_version())
+    {
+        Some(crate::CdcVersion::V1) => false,
+        Some(crate::CdcVersion::V2) => true,
+        None => {
+            return Err(crate::LimboError::InternalError(
+                "cdc info not set".to_string(),
+            ))
+        }
     };
-
-    program.emit_insn(Insn::Function {
-        constant_mask: 0,
-        start_reg: 0,
-        dest: turso_cdc_registers + 1,
-        func: unixepoch_fn_ctx,
-    });
-
-    let change_type = match operation_mode {
-        OperationMode::INSERT => 1,
-        OperationMode::UPDATE { .. } | OperationMode::SELECT => 0,
-        OperationMode::DELETE => -1,
-    };
-    program.emit_int(change_type, turso_cdc_registers + 2);
-    program.mark_last_insn_constant();
-
-    program.emit_string8(table_name.to_string(), turso_cdc_registers + 3);
-    program.mark_last_insn_constant();
-
-    program.emit_insn(Insn::Copy {
-        src_reg: rowid_reg,
-        dst_reg: turso_cdc_registers + 4,
-        extra_amount: 0,
-    });
-
-    if let Some(before_record_reg) = before_record_reg {
-        program.emit_insn(Insn::Copy {
-            src_reg: before_record_reg,
-            dst_reg: turso_cdc_registers + 5,
-            extra_amount: 0,
-        });
-    } else {
-        program.emit_null(turso_cdc_registers + 5, None);
-        program.mark_last_insn_constant();
-    }
-
-    if let Some(after_record_reg) = after_record_reg {
-        program.emit_insn(Insn::Copy {
-            src_reg: after_record_reg,
-            dst_reg: turso_cdc_registers + 6,
-            extra_amount: 0,
-        });
-    } else {
-        program.emit_null(turso_cdc_registers + 6, None);
-        program.mark_last_insn_constant();
-    }
-
-    if let Some(updates_record_reg) = updates_record_reg {
-        program.emit_insn(Insn::Copy {
-            src_reg: updates_record_reg,
-            dst_reg: turso_cdc_registers + 7,
-            extra_amount: 0,
-        });
-    } else {
-        program.emit_null(turso_cdc_registers + 7, None);
-        program.mark_last_insn_constant();
-    }
-
-    let rowid_reg = program.alloc_register();
-    program.emit_insn(Insn::NewRowid {
-        cursor: cdc_cursor_id,
-        rowid_reg,
-        prev_largest_reg: 0, // todo(sivukhin): properly set value here from sqlite_sequence table when AUTOINCREMENT will be properly implemented in Turso
-    });
-
-    let record_reg = program.alloc_register();
-    program.emit_insn(Insn::MakeRecord {
-        start_reg: to_u32(turso_cdc_registers),
-        count: to_u32(8),
-        dest_reg: to_u32(record_reg),
-        index_name: None,
-        affinity_str: None,
-    });
-
-    program.emit_insn(Insn::Insert {
-        cursor: cdc_cursor_id,
-        key_reg: rowid_reg,
-        record_reg,
-        flag: InsertFlags::new().skip_statement_change_count(),
-        table_name: "".to_string(),
-    });
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_cdc_insns_v2(
-    program: &mut ProgramBuilder,
-    resolver: &Resolver,
-    operation_mode: OperationMode,
-    cdc_cursor_id: usize,
-    rowid_reg: usize,
-    before_record_reg: Option<usize>,
-    after_record_reg: Option<usize>,
-    updates_record_reg: Option<usize>,
-    table_name: &str,
-) -> Result<()> {
-    // v2: (change_id, change_time, change_txn_id, change_type, table_name, id, before, after, updates)
-    let turso_cdc_registers = program.alloc_registers(9);
+    let column_count = if has_txn_id { 9 } else { 8 };
+    let turso_cdc_registers = program.alloc_registers(column_count);
     program.emit_insn(Insn::Null {
         dest: turso_cdc_registers,
         dest_end: None,
@@ -1688,35 +1570,20 @@ fn emit_cdc_insns_v2(
     program.mark_last_insn_constant();
 
     // change_time = unixepoch()
-    let unixepoch_fn_ctx = crate::function::FuncCtx {
-        func: Func::Scalar(crate::function::ScalarFunc::UnixEpoch),
-        arg_count: 0,
-        collation: CollationSeq::BINARY,
-    };
-    program.emit_insn(Insn::Function {
-        constant_mask: 0,
-        start_reg: 0,
-        dest: turso_cdc_registers + 1,
-        func: unixepoch_fn_ctx,
-    });
+    emit_unixepoch(program, turso_cdc_registers + 1);
 
     // change_txn_id = conn_txn_id(change_id)
     // First allocate the change id (the CDC rowid), then pass it to conn_txn_id
     // for get-or-set. In MVCC mode this draws from the CDC AUTOINCREMENT sequence
     // (see `emit_cdc_change_id`); in WAL mode it is a plain NewRowid.
-    let candidate_reg = program.alloc_register();
-    emit_cdc_change_id(program, resolver, cdc_cursor_id, candidate_reg)?;
-    let conn_txn_id_fn_ctx = crate::function::FuncCtx {
-        func: Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
-        arg_count: 1,
-        collation: CollationSeq::BINARY,
-    };
-    program.emit_insn(Insn::Function {
-        constant_mask: 0,
-        start_reg: candidate_reg,
-        dest: turso_cdc_registers + 2,
-        func: conn_txn_id_fn_ctx,
-    });
+    let mut change_id_reg = None;
+    if has_txn_id {
+        let candidate_reg = program.alloc_register();
+        emit_cdc_change_id(program, resolver, cdc_cursor_id, candidate_reg)?;
+        emit_conn_txn_id(program, candidate_reg, turso_cdc_registers + 2);
+        change_id_reg = Some(candidate_reg);
+    }
+    let change_type_reg = turso_cdc_registers + if has_txn_id { 3 } else { 2 };
 
     // change_type
     let change_type = match operation_mode {
@@ -1724,153 +1591,59 @@ fn emit_cdc_insns_v2(
         OperationMode::UPDATE { .. } | OperationMode::SELECT => 0,
         OperationMode::DELETE => -1,
     };
-    program.emit_int(change_type, turso_cdc_registers + 3);
+    program.emit_int(change_type, change_type_reg);
     program.mark_last_insn_constant();
 
     // table_name
-    program.emit_string8(table_name.to_string(), turso_cdc_registers + 4);
+    program.emit_string8(table_name.to_string(), change_type_reg + 1);
     program.mark_last_insn_constant();
 
     // id
     program.emit_insn(Insn::Copy {
         src_reg: rowid_reg,
-        dst_reg: turso_cdc_registers + 5,
+        dst_reg: change_type_reg + 2,
         extra_amount: 0,
     });
 
-    // before
-    if let Some(before_record_reg) = before_record_reg {
-        program.emit_insn(Insn::Copy {
-            src_reg: before_record_reg,
-            dst_reg: turso_cdc_registers + 6,
-            extra_amount: 0,
-        });
-    } else {
-        program.emit_null(turso_cdc_registers + 6, None);
-        program.mark_last_insn_constant();
+    // before, after, updates
+    for (i, src_reg) in [before_record_reg, after_record_reg, updates_record_reg]
+        .into_iter()
+        .enumerate()
+    {
+        let dst_reg = change_type_reg + 3 + i;
+        if let Some(src_reg) = src_reg {
+            program.emit_insn(Insn::Copy {
+                src_reg,
+                dst_reg,
+                extra_amount: 0,
+            });
+        } else {
+            program.emit_null(dst_reg, None);
+            program.mark_last_insn_constant();
+        }
     }
 
-    // after
-    if let Some(after_record_reg) = after_record_reg {
-        program.emit_insn(Insn::Copy {
-            src_reg: after_record_reg,
-            dst_reg: turso_cdc_registers + 7,
-            extra_amount: 0,
-        });
-    } else {
-        program.emit_null(turso_cdc_registers + 7, None);
-        program.mark_last_insn_constant();
-    }
-
-    // updates
-    if let Some(updates_record_reg) = updates_record_reg {
-        program.emit_insn(Insn::Copy {
-            src_reg: updates_record_reg,
-            dst_reg: turso_cdc_registers + 8,
-            extra_amount: 0,
-        });
-    } else {
-        program.emit_null(turso_cdc_registers + 8, None);
-        program.mark_last_insn_constant();
-    }
-
-    let record_reg = program.alloc_register();
-    program.emit_insn(Insn::MakeRecord {
-        start_reg: to_u32(turso_cdc_registers),
-        count: to_u32(9),
-        dest_reg: to_u32(record_reg),
-        index_name: None,
-        affinity_str: None,
-    });
-
-    program.emit_insn(Insn::Insert {
-        cursor: cdc_cursor_id,
-        key_reg: candidate_reg,
-        record_reg,
-        flag: InsertFlags::new().skip_statement_change_count(),
-        table_name: "".to_string(),
-    });
-    Ok(())
-}
-
-/// Emit a COMMIT record into the CDC table (v2 only).
-/// change_type=2, all other data fields NULL.
-pub fn emit_cdc_commit_insns(
-    program: &mut ProgramBuilder,
-    resolver: &Resolver,
-    cdc_cursor_id: usize,
-) -> Result<()> {
-    // v2 COMMIT record: (NULL, unixepoch(), conn_txn_id(-1), 2, NULL, NULL, NULL, NULL, NULL)
-    let regs = program.alloc_registers(9);
-    // reg+0: NULL (change_id, autoincrement)
-    program.emit_insn(Insn::Null {
-        dest: regs,
-        dest_end: None,
-    });
-    program.mark_last_insn_constant();
-
-    // reg+1: change_time = unixepoch()
-    let unixepoch_fn_ctx = crate::function::FuncCtx {
-        func: Func::Scalar(crate::function::ScalarFunc::UnixEpoch),
-        arg_count: 0,
-        collation: CollationSeq::BINARY,
+    // v1 has no change_txn_id column, so it allocates the change id last, with
+    // NewRowid in WAL and MVCC mode alike.
+    let change_id_reg = match change_id_reg {
+        Some(change_id_reg) => change_id_reg,
+        None => {
+            let rowid_reg = program.alloc_register();
+            program.emit_insn(Insn::NewRowid {
+                cursor: cdc_cursor_id,
+                rowid_reg,
+                prev_largest_reg: 0, // todo(sivukhin): properly set value here from sqlite_sequence table when AUTOINCREMENT will be properly implemented in Turso
+            });
+            rowid_reg
+        }
     };
-    program.emit_insn(Insn::Function {
-        constant_mask: 0,
-        start_reg: 0,
-        dest: regs + 1,
-        func: unixepoch_fn_ctx,
-    });
-
-    // reg+2: change_txn_id = conn_txn_id(-1)
-    // Pass -1 as candidate: if a txn_id exists, return it; if not, -1 is stored (and will be reset).
-    let minus_one_reg = program.alloc_register();
-    program.emit_int(-1, minus_one_reg);
-    let conn_txn_id_fn_ctx = crate::function::FuncCtx {
-        func: Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
-        arg_count: 1,
-        collation: CollationSeq::BINARY,
-    };
-    program.emit_insn(Insn::Function {
-        constant_mask: 0,
-        start_reg: minus_one_reg,
-        dest: regs + 2,
-        func: conn_txn_id_fn_ctx,
-    });
-
-    // reg+3: change_type = 2 (COMMIT)
-    program.emit_int(2, regs + 3);
-    program.mark_last_insn_constant();
-
-    // reg+4..8: NULL (table_name, id, before, after, updates)
-    program.emit_insn(Insn::Null {
-        dest: regs + 4,
-        dest_end: Some(regs + 8),
-    });
-    program.mark_last_insn_constant();
-
-    // Allocate the COMMIT record's change id from the same source as row records
-    // (the CDC AUTOINCREMENT sequence in MVCC mode) so COMMIT and row change ids
-    // stay in one monotonic, never-reused stream.
-    let rowid_reg = program.alloc_register();
-    emit_cdc_change_id(program, resolver, cdc_cursor_id, rowid_reg)?;
-
-    let record_reg = program.alloc_register();
-    program.emit_insn(Insn::MakeRecord {
-        start_reg: to_u32(regs),
-        count: to_u32(9),
-        dest_reg: to_u32(record_reg),
-        index_name: None,
-        affinity_str: None,
-    });
-
-    program.emit_insn(Insn::Insert {
-        cursor: cdc_cursor_id,
-        key_reg: rowid_reg,
-        record_reg,
-        flag: InsertFlags::new().skip_statement_change_count(),
-        table_name: "".to_string(),
-    });
+    emit_cdc_row_insert(
+        program,
+        cdc_cursor_id,
+        turso_cdc_registers,
+        column_count,
+        change_id_reg,
+    );
     Ok(())
 }
 
@@ -1921,30 +1694,9 @@ pub fn emit_cdc_autocommit_commit(
         None => {
             // A trigger or FK action fired during this statement may have captured a row
             // elsewhere. Only write the COMMIT record when something was actually captured.
-            let minus_one_reg = program.alloc_register();
-            program.emit_int(-1, minus_one_reg);
-            let txn_id_reg = program.alloc_register();
-            program.emit_insn(Insn::Function {
-                constant_mask: 0,
-                start_reg: minus_one_reg,
-                dest: txn_id_reg,
-                func: crate::function::FuncCtx {
-                    func: Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
-                    arg_count: 1,
-                    collation: CollationSeq::BINARY,
-                },
-            });
-            program.emit_insn(Insn::Eq {
-                lhs: txn_id_reg,
-                rhs: minus_one_reg,
-                target_pc: skip_label,
-                flags: crate::vdbe::insn::CmpInsFlags::default(),
-                collation: CollationSeq::BINARY,
-            });
-            let (cursor_id, _) =
-                prepare_cdc_if_necessary(program, resolver.schema(), crate::MAIN_DB_ID, None)?
-                    .expect("CDC is active, so prepare_cdc_if_necessary must return a cursor");
-            cursor_id
+            emit_skip_if_no_cdc_change(program, skip_label);
+            prepare_cdc_if_necessary(program, resolver.schema(), crate::MAIN_DB_ID, None)?
+                .expect("CDC is active, so prepare_cdc_if_necessary must return a cursor")
         }
     };
 
@@ -1976,31 +1728,11 @@ pub fn emit_cdc_explicit_commit_insns(
     schema: &Schema,
     resolver: &Resolver,
 ) -> Result<()> {
-    let minus_one_reg = program.alloc_register();
-    program.emit_int(-1, minus_one_reg);
-    let txn_id_reg = program.alloc_register();
-    program.emit_insn(Insn::Function {
-        constant_mask: 0,
-        start_reg: minus_one_reg,
-        dest: txn_id_reg,
-        func: crate::function::FuncCtx {
-            func: Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
-            arg_count: 1,
-            collation: CollationSeq::BINARY,
-        },
-    });
-
     // Skip the whole record (including the CDC OpenWrite) when no change was captured.
     // `emit_cdc_commit_insns` recomputes `conn_txn_id(-1)` for the record itself; because the
     // opcode is an idempotent get-or-set, the second call returns the same value we gated on.
     let skip_label = program.allocate_label();
-    program.emit_insn(Insn::Eq {
-        lhs: txn_id_reg,
-        rhs: minus_one_reg,
-        target_pc: skip_label,
-        flags: crate::vdbe::insn::CmpInsFlags::default(),
-        collation: CollationSeq::BINARY,
-    });
+    emit_skip_if_no_cdc_change(program, skip_label);
 
     // The CDC record write needs a transaction; joins the open one (keeping its mode) if any.
     program.emit_insn(Insn::Transaction {
@@ -2010,14 +1742,130 @@ pub fn emit_cdc_explicit_commit_insns(
     });
 
     // A COMMIT record has no associated table, so pass `None` (no self-exclusion check).
-    if let Some((cdc_cursor_id, _)) =
-        prepare_cdc_if_necessary(program, schema, crate::MAIN_DB_ID, None)?
+    if let Some(cdc_cursor_id) = prepare_cdc_if_necessary(program, schema, crate::MAIN_DB_ID, None)?
     {
         emit_cdc_commit_insns(program, resolver, cdc_cursor_id)?;
     }
 
     program.preassign_label_to_next_insn(skip_label);
     Ok(())
+}
+
+/// Emits a jump to `skip_label` when the connection's CDC transaction id is
+/// not set, that is, when the transaction captured no change.
+/// `conn_txn_id(-1)` returns the transaction id, or -1 when it is not set.
+fn emit_skip_if_no_cdc_change(program: &mut ProgramBuilder, skip_label: BranchOffset) {
+    let minus_one_reg = program.alloc_register();
+    program.emit_int(-1, minus_one_reg);
+    let txn_id_reg = program.alloc_register();
+    emit_conn_txn_id(program, minus_one_reg, txn_id_reg);
+    program.emit_insn(Insn::Eq {
+        lhs: txn_id_reg,
+        rhs: minus_one_reg,
+        target_pc: skip_label,
+        flags: crate::vdbe::insn::CmpInsFlags::default(),
+        collation: CollationSeq::BINARY,
+    });
+}
+
+/// Emit a COMMIT record into the CDC table (v2 only).
+/// change_type=2, all other data fields NULL.
+fn emit_cdc_commit_insns(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    cdc_cursor_id: usize,
+) -> Result<()> {
+    // v2 COMMIT record: (NULL, unixepoch(), conn_txn_id(-1), 2, NULL, NULL, NULL, NULL, NULL)
+    let regs = program.alloc_registers(9);
+    // reg+0: NULL (change_id, autoincrement)
+    program.emit_insn(Insn::Null {
+        dest: regs,
+        dest_end: None,
+    });
+    program.mark_last_insn_constant();
+
+    // reg+1: change_time = unixepoch()
+    emit_unixepoch(program, regs + 1);
+
+    // reg+2: change_txn_id = conn_txn_id(-1)
+    // Pass -1 as candidate: if a txn_id exists, return it; if not, -1 is stored (and will be reset).
+    let minus_one_reg = program.alloc_register();
+    program.emit_int(-1, minus_one_reg);
+    emit_conn_txn_id(program, minus_one_reg, regs + 2);
+
+    // reg+3: change_type = 2 (COMMIT)
+    program.emit_int(2, regs + 3);
+    program.mark_last_insn_constant();
+
+    // reg+4..8: NULL (table_name, id, before, after, updates)
+    program.emit_insn(Insn::Null {
+        dest: regs + 4,
+        dest_end: Some(regs + 8),
+    });
+    program.mark_last_insn_constant();
+
+    // Allocate the COMMIT record's change id from the same source as row records
+    // (the CDC AUTOINCREMENT sequence in MVCC mode) so COMMIT and row change ids
+    // stay in one monotonic, never-reused stream.
+    let rowid_reg = program.alloc_register();
+    emit_cdc_change_id(program, resolver, cdc_cursor_id, rowid_reg)?;
+
+    emit_cdc_row_insert(program, cdc_cursor_id, regs, 9, rowid_reg);
+    Ok(())
+}
+
+/// Makes a record of the `count` registers from `start_reg` and inserts it into
+/// the CDC table with the rowid in `key_reg`.
+fn emit_cdc_row_insert(
+    program: &mut ProgramBuilder,
+    cdc_cursor_id: usize,
+    start_reg: usize,
+    count: usize,
+    key_reg: usize,
+) {
+    let record_reg = program.alloc_register();
+    program.emit_insn(Insn::MakeRecord {
+        start_reg: to_u32(start_reg),
+        count: to_u32(count),
+        dest_reg: to_u32(record_reg),
+        index_name: None,
+        affinity_str: None,
+    });
+    program.emit_insn(Insn::Insert {
+        cursor: cdc_cursor_id,
+        key_reg,
+        record_reg,
+        flag: InsertFlags::new().skip_statement_change_count(),
+        table_name: "".to_string(),
+    });
+}
+
+/// Emits `unixepoch()` into `dest`.
+fn emit_unixepoch(program: &mut ProgramBuilder, dest: usize) {
+    program.emit_insn(Insn::Function {
+        constant_mask: 0,
+        start_reg: 0,
+        dest,
+        func: crate::function::FuncCtx {
+            func: Func::Scalar(crate::function::ScalarFunc::UnixEpoch),
+            arg_count: 0,
+            collation: CollationSeq::BINARY,
+        },
+    });
+}
+
+/// Emits `conn_txn_id(r[arg_reg])` into `dest`.
+fn emit_conn_txn_id(program: &mut ProgramBuilder, arg_reg: usize, dest: usize) {
+    program.emit_insn(Insn::Function {
+        constant_mask: 0,
+        start_reg: arg_reg,
+        dest,
+        func: crate::function::FuncCtx {
+            func: Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
+            arg_count: 1,
+            collation: CollationSeq::BINARY,
+        },
+    });
 }
 
 /// Emits a jump to `target_pc` when the text in `name_reg` is `spelling`.

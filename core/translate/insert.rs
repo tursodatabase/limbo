@@ -24,8 +24,8 @@ use crate::{
     sync::Arc,
     translate::{
         emitter::{
-            delete::emit_fk_child_decrement_on_delete, emit_cdc_autocommit_commit,
-            emit_cdc_full_record, emit_cdc_insns, emit_cdc_patch_record, emit_check_constraints,
+            delete::emit_fk_child_decrement_on_delete, emit_cdc_after_record,
+            emit_cdc_autocommit_commit, emit_cdc_delete, emit_cdc_insns, emit_check_constraints,
             emit_make_record, prepare_cdc_if_necessary, OperationMode, Resolver,
         },
         expr::{
@@ -69,7 +69,7 @@ use crate::{
         },
         BranchOffset,
     },
-    CaptureDataChangesExt, Connection, LimboError, Result, VirtualTable,
+    Connection, LimboError, Result, VirtualTable,
 };
 use gencol::compute_generated_columns;
 use std::num::NonZeroUsize;
@@ -174,8 +174,8 @@ pub struct InsertEmitCtx<'a> {
     /// Labels for key generation flow
     pub key_labels: InsertKeyLabels,
 
-    /// CDC table info
-    pub cdc_table: Option<(usize, Arc<BTreeTable>)>,
+    /// Cursor of the CDC table, when this statement writes CDC rows
+    pub cdc_cursor_id: Option<usize>,
     /// Autoincrement sequence table info
     pub autoincrement_meta: Option<AutoincMeta>,
     /// The namespace of the table.
@@ -199,7 +199,7 @@ impl<'a> InsertEmitCtx<'a> {
         resolver: &Resolver,
         table: &'a Arc<BTreeTable>,
         on_conflict: Option<ResolveType>,
-        cdc_table: Option<(usize, Arc<BTreeTable>)>,
+        cdc_cursor_id: Option<usize>,
         num_values: usize,
         temp_table_ctx: Option<TempTableCtx>,
         namespace: NamespaceRef,
@@ -240,7 +240,7 @@ impl<'a> InsertEmitCtx<'a> {
             halt_label: program.allocate_label(),
             loop_labels,
             key_labels,
-            cdc_table,
+            cdc_cursor_id,
             num_values,
             autoincrement_meta: None,
             namespace,
@@ -374,7 +374,7 @@ pub fn translate_insert(
 
     let is_mvcc = connection.mv_store_for_db(database_id).is_some();
 
-    let cdc_table = prepare_cdc_if_necessary(
+    let cdc_cursor_id = prepare_cdc_if_necessary(
         program,
         resolver.schema(),
         database_id,
@@ -453,7 +453,7 @@ pub fn translate_insert(
                 "UPSERT and REPLACE on WITHOUT ROWID tables are not supported"
             );
         }
-        if cdc_table.is_some() {
+        if cdc_cursor_id.is_some() {
             crate::bail_parse_error!("CDC on WITHOUT ROWID tables is not supported");
         }
         if resolver.with_schema(database_id, |s| {
@@ -478,7 +478,7 @@ pub fn translate_insert(
         resolver,
         &btree_table,
         on_conflict,
-        cdc_table,
+        cdc_cursor_id,
         values.len(),
         None,
         namespace,
@@ -978,25 +978,20 @@ pub fn translate_insert(
 
     // CDC must capture the row right after the INSERT updated the table, before any AFTER
     // trigger or FK action this INSERT fires can write further CDC rows of their own.
-    if let Some((cdc_cursor_id, _)) = &ctx.cdc_table {
-        let cdc_has_after = program.capture_data_changes_info().has_after();
-        let after_record_reg = if cdc_has_after {
-            Some(emit_cdc_patch_record(
-                program,
-                &table,
-                insertion.first_col_register(),
-                insertion.record_register(),
-                insertion.key_register(),
-                &ColumnLayout::from_table(&table)?,
-            ))
-        } else {
-            None
-        };
+    if let Some(cdc_cursor_id) = ctx.cdc_cursor_id {
+        let after_record_reg = emit_cdc_after_record(
+            program,
+            &table,
+            insertion.first_col_register(),
+            insertion.record_register(),
+            insertion.key_register(),
+            &ColumnLayout::from_table(&table)?,
+        );
         emit_cdc_insns(
             program,
             resolver,
             OperationMode::INSERT,
-            *cdc_cursor_id,
+            cdc_cursor_id,
             insertion.key_register(),
             None,
             after_record_reg,
@@ -1394,13 +1389,7 @@ fn emit_epilogue(
             cursor_id: meta.seq_cursor_id,
         });
     }
-    emit_cdc_autocommit_commit(
-        program,
-        resolver,
-        ctx.cdc_table
-            .as_ref()
-            .map(|(cdc_cursor_id, _)| *cdc_cursor_id),
-    )?;
+    emit_cdc_autocommit_commit(program, resolver, ctx.cdc_cursor_id)?;
     // Emit scan-back loop for buffered RETURNING results.
     // All DML is complete at this point; now yield the buffered rows to the caller.
     // FkCheck must come before the scan-back so that FK violations prevent
@@ -4448,28 +4437,14 @@ fn emit_replace_delete_conflicting_row(
     }
 
     // CDC BEFORE, using rowid_reg
-    if let Some(cdc_cursor_id) = ctx.cdc_table.as_ref().map(|(id, _tbl)| *id) {
-        let cdc_has_before = program.capture_data_changes_info().has_before();
-        let before_record_reg = if cdc_has_before {
-            Some(emit_cdc_full_record(
-                program,
-                resolver,
-                table.columns(),
-                main_cursor_id,
-                ctx.conflict_rowid_reg,
-            )?)
-        } else {
-            None
-        };
-        emit_cdc_insns(
+    if let Some(cdc_cursor_id) = ctx.cdc_cursor_id {
+        emit_cdc_delete(
             program,
             resolver,
-            OperationMode::DELETE,
             cdc_cursor_id,
+            table.columns(),
+            main_cursor_id,
             ctx.conflict_rowid_reg,
-            before_record_reg,
-            None,
-            None,
             &table_name,
         )?;
     }
