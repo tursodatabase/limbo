@@ -1,0 +1,100 @@
+@database :memory:
+
+# ALTER TABLE ... RENAME TO, RENAME COLUMN and DROP COLUMN check every trigger
+# of the schema. A name in a FROM clause that matches a CTE of an enclosing
+# WITH clause is that CTE, not a table, and a column reference resolves against
+# the CTE's columns.
+
+test rename-column-keeps-trigger-that-reads-ctes {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(x);
+    CREATE TABLE log(v);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+        INSERT INTO log WITH c(k) AS (SELECT a FROM t) SELECT k FROM c;
+        INSERT INTO log WITH RECURSIVE n AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM n WHERE i < 3) SELECT n.i FROM n;
+        INSERT INTO log SELECT (WITH d AS (SELECT b AS m FROM t) SELECT max(m) FROM d);
+    END;
+    ALTER TABLE u RENAME COLUMN x TO y;
+    INSERT INTO t VALUES(10, 20);
+    SELECT v FROM log;
+}
+expect {
+    10
+    1
+    2
+    3
+    20
+}
+
+test rename-table-keeps-trigger-that-reads-ctes {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(x);
+    CREATE TABLE log(v);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+        INSERT INTO log WITH c(k) AS (SELECT a FROM t) SELECT k FROM c;
+        INSERT INTO log WITH u AS (SELECT 7 AS x) SELECT x FROM u;
+    END;
+    ALTER TABLE u RENAME TO u2;
+    INSERT INTO t VALUES(10, 20);
+    SELECT v FROM log;
+}
+expect {
+    10
+    7
+}
+
+test drop-column-keeps-trigger-that-reads-ctes {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(x, x2);
+    CREATE TABLE log(v);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+        INSERT INTO log WITH c AS (SELECT * FROM t), d AS (SELECT b FROM c) SELECT d.b FROM d;
+        INSERT INTO log WITH e AS (SELECT count(*) FROM t) SELECT * FROM e;
+    END;
+    ALTER TABLE u DROP COLUMN x2;
+    INSERT INTO t VALUES(10, 20);
+    SELECT v FROM log;
+}
+expect {
+    20
+    1
+}
+
+test rename-column-rejects-trigger-with-unknown-cte-column {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(x);
+    CREATE TABLE log(v);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+        INSERT INTO log WITH c AS (SELECT a FROM t) SELECT k FROM c;
+    END;
+    ALTER TABLE u RENAME COLUMN x TO y;
+}
+expect error {
+    error in trigger tr: no such column: k
+}
+
+# The rename changes the name of the CTE column and of the subquery column,
+# so the references to them stop resolving.
+test rename-column-rejects-trigger-whose-cte-column-is-renamed {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(v);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+        INSERT INTO log WITH c AS (SELECT a, b FROM t) SELECT c.b FROM c;
+    END;
+    ALTER TABLE t RENAME COLUMN b TO bb;
+}
+expect error {
+    error in trigger tr after rename: no such column: c.b
+}
+
+test rename-column-rejects-trigger-whose-subquery-column-is-renamed {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(v);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+        INSERT INTO log SELECT s.b FROM (SELECT b FROM t) AS s;
+    END;
+    ALTER TABLE t RENAME COLUMN b TO bb;
+}
+expect error {
+    error in trigger tr after rename: no such column: s.b
+}

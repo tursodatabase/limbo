@@ -92,6 +92,7 @@ A column rename fails if:
 - A trigger on the table uses a qualified reference (e.g., `table_name.column_name`) to the column in its body.
 - A trigger's WHEN clause references the column.
 - Any trigger in the database refers to a table or column that does not exist, even if the trigger does not use the altered table.
+- A trigger reads the column through a CTE or a subquery in FROM and refers to the result column by the old name, for example `c.b` in `WITH c AS (SELECT b FROM t) SELECT c.b FROM c`. The rename changes the name of that result column, so the reference no longer resolves and the error is `error in trigger tr after rename: no such column: c.b`.
 - An FTS index lists the column in its `weights` option and the new name cannot be written there, for example because it contains a comma or an equals sign.
 - The column is in an FTS index and the new name is one that an FTS index cannot include (see [FTS limitations](/docs/sql-reference/functions/fts#current-limitations)).
 
