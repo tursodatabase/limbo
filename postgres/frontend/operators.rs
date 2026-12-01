@@ -180,9 +180,9 @@ fn check_enum_operands(op: &str, operands: &[OperandType]) -> Result<()> {
     Err(undefined_operator_of(op, &names))
 }
 
-/// FIXME(pg-catalog): PostgreSQL's `||` takes text and any other type (`anynonarray`), and writes the other operand with its output function. This casts a float operand to text when the other operand is a text, and leaves the other operands to the engine. The rows of `||` in pg_operator for `text` with `anynonarray`, and the cast to text of pg_cast, replace this.
-/// The choice of `||` when an operand is a float4 or a float8 next to a text:
-/// the float is written as text with the output function of its type.
+/// FIXME(pg-catalog): PostgreSQL's `||` takes text and any other type (`anynonarray`), and writes the other operand with its output function. This casts a numeric or float operand to text when the other operand is a text, and leaves the other operands to the engine. The rows of `||` in pg_operator for `text` with `anynonarray`, and the cast to text of pg_cast, replace this.
+/// The choice of `||` when an operand is a numeric, float4 or float8 next to a text:
+/// the number is written as text with the output function of its type.
 fn concatenate_float(operands: &[OperandType]) -> Option<OperatorChoice> {
     let [left, right] = operands else {
         return None;
@@ -199,7 +199,7 @@ fn concatenate_float(operands: &[OperandType]) -> Option<OperatorChoice> {
         )
     };
     let casts =
-        [left, right].map(|operand| crate::function_choice::registered_float(operand).is_some());
+        [left, right].map(|operand| crate::function_choice::registered_number(operand).is_some());
     let float_next_to_text = match casts {
         [true, false] => is_text(right),
         [false, true] => is_text(left),
