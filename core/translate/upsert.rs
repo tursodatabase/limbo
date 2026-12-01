@@ -625,25 +625,16 @@ pub fn emit_upsert(
                 extra_amount: num_cols - 1,
             });
             // A rowid conflict can start this DO UPDATE before the values are
-            // encoded. Encode the copy then, so that excluded.column is the
-            // decoded encoded value whichever conflict starts the DO UPDATE.
+            // converted and encoded. The copy then already holds the values
+            // the user gave, so it is not decoded. The SET values are converted
+            // and type checked as in an UPDATE.
+            let not_encoded = program.allocate_label();
             if let Some(row_encoded_reg) = ctx.row_encoded_reg {
-                let encoded = program.allocate_label();
-                program.emit_insn(Insn::If {
+                program.emit_insn(Insn::IfNot {
                     reg: row_encoded_reg,
-                    target_pc: encoded,
+                    target_pc: not_encoded,
                     jump_if_null: false,
                 });
-                crate::translate::expr::emit_custom_type_encode_columns(
-                    program,
-                    resolver,
-                    bt.columns(),
-                    decoded_excluded,
-                    None,
-                    &bt.name.to_ascii_lowercase(),
-                    &layout,
-                )?;
-                program.preassign_label_to_next_insn(encoded);
             }
             crate::translate::expr::emit_custom_type_decode_columns(
                 program,
@@ -653,6 +644,7 @@ pub fn emit_upsert(
                 None,
                 &layout,
             )?;
+            program.preassign_label_to_next_insn(not_encoded);
             (Some(decoded_current), Some(decoded_excluded))
         } else {
             (None, None)

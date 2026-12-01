@@ -80,3 +80,75 @@ expect {
     1|1|6
     1|1|8
 }
+
+# NOT NULL of a column with a custom type or a domain is checked before the rowid uniqueness
+# check, as for a column of a built-in type.
+@requires strict "uses STRICT tables"
+test custom-type-strict-not-null-before-rowid-conflict {
+    CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100;
+    CREATE TABLE t7(a INTEGER PRIMARY KEY, c cents NOT NULL) STRICT;
+    INSERT INTO t7 VALUES (1, 5);
+    INSERT INTO t7 VALUES (1, NULL) ON CONFLICT DO NOTHING;
+}
+expect error {
+    NOT NULL constraint failed: t7.c
+}
+
+@requires strict "uses STRICT tables"
+test custom-type-strict-not-null-before-rowid-conflict-do-update {
+    CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100;
+    CREATE TABLE t8(a INTEGER PRIMARY KEY, c cents NOT NULL) STRICT;
+    INSERT INTO t8 VALUES (1, 5);
+    INSERT INTO t8 VALUES (1, NULL) ON CONFLICT DO UPDATE SET c = 7;
+}
+expect error {
+    NOT NULL constraint failed: t8.c
+}
+
+@requires strict "uses STRICT tables"
+test domain-strict-not-null-before-rowid-conflict {
+    CREATE DOMAIN nn AS integer NOT NULL;
+    CREATE TABLE t9(a INTEGER PRIMARY KEY, c nn) STRICT;
+    INSERT INTO t9 VALUES (1, 5);
+    INSERT INTO t9 VALUES (1, NULL);
+}
+expect error {
+    NOT NULL constraint failed: t9.c
+}
+
+# A NULL replaced by the DEFAULT of a column with a custom type is encoded like any other value.
+@requires strict "uses STRICT tables"
+test custom-type-strict-not-null-replace-default-is-encoded {
+    CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100;
+    CREATE TABLE t10(a INTEGER PRIMARY KEY, c cents NOT NULL ON CONFLICT REPLACE DEFAULT 4) STRICT;
+    INSERT INTO t10 VALUES (1, NULL);
+    SELECT a, c FROM t10;
+}
+expect {
+    1|4
+}
+
+# A DO UPDATE that a rowid conflict starts type checks the excluded value that SET writes, as an
+# UPDATE does.
+@requires strict "uses STRICT tables"
+test custom-type-strict-do-update-rowid-conflict-type-checks-excluded {
+    CREATE TYPE money BASE real ENCODE value * 100 DECODE value / 100;
+    CREATE TABLE t11(a INTEGER PRIMARY KEY, b INT, m money, d INT) STRICT;
+    INSERT INTO t11 VALUES (1, 1, 5, 3);
+    INSERT INTO t11 VALUES (1, 9, 'x', 3) ON CONFLICT DO UPDATE SET m = excluded.m;
+}
+expect error {
+    cannot store TEXT value in REAL column t11.m
+}
+
+@requires strict "uses STRICT tables"
+test custom-type-strict-do-update-rowid-conflict-excluded-real-value {
+    CREATE TYPE money BASE real ENCODE value * 100 DECODE value / 100;
+    CREATE TABLE t12(a INTEGER PRIMARY KEY, b INT, m money, d INT) STRICT;
+    INSERT INTO t12 VALUES (1, 1, 5, 3);
+    INSERT INTO t12 VALUES (1, 9, 7, 3) ON CONFLICT DO UPDATE SET m = excluded.m;
+    SELECT a, b, m, typeof(m) FROM t12;
+}
+expect {
+    1|1|7.0|real
+}

@@ -719,7 +719,8 @@ pub fn translate_insert(
     // SQLite checks NOT NULL before the STRICT types, unless the table has generated columns:
     // then the row is type checked first, before computing the generated columns. Columns with
     // a custom type are always checked for NOT NULL after encoding, because their NOT NULL
-    // check looks at the decoded value.
+    // check looks at the decoded value. When the row is converted after the rowid uniqueness
+    // check, they are also checked before it.
     let has_custom_type = |column: &Column| {
         resolver
             .schema()
@@ -727,16 +728,19 @@ pub fn translate_insert(
     };
     let types_checked_first = insertion.has_generated_columns()
         || resolver.catalog.dialect.converts_values_before_not_null();
-    if !types_checked_first {
-        emit_notnulls(program, &ctx, &insertion, resolver, false, |column| {
-            !column.is_generated() && !has_custom_type(column)
-        })?;
-    }
     // Without generated columns or CHECK constraints, SQLite converts the row to the column
     // types after the rowid uniqueness check and before the first index uniqueness check. A row
     // that a rowid conflict skips (OR IGNORE, DO NOTHING) is then not type checked.
     let converts_after_rowid_check = !types_checked_first
         && (ctx.table.check_constraints.is_empty() || connection.check_constraints_ignored());
+    if !types_checked_first {
+        // NOT NULL comes before the rowid uniqueness check also for a column with a custom
+        // type. ENCODE keeps NULL as NULL, so the value before ENCODE is checked here, and the
+        // decoded value is checked again after the conversion.
+        emit_notnulls(program, &ctx, &insertion, resolver, false, |column| {
+            !column.is_generated() && (converts_after_rowid_check || !has_custom_type(column))
+        })?;
+    }
     if !converts_after_rowid_check {
         emit_row_conversion(program, &ctx, &insertion, resolver, types_checked_first)?;
     }
@@ -1985,7 +1989,8 @@ fn emit_notnulls(
         // and check the *decoded* value. This prevents "ghost NULLs" where
         // ENCODE produces a non-NULL value but DECODE returns NULL. An array's
         // DECODE runs on its elements, so it never makes the array NULL.
-        let has_decode = !column_mapping.column.is_array()
+        let has_decode = row_is_encoded
+            && !column_mapping.column.is_array()
             && resolver
                 .schema()
                 .column_has_decode(column_mapping.column, ctx.table.is_strict);
