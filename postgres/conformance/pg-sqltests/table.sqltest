@@ -1285,6 +1285,19 @@ expect error {
     PERIOD in a key is not supported
 }
 
+test foreign-key-on-a-column-the-table-does-not-have {
+    CREATE TABLE fk_unknown_parent (a int PRIMARY KEY);
+    CREATE TABLE fk_unknown_child (a int, FOREIGN KEY (nosuch) REFERENCES fk_unknown_parent (a));
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" referenced in foreign key constraint does not exist
+}
+@sqlstate 42703
+expect @tursopg error {
+    unknown column "nosuch" in foreign key definition
+}
+
 test drop-table-refuses-when-a-view-reads-it {
     CREATE TABLE dv_t (id int, a int);
     CREATE VIEW dv_v AS SELECT a FROM dv_t;

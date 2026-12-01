@@ -337,6 +337,8 @@ FOREIGN KEY (column-name [, column-name ...])
     [DEFERRABLE INITIALLY DEFERRED]
 ```
 
+The columns in `FOREIGN KEY (...)` must be columns of the table. Otherwise `CREATE TABLE` fails with `unknown column "name" in foreign key definition`, as in SQLite.
+
 #### Foreign Key Actions
 
 The `ON DELETE` and `ON UPDATE` clauses specify what happens to child rows when a referenced parent row is deleted or updated.

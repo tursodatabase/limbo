@@ -790,6 +790,21 @@ fn validate(
         // Rules for new tables only: VACUUM creates the tables the database
         // already has as nested statements, and those may break these rules.
         if !is_nested {
+            // Checked here rather than in `create_table` so that databases
+            // where older Turso versions stored such tables still open.
+            for constraint in constraints {
+                if let ast::TableConstraint::ForeignKey { columns, .. } = &constraint.constraint {
+                    if let Some(unknown) = columns
+                        .iter()
+                        .find(|c| table.get_column(c.col_name.as_str()).is_none())
+                    {
+                        return Err(LimboError::UndefinedColumn(format!(
+                            "unknown column \"{}\" in foreign key definition",
+                            unknown.col_name.as_str()
+                        )));
+                    }
+                }
+            }
             if !table.has_rowid {
                 if table.has_autoincrement {
                     bail_parse_error!("AUTOINCREMENT is not allowed on WITHOUT ROWID tables");

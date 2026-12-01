@@ -108,6 +108,10 @@ pub enum LimboError {
     SequenceExhausted { name: String, ascending: bool },
     #[error("{0}")]
     ParseError(String),
+    /// A statement names a column that its table does not have. The message
+    /// is the one that SQLite gives.
+    #[error("{0}")]
+    UndefinedColumn(String),
     /// Boxed: the parser error is ~96 bytes inline and would dominate
     /// `LimboError`'s size, which rides in every hot-path `Result`.
     #[error(transparent)]

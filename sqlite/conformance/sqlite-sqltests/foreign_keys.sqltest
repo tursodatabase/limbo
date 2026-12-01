@@ -614,6 +614,70 @@ test fk-parent-unique-index-missing {
 expect error {
 }
 
+test fk-child-column-unknown {
+    CREATE TABLE p(id PRIMARY KEY);
+    CREATE TABLE c(a, FOREIGN KEY(zz) REFERENCES p(id));
+}
+expect error {
+    unknown column "zz" in foreign key definition
+}
+
+test fk-child-column-unknown-keeps-spelling {
+    CREATE TABLE p(id PRIMARY KEY);
+    CREATE TABLE c(a, FOREIGN KEY("ZZ") REFERENCES p(id));
+}
+expect error {
+    unknown column "ZZ" in foreign key definition
+}
+
+test fk-child-column-unknown-in-composite-key {
+    CREATE TABLE p(a, b, UNIQUE(a, b));
+    CREATE TABLE c(x, FOREIGN KEY(x, nope) REFERENCES p(a, b));
+}
+expect error {
+    unknown column "nope" in foreign key definition
+}
+
+test fk-child-column-rowid-is-unknown {
+    CREATE TABLE p(id PRIMARY KEY);
+    CREATE TABLE c(a, FOREIGN KEY(rowid) REFERENCES p(id));
+}
+expect error {
+    unknown column "rowid" in foreign key definition
+}
+
+# The child columns are checked before the parent table is looked up.
+test fk-child-column-unknown-with-missing-parent {
+    CREATE TABLE c(a, FOREIGN KEY(zz) REFERENCES nosuch(id));
+}
+expect error {
+    unknown column "zz" in foreign key definition
+}
+
+@cross-check-integrity
+test fk-child-column-matches-in-any-case {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id PRIMARY KEY);
+    CREATE TABLE c("Mixed", FOREIGN KEY(mixed) REFERENCES p(id));
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1);
+    SELECT * FROM c;
+}
+expect {
+    1
+}
+
+@cross-check-integrity
+test fk-child-column-unknown-if-not-exists-skips-existing-table {
+    CREATE TABLE p(id PRIMARY KEY);
+    CREATE TABLE c(a);
+    CREATE TABLE IF NOT EXISTS c(a, FOREIGN KEY(zz) REFERENCES p(id));
+    SELECT count(*) FROM c;
+}
+expect {
+    0
+}
+
 # A parent key without a UNIQUE index is a mismatch, but only statements that
 # check the key report it. An UPDATE that does not assign the FK column succeeds.
 @cross-check-integrity
