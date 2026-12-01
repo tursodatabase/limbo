@@ -218,8 +218,12 @@ fn first_marked_byte<const QUOTE_AND_BACKSLASH: bool, const BOUNDED: bool>(
         }
         offset
     };
+    // Only the x86_64 loop reads `quote`. Other targets scan with `table` alone.
     #[cfg(not(target_arch = "x86_64"))]
-    let start = 0;
+    let start = {
+        let _ = quote;
+        0
+    };
     if BOUNDED && start >= limit {
         return limit;
     }
