@@ -8067,12 +8067,33 @@ pub fn create_table(
             }
         }
     }
+    merge_duplicate_unique_sets(&mut unique_sets, &cols)?;
+    // When a later PRIMARY KEY merged into an earlier UNIQUE set, the index of the earlier set
+    // is the PRIMARY KEY index and keeps its sort orders, as in SQLite. The table's PRIMARY KEY
+    // columns take them, because the PRIMARY KEY index and the key of a table without rowid
+    // are built from them.
+    if let Some(pk_set) = unique_sets.iter().find(|us| us.is_primary_key) {
+        turso_assert!(
+            pk_set.columns.len() == primary_key_columns.len(),
+            "the PRIMARY KEY set and the PRIMARY KEY columns have the same length"
+        );
+        for ((_, order), column) in primary_key_columns.iter_mut().zip(pk_set.columns.iter()) {
+            *order = column.sort_order;
+        }
+    }
     // The conflict clause of the PRIMARY KEY applies to the rowid only when the PRIMARY KEY is
     // the rowid (an INTEGER PRIMARY KEY) or the table has no rowid. Any other PRIMARY KEY is
     // enforced by an automatic index that carries its own clause, and a collision on the
     // implicit rowid of such a table is a separate constraint with the default action ABORT.
-    let rowid_alias_conflict_clause = if primary_key_is_rowid_alias || !has_rowid {
+    // A table without rowid takes the clause after the merge, because a later UNIQUE on the
+    // PRIMARY KEY columns can set it.
+    let rowid_alias_conflict_clause = if primary_key_is_rowid_alias {
         primary_key_conflict_clause
+    } else if !has_rowid {
+        unique_sets
+            .iter()
+            .find(|us| us.is_primary_key)
+            .map_or(primary_key_conflict_clause, |us| us.conflict_clause)
     } else {
         None
     };
@@ -8087,47 +8108,7 @@ pub fn create_table(
         columns: cols,
         is_strict,
         foreign_keys,
-        unique_sets: {
-            // If there are any unique sets that have identical column names in the same order (even if they are PRIMARY KEY and UNIQUE and have different sort orders), remove the duplicates.
-            // Examples:
-            // PRIMARY KEY (a, b) and UNIQUE (a desc, b) are the same
-            // PRIMARY KEY (a, b) and UNIQUE (b, a) are not the same
-            // Using a n^2 monkey algorithm here because n is small, CPUs are fast, life is short, and most importantly:
-            // we want to preserve the order of the sets -- automatic index names in sqlite_schema must be in definition order.
-            let mut i = 0;
-            while i < unique_sets.len() {
-                let mut j = i + 1;
-                while j < unique_sets.len() {
-                    let lengths_equal =
-                        unique_sets[i].columns.len() == unique_sets[j].columns.len();
-                    if lengths_equal
-                        && unique_sets[i]
-                            .columns
-                            .iter()
-                            .zip(unique_sets[j].columns.iter())
-                            .all(|(a, b)| a.name.eq_ignore_ascii_case(&b.name))
-                    {
-                        // SQLite rejects duplicate constraints on the same columns when both
-                        // specify ON CONFLICT with different resolve types.
-                        if let (Some(a), Some(b)) = (
-                            unique_sets[i].conflict_clause,
-                            unique_sets[j].conflict_clause,
-                        ) {
-                            if a != b {
-                                crate::bail_parse_error!(
-                                    "conflicting ON CONFLICT clauses specified"
-                                );
-                            }
-                        }
-                        unique_sets.remove(j);
-                    } else {
-                        j += 1;
-                    }
-                }
-                i += 1;
-            }
-            unique_sets
-        },
+        unique_sets,
         check_constraints,
         rowid_alias_conflict_clause,
         primary_key_constraint_name,
@@ -8171,6 +8152,70 @@ pub fn create_table(
         table.has_rowid,
     );
     Ok(table)
+}
+
+/// Removes each PRIMARY KEY or UNIQUE set whose columns, in the same order and with the same
+/// collations, match an earlier set, and merges its ON CONFLICT clause into the earlier set.
+/// This matches sqlite3CreateIndex in SQLite: a second constraint on the same columns does not
+/// create a new index. If the earlier constraint has no ON CONFLICT clause, it takes the later
+/// one's. If both have a clause and the clauses differ, the CREATE TABLE fails. If the later set
+/// is the PRIMARY KEY, the earlier set becomes the PRIMARY KEY and keeps its own sort orders.
+/// Sort order does not matter: PRIMARY KEY (a, b) and UNIQUE (a DESC, b) are the same.
+/// Column order and collation do: PRIMARY KEY (a, b) and UNIQUE (b, a) are not the same, and
+/// UNIQUE (a) and UNIQUE (a COLLATE NOCASE) are not the same unless the column's own
+/// collation is NOCASE. `columns` are the table's columns, which give the collation of a
+/// constraint column that has no COLLATE.
+/// The order of the remaining sets is kept, because automatic index names in sqlite_schema
+/// are numbered in definition order.
+fn merge_duplicate_unique_sets(unique_sets: &mut Vec<UniqueSet>, columns: &[Column]) -> Result<()> {
+    let effective_collation = |column: &UniqueSetColumn| {
+        column
+            .collation
+            .or_else(|| {
+                columns
+                    .iter()
+                    .find(|c| {
+                        c.name
+                            .as_deref()
+                            .is_some_and(|n| n.eq_ignore_ascii_case(&column.name))
+                    })
+                    .and_then(|c| c.text_collation())
+            })
+            .unwrap_or(TextCollation::Binary)
+    };
+    let mut i = 0;
+    while i < unique_sets.len() {
+        let mut j = i + 1;
+        while j < unique_sets.len() {
+            let same_columns = unique_sets[i].columns.len() == unique_sets[j].columns.len()
+                && unique_sets[i]
+                    .columns
+                    .iter()
+                    .zip(unique_sets[j].columns.iter())
+                    .all(|(a, b)| {
+                        a.name.eq_ignore_ascii_case(&b.name)
+                            && effective_collation(a) == effective_collation(b)
+                    });
+            if !same_columns {
+                j += 1;
+                continue;
+            }
+            let duplicate = unique_sets.remove(j);
+            match (unique_sets[i].conflict_clause, duplicate.conflict_clause) {
+                (Some(a), Some(b)) if a != b => {
+                    crate::bail_parse_error!("conflicting ON CONFLICT clauses specified");
+                }
+                (None, Some(b)) => unique_sets[i].conflict_clause = Some(b),
+                _ => {}
+            }
+            // The earlier set now enforces the PRIMARY KEY, as the index in SQLite does.
+            if duplicate.is_primary_key {
+                unique_sets[i].is_primary_key = true;
+            }
+        }
+        i += 1;
+    }
+    Ok(())
 }
 
 /// SQLite treats bare identifiers in DEFAULT clauses as string literals.

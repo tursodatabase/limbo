@@ -333,6 +333,53 @@ fn test_delete_reports_missing_partial_index_entry() {
     );
 }
 
+/// SQLite merges a PRIMARY KEY or UNIQUE constraint into an earlier one on the same columns
+/// only when the collations match, and the merged index keeps the sort order of the earlier
+/// constraint. Turso must read such a database that sqlite3 wrote with the same indexes, so
+/// that its writes keep the database valid for both.
+#[test]
+fn duplicate_unique_constraints_in_a_database_sqlite_wrote() {
+    for schema in [
+        "CREATE TABLE t(a, b UNIQUE, PRIMARY KEY (b DESC))",
+        "CREATE TABLE t(a, b, UNIQUE (b DESC), PRIMARY KEY (b))",
+        "CREATE TABLE t(a, b UNIQUE, PRIMARY KEY (b DESC)) WITHOUT ROWID",
+        "CREATE TABLE t(a, b, UNIQUE (b DESC), PRIMARY KEY (b)) WITHOUT ROWID",
+        "CREATE TABLE t(a, b UNIQUE, UNIQUE (b COLLATE NOCASE))",
+    ] {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("duplicate_unique.db");
+        let sqlite_conn = rusqlite::Connection::open(&path).unwrap();
+        sqlite_conn
+            .execute_batch(&format!(
+                "{schema}; INSERT INTO t VALUES (2, 'b'), (4, 'd');"
+            ))
+            .unwrap();
+        sqlite_conn.close().unwrap();
+
+        let db = TempDatabase::new_with_existent(&path);
+        let conn = db.connect_limbo();
+        conn.execute("INSERT INTO t VALUES (1, 'a'), (3, 'c'), (5, 'e')")
+            .unwrap();
+        let rows: Vec<(i64, String)> = conn.exec_rows("SELECT a, b FROM t ORDER BY b");
+        let expected: Vec<(i64, String)> = ["a", "b", "c", "d", "e"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, b)| (i as i64 + 1, b.to_string()))
+            .collect();
+        assert_eq!(rows, expected, "{schema}");
+        assert_eq!(run_integrity_check(&conn), "ok", "{schema}");
+        checkpoint_database(&conn);
+        drop(conn);
+        drop(db);
+
+        let sqlite_conn = rusqlite::Connection::open(&path).unwrap();
+        let result: String = sqlite_conn
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(result, "ok", "SQLite integrity_check: {schema}");
+    }
+}
+
 fn check_strict_column(schema: &str, ty: &str, value: &str, generated: bool, expected: &str) {
     let db = TempDatabase::new_empty();
     let conn = db.connect_limbo();
