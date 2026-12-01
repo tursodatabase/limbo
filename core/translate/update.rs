@@ -6,7 +6,7 @@ use crate::namespace::NamespaceRef;
 use crate::schema::{EXPR_INDEX_SENTINEL, ROWID_SENTINEL};
 use crate::security::policy::Command;
 use crate::translate::emitter::Resolver;
-use crate::translate::expr::{bind_names_and_subqueries, BindScope};
+use crate::translate::expr::{bind_names_and_subqueries, BindScope, SelfReference};
 use crate::translate::expression_index::expression_index_column_usage;
 use crate::translate::plan::{ColumnMask, Operation};
 use crate::translate::planner::ROWID_STRS;
@@ -767,8 +767,12 @@ fn collect_indexes_to_update(
 
         for col in idx.columns.iter() {
             if let Some(expr) = col.expr.as_ref() {
-                let cols_used =
-                    expression_index_column_usage(expr.as_ref(), target_table_ref, resolver)?;
+                let cols_used = expression_index_column_usage(
+                    expr.as_ref(),
+                    SelfReference::IndexExpression,
+                    target_table_ref,
+                    resolver,
+                )?;
                 expression_cols_used.union_with(&cols_used)?;
 
                 if !must_update
@@ -789,8 +793,12 @@ fn collect_indexes_to_update(
 
         if !must_update {
             if let Some(where_expr) = &idx.where_clause {
-                let cols_used =
-                    expression_index_column_usage(where_expr.as_ref(), target_table_ref, resolver)?;
+                let cols_used = expression_index_column_usage(
+                    where_expr.as_ref(),
+                    SelfReference::PartialIndexWhere,
+                    target_table_ref,
+                    resolver,
+                )?;
                 must_update = affected_cols.as_ref().is_some_and(|affected_cols| {
                     cols_used.iter().any(|cidx| affected_cols.get(cidx))
                 });

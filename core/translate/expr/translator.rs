@@ -241,6 +241,9 @@ fn translate_expr_by_kind(
         ast::Expr::Column { .. } => {
             translate_column_expr(program, referenced_tables, expr, target_register, resolver)
         }
+        ast::Expr::RowId { table, .. } if table.is_self_table() => {
+            translate_self_table_rowid_expr(program, target_register, resolver)
+        }
         ast::Expr::RowId { .. } => {
             translate_rowid_expr(program, referenced_tables, expr, target_register)
         }
@@ -2707,6 +2710,26 @@ fn translate_column_expr(
             Ok(target_register)
         }
     }
+}
+
+/// The rowid of the row that a DML statement writes, named by the WHERE clause
+/// of a partial index. Only that clause names the rowid of SELF_TABLE.
+fn translate_self_table_rowid_expr(
+    program: &mut ProgramBuilder,
+    target_register: usize,
+    resolver: &Resolver,
+) -> Result<usize> {
+    let src_reg = resolver.with_existing_self_table_context(|ctx| match ctx {
+        Some(SelfTableContext::ForDML { dml_ctx, .. }) => Ok(dml_ctx.rowid_reg()),
+        _ => Ok(None),
+    })?;
+    let src_reg = src_reg.expect("a DML statement gives the rowid of SELF_TABLE");
+    program.emit_insn(Insn::Copy {
+        src_reg,
+        dst_reg: target_register,
+        extra_amount: 0,
+    });
+    Ok(target_register)
 }
 
 #[inline(never)]

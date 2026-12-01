@@ -10,8 +10,8 @@ use crate::{
     translate::{
         emitter::Resolver,
         expr::{
-            bind_and_rewrite_expr, translate_condition_expr, translate_expr_no_constant_opt,
-            BindScope, ConditionMetadata, NoConstantOptReason,
+            bind_self_reference, translate_condition_expr, translate_expr_no_constant_opt,
+            ConditionMetadata, NoConstantOptReason, SelfReference,
         },
         plan::{ColumnUsedMask, IterationDirection, JoinedTable, Operation, Scan, TableReferences},
     },
@@ -161,21 +161,6 @@ fn emit_row_missing_from_index_error(
     emit_integrity_result_row(program, registers);
 }
 
-fn bind_expr_for_table(
-    expr: &ast::Expr,
-    table_references: &mut TableReferences,
-    resolver: &Resolver,
-) -> crate::Result<ast::Expr> {
-    let mut out = expr.clone();
-    bind_and_rewrite_expr(
-        &mut out,
-        Some(table_references),
-        &BindScope::default(),
-        resolver,
-    )?;
-    Ok(out)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn translate_integrity_check_for_schema(
     schema: &Schema,
@@ -271,7 +256,23 @@ fn translate_integrity_check_for_schema(
             db: database_id,
         });
 
-        let mut table_references = TableReferences::new(
+        let table_namespace = NamespaceRef {
+            database_id,
+            id: namespace,
+        };
+        let bind = |expr: &ast::Expr, kind| -> crate::Result<ast::Expr> {
+            let mut expr = expr.clone();
+            bind_self_reference(
+                &mut expr,
+                table,
+                table_ref_id,
+                table_namespace,
+                kind,
+                resolver,
+            )?;
+            Ok(expr)
+        };
+        let table_references = TableReferences::new(
             vec![JoinedTable {
                 op: Operation::Scan(Scan::BTreeTable {
                     iter_dir: IterationDirection::Forwards,
@@ -286,10 +287,7 @@ fn translate_integrity_check_for_schema(
                 col_used_mask: ColumnUsedMask::default(),
                 column_use_counts: Vec::new(),
                 expression_index_usages: Vec::new(),
-                namespace: NamespaceRef {
-                    database_id,
-                    id: namespace,
-                },
+                namespace: table_namespace,
                 indexed: None,
                 plan_estimate: None,
                 row_filter: None,
@@ -315,17 +313,16 @@ fn translate_integrity_check_for_schema(
 
             let mut where_expr = None;
             if let Some(pred) = index.where_clause.as_deref() {
-                where_expr = Some(bind_expr_for_table(pred, &mut table_references, resolver)?);
+                where_expr = Some(bind(pred, SelfReference::PartialIndexWhere)?);
             }
 
             let mut columns = Vec::with_capacity(index.columns.len());
             let mut unique_nullable = Vec::with_capacity(index.columns.len());
             for col in &index.columns {
                 if let Some(expr) = col.expression() {
-                    columns.push(BoundIndexColumn::Expr(Box::new(bind_expr_for_table(
+                    columns.push(BoundIndexColumn::Expr(Box::new(bind(
                         expr,
-                        &mut table_references,
-                        resolver,
+                        SelfReference::IndexExpression,
                     )?)));
                     unique_nullable.push(true);
                 } else {
@@ -346,11 +343,7 @@ fn translate_integrity_check_for_schema(
 
         let mut bound_checks = Vec::with_capacity(btree_table.check_constraints.len());
         for check in &btree_table.check_constraints {
-            bound_checks.push(bind_expr_for_table(
-                &check.expr,
-                &mut table_references,
-                resolver,
-            )?);
+            bound_checks.push(bind(&check.expr, SelfReference::Check)?);
         }
 
         let row_number_reg = program.alloc_register();

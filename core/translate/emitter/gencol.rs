@@ -30,6 +30,7 @@ pub(crate) fn emit_row_from_cursor(
     }
     let dml_ctx = DmlColumnContext::from_column_reg_mapping(
         columns.iter().zip(column_regs.iter().copied()),
+        None,
         DmlRowForm::Stored,
     );
     compute_virtual_columns(

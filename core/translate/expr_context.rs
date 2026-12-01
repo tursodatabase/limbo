@@ -67,8 +67,8 @@ impl<'a, 'schema> ExprContext<'a, 'schema> {
     }
 
     /// The context of an expression stored in the schema, such as a generated
-    /// column or an index expression of `table`, whose columns are resolved
-    /// as [crate::schema::resolve_gencol_expr_columns] does.
+    /// column or an index expression of `table`, whose columns are bound to
+    /// [crate::ast::TableInternalId::SELF_TABLE].
     pub(crate) fn over_schema_table(
         table: &'a BTreeTable,
         resolver: &'a Resolver<'schema>,
