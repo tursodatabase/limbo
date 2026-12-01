@@ -1,20 +1,21 @@
 use super::emitter::{emit_program, TranslateCtx};
 use super::expr_context::ExprContext;
 use super::plan::{
-    expand_star, expand_table_star, Distinctness, InSeekSource, JoinOrderMember, NamedWindowBound,
-    NamedWindowDef, Operation, OuterQueryReference, QueryDestination, Search, TableReferences,
-    Window,
+    Distinctness, InSeekSource, JoinOrderMember, NamedWindowBound, NamedWindowDef, Operation,
+    OuterQueryReference, QueryDestination, Search, TableReferences, Window,
 };
 use crate::ast::ResultColumn;
 use crate::ast::SortOrder;
 use crate::ast::{self, CompoundSelect, Expr};
 use crate::dialect::SortTermMatching;
 use crate::schema::{Column, Table};
-use crate::security::policy::Command;
 use crate::stack::trace_stack;
 use crate::sync::Arc;
 use crate::translate::collate::{compound_order_by_collation, CollationSeq, TextCollation};
 use crate::translate::emitter::{OperationMode, Resolver};
+use crate::translate::expand::{
+    collect_subquery_table_refs_in_expr, expand_select, plan_ctes_as_outer_refs,
+};
 use crate::translate::expr::expr_type::select_column_type;
 use crate::translate::expr::{
     bind_and_rewrite_expr, expr_contains_function_that_changes_within_statement, expr_vector_size,
@@ -26,12 +27,10 @@ use crate::translate::plan::{
     GroupBy, Plan, ResultSetColumn, SelectPlan, SubqueryState, WhereTerm,
 };
 use crate::translate::planner::{
-    append_vtab_predicates_to_where_clause, break_predicate_at_and_boundaries,
-    collect_subquery_table_refs_in_expr, collect_subquery_table_refs_in_window_clause, parse_from,
-    parse_limit, parse_where, plan_ctes_as_outer_refs, resolve_window_and_aggregate_functions,
+    append_vtab_predicates_to_where_clause, break_predicate_at_and_boundaries, parse_limit,
+    parse_where, resolve_window_and_aggregate_functions,
 };
 use crate::translate::result_row::emit_select_result;
-use crate::translate::row_security;
 use crate::translate::subquery::{
     plan_limit_offset_subqueries, plan_subqueries_from_select_plan, plan_subqueries_from_values,
 };
@@ -249,7 +248,7 @@ fn select_plan_first_virtual_table_name(select_plan: &SelectPlan) -> Option<Stri
     for joined_table in select_plan.joined_tables() {
         match &joined_table.table {
             Table::Virtual(virtual_table) if !virtual_table.innocuous => {
-                return Some(virtual_table.name.clone())
+                return Some(virtual_table.name.clone());
             }
             Table::FromClauseSubquery(from_clause_subquery) => {
                 if let Some(name) = plan_first_virtual_table_name(&from_clause_subquery.plan) {
@@ -528,21 +527,22 @@ fn prepare_one_select_plan(
                 limit,
                 order_by,
                 query_destination,
-                from.is_none(),
-                with.is_some(),
                 outer_query_refs,
-            )?;
-
-            // Parse the FROM clause into a vec of TableReferences. Fold all the join conditions expressions into the WHERE clause.
-            parse_from(
+            );
+            head.columns = expand_select(
+                std::mem::take(&mut head.columns),
                 from,
-                resolver,
-                program,
                 with,
-                &head.table_refs_outside_from,
+                head.where_clause.as_deref(),
+                head.group_by.as_ref(),
+                &head.window_clause,
+                &head.order_by,
+                head.limit.as_ref(),
+                &mut head.table_references,
                 &mut head.where_predicates,
                 &mut head.vtab_predicates,
-                &mut head.table_references,
+                resolver,
+                program,
                 connection,
             )?;
 
@@ -573,14 +573,13 @@ struct SelectHead {
     where_predicates: Vec<WhereTerm>,
     vtab_predicates: Vec<ast::Expr>,
     table_references: TableReferences,
-    table_refs_outside_from: Vec<String>,
     limit: Option<ast::Limit>,
     order_by: Vec<ast::SortedColumn>,
     query_destination: QueryDestination,
 }
 
-/// Checks the columns of a SELECT core and makes the [SelectHead] that its
-/// FROM clause is planned into.
+/// Makes the [SelectHead] that the FROM clause of a SELECT core is planned
+/// into.
 ///
 /// [prepare_one_select_plan] is on the stack one time for each level of
 /// nested FROM subqueries. This function is not inlined, so that its values
@@ -597,35 +596,9 @@ fn prepare_select_head(
     limit: Option<ast::Limit>,
     order_by: Vec<ast::SortedColumn>,
     query_destination: QueryDestination,
-    no_from: bool,
-    has_with: bool,
     outer_query_refs: &[OuterQueryReference],
-) -> Result<Box<SelectHead>> {
-    if columns.is_empty() {
-        crate::bail_parse_error!("SELECT without columns is not allowed");
-    }
-
-    if no_from {
-        for column in &columns {
-            if matches!(column, ResultColumn::Star) {
-                crate::bail_parse_error!("no tables specified");
-            }
-        }
-    }
-
-    let table_refs_outside_from = if has_with {
-        collect_table_refs_outside_from(
-            &columns,
-            where_clause.as_deref(),
-            group_by.as_ref(),
-            &window_clause,
-            &order_by,
-            limit.as_ref(),
-        )
-    } else {
-        Vec::new()
-    };
-    Ok(Box::new(SelectHead {
+) -> Box<SelectHead> {
+    Box::new(SelectHead {
         columns,
         where_clause,
         group_by,
@@ -634,16 +607,14 @@ fn prepare_select_head(
         where_predicates: vec![],
         vtab_predicates: vec![],
         table_references: TableReferences::new(vec![], outer_query_refs.to_vec()),
-        table_refs_outside_from,
         limit,
         order_by,
         query_destination,
-    }))
+    })
 }
 
-/// Adds the row security filters of the tables in the FROM clause, plans the
-/// part of a SELECT core that comes after its FROM clause, and returns the
-/// plan of the SELECT core.
+/// Plans the part of a SELECT core that comes after [expand_select], and
+/// returns the plan of the SELECT core.
 ///
 /// [prepare_one_select_plan] is on the stack one time for each level of
 /// nested FROM subqueries. This function is not inlined, so that its large
@@ -662,45 +633,14 @@ fn finish_select_plan(
         group_by,
         distinctness,
         window_clause,
-        mut where_predicates,
+        where_predicates,
         mut vtab_predicates,
-        mut table_references,
-        table_refs_outside_from: _,
+        table_references,
         limit,
         order_by,
         query_destination,
     } = *head;
-    row_security::filter_rows(
-        &[Command::Select],
-        &mut table_references,
-        &mut where_predicates,
-        resolver,
-        program,
-    )?;
-
-    // Preallocate space for the result columns
-    let result_columns = Vec::with_capacity(
-        columns
-            .iter()
-            .map(|c| match c {
-                // Allocate space for all columns in all tables
-                ResultColumn::Star => table_references
-                    .joined_tables()
-                    .iter()
-                    .map(|table| table.columns_for_star().count())
-                    .sum(),
-                // Guess 5 columns if we can't find the table using the identifier (maybe it's in [brackets] or `tick_quotes`, or miXeDcAse)
-                ResultColumn::TableStar(n) => table_references
-                    .joined_tables()
-                    .iter()
-                    .find(|t| t.identifier == n.as_str())
-                    .map(|table| table.columns_for_star().count())
-                    .unwrap_or(5),
-                // Otherwise allocate space for 1 column
-                ResultColumn::Expr(_, _) => 1,
-            })
-            .sum(),
-    );
+    let result_columns = Vec::with_capacity(columns.len());
     let mut plan = SelectPlan {
         join_order: table_references
             .joined_tables()
@@ -834,27 +774,13 @@ fn finish_select_plan(
         }
     }
 
-    let long_names = connection.get_full_column_names() && !connection.get_short_column_names();
     let mut aggregate_expressions = Vec::new();
     {
         trace_stack!("bind_result_columns");
         for column in columns.into_iter() {
             match column {
-                ResultColumn::Star => {
-                    expand_star(
-                        &mut plan.table_references,
-                        &mut plan.result_columns,
-                        long_names,
-                        resolver,
-                    )?;
-                }
-                ResultColumn::TableStar(name) => {
-                    expand_table_star(
-                        &mut plan.table_references,
-                        &mut plan.result_columns,
-                        name.as_str(),
-                        long_names,
-                    )?;
+                ResultColumn::Star | ResultColumn::TableStar(_) => {
+                    unreachable!("expand_select replaces every * in the result columns")
                 }
                 ResultColumn::Expr(mut expr, maybe_alias) => {
                     bind_and_rewrite_expr(
@@ -2175,48 +2101,6 @@ fn estimate_num_instructions_for_simple_select(select: &SelectPlan) -> usize {
     let condition_instructions = select.where_clause.len() * 3;
 
     20 + table_instructions + group_by_instructions + order_by_instructions + condition_instructions
-}
-
-/// Collects the table names read by subqueries outside the FROM clause. This
-/// function is not inlined, so that its values are not in the frame of
-/// [prepare_one_select_plan] while the FROM clause is planned.
-#[inline(never)]
-fn collect_table_refs_outside_from(
-    columns: &[ResultColumn],
-    where_clause: Option<&Expr>,
-    group_by: Option<&ast::GroupBy>,
-    window_clause: &[ast::WindowDef],
-    order_by: &[ast::SortedColumn],
-    limit: Option<&ast::Limit>,
-) -> Vec<String> {
-    let mut table_refs = Vec::new();
-    for column in columns {
-        if let ResultColumn::Expr(expr, _) = column {
-            collect_subquery_table_refs_in_expr(expr, &mut table_refs);
-        }
-    }
-    if let Some(where_clause) = where_clause {
-        collect_subquery_table_refs_in_expr(where_clause, &mut table_refs);
-    }
-    if let Some(group_by) = group_by {
-        for expr in &group_by.exprs {
-            collect_subquery_table_refs_in_expr(expr, &mut table_refs);
-        }
-        if let Some(having) = &group_by.having {
-            collect_subquery_table_refs_in_expr(having, &mut table_refs);
-        }
-    }
-    collect_subquery_table_refs_in_window_clause(window_clause, &mut table_refs);
-    for sorted in order_by {
-        collect_subquery_table_refs_in_expr(&sorted.expr, &mut table_refs);
-    }
-    if let Some(limit) = limit {
-        collect_subquery_table_refs_in_expr(&limit.expr, &mut table_refs);
-        if let Some(offset) = &limit.offset {
-            collect_subquery_table_refs_in_expr(offset, &mut table_refs);
-        }
-    }
-    table_refs
 }
 
 /// Estimates jump labels needed to emit a query plan.

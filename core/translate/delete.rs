@@ -4,15 +4,14 @@ use crate::schema::Table;
 use crate::security::policy::Command;
 use crate::sync::Arc;
 use crate::translate::emitter::Resolver;
+use crate::translate::expand::{collect_subquery_table_refs_in_expr, plan_ctes_as_outer_refs};
 use crate::translate::expr::{process_returning_clause, walk_expr, WalkControl};
 use crate::translate::optimizer::optimize_plan;
 use crate::translate::plan::{
     DeletePlan, DmlSafety, DmlSafetyReason, IterationDirection, JoinOrderMember, Operation, Plan,
     QueryDestination, ResultSetColumn, Scan, Search, SelectPlan,
 };
-use crate::translate::planner::{
-    collect_subquery_table_refs_in_expr, parse_where, plan_ctes_as_outer_refs,
-};
+use crate::translate::planner::parse_where;
 use crate::translate::subquery::{
     plan_subqueries_from_returning, plan_subqueries_from_select_plan,
     plan_subqueries_from_where_clause,
