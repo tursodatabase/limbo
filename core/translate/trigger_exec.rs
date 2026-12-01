@@ -169,7 +169,8 @@ struct TriggerSubprogramContext {
 }
 
 /// The parameter that stands for NEW.x or OLD.x. It carries the custom type
-/// and the collation of column x; None for the rowid.
+/// and the collation of column x, and marks the rowid and its INTEGER PRIMARY
+/// KEY alias, which have INTEGER affinity as in SQLite. None for the rowid.
 fn variable_from_parameter_index(
     index: NonZero<usize>,
     column: Option<(&Column, Option<&ast::Type>)>,
@@ -185,9 +186,10 @@ fn variable_from_parameter_index(
                 nz,
                 custom_type.cloned(),
                 collation.as_deref(),
+                column.is_rowid_alias(),
             ))
         }
-        None => Expr::Variable(ast::Variable::indexed(nz)),
+        None => Expr::Variable(ast::Variable::for_column(nz, None, None, true)),
     }
 }
 

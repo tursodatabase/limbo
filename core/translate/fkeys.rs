@@ -1940,6 +1940,7 @@ fn generate_cascade_delete_stmt(
     child_table: &str,
     child_cols: &[String],
     parent_collations: &[CollationSeq],
+    parent_is_rowid: &[bool],
     ctx: &FkSubprogramContext,
     db_name: Option<&str>,
 ) -> ast::Stmt {
@@ -1950,6 +1951,7 @@ fn generate_cascade_delete_stmt(
         where_clause: Some(Box::new(build_fk_match_where_clause(
             child_cols,
             parent_collations,
+            parent_is_rowid,
             ctx,
         ))),
         returning: vec![],
@@ -1963,6 +1965,7 @@ fn generate_set_null_stmt(
     child_table: &str,
     child_cols: &[String],
     parent_collations: &[CollationSeq],
+    parent_is_rowid: &[bool],
     ctx: &FkSubprogramContext,
     db_name: Option<&str>,
 ) -> ast::Stmt {
@@ -1984,6 +1987,7 @@ fn generate_set_null_stmt(
         where_clause: Some(Box::new(build_fk_match_where_clause(
             child_cols,
             parent_collations,
+            parent_is_rowid,
             ctx,
         ))),
         returning: vec![],
@@ -1996,6 +2000,7 @@ fn generate_set_default_stmt(
     child_table: &BTreeTable,
     child_cols: &[String],
     parent_collations: &[CollationSeq],
+    parent_is_rowid: &[bool],
     ctx: &FkSubprogramContext,
     db_name: Option<&str>,
 ) -> ast::Stmt {
@@ -2025,6 +2030,7 @@ fn generate_set_default_stmt(
         where_clause: Some(Box::new(build_fk_match_where_clause(
             child_cols,
             parent_collations,
+            parent_is_rowid,
             ctx,
         ))),
         returning: vec![],
@@ -2037,6 +2043,7 @@ fn generate_cascade_update_stmt(
     child_table: &str,
     child_cols: &[String],
     parent_collations: &[CollationSeq],
+    parent_is_rowid: &[bool],
     ctx: &FkSubprogramContext,
     db_name: Option<&str>,
 ) -> ast::Stmt {
@@ -2060,7 +2067,8 @@ fn generate_cascade_update_stmt(
         })
         .collect();
 
-    let where_clause = build_fk_match_where_clause(child_cols, parent_collations, ctx);
+    let where_clause =
+        build_fk_match_where_clause(child_cols, parent_collations, parent_is_rowid, ctx);
     ast::Stmt::Update(ast::Update {
         with: None,
         or_conflict: None,
@@ -2077,10 +2085,12 @@ fn generate_cascade_update_stmt(
 /// fk_col1 = ?1 AND fk_col2 = ?2 ...
 ///
 /// As in SQLite's `fkActionTrigger`, the parent key value is the left operand
-/// and has the parent column's collation, so the comparison uses it.
+/// and has the parent column's collation, so the comparison uses it. A rowid
+/// parent key value also has INTEGER affinity.
 fn build_fk_match_where_clause(
     child_cols: &[String],
     parent_collations: &[CollationSeq],
+    parent_is_rowid: &[bool],
     ctx: &FkSubprogramContext,
 ) -> Expr {
     turso_assert!(child_cols.len() == parent_collations.len());
@@ -2095,6 +2105,7 @@ fn build_fk_match_where_clause(
                 .expect("fk parameter index must fit into NonZeroU32"),
             None,
             Some(&collation.name()),
+            parent_is_rowid[i],
         );
         let cond = Expr::Binary(
             Box::new(Expr::Variable(parent_key)),
@@ -2145,6 +2156,7 @@ fn fire_fk_cascade_delete(
         &fk_ref.child_table.name.to_ascii_lowercase(),
         child_cols,
         &fk_ref.parent_collations,
+        &fk_ref.parent_is_rowid,
         &subprog_ctx,
         db_name.as_deref(),
     );
@@ -2176,6 +2188,7 @@ fn fire_fk_set_null(
         &fk_ref.child_table.name.to_ascii_lowercase(),
         child_cols,
         &fk_ref.parent_collations,
+        &fk_ref.parent_is_rowid,
         &subprog_ctx,
         db_name.as_deref(),
     );
@@ -2207,6 +2220,7 @@ fn fire_fk_set_default(
         &fk_ref.child_table,
         child_cols,
         &fk_ref.parent_collations,
+        &fk_ref.parent_is_rowid,
         &subprog_ctx,
         db_name.as_deref(),
     );
@@ -2239,6 +2253,7 @@ fn fire_fk_cascade_update(
         &fk_ref.child_table.name.to_ascii_lowercase(),
         child_cols,
         &fk_ref.parent_collations,
+        &fk_ref.parent_is_rowid,
         &subprog_ctx,
         db_name.as_deref(),
     );

@@ -78,6 +78,31 @@ expect error {
     FOREIGN KEY constraint failed
 }
 
+# An FK action finds the child rows with `OLD.parent_col = child_col`. When the
+# parent column is the rowid, OLD.parent_col has INTEGER affinity, so the text
+# '1' in an untyped child column matches the parent key 1.
+@cross-check-integrity
+test fk-actions-rowid-parent-find-text-child {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY, b, UNIQUE(id, b));
+    CREATE TABLE c_cascade(x REFERENCES p(id) ON DELETE CASCADE);
+    CREATE TABLE c_set_null(x REFERENCES p(id) ON DELETE SET NULL);
+    CREATE TABLE c_update(x REFERENCES p ON UPDATE CASCADE);
+    CREATE TABLE c_multi(x, y, FOREIGN KEY(x, y) REFERENCES p(id, b) ON DELETE CASCADE);
+    INSERT INTO p VALUES (1, 'a'), (2, 'b');
+    INSERT INTO c_cascade VALUES ('1');
+    INSERT INTO c_set_null VALUES ('1');
+    INSERT INTO c_update VALUES ('2');
+    INSERT INTO c_multi VALUES ('1', 'a');
+    DELETE FROM p WHERE id = 1;
+    UPDATE p SET id = 3 WHERE id = 2;
+    SELECT (SELECT count(*) FROM c_cascade), (SELECT quote(x) FROM c_set_null),
+           (SELECT quote(x) FROM c_update), (SELECT count(*) FROM c_multi);
+}
+expect {
+    0|NULL|3|0
+}
+
 @cross-check-integrity
 test fk-basic-ok {
     PRAGMA foreign_keys=ON;
