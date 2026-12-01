@@ -1,0 +1,16 @@
+statement ok
+CREATE TABLE vectors (id INTEGER PRIMARY KEY, v BLOB);
+
+statement ok
+INSERT INTO vectors VALUES (1, vector32('[1,2,3]'));
+
+statement ok
+VACUUM INTO 'test_vectors.db';
+
+statement ok
+ATTACH 'test_vectors.db' AS vac;
+
+query I T
+SELECT id, vector_extract(v) FROM vac.vectors ORDER BY id;
+----
+1 [1,2,3]

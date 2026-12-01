@@ -637,10 +637,17 @@ pub(crate) fn vacuum_target_build_step(
             VacuumTargetBuildPhase::Init => {
                 // Mirror source custom type definitions into the target schema
                 // so that STRICT tables with custom type columns can resolve
-                // those types during CREATE TABLE replay.
-                if !config.source_custom_types.is_empty() {
+                // those types during CREATE TABLE replay. VACUUM INTO may not
+                // pre-populate config.source_custom_types, so capture from the
+                // source connection when they are not provided.
+                let source_custom_types = if config.source_custom_types.is_empty() {
+                    capture_custom_types(&config.source_conn, config.source_db_id)
+                } else {
+                    config.source_custom_types.clone()
+                };
+                if !source_custom_types.is_empty() {
                     state.target_conn.with_schema_mut(|target_schema| {
-                        for (name, td) in &config.source_custom_types {
+                        for (name, td) in &source_custom_types {
                             target_schema.type_registry.insert(name.clone(), td.clone());
                         }
                     })?;
