@@ -3841,10 +3841,11 @@ impl Schema {
             // merge gives, the table uses the sets as those versions merged them, so that each
             // set is paired with the index that was written for it and the database opens. A
             // constraint that was merged away has no index and stays unenforced, as it was in
-            // those versions. In MVCC mode a missing entry can be one that recovery has not
-            // made visible yet, so the count does not tell the two layouts apart there.
-            let table = if !mvcc_enabled && automatic_indexes.len() < table.automatic_index_count()
-            {
+            // those versions. MVCC mode runs the same check: its schema reads see every
+            // schema row of a committed transaction, and recovery rebuilds the schema only
+            // after it has applied all schema rows of a transaction, so the count is complete
+            // there too.
+            let table = if automatic_indexes.len() < table.automatic_index_count() {
                 match table.with_unique_sets_merged_by_column_names() {
                     Some(merged) if merged.automatic_index_count() == automatic_indexes.len() => {
                         let merged = Arc::new(merged);

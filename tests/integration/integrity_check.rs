@@ -391,6 +391,17 @@ type FailingInsert<'a> = (&'a str, &'a str);
 /// the stored CREATE TABLE text is then replaced with the one the user wrote.
 #[test]
 fn duplicate_unique_constraints_with_different_collations_in_a_database_turso_wrote() {
+    check_duplicate_unique_constraints_turso_wrote(false);
+}
+
+#[test]
+fn duplicate_unique_constraints_with_different_collations_in_an_mvcc_database_turso_wrote() {
+    check_duplicate_unique_constraints_turso_wrote(true);
+}
+
+/// Runs the cases of the tests above. With `mvcc`, the database is switched to MVCC mode and
+/// opened again, so that the schema is read in MVCC mode.
+fn check_duplicate_unique_constraints_turso_wrote(mvcc: bool) {
     // (CREATE TABLE that sqlite3 runs, CREATE TABLE text that Turso stored, inserts that
     // must fail with the given error)
     let cases: [(&str, &str, &[FailingInsert]); 3] = [
@@ -446,6 +457,15 @@ fn duplicate_unique_constraints_with_different_collations_in_a_database_turso_wr
             .unwrap();
         sqlite_conn.close().unwrap();
 
+        if mvcc {
+            let db = TempDatabase::new_with_existent(&path);
+            let conn = db.connect_limbo();
+            conn.execute("PRAGMA journal_mode = mvcc").unwrap();
+            // A schema change in the logical log makes the next open rebuild the whole schema
+            // in MVCC mode when it replays the log.
+            conn.execute("CREATE TABLE in_log(v)").unwrap();
+            conn.close().unwrap();
+        }
         let db = TempDatabase::new_with_existent(&path);
         let conn = db.connect_limbo();
         let other: Vec<(i64,)> = conn.exec_rows("SELECT v FROM other");
