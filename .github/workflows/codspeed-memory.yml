@@ -47,9 +47,7 @@ jobs:
 
 
       - name: Install cargo-codspeed
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-codspeed
+        uses: ./.github/actions/install-cargo-codspeed
 
       - name: Build memory benchmarks
         run: |
@@ -141,9 +139,7 @@ jobs:
           toolchain: "1.88.0"
 
       - name: Install cargo-codspeed
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-codspeed
+        uses: ./.github/actions/install-cargo-codspeed
 
       - name: Download benchmark binaries
         uses: actions/download-artifact@v4

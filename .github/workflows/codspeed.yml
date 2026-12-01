@@ -137,9 +137,7 @@ jobs:
 
 
       - name: Install cargo-codspeed
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-codspeed
+        uses: ./.github/actions/install-cargo-codspeed
 
       - name: Generate graph-queries DBs
         run: |
@@ -216,9 +214,7 @@ jobs:
 
 
       - name: Install cargo-codspeed
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-codspeed
+        uses: ./.github/actions/install-cargo-codspeed
 
       - name: Generate graph-queries DBs
         run: |
@@ -289,9 +285,7 @@ jobs:
           toolchain: ${{ env.TOOLCHAIN_VERSION }}
 
       - name: Install cargo-codspeed
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-codspeed
+        uses: ./.github/actions/install-cargo-codspeed
 
       - name: Download benchmark binaries
         uses: actions/download-artifact@v4
@@ -349,9 +343,7 @@ jobs:
           toolchain: ${{ env.TOOLCHAIN_VERSION }}
 
       - name: Install cargo-codspeed
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-codspeed
+        uses: ./.github/actions/install-cargo-codspeed
 
       - name: Download benchmark binaries
         uses: actions/download-artifact@v4
