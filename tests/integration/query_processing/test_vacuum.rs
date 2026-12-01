@@ -838,6 +838,34 @@ fn test_vacuum_into_error_cases(tmp_db: TempDatabase) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+fn test_vacuum_into_open_empty_destination_accepts_pending_page_size() -> anyhow::Result<()> {
+    let tmp_db = TempDatabase::builder()
+        .with_opts(DatabaseOpts::new().with_attach(true))
+        .build();
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, value TEXT)")?;
+    conn.execute("INSERT INTO t VALUES (1, 'copied')")?;
+
+    let dest_dir = TempDir::new()?;
+    let dest_path = dest_dir.path().join("open-empty.db");
+    let escaped_dest_path = escape_sqlite_string_literal(dest_path.to_str().unwrap());
+    conn.execute(format!(
+        "ATTACH DATABASE '{escaped_dest_path}' AS vacuum_target"
+    ))?;
+    assert_eq!(std::fs::metadata(&dest_path)?.len(), 0);
+
+    conn.execute("PRAGMA page_size = 8192")?;
+    conn.execute(format!("VACUUM INTO '{escaped_dest_path}'"))?;
+
+    let page_size: Vec<(i64,)> = conn.exec_rows("PRAGMA vacuum_target.page_size");
+    assert_eq!(page_size, vec![(8192,)]);
+    let rows: Vec<(i64, String)> =
+        conn.exec_rows("SELECT id, value FROM vacuum_target.t ORDER BY id");
+    assert_eq!(rows, vec![(1, "copied".to_string())]);
+    Ok(())
+}
+
 /// Active-statement accounting matrix for VACUUM INTO:
 ///
 /// - active other statement, no reprepare -> reject

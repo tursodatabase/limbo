@@ -20294,26 +20294,27 @@ fn op_vacuum_into_inner(
                     (Arc::new(crate::io::PlatformIO::new()?), target.path)
                 };
                 let page_codec = source_pager.page_codec_external();
+                let output_open_options = crate::OpenOptions::new(source_db.dialect())
+                    .flags(OpenFlags::Create)
+                    .db_opts(output_opts)
+                    .encryption(encryption_opts.clone());
+                // Built-in encryption fixes the page layout when the database is opened.
+                // Plaintext and external-codec destinations can keep the prior
+                // open-then-reset behavior, including for a live empty database in the
+                // process-wide registry.
+                let output_open_options = if encryption_opts.is_some() {
+                    output_open_options
+                        .page_size(PageSize::new(page_size).expect("valid vacuum page size"))
+                } else {
+                    output_open_options
+                };
                 let output_db = match &page_codec {
                     Some(codec) => crate::Database::open(
                         io,
                         &dest_path,
-                        crate::OpenOptions::new(source_db.dialect())
-                            .flags(OpenFlags::Create)
-                            .db_opts(output_opts)
-                            .encryption(encryption_opts.clone())
-                            .page_size(PageSize::new(page_size).expect("valid vacuum page size"))
-                            .page_codec(codec.clone()),
+                        output_open_options.page_codec(codec.clone()),
                     )?,
-                    None => crate::Database::open(
-                        io,
-                        &dest_path,
-                        crate::OpenOptions::new(source_db.dialect())
-                            .flags(OpenFlags::Create)
-                            .db_opts(output_opts)
-                            .encryption(encryption_opts.clone())
-                            .page_size(PageSize::new(page_size).expect("valid vacuum page size")),
-                    )?,
+                    None => crate::Database::open(io, &dest_path, output_open_options)?,
                 };
                 let output_conn = match page_codec {
                     Some(codec) => output_db
