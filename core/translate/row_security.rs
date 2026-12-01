@@ -28,7 +28,7 @@ use crate::{
         emitter::{with_columns_in_registers, Resolver},
         expr::{
             bind_and_rewrite_expr, translate_expr, translate_expr_no_constant_opt, walk_expr,
-            walk_expr_mut, BindingBehavior, NoConstantOptReason, WalkControl,
+            walk_expr_mut, BindScope, NoConstantOptReason, WalkControl,
         },
         plan::{JoinInfo, JoinOrigin, JoinedTable, TableReferences, WhereTerm, WhereTermOrigin},
         planner::break_predicate_at_and_boundaries,
@@ -491,9 +491,8 @@ fn bind_policy_expr(
     bind_and_rewrite_expr(
         &mut expr,
         Some(&mut table_references),
-        None,
+        &BindScope::default(),
         resolver,
-        BindingBehavior::ResultColumnsNotAllowed,
     )?;
     Ok(expr)
 }
@@ -524,9 +523,8 @@ fn compute_scalar_selects_once(
         bind_and_rewrite_expr(
             &mut value,
             Some(table_references),
-            None,
+            &BindScope::default(),
             resolver,
-            BindingBehavior::ResultColumnsNotAllowed,
         )?;
         let register = program.alloc_register();
         program.emit_once_per_statement(|program| {

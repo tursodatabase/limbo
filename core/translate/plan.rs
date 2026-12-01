@@ -1824,21 +1824,6 @@ pub struct OuterQueryReference {
     /// i.e., if the subquery depends on tables T and U,
     /// then both T and U need to be in scope for the subquery to be evaluated.
     pub col_used_mask: ColumnUsedMask,
-    /// Original CTE SELECT AST for re-planning. When a CTE is referenced
-    /// multiple times, each reference needs a fresh plan with unique
-    /// internal_ids to avoid cursor key collisions. Shared, because the outer
-    /// query references are copied into the scope of each nested query.
-    pub cte_select: Option<Arc<ast::Select>>,
-    /// Explicit column names from WITH t(a, b) AS (...) syntax.
-    pub cte_explicit_columns: Vec<String>,
-    /// CTE ID if this is a CTE reference. Used to track CTE reference counts
-    /// for materialization decisions.
-    pub cte_id: Option<usize>,
-    /// When true, this entry is only for CTE definition lookup in subquery
-    /// FROM clauses, not for column resolution. This is set when the CTE
-    /// has been consumed by a FROM clause (with or without an alias), so
-    /// column resolution goes through the joined_table instead.
-    pub cte_definition_only: bool,
     /// Whether the rowid of this table is referenced. Tracked separately from
     /// col_used_mask because rowid is not a real column and setting a fake
     /// column index in col_used_mask could mislead covering index decisions.
@@ -1856,11 +1841,6 @@ impl OuterQueryReference {
     /// Returns the columns of the table that this outer query reference refers to.
     pub fn columns(&self) -> &[Column] {
         self.table.columns()
-    }
-
-    pub fn is_cte_name_in_scope(&self) -> bool {
-        (self.cte_id.is_some() || matches!(self.table, Table::RecursiveCteInput(_)))
-            && self.identifier == self.table.legacy_name()
     }
 
     /// Marks a column as used; used means that the column is referenced in the query.
@@ -2225,38 +2205,8 @@ impl TableReferences {
             .find(|t| t.identifier == identifier)
     }
 
-    /// Returns the CTE with the given name from the nearest enclosing scope.
-    /// Within one scope, a query's own WITH clause comes after the references
-    /// it inherits, so the last match wins.
-    pub fn find_cte_outer_query_ref_by_identifier(
-        &self,
-        identifier: &str,
-    ) -> Option<&OuterQueryReference> {
-        self.outer_query_refs
-            .iter()
-            .rev()
-            .filter(|t| t.identifier == identifier && t.is_cte_name_in_scope())
-            .min_by_key(|t| t.scope_depth)
-    }
-
-    /// Marks the pre-planned [OuterQueryReference] with the given identifier as
-    /// "CTE definition only". This prevents it from being used for column
-    /// resolution while still allowing CTE definition lookup in subquery FROM
-    /// clauses. Called when a CTE is consumed by a FROM clause, since column
-    /// resolution is then handled by the joined_table entry instead.
-    pub fn mark_outer_query_ref_cte_definition_only(&mut self, identifier: &str) {
-        if let Some(outer_ref) = self
-            .outer_query_refs
-            .iter_mut()
-            .find(|t| t.identifier == identifier)
-        {
-            outer_ref.cte_definition_only = true;
-        }
-    }
-
     /// Returns `(internal_id, &Table)` for the table with the given identifier.
-    /// Searches `joined_tables` first, then visible `outer_query_refs`
-    /// (excluding CTE-definition-only entries).
+    /// Searches `joined_tables` first, then `outer_query_refs`.
     pub fn find_table_and_internal_id_by_identifier(
         &self,
         identifier: &str,
@@ -2268,7 +2218,7 @@ impl TableReferences {
             .or_else(|| {
                 self.outer_query_refs
                     .iter()
-                    .find(|t| t.identifier == identifier && !t.cte_definition_only)
+                    .find(|t| t.identifier == identifier)
                     .map(|t| (t.internal_id, &t.table))
             })
     }

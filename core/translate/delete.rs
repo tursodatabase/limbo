@@ -4,8 +4,8 @@ use crate::schema::Table;
 use crate::security::policy::Command;
 use crate::sync::Arc;
 use crate::translate::emitter::{emit_program, Resolver};
-use crate::translate::expand::{collect_subquery_table_refs_in_expr, plan_ctes_as_outer_refs};
-use crate::translate::expr::{process_returning_clause, walk_expr, WalkControl};
+use crate::translate::expand::CteScope;
+use crate::translate::expr::{process_returning_clause, walk_expr, BindScope, WalkControl};
 use crate::translate::optimizer::optimize_plan;
 use crate::translate::plan::{
     DeletePlan, DmlSafety, DmlSafetyReason, IterationDirection, JoinOrderMember, Operation, Plan,
@@ -119,6 +119,13 @@ pub fn translate_delete(
     let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
     program.begin_write_on_database(database_id, schema_cookie)?;
 
+    let cte_scope = with
+        .map(|with| CteScope::new(with, None, program))
+        .transpose()?;
+    let scope = BindScope {
+        ctes: cte_scope.as_ref(),
+        ..BindScope::default()
+    };
     let mut delete_plan = prepare_delete_plan(
         program,
         resolver,
@@ -127,7 +134,7 @@ pub fn translate_delete(
         where_clause,
         returning,
         indexed,
-        with,
+        &scope,
         connection,
         namespace,
     )?;
@@ -135,7 +142,7 @@ pub fn translate_delete(
     // Plan subqueries in the WHERE clause
     if let Plan::Delete(ref mut delete_plan_inner) = delete_plan {
         if let Some(ref mut rowset_plan) = delete_plan_inner.rowset_plan {
-            plan_subqueries_from_select_plan(program, rowset_plan, resolver, connection)?;
+            plan_subqueries_from_select_plan(program, rowset_plan, resolver, connection, &scope)?;
         } else {
             // Normal path: subqueries are in the DELETE plan's WHERE
             plan_subqueries_from_where_clause(
@@ -143,6 +150,7 @@ pub fn translate_delete(
                 &mut delete_plan_inner.non_from_clause_subqueries,
                 &mut delete_plan_inner.table_references,
                 &mut delete_plan_inner.where_clause,
+                &scope,
                 resolver,
                 connection,
             )?;
@@ -287,7 +295,7 @@ pub fn prepare_delete_plan(
     where_clause: Option<Box<Expr>>,
     mut returning: Vec<ResultColumn>,
     indexed: Option<crate::ast::Indexed>,
-    with: Option<With>,
+    scope: &BindScope,
     connection: &Arc<crate::Connection>,
     namespace: NamespaceRef,
 ) -> Result<Plan> {
@@ -329,32 +337,13 @@ pub fn prepare_delete_plan(
     }];
     let mut table_references = TableReferences::new(joined_tables, vec![]);
 
-    // Plan CTEs and add them as outer query references for subquery resolution
-    let mut subquery_table_refs = Vec::new();
-    if let Some(where_clause) = &where_clause {
-        collect_subquery_table_refs_in_expr(where_clause, &mut subquery_table_refs);
-    }
-    for column in &returning {
-        if let ResultColumn::Expr(expr, _) = column {
-            collect_subquery_table_refs_in_expr(expr, &mut subquery_table_refs);
-        }
-    }
-    plan_ctes_as_outer_refs(
-        with,
-        &subquery_table_refs,
-        resolver,
-        program,
-        &mut table_references,
-        connection,
-    )?;
-
     let mut where_predicates = vec![];
 
     // Parse the WHERE clause
     parse_where(
         where_clause,
         &mut table_references,
-        None,
+        scope,
         &mut where_predicates,
         resolver,
     )?;
@@ -366,6 +355,7 @@ pub fn prepare_delete_plan(
         &mut non_from_clause_subqueries,
         &mut table_references,
         &mut returning,
+        scope,
         resolver,
         connection,
     )?;

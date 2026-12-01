@@ -1001,6 +1001,7 @@ pub(crate) fn plan_view(
         resolver,
         &mut planner_program,
         &[],
+        None,
         QueryDestination::ResultRows,
         connection,
     )?;

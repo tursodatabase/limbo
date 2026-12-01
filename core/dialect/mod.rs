@@ -368,6 +368,15 @@ pub trait Dialect: Send + Sync + 'static {
         false
     }
 
+    /// Whether a qualified name such as `x.y`, where no table in scope is
+    /// named `x`, is reported as a missing table instead of a missing column.
+    ///
+    /// SQLite reports "no such column: x.y" (lookupName). PostgreSQL reports
+    /// a missing FROM-clause entry for `x`, which is an undefined table.
+    fn unknown_qualifier_is_missing_table(&self) -> bool {
+        false
+    }
+
     /// Whether a sequence named without a schema in an expression stored in
     /// the schema is bound to the schema it is found in when the expression
     /// is created.
@@ -954,7 +963,8 @@ pub enum CastDecision {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortTermMatching {
     /// A name anywhere in the term can be an output column name, and the first output
-    /// column with that name is used.
+    /// column with that name is used. A term that is only a name is an output column
+    /// name before it is a table column; in other terms a table column comes first.
     Sqlite,
     /// Only a term that is a bare name can be an output column name, and it is an error
     /// when output columns with different expressions share that name. Every ORDER BY

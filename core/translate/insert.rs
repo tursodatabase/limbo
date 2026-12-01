@@ -28,13 +28,13 @@ use crate::{
             emit_cdc_insns, emit_cdc_patch_record, emit_check_constraints, emit_make_record,
             prepare_cdc_if_necessary, OperationMode, Resolver,
         },
-        expand::{collect_subquery_table_refs_in_expr, plan_ctes_as_outer_refs},
+        expand::CteScope,
         expr::{
             bind_and_rewrite_expr, emit_constraint_values_decode, emit_returning_results,
             emit_returning_scan_back, process_returning_clause,
-            restore_returning_row_image_in_cache, seed_returning_row_image_in_cache,
-            translate_expr, translate_expr_no_constant_opt, walk_expr, BindingBehavior,
-            NoConstantOptReason, ReturningBufferCtx, WalkControl,
+            restore_returning_row_image_in_cache, rewrite_expr_leaving_names_unbound,
+            seed_returning_row_image_in_cache, translate_expr, translate_expr_no_constant_opt,
+            walk_expr, BindScope, NoConstantOptReason, ReturningBufferCtx, WalkControl,
         },
         fkeys::{
             build_index_affinity_string, child_index_for_fk, emit_fk_restrict_halt,
@@ -191,6 +191,9 @@ pub struct InsertEmitCtx<'a> {
     pub written_rowids_cursor_id: Option<usize>,
     /// The source type of each value of a row, in the order of the values.
     pub value_sources: Vec<crate::dialect::CastSource>,
+    /// The CTEs of the INSERT's WITH clause, which the subqueries of
+    /// RETURNING and of DO UPDATE can name.
+    pub ctes: Option<&'a CteScope<'a>>,
 }
 
 impl<'a> InsertEmitCtx<'a> {
@@ -248,6 +251,7 @@ impl<'a> InsertEmitCtx<'a> {
             returning_buffer: None,
             written_rowids_cursor_id: None,
             value_sources: Vec::new(),
+            ctes: None,
         })
     }
 }
@@ -272,8 +276,11 @@ pub fn translate_insert(
     // Merge INSERT's WITH clause into the SELECT source's WITH clause.
     // For VALUES/DEFAULT VALUES with subqueries, we route through the multi-row
     // path which goes through translate_select and handles CTEs properly.
-    // We also keep a copy for RETURNING clause subqueries.
-    let with_for_returning = with.clone();
+    // The subqueries of RETURNING and of DO UPDATE can name the CTEs too.
+    let returning_ctes = with
+        .clone()
+        .map(|with| CteScope::new(with, None, program))
+        .transpose()?;
     if let Some(insert_with) = with {
         if let InsertBody::Select(select, _) = &mut body {
             match &mut select.with {
@@ -292,8 +299,6 @@ pub fn translate_insert(
             // but: we can, and indeed must, just ignore it instead of erroring.
             // leaving this empty else block here for documentation.
         }
-        // For DEFAULT VALUES/VALUES without SELECT body, CTEs are still needed
-        // for RETURNING clause subqueries - handled below via with_for_returning.
     }
 
     let namespace = resolver.resolve_queried_table(&tbl_name)?;
@@ -342,7 +347,7 @@ pub fn translate_insert(
             columns,
             body,
             returning,
-            with_for_returning,
+            returning_ctes.as_ref(),
             on_conflict,
             connection,
         )?;
@@ -407,8 +412,7 @@ pub fn translate_insert(
             table_name.as_str(),
             namespace,
             &mut returning,
-            &upsert_actions,
-            with_for_returning,
+            returning_ctes.as_ref(),
             connection,
         )?;
     let reads_columns = updates_on_conflict
@@ -484,6 +488,7 @@ pub fn translate_insert(
         None,
         namespace,
     )?;
+    ctx.ctes = returning_ctes.as_ref();
     program
         .flags
         .set_has_statement_conflict(on_conflict.is_some());
@@ -2372,13 +2377,7 @@ fn bind_insert(
                                     }
                                     _ => {}
                                 }
-                                bind_and_rewrite_expr(
-                                    expr,
-                                    None,
-                                    None,
-                                    resolver,
-                                    BindingBehavior::ResultColumnsNotAllowed,
-                                )?;
+                                bind_and_rewrite_expr(expr, None, &BindScope::default(), resolver)?;
                             }
                             values = values_expr.pop().unwrap_or_else(Vec::new);
                         }
@@ -2399,21 +2398,10 @@ fn bind_insert(
         } = &mut upsert_opt.do_clause
         {
             for set in sets.iter_mut() {
-                bind_set_expr(
-                    &mut set.expr,
-                    None,
-                    BindingBehavior::AllowUnboundIdentifiers,
-                    resolver,
-                )?;
+                bind_set_expr(&mut set.expr, None, resolver)?;
             }
             if let Some(ref mut where_expr) = where_clause {
-                bind_and_rewrite_expr(
-                    where_expr,
-                    None,
-                    None,
-                    resolver,
-                    BindingBehavior::AllowUnboundIdentifiers,
-                )?;
+                rewrite_expr_leaving_names_unbound(where_expr, resolver)?;
             }
         }
         let next = upsert_opt.next.take();
@@ -3546,7 +3534,7 @@ fn translate_virtual_table_insert(
     columns: Vec<ast::Name>,
     mut body: InsertBody,
     mut returning: Vec<ResultColumn>,
-    with_for_returning: Option<With>,
+    returning_ctes: Option<&CteScope>,
     on_conflict: Option<ResolveType>,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
@@ -3593,8 +3581,7 @@ fn translate_virtual_table_insert(
         table_name,
         namespace,
         &mut returning,
-        &[],
-        with_for_returning,
+        returning_ctes,
         connection,
     )?;
     let reads_columns = roles::reads_columns_of(
@@ -3811,8 +3798,7 @@ fn plan_insert_returning(
     table_name: &str,
     namespace: NamespaceRef,
     returning: &mut [ResultColumn],
-    upsert_actions: &[(ResolvedUpsertTarget, BranchOffset, Box<Upsert>)],
-    with: Option<With>,
+    ctes: Option<&CteScope>,
     connection: &Arc<Connection>,
 ) -> Result<(
     TableReferences,
@@ -3839,30 +3825,6 @@ fn plan_insert_returning(
         vec![],
     );
 
-    // Plan CTEs and add them as outer query references for the subqueries of
-    // RETURNING and of DO UPDATE
-    let mut subquery_table_refs = Vec::new();
-    for column in returning.iter() {
-        if let ResultColumn::Expr(expr, _) = column {
-            collect_subquery_table_refs_in_expr(expr, &mut subquery_table_refs);
-        }
-    }
-    for (_, _, upsert) in upsert_actions {
-        if let UpsertDo::Set { sets, where_clause } = &upsert.do_clause {
-            for expr in sets.iter().map(|set| &set.expr).chain(where_clause) {
-                collect_subquery_table_refs_in_expr(expr, &mut subquery_table_refs);
-            }
-        }
-    }
-    plan_ctes_as_outer_refs(
-        with,
-        &subquery_table_refs,
-        resolver,
-        program,
-        &mut table_references,
-        connection,
-    )?;
-
     // Plan subqueries in RETURNING expressions before processing
     // (so SubqueryResult nodes are cloned into result_columns)
     let mut returning_subqueries = vec![];
@@ -3871,6 +3833,10 @@ fn plan_insert_returning(
         &mut returning_subqueries,
         &mut table_references,
         returning,
+        &BindScope {
+            ctes,
+            ..BindScope::default()
+        },
         resolver,
         connection,
     )?;

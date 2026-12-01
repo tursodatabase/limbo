@@ -954,6 +954,7 @@ fn derive_ctas_schema(
         resolver,
         program,
         &[],
+        None,
         QueryDestination::ResultRows,
         connection,
     )?;

@@ -14,7 +14,7 @@ use crate::stats::AnalyzeStats;
 use crate::sync::RwLock;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::{
-    bind_and_rewrite_expr, walk_expr, walk_expr_mut, BindingBehavior, WalkControl,
+    bind_and_rewrite_expr, walk_expr, walk_expr_mut, BindScope, WalkControl,
 };
 use crate::translate::index::{resolve_index_method_parameters, resolve_sorted_columns};
 use crate::translate::planner::ROWID_STRS;
@@ -9635,13 +9635,7 @@ impl Index {
                 Ok(WalkControl::Continue)
             })?;
         }
-        bind_and_rewrite_expr(
-            &mut expr,
-            table_refs,
-            None,
-            resolver,
-            BindingBehavior::ResultColumnsNotAllowed,
-        )?;
+        bind_and_rewrite_expr(&mut expr, table_refs, &BindScope::default(), resolver)?;
         Ok(Some(*expr))
     }
 }

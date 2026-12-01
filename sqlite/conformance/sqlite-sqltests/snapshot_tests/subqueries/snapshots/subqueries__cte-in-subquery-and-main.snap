@@ -29,7 +29,7 @@ QUERY PLAN
 |--MATERIALIZE category_avg
 |  `--SCAN products USING INDEX idx_products_category
 |--SCAN products AS p
-`--SEARCH ca USING INDEX ephemeral_subquery_t5 (category_id=?)
+`--SEARCH ca USING INDEX ephemeral_subquery_t3 (category_id=?)
 
 BYTECODE
 addr  opcode             p1   p2   p3  p4              p5  comment
@@ -144,7 +144,7 @@ addr  opcode             p1   p2   p3  p4              p5  comment
  108    Rewind            2  115    0                   0  Rewind  ephemeral()
  109      ColumnRange     2    0   45  2                0  r[45..46]=ephemeral().category_id..avg_price
  110      RowId           2   47    0                   0  r[47]=ephemeral().rowid
- 111      MakeRecord     45    3   48                   0  r[48]=mkrec(r[45..47]); for ephemeral_subquery_t5
+ 111      MakeRecord     45    3   48                   0  r[48]=mkrec(r[45..47]); for ephemeral_subquery_t3
  112      FilterAdd       6   45    1                   0  bloom_filter_add(r[45..46])
  113      IdxInsert       6   48   45                   0  key=r[48]
  114    Next              2  109    0                   0
@@ -159,7 +159,7 @@ addr  opcode             p1   p2   p3  p4              p5  comment
  123      Column          5    1   37                   0  r[37]=products.name
  124      Column          5    3   38                   0  r[38]=products.price
  125      RealAffinity   38    0    0                   0
- 126      Column          6    1   39                   0  r[39]=ephemeral(ephemeral_subquery_t5).avg_price
+ 126      Column          6    1   39                   0  r[39]=ephemeral(ephemeral_subquery_t3).avg_price
  127      ResultRow      37    3    0                   0  output=r[37..39]
  128    Next              6  120    0                   0
  129  Next                5  101    0                   1

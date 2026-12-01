@@ -370,6 +370,10 @@ impl Dialect for PostgresDialect {
         true
     }
 
+    fn unknown_qualifier_is_missing_table(&self) -> bool {
+        true
+    }
+
     fn binds_names_at_create(&self) -> bool {
         true
     }

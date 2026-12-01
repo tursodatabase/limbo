@@ -34,7 +34,7 @@ QUERY PLAN
 |--MATERIALIZE order_totals
 |  `--SCAN orders USING INDEX idx_orders_customer
 |--SCAN customers AS c
-`--SEARCH ot USING INDEX ephemeral_subquery_t5 (customer_id=? AND total>?)
+`--SEARCH ot USING INDEX ephemeral_subquery_t3 (customer_id=? AND total>?)
 
 BYTECODE
 addr  opcode             p1   p2   p3  p4            p5  comment
@@ -198,7 +198,7 @@ addr  opcode             p1   p2   p3  p4            p5  comment
  157    Rewind            4  163    0                 0  Rewind  ephemeral()
  158      ColumnRange     4    0   59  2              0  r[59..60]=ephemeral().customer_id..total
  159      RowId           4   61    0                 0  r[61]=ephemeral().rowid
- 160      MakeRecord     59    3   62                 0  r[62]=mkrec(r[59..61]); for ephemeral_subquery_t5
+ 160      MakeRecord     59    3   62                 0  r[62]=mkrec(r[59..61]); for ephemeral_subquery_t3
  161      IdxInsert       8   62   59                 0  key=r[62]
  162    Next              4  158    0                 0
  163    RowId             7   63    0                 0  r[63]=customers.rowid
@@ -209,7 +209,7 @@ addr  opcode             p1   p2   p3  p4            p5  comment
  168      DeferredSeek    8    4    0                 0
  169      ColumnRange     4    0   39  2              0  r[39..40]=ephemeral().customer_id..total
  170      Column          7    1   56                 0  r[56]=customers.name
- 171      Column          8    1   57                 0  r[57]=ephemeral(ephemeral_subquery_t5).total
+ 171      Column          8    1   57                 0  r[57]=ephemeral(ephemeral_subquery_t3).total
  172      Copy            2   58    0                 0  r[58]=r[2]
  173      ResultRow      56    3    0                 0  output=r[56..58]
  174    Next              8  167    0                 0
