@@ -38,16 +38,18 @@ use turso_core::{
 use turso_ext::{
     ConstraintInfo, ConstraintOp, ConstraintUsage, IndexInfo, OrderByInfo, ResultCode,
 };
-use turso_pg_catalog::{BuiltinRows, CatalogTable, PgDescription};
+use turso_pg_catalog::{BuiltinRows, CatalogTable, PgDescription, PgEnum};
 use turso_sqlite::SqliteDialect;
 
 /// Each catalog that the frontend serves from its built-in rows and its
 /// stored table.
-static CATALOG_TABLES: LazyLock<[Catalog; 1]> = LazyLock::new(|| {
+static CATALOG_TABLES: LazyLock<[Catalog; 2]> = LazyLock::new(|| {
     [
         // COMMENT ON and the statements that drop an object with a comment
         // write it.
         Catalog::of::<PgDescription>(),
+        // CREATE TYPE ... AS ENUM and DROP TYPE write it.
+        Catalog::of::<PgEnum>(),
     ]
 });
 
