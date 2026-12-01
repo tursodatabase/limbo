@@ -3835,6 +3835,30 @@ impl Schema {
                 ))
             })?;
             let mut automatic_indexes = automatic_index.1;
+            // Earlier Turso versions merged a PRIMARY KEY or UNIQUE constraint into an earlier
+            // one on the same columns even when the collations differed, and wrote one
+            // automatic index for both. When the table has as many automatic indexes as that
+            // merge gives, the table uses the sets as those versions merged them, so that each
+            // set is paired with the index that was written for it and the database opens. A
+            // constraint that was merged away has no index and stays unenforced, as it was in
+            // those versions. In MVCC mode a missing entry can be one that recovery has not
+            // made visible yet, so the count does not tell the two layouts apart there.
+            let table = if !mvcc_enabled && automatic_indexes.len() < table.automatic_index_count()
+            {
+                match table.with_unique_sets_merged_by_column_names() {
+                    Some(merged) if merged.automatic_index_count() == automatic_indexes.len() => {
+                        let merged = Arc::new(merged);
+                        self.namespace_mut(namespace).tables.insert(
+                            merged.name.to_ascii_lowercase(),
+                            Table::BTree(merged.clone()).into(),
+                        );
+                        merged
+                    }
+                    _ => table,
+                }
+            } else {
+                table
+            };
             automatic_indexes.reverse(); // reverse so we can pop() without shifting array elements, while still processing in left-to-right order
 
             // we must process unique_sets in this exact order in order to emit automatic indices schema entries in the same order
@@ -6423,6 +6447,43 @@ impl BTreeTable {
         create_table(tbl_name.name.as_str(), body, root_page, supports_namespaces)
     }
 
+    /// The number of `sqlite_autoindex_*` entries that the schema loader pairs with the
+    /// table's PRIMARY KEY and UNIQUE sets: one for each set, except a PRIMARY KEY that is the
+    /// rowid.
+    pub fn automatic_index_count(&self) -> usize {
+        self.unique_sets
+            .iter()
+            .filter(|unique_set| {
+                !(unique_set.is_primary_key
+                    && unique_set.columns.len() == 1
+                    && self
+                        .get_column(&unique_set.columns[0].name)
+                        .is_some_and(|(_, column)| column.is_rowid_alias()))
+            })
+            .count()
+    }
+
+    /// A copy of the table whose PRIMARY KEY and UNIQUE sets are merged as earlier Turso
+    /// versions merged them: two sets on the same columns in the same order are one set even
+    /// when their collations differ. Returns None when this merges no further set, or when
+    /// the merged sets have conflicting ON CONFLICT clauses, which those versions refused.
+    pub fn with_unique_sets_merged_by_column_names(&self) -> Option<BTreeTable> {
+        let mut unique_sets = self.unique_sets.clone();
+        merge_duplicate_unique_sets(
+            &mut unique_sets,
+            &self.columns,
+            DuplicateUniqueSetMatch::ColumnNames,
+        )
+        .ok()?;
+        if unique_sets.len() == self.unique_sets.len() {
+            return None;
+        }
+        let mut table = self.clone();
+        take_primary_key_sort_orders(&unique_sets, &mut table.primary_key_columns);
+        table.unique_sets = unique_sets;
+        Some(table)
+    }
+
     /// Reconstruct the SQL for the table.
     /// FIXME: this makes us incompatible with SQLite since sqlite stores the user-provided SQL as is in
     /// `sqlite_schema.sql`
@@ -8067,20 +8128,12 @@ pub fn create_table(
             }
         }
     }
-    merge_duplicate_unique_sets(&mut unique_sets, &cols)?;
-    // When a later PRIMARY KEY merged into an earlier UNIQUE set, the index of the earlier set
-    // is the PRIMARY KEY index and keeps its sort orders, as in SQLite. The table's PRIMARY KEY
-    // columns take them, because the PRIMARY KEY index and the key of a table without rowid
-    // are built from them.
-    if let Some(pk_set) = unique_sets.iter().find(|us| us.is_primary_key) {
-        turso_assert!(
-            pk_set.columns.len() == primary_key_columns.len(),
-            "the PRIMARY KEY set and the PRIMARY KEY columns have the same length"
-        );
-        for ((_, order), column) in primary_key_columns.iter_mut().zip(pk_set.columns.iter()) {
-            *order = column.sort_order;
-        }
-    }
+    merge_duplicate_unique_sets(
+        &mut unique_sets,
+        &cols,
+        DuplicateUniqueSetMatch::ColumnsAndCollations,
+    )?;
+    take_primary_key_sort_orders(&unique_sets, &mut primary_key_columns);
     // The conflict clause of the PRIMARY KEY applies to the rowid only when the PRIMARY KEY is
     // the rowid (an INTEGER PRIMARY KEY) or the table has no rowid. Any other PRIMARY KEY is
     // enforced by an automatic index that carries its own clause, and a collision on the
@@ -8164,10 +8217,15 @@ pub fn create_table(
 /// Column order and collation do: PRIMARY KEY (a, b) and UNIQUE (b, a) are not the same, and
 /// UNIQUE (a) and UNIQUE (a COLLATE NOCASE) are not the same unless the column's own
 /// collation is NOCASE. `columns` are the table's columns, which give the collation of a
-/// constraint column that has no COLLATE.
+/// constraint column that has no COLLATE. With `DuplicateUniqueSetMatch::ColumnNames`, the
+/// collations do not matter, as in earlier Turso versions.
 /// The order of the remaining sets is kept, because automatic index names in sqlite_schema
 /// are numbered in definition order.
-fn merge_duplicate_unique_sets(unique_sets: &mut Vec<UniqueSet>, columns: &[Column]) -> Result<()> {
+fn merge_duplicate_unique_sets(
+    unique_sets: &mut Vec<UniqueSet>,
+    columns: &[Column],
+    duplicate_match: DuplicateUniqueSetMatch,
+) -> Result<()> {
     let effective_collation = |column: &UniqueSetColumn| {
         column
             .collation
@@ -8194,7 +8252,8 @@ fn merge_duplicate_unique_sets(unique_sets: &mut Vec<UniqueSet>, columns: &[Colu
                     .zip(unique_sets[j].columns.iter())
                     .all(|(a, b)| {
                         a.name.eq_ignore_ascii_case(&b.name)
-                            && effective_collation(a) == effective_collation(b)
+                            && (duplicate_match == DuplicateUniqueSetMatch::ColumnNames
+                                || effective_collation(a) == effective_collation(b))
                     });
             if !same_columns {
                 j += 1;
@@ -8216,6 +8275,35 @@ fn merge_duplicate_unique_sets(unique_sets: &mut Vec<UniqueSet>, columns: &[Colu
         i += 1;
     }
     Ok(())
+}
+
+/// Which PRIMARY KEY or UNIQUE sets `merge_duplicate_unique_sets` treats as duplicates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DuplicateUniqueSetMatch {
+    /// The same columns in the same order with the same collations, as in SQLite.
+    ColumnsAndCollations,
+    /// The same columns in the same order, whatever their collations. Earlier Turso versions
+    /// merged sets this way and wrote one automatic index for them.
+    ColumnNames,
+}
+
+/// Gives the table's PRIMARY KEY columns the sort orders of the PRIMARY KEY set. When a later
+/// PRIMARY KEY merged into an earlier UNIQUE set, the index of the earlier set is the PRIMARY
+/// KEY index and keeps its sort orders, as in SQLite. The PRIMARY KEY columns take them,
+/// because the PRIMARY KEY index and the key of a table without rowid are built from them.
+fn take_primary_key_sort_orders(
+    unique_sets: &[UniqueSet],
+    primary_key_columns: &mut [(String, SortOrder)],
+) {
+    if let Some(pk_set) = unique_sets.iter().find(|us| us.is_primary_key) {
+        turso_assert!(
+            pk_set.columns.len() == primary_key_columns.len(),
+            "the PRIMARY KEY set and the PRIMARY KEY columns have the same length"
+        );
+        for ((_, order), column) in primary_key_columns.iter_mut().zip(pk_set.columns.iter()) {
+            *order = column.sort_order;
+        }
+    }
 }
 
 /// SQLite treats bare identifiers in DEFAULT clauses as string literals.
