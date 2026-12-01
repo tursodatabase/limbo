@@ -868,6 +868,89 @@ fn test_update_of_non_key_column_ignores_foreign_keys_for_statement_journal(
     Ok(())
 }
 
+/// A REPLACE conflict resolution in an UPDATE deletes the conflicting row and
+/// checks the foreign keys that reference it. When that check fails, the
+/// statement must undo the delete, so the UPDATE opens a statement journal even
+/// when it changes no parent key column. Each UPDATE below deletes row 2 of p,
+/// which a row of c references, and fails on the foreign key.
+#[turso_macros::test]
+fn test_update_or_replace_of_referenced_parent_undoes_statement(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    drop(tmp_db);
+
+    let mut failures: Vec<String> = Vec::new();
+
+    for (parent_ddl, child_ddl, failing_sql) in [
+        (
+            "CREATE TABLE p(x INTEGER PRIMARY KEY, y UNIQUE)",
+            "CREATE TABLE c(a REFERENCES p(x))",
+            "UPDATE OR REPLACE p SET y = 2 WHERE x = 1",
+        ),
+        (
+            "CREATE TABLE p(x INTEGER PRIMARY KEY, y UNIQUE ON CONFLICT REPLACE)",
+            "CREATE TABLE c(a REFERENCES p(x))",
+            "UPDATE p SET y = 2 WHERE x = 1",
+        ),
+        (
+            "CREATE TABLE p(x INTEGER PRIMARY KEY, y UNIQUE)",
+            "CREATE TABLE c(a REFERENCES p(y))",
+            "UPDATE OR REPLACE p SET x = 2 WHERE x = 1",
+        ),
+    ] {
+        let label = format!("{parent_ddl}; {child_ddl}; {failing_sql}");
+
+        let limbo_db = TempDatabase::builder()
+            .with_db_name("update_or_replace_parent_fk.db")
+            .build();
+        let limbo_conn = limbo_db.connect_limbo();
+        let sqlite_conn = rusqlite::Connection::open_in_memory().unwrap();
+
+        for sql in [
+            "PRAGMA foreign_keys=ON",
+            parent_ddl,
+            child_ddl,
+            "INSERT INTO p VALUES (1, 1), (2, 2)",
+            "INSERT INTO c VALUES (2)",
+            "BEGIN",
+        ] {
+            limbo_conn.execute(sql).unwrap();
+            sqlite_conn.execute_batch(sql).unwrap();
+        }
+
+        let limbo_result = limbo_try_exec(&limbo_conn, failing_sql);
+        let sqlite_result = sqlite_try_exec(&sqlite_conn, failing_sql);
+        if limbo_result != sqlite_result {
+            failures.push(format!(
+                "[{label}] result: sqlite={sqlite_result:?}, limbo={limbo_result:?}"
+            ));
+        }
+
+        limbo_conn.execute("COMMIT").unwrap();
+        sqlite_conn.execute_batch("COMMIT").unwrap();
+
+        for query in [
+            "SELECT x, y FROM p ORDER BY x",
+            "SELECT a FROM c ORDER BY a",
+            "PRAGMA foreign_key_check",
+        ] {
+            if let Some(e) = compare_tables(&label, &sqlite_conn, &limbo_conn, query) {
+                failures.push(e);
+            }
+        }
+    }
+
+    if !failures.is_empty() {
+        panic!(
+            "{} failure(s) in UPDATE OR REPLACE parent foreign key test:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
+    Ok(())
+}
+
 /// A trigger body that halts with an error at runtime makes the firing
 /// statement may-abort, so the statement opens a savepoint and the error
 /// undoes the rows it wrote before, whatever its conflict clause. SQLite
