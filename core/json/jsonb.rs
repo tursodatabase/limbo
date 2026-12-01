@@ -564,26 +564,19 @@ pub trait PathOperation {
 
     // Execute the actual operation
     fn execute(&mut self, json: &mut Jsonb, stack: TraversalStack) -> Result<()>;
-
-    /// Whether `execute` can change the document.
-    fn changes_document(&self) -> bool {
-        true
-    }
-
-    // Name of the operation for logging/debugging
 }
 
+/// Writes a value at a path: json_set, json_replace and json_insert. They
+/// differ only in `mode`, which decides whether the path must exist, must
+/// not exist, or either.
 pub struct SetOperation {
     value: Jsonb,
     mode: PathOperationMode,
 }
 
 impl SetOperation {
-    pub fn new(value: Jsonb) -> Self {
-        Self {
-            value,
-            mode: PathOperationMode::Upsert,
-        }
+    pub fn new(value: Jsonb, mode: PathOperationMode) -> Self {
+        Self { value, mode }
     }
 }
 
@@ -654,21 +647,11 @@ impl PathOperation for SetOperation {
     }
 }
 
-pub struct DeleteOperation {
-    mode: PathOperationMode,
-}
-
-impl DeleteOperation {
-    pub fn new() -> Self {
-        Self {
-            mode: PathOperationMode::ReplaceExisting,
-        }
-    }
-}
+pub struct DeleteOperation;
 
 impl PathOperation for DeleteOperation {
     fn operation_mode(&self) -> PathOperationMode {
-        self.mode
+        PathOperationMode::ReplaceExisting
     }
 
     fn execute(&mut self, json: &mut Jsonb, mut stack: TraversalStack) -> Result<()> {
@@ -732,168 +715,6 @@ impl PathOperation for DeleteOperation {
             let nul_bytes = nul.as_bytes();
             json.data.clear();
             json.data.extend_from_slice(nul_bytes);
-        }
-
-        Ok(())
-    }
-}
-
-pub struct ReplaceOperation {
-    value: Jsonb,
-    mode: PathOperationMode,
-}
-
-impl ReplaceOperation {
-    pub fn new(value: Jsonb) -> Self {
-        Self {
-            value,
-            mode: PathOperationMode::ReplaceExisting,
-        }
-    }
-}
-
-impl PathOperation for ReplaceOperation {
-    fn operation_mode(&self) -> PathOperationMode {
-        self.mode
-    }
-
-    fn execute(&mut self, json: &mut Jsonb, mut stack: TraversalStack) -> Result<()> {
-        if stack.is_empty() {
-            bail_parse_error!("Nothing to operate on!")
-        }
-        let value = &self.value.data;
-        let target = stack.pop().ok_or_else(|| {
-            LimboError::InternalError("stack should not be empty after check".to_string())
-        })?;
-
-        // handle array
-        if target.has_specific_index() {
-            let array_value_idx = target.get_array_index().ok_or_else(|| {
-                LimboError::InternalError("target should have array index".to_string())
-            })?;
-            let obj_value_idx = target.field_value_index;
-            let (JsonbHeader(_, obj_value_size), obj_value_header_size) =
-                json.read_header(obj_value_idx)?;
-            let (JsonbHeader(_, array_value_size), array_value_header_size) =
-                json.read_header(array_value_idx)?;
-
-            let delta =
-                value.len() as isize - (array_value_size + array_value_header_size) as isize;
-
-            let end_pos = array_value_idx + array_value_size + array_value_header_size;
-            json.data
-                .splice(array_value_idx..end_pos, value.iter().copied());
-
-            // update parent
-            let h_delta = if matches!(
-                target.field_key_index,
-                JsonLocationKind::ObjectProperty(_) | JsonLocationKind::DocumentRoot
-            ) {
-                let new_h_delta = json.write_element_header(
-                    obj_value_idx,
-                    ElementType::ARRAY,
-                    (obj_value_size as isize + delta) as usize,
-                    true,
-                )?;
-                new_h_delta as isize - obj_value_header_size as isize
-            } else {
-                0
-            };
-
-            json.update_parent_references(stack, target.delta + delta + h_delta)?;
-        } else {
-            let old_value_idx = target.field_value_index;
-            let (JsonbHeader(_, old_value_size), old_value_header_size) =
-                json.read_header(old_value_idx)?;
-            let delta = value.len() as isize - (old_value_header_size + old_value_size) as isize;
-
-            let end_pos = old_value_idx + old_value_header_size + old_value_size;
-
-            json.data
-                .splice(old_value_idx..end_pos, value.iter().copied());
-
-            json.update_parent_references(stack, delta + target.delta)?;
-        }
-
-        Ok(())
-    }
-}
-
-pub struct InsertOperation {
-    value: Jsonb,
-    mode: PathOperationMode,
-}
-
-impl InsertOperation {
-    pub fn new(value: Jsonb) -> Self {
-        Self {
-            value,
-            mode: PathOperationMode::InsertNew,
-        }
-    }
-}
-
-impl PathOperation for InsertOperation {
-    fn operation_mode(&self) -> PathOperationMode {
-        self.mode
-    }
-
-    fn execute(&mut self, json: &mut Jsonb, mut stack: TraversalStack) -> Result<()> {
-        if stack.is_empty() {
-            bail_parse_error!("Nothing to operate on!")
-        }
-        let value = &self.value.data;
-        let target = stack.pop().ok_or_else(|| {
-            LimboError::InternalError("stack should not be empty after check".to_string())
-        })?;
-
-        // handle array
-        if target.has_specific_index() {
-            let array_value_idx = target.get_array_index().ok_or_else(|| {
-                LimboError::InternalError("target should have array index".to_string())
-            })?;
-            let obj_value_idx = target.field_value_index;
-            let (JsonbHeader(_, obj_value_size), obj_value_header_size) =
-                json.read_header(obj_value_idx)?;
-            let (JsonbHeader(_, array_value_size), array_value_header_size) =
-                json.read_header(array_value_idx)?;
-
-            let delta =
-                value.len() as isize - (array_value_size + array_value_header_size) as isize;
-
-            let end_pos = array_value_idx + array_value_size + array_value_header_size;
-            json.data
-                .splice(array_value_idx..end_pos, value.iter().copied());
-
-            // update parent
-            let h_delta = if matches!(
-                target.field_key_index,
-                JsonLocationKind::ObjectProperty(_) | JsonLocationKind::DocumentRoot
-            ) {
-                let new_h_delta = json.write_element_header(
-                    obj_value_idx,
-                    ElementType::ARRAY,
-                    (obj_value_size as isize + delta) as usize,
-                    true,
-                )?;
-                new_h_delta as isize - obj_value_header_size as isize
-            } else {
-                0
-            };
-
-            json.update_parent_references(stack, target.delta + delta + h_delta)?;
-        } else {
-            let old_value_idx = target.field_value_index;
-            let (JsonbHeader(_, old_value_size), old_value_header_size) =
-                json.read_header(old_value_idx)?;
-            let delta = value.len() as isize - (old_value_header_size + old_value_size) as isize;
-
-            let end_pos = old_value_idx + old_value_header_size + old_value_size;
-
-            json.data
-                .splice(old_value_idx..end_pos, value.iter().copied());
-
-            json.update_parent_references(stack, delta + target.delta)?;
         }
 
         Ok(())
@@ -2974,25 +2795,17 @@ impl Jsonb {
         let mode = operation.operation_mode();
 
         // Traversal appends placeholder containers as it walks insert
-        // and upsert segments, so a failure part-way through must not
-        // publish those edits: a failed operation leaves the document
-        // unchanged. A traversal that cannot insert followed by an
-        // operation that does not edit leaves nothing to undo, so the
-        // copy is not made for a search.
-        let snapshot = if mode.allows_insert() || operation.changes_document() {
-            Some(self.data.clone())
-        } else {
-            None
-        };
+        // and upsert segments, and an operation can fail part-way through
+        // its edit, so a failure must not publish those edits: a failed
+        // operation leaves the document unchanged.
+        let snapshot = self.data.clone();
         let result = match self.navigate_path(path, mode) {
             Ok(Some(stack)) => Ok(operation.execute(self, stack).is_ok()),
             Ok(None) => Ok(false),
             Err(e) => Err(e),
         };
         if !matches!(result, Ok(true)) {
-            if let Some(snapshot) = snapshot {
-                self.data = snapshot;
-            }
+            self.data = snapshot;
         }
         result
     }
@@ -6497,7 +6310,7 @@ mod path_operations_tests {
 
         // Create a new value to set
         let new_value = Jsonb::from_str("\"Jane\"").unwrap();
-        let mut operation = SetOperation::new(new_value);
+        let mut operation = SetOperation::new(new_value, PathOperationMode::Upsert);
 
         // Create a path to the "name" property
         let path = create_path(vec![
@@ -6521,7 +6334,7 @@ mod path_operations_tests {
 
         // Create a new value to insert
         let new_value = Jsonb::from_str("30").unwrap();
-        let mut operation = InsertOperation::new(new_value);
+        let mut operation = SetOperation::new(new_value, PathOperationMode::InsertNew);
 
         // Create a path to a new "age" property
         let path = create_path(vec![
@@ -6544,7 +6357,7 @@ mod path_operations_tests {
         let mut jsonb = Jsonb::from_str(json_str).unwrap();
 
         // Create a delete operation
-        let mut operation = DeleteOperation::new();
+        let mut operation = DeleteOperation;
 
         // Create a path to the "age" property
         let path = create_path(vec![
@@ -6568,7 +6381,7 @@ mod path_operations_tests {
 
         // Create a new value to replace with
         let new_value = Jsonb::from_str("50").unwrap();
-        let mut operation = ReplaceOperation::new(new_value);
+        let mut operation = SetOperation::new(new_value, PathOperationMode::ReplaceExisting);
 
         // Create a path to the second array element (index 1)
         let path = create_path(vec![
@@ -6611,7 +6424,7 @@ mod path_operations_tests {
 
         // Create a new value to set
         let new_value = Jsonb::from_str("\"Doe\"").unwrap();
-        let mut operation = ReplaceOperation::new(new_value);
+        let mut operation = SetOperation::new(new_value, PathOperationMode::ReplaceExisting);
 
         // Create a path to a non-existent property with ReplaceExisting mode
         let path = create_path(vec![
@@ -6631,7 +6444,7 @@ mod path_operations_tests {
 
         // Create a new value to set
         let new_value = Jsonb::from_str("100").unwrap();
-        let mut operation = SetOperation::new(new_value);
+        let mut operation = SetOperation::new(new_value, PathOperationMode::Upsert);
 
         // Create a deeply nested path
         let path = create_path(vec![
@@ -6662,8 +6475,10 @@ mod path_operations_tests {
         let json_str = r#"{"name": "John"}"#;
         let mut jsonb = Jsonb::from_str(json_str).unwrap();
 
-        let mut operation = SetOperation::new(Jsonb::from_str("30").unwrap());
-        operation.mode = PathOperationMode::ReplaceExisting;
+        let mut operation = SetOperation::new(
+            Jsonb::from_str("30").unwrap(),
+            PathOperationMode::ReplaceExisting,
+        );
 
         let path = create_path(vec![
             PathElement::Root(),
@@ -6677,8 +6492,8 @@ mod path_operations_tests {
         let json_str = r#"{"name": "John"}"#;
         let mut jsonb = Jsonb::from_str(json_str).unwrap();
 
-        let mut operation = InsertOperation::new(Jsonb::from_str("30").unwrap());
-        operation.mode = PathOperationMode::InsertNew;
+        let mut operation =
+            SetOperation::new(Jsonb::from_str("30").unwrap(), PathOperationMode::InsertNew);
 
         let path = create_path(vec![
             PathElement::Root(),
@@ -6692,8 +6507,8 @@ mod path_operations_tests {
         assert_eq!(updated_json, r#"{"name":"John","age":30}"#);
 
         // 3. InsertNew mode - should fail when path already exists
-        let mut operation = InsertOperation::new(Jsonb::from_str("31").unwrap());
-        operation.mode = PathOperationMode::InsertNew;
+        let mut operation =
+            SetOperation::new(Jsonb::from_str("31").unwrap(), PathOperationMode::InsertNew);
 
         let result = jsonb.operate_on_path(&path, &mut operation);
         assert!(matches!(result, Ok(false)));
@@ -6703,8 +6518,8 @@ mod path_operations_tests {
         let mut jsonb = Jsonb::from_str(json_str).unwrap();
 
         // Update existing value with Upsert
-        let mut operation = SetOperation::new(Jsonb::from_str("31").unwrap());
-        operation.mode = PathOperationMode::Upsert;
+        let mut operation =
+            SetOperation::new(Jsonb::from_str("31").unwrap(), PathOperationMode::Upsert);
 
         let path = create_path(vec![
             PathElement::Root(),
@@ -6715,8 +6530,10 @@ mod path_operations_tests {
         assert!(matches!(result, Ok(true)));
 
         // Insert new value with Upsert
-        let mut operation = SetOperation::new(Jsonb::from_str("\"Doe\"").unwrap());
-        operation.mode = PathOperationMode::Upsert;
+        let mut operation = SetOperation::new(
+            Jsonb::from_str("\"Doe\"").unwrap(),
+            PathOperationMode::Upsert,
+        );
 
         let path = create_path(vec![
             PathElement::Root(),
@@ -6853,7 +6670,7 @@ mod path_operations_tests {
         let mut jsonb = Jsonb {
             data: crate::alloc::vec![0x8B, 0xC7, 0xC8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
         };
-        let mut delete = DeleteOperation::new();
+        let mut delete = DeleteOperation;
         assert!(
             matches!(jsonb.operate_on_path(&path, &mut delete), Ok(false)),
             "oversized child size must not be drained out of bounds"

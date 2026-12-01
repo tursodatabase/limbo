@@ -8,8 +8,8 @@ pub(crate) mod vtab;
 use crate::alloc::TryClone;
 use crate::json::error::Error as JsonError;
 pub use crate::json::ops::{
-    json_insert, json_patch, json_remove, json_replace, jsonb_insert, jsonb_patch, jsonb_remove,
-    jsonb_replace,
+    json_insert, json_patch, json_remove, json_replace, json_set, jsonb_insert, jsonb_patch,
+    jsonb_remove, jsonb_replace, jsonb_set,
 };
 use crate::json::path::{json_path, JsonPath, PathElement};
 use crate::numeric::{str_to_i64, Numeric};
@@ -23,7 +23,7 @@ use cache::CachedJsonPath;
 pub use cache::JsonCacheCell;
 use jsonb::{
     find_path_element, jsonb_error_position, unescape_string, utf8_lossy, validate_jsonb,
-    ElementType, Jsonb, JsonbHeader, ParseInfo, PathTarget, SetOperation,
+    ElementType, Jsonb, JsonbHeader, ParseInfo, PathTarget,
 };
 use std::borrow::Cow;
 use std::fmt::Write as _;
@@ -407,91 +407,6 @@ pub fn json_array_length(
     Ok(len
         .flatten()
         .map_or(Value::Null, |len| Value::from_i64(len as i64)))
-}
-
-pub fn json_set<I, E, V>(args: I, json_cache: &JsonCacheCell) -> crate::Result<Value>
-where
-    V: AsValueRef,
-    E: ExactSizeIterator<Item = V>,
-    I: IntoIterator<IntoIter = E, Item = V>,
-{
-    let mut args = args.into_iter();
-    if args.len() == 0 {
-        return Ok(Value::Null);
-    }
-    let make_jsonb_fn = curry_convert_dbtype_to_jsonb(Conv::Strict);
-    let first_arg = args.next().ok_or_else(|| {
-        crate::LimboError::InternalError("args should not be empty after length check".to_string())
-    })?;
-    if matches!(first_arg.as_value_ref(), ValueRef::Null) {
-        return Ok(Value::Null);
-    }
-    let mut json = json_cache.get_or_insert_with(first_arg, make_jsonb_fn)?;
-
-    // TODO: when `array_chunks` is stabilized we can chunk by 2 here
-    while args.len() > 1 {
-        let first = args.next().ok_or_else(|| {
-            crate::LimboError::InternalError(
-                "args should have at least 2 elements in loop".to_string(),
-            )
-        })?;
-
-        let second = args.next().ok_or_else(|| {
-            crate::LimboError::InternalError("args should have second element in loop".to_string())
-        })?;
-
-        if let Some(path) = json_edit_path(json_cache, &first, &second)? {
-            let value = convert_dbtype_to_jsonb(second, Conv::SetValue)?;
-            let mut op = SetOperation::new(value);
-            json.operate_on_path(&path, &mut op)?;
-        }
-    }
-
-    let el_type = json.element_type()?;
-
-    json_document_to_db_type(json, el_type, OutputVariant::String)
-}
-
-pub fn jsonb_set<I, E, V>(args: I, json_cache: &JsonCacheCell) -> crate::Result<Value>
-where
-    V: AsValueRef,
-    E: ExactSizeIterator<Item = V>,
-    I: IntoIterator<IntoIter = E, Item = V>,
-{
-    let mut args = args.into_iter();
-    if args.len() == 0 {
-        return Ok(Value::Null);
-    }
-
-    let make_jsonb_fn = curry_convert_dbtype_to_jsonb(Conv::Strict);
-    let first_arg = args.next().ok_or_else(|| {
-        crate::LimboError::InternalError("args should not be empty after length check".to_string())
-    })?;
-    if matches!(first_arg.as_value_ref(), ValueRef::Null) {
-        return Ok(Value::Null);
-    }
-    let mut json = json_cache.get_or_insert_with(first_arg, make_jsonb_fn)?;
-
-    // TODO: when `array_chunks` is stabilized we can chunk by 2 here
-    while args.len() > 1 {
-        let first = args.next().ok_or_else(|| {
-            crate::LimboError::InternalError(
-                "args should have at least 2 elements in loop".to_string(),
-            )
-        })?;
-        let second = args.next().ok_or_else(|| {
-            crate::LimboError::InternalError("args should have second element in loop".to_string())
-        })?;
-        if let Some(path) = json_edit_path(json_cache, &first, &second)? {
-            let value = convert_dbtype_to_jsonb(second, Conv::SetValue)?;
-            let mut op = SetOperation::new(value);
-            json.operate_on_path(&path, &mut op)?;
-        }
-    }
-
-    let el_type = json.element_type()?;
-
-    json_document_to_db_type(json, el_type, OutputVariant::Binary)
 }
 
 /// Implements the -> operator. Always returns a proper JSON value.
