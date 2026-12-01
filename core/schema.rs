@@ -5013,9 +5013,6 @@ impl Schema {
                     (i, CollationSeq::BINARY, column.affinity(), true)
                 }
                 Some((i, column)) => (i, column.collation(), column.affinity(), false),
-                None if ROWID_STRS.iter().any(|r| pc.eq_ignore_ascii_case(r)) => {
-                    (0, CollationSeq::BINARY, Affinity::Integer, true)
-                }
                 None => {
                     return Err(fk_mismatch_err(
                         &child.name.to_ascii_lowercase(),
@@ -5040,19 +5037,10 @@ impl Schema {
                 .expect("parent FK rowid vector was preallocated to parent_cols.len()");
         }
 
-        // A single-column parent key is the rowid when it names rowid/_rowid_/oid
-        // or points at an INTEGER PRIMARY KEY rowid alias.
-        let parent_uses_rowid = parent_cols.len() == 1 && {
-            let pc = parent_cols[0].as_str();
-            ROWID_STRS.iter().any(|r| pc.eq_ignore_ascii_case(r))
-                || parent_tbl.columns.iter().any(|col| {
-                    col.is_rowid_alias()
-                        && col
-                            .name
-                            .as_deref()
-                            .is_some_and(|n| n.eq_ignore_ascii_case(pc))
-                })
-        };
+        // A single-column parent key is the rowid when its column is the
+        // INTEGER PRIMARY KEY alias. As in SQLite, a parent key names only real
+        // columns, so a table's own rowid cannot be one.
+        let parent_uses_rowid = parent_cols.len() == 1 && parent_is_rowid[0];
 
         let parent_unique_index = if parent_uses_rowid {
             None
@@ -5082,7 +5070,6 @@ impl Schema {
             found
         };
 
-        fk.validate()?;
         Ok(ResolvedFkRef {
             child_namespace,
             child_table: Arc::clone(child),
@@ -8298,20 +8285,6 @@ impl ForeignKey {
                 .get_column(cname)
                 .is_some_and(|(pos, _)| updated_cols.get(pos))
         })
-    }
-
-    fn validate(&self) -> Result<()> {
-        if self
-            .parent_columns
-            .iter()
-            .any(|c| ROWID_STRS.iter().any(|&r| r.eq_ignore_ascii_case(c)))
-        {
-            return Err(crate::LimboError::ForeignKeyConstraint(format!(
-                "foreign key mismatch referencing \"{}\"",
-                self.parent_table.as_str()
-            )));
-        }
-        Ok(())
     }
 }
 
