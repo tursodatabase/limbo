@@ -19,19 +19,19 @@ use crate::{
     sync::Arc,
     translate::{
         emitter::{
-            check_expr_references_columns, delete::emit_fk_child_decrement_on_delete,
-            emit_cdc_autocommit_commit, emit_cdc_delete, emit_cdc_full_record, emit_cdc_insns,
-            emit_cdc_patch_record, emit_check_constraints, emit_index_column_value_new_image,
-            emit_index_column_value_old_image, emit_make_record,
+            delete::emit_fk_child_decrement_on_delete, emit_cdc_autocommit_commit, emit_cdc_delete,
+            emit_cdc_full_record, emit_cdc_insns, emit_cdc_patch_record, emit_check_constraints,
+            emit_index_column_value_new_image, emit_index_column_value_old_image, emit_make_record,
             emit_partial_index_where_old_image, emit_program_for_select, OperationMode, Resolver,
             UpdateRowSource,
         },
         eqp::eqp_detail_for_table_op,
         expr::{
-            emit_constraint_values_decode, emit_dml_expr_index_value, emit_returning_results,
-            emit_returning_scan_back, emit_table_column, restore_returning_row_image_in_cache,
-            seed_returning_row_image_in_cache, translate_expr, translate_expr_no_constant_opt,
-            NoConstantOptReason, ReturningBufferCtx,
+            bind_self_reference, emit_constraint_values_decode, emit_dml_expr_index_value,
+            emit_returning_results, emit_returning_scan_back, emit_table_column,
+            restore_returning_row_image_in_cache, seed_returning_row_image_in_cache,
+            translate_expr, translate_expr_no_constant_opt, walk_expr, NoConstantOptReason,
+            ReturningBufferCtx, SelfReference, WalkControl,
         },
         fkeys::{
             affected_parent_fks_for_update, emit_fk_child_update_counters,
@@ -45,7 +45,6 @@ use crate::{
             Operation, OuterQueryReference, QueryDestination, ResultSetColumn, Scan, Search,
             SubqueryEvalPhase, TableReferences, UpdatePlan, UpdateSetClause,
         },
-        planner::ROWID_STRS,
         subquery::{emit_non_from_clause_subqueries_for_eval_at, emit_non_from_clause_subquery},
         trigger_exec::{
             fire_trigger, get_triggers_including_temp, has_triggers_including_temp, TriggerContext,
@@ -2013,32 +2012,37 @@ fn emit_update_insns<'a>(
         )?;
 
         if !btree_table.check_constraints.is_empty() {
-            // SQLite only evaluates CHECK constraints that reference at least one
-            // column in the SET clause. Build a set of updated column names to filter.
-            let mut updated_col_names: HashSet<String> = btree_table
-                .columns()
-                .iter()
-                .enumerate()
-                .filter(|(idx, _)| affected_columns.get(*idx))
-                .filter_map(|(_, col)| col.name.as_deref())
-                .map(normalize_ident)
-                .collect();
-
-            // If the rowid is being updated (either directly via ROWID_SENTINEL or
-            // through a rowid alias column), also include the rowid pseudo-column
-            // names so that CHECK(rowid > 0) etc. are properly triggered.
-            if updates_rowid {
-                for name in ROWID_STRS {
-                    updated_col_names.insert(name.to_string());
+            // As SQLite's checkConstraintUnchanged, a CHECK runs when it reads
+            // a column that the UPDATE changes, or the rowid when the UPDATE
+            // changes the rowid.
+            let mut relevant_checks: Vec<CheckConstraint> = Vec::new();
+            for check in &btree_table.check_constraints {
+                let mut expr = check.expr.clone();
+                bind_self_reference(
+                    &mut expr,
+                    &target_table.table,
+                    target_table.internal_id,
+                    target_table.namespace,
+                    SelfReference::Check,
+                    &t_ctx.resolver,
+                )?;
+                let mut reads_changed = false;
+                walk_expr(&expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
+                    reads_changed |= match e {
+                        ast::Expr::Column {
+                            column,
+                            is_rowid_alias,
+                            ..
+                        } => affected_columns.get(*column) || (*is_rowid_alias && updates_rowid),
+                        ast::Expr::RowId { .. } => updates_rowid,
+                        _ => false,
+                    };
+                    Ok(WalkControl::Continue)
+                })?;
+                if reads_changed {
+                    relevant_checks.push(check.clone());
                 }
             }
-
-            let relevant_checks: Vec<CheckConstraint> = btree_table
-                .check_constraints
-                .iter()
-                .filter(|cc| check_expr_references_columns(&cc.expr, &updated_col_names))
-                .cloned()
-                .collect();
 
             let check_constraint_tables =
                 TableReferences::new(vec![target_table.as_ref().clone()], vec![]);
@@ -2060,7 +2064,7 @@ fn emit_update_insns<'a>(
                 or_conflict,
                 check_halt_on_error,
                 skip_row_label,
-                Some(&check_constraint_tables),
+                &check_constraint_tables,
             )?;
         }
     }
@@ -2628,8 +2632,10 @@ fn emit_update_index_and_fk_checks(
                 program,
                 &t_ctx.resolver,
                 new_where_expr,
+                crate::translate::expr::SelfReference::PartialIndexWhere,
                 columns,
                 &column_regs,
+                effective_rowid_reg,
                 &bt,
                 new_satisfied_reg,
             )?;

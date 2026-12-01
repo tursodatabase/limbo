@@ -167,6 +167,7 @@ pub(super) fn open_in_seek_source_cursor(
                 ephemeral: true,
                 has_rowid: false,
                 where_clause: None,
+                prefilter: None,
                 index_method: None,
                 on_conflict: None,
                 constraint_name: None,

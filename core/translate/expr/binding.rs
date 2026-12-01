@@ -88,6 +88,43 @@ pub struct BindScope<'a> {
     /// EXISTS in SQLite's selectInnerLoop (SRT_Exists). An aggregate in it is
     /// computed by its query but never read.
     pub(crate) never_evaluated: bool,
+    /// The clause is an expression of one table's schema, as SQLite's
+    /// NC_IsDDL with the type flag of sqlite3ResolveSelfReference.
+    pub(crate) self_reference: Option<SelfReference>,
+}
+
+/// The kind of schema expression that [bind_self_reference] binds. It is the
+/// `type` of SQLite's sqlite3ResolveSelfReference, and decides what the
+/// expression cannot have (resolve.c notValidImpl).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SelfReference {
+    Check,
+    PartialIndexWhere,
+    IndexExpression,
+    GeneratedColumn,
+    /// A row security policy of the PostgreSQL frontend. PostgreSQL decides
+    /// what a policy can have, so the SQLite rules do not apply.
+    RowSecurityPolicy,
+}
+
+impl SelfReference {
+    /// Whether the expression can name the rowid. As in SQLite's lookupName,
+    /// an index expression and a generated column cannot.
+    fn names_rowid(self) -> bool {
+        !matches!(
+            self,
+            SelfReference::IndexExpression | SelfReference::GeneratedColumn
+        )
+    }
+
+    /// Refuses the rowid that the qualified name `name` found where the
+    /// expression cannot name it, as SQLite's lookupName does.
+    fn refuse_qualified(self, column: QualifiedMatch, name: &str) -> Result<()> {
+        if !self.names_rowid() && matches!(column, QualifiedMatch::RowId) {
+            crate::bail_parse_error!("no such column: {name}");
+        }
+        Ok(())
+    }
 }
 
 /// What the arguments, FILTER and ORDER BY of an aggregate call, or a
@@ -280,6 +317,76 @@ pub fn bind_names_and_subqueries(
     )
 }
 
+/// Binds an expression of `table`'s schema, as SQLite's
+/// sqlite3ResolveSelfReference: a CHECK constraint, the WHERE clause of a
+/// partial index, an index expression, a generated column or a row security
+/// policy. The expression sees only `table`, by its own name and with no
+/// alias, whatever the statement around it has in scope. Its columns are bound
+/// to `internal_id`: the table of the statement that evaluates the expression,
+/// or [TableInternalId::SELF_TABLE] when a schema statement only checks it.
+pub(crate) fn bind_self_reference(
+    expr: &mut ast::Expr,
+    table: &Table,
+    internal_id: TableInternalId,
+    namespace: NamespaceRef,
+    kind: SelfReference,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
+    let mut tables = TableReferences::new(
+        vec![crate::translate::plan::JoinedTable {
+            op: Operation::Scan(crate::translate::plan::Scan::BTreeTable {
+                iter_dir: crate::translate::plan::IterationDirection::Forwards,
+                index: None,
+            }),
+            unmatched_right_rows_plan: None,
+            table: table.clone(),
+            identifier: table.name().to_ascii_lowercase(),
+            has_alias: false,
+            internal_id,
+            join_info: None,
+            col_used_mask: ColumnUsedMask::default(),
+            column_use_counts: Vec::new(),
+            expression_index_usages: Vec::new(),
+            namespace,
+            indexed: None,
+            plan_estimate: None,
+            row_filter: None,
+        }],
+        vec![],
+    );
+    let scope = BindScope {
+        self_reference: Some(kind),
+        ..BindScope::default()
+    };
+    // SQLite's resolveExprStep refuses the "." operator in an index
+    // expression and in a generated column, but goes on, so that any other
+    // error in the expression is the one it reports.
+    let place = match kind {
+        SelfReference::IndexExpression
+            if !resolver
+                .catalog
+                .dialect
+                .allows_qualified_columns_in_index_terms() =>
+        {
+            Some("index expressions")
+        }
+        SelfReference::GeneratedColumn => Some("generated columns"),
+        _ => None,
+    };
+    let mut qualified = false;
+    walk_expr(expr, &mut |e: &Expr| -> Result<WalkControl> {
+        qualified |= matches!(e, Expr::Qualified(..) | Expr::DoublyQualified(..));
+        Ok(WalkControl::Continue)
+    })?;
+    bind_names(expr, Some(&mut tables), &scope, resolver, None)?;
+    match place {
+        Some(place) if qualified => {
+            crate::bail_parse_error!("the \".\" operator prohibited in {place}")
+        }
+        _ => Ok(()),
+    }
+}
+
 #[turso_macros::trace_stack]
 fn bind_names(
     top_level_expr: &mut ast::Expr,
@@ -292,11 +399,11 @@ fn bind_names(
     walk_expr_mut(
         top_level_expr,
         &mut |expr: &mut ast::Expr| -> Result<WalkControl> {
+            if let Some(kind) = scope.self_reference {
+                check_schema_expr_node(expr, kind, resolver)?;
+            }
             match expr {
                 Expr::Subquery(_) | Expr::Exists(_) | Expr::InSelect { .. } => {
-                    // Callers that pass no ProgramBuilder refuse subqueries before
-                    // binding, as SQLite's resolve.c notValidImpl does for CHECK
-                    // constraints, generated columns and index expressions.
                     let Some((program, connection)) = planning.as_mut() else {
                         crate::turso_assert_unreachable!(
                             "subquery reached a binder that cannot plan it"
@@ -333,8 +440,10 @@ fn bind_names(
                             return Ok(WalkControl::Continue);
                         }
 
-                        // No real column matched. SQLite now tries rowid names before outer scopes.
-                        for joined_table in joined_tables.iter() {
+                        // No real column matched. SQLite tries rowid names before outer scopes.
+                        let names_rowid =
+                            scope.self_reference.is_none_or(SelfReference::names_rowid);
+                        for joined_table in joined_tables.iter().filter(|_| names_rowid) {
                             if let Table::BTree(btree) = &joined_table.table {
                                 if let Some(row_id_expr) = parse_row_id(
                                     &normalized_id,
@@ -365,7 +474,7 @@ fn bind_names(
                     if let Some(result_column) = alias {
                         // Like SQLite's lookupName. It reports both errors,
                         // and the last one wins.
-                        if scope.windows.is_none() && calls_window_function(&result_column.expr) {
+                        if scope.windows.is_none() && contains_over_clause(&result_column.expr) {
                             crate::bail_parse_error!(
                                 "misuse of aliased window function {}",
                                 normalized_id
@@ -436,8 +545,13 @@ fn bind_names(
                     }
 
                     // SQLite DQS misfeature: double-quoted identifiers fall back to string literals
-                    // only when DQS is enabled for DML statements
-                    if id.quoted_with('"') && resolver.dqs_dml.is_enabled() {
+                    // when DQS is enabled for DML statements. SQLite always does it in a
+                    // stored schema expression, and in a new one when DQS is enabled for
+                    // DDL, its library default (resolve.c areDoubleQuotedStringsEnabled).
+                    // Turso has no DDL setting, so a schema expression always does it.
+                    if id.quoted_with('"')
+                        && (scope.self_reference.is_some() || resolver.dqs_dml.is_enabled())
+                    {
                         *expr = Expr::Literal(ast::Literal::String(id.as_literal()));
                         return Ok(WalkControl::Continue);
                     } else {
@@ -516,6 +630,9 @@ fn bind_names(
                     }
                     match qualified_match {
                         QualifiedNameMatch::Found(table_id, column) => {
+                            if let Some(kind) = scope.self_reference {
+                                kind.refuse_qualified(column, &format!("{tbl}.{id}"))?;
+                            }
                             bind_qualified_name(expr, referenced_tables, table_id, column)
                         }
                         QualifiedNameMatch::Ambiguous => crate::bail_parse_error!(
@@ -579,6 +696,12 @@ fn bind_names(
                                 if !std::iter::successors(Some(scope), |s| s.parent)
                                     .any(|s| s.pseudo_tables.contains(&table_id)) =>
                             {
+                                if let Some(kind) = scope.self_reference {
+                                    kind.refuse_qualified(
+                                        column,
+                                        &format!("{db_name_str}.{tbl_name_str}.{col_name_str}"),
+                                    )?;
+                                }
                                 bind_qualified_name(expr, referenced_tables, table_id, column);
                                 return Ok(WalkControl::Continue);
                             }
@@ -846,31 +969,7 @@ fn bind_names(
                 ..*scope
             };
             let subqueries_before = scope.subqueries.map_or(0, |list| list.borrow().len());
-            let arguments: Vec<&mut Expr> = match expr {
-                Expr::FunctionCall {
-                    args,
-                    filter_over,
-                    order_by,
-                    within_group,
-                    ..
-                } => args
-                    .iter_mut()
-                    .map(|arg| &mut **arg)
-                    .chain(filter_over.filter_clause.iter_mut().map(|e| &mut **e))
-                    .chain(
-                        order_by
-                            .iter_mut()
-                            .chain(within_group)
-                            .map(|c| &mut *c.expr),
-                    )
-                    .collect(),
-                Expr::FunctionCallStar { filter_over, .. } => filter_over
-                    .filter_clause
-                    .iter_mut()
-                    .map(|e| &mut **e)
-                    .collect(),
-                _ => unreachable!("an aggregate call is a function call"),
-            };
+            let (arguments, _) = function_call_parts(expr);
             for argument in arguments {
                 bind_names(
                     argument,
@@ -980,9 +1079,90 @@ fn bind_names(
     check_custom_types(top_level_expr, referenced_tables.as_deref(), resolver)
 }
 
-/// Whether `expr` is a call of a window function: a call with an OVER clause,
-/// or a call of a function that only runs over a window, such as
-/// row_number().
+/// Refuses what an expression of `kind` cannot have, as SQLite's
+/// resolveExprStep does with notValidImpl. A database name before a column of
+/// a CHECK constraint or of a partial index WHERE clause is dropped, as
+/// SQLite's lookupName ignores it.
+fn check_schema_expr_node(
+    expr: &mut Expr,
+    kind: SelfReference,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
+    if let Expr::DoublyQualified(_, table, column) = expr {
+        if matches!(
+            kind,
+            SelfReference::Check | SelfReference::PartialIndexWhere
+        ) {
+            *expr = Expr::Qualified(table.clone(), column.clone());
+            return Ok(());
+        }
+    }
+    not_valid_in_schema(expr, kind, &|name, argc| match resolver
+        .catalog
+        .resolve_function(name, argc)?
+    {
+        Some(func) => Ok(Some(func)),
+        None => crate::bail_parse_error!("no such function: {name}"),
+    })
+}
+
+/// Refuses `expr`, one node of a schema expression of `kind`, as SQLite's
+/// notValidImpl does. `resolve_function` finds a called function; a function
+/// that it does not find is not refused here.
+pub(crate) fn not_valid_in_schema(
+    expr: &Expr,
+    kind: SelfReference,
+    resolve_function: &dyn Fn(&str, usize) -> Result<Option<Func>>,
+) -> Result<()> {
+    let place = match kind {
+        SelfReference::Check => "CHECK constraints",
+        SelfReference::PartialIndexWhere => "partial index WHERE clauses",
+        SelfReference::IndexExpression => "index expressions",
+        SelfReference::GeneratedColumn => "generated columns",
+        SelfReference::RowSecurityPolicy => return Ok(()),
+    };
+    // SQLite allows functions such as random() in a CHECK constraint only.
+    let deterministic_only = kind != SelfReference::Check;
+    let (name, args) = match expr {
+        Expr::Subquery(_) | Expr::Exists(_) | Expr::InSelect { .. } | Expr::InTable { .. } => {
+            crate::bail_parse_error!("subqueries prohibited in {place}")
+        }
+        Expr::Variable(_) => crate::bail_parse_error!("parameters prohibited in {place}"),
+        Expr::Literal(
+            ast::Literal::CurrentDate | ast::Literal::CurrentTime | ast::Literal::CurrentTimestamp,
+        ) if deterministic_only => {
+            crate::bail_parse_error!("non-deterministic functions prohibited in {place}")
+        }
+        Expr::FunctionCall {
+            name,
+            args,
+            distinctness: _distinctness,
+            order_by: _order_by,
+            within_group: _within_group,
+            filter_over: _filter_over,
+        } => (name, args.as_slice()),
+        Expr::FunctionCallStar {
+            name,
+            filter_over: _filter_over,
+        } => (name, &[][..]),
+        _ => return Ok(()),
+    };
+    let Some(func) = resolve_function(name.as_str(), args.len())? else {
+        return Ok(());
+    };
+    // An aggregate or a window function is refused as a misuse when it is bound.
+    if deterministic_only
+        && !matches!(func, Func::Agg(_) | Func::Window(_))
+        && !crate::schema::is_deterministic_schema_function_call(&func, args)
+    {
+        crate::bail_parse_error!("non-deterministic functions prohibited in {place}");
+    }
+    Ok(())
+}
+
+/// Whether the node `expr` is a call of a window function: a call with an
+/// OVER clause, or a call of a function that only runs over a window, such as
+/// row_number(). The expressions in the call are not checked.
 fn is_window_function_call(expr: &Expr, resolver: &Resolver<'_>) -> bool {
     match expr {
         Expr::FunctionCall {
@@ -1013,6 +1193,24 @@ fn is_window_function_call(expr: &Expr, resolver: &Resolver<'_>) -> bool {
 /// The expressions in a window function call: its arguments, FILTER and ORDER
 /// BY, and the PARTITION BY, ORDER BY and frame bounds of its window.
 fn window_call_components(expr: &mut Expr) -> Vec<&mut Expr> {
+    let (mut components, over) = function_call_parts(expr);
+    if let Some(ast::Over::Window(window)) = over {
+        components.extend(window.partition_by.iter_mut().map(|e| &mut **e));
+        components.extend(window.order_by.iter_mut().map(|c| &mut *c.expr));
+        if let Some(frame) = &mut window.frame_clause {
+            for bound in std::iter::once(&mut frame.start).chain(frame.end.as_mut()) {
+                if let ast::FrameBound::Preceding(e) | ast::FrameBound::Following(e) = bound {
+                    components.push(&mut **e);
+                }
+            }
+        }
+    }
+    components
+}
+
+/// The arguments of the function call `expr`, with its FILTER, ORDER BY and
+/// WITHIN GROUP expressions, and its OVER clause.
+fn function_call_parts(expr: &mut Expr) -> (Vec<&mut Expr>, Option<&mut ast::Over>) {
     let (args, filter_over, order_by, within_group) = match expr {
         Expr::FunctionCall {
             args,
@@ -1031,32 +1229,26 @@ fn window_call_components(expr: &mut Expr) -> Vec<&mut Expr> {
             filter_over,
             name: _name,
         } => (&mut [][..], filter_over, &mut [][..], &mut [][..]),
-        _ => unreachable!("a window function call is a function call"),
+        _ => unreachable!("not a function call: {expr:?}"),
     };
-    let mut components: Vec<&mut Expr> = args.iter_mut().map(|arg| &mut **arg).collect();
-    components.extend(filter_over.filter_clause.iter_mut().map(|e| &mut **e));
-    components.extend(
-        order_by
-            .iter_mut()
-            .chain(within_group)
-            .map(|c| &mut *c.expr),
-    );
-    if let Some(ast::Over::Window(window)) = filter_over.over_clause.as_deref_mut() {
-        components.extend(window.partition_by.iter_mut().map(|e| &mut **e));
-        components.extend(window.order_by.iter_mut().map(|c| &mut *c.expr));
-        if let Some(frame) = &mut window.frame_clause {
-            for bound in std::iter::once(&mut frame.start).chain(frame.end.as_mut()) {
-                if let ast::FrameBound::Preceding(e) | ast::FrameBound::Following(e) = bound {
-                    components.push(&mut **e);
-                }
-            }
-        }
-    }
-    components
+    let arguments = args
+        .iter_mut()
+        .map(|arg| &mut **arg)
+        .chain(filter_over.filter_clause.iter_mut().map(|e| &mut **e))
+        .chain(
+            order_by
+                .iter_mut()
+                .chain(within_group)
+                .map(|c| &mut *c.expr),
+        )
+        .collect();
+    (arguments, filter_over.over_clause.as_deref_mut())
 }
 
-/// Whether `expr` calls a window function, as SQLite's EP_Win.
-fn calls_window_function(expr: &Expr) -> bool {
+/// Whether `expr` or an expression in it has an OVER clause, as SQLite's
+/// EP_Win. Unlike [is_window_function_call], it does not look at which
+/// function is called.
+fn contains_over_clause(expr: &Expr) -> bool {
     let mut found = false;
     let _ = walk_expr(expr, &mut |e: &Expr| -> Result<WalkControl> {
         if let Expr::FunctionCall { filter_over, .. } | Expr::FunctionCallStar { filter_over, .. } =
@@ -1592,7 +1784,7 @@ fn outer_result_column_value(
 ) -> Result<ResolvedColumn> {
     // Like SQLite's lookupName, a subquery cannot read a window function of
     // an enclosing query: they are computed in that query's own loop.
-    if calls_window_function(&result_column.expr) {
+    if contains_over_clause(&result_column.expr) {
         crate::bail_parse_error!("misuse of aliased window function {}", column_name);
     }
     let mut source_columns = smallvec::SmallVec::new();

@@ -4279,7 +4279,7 @@ test gencol_raise_after_aggregate {
     CREATE TABLE t1(a, b AS (RAISE(IGNORE)), c AS (max(a, 1) + count(*)));
 }
 expect error {
-    (aggregate functions prohibited|misuse of aggregate function)
+    misuse of aggregate function count()
 }
 
 test gencol_raise_after_generated_column_loop {
@@ -4320,14 +4320,14 @@ test gencol_error_aggregate {
     CREATE TABLE t1(a INT, b INT GENERATED ALWAYS AS (sum(a)));
 }
 expect error {
-    (aggregate functions prohibited|misuse of aggregate function)
+    misuse of aggregate function sum()
 }
 
 test gencol_error_aggregate_star {
     CREATE TABLE t1(a INTEGER, b AS (count(*)));
 }
 expect error {
-    (aggregate functions prohibited|misuse of aggregate function)
+    misuse of aggregate function count()
 }
 
 # --- Non-deterministic functions prohibited ---
@@ -4395,30 +4395,30 @@ test gencol_error_window_function {
     CREATE TABLE t1(a INTEGER, b AS (sum(a) OVER ()));
 }
 expect error {
-    (window functions prohibited|misuse of window function)
+    misuse of window function sum()
 }
 
 test gencol_error_nested_window_function {
     CREATE TABLE t1(a INTEGER, b AS (a + sum(a) OVER ()));
 }
 expect error {
-    (window functions prohibited|misuse of window function)
+    misuse of window function sum()
 }
 
-# --- Bind parameters prohibited ---
+# --- Parameters prohibited ---
 
 test gencol_error_bind_parameter {
     CREATE TABLE t1(a INTEGER, b AS (?1 + a));
 }
 expect error {
-    (bind parameters prohibited|parameters prohibited in generated columns)
+    parameters prohibited in generated columns
 }
 
 test gencol_error_bind_parameter_unnamed {
     CREATE TABLE t1(a INTEGER, b AS (? + a));
 }
 expect error {
-    (bind parameters prohibited|parameters prohibited in generated columns)
+    parameters prohibited in generated columns
 }
 
 # --- Stored generated columns ---
@@ -4938,7 +4938,7 @@ test gencol_error_nested_aggregate {
     CREATE TABLE t1(a INTEGER, b AS (a + sum(a)));
 }
 expect error {
-    (aggregate functions prohibited|misuse of aggregate function)
+    misuse of aggregate function sum()
 }
 
 test gencol_error_nested_nondeterministic {
@@ -4983,7 +4983,7 @@ test gencol_error_nested_aggregate_star {
     CREATE TABLE t1(a INTEGER, b AS (a + count(*)));
 }
 expect error {
-    (aggregate functions prohibited|misuse of aggregate function)
+    misuse of aggregate function count()
 }
 
 test gencol_error_nested_doubly_qualified {

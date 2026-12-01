@@ -12,10 +12,7 @@ use crate::return_if_io;
 use crate::schema::ident::Ident;
 use crate::stats::AnalyzeStats;
 use crate::sync::RwLock;
-use crate::translate::emitter::Resolver;
-use crate::translate::expr::{
-    bind_and_rewrite_expr, walk_expr, walk_expr_mut, BindScope, WalkControl,
-};
+use crate::translate::expr::{walk_expr, walk_expr_mut, WalkControl};
 use crate::translate::index::{resolve_index_method_parameters, resolve_sorted_columns};
 use crate::translate::planner::ROWID_STRS;
 use crate::translate::schema::type_def_uses_type;
@@ -144,7 +141,7 @@ use crate::translate::collate::{key_collation, CollationSeq, TextCollation};
 use crate::translate::expr::expr_type::{
     column_type, primitive_value_type, stored_value_type, value_type, BuiltinType, ExprType,
 };
-use crate::translate::plan::{BitSet, ColumnMask, Plan, TableReferences};
+use crate::translate::plan::{BitSet, ColumnMask, Plan};
 use crate::util::{
     column_declared_type, is_rowid_alias_type, type_from_name, UnparsedFromSqlIndex,
 };
@@ -5387,6 +5384,7 @@ impl TryClone for Index {
             ephemeral: self.ephemeral,
             has_rowid: self.has_rowid,
             where_clause: self.where_clause.clone(),
+            prefilter: self.prefilter.clone(),
             index_method: self.index_method.clone(),
             on_conflict: self.on_conflict,
             constraint_name: self.constraint_name.clone(),
@@ -6829,13 +6827,34 @@ impl BTreeTable {
 
     pub fn prepare_generated_columns(&mut self) -> Result<()> {
         let mut has_generated_columns = false;
+        let table_name = self.name.as_str().to_string();
         {
             let mut guard = self.columns_mut();
             for i in 0..guard.len() {
                 if guard[i].is_generated() {
                     has_generated_columns = true;
                     let mut expr = guard[i].generated_expr().cloned().unwrap();
-                    resolve_gencol_expr_columns(&mut expr, &guard)?;
+                    // A database file can store an expression that CREATE TABLE
+                    // refuses. SQLite refuses such a schema when it loads it.
+                    // A call with a wrong argument count fails only when it
+                    // runs, so that older databases with one still open.
+                    let mut qualified = false;
+                    walk_expr(&expr, &mut |e| {
+                        qualified |= matches!(e, Expr::Qualified(..) | Expr::DoublyQualified(..));
+                        crate::translate::expr::not_valid_in_schema(
+                            e,
+                            crate::translate::expr::SelfReference::GeneratedColumn,
+                            &|name, argc| Ok(Func::resolve_function(name, argc).ok().flatten()),
+                        )?;
+                        Ok(WalkControl::Continue)
+                    })?;
+                    resolve_gencol_expr_columns(&mut expr, Some(&table_name), &guard)?;
+                    // As in SQLite's resolveExprStep, a qualifier that names
+                    // this table is refused only after the names resolve, so
+                    // that "no such column" wins for any other qualifier.
+                    if qualified {
+                        bail_parse_error!("the \".\" operator prohibited in generated columns");
+                    }
                     *guard[i].generated_expr_mut().unwrap() = expr;
                 }
             }
@@ -7325,12 +7344,12 @@ fn collect_column_dependencies_of_gencol(expr: &Expr, columns: &[Column], out: &
                     out.set(idx)?;
                 }
             }
+            // A subquery reads no column of this row. CREATE TABLE refuses it
+            // when it binds the expression, after the table is built.
             Expr::Subquery(_)
             | Expr::Exists(_)
             | Expr::InTable { .. }
-            | Expr::SubqueryResult { .. } => {
-                unreachable!("generated columns cannot contain subqueries")
-            }
+            | Expr::SubqueryResult { .. } => return Ok(WalkControl::SkipChildren),
             _ => {}
         }
         Ok(WalkControl::Continue)
@@ -7348,19 +7367,53 @@ fn find_column_index_by_name(columns: &[Column], col_name: &str) -> Option<usize
 
 /// Resolve [Expr::Id] / [Expr::Qualified] / [Expr::DoublyQualified] in a generated column
 /// or partial-index expression to `Expr::Column { table: SELF_TABLE, column: idx }`.
-pub fn resolve_gencol_expr_columns(gencol_expr: &mut Expr, columns: &[Column]) -> Result<()> {
+/// With `table_name`, a qualifier must name that table, and a schema qualifier
+/// must be `main`. Without it, the qualifier is not checked.
+pub fn resolve_gencol_expr_columns(
+    gencol_expr: &mut Expr,
+    table_name: Option<&str>,
+    columns: &[Column],
+) -> Result<()> {
     walk_expr_mut(gencol_expr, &mut |e| match e {
         Expr::Id(name) | Expr::Qualified(_, name) | Expr::DoublyQualified(_, _, name) => {
             let col_name = normalize_ident(name.as_str());
-            let (idx, col) = columns
-                .iter()
-                .enumerate()
-                .find(|(_, c)| {
-                    c.name
+            // FIXME: the table does not know its database, so a table in the
+            // temp or an attached database refuses its own schema qualifier
+            // with "no such column" where SQLite refuses the "." operator.
+            let names_table = match (&*e, table_name) {
+                (Expr::Qualified(tbl, _), Some(table_name)) => {
+                    normalize_ident(tbl.as_str()).eq_ignore_ascii_case(table_name)
+                }
+                (Expr::DoublyQualified(db, tbl, _), Some(table_name)) => {
+                    normalize_ident(db.as_str()).eq_ignore_ascii_case("main")
+                        && normalize_ident(tbl.as_str()).eq_ignore_ascii_case(table_name)
+                }
+                _ => true,
+            };
+            let Some((idx, col)) = columns.iter().enumerate().find(|(_, c)| {
+                names_table
+                    && c.name
                         .as_ref()
                         .is_some_and(|n| n.eq_ignore_ascii_case(&col_name))
-                })
-                .ok_or_else(|| LimboError::ParseError(format!("no such column: {col_name}")))?;
+            }) else {
+                // As in bind_names, a double-quoted name that matches no column
+                // is a string in a schema expression.
+                if let Expr::Id(name) = e {
+                    if name.quoted_with('"') {
+                        *e = Expr::Literal(ast::Literal::String(name.as_literal()));
+                        return Ok(WalkControl::Continue);
+                    }
+                }
+                // The message names the column as written, as SQLite's does.
+                let written = match &*e {
+                    Expr::Qualified(tbl, name) => format!("{}.{}", tbl.as_str(), name.as_str()),
+                    Expr::DoublyQualified(db, tbl, name) => {
+                        format!("{}.{}.{}", db.as_str(), tbl.as_str(), name.as_str())
+                    }
+                    _ => e.to_string(),
+                };
+                return Err(LimboError::ParseError(format!("no such column: {written}")));
+            };
             *e = Expr::Column {
                 database: None,
                 table: TableInternalId::SELF_TABLE,
@@ -7458,144 +7511,6 @@ fn is_unsafe_datetime_modifier(expr: &Expr) -> bool {
 
 fn string_literal_eq(value: &str, expected: &str) -> bool {
     value.trim_matches('\'').eq_ignore_ascii_case(expected)
-}
-
-pub(crate) fn validate_generated_expr(expr: &Expr) -> Result<()> {
-    use ast::Expr;
-    match expr {
-        Expr::Qualified(_, _) => {
-            bail_parse_error!("the \".\" operator prohibited in generated columns");
-        }
-        Expr::DoublyQualified(_, _, _) => {
-            bail_parse_error!("the \".\" operator prohibited in generated columns");
-        }
-
-        Expr::Variable(_) => {
-            bail_parse_error!("bind parameters prohibited in generated columns");
-        }
-
-        Expr::Subquery(_) | Expr::InSelect { .. } | Expr::Exists(_) | Expr::InTable { .. } => {
-            bail_parse_error!("subqueries prohibited in generated columns");
-        }
-
-        Expr::FunctionCall {
-            name,
-            args,
-            filter_over,
-            ..
-        } => {
-            if filter_over.over_clause.is_some() {
-                bail_parse_error!("window functions prohibited in generated columns");
-            }
-            let arg_count = args.len();
-            let Some(func) = Func::resolve_function(name.as_str(), arg_count)? else {
-                return Err(LimboError::ParseError(format!(
-                    "could not resolve function {}",
-                    name.as_str()
-                )));
-            };
-            if matches!(func, Func::Agg(_)) {
-                bail_parse_error!("aggregate functions prohibited in generated columns");
-            }
-            if !is_deterministic_schema_function_call(&func, args) {
-                bail_parse_error!("non-deterministic functions prohibited in generated columns");
-            }
-            for arg in args {
-                validate_generated_expr(arg)?;
-            }
-        }
-
-        Expr::FunctionCallStar { name, filter_over } => {
-            if filter_over.over_clause.is_some() {
-                bail_parse_error!("window functions prohibited in generated columns");
-            }
-            let Some(func) = Func::resolve_function(name.as_str(), 0)? else {
-                return Err(LimboError::ParseError(format!(
-                    "could not resolve function {}",
-                    name.as_str()
-                )));
-            };
-
-            if matches!(func, Func::Agg(_)) {
-                bail_parse_error!("aggregate functions prohibited in generated columns");
-            }
-            if !func.is_deterministic() {
-                bail_parse_error!("non-deterministic functions prohibited in generated columns");
-            }
-        }
-
-        Expr::Binary(lhs, _, rhs) => {
-            validate_generated_expr(lhs)?;
-            validate_generated_expr(rhs)?;
-        }
-        Expr::Unary(_, inner) => {
-            validate_generated_expr(inner)?;
-        }
-        Expr::Parenthesized(exprs) => {
-            for e in exprs {
-                validate_generated_expr(e)?;
-            }
-        }
-        Expr::Case {
-            base,
-            when_then_pairs,
-            else_expr,
-            ..
-        } => {
-            if let Some(b) = base {
-                validate_generated_expr(b)?;
-            }
-            for (w, t) in when_then_pairs {
-                validate_generated_expr(w)?;
-                validate_generated_expr(t)?;
-            }
-            if let Some(e) = else_expr {
-                validate_generated_expr(e)?;
-            }
-        }
-        Expr::Cast { expr, .. } => {
-            validate_generated_expr(expr)?;
-        }
-        Expr::InList { lhs, rhs, .. } => {
-            validate_generated_expr(lhs)?;
-            for e in rhs {
-                validate_generated_expr(e)?;
-            }
-        }
-        Expr::Between {
-            lhs, start, end, ..
-        } => {
-            validate_generated_expr(lhs)?;
-            validate_generated_expr(start)?;
-            validate_generated_expr(end)?;
-        }
-        Expr::Like {
-            lhs, rhs, escape, ..
-        } => {
-            validate_generated_expr(lhs)?;
-            validate_generated_expr(rhs)?;
-            if let Some(e) = escape {
-                validate_generated_expr(e)?;
-            }
-        }
-        Expr::Collate(inner, _) => {
-            validate_generated_expr(inner)?;
-        }
-        Expr::IsNull(inner) | Expr::NotNull(inner) => {
-            validate_generated_expr(inner)?;
-        }
-        // CURRENT_TIME/DATE/TIMESTAMP parse as literals but evaluate to a
-        // different value on every read; SQLite rejects them like any other
-        // non-deterministic function (an index on such a column goes stale
-        // as soon as the value is recomputed).
-        Expr::Literal(
-            ast::Literal::CurrentDate | ast::Literal::CurrentTime | ast::Literal::CurrentTimestamp,
-        ) => {
-            bail_parse_error!("non-deterministic functions prohibited in generated columns");
-        }
-        _ => {}
-    }
-    Ok(())
 }
 
 /// Peel an optional `COLLATE` wrapper off a PRIMARY KEY / UNIQUE table
@@ -7903,7 +7818,6 @@ pub fn create_table(
                             ))?;
                         }
                         ast::ColumnConstraint::Generated { expr, typ, .. } => {
-                            validate_generated_expr(expr)?;
                             generated = Some(expr.clone());
                             generated_stored = typ
                                 .as_ref()
@@ -9236,7 +9150,13 @@ pub struct Index {
     /// For example, WITHOUT ROWID tables and SELECT DISTINCT ephemeral indexes
     /// will not have a rowid.
     pub has_rowid: bool,
+    /// The WHERE clause of a partial index, as the schema SQL wrote it. It is
+    /// not bound.
     pub where_clause: Option<Box<Expr>>,
+    /// For an automatic index: bound WHERE terms of the statement. Only rows
+    /// for which they are true go into the index. This is not a partial index
+    /// WHERE clause, so no code binds it as a schema expression.
+    pub prefilter: Option<Box<Expr>>,
     pub index_method: Option<Arc<dyn IndexMethodAttachment>>,
     /// ON CONFLICT clause from the constraint definition (PRIMARY KEY or UNIQUE).
     pub on_conflict: Option<ResolveType>,
@@ -9418,6 +9338,7 @@ impl Index {
                         ephemeral: false,
                         has_rowid: table.has_rowid,
                         where_clause: None,
+                        prefilter: None,
                         index_method: Some(descriptor),
                         on_conflict: None,
                         constraint_name: None,
@@ -9432,6 +9353,7 @@ impl Index {
                         ephemeral: false,
                         has_rowid: table.has_rowid,
                         where_clause,
+                        prefilter: None,
                         index_method: None,
                         on_conflict: None,
                         constraint_name: None,
@@ -9509,6 +9431,7 @@ impl Index {
             ephemeral: false,
             has_rowid: table.has_rowid,
             where_clause: None,
+            prefilter: None,
             index_method: None,
             on_conflict: conflict_clause,
             constraint_name,
@@ -9563,6 +9486,7 @@ impl Index {
             ephemeral: false,
             has_rowid: table.has_rowid,
             where_clause: None,
+            prefilter: None,
             index_method: None,
             on_conflict: conflict_clause,
             constraint_name,
@@ -9590,158 +9514,6 @@ impl Index {
                 .as_ref()
                 .is_some_and(|e| exprs_are_equivalent(e, expr))
         })
-    }
-
-    /// Walk the where_clause Expr of a partial index and validate that it doesn't reference any other
-    /// tables or use any disallowed constructs.
-    pub fn validate_where_expr(&self, table: &Table, _resolver: &Resolver) -> bool {
-        let Some(where_clause) = &self.where_clause else {
-            return true;
-        };
-
-        let tbl_norm = self.table_name.as_str();
-        let has_col = |name: &str| {
-            table.columns().iter().any(|c| {
-                c.name
-                    .as_ref()
-                    .is_some_and(|cn| cn.eq_ignore_ascii_case(name))
-            })
-        };
-        let is_tbl = |ns: &str| normalize_ident(ns) == tbl_norm;
-        let is_deterministic_fn = |name: &str, argc: usize| {
-            let n = normalize_ident(name);
-            Func::resolve_function(&n, argc).is_ok_and(|f| f.is_some_and(|f| f.is_deterministic()))
-        };
-
-        let mut ok = true;
-        let _ = walk_expr(where_clause.as_ref(), &mut |e: &Expr| -> crate::Result<
-            WalkControl,
-        > {
-            if !ok {
-                return Ok(WalkControl::SkipChildren);
-            }
-            match e {
-                Expr::Literal(
-                    ast::Literal::CurrentDate
-                    | ast::Literal::CurrentTime
-                    | ast::Literal::CurrentTimestamp,
-                ) => {
-                    ok = false;
-                }
-                Expr::Literal(_) | Expr::RowId { .. } => {}
-                // Unqualified identifier: must be a column of the target table or ROWID
-                Expr::Id(n) => {
-                    let n = n.as_str();
-                    if !ROWID_STRS.iter().any(|s| s.eq_ignore_ascii_case(n)) && !has_col(n) {
-                        ok = false;
-                    }
-                }
-                // Qualified: qualifier must match this index's table; column must exist
-                Expr::Qualified(ns, col) | Expr::DoublyQualified(_, ns, col) => {
-                    if !is_tbl(ns.as_str()) || !has_col(col.as_str()) {
-                        ok = false;
-                    }
-                }
-                Expr::FunctionCall {
-                    name, filter_over, ..
-                }
-                | Expr::FunctionCallStar {
-                    name, filter_over, ..
-                } => {
-                    // reject windowed
-                    if filter_over.over_clause.is_some() {
-                        ok = false;
-                    } else {
-                        let argc = match e {
-                            Expr::FunctionCall { args, .. } => args.len(),
-                            Expr::FunctionCallStar { .. } => 0,
-                            _ => unreachable!(),
-                        };
-                        // Reject non-deterministic functions. Function arguments can reference
-                        // columns of the indexed table (e.g., LENGTH(t0.c0)), which will be
-                        // validated by the Expr::Id and Expr::Qualified cases during the walk.
-                        if !is_deterministic_fn(name.as_str(), argc) {
-                            ok = false;
-                        }
-                    }
-                }
-                // Explicitly disallowed constructs
-                Expr::Exists(_)
-                | Expr::InSelect { .. }
-                | Expr::Subquery(_)
-                | Expr::Raise { .. }
-                | Expr::Variable(_) => {
-                    ok = false;
-                }
-                _ => {}
-            }
-            Ok(if ok {
-                WalkControl::Continue
-            } else {
-                WalkControl::SkipChildren
-            })
-        });
-        ok
-    }
-
-    /// Bind a copy of this index's WHERE clause against the given table references.
-    ///
-    /// Returns `Ok(None)` when the index has no WHERE clause. Binding errors are
-    /// propagated, never swallowed: callers must not treat `None` as "binding failed".
-    ///
-    /// The predicate may qualify columns with the table's real name
-    /// (e.g. `CREATE INDEX i ON t(a) WHERE t.b > 0`), while the DML statement
-    /// may refer to that table only under an alias (e.g. `UPDATE t AS z ...`).
-    /// Rewrite such qualifiers to the identifier the statement uses, so the
-    /// predicate always resolves against the index's own table, like in SQLite.
-    pub fn bind_where_expr(
-        &self,
-        table_refs: Option<&mut TableReferences>,
-        resolver: &Resolver,
-    ) -> crate::Result<Option<ast::Expr>> {
-        let Some(where_clause) = &self.where_clause else {
-            return Ok(None);
-        };
-        let mut expr = where_clause.clone();
-        let target_identifier = table_refs.as_deref().and_then(|refs| {
-            // Only a real b-tree table can be the DML target that owns this index.
-            // A CTE or subquery sharing the table's name (e.g. `WITH t AS ...
-            // UPDATE t ...`) must not be picked, so match on b-tree identity.
-            let mut matches = refs
-                .joined_tables()
-                .iter()
-                .map(|jt| (&jt.identifier, &jt.table))
-                .chain(
-                    refs.outer_query_refs()
-                        .iter()
-                        .map(|r| (&r.identifier, &r.table)),
-                )
-                .filter(|(_, table)| {
-                    table
-                        .btree()
-                        .is_some_and(|bt| bt.name.to_ascii_lowercase() == self.table_name)
-                })
-                .map(|(identifier, _)| identifier);
-            let target = matches.next().cloned();
-            assert!(
-                matches.next().is_none(),
-                "multiple table references match the table of partial index {}",
-                self.name.as_str()
-            );
-            target
-        });
-        if let Some(identifier) = target_identifier {
-            walk_expr_mut(&mut expr, &mut |e: &mut Expr| {
-                if let Expr::Qualified(ns, _) | Expr::DoublyQualified(_, ns, _) = e {
-                    if normalize_ident(ns.as_str()) == self.table_name {
-                        *ns = Name::exact(identifier.clone());
-                    }
-                }
-                Ok(WalkControl::Continue)
-            })?;
-        }
-        bind_and_rewrite_expr(&mut expr, table_refs, &BindScope::default(), resolver)?;
-        Ok(Some(*expr))
     }
 }
 

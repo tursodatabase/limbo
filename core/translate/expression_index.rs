@@ -2,7 +2,7 @@ use crate::ast;
 use crate::ast::TableInternalId;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::{
-    bind_and_rewrite_expr, walk_expr, walk_expr_mut, BindScope, WalkControl,
+    bind_self_reference, walk_expr, walk_expr_mut, SelfReference, WalkControl,
 };
 use crate::translate::plan::{ColumnUsedMask, JoinedTable, TableReferences};
 use crate::translate::planner::ROWID_STRS;
@@ -109,27 +109,21 @@ pub fn single_table_column_usage(expr: &ast::Expr) -> Option<(TableInternalId, C
     }
 }
 
-/// Bind an expression index key expression against the target table and return
-/// the set of referenced columns.
-///
-/// Expression index SQL is stored in schema form and may use the base table
-/// name even when the query uses an alias. We bind using the base table name
-/// to keep dependency analysis stable across aliases.
+/// The columns of `table_reference` that `expr`, an expression of its table's
+/// schema of the given `kind`, reads.
 pub fn expression_index_column_usage(
     expr: &ast::Expr,
+    kind: SelfReference,
     table_reference: &JoinedTable,
     resolver: &Resolver<'_>,
 ) -> Result<ColumnUsedMask> {
     let mut bound_expr = expr.clone();
-    let mut binding_table = table_reference.clone();
-    if let Some(btree_table) = binding_table.table.btree() {
-        binding_table.identifier = btree_table.name.to_ascii_lowercase();
-    }
-    let mut binding_tables = TableReferences::new(vec![binding_table], vec![]);
-    bind_and_rewrite_expr(
+    bind_self_reference(
         &mut bound_expr,
-        Some(&mut binding_tables),
-        &BindScope::default(),
+        &table_reference.table,
+        table_reference.internal_id,
+        table_reference.namespace,
+        kind,
         resolver,
     )?;
 

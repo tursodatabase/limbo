@@ -1090,7 +1090,7 @@ pub(super) fn emit_autoindex(
     });
     program.preassign_label_to_next_insn(label_ephemeral_build_loop_start);
     let label_ephemeral_build_loop_next = program.allocate_label();
-    if let Some(filter) = &index.where_clause {
+    if let Some(filter) = &index.prefilter {
         let filter_passed = program.allocate_label();
         // The table's planned operation reads from the new index. While that
         // index is being built, expressions must read the source cursor.

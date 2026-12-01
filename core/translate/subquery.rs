@@ -580,6 +580,7 @@ fn finish_in_subquery_plan(
         root_page: 0,
         unique: false,
         where_clause: None,
+        prefilter: None,
         index_method: None,
         on_conflict: None,
         constraint_name: None,

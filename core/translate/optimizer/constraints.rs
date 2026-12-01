@@ -10,8 +10,9 @@ use crate::{
     translate::{
         collate::{comparison_collation, in_list_collation, CollationSeq},
         expr::{
-            as_binary_components, expr_contains_function_that_changes_within_statement,
-            get_expr_affinity, truth_test_rhs, unwrap_parens, walk_expr_mut, WalkControl,
+            as_binary_components, bind_self_reference,
+            expr_contains_function_that_changes_within_statement, get_expr_affinity,
+            truth_test_rhs, unwrap_parens, walk_expr_mut, SelfReference, WalkControl,
         },
         expression_index::normalize_expr_for_index_matching,
         plan::{
@@ -21,7 +22,7 @@ use crate::{
         },
         planner::{
             break_predicate_at_and_boundaries, rewrite_between_exprs, table_mask_from_expr,
-            TableMask, ROWID_STRS,
+            TableMask,
         },
         Resolver,
     },
@@ -1227,7 +1228,13 @@ pub fn table_constraints_from_where_clause(
                     if candidate.index.as_ref().is_some_and(|i| {
                         Arc::ptr_eq(index, i)
                             && (index.where_clause.is_none()
-                                || can_use_partial_index(index, table_reference, where_clause))
+                                || partial_index_predicate_terms(
+                                    index,
+                                    table_reference,
+                                    where_clause,
+                                    resolver,
+                                )
+                                .is_some())
                     }) {
                         Some(candidate)
                     } else {
@@ -1253,7 +1260,8 @@ pub fn table_constraints_from_where_clause(
         if let Some(idx) = &c.index {
             if idx.where_clause.is_some()
                 && c.refs.is_empty()
-                && !can_use_partial_index(idx, table_reference, where_clause)
+                && partial_index_predicate_terms(idx, table_reference, where_clause, resolver)
+                    .is_none()
             {
                 // A partial index with no column constraints can still drive a
                 // scan, but only if every conjunct of its WHERE clause is implied
@@ -1810,6 +1818,7 @@ pub(super) fn partial_index_predicate_terms(
     index: &Index,
     table_reference: &JoinedTable,
     query_where_clause: &[WhereTerm],
+    resolver: &Resolver,
 ) -> Option<SmallVec<[usize; 4]>> {
     let index_where = index
         .where_clause
@@ -1826,7 +1835,29 @@ pub(super) fn partial_index_predicate_terms(
     // WHERE terms. Each conjunct of the index WHERE must be implied by some
     // query WHERE term for the partial index to be safe to use.
     let mut bound = (**index_where).clone();
-    bind_partial_index_columns(&mut bound, table_reference);
+    // The rule for each place that binds an index expression or a partial
+    // index WHERE clause when it plans a statement: a bind error means that
+    // no query expression matches that expression. For a partial index WHERE
+    // clause, the partial index then cannot be used. For an index
+    // expression, only that column of the index matches nothing; the other
+    // columns of the index can still be used, as in SQLite. For example, with
+    // `CREATE INDEX i ON t(a, nosuchfn(b))`, `SELECT a FROM t WHERE a = 1`
+    // uses `COVERING INDEX i (a=?)`. CREATE INDEX bound the expression, so
+    // the bind fails here only for what this connection cannot bind, such as
+    // an unknown function. SQLite ignores an unknown function while it loads
+    // the schema (init.busy in resolve.c), and then no query expression is
+    // equal to the index expression (sqlite3ExprCompare,
+    // whereUsablePartialIndex). Writes to the table fail. The binder has no
+    // typed error for this, so every bind error follows the rule.
+    bind_self_reference(
+        &mut bound,
+        &table_reference.table,
+        table_reference.internal_id,
+        table_reference.namespace,
+        SelfReference::PartialIndexWhere,
+        resolver,
+    )
+    .ok()?;
     rewrite_between_exprs(&mut bound, None).ok()?;
     let mut index_conjuncts: Vec<ast::Expr> = Vec::new();
     break_predicate_at_and_boundaries(bound, &mut index_conjuncts);
@@ -1879,77 +1910,6 @@ pub(crate) fn partial_index(index: Option<&Arc<Index>>) -> Option<&Index> {
     Some(index.as_ref())
 }
 
-pub(super) fn can_use_partial_index(
-    index: &Index,
-    table_reference: &JoinedTable,
-    query_where_clause: &[WhereTerm],
-) -> bool {
-    assert!(
-        index.where_clause.is_some(),
-        "can_use_partial_index requires a partial index"
-    );
-    partial_index_predicate_terms(index, table_reference, query_where_clause).is_some()
-}
-
-/// Rewrite identifier nodes in a partial-index WHERE expression to bound
-/// `Expr::Column` / `Expr::RowId` against `table_reference`. Partial-index
-/// WHERE clauses are validated to only reference columns of the indexed
-/// table (`Index::validate_where_expr`), so this minimal binder is enough
-/// to make the expression directly comparable to a bound query expression
-/// via `exprs_are_equivalent` — without threading a full `Resolver`.
-fn bind_partial_index_columns(expr: &mut ast::Expr, table_reference: &JoinedTable) {
-    let column_pos = |name: &str| -> Option<usize> {
-        table_reference.columns().iter().position(|c| {
-            c.name
-                .as_ref()
-                .is_some_and(|cn| cn.eq_ignore_ascii_case(name))
-        })
-    };
-    let is_rowid_keyword = |name: &str| ROWID_STRS.iter().any(|s| s.eq_ignore_ascii_case(name));
-    let qualifier_matches = |ns: &str| -> bool {
-        ns.eq_ignore_ascii_case(&table_reference.identifier)
-            || ns.eq_ignore_ascii_case(table_reference.table.name())
-    };
-    let make_column = |col_idx: usize| -> ast::Expr {
-        let col = &table_reference.columns()[col_idx];
-        ast::Expr::Column {
-            database: None,
-            table: table_reference.internal_id,
-            column: col_idx,
-            is_rowid_alias: col.is_rowid_alias(),
-        }
-    };
-    let make_rowid = || -> ast::Expr {
-        ast::Expr::RowId {
-            database: None,
-            table: table_reference.internal_id,
-        }
-    };
-
-    let _ = walk_expr_mut(expr, &mut |e: &mut ast::Expr| -> Result<WalkControl> {
-        match e {
-            ast::Expr::Id(name) => {
-                if let Some(idx) = column_pos(name.as_str()) {
-                    *e = make_column(idx);
-                } else if is_rowid_keyword(name.as_str()) {
-                    *e = make_rowid();
-                }
-            }
-            ast::Expr::Qualified(ns, col) | ast::Expr::DoublyQualified(_, ns, col) => {
-                if qualifier_matches(ns.as_str()) {
-                    if let Some(idx) = column_pos(col.as_str()) {
-                        *e = make_column(idx);
-                    } else if is_rowid_keyword(col.as_str()) {
-                        *e = make_rowid();
-                    }
-                }
-            }
-            _ => {}
-        }
-        Ok(WalkControl::Continue)
-    });
-}
-
 /// Estimate the selectivity of a partial index's WHERE clause, i.e. what
 /// fraction of the table's rows pass the predicate (and therefore appear in
 /// the partial index). The expression is bound to the table's column space
@@ -1961,9 +1921,22 @@ pub fn estimate_partial_index_where_selectivity(
     schema: &Schema,
     available_indexes: &AvailableIndexes,
     params: &CostModelParams,
+    resolver: &Resolver,
 ) -> f64 {
     let mut bound = where_expr.clone();
-    bind_partial_index_columns(&mut bound, table_reference);
+    // A bind error means that the partial index cannot be used (see
+    // partial_index_predicate_terms), so the estimate does not matter: assume
+    // every row.
+    let Ok(()) = bind_self_reference(
+        &mut bound,
+        &table_reference.table,
+        table_reference.internal_id,
+        table_reference.namespace,
+        SelfReference::PartialIndexWhere,
+        resolver,
+    ) else {
+        return 1.0;
+    };
     estimate_bound_expr_selectivity(&bound, table_reference, schema, available_indexes, params)
 }
 
@@ -2375,6 +2348,7 @@ pub(crate) fn summarize_binary_term_for_index(
         affinity,
         table_reference,
         query_where_clause,
+        resolver,
     );
     if constraint_refs.is_empty() {
         return None;
@@ -2440,6 +2414,7 @@ pub(crate) fn analyze_binary_term_for_index(
         affinity,
         table_reference,
         query_where_clause,
+        resolver,
     );
 
     // If no index can be used, this term is not indexable
@@ -2537,6 +2512,7 @@ fn find_best_index_for_constraint(
     affinity: Affinity,
     table_reference: &JoinedTable,
     query_where_clause: &[WhereTerm],
+    resolver: &Resolver,
 ) -> (Option<Arc<Index>>, Vec<RangeConstraintRef>) {
     // Handle implicit rowid (no alias column, table_col_pos is None)
     if is_rowid && table_col_pos.is_none() {
@@ -2573,7 +2549,13 @@ fn find_best_index_for_constraint(
     if let Some(indexes) = indexes {
         for index in indexes.iter().filter(|idx| idx.index_method.is_none()) {
             if index.where_clause.is_some()
-                && !can_use_partial_index(index.as_ref(), table_reference, query_where_clause)
+                && partial_index_predicate_terms(
+                    index.as_ref(),
+                    table_reference,
+                    query_where_clause,
+                    resolver,
+                )
+                .is_none()
             {
                 continue;
             }
