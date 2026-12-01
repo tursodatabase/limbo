@@ -62,6 +62,9 @@ mod rename_column_view {
     }
 
     /// `namespace` is the namespace of the view, where its names resolve.
+    /// `target_columns` are the column names of the renamed table when it is
+    /// in another database than `schema`, as for a temp view that reads a
+    /// table of main; it is None when `schema` has the table.
     #[allow(clippy::too_many_arguments)]
     pub fn rewrite_view_sql_for_column_rename(
         dialect: &dyn crate::dialect::Dialect,
@@ -70,6 +73,7 @@ mod rename_column_view {
         namespace: NamespaceId,
         target_table: &str,
         target_db_name: &str,
+        target_columns: Option<&[String]>,
         old_column: &str,
         new_column: &str,
     ) -> Result<Option<RewrittenView>> {
@@ -81,6 +85,7 @@ mod rename_column_view {
             namespace,
             target_table,
             target_db_name,
+            target_columns,
             old_column,
             new_column,
             &mut visiting_views,
@@ -95,6 +100,7 @@ mod rename_column_view {
         namespace: NamespaceId,
         target_table: &str,
         target_db_name: &str,
+        target_columns: Option<&[String]>,
         old_column: &str,
         new_column: &str,
         visiting_views: &mut HashSet<String>,
@@ -130,6 +136,7 @@ mod rename_column_view {
                 namespace,
                 target_table,
                 target_db_name,
+                target_columns,
                 old_column,
                 new_column,
             );
@@ -271,18 +278,23 @@ mod rename_column_view {
         /// database's name, and the name of the view's namespace when the
         /// namespace is stored, since a bound body qualifies tables with it.
         local_qualifiers: Vec<String>,
+        /// The column names of the target table when `schema` does not
+        /// have it, because the view is in another database.
+        target_columns: Option<&'a [String]>,
         old_column: &'a str,
         old_column_norm: String,
         new_column: &'a str,
     }
 
     impl<'a> ViewRewriteCtx<'a> {
+        #[allow(clippy::too_many_arguments)]
         fn new(
             dialect: &'a dyn crate::dialect::Dialect,
             schema: &'a Schema,
             namespace: NamespaceId,
             target_table: &'a str,
             target_db_name: &'a str,
+            target_columns: Option<&'a [String]>,
             old_column: &'a str,
             new_column: &'a str,
         ) -> Self {
@@ -296,6 +308,7 @@ mod rename_column_view {
                 local_qualifiers: std::iter::once(normalize_ident(target_db_name))
                     .chain(schema.namespace_name(namespace).map(normalize_ident))
                     .collect(),
+                target_columns,
                 old_column,
                 old_column_norm: normalize_ident(old_column),
                 new_column,
@@ -648,6 +661,7 @@ mod rename_column_view {
                             ctx.namespace,
                             ctx.target_table,
                             &ctx.target_db_norm,
+                            ctx.target_columns,
                             ctx.old_column,
                             ctx.new_column,
                             visiting_views,
@@ -668,21 +682,32 @@ mod rename_column_view {
                         });
                     }
                 }
+                // When the target table is in another database, a name
+                // without a qualifier is the target only if the view's own
+                // database has no table of that name.
                 let is_target = table_name_matches_target(
                     &table_name_norm,
                     table_db_norm.as_deref(),
                     &ctx.target_table_norm,
                     &ctx.local_qualifiers,
-                );
-                let columns_before = if is_local {
-                    table_source_columns(ctx.schema, ctx.namespace, &table_name_norm)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|c| normalize_ident(&c))
-                        .collect()
-                } else {
-                    HashSet::default()
-                };
+                ) && !(ctx.target_columns.is_some()
+                    && table_db_norm.is_none()
+                    && ctx
+                        .schema
+                        .get_table(ctx.namespace, &table_name_norm)
+                        .is_some());
+                let columns_before =
+                    if let (true, Some(target_columns)) = (is_target, ctx.target_columns) {
+                        target_columns.iter().map(|c| normalize_ident(c)).collect()
+                    } else if is_local {
+                        table_source_columns(ctx.schema, ctx.namespace, &table_name_norm)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|c| normalize_ident(&c))
+                            .collect()
+                    } else {
+                        HashSet::default()
+                    };
 
                 Ok(ViewSourceInfo {
                     qualifiers,
@@ -1427,6 +1452,54 @@ pub fn rewrite_select_namespace_table_refs(
             ..TableRenameScope::new(old_tbl, new_tbl)
         },
     );
+}
+
+/// Renames the table `old_tbl` of the database `db_name` to `new_tbl` in
+/// `view_sql`, the text of a temp view. A name written without a qualifier
+/// is the table only when `unqualified_names_table`, that is, when no
+/// database searched before the table's database has a table of that name.
+/// Returns the new text and SELECT, or None when the view does not name the
+/// table.
+pub fn rewrite_temp_view_sql_for_table_rename(
+    dialect: &dyn crate::dialect::Dialect,
+    view_sql: &str,
+    old_tbl: &str,
+    new_tbl: &str,
+    db_name: &str,
+    unqualified_names_table: bool,
+) -> Result<Option<(String, ast::Select)>> {
+    let cmd = crate::dialect::parse_statement(dialect, view_sql)
+        .map_err(|e| LimboError::ParseError(format!("failed to parse view SQL: {e}")))?;
+    let Some(ast::Cmd::Stmt(ast::Stmt::CreateView {
+        temporary,
+        if_not_exists,
+        view_name,
+        columns,
+        mut select,
+    })) = cmd
+    else {
+        return Ok(None);
+    };
+    let old_select = select.clone();
+    rewrite_select_namespace_table_refs(
+        &mut select,
+        old_tbl,
+        new_tbl,
+        unqualified_names_table,
+        &[normalize_ident(db_name)],
+    );
+    if select == old_select {
+        return Ok(None);
+    }
+    let new_sql = ast::Stmt::CreateView {
+        temporary,
+        if_not_exists,
+        view_name,
+        columns,
+        select: select.clone(),
+    }
+    .to_string();
+    Ok(Some((new_sql, select)))
 }
 
 /// Writes the qualifier `qualifier` in front of each reference to table

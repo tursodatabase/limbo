@@ -98,3 +98,48 @@ test alter-keeps-valid-views {
 expect {
     4|1|2|4
 }
+
+# RENAME TO and RENAME COLUMN rewrite the temp views that read the table, so
+# the temp views still resolve at the next ALTER.
+@cross-check-integrity
+test rename-table-rewrites-temp-views {
+    CREATE TABLE u(x, z);
+    CREATE TABLE w(p, q);
+    CREATE TEMP VIEW v AS SELECT x FROM u;
+    CREATE TEMP VIEW v2 AS SELECT z FROM main.u;
+    ALTER TABLE u RENAME TO u2;
+    ALTER TABLE w RENAME COLUMN p TO p2;
+    INSERT INTO u2 VALUES(1, 2);
+    SELECT * FROM v, v2;
+}
+expect {
+    1|2
+}
+
+@cross-check-integrity
+test rename-column-rewrites-temp-views {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(x);
+    CREATE TEMP VIEW v AS SELECT b FROM main.t WHERE b > 0;
+    CREATE TEMP VIEW v2 AS SELECT t.b AS c FROM t;
+    ALTER TABLE t RENAME COLUMN b TO b2;
+    ALTER TABLE u RENAME TO u2;
+    INSERT INTO t VALUES(1, 2);
+    SELECT b2, c FROM v, v2;
+}
+expect {
+    2|2
+}
+
+# A temp table hides the main table of the same name from a temp view.
+test rename-table-keeps-temp-view-of-temp-table {
+    CREATE TABLE t(a, b);
+    CREATE TEMP TABLE t(c);
+    CREATE TEMP VIEW v AS SELECT c FROM t;
+    ALTER TABLE main.t RENAME TO t2;
+    INSERT INTO temp.t VALUES(5);
+    SELECT * FROM v;
+}
+expect {
+    5
+}

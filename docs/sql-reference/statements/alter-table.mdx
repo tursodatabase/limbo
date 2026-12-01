@@ -43,7 +43,7 @@ Renaming a table updates all references to the table in:
 - Indexes on the table
 - Foreign key constraints (both as parent and child table)
 - CHECK constraints
-- Views that reference the table
+- Views that reference the table, including temporary views
 
 <Info>
 The new table name must not collide with an existing table, view, or index name in the same database.
@@ -84,6 +84,7 @@ Renaming a column updates all references to the column in:
 - Triggers that reference the column
 - CHECK constraints that reference the column
 - Foreign key constraint definitions
+- Views that reference the column, including temporary views
 
 ### Restrictions
 

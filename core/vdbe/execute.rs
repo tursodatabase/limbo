@@ -17566,6 +17566,49 @@ pub fn op_rename_table(
                 let trigger = Arc::make_mut(trigger_arc);
                 rewrite_trigger_for_table_rename(&conn, trigger, &normalized_from, &normalized_to);
             }
+
+            // The same temp views whose stored text the ALTER TABLE
+            // program rewrote (see temp_views_after_table_rename).
+            if namespace.is_root() {
+                let db_name = conn
+                    .namespace_name(*db)
+                    .unwrap_or_else(|| "main".to_string());
+                let main_has_table = *db != crate::MAIN_DB_ID
+                    && conn.with_schema(crate::MAIN_DB_ID, |main| {
+                        main.get_table(NamespaceId::ROOT, &normalized_from)
+                            .is_some()
+                    });
+                let unqualified_names_table =
+                    crate::translate::alter::temp_view_names_renamed_table(
+                        *db,
+                        temp_shadows_old_name,
+                        main_has_table,
+                    );
+                let mut view_rewrites = Vec::new();
+                for (view_name, view) in schema.views(NamespaceId::ROOT) {
+                    if let Some(rewrite) =
+                        crate::schema::alter_table::rewrite_temp_view_sql_for_table_rename(
+                            conn.dialect().as_ref(),
+                            &view.sql,
+                            &normalized_from,
+                            to,
+                            &db_name,
+                            unqualified_names_table,
+                        )?
+                    {
+                        view_rewrites.push((view_name.to_string(), rewrite));
+                    }
+                }
+                for (view_name, (new_sql, new_select)) in view_rewrites {
+                    let view = Arc::make_mut(
+                        schema
+                            .view_mut(NamespaceId::ROOT, &view_name)
+                            .expect("view being rewritten should be in schema"),
+                    );
+                    view.sql = new_sql;
+                    view.select_stmt = new_select;
+                }
+            }
             Ok(())
         })??;
     }
@@ -17966,6 +18009,7 @@ pub fn op_alter_column(
                         *namespace,
                         table_name.as_str(),
                         &target_db_name,
+                        None,
                         &old_column_name,
                         &new_name,
                     )? {
@@ -17984,6 +18028,18 @@ pub fn op_alter_column(
         )?;
         // Also search temp schema for views referencing the renamed column.
         if *db != crate::TEMP_DB_ID {
+            let target_columns: Vec<String> = conn.with_schema(*db, |schema| {
+                schema
+                    .get_table(*namespace, &normalized_table_name)
+                    .map(|table| {
+                        table
+                            .columns()
+                            .iter()
+                            .filter_map(|column| column.name.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            });
             let temp_rewrites = conn.with_schema(
                 crate::TEMP_DB_ID,
                 |schema| -> crate::Result<Vec<(NamespaceRef, String, RewrittenView)>> {
@@ -17996,6 +18052,7 @@ pub fn op_alter_column(
                             NamespaceId::ROOT,
                             table_name.as_str(),
                             &target_db_name,
+                            Some(&target_columns),
                             &old_column_name,
                             &new_name,
                         )? {
