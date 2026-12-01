@@ -244,3 +244,17 @@ expect {
     2
     7
 }
+
+# A temp trigger finds an unqualified table in an attached database, so it
+# does not fail the ALTER.
+test rename-table-accepts-temp-trigger-reading-attached-table {
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE aux.t(a);
+    CREATE TABLE m(x);
+    CREATE TEMP TRIGGER tr AFTER INSERT ON m BEGIN SELECT a FROM t; END;
+    ALTER TABLE m RENAME TO m2;
+    SELECT name FROM sqlite_schema;
+}
+expect {
+    m2
+}

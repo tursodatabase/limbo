@@ -5100,16 +5100,15 @@ fn table_reference_exists_after_rename(
             ))
             .ok()
     } else if trigger_database_id == crate::TEMP_DB_ID {
-        if resolver.with_schema(crate::TEMP_DB_ID, |s| {
-            s.get_table(NamespaceId::ROOT, &table_name_norm).is_some()
-                || s.get_view(NamespaceId::ROOT, &table_name_norm).is_some()
-                || s.get_materialized_view(NamespaceId::ROOT, &table_name_norm)
-                    .is_some()
-        }) {
-            Some(NamespaceRef::root_of(crate::TEMP_DB_ID))
-        } else {
-            Some(NamespaceRef::root_of(crate::MAIN_DB_ID))
-        }
+        // A temp object finds an unqualified name in temp, main and the
+        // attached databases, as a statement does.
+        resolver
+            .resolve_unqualified_existing(&table_name_norm, |s, namespace, name| {
+                s.get_table(namespace, name).is_some()
+                    || s.get_view(namespace, name).is_some()
+                    || s.get_materialized_view(namespace, name).is_some()
+            })
+            .ok()
     } else {
         Some(NamespaceRef::root_of(trigger_database_id))
     };

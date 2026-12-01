@@ -143,3 +143,28 @@ test rename-table-keeps-temp-view-of-temp-table {
 expect {
     5
 }
+
+# A temp view finds an unqualified table in an attached database, so it does
+# not fail the ALTER.
+test rename-table-accepts-temp-view-of-attached-table {
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE aux.t(a);
+    CREATE TABLE m(x);
+    CREATE TEMP VIEW tv AS SELECT a FROM t;
+    ALTER TABLE m RENAME TO m2;
+    SELECT name FROM sqlite_schema;
+}
+expect {
+    m2
+}
+
+test drop-column-accepts-temp-view-of-attached-table {
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE aux.t(a);
+    CREATE TABLE m(x, y);
+    CREATE TEMP VIEW tv AS SELECT a FROM t;
+    ALTER TABLE m DROP COLUMN x;
+    SELECT * FROM m;
+}
+expect {
+}
