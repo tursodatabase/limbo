@@ -421,7 +421,6 @@ expect {
     5|8|t
 }
 
-@compat-gap "cast:numeric -> int4"
 test write-a-function-result-with-a-fraction-to-an-integer-column {
     CREATE TABLE t (i int);
     INSERT INTO t VALUES (round(2.567, 1));
@@ -430,8 +429,6 @@ test write-a-function-result-with-a-fraction-to-an-integer-column {
 expect {
     3
 }
-@sqlstate 23000
-expect @tursopg error {}
 
 test insert-nan-into-a-float8-column {
     CREATE TABLE t (x float8);

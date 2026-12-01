@@ -30,7 +30,9 @@ pub(crate) use integer_operators::{register_integer_operator_functions, IntegerO
 pub(crate) use macaddr::mac_address_text;
 pub(crate) use name::name_input;
 pub use numeric::NumericType;
-pub(crate) use numeric_operators::register_numeric_operator_functions;
+pub(crate) use numeric_operators::{
+    numeric_function_name, register_numeric_operator_functions, NUMERIC_AVG, NUMERIC_SUM,
+};
 pub(crate) use oid::{check_oid_range, oid_input};
 pub(crate) use regclass::{parse_regclass, RegClassInput};
 pub(crate) use regtype::{regtype_oid_of_text, regtype_text};

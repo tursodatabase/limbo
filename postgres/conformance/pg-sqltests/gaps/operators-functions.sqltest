@@ -743,19 +743,14 @@ expect {
 
 # B-90: count/sum/avg output
 @setup t_id_s_n_arr_ia_j_ok_with_rows
-@compat-gap "type:numeric"
 test count-sum-avg-output {
     SELECT count(*), sum(n), avg(n) FROM t;
 }
 expect {
     4|45|15.0000000000000000
 }
-expect @tursopg {
-    4|45|15
-}
 
 # B-91: sum(numeric) keeps scale
-@compat-gap "type:numeric"
 test sum-numeric-keeps-scale {
     CREATE TABLE v (x numeric);
     INSERT INTO v VALUES (1.10), (2.20);
@@ -763,9 +758,6 @@ test sum-numeric-keeps-scale {
 }
 expect {
     3.30
-}
-expect @tursopg {
-    3.3000000000000003
 }
 
 # B-92: date_trunc / extract

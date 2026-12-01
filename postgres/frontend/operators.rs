@@ -646,8 +646,11 @@ fn is_float_arithmetic(op: &str, types: &[Option<Checked>]) -> bool {
 /// float8.
 fn casts_to_float(operand: Option<&Checked>, wanted: i64) -> bool {
     float_type(wanted).is_some()
-        && operand
-            .is_some_and(|operand| operand.engine.is_some() || integer_type(operand.oid).is_some())
+        && operand.is_some_and(|operand| {
+            operand.engine.is_some()
+                || integer_type(operand.oid).is_some()
+                || operand.oid == NUMERIC
+        })
 }
 
 /// FIXME(registered-types): Two integers that have no registered type, such as two integers written in the statement or count(*), are left to the engine, because one engine type stands for integer and bigint (see `engine_type_oid`). So `2147483647 + 1` gives 2147483648, where PostgreSQL fails with 22003. A type for an integer literal by its value, and for a function result from prorettype of its pg_proc row, replace this.
@@ -1226,8 +1229,15 @@ fn fits_oid(operand: Option<i64>, expected: i64) -> bool {
 }
 
 /// Whether casting `operand`, an operand of unknown type when it is `None`, to
-/// the type `wanted` wraps a negative integer around.
+/// the type `wanted` changes the value the engine holds: it wraps a negative
+/// integer around, or it turns a numeric, which the engine holds as a stored
+/// numeric, into a float.
 fn casts_wrapping(operand: Option<&Checked>, wanted: i64) -> bool {
+    if operand.is_some_and(|operand| {
+        operand.engine.is_none() && operand.oid == NUMERIC && [FLOAT4, FLOAT8].contains(&wanted)
+    }) {
+        return true;
+    }
     let source = match operand {
         Some(operand) => match cast_type_of(operand.oid) {
             Some(source) => Some(source),

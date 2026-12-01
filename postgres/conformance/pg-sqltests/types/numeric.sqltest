@@ -94,3 +94,29 @@ test decimal-literal-is-a-numeric-and-keeps-its-digits {
 expect {
     1.50|0.3|123456789012345678901234567890.5|1000|5
 }
+
+test avg-of-an-integer-runs-as-a-window-function {
+    CREATE TABLE t (d text, v int);
+    INSERT INTO t VALUES ('a', 100), ('a', 200), ('b', 150);
+    SELECT d, avg(v) OVER (PARTITION BY d) = 150 FROM t ORDER BY v;
+}
+expect {
+    a|t
+    b|t
+    a|t
+}
+
+@compat-gap "function:sum over numeric window"
+test sum-of-a-numeric-as-a-window-function {
+    CREATE TABLE t (n numeric);
+    INSERT INTO t VALUES (1.50), (2);
+    SELECT sum(n) OVER () FROM t;
+}
+expect {
+    3.50
+    3.50
+}
+@sqlstate 0A000
+expect @tursopg error {
+    is not supported
+}
