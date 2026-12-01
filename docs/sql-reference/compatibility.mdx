@@ -31,15 +31,18 @@ These features extend Turso beyond SQLite compatibility:
 ## Limits
 
 Turso stops a statement with an error when the statement goes past one of these
-limits. Where SQLite has the same limit, Turso uses the same value and the same
-message.
+limits. Where SQLite has the same limit, Turso uses the same message. The limit
+on different trigger and foreign key action programs is lower than in SQLite, so
+that a statement at the limits runs in the 2 MiB stack of a thread that Rust
+starts.
 
 | Limit | Turso | SQLite | Error |
 |-------|-------|--------|-------|
 | Depth of an expression | 100 | 1000 | `Expression tree is too large (maximum depth 100)` |
 | Terms in a compound `SELECT` | 500 | 500 | `too many terms in compound SELECT` |
 | Depth of nested queries | 500 | No limit | `Query is nested too deeply (maximum depth 500)` |
-| Levels of triggers and foreign key actions | 1000 | 1000 | `too many levels of trigger recursion` |
+| Levels of different trigger and foreign key action programs | 50 | 1000 | `too many levels of trigger recursion` |
+| Levels of one trigger or foreign key action program that starts itself again | 1000 | 1000 | `too many levels of trigger recursion` |
 
 A `VALUES` list with many rows is one term. SQLite does not count the terms of
 a compound `SELECT` whose last term is `VALUES`, but Turso counts them.
@@ -51,9 +54,15 @@ different window in a `SELECT`, because each of these adds one level of
 subquery to the plan. Sibling subqueries do not add to the depth.
 
 The levels of triggers count the trigger programs and the foreign key action
-programs that execute one inside the other, for example a chain of triggers or
-an `ON DELETE CASCADE` through a chain of rows. As in SQLite, the error occurs
-only when a statement gets to level 1001, and the statement rolls back.
+programs that execute one inside the other. Turso compiles each different
+program inside the program before it, and this compilation needs several KiB of
+stack for each level. Thus a chain of different programs, such as a chain of
+triggers on different tables or an `ON DELETE CASCADE` through a chain of
+tables, can have 50 levels. A program that starts itself again, such as an
+`ON DELETE CASCADE` through a chain of rows of one table, needs stack only when
+it executes, and it can go to 1000 levels, as in SQLite. As in SQLite, the
+error occurs only when a statement gets past the limit, and the statement rolls
+back.
 
 The limits on compound terms and on nested queries also apply when Turso reads
 the views and triggers that a database stores. SQLite and older versions of

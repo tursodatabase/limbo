@@ -375,7 +375,12 @@ fn windows_at_the_query_nesting_limit_complete() {
     run_with_stack(WORKER_STACK, (windows.build)(MAX_QUERY_DEPTH)).unwrap();
 }
 
-/// SQLite's `SQLITE_MAX_TRIGGER_DEPTH`, which Turso also uses.
+/// Turso's `MAX_COMPILED_TRIGGER_DEPTH`: the number of different trigger and
+/// foreign key action programs that the compiler nests one inside the other.
+const MAX_COMPILED_TRIGGER_DEPTH: usize = 50;
+
+/// SQLite's `SQLITE_MAX_TRIGGER_DEPTH`, which Turso uses for a program that
+/// starts itself again, as a cascade through a chain of rows of one table.
 const MAX_TRIGGER_DEPTH: usize = 1000;
 
 const TRIGGER_DEPTH_ERROR: &str = "too many levels of trigger recursion";
@@ -409,22 +414,22 @@ fn cascade_chain(rows: usize) -> Vec<String> {
 
 // https://github.com/tursodatabase/turso/issues/9431
 #[test]
-fn trigger_chain_at_the_trigger_depth_limit_completes() {
+fn trigger_chain_at_the_compiled_trigger_depth_limit_completes() {
     let (result, rows) = run_then_count(
         WORKER_STACK,
-        trigger_chain(MAX_TRIGGER_DEPTH),
+        trigger_chain(MAX_COMPILED_TRIGGER_DEPTH),
         "INSERT INTO t0 VALUES (1)",
-        format!("SELECT count(*) FROM t{MAX_TRIGGER_DEPTH}"),
+        format!("SELECT count(*) FROM t{MAX_COMPILED_TRIGGER_DEPTH}"),
     );
     result.unwrap();
     assert_eq!(rows, 1);
 }
 
 #[test]
-fn trigger_chain_over_the_trigger_depth_limit_is_an_error_and_rolls_back() {
+fn trigger_chain_over_the_compiled_trigger_depth_limit_is_an_error_and_rolls_back() {
     let (result, rows) = run_then_count(
         WORKER_STACK,
-        trigger_chain(MAX_TRIGGER_DEPTH + 1),
+        trigger_chain(MAX_COMPILED_TRIGGER_DEPTH + 1),
         "INSERT INTO t0 VALUES (1)",
         "SELECT count(*) FROM t0".to_string(),
     );

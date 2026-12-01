@@ -115,11 +115,24 @@ const MAX_CHECK_INTERVAL: u64 = 256;
 
 /// Maximum number of trigger and foreign key action programs that execute one
 /// inside the other, the same as SQLite's `SQLITE_MAX_TRIGGER_DEPTH` (1000).
-/// The compilation and the execution of these programs recurse one time for
-/// each level, so this limit bounds their stack use.
+/// The execution recurses one time for each level, with about 1 KiB of stack.
+/// Only a program that starts itself again, as an `ON DELETE CASCADE` through
+/// a chain of rows of one table does, can get past
+/// [MAX_COMPILED_TRIGGER_DEPTH].
 pub(crate) const MAX_TRIGGER_DEPTH: usize = 1000;
 
-/// The error when a statement goes past [MAX_TRIGGER_DEPTH], the same as in SQLite.
+/// Maximum number of different trigger and foreign key action programs that
+/// the compiler nests one inside the other, for example for a chain of
+/// triggers on different tables. The compilation recurses one time for each
+/// level, with up to about 9.5 KiB of stack on aarch64, so this limit is
+/// lower than [MAX_TRIGGER_DEPTH]. A statement at this limit, with a query at
+/// the nesting limit in its deepest program, compiles in less than 1.7 MiB of
+/// stack in a release build, also on aarch64. Thus it fits in the 2 MiB stack
+/// of a thread that Rust starts.
+pub(crate) const MAX_COMPILED_TRIGGER_DEPTH: usize = 50;
+
+/// The error when a statement goes past [MAX_TRIGGER_DEPTH] or
+/// [MAX_COMPILED_TRIGGER_DEPTH], the same as in SQLite.
 pub(crate) const TRIGGER_DEPTH_ERROR: &str = "too many levels of trigger recursion";
 
 pub(crate) type MvccCommitStateMachine = CommitStateMachine<MvccClock, DynAllocator>;

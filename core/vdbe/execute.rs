@@ -6262,9 +6262,10 @@ pub fn op_program(
     loop {
         match std::mem::take(state.active_op_state.program()) {
             OpProgramState::Start => {
-                // The compiler stops at the same depth. But a foreign key action
-                // that cascades to its own table executes one program for each
-                // level of the cascade, with no compilation.
+                // The compiler stops at MAX_COMPILED_TRIGGER_DEPTH, which is
+                // lower. But a foreign key action that cascades to its own
+                // table executes one program for each level of the cascade,
+                // with no compilation, so only this check bounds that depth.
                 if state.subprogram_depth >= crate::vdbe::MAX_TRIGGER_DEPTH {
                     return Err(
                         LimboError::SqlError(crate::vdbe::TRIGGER_DEPTH_ERROR.to_string()).into(),
