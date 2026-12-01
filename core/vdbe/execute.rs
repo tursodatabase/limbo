@@ -15165,7 +15165,6 @@ pub fn op_sequence_begin_inner_tx(
             db,
             path_kind_reg,
             saved_outer_reg,
-            schema_cookie,
         },
         insn
     );
@@ -15214,7 +15213,7 @@ pub fn op_sequence_begin_inner_tx(
     let inner_schema_cookie = mv_store
         .with_header(|h| h.schema_cookie.get(), Some(&inner_tx_id))
         .expect("inner tx was just begun");
-    if inner_schema_cookie != *schema_cookie {
+    if inner_schema_cookie != conn.with_schema(*db, |schema| schema.schema_version) {
         // `rollback_tx` clears the connection's tx slot for `db`, which
         // still holds the outer tx.
         mv_store.rollback_tx(inner_tx_id, pager.clone(), &conn, *db);
