@@ -3150,18 +3150,24 @@ pub fn translate_drop_type(
         if if_exists {
             return Ok(());
         }
-        bail_parse_error!("no such {kind}: {normalized_name}");
+        return Err(LimboError::UndefinedObject {
+            kind,
+            name: normalized_name,
+        });
     }
 
     let type_def = type_def.unwrap();
 
-    // Validate that DROP TYPE targets a type and DROP DOMAIN targets a domain
-    let target_is_domain = type_def.is_domain;
-    if is_domain_drop && !target_is_domain {
-        bail_parse_error!("{normalized_name} is a type, not a domain. Use DROP TYPE instead");
-    }
-    if !is_domain_drop && target_is_domain {
-        bail_parse_error!("{normalized_name} is a domain, not a type. Use DROP DOMAIN instead");
+    // A domain is a type, so DROP TYPE drops it, as in PostgreSQL. Only
+    // DROP DOMAIN checks the kind of its target.
+    if is_domain_drop && !type_def.is_domain {
+        return Err(LimboError::WrongObjectType(Box::new(
+            crate::error::WrongObjectType {
+                name: normalized_name,
+                kind: "type",
+                expected: "domain",
+            },
+        )));
     }
 
     // Check if built-in type

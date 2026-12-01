@@ -22,6 +22,8 @@ DROP TYPE [IF EXISTS] type-name;
 
 DROP TYPE removes the named custom type from the database. The type must exist unless the `IF EXISTS` clause is specified.
 
+A domain is a type, as in PostgreSQL. Thus DROP TYPE also removes a domain that CREATE DOMAIN made.
+
 ### Clauses
 
 | Clause | Description |
