@@ -169,7 +169,7 @@ fn emit_query_loops<'a>(
         .is_some_and(|gb| !gb.exprs.is_empty());
     let is_ungrouped_aggregation = !plan.aggregates.is_empty() && !has_group_by_exprs;
     if is_ungrouped_aggregation {
-        let columns = columns_read_after_ungrouped_aggregation(plan)?;
+        let columns = columns_read_after_ungrouped_aggregation(plan, &t_ctx.resolver)?;
         if !columns.is_empty() {
             // NULL at the start of each run, so that a run where no row
             // reaches the aggregates does not read an earlier run's values.

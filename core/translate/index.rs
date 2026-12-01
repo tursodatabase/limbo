@@ -1166,7 +1166,7 @@ pub(crate) fn expression_type_ordering(
 }
 
 /// The type of an index expression over `table`'s columns.
-pub(crate) fn expression_type(
+fn expression_type(
     expr: &Expr,
     table: &BTreeTable,
     schema: &Schema,

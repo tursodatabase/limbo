@@ -1560,7 +1560,6 @@ fn mark_distinct_ordered(
         &exprs,
         &plan.table_references,
         resolver,
-        resolver.schema(),
     )?;
     distinctness.set_ordered(ordered);
     Ok(())
@@ -2393,13 +2392,20 @@ fn register_index_expression_usages_for_plan(
     order_by: &[(Box<ast::Expr>, SortOrder, Option<crate::ast::NullsOrder>)],
     group_by: Option<&GroupBy>,
     where_clause: &mut [WhereTerm],
+    available_indexes: &AvailableIndexes,
+    resolver: &Resolver,
 ) -> Result<()> {
     table_references.reset_expression_index_usages();
 
     let mut register = |expr: &ast::Expr, where_term: Option<&WhereTerm>| {
         walk_expr(expr, &mut |part| {
             let whole_term = where_term.filter(|_| std::ptr::eq(part, expr));
-            table_references.register_expression_index_usage(part, whole_term);
+            table_references.register_expression_index_usage(
+                part,
+                whole_term,
+                available_indexes,
+                resolver,
+            );
             Ok(WalkControl::Continue)
         })
     };
@@ -2975,6 +2981,8 @@ fn find_table_access_plan(
             order_by.as_slice(),
             group_by.as_ref(),
             where_clause,
+            available_indexes,
+            resolver,
         )?;
     }
 
@@ -3118,7 +3126,7 @@ fn find_table_access_plan(
             table_references.joined_tables(),
             &constraints_per_table,
             order_target,
-            schema,
+            resolver,
         )
     });
     let subquery_calls = count_subquery_calls_for_plan(

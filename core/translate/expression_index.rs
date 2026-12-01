@@ -1,11 +1,9 @@
 use crate::ast;
 use crate::ast::TableInternalId;
 use crate::translate::emitter::Resolver;
-use crate::translate::expr::{
-    bind_self_reference, walk_expr, walk_expr_mut, SelfReference, WalkControl,
-};
+use crate::translate::expr::{bind_self_reference, walk_expr, SelfReference, WalkControl};
 use crate::translate::plan::{ColumnUsedMask, JoinedTable, TableReferences};
-use crate::translate::planner::ROWID_STRS;
+use crate::util::exprs_are_equivalent;
 use crate::{schema::Index, sync::Arc, Result};
 
 /// Find the selected index key that stores this complete expression.
@@ -14,64 +12,57 @@ use crate::{schema::Index, sync::Arc, Result};
 pub fn selected_expression_index<'a>(
     expr: &ast::Expr,
     table_references: &'a TableReferences,
+    resolver: &Resolver<'_>,
 ) -> Option<(&'a JoinedTable, &'a Arc<Index>, usize)> {
     let (table_id, _) = single_table_column_usage(expr)?;
     let table = table_references.find_joined_table_by_internal_id(table_id)?;
     let index = table.op.index()?;
-    let normalized = normalize_expr_for_index_matching(expr, table, table_references);
-    let expression_position = index.expression_to_index_pos(&normalized)?;
+    let expression_position = index_expression_position(index, expr, table, resolver)?;
     Some((table, index, expression_position))
 }
 
-/// Normalize a query expression so it can be compared with an
-/// expression stored on an index definition.
-///
-/// We need to remove the bindings and turn them back into identifiers so we can say:
-///
-/// - `CREATE INDEX idx ON t(Expr::Id(a) + Expr::Id(b));`
-/// - `SELECT * FROM t WHERE Expr::Column(name: 'a') + Expr::Column(name: 'b') = 10;`
-///
-/// After normalization, both sides look like `Expr::Id('a') + Expr::Id('b')`, allowing an
-/// equality check to spot the match.
-pub fn normalize_expr_for_index_matching(
+/// The position of the key of `index` that stores `expr`, a bound expression
+/// of `table_reference`.
+pub fn index_expression_position(
+    index: &Index,
     expr: &ast::Expr,
     table_reference: &JoinedTable,
-    table_references: &TableReferences,
-) -> ast::Expr {
-    let mut expr = expr.clone();
-    let _table_idx = table_references
-        .joined_tables()
-        .iter()
-        .position(|t| t.internal_id == table_reference.internal_id)
-        .expect("table must exist in table_references");
-    let columns = table_reference.table.columns();
-    let table_id = table_reference.internal_id;
-    // A column of another table (for example of an outer query) stays bound,
-    // so the expression cannot match an expression of this table's index.
-    let mut normalize = |e: &mut ast::Expr| -> Result<WalkControl> {
-        match e {
-            ast::Expr::Column {
-                column,
-                database: _database,
-                table,
-                is_rowid_alias: _is_rowid_alias,
-            } if *table == table_id => {
-                if let Some(name) = columns.get(*column).and_then(|c| c.name.as_ref()) {
-                    *e = ast::Expr::Id(ast::Name::exact(name.clone()));
-                }
-            }
-            ast::Expr::RowId {
-                database: _database,
-                table,
-            } if *table == table_id => {
-                *e = ast::Expr::Id(ast::Name::exact(ROWID_STRS[0].to_string()));
-            }
-            _ => {}
-        }
-        Ok(WalkControl::Continue)
-    };
-    let _ = walk_expr_mut(&mut expr, &mut normalize);
-    expr
+    resolver: &Resolver<'_>,
+) -> Option<usize> {
+    index.columns.iter().position(|column| {
+        column.expr.as_ref().is_some_and(|index_expr| {
+            schema_expr_is(
+                index_expr,
+                SelfReference::IndexExpression,
+                expr,
+                table_reference,
+                resolver,
+            )
+        })
+    })
+}
+
+/// Whether `schema_expr`, an expression of `table_reference`'s schema of the
+/// given `kind`, bound to `table_reference`, is the bound expression `expr`.
+pub fn schema_expr_is(
+    schema_expr: &ast::Expr,
+    kind: SelfReference,
+    expr: &ast::Expr,
+    table_reference: &JoinedTable,
+    resolver: &Resolver<'_>,
+) -> bool {
+    let mut bound = schema_expr.clone();
+    // A bind error means only that `expr` does not match `schema_expr`.
+    bind_self_reference(
+        &mut bound,
+        &table_reference.table,
+        table_reference.internal_id,
+        table_reference.namespace,
+        kind,
+        resolver,
+    )
+    .is_ok()
+        && exprs_are_equivalent(&bound, expr)
 }
 
 /// Determine whether an expression references columns from exactly one table
