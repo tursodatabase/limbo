@@ -215,10 +215,55 @@ impl<F: std::future::Future<Output = turso_sync_engine::Result<()>>> TursoAsyncO
             }
             genawaiter::GeneratorState::Complete(Err(err)) => {
                 tracing::debug!("TursoAsyncOperation::resume: result=Err({err})");
-                let message = format!("sync engine operation failed: {err}");
-                self.result = Some(Err(rsapi::TursoError::Error(message.clone())));
-                Err(rsapi::TursoError::Error(message))
+                let err = sync_error_to_turso(err);
+                self.result = Some(Err(err.clone()));
+                Err(err)
             }
         }
+    }
+}
+
+/// A database error keeps its kind, so that the caller can tell Busy from
+/// other failures without reading the message. The message still says that
+/// a sync operation failed, because `TursoError::from` would give the text a
+/// statement reports.
+fn sync_error_to_turso(err: turso_sync_engine::errors::Error) -> TursoError {
+    let message = format!("sync engine operation failed: {err}");
+    let turso_sync_engine::errors::Error::TursoError(err) = err else {
+        return TursoError::Error(message);
+    };
+    match TursoError::from(err) {
+        TursoError::Busy(_) => TursoError::Busy(message),
+        TursoError::BusySnapshot(_) => TursoError::BusySnapshot(message),
+        TursoError::Interrupt(_) => TursoError::Interrupt(message),
+        TursoError::Error(_) => TursoError::Error(message),
+        TursoError::Misuse(_) => TursoError::Misuse(message),
+        TursoError::Constraint(_) => TursoError::Constraint(message),
+        TursoError::Readonly(_) => TursoError::Readonly(message),
+        TursoError::DatabaseFull(_) => TursoError::DatabaseFull(message),
+        TursoError::NotAdb(_) => TursoError::NotAdb(message),
+        TursoError::Corrupt(_) => TursoError::Corrupt(message),
+        TursoError::Mismatch(_) => TursoError::Mismatch(message),
+        // Carries no message.
+        TursoError::IoError(kind, op) => TursoError::IoError(kind, op),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use turso_core::LimboError;
+    use turso_sdk_kit::rsapi::TursoError;
+
+    use super::TursoDatabaseAsyncOperation;
+
+    #[test]
+    fn busy_database_in_sync_operation_is_reported_as_busy() {
+        let op = TursoDatabaseAsyncOperation::new(Box::new(|_coro| {
+            Box::pin(async { Err(LimboError::Busy.into()) })
+        }));
+        assert!(matches!(
+            op.resume(),
+            Err(TursoError::Busy(message)) if message.starts_with("sync engine operation failed:")
+        ));
     }
 }

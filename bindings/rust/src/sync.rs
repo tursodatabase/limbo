@@ -662,11 +662,7 @@ async fn drive_operation_result(
 }
 
 fn is_sync_busy_error(error: &Error) -> bool {
-    match error {
-        Error::Busy(_) => true,
-        Error::Error(message) => message.contains("Database is busy"),
-        _ => false,
-    }
+    matches!(error, Error::Busy(_))
 }
 
 // Custom Future that integrates with TursoDatabaseAsyncOperation and our IO worker.
