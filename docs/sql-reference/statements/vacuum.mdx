@@ -176,6 +176,7 @@ VACUUM;
 | `hexkey is required when cipher is provided` | The destination URI specifies a cipher without a key. |
 | `cipher is required when hexkey is provided` | The destination URI specifies a key without a cipher. |
 | `encryption is an opt in feature` | The destination URI requests encryption, but encryption was not enabled when opening the source database. |
+| `database is already open without encryption` | The destination URI requests encryption, but the empty destination file is already open in this process as a plaintext database, for example as an attached database. Detach it first, or attach it with the same `cipher` and `hexkey`. |
 | `non-text filename` | The `VACUUM INTO` destination expression did not evaluate to text, for example `NULL`, a number, or a blob. |
 | `no such database: <name>` | `VACUUM <schema> INTO` referenced an unknown schema. |
 

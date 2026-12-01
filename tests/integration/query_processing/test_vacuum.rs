@@ -7536,6 +7536,45 @@ fn test_vacuum_into_encryption_requires_opt_in() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// An empty destination that another connection in this process has open as plaintext cannot
+/// become encrypted. The error names that cause, also when that connection did not opt in to
+/// encryption.
+#[turso_macros::test]
+fn test_vacuum_into_encrypted_destination_open_as_plaintext(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t(x)")?;
+    conn.execute("INSERT INTO t VALUES (1)")?;
+
+    let dir = TempDir::new()?;
+    let dest_path = dir.path().join("open-plaintext.db");
+    let (_plain_io, plain_conn) = Connection::from_uri(
+        dest_path.to_str().unwrap(),
+        DatabaseOpts::new(),
+        Arc::new(SqliteDialect),
+    )?;
+    assert_eq!(std::fs::metadata(&dest_path)?.len(), 0);
+
+    let err = conn
+        .execute(format!(
+            "VACUUM INTO 'file:{}?cipher={VACUUM_ENC_CIPHER}&hexkey={VACUUM_ENC_HEXKEY}'",
+            dest_path.display()
+        ))
+        .expect_err("a database that is open as plaintext cannot become encrypted");
+    assert!(
+        matches!(
+            err,
+            LimboError::InvalidArgument(ref message)
+                if message == "database is already open without encryption"
+        ),
+        "{err}"
+    );
+    assert_eq!(std::fs::metadata(&dest_path)?.len(), 0);
+    drop(plain_conn);
+    Ok(())
+}
+
 /// VACUUM INTO with cipher+hexkey produces an encrypted destination: the rows
 /// can be read back with the matching key, and the on-disk bytes do not contain
 /// the plaintext sentinel string.

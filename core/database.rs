@@ -1306,6 +1306,15 @@ impl Database {
                             .to_string(),
                     ));
                 }
+                // The caller's opt-in was checked before the registry lookup. A plaintext
+                // database refuses every key, so name that cause before the opt-in of the
+                // open database.
+                let current = self.pager_state.encryption_cipher();
+                if current == CipherMode::None {
+                    return Err(LimboError::InvalidArgument(
+                        "database is already open without encryption".into(),
+                    ));
+                }
                 if !self.opts.enable_encryption {
                     return Err(LimboError::InvalidArgument(
                         "encryption is an opt in feature".to_string(),
@@ -1313,12 +1322,6 @@ impl Database {
                 }
                 let cipher = CipherMode::try_from(options.cipher.as_str())?;
                 let key = EncryptionKey::from_hex_string(&options.hexkey)?;
-                let current = self.pager_state.encryption_cipher();
-                if current == CipherMode::None {
-                    return Err(LimboError::InvalidArgument(
-                        "database is already open without encryption".into(),
-                    ));
-                }
                 if current != cipher {
                     return Err(LimboError::InvalidArgument(
                         "encryption cipher does not match the database".into(),
