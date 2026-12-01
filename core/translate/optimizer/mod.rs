@@ -810,15 +810,22 @@ fn transform_match_to_fts_match(
 
     let mut match_without_fts = false;
     for term in where_clause.iter_mut() {
-        let _ = walk_expr_mut(&mut term.expr, &mut |e: &mut Expr| -> Result<WalkControl> {
+        walk_expr_mut(&mut term.expr, &mut |e: &mut Expr| -> Result<WalkControl> {
             match e {
                 Expr::Like {
                     lhs,
                     not,
                     op: LikeOperator::Match,
                     rhs,
-                    escape: _escape,
+                    escape,
                 } => {
+                    // fts_match() has no ESCAPE argument. SQLite also rejects MATCH with ESCAPE.
+                    if escape.is_some() {
+                        return Err(LimboError::ParseError(
+                            "wrong number of arguments to function MATCH()".to_string(),
+                        ));
+                    }
+
                     // Check if the specific table referenced by this MATCH has an FTS index
                     let has_fts = get_table_id_from_expr(lhs).is_some_and(table_has_fts_index);
 
@@ -858,7 +865,7 @@ fn transform_match_to_fts_match(
                 }
                 _ => Ok(WalkControl::Continue),
             }
-        });
+        })?;
     }
 
     if match_without_fts {
