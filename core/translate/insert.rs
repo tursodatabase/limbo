@@ -3473,12 +3473,9 @@ fn emit_preflight_constraint_checks(
             && position.or(constraints.upsert_catch_all_position).is_none();
         // REPLACE constraints must sort after all non-REPLACE ones
         // (schema.rs:add_index, IPK deferral and UPSERT targets sorting first ensure this).
-        // The rowid check of an UPSERT statement is not deferred, as in SQLite.
-        let is_upsert_rowid_check = matches!(constraint, ResolvedUpsertTarget::PrimaryKey)
-            && !preflight.upsert_actions.is_empty();
         if on_replace {
-            seen_replace |= !is_upsert_rowid_check;
-        } else if !is_upsert_rowid_check {
+            seen_replace = true;
+        } else {
             turso_assert!(
                 !seen_replace,
                 "non-REPLACE constraint after REPLACE constraint — sort order invariant violated"
@@ -4199,27 +4196,6 @@ fn build_constraints_to_check(
         (None, None) => std::cmp::Ordering::Equal,
     });
 
-    // Defer INTEGER PRIMARY KEY REPLACE to run after all other constraint checks.
-    // When IPK has REPLACE and other
-    // constraints exist with potentially different modes, the IPK check
-    // runs last to avoid premature row deletion before FAIL/IGNORE fires.
-    // With UPSERT clauses SQLite does not defer it (`upsertIpkDelay` in
-    // `sqlite3GenerateConstraintChecks`): the rowid is checked right after the
-    // UPSERT target indexes, before the other indexes.
-    let defer_ipk_replace_after_other_checks = !has_statement_conflict
-        && rowid_alias_conflict_clause == Some(ResolveType::Replace)
-        && constraints_to_check.len() > 1
-        && upsert_actions.is_empty();
-    if defer_ipk_replace_after_other_checks {
-        if let Some(pos) = constraints_to_check
-            .iter()
-            .position(|(c, _)| matches!(c, ResolvedUpsertTarget::PrimaryKey))
-        {
-            let pk = constraints_to_check.remove(pos);
-            constraints_to_check.push(pk);
-        }
-    }
-
     let upsert_catch_all_position =
         if let Some((ResolvedUpsertTarget::CatchAll, ..)) = upsert_actions.last() {
             Some(upsert_actions.len() - 1)
@@ -4227,11 +4203,30 @@ fn build_constraints_to_check(
             None
         };
 
+    // Defer INTEGER PRIMARY KEY REPLACE to run after all other constraint checks.
+    // When IPK has REPLACE and other
+    // constraints exist with potentially different modes, the IPK check
+    // runs last to avoid premature row deletion before FAIL/IGNORE fires.
+    // An UPSERT clause that handles rowid conflicts replaces the REPLACE, so
+    // the rowid check then keeps its place, as in SQLite's
+    // `sqlite3GenerateConstraintChecks` (`ipkTop`).
+    let defer_ipk_replace_after_other_checks = !has_statement_conflict
+        && rowid_alias_conflict_clause == Some(ResolveType::Replace)
+        && constraints_to_check.len() > 1;
+    if defer_ipk_replace_after_other_checks {
+        if let Some(pos) = constraints_to_check.iter().position(|(c, position)| {
+            matches!(c, ResolvedUpsertTarget::PrimaryKey)
+                && position.or(upsert_catch_all_position).is_none()
+        }) {
+            let pk = constraints_to_check.remove(pos);
+            constraints_to_check.push(pk);
+        }
+    }
+
     // Post-condition: when no statement-level override exists, all REPLACE
     // constraints (by DDL mode) that no UPSERT clause handles must form a
-    // contiguous suffix, except the rowid check of an UPSERT statement (see
-    // above). When a statement override exists, all constraints get the same
-    // effective mode, so the DDL ordering is irrelevant.
+    // contiguous suffix. When a statement override exists, all constraints get
+    // the same effective mode, so the DDL ordering is irrelevant.
     turso_debug_assert!(
         has_statement_conflict || {
             let mut saw_replace = false;
@@ -4240,9 +4235,6 @@ fn build_constraints_to_check(
                     return !saw_replace;
                 }
                 let mode = match c {
-                    ResolvedUpsertTarget::PrimaryKey if !upsert_actions.is_empty() => {
-                        return true;
-                    }
                     ResolvedUpsertTarget::PrimaryKey => {
                         rowid_alias_conflict_clause.unwrap_or(ResolveType::Abort)
                     }
