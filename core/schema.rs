@@ -2192,10 +2192,9 @@ impl Schema {
         let vtab = crate::vtab::VirtualTable::wrap_internal_table(table)?;
         let name = vtab.name.clone();
         let lookup_name = normalize_ident(&name);
-        objects.tables.insert(
-            lookup_name,
-            Arc::new(Table::Virtual(Arc::new((*vtab).clone()))),
-        );
+        objects
+            .tables
+            .insert(lookup_name, Arc::new(Table::Virtual(vtab)));
         Ok(name)
     }
 
