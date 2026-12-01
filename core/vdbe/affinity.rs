@@ -2,7 +2,7 @@ use crate::ast::{Expr, Literal};
 use either::Either;
 
 use crate::{
-    numeric::{format_float, DoubleDouble, Numeric},
+    numeric::{format_float, significand_exponent_to_f64, Numeric},
     types::AsValueRef,
     Value, ValueRef,
 };
@@ -599,50 +599,9 @@ fn create_result_from_significand(
         return (parse_result, ParsedNumber::Integer(signed_val));
     }
 
-    // Convert to float using Dekker double-double arithmetic for precision
-    // This matches SQLite's sqlite3AtoF implementation
-    let mut result = DoubleDouble::from(significand);
-
-    let mut exp = exponent;
-    match exp.cmp(&0) {
-        std::cmp::Ordering::Greater => {
-            while exp >= 100 {
-                result *= DoubleDouble::E100;
-                exp -= 100;
-            }
-            while exp >= 10 {
-                result *= DoubleDouble::E10;
-                exp -= 10;
-            }
-            while exp >= 1 {
-                result *= DoubleDouble::E1;
-                exp -= 1;
-            }
-        }
-        std::cmp::Ordering::Less => {
-            while exp <= -100 {
-                result *= DoubleDouble::NEG_E100;
-                exp += 100;
-            }
-            while exp <= -10 {
-                result *= DoubleDouble::NEG_E10;
-                exp += 10;
-            }
-            while exp <= -1 {
-                result *= DoubleDouble::NEG_E1;
-                exp += 1;
-            }
-        }
-        std::cmp::Ordering::Equal => {}
-    }
-
-    let mut final_result: f64 = result.into();
-    if final_result.is_nan() {
-        final_result = f64::INFINITY;
-    }
-    if sign < 0 {
-        final_result = -final_result;
-    }
+    // CAST uses the same conversion, so a text converts to the same REAL by
+    // affinity as by CAST, as in SQLite where both call sqlite3AtoF.
+    let final_result = significand_exponent_to_f64(significand, exponent, sign < 0);
 
     (parse_result, ParsedNumber::Float(final_result))
 }
