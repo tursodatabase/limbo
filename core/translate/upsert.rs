@@ -637,13 +637,11 @@ pub fn emit_upsert(
     // collation. Comparisons in the WHERE/SET expressions must still apply
     // them (`int_col < '2'` compares numerically, a NOCASE column compares
     // case-insensitively), so record both per register for the conflicting
-    // row image and its rowid. A decoded copy compares by the kind of value
-    // DECODE gives, not by how it is stored. An `excluded.x` reference has
-    // neither affinity nor collation: SQLite resolves it to a TK_REGISTER
-    // expression (resolve.c), which has none. The insertion registers are
-    // not recorded here, and the decoded copies of them made for STRICT
-    // tables record only the column's type. Cleared wholesale at the end of
-    // the enclosing INSERT translation.
+    // row image and its rowid. The excluded (insertion) registers are
+    // already recorded by the enclosing INSERT translation, except for the
+    // decoded copies made for STRICT custom-type tables. A decoded copy
+    // compares by the kind of value DECODE gives, not by how it is stored.
+    // Cleared wholesale at the end of the enclosing INSERT translation.
     let is_strict = table.btree().is_some_and(|bt| bt.is_strict);
     for (idx, col) in table.columns().iter().enumerate() {
         if col.is_rowid_alias() {
@@ -651,15 +649,14 @@ pub fn emit_upsert(
             // the image register for the alias column is never referenced.
             continue;
         }
-        if let Some(decoded_start) = excluded_decoded_start {
-            let excluded_reg = layout.to_register(decoded_start, idx);
-            resolver.register_columns.insert(
-                excluded_reg,
-                RegisterColumn::upsert_excluded_column(col, is_strict, resolver.schema()),
-            );
-        }
         let decoded_column =
             RegisterColumn::decoded_table_column(col, is_strict, resolver.schema());
+        if let Some(decoded_start) = excluded_decoded_start {
+            let excluded_reg = layout.to_register(decoded_start, idx);
+            resolver
+                .register_columns
+                .insert(excluded_reg, decoded_column.clone());
+        }
         let current_column = match decoded_current_start {
             Some(_) => decoded_column,
             None => RegisterColumn::table_column(col, is_strict, resolver.schema()),
@@ -1862,7 +1859,7 @@ fn emit_do_update_subqueries<'a>(
         identifier: "excluded".to_string(),
         has_alias: true,
         internal_id: program.table_reference_counter.next(),
-        table: upsert_excluded_table(&target.table),
+        table: target.table.clone(),
         namespace: target.namespace,
         join_info: None,
         col_used_mask: ColumnUsedMask::default(),
@@ -1945,22 +1942,6 @@ fn emit_do_update_subqueries<'a>(
         restore_returning_row_image_in_cache(resolver, cache_state);
     }
     result
-}
-
-/// The table that `excluded` names in a subquery of DO UPDATE: the target
-/// table with columns that have neither affinity nor collation. SQLite reads
-/// `excluded.x` from a register (a TK_REGISTER expression, resolve.c), and a
-/// register has neither.
-fn upsert_excluded_table(target: &Table) -> Table {
-    let Table::BTree(btree) = target else {
-        unreachable!("an upsert target is a B-tree table");
-    };
-    let mut excluded = (**btree).clone();
-    for column in excluded.columns_mut().iter_mut() {
-        column.clear_comparison_affinity();
-        column.clear_comparison_collation();
-    }
-    Table::BTree(Arc::new(excluded))
 }
 
 /// The resolve type a constraint Halt in the DO UPDATE arm carries. SQLite

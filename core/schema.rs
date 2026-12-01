@@ -8472,10 +8472,6 @@ pub struct Column {
     /// comparisons use. `affinity()` is that of the stored form. None for a
     /// column without a custom type or array type, which compares by `affinity()`.
     value_affinity: Option<Affinity>,
-    /// Whether comparisons take no collation from the column, not even BINARY,
-    /// so that the other operand's collation applies. True only for the
-    /// columns of `excluded` in an upsert, which SQLite reads from registers.
-    compares_without_collation: bool,
     explicit_notnull: bool,
     /// ON CONFLICT clause for NOT NULL constraint on this column.
     pub notnull_conflict_clause: Option<ResolveType>,
@@ -8632,7 +8628,6 @@ impl Column {
             collation: col,
             type_ordering: None,
             value_affinity: None,
-            compares_without_collation: false,
             explicit_notnull: coldef.flags.contains(ColDefFlags::ExplicitNotNull),
             notnull_conflict_clause: coldef.notnull_conflict_clause,
         }
@@ -8991,12 +8986,6 @@ impl Column {
             None => self.affinity(),
         }
     }
-    /// Make comparisons with the column's values apply no affinity, as for
-    /// `excluded.x` in an upsert, which SQLite reads from a register.
-    #[inline]
-    pub fn clear_comparison_affinity(&mut self) {
-        self.value_affinity = Some(Affinity::None);
-    }
     /// Set the key order of a derived table's column, which takes it from the
     /// type of the expression the column comes from.
     #[inline]
@@ -9010,17 +8999,6 @@ impl Column {
     #[inline]
     pub fn set_collation(&mut self, c: Option<TextCollation>) {
         self.collation = c;
-    }
-    /// Make comparisons with the column's values take no collation from it,
-    /// as for `excluded.x` in an upsert, which SQLite reads from a register.
-    #[inline]
-    pub fn clear_comparison_collation(&mut self) {
-        self.collation = None;
-        self.compares_without_collation = true;
-    }
-    #[inline]
-    pub fn compares_without_collation(&self) -> bool {
-        self.compares_without_collation
     }
     #[inline]
     pub fn primary_key(&self) -> bool {
