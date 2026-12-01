@@ -334,31 +334,18 @@ impl SqlGenerator for SqlGenBackend {
 
     fn generate(&mut self, schema: &sql_gen::Schema) -> Result<GeneratedStatement> {
         let mut policy = self.policy.clone();
-        if !schema.triggers.is_empty() || schema_has_a_shadowed_table_name(schema) {
-            // SQLite re-resolves every stored index and trigger during a table
-            // rename, column rename, or column drop, and rejects the ALTER if
-            // one no longer resolves. Two situations hit this:
-            //   - Turso bug: Turso does not check the triggers during these
-            //     ALTER actions, so it accepts an ALTER that SQLite rejects
-            //     when some trigger no longer resolves:
-            //       CREATE TABLE t(a, b);
-            //       CREATE TRIGGER tr AFTER DELETE ON t WHEN b BEGIN SELECT 1; END;
-            //       CREATE TABLE u(x);
-            //       ALTER TABLE u RENAME COLUMN x TO y;
-            //     SQLite 3.50.4 and 3.54.1 reject the ALTER with "error in
-            //     trigger tr: no such column: b"; Turso accepts it. The
-            //     generator can write such a trigger (a bare column in WHEN,
-            //     or a body that uses a table dropped later), so no ALTER
-            //     action of this kind is generated while any trigger exists.
-            //   - SQLite bug, in 3.50.4 and still in 3.54.1: a TEMP table
-            //     shadows a permanent table of the same name, and SQLite
-            //     re-resolves an index on the permanent table against the temp
-            //     table, which lacks the column. After `CREATE TABLE t(x, y);
-            //     CREATE INDEX i ON t(y); CREATE TEMP TABLE t(z)`, SQLite
-            //     rejects `ALTER TABLE main.t RENAME COLUMN x TO w` with
-            //     "error in index i: no such column: y"; Turso accepts it.
-            // Do not generate these ALTER actions in either case. Separate
-            // tests still cover them with schemas that are known to be valid.
+        if schema_has_a_shadowed_table_name(schema) {
+            // SQLite bug, in 3.50.4 and still in 3.54.1: SQLite re-resolves
+            // every stored index during a table rename, column rename, or
+            // column drop, and rejects the ALTER if one no longer resolves. A
+            // TEMP table shadows a permanent table of the same name, and
+            // SQLite re-resolves an index on the permanent table against the
+            // temp table, which lacks the column. After `CREATE TABLE t(x, y);
+            // CREATE INDEX i ON t(y); CREATE TEMP TABLE t(z)`, SQLite rejects
+            // `ALTER TABLE main.t RENAME COLUMN x TO w` with "error in index
+            // i: no such column: y"; Turso accepts it. Do not generate these
+            // ALTER actions while a table name is shadowed. Separate tests
+            // still cover them with schemas that are known to be valid.
             disable_alter_actions_that_revalidate_schema(&mut policy);
         }
         let generator: SqlGen<Full> = SqlGen::new(schema.clone(), policy);
@@ -468,7 +455,7 @@ impl SqlGenerator for PropTestBackend {
         } else {
             self.profile.clone()
         };
-        if !schema.triggers.is_empty() || schema_has_a_shadowed_table_name(schema) {
+        if schema_has_a_shadowed_table_name(schema) {
             disable_prop_alter_actions_that_revalidate_schema(&mut profile);
         }
         let strategy = sql_gen_prop::strategies::statement_for_schema(&prop_schema, &profile);
