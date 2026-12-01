@@ -263,17 +263,34 @@ impl SqlGenBackend {
         if window_function_probability > 0.0 {
             policy.select_config.window_frame_policy = WindowFramePolicy::Exclude;
         }
-        // Disable expression values for inserts, enable conflict clauses for updates
         policy.insert_config.expression_value_probability = 0.0;
-        policy.insert_config.or_replace_probability = 0.0;
-        policy.insert_config.or_ignore_probability = 0.0;
         policy.update_config.expression_value_probability = 0.0;
+        // Conflict resolution: OR clauses, upserts, and ON CONFLICT on the
+        // PRIMARY KEY, NOT NULL and UNIQUE constraints of new tables. Written
+        // values often repeat earlier ones, so that the constraints conflict.
+        // When the rows that a statement keeps depend on the order in which it
+        // visits them, the generator fixes that order (INSERT ... SELECT gets
+        // ORDER BY rowid; UPDATE gets INDEXED BY or NOT INDEXED), so both
+        // engines must agree.
+        policy.insert_config.or_replace_probability = 0.1;
+        policy.insert_config.or_ignore_probability = 0.1;
+        policy.insert_config.reuse_stored_value_probability = 0.3;
+        policy.insert_config.insert_select_probability = 0.1;
+        policy.insert_config.upsert_probability = 0.15;
         policy.update_config.or_replace_probability = 0.1;
-        // If several rows try to set the same UNIQUE value, OR IGNORE keeps
-        // whichever row is visited first. SQLite and Turso may visit the rows
-        // in a different order. Both results are allowed, but the final tables
-        // do not match.
-        policy.update_config.or_ignore_probability = 0.0;
+        policy.update_config.or_ignore_probability = 0.1;
+        policy.update_config.reuse_stored_value_probability = 0.6;
+        policy.update_config.indexed_by_probability = 0.85;
+        policy.update_config.unique_column_probability = 0.7;
+        policy.create_index_config.non_key_first_column_probability = 0.7;
+        policy.create_index_config.conflict_table_probability = 0.6;
+        policy.create_table_config.unique_probability = 0.35;
+        policy.create_table_config.constraint_conflict_probability = 0.5;
+        policy
+            .create_table_config
+            .constraint_conflict_weights
+            .replace = 50;
+        policy.create_table_config.table_unique_probability = 0.3;
         // Boost UPDATE FROM coverage
         policy.update_config.from_probability = 0.4;
         policy.update_config.returning_probability = 0.2;
@@ -668,8 +685,55 @@ mod tests {
     #[test]
     fn updates_that_can_choose_different_rows_are_disabled() {
         let sql_gen = SqlGenBackend::new(1);
-        assert_eq!(sql_gen.policy.update_config.or_ignore_probability, 0.0);
         assert_eq!(sql_gen.policy.update_config.self_join_probability, 0.0);
+    }
+
+    /// An UPDATE whose kept rows depend on the order in which it visits them
+    /// names the index that it scans, or scans the table.
+    #[test]
+    fn updates_that_depend_on_row_order_fix_the_order() {
+        use sql_gen::{ColumnDef, DataType, Index, Schema, Table};
+
+        let schema = Schema {
+            tables: vec![
+                Table::new(
+                    "t",
+                    vec![
+                        ColumnDef::new("id", DataType::Integer).primary_key(),
+                        ColumnDef::new("u", DataType::Integer).unique(),
+                        ColumnDef::new("v", DataType::Real),
+                    ],
+                )
+                .with_unique_constraint(vec!["id".to_string()])
+                .with_unique_constraint(vec!["u".to_string()])
+                .with_order_dependent_conflict(),
+            ],
+            indexes: vec![Index::new("i", "t", vec!["v".to_string()])],
+            ..Default::default()
+        };
+        let mut updates = 0;
+        for seed in 0..200 {
+            let mut generator = SqlGenBackend::new(seed);
+            generator.policy.stmt_weights = sql_gen::StmtWeights::select_only();
+            generator.policy.stmt_weights.select = 0;
+            generator.policy.stmt_weights.update = 100;
+            let statement = generator.generate(&schema).unwrap();
+            if !statement.sql.starts_with("UPDATE") {
+                continue;
+            }
+            updates += 1;
+            assert!(
+                statement.sql.contains(" INDEXED BY i ") || statement.sql.contains(" NOT INDEXED "),
+                "seed {seed}: {}",
+                statement.sql
+            );
+            assert!(
+                !(statement.sql.contains(" INDEXED BY ") && statement.sql.contains(" RETURNING ")),
+                "seed {seed}: {}",
+                statement.sql
+            );
+        }
+        assert!(updates > 100, "only {updates} updates");
     }
 
     #[test]
