@@ -55,166 +55,13 @@ enum Commands {
     },
 }
 
-/// Check if two f64 values are "close enough" to account for different
-/// float-to-decimal algorithms (Rust vs SQLite's sqlite3FpDecode) producing
-/// different rounding at the last displayed digit.
-fn floats_close(a: f64, b: f64) -> bool {
-    if a == b {
-        return true;
-    }
-    if a.is_nan() && b.is_nan() {
-        return true;
-    }
-    if a.is_nan() || b.is_nan() || a.is_infinite() || b.is_infinite() {
-        return false;
-    }
-    let magnitude = a.abs().max(b.abs());
-    if magnitude == 0.0 {
-        return true;
-    }
-    let rel_diff = (a - b).abs() / magnitude;
-    // Tolerance: last-digit rounding in a 6+ significant digit display
-    // can differ by ~1e-6 relative. Use 1e-5 for safety margin.
-    rel_diff < 1e-5
-}
-
-/// Compare two text strings with tolerance for float rendering differences.
-///
-/// Different float-to-decimal algorithms (Rust vs SQLite's sqlite3FpDecode)
-/// can produce different decimal representations of the same f64 value.
-/// For example, 1e308 may render as "1.00000000000000000e+308" or
-/// "9.99999999999999900e+307" — both are correct.
-///
-/// When strings diverge inside a numeric literal, this function extracts the
-/// full numeric span from both, parses them as f64, and checks equality.
-///
-/// The tolerance exists because Turso formats floats with a different
-/// algorithm than SQLite. It is not an SQL rule: SQLite defines the digits
-/// printf writes. A spot check of %e, %f, %g and %.17e on edge values found no
-/// difference between the engines, so the tolerance may hide a Turso
-/// difference that an exact comparison would report.
-fn fuzzy_text_eq(a: &str, b: &str) -> bool {
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
-    let mut ai = 0;
-    let mut bi = 0;
-
-    while ai < a.len() && bi < b.len() {
-        if a[ai] == b[bi] {
-            ai += 1;
-            bi += 1;
-            continue;
-        }
-
-        // Characters diverge. Try to extract numeric spans and compare as floats.
-        // One string may have more digits than the other (different sig digit counts),
-        // so a number can end right at the divergence in one string while continuing
-        // in the other. We detect numbers by checking start < end around the
-        // divergence, and guarantee progress by advancing at least 1 position.
-        let (a_num_start, a_has_dot) = find_number_start(&a, ai);
-        let (b_num_start, b_has_dot) = find_number_start(&b, bi);
-        let a_num_end = find_number_end(&a, ai, a_has_dot);
-        let b_num_end = find_number_end(&b, bi, b_has_dot);
-
-        if a_num_end > a_num_start && b_num_end > b_num_start {
-            let a_str: String = a[a_num_start..a_num_end].iter().collect();
-            let b_str: String = b[b_num_start..b_num_end].iter().collect();
-            if let (Ok(af), Ok(bf)) = (a_str.parse::<f64>(), b_str.parse::<f64>()) {
-                if floats_close(af, bf) {
-                    // Advance past the number, guaranteeing at least 1 step of progress
-                    ai = a_num_end.max(ai + 1);
-                    bi = b_num_end.max(bi + 1);
-                    continue;
-                }
-            }
-        }
-
-        return false;
-    }
-
-    // Both must be fully consumed
-    ai == a.len() && bi == b.len()
-}
-
-/// Walk backwards from `pos` to find the start of a numeric literal.
-/// Returns (start_position, whether_a_dot_was_found).
-fn find_number_start(chars: &[char], pos: usize) -> (usize, bool) {
-    let mut start = pos;
-    let mut has_dot = false;
-    while start > 0 {
-        let c = chars[start - 1];
-        if c.is_ascii_digit() {
-            start -= 1;
-        } else if c == '.' && !has_dot {
-            has_dot = true;
-            start -= 1;
-        } else if c == '+' || c == '-' || c == 'e' || c == 'E' {
-            start -= 1;
-        } else {
-            break;
-        }
-    }
-    (start, has_dot)
-}
-
-/// Walk forward from `pos` to find the end of a numeric literal.
-/// `already_has_dot`: whether the backward walk already found a decimal point.
-fn find_number_end(chars: &[char], pos: usize, already_has_dot: bool) -> usize {
-    let mut end = pos;
-    let mut has_dot = already_has_dot;
-    while end < chars.len() {
-        let c = chars[end];
-        if c.is_ascii_digit() {
-            end += 1;
-        } else if c == '.' && !has_dot {
-            has_dot = true;
-            end += 1;
-        } else if (c == 'e' || c == 'E') && end + 1 < chars.len() {
-            end += 1;
-            // Skip optional sign after exponent
-            if end < chars.len() && (chars[end] == '+' || chars[end] == '-') {
-                end += 1;
-            }
-        } else {
-            break;
-        }
-    }
-    end
-}
-
-/// Compare rows with fuzzy text comparison for float tolerance.
-fn rows_fuzzy_eq(a: &[Row], b: &[Row]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    for (ra, rb) in a.iter().zip(b.iter()) {
-        if ra.0.len() != rb.0.len() {
-            return false;
-        }
-        for (va, vb) in ra.0.iter().zip(rb.0.iter()) {
-            match (va, vb) {
-                (QueryValue::Text(ta), QueryValue::Text(tb)) => {
-                    if !fuzzy_text_eq(ta, tb) {
-                        // Different float-to-decimal algorithms can produce
-                        // representations of different length (e.g. "1E+308" vs
-                        // "9.999999999999999E+307"), which causes width padding
-                        // to differ. Retry with spaces stripped to catch this.
-                        let a_stripped: String = ta.chars().filter(|c| *c != ' ').collect();
-                        let b_stripped: String = tb.chars().filter(|c| *c != ' ').collect();
-                        if !fuzzy_text_eq(&a_stripped, &b_stripped) {
-                            return false;
-                        }
-                    }
-                }
-                _ => {
-                    if va != vb {
-                        return false;
-                    }
-                }
-            }
-        }
-    }
-    true
+/// Compare rows value by value. Text compares exactly: Turso and SQLite write
+/// the same digits for every printf format.
+fn rows_eq(a: &[Row], b: &[Row]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(ra, rb)| {
+            ra.0.len() == rb.0.len() && ra.0.iter().zip(rb.0.iter()).all(|(va, vb)| va == vb)
+        })
 }
 
 /// Format two text values showing the divergence point with context.
@@ -325,7 +172,7 @@ impl FuzzerState {
                     let _ = (t_rows, s_rows);
                     None
                 } else if t_rows.column_count() != s_rows.column_count()
-                    || !rows_fuzzy_eq(t_rows.rows(), s_rows.rows())
+                    || !rows_eq(t_rows.rows(), s_rows.rows())
                 {
                     Some(format!(
                         "Result mismatch:\n  {}",
