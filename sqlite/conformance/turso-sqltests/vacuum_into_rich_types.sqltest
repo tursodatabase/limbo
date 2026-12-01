@@ -1,0 +1,32 @@
+# VACUUM INTO preserves custom types and vector blobs.
+
+statement ok
+CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+
+statement ok
+CREATE TABLE t(id integer primary key, m mood);
+
+statement ok
+INSERT INTO t VALUES(1, 'happy');
+
+statement ok
+CREATE TABLE v(id integer primary key, vec blob);
+
+statement ok
+INSERT INTO v VALUES(1, vector32('[1,2,3]'));
+
+statement ok
+VACUUM INTO 'vacuum_into_rich_types.db';
+
+statement ok
+ATTACH 'vacuum_into_rich_types.db' AS aux;
+
+query I T
+SELECT id, m FROM aux.t;
+----
+1 happy
+
+query I T
+SELECT id, vector_extract(vec) FROM aux.v;
+----
+1 [1,2,3]
