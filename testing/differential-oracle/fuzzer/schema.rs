@@ -18,6 +18,9 @@ struct TableInfo {
     strict: bool,
     has_order_dependent_conflict: bool,
     rowid_conflict_replace: bool,
+    /// The columns of the table-level `UNIQUE (column) ON CONFLICT REPLACE`
+    /// constraints over a single column, in upper case.
+    unique_replace_columns: Vec<String>,
 }
 
 impl TableInfo {
@@ -29,6 +32,9 @@ impl TableInfo {
                 .is_some_and(SchemaIntrospector::sql_has_order_dependent_conflict),
             rowid_conflict_replace: sql
                 .is_some_and(SchemaIntrospector::sql_has_rowid_conflict_replace),
+            unique_replace_columns: sql
+                .map(SchemaIntrospector::sql_unique_replace_columns)
+                .unwrap_or_default(),
         }
     }
 
@@ -41,7 +47,14 @@ impl TableInfo {
         if self.has_order_dependent_conflict {
             table = table.with_order_dependent_conflict();
         }
-        if self.rowid_conflict_replace {
+        // A UNIQUE constraint over only the INTEGER PRIMARY KEY merges into
+        // the PRIMARY KEY, and the PRIMARY KEY takes its ON CONFLICT clause.
+        let unique_replaces_rowid = table.columns.iter().any(|c| {
+            c.primary_key
+                && c.data_type == DataType::Integer
+                && self.unique_replace_columns.contains(&c.name.to_uppercase())
+        });
+        if self.rowid_conflict_replace || unique_replaces_rowid {
             table = table.with_rowid_conflict_replace();
         }
         match db_name {
@@ -217,6 +230,21 @@ impl SchemaIntrospector {
     fn sql_has_rowid_conflict_replace(sql: &str) -> bool {
         sql.to_uppercase()
             .contains("INTEGER PRIMARY KEY ON CONFLICT REPLACE")
+    }
+
+    /// The columns of the table-level `UNIQUE (column) ON CONFLICT REPLACE`
+    /// constraints over a single column, in upper case. The generator writes
+    /// such a constraint with single spaces.
+    fn sql_unique_replace_columns(sql: &str) -> Vec<String> {
+        let sql = sql.to_uppercase();
+        sql.match_indices("UNIQUE (")
+            .filter_map(|(start, prefix)| {
+                let rest = &sql[start + prefix.len()..];
+                let (column, after) = rest.split_once(')')?;
+                (!column.contains(',') && after.starts_with(" ON CONFLICT REPLACE"))
+                    .then(|| column.trim().to_string())
+            })
+            .collect()
     }
 
     /// Introspect schema from a Turso connection, including attached databases.
@@ -728,6 +756,35 @@ mod tests {
             SchemaIntrospector::parse_type("BOOLEAN"),
             DataType::Numeric
         ));
+    }
+
+    /// SQLite merges a UNIQUE constraint over only the INTEGER PRIMARY KEY
+    /// into the PRIMARY KEY, which then takes its ON CONFLICT REPLACE.
+    #[test]
+    fn test_unique_replace_over_the_rowid_column_marks_rowid_conflict_replace() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE merged(a INTEGER PRIMARY KEY, b, UNIQUE (a) ON CONFLICT REPLACE);
+            CREATE TABLE other(a INTEGER PRIMARY KEY, b, UNIQUE (b) ON CONFLICT REPLACE);
+            CREATE TABLE pair(a INTEGER PRIMARY KEY, b, UNIQUE (a, b) ON CONFLICT REPLACE);
+            ",
+        )
+        .unwrap();
+
+        let schema = SchemaIntrospector::from_sqlite_with_attached(&conn).unwrap();
+        let rowid_replace = |name: &str| {
+            schema
+                .tables
+                .iter()
+                .find(|t| t.name == name)
+                .unwrap()
+                .rowid_conflict_replace
+        };
+
+        assert!(rowid_replace("merged"));
+        assert!(!rowid_replace("other"));
+        assert!(!rowid_replace("pair"));
     }
 
     #[test]

@@ -1181,29 +1181,6 @@ pub fn generate_create_table<C: Capabilities>(
         for _ in 0..count {
             unique_columns.push(pool.swap_remove(ctx.gen_range(pool.len())));
         }
-        // Turso bug: SQLite merges a UNIQUE constraint over the same columns
-        // as an earlier PRIMARY KEY or UNIQUE constraint into the earlier one,
-        // and the earlier one takes the ON CONFLICT clause of the later one.
-        // Turso keeps the earlier clause: with `CREATE TABLE t(a INTEGER
-        // PRIMARY KEY, b UNIQUE, UNIQUE (b) ON CONFLICT IGNORE)`, `INSERT INTO
-        // t VALUES (1, 7), (2, 7)` inserts one row in SQLite and fails in
-        // Turso. Leave out such a constraint.
-        let same_columns = |names: &[String]| {
-            let mut a = names.to_vec();
-            let mut b = unique_columns.clone();
-            a.sort();
-            b.sort();
-            a == b
-        };
-        let duplicates_earlier = columns
-            .iter()
-            .any(|c| (c.unique || c.primary_key) && same_columns(std::slice::from_ref(&c.name)))
-            || unique_constraints
-                .iter()
-                .any(|u: &UniqueConstraint| same_columns(&u.columns));
-        if duplicates_earlier {
-            continue;
-        }
         unique_constraints.push(UniqueConstraint {
             columns: unique_columns,
             conflict: generate_constraint_conflict(ctx, conflict_prob, conflict_weights),
