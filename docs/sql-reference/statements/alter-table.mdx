@@ -49,6 +49,10 @@ Renaming a table updates all references to the table in:
 The new table name must not collide with an existing table, view, or index name in the same database.
 </Info>
 
+### Restrictions
+
+A table rename fails if any trigger in the database refers to a table or column that does not exist, even if the trigger does not use the renamed table. The error names the trigger, for example `error in trigger tr: no such column: b`. A bare column name in a trigger does not refer to the trigger's own table: write `NEW.b` or `OLD.b`.
+
 ### Example
 
 ```sql
@@ -87,6 +91,7 @@ A column rename fails if:
 - The new column name conflicts with an existing column in the same table.
 - A trigger on the table uses a qualified reference (e.g., `table_name.column_name`) to the column in its body.
 - A trigger's WHEN clause references the column.
+- Any trigger in the database refers to a table or column that does not exist, even if the trigger does not use the altered table.
 - An FTS index lists the column in its `weights` option and the new name cannot be written there, for example because it contains a comma or an equals sign.
 - The column is in an FTS index and the new name is one that an FTS index cannot include (see [FTS limitations](/docs/sql-reference/functions/fts#current-limitations)).
 
@@ -209,6 +214,7 @@ A column cannot be dropped if any of the following conditions are true:
 | The column is referenced by a foreign key in another table | Cannot drop column used in foreign key |
 | The table has only one column | Cannot drop the last remaining column |
 | The column appears in a trigger or view | Cannot drop column referenced by trigger or view |
+| Any trigger in the database refers to a table or column that does not exist | error in trigger *name*: no such column: *column* |
 
 ### Examples
 

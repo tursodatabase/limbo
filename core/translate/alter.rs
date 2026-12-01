@@ -927,20 +927,14 @@ pub fn translate_alter_table(
                         trigger_entry.trigger.name, missing_table
                     )));
                 }
-                if let Some(bad_col) = validate_trigger_columns_after_drop(
-                    &trigger_entry.trigger,
+                validate_trigger_columns_before_alter(
+                    &trigger_entry,
                     &table_name_norm,
                     &btree,
                     resolver,
-                    trigger_entry.namespace.database_id,
                     database_id,
-                )? {
-                    return Err(LimboError::ParseError(format!(
-                        "error in trigger {}: no such column: {}",
-                        trigger_entry.trigger.name, bad_col
-                    )));
-                }
-                if let Some(bad_col) = validate_trigger_columns_after_drop(
+                )?;
+                if let Some(bad_col) = validate_trigger_columns(
                     &trigger_entry.trigger,
                     &table_name_norm,
                     &post_drop_btree,
@@ -1379,6 +1373,13 @@ pub fn translate_alter_table(
                         trigger_entry.trigger.name, missing_table
                     )));
                 }
+                validate_trigger_columns_before_alter(
+                    &trigger_entry,
+                    &normalized_old_name,
+                    &original_btree,
+                    resolver,
+                    database_id,
+                )?;
                 if trigger_entry.namespace.database_id == crate::TEMP_DB_ID {
                     let temp_trigger_targets_renamed_table =
                         normalize_ident(&trigger_entry.trigger.table_name) == normalized_old_name
@@ -1804,6 +1805,13 @@ pub fn translate_alter_table(
                             trigger_entry.trigger.name, missing_table
                         )));
                     }
+                    validate_trigger_columns_before_alter(
+                        &trigger_entry,
+                        &target_table_name,
+                        &original_btree,
+                        resolver,
+                        database_id,
+                    )?;
                     match rewrite_trigger_sql_for_column_rename(
                         connection.dialect().as_ref(),
                         &trigger_entry.trigger.sql,
@@ -3070,9 +3078,9 @@ fn rewrite_trigger_sql_for_column_rename(
     // bind against. Cross-table references inside the trigger body
     // (e.g. `SELECT other_col FROM other_table` where the rename is
     // on `other_table`) are already handled by the per-expression
-    // rewrite above and don't need the extra pass; `validate_trigger_
-    // columns_after_drop` only resolves against the trigger's owning
-    // table and would false-positive on such cross-table refs.
+    // rewrite above and don't need the extra pass;
+    // `validate_trigger_columns` only resolves against the trigger's
+    // owning table and would false-positive on such cross-table refs.
     //
     // The old guard was `trigger_db == TEMP && target_db == TEMP`
     // which silently skipped TEMP-trigger-on-MAIN (case C:
@@ -3092,7 +3100,7 @@ fn rewrite_trigger_sql_for_column_rename(
             temporary,
             Some(target_database_id),
         );
-        if let Some(bad_column) = validate_trigger_columns_after_drop(
+        if let Some(bad_column) = validate_trigger_columns(
             &rewritten_trigger,
             &target_table_name,
             trigger_table.as_ref(),
@@ -4454,12 +4462,44 @@ fn rewrite_trigger_cmd_for_column_rename(
     Ok(cmd)
 }
 
-/// Validate all column references in a trigger after a DROP COLUMN operation.
-/// Like SQLite, this re-validates the entire trigger — any unresolvable column
-/// reference (whether related to the drop or pre-existing) causes the drop to fail.
+/// Fails with SQLite's "error in trigger NAME: no such column: COL" when a
+/// column reference in the trigger does not resolve in the schema as it is
+/// before the ALTER. SQLite re-resolves every trigger of the schema during
+/// RENAME TABLE, RENAME COLUMN and DROP COLUMN, so a trigger that was already
+/// broken fails the ALTER even when it does not use the altered table.
+fn validate_trigger_columns_before_alter(
+    trigger_entry: &SchemaTriggerEntry,
+    altered_table_norm: &str,
+    altered_table: &BTreeTable,
+    resolver: &Resolver,
+    altered_database_id: usize,
+) -> Result<()> {
+    if let Some(bad_column) = validate_trigger_columns(
+        &trigger_entry.trigger,
+        altered_table_norm,
+        altered_table,
+        resolver,
+        trigger_entry.namespace.database_id,
+        altered_database_id,
+    )? {
+        return Err(LimboError::ParseError(format!(
+            "error in trigger {}: no such column: {}",
+            trigger_entry.trigger.name, bad_column
+        )));
+    }
+    Ok(())
+}
+
+/// Validate all column references in a trigger. The table named
+/// `altered_table_norm` in `altered_database_id` resolves to `post_drop_table`,
+/// which is that table before or after the ALTER; every other table resolves
+/// from the schema. Like SQLite, this checks the entire trigger: a column
+/// reference that does not resolve fails the ALTER, whether the ALTER caused it
+/// or it was already there. A bare column name resolves only against the tables
+/// of the command that contains it, never against the trigger's own table.
 ///
 /// Returns `Some(column_name)` if a bad column reference is found, `None` if all OK.
-fn validate_trigger_columns_after_drop(
+fn validate_trigger_columns(
     trigger: &crate::schema::Trigger,
     altered_table_norm: &str,
     post_drop_table: &BTreeTable,
@@ -4468,8 +4508,6 @@ fn validate_trigger_columns_after_drop(
     altered_database_id: usize,
 ) -> Result<Option<String>> {
     let trigger_table_norm = normalize_ident(&trigger.table_name);
-    let allow_bare_owning_columns =
-        trigger_database_id == altered_database_id && trigger_table_norm == *altered_table_norm;
 
     // Determine the trigger's owning table columns (post-drop if it's the altered table)
     let owning_table_columns: Option<Vec<String>> = if trigger_database_id == altered_database_id
@@ -4490,7 +4528,6 @@ fn validate_trigger_columns_after_drop(
                 when_expr,
                 &[],
                 &owning_table_columns,
-                allow_bare_owning_columns,
                 altered_table_norm,
                 post_drop_table,
                 resolver,
@@ -4527,7 +4564,6 @@ fn validate_trigger_columns_after_drop(
                         from_clause,
                         &visible_columns,
                         &owning_table_columns,
-                        allow_bare_owning_columns,
                         altered_table_norm,
                         post_drop_table,
                         resolver,
@@ -4557,7 +4593,6 @@ fn validate_trigger_columns_after_drop(
                         &set.expr,
                         &visible_columns,
                         &owning_table_columns,
-                        allow_bare_owning_columns,
                         altered_table_norm,
                         post_drop_table,
                         resolver,
@@ -4572,7 +4607,6 @@ fn validate_trigger_columns_after_drop(
                         where_expr,
                         &visible_columns,
                         &owning_table_columns,
-                        allow_bare_owning_columns,
                         altered_table_norm,
                         post_drop_table,
                         resolver,
@@ -4591,7 +4625,6 @@ fn validate_trigger_columns_after_drop(
                     select,
                     &[],
                     &owning_table_columns,
-                    allow_bare_owning_columns,
                     altered_table_norm,
                     post_drop_table,
                     resolver,
@@ -4621,7 +4654,6 @@ fn validate_trigger_columns_after_drop(
                         where_expr,
                         cmd_table_cols.as_deref().unwrap_or(&[]),
                         &owning_table_columns,
-                        allow_bare_owning_columns,
                         altered_table_norm,
                         post_drop_table,
                         resolver,
@@ -4637,7 +4669,6 @@ fn validate_trigger_columns_after_drop(
                     select,
                     &[],
                     &owning_table_columns,
-                    allow_bare_owning_columns,
                     altered_table_norm,
                     post_drop_table,
                     resolver,
@@ -4786,7 +4817,6 @@ fn validate_expr_column_refs_after_drop(
     expr: &ast::Expr,
     visible_columns: &[String],
     owning_table_columns: &Option<Vec<String>>,
-    allow_bare_owning_columns: bool,
     altered_table_norm: &str,
     post_drop_table: &BTreeTable,
     resolver: &Resolver,
@@ -4799,7 +4829,6 @@ fn validate_expr_column_refs_after_drop(
                 select,
                 visible_columns,
                 owning_table_columns,
-                allow_bare_owning_columns,
                 altered_table_norm,
                 post_drop_table,
                 resolver,
@@ -4812,7 +4841,6 @@ fn validate_expr_column_refs_after_drop(
                 lhs,
                 visible_columns,
                 owning_table_columns,
-                allow_bare_owning_columns,
                 altered_table_norm,
                 post_drop_table,
                 resolver,
@@ -4826,7 +4854,6 @@ fn validate_expr_column_refs_after_drop(
                 rhs,
                 visible_columns,
                 owning_table_columns,
-                allow_bare_owning_columns,
                 altered_table_norm,
                 post_drop_table,
                 resolver,
@@ -4839,7 +4866,6 @@ fn validate_expr_column_refs_after_drop(
                 expr,
                 visible_columns,
                 owning_table_columns,
-                allow_bare_owning_columns,
                 altered_table_norm,
                 post_drop_table,
                 resolver,
@@ -4862,7 +4888,6 @@ fn validate_expr_column_refs_after_drop(
                     select,
                     visible_columns,
                     owning_table_columns,
-                    allow_bare_owning_columns,
                     altered_table_norm,
                     post_drop_table,
                     resolver,
@@ -4876,7 +4901,6 @@ fn validate_expr_column_refs_after_drop(
                     lhs,
                     visible_columns,
                     owning_table_columns,
-                    allow_bare_owning_columns,
                     altered_table_norm,
                     post_drop_table,
                     resolver,
@@ -4888,7 +4912,6 @@ fn validate_expr_column_refs_after_drop(
                         rhs,
                         visible_columns,
                         owning_table_columns,
-                        allow_bare_owning_columns,
                         altered_table_norm,
                         post_drop_table,
                         resolver,
@@ -4903,7 +4926,6 @@ fn validate_expr_column_refs_after_drop(
                     e,
                     visible_columns,
                     owning_table_columns,
-                    allow_bare_owning_columns,
                     altered_table_norm,
                     post_drop_table,
                     resolver,
@@ -4926,7 +4948,6 @@ fn validate_select_column_refs_after_drop(
     select: &ast::Select,
     outer_visible_columns: &[String],
     owning_table_columns: &Option<Vec<String>>,
-    allow_bare_owning_columns: bool,
     altered_table_norm: &str,
     post_drop_table: &BTreeTable,
     resolver: &Resolver,
@@ -4939,7 +4960,6 @@ fn validate_select_column_refs_after_drop(
                 &cte.select,
                 &[],
                 owning_table_columns,
-                allow_bare_owning_columns,
                 altered_table_norm,
                 post_drop_table,
                 resolver,
@@ -4955,7 +4975,6 @@ fn validate_select_column_refs_after_drop(
         &select.body.select,
         outer_visible_columns,
         owning_table_columns,
-        allow_bare_owning_columns,
         altered_table_norm,
         post_drop_table,
         resolver,
@@ -4970,7 +4989,6 @@ fn validate_select_column_refs_after_drop(
             &compound.select,
             outer_visible_columns,
             owning_table_columns,
-            allow_bare_owning_columns,
             altered_table_norm,
             post_drop_table,
             resolver,
@@ -5000,13 +5018,24 @@ fn validate_select_column_refs_after_drop(
         ),
         ast::OneSelect::Values(_) => outer_visible_columns.to_vec(),
     };
+    let body_visible_columns = select
+        .body
+        .compounds
+        .iter()
+        .map(|compound| &compound.select)
+        .chain(std::iter::once(&select.body.select))
+        .fold(body_visible_columns, |visible, one_select| {
+            merge_column_lists(
+                &visible,
+                &crate::schema::alter_table::output_column_aliases(one_select),
+            )
+        });
 
     for sorted_col in &select.order_by {
         if let Some(bad) = validate_expr_column_refs_after_drop(
             &sorted_col.expr,
             &body_visible_columns,
             owning_table_columns,
-            allow_bare_owning_columns,
             altered_table_norm,
             post_drop_table,
             resolver,
@@ -5022,7 +5051,6 @@ fn validate_select_column_refs_after_drop(
             &limit.expr,
             &body_visible_columns,
             owning_table_columns,
-            allow_bare_owning_columns,
             altered_table_norm,
             post_drop_table,
             resolver,
@@ -5036,7 +5064,6 @@ fn validate_select_column_refs_after_drop(
                 offset,
                 &body_visible_columns,
                 owning_table_columns,
-                allow_bare_owning_columns,
                 altered_table_norm,
                 post_drop_table,
                 resolver,
@@ -5056,7 +5083,6 @@ fn validate_one_select_column_refs_after_drop(
     one_select: &ast::OneSelect,
     outer_visible_columns: &[String],
     owning_table_columns: &Option<Vec<String>>,
-    allow_bare_owning_columns: bool,
     altered_table_norm: &str,
     post_drop_table: &BTreeTable,
     resolver: &Resolver,
@@ -5094,7 +5120,6 @@ fn validate_one_select_column_refs_after_drop(
                     from_clause,
                     outer_visible_columns,
                     owning_table_columns,
-                    allow_bare_owning_columns,
                     altered_table_norm,
                     post_drop_table,
                     resolver,
@@ -5111,7 +5136,6 @@ fn validate_one_select_column_refs_after_drop(
                         expr,
                         &local_visible_columns,
                         owning_table_columns,
-                        allow_bare_owning_columns,
                         altered_table_norm,
                         post_drop_table,
                         resolver,
@@ -5123,12 +5147,19 @@ fn validate_one_select_column_refs_after_drop(
                 }
             }
 
+            // SQLite resolves a name that matches no column of the FROM
+            // clause against the aliases of the result columns, in WHERE,
+            // GROUP BY and HAVING as well as in ORDER BY.
+            let local_visible_columns = merge_column_lists(
+                &local_visible_columns,
+                &crate::schema::alter_table::output_column_aliases(one_select),
+            );
+
             if let Some(where_clause) = where_clause {
                 if let Some(bad) = validate_expr_column_refs_after_drop(
                     where_clause,
                     &local_visible_columns,
                     owning_table_columns,
-                    allow_bare_owning_columns,
                     altered_table_norm,
                     post_drop_table,
                     resolver,
@@ -5147,7 +5178,6 @@ fn validate_one_select_column_refs_after_drop(
                     expr,
                     &local_visible_columns,
                     owning_table_columns,
-                    allow_bare_owning_columns,
                     altered_table_norm,
                     post_drop_table,
                     resolver,
@@ -5164,7 +5194,6 @@ fn validate_one_select_column_refs_after_drop(
                         expr,
                         &local_visible_columns,
                         owning_table_columns,
-                        allow_bare_owning_columns,
                         altered_table_norm,
                         post_drop_table,
                         resolver,
@@ -5179,7 +5208,6 @@ fn validate_one_select_column_refs_after_drop(
                         having,
                         &local_visible_columns,
                         owning_table_columns,
-                        allow_bare_owning_columns,
                         altered_table_norm,
                         post_drop_table,
                         resolver,
@@ -5197,7 +5225,6 @@ fn validate_one_select_column_refs_after_drop(
                         partition,
                         &local_visible_columns,
                         owning_table_columns,
-                        allow_bare_owning_columns,
                         altered_table_norm,
                         post_drop_table,
                         resolver,
@@ -5212,7 +5239,6 @@ fn validate_one_select_column_refs_after_drop(
                         &order.expr,
                         &local_visible_columns,
                         owning_table_columns,
-                        allow_bare_owning_columns,
                         altered_table_norm,
                         post_drop_table,
                         resolver,
@@ -5231,7 +5257,6 @@ fn validate_one_select_column_refs_after_drop(
                         expr,
                         outer_visible_columns,
                         owning_table_columns,
-                        allow_bare_owning_columns,
                         altered_table_norm,
                         post_drop_table,
                         resolver,
@@ -5253,7 +5278,6 @@ fn validate_from_clause_column_refs_after_drop(
     from_clause: &ast::FromClause,
     outer_visible_columns: &[String],
     owning_table_columns: &Option<Vec<String>>,
-    allow_bare_owning_columns: bool,
     altered_table_norm: &str,
     post_drop_table: &BTreeTable,
     resolver: &Resolver,
@@ -5264,8 +5288,8 @@ fn validate_from_clause_column_refs_after_drop(
 
     if let Some(bad) = validate_select_table_column_refs_after_drop(
         &from_clause.select,
+        &visible_columns,
         owning_table_columns,
-        allow_bare_owning_columns,
         altered_table_norm,
         post_drop_table,
         resolver,
@@ -5289,8 +5313,8 @@ fn validate_from_clause_column_refs_after_drop(
     for join in &from_clause.joins {
         if let Some(bad) = validate_select_table_column_refs_after_drop(
             &join.table,
+            &visible_columns,
             owning_table_columns,
-            allow_bare_owning_columns,
             altered_table_norm,
             post_drop_table,
             resolver,
@@ -5313,7 +5337,6 @@ fn validate_from_clause_column_refs_after_drop(
                 expr,
                 &on_visible_columns,
                 owning_table_columns,
-                allow_bare_owning_columns,
                 altered_table_norm,
                 post_drop_table,
                 resolver,
@@ -5329,11 +5352,15 @@ fn validate_from_clause_column_refs_after_drop(
     Ok(None)
 }
 
+/// `left_visible_columns` are the columns of the FROM items to the left of
+/// `select_table` and of the enclosing queries. The arguments of a
+/// table-valued function and a LATERAL subquery can use them, as in
+/// `FROM t, json_each(t.a)`.
 #[allow(clippy::too_many_arguments)]
 fn validate_select_table_column_refs_after_drop(
     select_table: &ast::SelectTable,
+    left_visible_columns: &[String],
     owning_table_columns: &Option<Vec<String>>,
-    allow_bare_owning_columns: bool,
     altered_table_norm: &str,
     post_drop_table: &BTreeTable,
     resolver: &Resolver,
@@ -5341,11 +5368,12 @@ fn validate_select_table_column_refs_after_drop(
     altered_database_id: usize,
 ) -> Result<Option<String>> {
     match select_table {
-        ast::SelectTable::Select { select, .. } => validate_select_column_refs_after_drop(
+        ast::SelectTable::Select {
+            select, lateral, ..
+        } => validate_select_column_refs_after_drop(
             select,
-            &[],
+            if *lateral { left_visible_columns } else { &[] },
             owning_table_columns,
-            allow_bare_owning_columns,
             altered_table_norm,
             post_drop_table,
             resolver,
@@ -5356,7 +5384,6 @@ fn validate_select_table_column_refs_after_drop(
             from_clause,
             &[],
             owning_table_columns,
-            allow_bare_owning_columns,
             altered_table_norm,
             post_drop_table,
             resolver,
@@ -5367,9 +5394,8 @@ fn validate_select_table_column_refs_after_drop(
             for arg in args {
                 if let Some(bad) = validate_expr_column_refs_after_drop(
                     arg,
-                    &[],
+                    left_visible_columns,
                     owning_table_columns,
-                    allow_bare_owning_columns,
                     altered_table_norm,
                     post_drop_table,
                     resolver,
@@ -5448,9 +5474,73 @@ fn collect_select_table_visible_columns(
                 altered_database_id,
             )
         }
-        ast::SelectTable::Select { select, .. } => collect_select_output_columns(select),
+        ast::SelectTable::Select { select, .. } => subquery_output_column_names(
+            select,
+            altered_table_norm,
+            post_drop_table,
+            resolver,
+            trigger_database_id,
+            altered_database_id,
+        ),
         ast::SelectTable::Sub(from_clause, _) => collect_from_clause_output_columns(from_clause),
     }
+}
+
+/// The names of the result columns of `select`, a subquery in a FROM clause.
+/// A `*` or `t.*` result column expands to the columns of the subquery's FROM
+/// clause, and a VALUES subquery names its columns column1, column2 and so on.
+fn subquery_output_column_names(
+    select: &ast::Select,
+    altered_table_norm: &str,
+    post_drop_table: &BTreeTable,
+    resolver: &Resolver,
+    trigger_database_id: usize,
+    altered_database_id: usize,
+) -> Vec<String> {
+    let one_select = &select.body.select;
+    let (columns, from) = match one_select {
+        ast::OneSelect::Values(rows) => {
+            let width = rows.first().map_or(0, Vec::len);
+            return (1..=width).map(|i| format!("column{i}")).collect();
+        }
+        ast::OneSelect::Select { columns, from, .. } => (columns, from),
+    };
+    let mut names = crate::schema::alter_table::output_column_aliases(one_select);
+    let from_columns = from
+        .as_ref()
+        .map(|from| {
+            collect_from_clause_visible_columns(
+                from,
+                altered_table_norm,
+                post_drop_table,
+                resolver,
+                trigger_database_id,
+                altered_database_id,
+            )
+        })
+        .unwrap_or_default();
+    for column in columns {
+        match column {
+            ast::ResultColumn::Star => names.extend(
+                from_columns
+                    .iter()
+                    .filter(|name| !name.contains('.'))
+                    .cloned(),
+            ),
+            ast::ResultColumn::TableStar(table) => {
+                let prefix = format!("{}.", normalize_ident(table.as_str()));
+                names.extend(
+                    from_columns
+                        .iter()
+                        .filter_map(|name| name.strip_prefix(prefix.as_str()))
+                        .filter(|name| !name.contains('.'))
+                        .map(str::to_string),
+                );
+            }
+            ast::ResultColumn::Expr(..) => {}
+        }
+    }
+    names
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5522,7 +5612,6 @@ fn check_column_ref_valid(
     e: &ast::Expr,
     valid_columns: &[String],
     owning_table_columns: &Option<Vec<String>>,
-    allow_bare_owning_columns: bool,
     altered_table_norm: &str,
     post_drop_table: &BTreeTable,
     resolver: &Resolver,
@@ -5532,12 +5621,7 @@ fn check_column_ref_valid(
     match e {
         ast::Expr::Id(col) | ast::Expr::Name(col) => {
             let col_norm = normalize_ident(col.as_str());
-            let is_visible = valid_columns.contains(&col_norm)
-                || (allow_bare_owning_columns
-                    && owning_table_columns
-                        .as_ref()
-                        .is_some_and(|cols| cols.contains(&col_norm)));
-            if !is_visible {
+            if !valid_columns.contains(&col_norm) {
                 return Some(col.to_string());
             }
         }
@@ -5637,8 +5721,14 @@ fn get_table_columns(
         Some(referenceable_column_names(post_drop_table))
     } else {
         resolver.with_schema(lookup_namespace.database_id, |s| {
-            s.get_table(lookup_namespace.id, table_name_norm)
-                .and_then(|t| t.btree().map(|bt| referenceable_column_names(&bt)))
+            if let Some(table) = s.get_table(lookup_namespace.id, table_name_norm) {
+                return Some(match table.btree() {
+                    Some(btree) => referenceable_column_names(&btree),
+                    None => column_names(table.columns()),
+                });
+            }
+            s.get_view(lookup_namespace.id, table_name_norm)
+                .map(|view| column_names(&view.columns))
         })
     }
 }
@@ -5672,11 +5762,7 @@ fn trigger_table_namespace(
 /// Names that an expression can use to refer to a column of `table`, including
 /// the implicit rowid names when the table has a rowid.
 fn referenceable_column_names(table: &BTreeTable) -> Vec<String> {
-    let mut names: Vec<String> = table
-        .columns()
-        .iter()
-        .filter_map(|c| c.name.as_deref().map(normalize_ident))
-        .collect();
+    let mut names = column_names(table.columns());
     if table.has_rowid {
         for rowid_name in ROWID_STRS {
             if !names.iter().any(|name| name == rowid_name) {
@@ -5685,6 +5771,14 @@ fn referenceable_column_names(table: &BTreeTable) -> Vec<String> {
         }
     }
     names
+}
+
+/// The normalized names of the named columns in `columns`.
+fn column_names(columns: &[Column]) -> Vec<String> {
+    columns
+        .iter()
+        .filter_map(|c| c.name.as_deref().map(normalize_ident))
+        .collect()
 }
 
 fn resolve_trigger_command_table_for_alter(

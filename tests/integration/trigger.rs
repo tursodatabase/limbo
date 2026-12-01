@@ -690,12 +690,12 @@ fn test_alter_table_drop_column_fails_when_trigger_references_unqualified_column
     )
     .unwrap();
 
-    // Attempting to drop column y should fail because trigger references it
+    // A bare column never resolves against the trigger's table, so the
+    // trigger already fails to resolve before the drop, as in SQLite.
     assert_that!(conn.execute("ALTER TABLE t DROP COLUMN y"))
         .err()
         .display_string()
-        .contains("error in trigger")
-        .contains("after drop column");
+        .contains("error in trigger tu: no such column: y");
 }
 
 #[turso_macros::test(mvcc)]
