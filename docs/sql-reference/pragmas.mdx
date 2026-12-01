@@ -685,6 +685,8 @@ A checkpoint writes pages from the WAL file back to the database file.
 
 Inside a transaction, the checkpoint fails with `database table is locked` once the transaction has read or written the database. Right after `BEGIN`, before any read, it runs normally.
 
+On a read-only database, the checkpoint fails with `attempt to write a readonly database` when the WAL or the MVCC logical log holds changes to move. When they hold none, it returns `0|0|0` and writes nothing.
+
 In MVCC mode, `FULL`, `RESTART` and `TRUNCATE` all run as a `TRUNCATE` checkpoint. If another checkpoint is in progress, the checkpoint fails with a busy error (`SQLITE_BUSY`) in every mode, `PASSIVE` included, and does not change the logical log.
 
 ### wal_autocheckpoint
