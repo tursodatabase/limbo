@@ -4917,7 +4917,7 @@ impl PostgreSQLTranslator {
             _ => func_name,
         };
 
-        // FIXME(pg-catalog): This hand-codes the pg_proc functions named after a type (float8, float4, int4, int2, int8, bool, text) as casts. Function resolution in pg_proc, which finds the cast functions of pg_cast, replaces this.
+        // FIXME(pg-catalog): This hand-codes the pg_proc functions named after a type (float8, float4, int4, int2, int8, bool, text) as casts. It also hand-codes jsonb(x), which has no pg_proc function: PostgreSQL reads such a call as a cast only when the argument is an unknown literal or the cast is an I/O or binary-coercible cast, and else fails with 42883, where this fails as the cast does (`jsonb(1)` gives 42846). (json(x) is the JSON() expression of SQL/JSON, which the parser gives as its own node.) Function resolution in pg_proc, which finds the cast functions of pg_cast and falls back to a cast, replaces this.
         // PG type-cast functions: float8(x) → CAST(x AS float8), int4(x) → CAST(x AS int4), etc.
         let cast_type = match func_name.to_uppercase().as_str() {
             "FLOAT8" => Some("float8"),
@@ -4927,6 +4927,7 @@ impl PostgreSQLTranslator {
             "INT8" => Some("bigint"),
             "BOOL" => Some("BOOLEAN"),
             "TEXT" => Some("TEXT"),
+            "JSONB" => Some("jsonb"),
             _ => None,
         };
         if let Some(type_name) = cast_type {
@@ -8116,7 +8117,7 @@ fn non_decimal_literal_as_decimal(literal: &str) -> Option<String> {
     Some(format!("{sign}{digits}"))
 }
 
-/// FIXME(pg-catalog): This lowers PostgreSQL types to SQLite types in the parser (oid and the serial types to INTEGER; numeric and money to REAL; varchar, json and inet to TEXT; every array element type), so the PostgreSQL type is gone before the cast is checked. float4, float8, text and uuid keep their PostgreSQL name, which the cast table of the frontend reads, and the integer types keep the name they are registered with. Once every type is registered, each cast keeps the name of its type and this map goes away.
+/// FIXME(pg-catalog): This lowers PostgreSQL types to SQLite types in the parser (oid and the serial types to INTEGER; numeric and money to REAL; varchar and inet to TEXT; every array element type), so the PostgreSQL type is gone before the cast is checked. float4, float8, text, uuid, json and jsonb keep their PostgreSQL name, which the cast table of the frontend reads, and the integer types keep the name they are registered with. Once every type is registered, each cast keeps the name of its type and this map goes away.
 /// Convert a pg_query TypeName to a Turso AST Type for use in CAST expressions.
 /// A type that the frontend registers, such as boolean, keeps its name, and
 /// so do other names, so that enums and domains resolve to their custom type.
@@ -8134,6 +8135,8 @@ fn pg_type_name_to_ast_type(
         ("DOUBLE PRECISION" | "FLOAT8", false) => "float8",
         ("TEXT", false) => "text",
         ("UUID", false) => "uuid",
+        ("JSON", false) => "json",
+        ("JSONB", false) => "jsonb",
         ("OID", false) => "oid",
         ("REGCLASS", false) => "regclass",
         ("REGTYPE", false) => "regtype",

@@ -1,0 +1,686 @@
+# The json and jsonb types. They read text as json_in and jsonb_in do, in a
+# literal, a cast, a column, a parameter and pg_input_is_valid. json keeps the
+# text that it reads. jsonb also refuses a \u0000, a surrogate without its
+# pair and a number that numeric cannot hold. Their casts follow pg_cast.
+
+@database :memory:
+
+# Text that is not JSON.
+
+test json-refuses-text-that-is-not-json {
+    SELECT 'not json'::json;
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type json
+}
+
+# A-48: invalid jsonb literal
+test invalid-jsonb-literal {
+    SELECT 'not json'::jsonb;
+}
+@sqlstate 22P02
+expect error {}
+
+test json-refuses-empty-text {
+    SELECT ''::json;
+}
+@sqlstate 22P02
+expect error {}
+
+test json-refuses-an-unquoted-key {
+    SELECT '{a:1}'::json;
+}
+@sqlstate 22P02
+expect error {}
+
+# jsonb names json in its error, as PostgreSQL does.
+test jsonb-refuses-an-unquoted-key {
+    SELECT '{a:1}'::jsonb;
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type json
+}
+
+test jsonb-refuses-a-trailing-comma {
+    SELECT '[1,]'::jsonb;
+}
+@sqlstate 22P02
+expect error {}
+
+test jsonb-refuses-a-single-quoted-string {
+    SELECT '[''a'']'::jsonb;
+}
+@sqlstate 22P02
+expect error {}
+
+test jsonb-refuses-a-number-with-a-leading-zero {
+    SELECT '01'::jsonb;
+}
+@sqlstate 22P02
+expect error {}
+
+test jsonb-refuses-a-control-character-in-a-string {
+    SELECT ('"a' || chr(10) || 'b"')::jsonb;
+}
+@sqlstate 22P02
+expect error {}
+
+test jsonb-refuses-an-unknown-escape {
+    SELECT '"\x"'::jsonb;
+}
+@sqlstate 22P02
+expect error {}
+
+test jsonb-refuses-text-after-the-value {
+    SELECT '{} {}'::jsonb;
+}
+@sqlstate 22P02
+expect error {}
+
+# A column reads text as a cast does.
+
+test json-column-keeps-the-text {
+    CREATE TABLE t (j json);
+    INSERT INTO t VALUES ('{"b": 2,  "a":1}');
+    SELECT j FROM t;
+}
+expect {
+    {"b": 2,  "a":1}
+}
+
+test json-column-refuses-text-that-is-not-json {
+    CREATE TABLE t (j json);
+    INSERT INTO t VALUES ('not json');
+}
+@sqlstate 22P02
+expect error {}
+
+test jsonb-column-refuses-an-unquoted-key {
+    CREATE TABLE t (j jsonb);
+    INSERT INTO t VALUES ('{a:1}');
+}
+@sqlstate 22P02
+expect error {}
+
+test jsonb-column-reads-a-field {
+    CREATE TABLE t (j jsonb);
+    INSERT INTO t VALUES ('{"b": 2,  "a":1}');
+    SELECT j ->> 'a', j ->> 'b' FROM t;
+}
+expect {
+    1|2
+}
+
+# json only checks a string. jsonb decodes it.
+
+test json-keeps-escapes-that-jsonb-refuses {
+    SELECT '"\u0000"'::json, '"\ud800"'::json;
+}
+expect {
+    "\u0000"|"\ud800"
+}
+
+test jsonb-refuses-the-escape-of-the-null-character {
+    SELECT '"\u0000"'::jsonb;
+}
+@sqlstate 22P05
+expect error {
+    unsupported Unicode escape sequence
+}
+
+test jsonb-refuses-a-high-surrogate-without-a-low-one {
+    SELECT '"\ud800"'::jsonb;
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type json
+}
+
+test jsonb-refuses-a-low-surrogate-without-a-high-one {
+    SELECT '"\udc00x"'::jsonb;
+}
+@sqlstate 22P02
+expect error {}
+
+test jsonb-reads-a-surrogate-pair {
+    SELECT '"😀"'::jsonb IS NOT NULL;
+}
+expect {
+    t
+}
+
+# jsonb reads each number as a numeric.
+
+test json-keeps-a-number-that-numeric-cannot-hold {
+    SELECT '1e-16384'::json;
+}
+expect {
+    1e-16384
+}
+
+test jsonb-refuses-a-number-that-numeric-cannot-hold {
+    SELECT '[1e-16384]'::jsonb;
+}
+@sqlstate 22003
+expect error {
+    value overflows numeric format
+}
+
+test jsonb-refuses-a-number-too-large-for-numeric {
+    SELECT '1e131072'::jsonb;
+}
+@sqlstate 22003
+expect error {}
+
+# jsonb_in reads the token after a number before it reads the number.
+test jsonb-reads-the-token-after-a-number-first {
+    SELECT '[1e-16384 x]'::jsonb;
+}
+@sqlstate 22P02
+expect error {}
+
+# Nesting.
+
+test json-reads-1000-levels {
+    SELECT length((repeat('[', 1000) || repeat(']', 1000))::json::text);
+}
+expect {
+    2000
+}
+
+# PostgreSQL's limit depends on max_stack_depth. json is kept as text, so
+# tursopg has no limit.
+test json-reads-2000-levels {
+    SELECT length((repeat('[', 2000) || repeat(']', 2000))::json::text);
+}
+expect {
+    4000
+}
+
+@compat-gap "type:json"
+test json-nested-50000-levels-errors {
+    SELECT length((repeat('[', 50000) || repeat(']', 50000))::json::text);
+}
+@sqlstate 54001
+expect error {}
+expect @tursopg {
+    100000
+}
+
+# 500 levels is the most that tursopg stores in a jsonb. The jsonb code of
+# core recurses once for each level, and in a debug build a value of 500
+# levels needs more stack than tokio gives a thread by default.
+test jsonb-reads-500-levels {
+    SELECT length((repeat('[', 500) || repeat(']', 500))::jsonb::text);
+}
+expect {
+    1000
+}
+
+test jsonb-cast-of-500-levels-is-not-null {
+    SELECT (repeat('[', 500) || repeat(']', 500))::jsonb IS NULL;
+}
+expect {
+    f
+}
+
+test json-of-500-levels-to-jsonb {
+    SELECT length((repeat('[', 500) || repeat(']', 500))::json::jsonb::text);
+}
+expect {
+    1000
+}
+
+test jsonb-of-500-levels-to-json {
+    SELECT length((repeat('[', 500) || repeat(']', 500))::jsonb::json::text);
+}
+expect {
+    1000
+}
+
+test jsonb-array-of-500-levels-to-integer-errors {
+    SELECT (repeat('[', 500) || repeat(']', 500))::jsonb::int;
+}
+@sqlstate 22023
+expect error {
+    cannot cast jsonb array to type integer
+}
+
+# The jsonb of core stores at most 500 levels.
+@compat-gap "type:jsonb"
+test jsonb-reads-501-levels {
+    SELECT length((repeat('[', 501) || repeat(']', 501))::jsonb::text);
+}
+expect {
+    1002
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# PostgreSQL stores more levels in a jsonb than tursopg does, but the input
+# function reads them.
+test pg-input-is-valid-reads-jsonb-deeper-than-tursopg-stores {
+    SELECT pg_input_is_valid(repeat('[', 2000) || repeat(']', 2000), 'jsonb');
+}
+expect {
+    t
+}
+
+# pg_input_is_valid reads the text with the input function.
+
+test pg-input-is-valid-reads-json-and-jsonb {
+    SELECT pg_input_is_valid('{a:1}', 'jsonb'),
+           pg_input_is_valid('"\u0000"', 'json'),
+           pg_input_is_valid('"\u0000"', 'jsonb'),
+           pg_input_is_valid('[1, {"a": null}]', 'json');
+}
+expect {
+    f|t|f|t
+}
+
+test pg-input-error-info-of-jsonb {
+    SELECT message, sql_error_code FROM pg_input_error_info('{a:1}', 'jsonb');
+}
+expect {
+    invalid input syntax for type json|22P02
+}
+
+# A call named after the type is a cast.
+
+test jsonb-call-is-a-cast {
+    SELECT jsonb('{"a": 1}') ->> 'a';
+}
+expect {
+    1
+}
+
+test jsonb-call-reads-the-text-as-a-cast-does {
+    SELECT jsonb('{a:1}');
+}
+@sqlstate 22P02
+expect error {}
+
+# Casts between json and jsonb read the text with the input function of the
+# target.
+
+test json-to-jsonb-reads-the-text-as-jsonb {
+    SELECT '"\u0000"'::json::jsonb;
+}
+@sqlstate 22P05
+expect error {}
+
+test json-to-jsonb-and-back {
+    SELECT ('{"a": 1}'::json::jsonb::json::jsonb) ->> 'a';
+}
+expect {
+    1
+}
+
+# Casts of jsonb to a boolean or a number.
+
+test jsonb-casts-a-scalar-to-a-boolean-or-a-number {
+    SELECT 'true'::jsonb::boolean, 'false'::jsonb::boolean, '1.5'::jsonb::int,
+           '-2.5'::jsonb::int, '2.5'::jsonb::bigint, '1e3'::jsonb::smallint;
+}
+expect {
+    t|f|2|-3|3|1000
+}
+
+test jsonb-casts-a-number-to-a-float {
+    SELECT '1.5'::jsonb::float8::text, '0.1'::jsonb::float4::text, '-0'::jsonb::float8::text;
+}
+expect {
+    1.5|0.1|0
+}
+
+test jsonb-null-casts-to-null {
+    SELECT 'null'::jsonb::int IS NULL, 'null'::jsonb::boolean IS NULL;
+}
+expect {
+    t|t
+}
+
+test jsonb-string-to-integer-errors {
+    SELECT '"1"'::jsonb::int;
+}
+@sqlstate 22023
+expect error {
+    cannot cast jsonb string to type integer
+}
+
+test jsonb-object-to-boolean-errors {
+    SELECT '{}'::jsonb::boolean;
+}
+@sqlstate 22023
+expect error {
+    cannot cast jsonb object to type boolean
+}
+
+test jsonb-array-to-bigint-errors {
+    SELECT '[1]'::jsonb::bigint;
+}
+@sqlstate 22023
+expect error {
+    cannot cast jsonb array to type bigint
+}
+
+test jsonb-number-to-boolean-errors {
+    SELECT '1'::jsonb::boolean;
+}
+@sqlstate 22023
+expect error {
+    cannot cast jsonb numeric to type boolean
+}
+
+test jsonb-boolean-to-smallint-errors {
+    SELECT 'true'::jsonb::smallint;
+}
+@sqlstate 22023
+expect error {
+    cannot cast jsonb boolean to type smallint
+}
+
+test jsonb-to-smallint-out-of-range {
+    SELECT '40000'::jsonb::smallint;
+}
+@sqlstate 22003
+expect error {
+    smallint out of range
+}
+
+test jsonb-to-float8-out-of-range {
+    SELECT '1e400'::jsonb::float8;
+}
+@sqlstate 22003
+expect error {}
+
+test jsonb-to-float4-underflow {
+    SELECT '1e-46'::jsonb::float4;
+}
+@sqlstate 22003
+expect error {
+    "0.0000000000000000000000000000000000000000000001" is out of range for type real
+}
+
+# A VALUES list can give a jsonb column text that the type did not read. The
+# cast reads it as jsonb.
+test jsonb-cast-of-a-values-row-that-is-an-object {
+    SELECT x::float8 FROM (VALUES ('1'::jsonb), (' {"a":1}')) v(x);
+}
+@sqlstate 22023
+expect error {}
+
+test jsonb-cast-of-a-values-row-that-is-not-json {
+    SELECT x::int FROM (VALUES ('1'::jsonb), ('xyz')) v(x);
+}
+@sqlstate 22P02
+expect error {}
+
+test jsonb-to-numeric-follows-jsonb-numeric {
+    SELECT '1.5'::jsonb::numeric, 'null'::jsonb::numeric IS NULL, float8('null'::jsonb) IS NULL;
+}
+expect {
+    1.5|t|t
+}
+
+test jsonb-string-to-numeric-errors {
+    SELECT '"x"'::jsonb::numeric;
+}
+@sqlstate 22023
+expect error {
+    cannot cast jsonb string to type numeric
+}
+
+test jsonb-string-to-float8-call-errors {
+    SELECT float8('"x"'::jsonb);
+}
+@sqlstate 22023
+expect error {
+    cannot cast jsonb string to type double precision
+}
+
+test json-to-numeric-cast-does-not-exist {
+    SELECT '1'::json::numeric;
+}
+@sqlstate 42846
+expect error {
+    cannot cast type json to numeric
+}
+
+test jsonb-to-date-cast-does-not-exist {
+    SELECT '20200101'::jsonb::date;
+}
+@sqlstate 42846
+expect error {
+    cannot cast type jsonb to date
+}
+
+test json-to-integer-array-cast-does-not-exist {
+    SELECT '[1]'::json::int4[];
+}
+@sqlstate 42846
+expect error {
+    cannot cast type json to integer\[\]
+}
+
+# An array type has one name, however many dimensions it has.
+test jsonb-to-two-dimensional-array-cast-does-not-exist {
+    SELECT '[1]'::jsonb::int[][];
+}
+@sqlstate 42846
+expect error {
+    cannot cast type jsonb to integer\[\]
+}
+
+# jsonb compares the stored form, which keeps the order of the keys.
+@compat-gap "operator:jsonb = jsonb"
+test jsonb-equal-with-keys-in-another-order {
+    SELECT '{"a":1,"b":2}'::jsonb = '{"b":2,"a":1}'::jsonb;
+}
+expect {
+    t
+}
+expect @tursopg {
+    f
+}
+
+test jsonb-to-enum-cast-does-not-exist {
+    CREATE TYPE mood AS ENUM ('1');
+    SELECT '1'::jsonb::mood;
+}
+@sqlstate 42846
+expect error {}
+
+test jsonb-written-to-a-date-column-is-refused {
+    CREATE TABLE d (x date);
+    INSERT INTO d VALUES ('20200101'::jsonb);
+}
+@sqlstate 42804
+expect error {}
+
+# PostgreSQL casts to a domain as to its base type.
+test jsonb-to-a-domain-over-integer {
+    CREATE DOMAIN small AS int;
+    SELECT '1'::jsonb::small;
+}
+expect {
+    1
+}
+
+# The engine reads the JSON text as the base type of the domain, where
+# PostgreSQL casts jsonb to integer as jsonb_int4 does.
+@compat-gap "cast:jsonb -> int4"
+test jsonb-with-a-fraction-to-a-domain-over-integer {
+    CREATE DOMAIN small AS int;
+    SELECT '1.5'::jsonb::small;
+}
+expect {
+    2
+}
+@sqlstate 22P02
+expect @tursopg error {}
+
+# The same holds for a JSON string, which jsonb_int4 refuses.
+@compat-gap "cast:jsonb -> int4"
+test jsonb-string-to-a-domain-over-integer {
+    CREATE DOMAIN small AS int;
+    SELECT '"x"'::jsonb::small;
+}
+@sqlstate 22023
+expect error {
+    cannot cast jsonb string to type integer
+}
+@sqlstate 22P02
+expect @tursopg error {}
+
+test jsonb-written-to-a-column-of-a-domain-over-jsonb {
+    CREATE DOMAIN doc AS jsonb;
+    CREATE TABLE t (x doc);
+    INSERT INTO t VALUES ('[1]'::jsonb);
+    SELECT x FROM t;
+}
+expect {
+    [1]
+}
+
+test json-written-to-a-column-of-a-domain-over-text {
+    CREATE DOMAIN note AS text;
+    CREATE TABLE t (x note);
+    INSERT INTO t VALUES ('{"a": 1}'::json);
+    SELECT x FROM t;
+}
+expect {
+    {"a": 1}
+}
+
+test a-domain-over-jsonb-reads-text-as-jsonb {
+    CREATE DOMAIN doc AS jsonb;
+    SELECT '{a:1}'::doc;
+}
+@sqlstate 22P02
+expect error {}
+
+test jsonb-to-bytea-cast-does-not-exist {
+    SELECT '1'::jsonb::bytea;
+}
+@sqlstate 42846
+expect error {}
+
+# PostgreSQL has no cast from json to integer.
+test json-to-int-cast {
+    SELECT '1'::json::int;
+}
+@sqlstate 42846
+expect error {
+    cannot cast type json to integer
+}
+@sqlstate 42846
+expect @tursopg error {
+    cannot cast type json to int4
+}
+
+test json-to-boolean-cast-does-not-exist {
+    SELECT 'true'::json::boolean;
+}
+@sqlstate 42846
+expect error {}
+
+# A value written to a column of another type.
+
+# The engine types the result of -> and other json functions as text, so
+# text is written to a json column.
+@compat-gap "cast:text -> json"
+test text-column-to-json-column-is-refused {
+    CREATE TABLE s (x text);
+    CREATE TABLE t (j json);
+    INSERT INTO s VALUES ('{}');
+    INSERT INTO t SELECT x FROM s;
+    SELECT j FROM t;
+}
+@sqlstate 42804
+expect error {}
+expect @tursopg {
+    {}
+}
+
+test the-field-of-a-jsonb-value-is-written-to-a-jsonb-column {
+    CREATE TABLE t (j jsonb);
+    INSERT INTO t VALUES ('{"a": {"b": 1}}');
+    UPDATE t SET j = j -> 'a';
+    INSERT INTO t SELECT j #> '{b}' FROM t;
+    SELECT count(*), count(j -> 'b') FROM t;
+}
+expect {
+    2|1
+}
+
+test the-value-of-json-each-is-written-to-a-json-column {
+    CREATE TABLE t (j json);
+    INSERT INTO t SELECT value FROM json_each('{"a": [1]}');
+    SELECT j FROM t;
+}
+expect {
+    [1]
+}
+
+test a-default-that-is-the-field-of-a-jsonb-value {
+    CREATE TABLE t (id int, j jsonb DEFAULT '{"a": 1}'::jsonb -> 'a');
+    INSERT INTO t (id) VALUES (1);
+    SELECT j FROM t;
+}
+expect {
+    1
+}
+
+test json-column-to-jsonb-column {
+    CREATE TABLE s (j json);
+    CREATE TABLE t (b jsonb);
+    INSERT INTO s VALUES ('{"a": 1}');
+    INSERT INTO t SELECT j FROM s;
+    SELECT b ->> 'a' FROM t;
+}
+expect {
+    1
+}
+
+# PostgreSQL has no = for jsonb and an integer.
+@compat-gap "operator:jsonb = int4"
+test jsonb-compared-with-an-integer {
+    SELECT '1'::jsonb = 1;
+}
+@sqlstate 42883
+expect error {}
+expect @tursopg {
+    t
+}
+
+test jsonb-column-to-text-column {
+    CREATE TABLE s (b jsonb);
+    CREATE TABLE t (x text);
+    INSERT INTO s VALUES ('[1]');
+    INSERT INTO t SELECT b FROM s;
+    SELECT x FROM t;
+}
+expect {
+    [1]
+}
+
+# ADD COLUMN writes a json DEFAULT into the rows that exist, so that they keep
+# the text as it is written, as the rows written later do.
+test add-column-writes-a-json-default-into-the-rows-that-exist {
+    CREATE DOMAIN dj AS json;
+    CREATE TABLE t (id int PRIMARY KEY);
+    INSERT INTO t VALUES (1);
+    ALTER TABLE t ADD COLUMN a json DEFAULT '[1, 2]';
+    ALTER TABLE t ADD COLUMN b json DEFAULT '[3,  4]'::json;
+    ALTER TABLE t ADD COLUMN c dj DEFAULT '{"a":  5}';
+    CREATE INDEX t_a ON t ((a::text));
+    INSERT INTO t (id) VALUES (2);
+    DELETE FROM t WHERE id = 1 AND a::text = '[1, 2]';
+    SELECT id, a, b, c FROM t;
+}
+expect {
+    2|[1, 2]|[3,  4]|{"a":  5}
+}

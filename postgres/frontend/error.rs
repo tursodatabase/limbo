@@ -79,6 +79,27 @@ pub fn not_supported(what: impl std::fmt::Display) -> LimboError {
     )
 }
 
+/// Builds PostgreSQL's error for a bad byte sequence. Like PostgreSQL, it names
+/// every byte of the character the lead byte starts, not only the first one.
+pub(crate) fn invalid_byte_sequence(bytes: &[u8]) -> LimboError {
+    let char_len = match bytes[0] {
+        0xc0..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf7 => 4,
+        _ => 1,
+    };
+    let shown = bytes[..char_len.min(bytes.len())]
+        .iter()
+        .map(|b| format!("0x{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    sqlstate_error(
+        SQLSTATE_CHARACTER_NOT_IN_REPERTOIRE,
+        format!("invalid byte sequence for encoding \"UTF8\": {shown}"),
+        None,
+    )
+}
+
 /// Like `sqlstate_error`, with the HINT `hint`: how to get the same result in
 /// a way that tursopg supports.
 pub fn sqlstate_error_with_hint(

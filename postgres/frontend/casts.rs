@@ -9,10 +9,10 @@
 //! `CastType`. cast_planning.rs finds the `CastType` of an expression.
 
 use crate::catalog::regclass_text;
-use crate::error::sqlstate_error;
+use crate::error::{not_supported, sqlstate_error};
 use crate::functions::{built_in_input_error, float8_text, format_type};
 use crate::pg_type::{bytea_to_int, check_oid_range, int_to_bytea, type_input, IntegerType};
-use crate::pg_type::{regtype_text, vector_text};
+use crate::pg_type::{jsonb_output, jsonb_value, regtype_text, vector_text, JsonbValue};
 use crate::text::{encode_bytea, value_text, TextType};
 use std::sync::Arc;
 use turso_core::dialect::CastContext;
@@ -20,7 +20,8 @@ use turso_core::{Connection, LimboError, Numeric, Result, Value};
 use turso_pg_catalog::PG_CAST;
 use turso_pg_parser::sqlstate::{
     SQLSTATE_CANNOT_COERCE, SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_FEATURE_NOT_SUPPORTED,
-    SQLSTATE_INVALID_TEXT_REPRESENTATION, SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+    SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_INVALID_TEXT_REPRESENTATION,
+    SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +43,8 @@ pub(crate) enum CastType {
     Bytea,
     Timestamp,
     TimestampTz,
+    Json,
+    Jsonb,
 }
 
 impl CastType {
@@ -64,6 +67,8 @@ impl CastType {
             Self::Bytea => "bytea",
             Self::Timestamp => "timestamp",
             Self::TimestampTz => "timestamptz",
+            Self::Json => "json",
+            Self::Jsonb => "jsonb",
         }
     }
 
@@ -91,6 +96,8 @@ impl CastType {
             "bytea" => Self::Bytea,
             "timestamp" => Self::Timestamp,
             "timestamptz" => Self::TimestampTz,
+            "json" => Self::Json,
+            "jsonb" => Self::Jsonb,
             _ => return None,
         })
     }
@@ -211,6 +218,15 @@ const CASTS: &[Cast] = &[
     cast(Numeric, Float8, I),
     cast(Timestamp, TimestampTz, I),
     cast(TimestampTz, Timestamp, A),
+    cast(Json, Jsonb, A),
+    cast(Jsonb, Json, A),
+    cast(Jsonb, Bool, E),
+    cast(Jsonb, Numeric, E),
+    cast(Jsonb, Int2, E),
+    cast(Jsonb, Int4, E),
+    cast(Jsonb, Int8, E),
+    cast(Jsonb, Float4, E),
+    cast(Jsonb, Float8, E),
 ];
 
 /// The `oid` of the first row of `pg_cast`.
@@ -288,24 +304,29 @@ pub(crate) fn resolve(
         .any(|cast| cast.source == source && cast.target == target && cast.context <= context);
     let through_text = (target == Text && context >= CastContext::Assignment)
         || (source == Text && context == CastContext::Explicit);
-    if listed || through_text {
+    // FIXME(pg-catalog): The engine gives the type text to a json or jsonb value that a function of the frontend returns, such as `j -> 'a'`, `jsonb_extract_path` or the value column of `json_each`. So text is written to a json or jsonb column, where PostgreSQL refuses a value of type text; the ENCODE of the column still reads the text. Result types from pg_proc, which give such a value its type, replace this.
+    let text_may_be_json =
+        source == Text && matches!(target, Json | Jsonb) && context == CastContext::Assignment;
+    if listed || through_text || text_may_be_json {
         return Ok(Resolution::Convert);
     }
+    Err(no_cast(source.name(), target.name(), context))
+}
+
+/// The error of a cast written in `context` from `source` to `target`, two
+/// types that pg_cast has no cast between in that context.
+pub(crate) fn no_cast(source: &str, target: &str, context: CastContext) -> LimboError {
     let (sqlstate, message) = match context {
         CastContext::Assignment => (
             SQLSTATE_DATATYPE_MISMATCH,
-            format!(
-                "a value of type {} cannot be assigned to type {}",
-                source.name(),
-                target.name()
-            ),
+            format!("a value of type {source} cannot be assigned to type {target}"),
         ),
         _ => (
             SQLSTATE_CANNOT_COERCE,
-            format!("cannot cast type {} to {}", source.name(), target.name()),
+            format!("cannot cast type {source} to {target}"),
         ),
     };
-    Err(sqlstate_error(sqlstate, message, None))
+    sqlstate_error(sqlstate, message, None)
 }
 
 pub(crate) fn convert(
@@ -325,6 +346,12 @@ pub(crate) fn convert(
     if let (Some(source), Bytea) = (source.integer_type(), target) {
         return to_bytea(value, source);
     }
+    if (source, target) == (Jsonb, Json) {
+        return jsonb_output(value);
+    }
+    if source == Jsonb && target != Text {
+        return from_jsonb(value, target);
+    }
     if target.is_integer() {
         return to_integer(value, source, target);
     }
@@ -339,6 +366,46 @@ pub(crate) fn convert(
         Bool => to_bool(value),
         _ => Ok(value.clone()),
     }
+}
+
+/// `jsonb_bool`, `jsonb_int4` and the other casts of jsonb to a type of
+/// `CASTS`. The value must be a scalar of the kind that `target` takes; a JSON
+/// null is NULL. A number is cast as a numeric is.
+fn from_jsonb(value: &Value, target: CastType) -> Result<Value> {
+    // A jsonb value is its JSON text. A value that is not text has a type that
+    // core did not see, such as the number of `COALESCE(NULL::jsonb, 5)`, where
+    // PostgreSQL refuses the expression.
+    let Value::Text(text) = value else {
+        return Err(not_supported(
+            "a cast of a jsonb value that is not JSON text",
+        ));
+    };
+    // The text is read again, because a VALUES list or a UNION can give a
+    // jsonb column text that the type did not read.
+    let kind = match jsonb_value(text.as_str())? {
+        JsonbValue::Null => return Ok(Value::Null),
+        JsonbValue::Boolean(value) if target == Bool => {
+            return Ok(Value::from_i64(i64::from(value)))
+        }
+        JsonbValue::Number(number) => match target {
+            CastType::Numeric => return Ok(Value::build_text(number.to_string())),
+            Int2 | Int4 | Int8 => return numeric_text_to_integer(number, target),
+            Float4 | Float8 => return numeric_text_to_float(number, target),
+            _ => "numeric",
+        },
+        JsonbValue::Boolean(_) => "boolean",
+        JsonbValue::String => "string",
+        JsonbValue::Array => "array",
+        JsonbValue::Object => "object",
+    };
+    Err(sqlstate_error(
+        SQLSTATE_INVALID_PARAMETER_VALUE,
+        format!(
+            "cannot cast jsonb {kind} to type {}",
+            format_type(target.oid(), -1)
+        ),
+        None,
+    ))
 }
 
 fn from_bytea(value: &Value, target: IntegerType) -> Result<Value> {

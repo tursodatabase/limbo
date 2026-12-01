@@ -841,3 +841,60 @@ fn primary_key_of_each_integer_type_is_the_rowid() {
 //         ]
 //     );
 // }
+
+/// tursopg at 837a43fd21 stored the text that `json()` writes in a json
+/// column and in each element of a json[] column. A row written before ADD
+/// COLUMN reads the DEFAULT of such a column in that form too, because the
+/// indexes that the older version made hold it. That version wrote the
+/// fixture with:
+///
+/// ```sql
+/// CREATE TABLE t (id int PRIMARY KEY, k int);
+/// INSERT INTO t VALUES (1, 1), (2, 2), (3, 3);
+/// ALTER TABLE t ADD COLUMN j json DEFAULT '[1, 2]';
+/// ALTER TABLE t ADD COLUMN a json[] DEFAULT '{"[1, 2]", "{}"}';
+/// CREATE INDEX t_j ON t ((j::text));
+/// CREATE INDEX t_a ON t ((a[1]::text));
+/// CREATE INDEX t_k ON t (k) WHERE j::text = '[1,2]';
+/// INSERT INTO t (id, k) VALUES (4, 4);
+/// ```
+#[test]
+fn a_json_default_of_add_column_reads_as_an_older_version_stored_it() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("integration/postgres/fixtures/json_add_column_default_837a43fd21.db");
+    let db = TempDatabase::builder().with_copy_of(fixture).build();
+    let conn = db.connect_postgres();
+    let rows = |sql: &str| conn.prepare(sql).unwrap().run_collect_rows().unwrap();
+    let ids = |ids: &[i64]| -> Vec<Vec<Value>> {
+        ids.iter().map(|id| vec![Value::from_i64(*id)]).collect()
+    };
+    assert_eq!(
+        rows("SELECT j FROM t ORDER BY id"),
+        vec![vec![Value::from_text("[1,2]")]; 4]
+    );
+    assert_eq!(
+        rows("SELECT a[1], a[2] FROM t ORDER BY id"),
+        vec![vec![Value::from_text("[1,2]"), Value::from_text("{}")]; 4]
+    );
+    conn.execute("DELETE FROM t WHERE id = 2").unwrap();
+    conn.execute("UPDATE t SET j = '[3]' WHERE id = 1").unwrap();
+    let by_index = "SELECT id FROM t WHERE j::text = '[1,2]' ORDER BY id";
+    assert!(
+        format!("{:?}", rows(&format!("EXPLAIN {by_index}"))).contains("t_j"),
+        "the query reads the index t_j"
+    );
+    assert_eq!(rows(by_index), ids(&[3, 4]));
+    let by_array_index = "SELECT id FROM t WHERE a[1]::text = '[1,2]' ORDER BY id";
+    assert!(
+        format!("{:?}", rows(&format!("EXPLAIN {by_array_index}"))).contains("t_a"),
+        "the query reads the index t_a"
+    );
+    assert_eq!(rows(by_array_index), ids(&[1, 3, 4]));
+    conn.execute("DROP INDEX t_j").unwrap();
+    let by_partial_index = "SELECT k FROM t WHERE j::text = '[1,2]' AND k > 0";
+    assert!(
+        format!("{:?}", rows(&format!("EXPLAIN {by_partial_index}"))).contains("t_k"),
+        "the query reads the index t_k"
+    );
+    assert_eq!(rows(by_partial_index), ids(&[3, 4]));
+}

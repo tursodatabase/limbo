@@ -197,7 +197,7 @@ pub trait Type: Debug + Send + Sync {
         false
     }
 
-    /// FIXME(pg-catalog): This hand-codes the pg_cast entries from jsonb to boolean, smallint, integer, bigint, real, double precision and numeric. A lookup in a pg_cast table replaces this.
+    /// FIXME(pg-catalog): This hand-codes the pg_cast entries from jsonb to boolean, smallint, integer, bigint, real, double precision and numeric for the casts that a dialect leaves to the engine. The PostgreSQL frontend decides the casts of a jsonb value in its cast table, and leaves to the engine only the casts of a domain over jsonb, for which this skips the check of every target. A lookup in a pg_cast table for every cast replaces this.
     /// Whether values of the type may be cast to number and boolean types, as
     /// PostgreSQL casts jsonb to the integer types, real, double precision,
     /// numeric and boolean.
