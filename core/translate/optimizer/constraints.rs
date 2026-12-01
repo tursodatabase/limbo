@@ -910,233 +910,90 @@ pub fn table_constraints_from_where_clause(
             let changes_within_statement = |constraining_expr: &ast::Expr| {
                 expr_contains_function_that_changes_within_statement(constraining_expr, resolver)
             };
-            // If either the LHS or RHS of the constraint is a column from the table, add the constraint.
-            match lhs {
-                ast::Expr::Column { table, column, .. } => {
-                    if *table == table_reference.internal_id {
-                        let table_column = &table_reference.table.columns()[*column];
-                        cs.constraints.push(Constraint {
-                            where_clause_pos: (i, BinaryExprSide::Rhs),
-                            operator,
-                            table_col_pos: Some(*column),
-                            expr: None,
-                            constraining_expr: None,
-                            lhs_mask: table_mask_from_expr(rhs, table_references, subqueries)?,
-                            selectivity: estimate_constraint_selectivity(
-                                schema,
-                                table_reference,
-                                Some(table_column),
-                                operator,
-                                null_matching(rhs),
-                                index_for_column(*column),
-                                params,
-                                false,
-                            ),
-                            usable: true,
-                            outer_join_compatible,
-                            is_rowid: false,
-                            comparison_affinity: cmp_aff,
-                            null_matching: null_matching(rhs),
-                            collation: cmp_collation,
-                            constraining_expr_changes_within_statement: changes_within_statement(
-                                rhs,
-                            )?,
-                        });
+            // A side of the term that is a column of the table, its rowid, or
+            // an expression of only this table is constrained by the other
+            // side. When the constrained side is the RHS, the operator is
+            // reversed: `5 > t.b` constrains `t.b < 5`.
+            for (constrained, constraining, side, constraint_operator) in [
+                (lhs, rhs, BinaryExprSide::Rhs, operator),
+                (rhs, lhs, BinaryExprSide::Lhs, opposite_cmp_op(operator)),
+            ] {
+                let (table_col_pos, expr, is_rowid, table_column, index) = match constrained {
+                    ast::Expr::Column { table, column, .. } => {
+                        if *table != table_reference.internal_id {
+                            continue;
+                        }
+                        (
+                            Some(*column),
+                            None,
+                            false,
+                            Some(&table_reference.table.columns()[*column]),
+                            index_for_column(*column),
+                        )
                     }
-                }
-                ast::Expr::RowId { table, .. } => {
-                    if *table == table_reference.internal_id {
-                        let (col, col_pos) = if let Some(alias) = rowid_alias_column {
-                            (Some(&table_reference.table.columns()[alias]), Some(alias))
-                        } else {
-                            (None, None)
-                        };
-                        cs.constraints.push(Constraint {
-                            where_clause_pos: (i, BinaryExprSide::Rhs),
-                            operator,
-                            table_col_pos: col_pos,
-                            expr: None,
-                            constraining_expr: None,
-                            lhs_mask: table_mask_from_expr(rhs, table_references, subqueries)?,
-                            selectivity: estimate_constraint_selectivity(
-                                schema,
-                                table_reference,
-                                col,
-                                operator,
-                                null_matching(rhs),
-                                None,
-                                params,
-                                true,
-                            ),
-                            usable: true,
-                            outer_join_compatible,
-                            is_rowid: true,
-                            comparison_affinity: cmp_aff,
-                            null_matching: null_matching(rhs),
-                            collation: cmp_collation,
-                            constraining_expr_changes_within_statement: changes_within_statement(
-                                rhs,
-                            )?,
-                        });
+                    ast::Expr::RowId { table, .. } => {
+                        if *table != table_reference.internal_id {
+                            continue;
+                        }
+                        let table_column =
+                            rowid_alias_column.map(|alias| &table_reference.table.columns()[alias]);
+                        (rowid_alias_column, None, true, table_column, None)
                     }
-                }
-                _ if expression_matches_table(
-                    lhs,
-                    table_reference,
-                    table_references,
-                    subqueries,
-                ) =>
-                {
-                    let selectivity = estimate_constraint_selectivity(
-                        schema,
+                    _ if expression_matches_table(
+                        constrained,
                         table_reference,
-                        None,
-                        operator,
-                        null_matching(rhs),
-                        None,
-                        params,
-                        false,
-                    );
+                        table_references,
+                        subqueries,
+                    ) =>
+                    {
+                        (None, Some(constrained.clone()), false, None, None)
+                    }
+                    _ => continue,
+                };
+                let lhs_mask = table_mask_from_expr(constraining, table_references, subqueries)?;
+                let selectivity = estimate_constraint_selectivity(
+                    schema,
+                    table_reference,
+                    table_column,
+                    operator,
+                    null_matching(constraining),
+                    index,
+                    params,
+                    is_rowid,
+                );
+                if expr.is_some() {
+                    let matching_side = match side {
+                        BinaryExprSide::Rhs => "lhs",
+                        BinaryExprSide::Lhs => "rhs",
+                    };
                     tracing::debug!(
                         table = table_reference.table.name(),
                         where_clause_pos = i,
                         operator = ?operator,
-                        lhs_mask = ?table_mask_from_expr(rhs, table_references, subqueries)?,
+                        lhs_mask = ?lhs_mask,
                         selectivity,
-                        "expr constraint (lhs matches table)"
+                        "expr constraint ({matching_side} matches table)"
                     );
-                    cs.constraints.push(Constraint {
-                        where_clause_pos: (i, BinaryExprSide::Rhs),
-                        operator,
-                        table_col_pos: None,
-                        expr: Some(lhs.clone()),
-                        constraining_expr: None,
-                        lhs_mask: table_mask_from_expr(rhs, table_references, subqueries)?,
-                        selectivity,
-                        usable: true,
-                        outer_join_compatible,
-                        is_rowid: false,
-                        comparison_affinity: cmp_aff,
-                        null_matching: null_matching(rhs),
-                        collation: cmp_collation,
-                        constraining_expr_changes_within_statement: changes_within_statement(rhs)?,
-                    });
                 }
-                _ => {}
-            };
-            match rhs {
-                ast::Expr::Column { table, column, .. } => {
-                    if *table == table_reference.internal_id {
-                        let table_column = &table_reference.table.columns()[*column];
-                        cs.constraints.push(Constraint {
-                            where_clause_pos: (i, BinaryExprSide::Lhs),
-                            operator: opposite_cmp_op(operator),
-                            table_col_pos: Some(*column),
-                            expr: None,
-                            constraining_expr: None,
-                            lhs_mask: table_mask_from_expr(lhs, table_references, subqueries)?,
-                            selectivity: estimate_constraint_selectivity(
-                                schema,
-                                table_reference,
-                                Some(table_column),
-                                operator,
-                                null_matching(lhs),
-                                index_for_column(*column),
-                                params,
-                                false,
-                            ),
-                            usable: true,
-                            outer_join_compatible,
-                            is_rowid: false,
-                            comparison_affinity: cmp_aff,
-                            null_matching: null_matching(lhs),
-                            collation: cmp_collation,
-                            constraining_expr_changes_within_statement: changes_within_statement(
-                                lhs,
-                            )?,
-                        });
-                    }
-                }
-                ast::Expr::RowId { table, .. } => {
-                    if *table == table_reference.internal_id {
-                        let (col, col_pos) = if let Some(alias) = rowid_alias_column {
-                            (Some(&table_reference.table.columns()[alias]), Some(alias))
-                        } else {
-                            (None, None)
-                        };
-                        cs.constraints.push(Constraint {
-                            where_clause_pos: (i, BinaryExprSide::Lhs),
-                            operator: opposite_cmp_op(operator),
-                            table_col_pos: col_pos,
-                            expr: None,
-                            constraining_expr: None,
-                            lhs_mask: table_mask_from_expr(lhs, table_references, subqueries)?,
-                            selectivity: estimate_constraint_selectivity(
-                                schema,
-                                table_reference,
-                                col,
-                                operator,
-                                null_matching(lhs),
-                                None,
-                                params,
-                                true,
-                            ),
-                            usable: true,
-                            outer_join_compatible,
-                            is_rowid: true,
-                            comparison_affinity: cmp_aff,
-                            null_matching: null_matching(lhs),
-                            collation: cmp_collation,
-                            constraining_expr_changes_within_statement: changes_within_statement(
-                                lhs,
-                            )?,
-                        });
-                    }
-                }
-                _ if expression_matches_table(
-                    rhs,
-                    table_reference,
-                    table_references,
-                    subqueries,
-                ) =>
-                {
-                    let selectivity = estimate_constraint_selectivity(
-                        schema,
-                        table_reference,
-                        None,
-                        operator,
-                        null_matching(lhs),
-                        None,
-                        params,
-                        false,
-                    );
-                    tracing::debug!(
-                        table = table_reference.table.name(),
-                        where_clause_pos = i,
-                        operator = ?operator,
-                        lhs_mask = ?table_mask_from_expr(lhs, table_references, subqueries)?,
-                        selectivity,
-                        "expr constraint (rhs matches table)"
-                    );
-                    cs.constraints.push(Constraint {
-                        where_clause_pos: (i, BinaryExprSide::Lhs),
-                        operator: opposite_cmp_op(operator),
-                        table_col_pos: None,
-                        expr: Some(rhs.clone()),
-                        constraining_expr: None,
-                        lhs_mask: table_mask_from_expr(lhs, table_references, subqueries)?,
-                        selectivity,
-                        usable: true,
-                        outer_join_compatible,
-                        is_rowid: false,
-                        comparison_affinity: cmp_aff,
-                        null_matching: null_matching(lhs),
-                        collation: cmp_collation,
-                        constraining_expr_changes_within_statement: changes_within_statement(lhs)?,
-                    });
-                }
-                _ => {}
-            };
+                cs.constraints.push(Constraint {
+                    where_clause_pos: (i, side),
+                    operator: constraint_operator,
+                    table_col_pos,
+                    expr,
+                    constraining_expr: None,
+                    lhs_mask,
+                    selectivity,
+                    usable: true,
+                    outer_join_compatible,
+                    is_rowid,
+                    comparison_affinity: cmp_aff,
+                    null_matching: null_matching(constraining),
+                    collation: cmp_collation,
+                    constraining_expr_changes_within_statement: changes_within_statement(
+                        constraining,
+                    )?,
+                });
+            }
         }
 
         // IN expressions are handled separately from binary expressions above because:
@@ -1180,53 +1037,28 @@ pub fn table_constraints_from_where_clause(
                 )
             })?);
 
-            match lhs.as_ref() {
-                ast::Expr::Column { table, column, .. }
-                    if *table == table_reference.internal_id =>
-                {
-                    let is_rowid = rowid_alias_column == Some(*column);
-                    cs.constraints.push(Constraint {
-                        where_clause_pos: (i, BinaryExprSide::Rhs),
-                        operator: ConstraintOperator::In {
-                            not: *not,
-                            estimated_values,
-                        },
-                        table_col_pos: Some(*column),
-                        expr: None,
-                        constraining_expr: None,
-                        lhs_mask: rhs_mask,
-                        selectivity,
-                        usable: false, // IN uses a separate seek path, not the range-seek model
-                        outer_join_compatible: can_use_before_null_extension(false),
-                        is_rowid,
-                        comparison_affinity: cmp_aff,
-                        null_matching: false,
-                        collation: cmp_collation,
-                        constraining_expr_changes_within_statement: rhs_changes_within_statement,
-                    });
-                }
-                ast::Expr::RowId { table, .. } if *table == table_reference.internal_id => {
-                    cs.constraints.push(Constraint {
-                        where_clause_pos: (i, BinaryExprSide::Rhs),
-                        operator: ConstraintOperator::In {
-                            not: *not,
-                            estimated_values,
-                        },
-                        table_col_pos: rowid_alias_column,
-                        expr: None,
-                        constraining_expr: None,
-                        lhs_mask: rhs_mask,
-                        selectivity,
-                        usable: false,
-                        outer_join_compatible: can_use_before_null_extension(false),
-                        is_rowid: true,
-                        comparison_affinity: cmp_aff,
-                        null_matching: false,
-                        collation: cmp_collation,
-                        constraining_expr_changes_within_statement: rhs_changes_within_statement,
-                    });
-                }
-                _ => {}
+            if let Some((table_col_pos, is_rowid)) =
+                in_operand_column(lhs, table_reference.internal_id, rowid_alias_column)
+            {
+                cs.constraints.push(Constraint {
+                    where_clause_pos: (i, BinaryExprSide::Rhs),
+                    operator: ConstraintOperator::In {
+                        not: *not,
+                        estimated_values,
+                    },
+                    table_col_pos,
+                    expr: None,
+                    constraining_expr: None,
+                    lhs_mask: rhs_mask,
+                    selectivity,
+                    usable: false, // IN uses a separate seek path, not the range-seek model
+                    outer_join_compatible: can_use_before_null_extension(false),
+                    is_rowid,
+                    comparison_affinity: cmp_aff,
+                    null_matching: false,
+                    collation: cmp_collation,
+                    constraining_expr_changes_within_statement: rhs_changes_within_statement,
+                });
             }
         }
 
@@ -1284,53 +1116,28 @@ pub fn table_constraints_from_where_clause(
                     .flatten();
                 let cmp_collation = Some(in_subquery_collation(subquery)?);
 
-                match lhs_expr.as_ref() {
-                    ast::Expr::Column { table, column, .. }
-                        if *table == table_reference.internal_id =>
-                    {
-                        let is_rowid = rowid_alias_column == Some(*column);
-                        cs.constraints.push(Constraint {
-                            where_clause_pos: (i, BinaryExprSide::Rhs),
-                            operator: ConstraintOperator::In {
-                                not: *not_in,
-                                estimated_values,
-                            },
-                            table_col_pos: Some(*column),
-                            expr: None,
-                            constraining_expr: None,
-                            lhs_mask: TableMask::default(), // non-correlated = no dependencies
-                            selectivity,
-                            usable: false, // IN uses a separate seek path (consider_in_list_seek)
-                            outer_join_compatible: can_use_before_null_extension(false),
-                            is_rowid,
-                            comparison_affinity: cmp_aff,
-                            null_matching: false,
-                            collation: cmp_collation,
-                            constraining_expr_changes_within_statement: false,
-                        });
-                    }
-                    ast::Expr::RowId { table, .. } if *table == table_reference.internal_id => {
-                        cs.constraints.push(Constraint {
-                            where_clause_pos: (i, BinaryExprSide::Rhs),
-                            operator: ConstraintOperator::In {
-                                not: *not_in,
-                                estimated_values,
-                            },
-                            table_col_pos: rowid_alias_column,
-                            expr: None,
-                            constraining_expr: None,
-                            lhs_mask: TableMask::default(),
-                            selectivity,
-                            usable: false,
-                            outer_join_compatible: can_use_before_null_extension(false),
-                            is_rowid: true,
-                            comparison_affinity: cmp_aff,
-                            null_matching: false,
-                            collation: cmp_collation,
-                            constraining_expr_changes_within_statement: false,
-                        });
-                    }
-                    _ => {}
+                if let Some((table_col_pos, is_rowid)) =
+                    in_operand_column(lhs_expr, table_reference.internal_id, rowid_alias_column)
+                {
+                    cs.constraints.push(Constraint {
+                        where_clause_pos: (i, BinaryExprSide::Rhs),
+                        operator: ConstraintOperator::In {
+                            not: *not_in,
+                            estimated_values,
+                        },
+                        table_col_pos,
+                        expr: None,
+                        constraining_expr: None,
+                        lhs_mask: TableMask::default(), // non-correlated = no dependencies
+                        selectivity,
+                        usable: false, // IN uses a separate seek path (consider_in_list_seek)
+                        outer_join_compatible: can_use_before_null_extension(false),
+                        is_rowid,
+                        comparison_affinity: cmp_aff,
+                        null_matching: false,
+                        collation: cmp_collation,
+                        constraining_expr_changes_within_statement: false,
+                    });
                 }
             }
         }
@@ -1448,6 +1255,23 @@ pub fn table_constraints_from_where_clause(
     });
     cs.temporary_index_terms = automatic_index_terms(table_reference, &cs, schema);
     Ok(cs)
+}
+
+/// The position of the column and whether it is the rowid, for the left
+/// operand of `x IN (...)` when the operand is a column or the rowid of the
+/// table `table_id`.
+fn in_operand_column(
+    operand: &ast::Expr,
+    table_id: TableInternalId,
+    rowid_alias_column: Option<usize>,
+) -> Option<(Option<usize>, bool)> {
+    match operand {
+        ast::Expr::Column { table, column, .. } if *table == table_id => {
+            Some((Some(*column), rowid_alias_column == Some(*column)))
+        }
+        ast::Expr::RowId { table, .. } if *table == table_id => Some((rowid_alias_column, true)),
+        _ => None,
+    }
 }
 
 /// The collation in `slot`, deciding it with `decide` if it is not decided yet.
@@ -2493,28 +2317,8 @@ fn find_best_index_for_constraint(
 ) -> (Option<Arc<Index>>, Vec<RangeConstraintRef>) {
     // Handle implicit rowid (no alias column, table_col_pos is None)
     if is_rowid && table_col_pos.is_none() {
-        let constraint_ref = RangeConstraintRef {
-            table_col_pos: None,
-            index_col_pos: 0,
-            sort_order: SortOrder::Asc,
-            nulls_order: ast::NullsOrder::First,
-            eq: if operator.as_ast_operator() == Some(ast::Operator::Equals) {
-                Some(EqConstraintRef {
-                    constraint_pos: 0,
-                    null_matching: false,
-                })
-            } else {
-                None
-            },
-            lower_bound: match operator.as_ast_operator() {
-                Some(ast::Operator::Greater | ast::Operator::GreaterEquals) => Some(0),
-                _ => None,
-            },
-            upper_bound: match operator.as_ast_operator() {
-                Some(ast::Operator::Less | ast::Operator::LessEquals) => Some(0),
-                _ => None,
-            },
-        };
+        let constraint_ref =
+            single_constraint_ref(None, SortOrder::Asc, ast::NullsOrder::First, operator);
         return (None, vec![constraint_ref]);
     }
 
@@ -2524,28 +2328,12 @@ fn find_best_index_for_constraint(
 
     // Check rowid index first if this is a rowid constraint
     if rowid_alias_column == Some(col_pos) {
-        let constraint_ref = RangeConstraintRef {
-            table_col_pos: Some(col_pos),
-            index_col_pos: 0,
-            sort_order: SortOrder::Asc,
-            nulls_order: ast::NullsOrder::First,
-            eq: if operator.as_ast_operator() == Some(ast::Operator::Equals) {
-                Some(EqConstraintRef {
-                    constraint_pos: 0,
-                    null_matching: false,
-                })
-            } else {
-                None
-            },
-            lower_bound: match operator.as_ast_operator() {
-                Some(ast::Operator::Greater | ast::Operator::GreaterEquals) => Some(0),
-                _ => None,
-            },
-            upper_bound: match operator.as_ast_operator() {
-                Some(ast::Operator::Less | ast::Operator::LessEquals) => Some(0),
-                _ => None,
-            },
-        };
+        let constraint_ref = single_constraint_ref(
+            Some(col_pos),
+            SortOrder::Asc,
+            ast::NullsOrder::First,
+            operator,
+        );
         return (None, vec![constraint_ref]);
     }
 
@@ -2570,28 +2358,12 @@ fn find_best_index_for_constraint(
                 // For multi-index OR, we prefer indexes where the constraint column
                 // is the first column (leftmost prefix)
                 if idx_col_pos == 0 && index.columns[0].collation == comparison_collation {
-                    let constraint_ref = RangeConstraintRef {
-                        table_col_pos: Some(col_pos),
-                        index_col_pos: 0,
-                        sort_order: index.columns[0].order,
-                        nulls_order: index.columns[0].effective_nulls_order(),
-                        eq: if operator.as_ast_operator() == Some(ast::Operator::Equals) {
-                            Some(EqConstraintRef {
-                                constraint_pos: 0,
-                                null_matching: false,
-                            })
-                        } else {
-                            None
-                        },
-                        lower_bound: match operator.as_ast_operator() {
-                            Some(ast::Operator::Greater | ast::Operator::GreaterEquals) => Some(0),
-                            _ => None,
-                        },
-                        upper_bound: match operator.as_ast_operator() {
-                            Some(ast::Operator::Less | ast::Operator::LessEquals) => Some(0),
-                            _ => None,
-                        },
-                    };
+                    let constraint_ref = single_constraint_ref(
+                        Some(col_pos),
+                        index.columns[0].order,
+                        index.columns[0].effective_nulls_order(),
+                        operator,
+                    );
                     return (Some(index.clone()), vec![constraint_ref]);
                 }
             }
@@ -2599,4 +2371,34 @@ fn find_best_index_for_constraint(
     }
 
     (None, vec![])
+}
+
+/// The reference to the single constraint of a one-term branch: the first
+/// column of the index (or the rowid), used as an equality, a lower bound or
+/// an upper bound as `operator` says.
+fn single_constraint_ref(
+    table_col_pos: Option<usize>,
+    sort_order: SortOrder,
+    nulls_order: ast::NullsOrder,
+    operator: ConstraintOperator,
+) -> RangeConstraintRef {
+    let operator = operator.as_ast_operator();
+    RangeConstraintRef {
+        table_col_pos,
+        index_col_pos: 0,
+        sort_order,
+        nulls_order,
+        eq: (operator == Some(ast::Operator::Equals)).then_some(EqConstraintRef {
+            constraint_pos: 0,
+            null_matching: false,
+        }),
+        lower_bound: match operator {
+            Some(ast::Operator::Greater | ast::Operator::GreaterEquals) => Some(0),
+            _ => None,
+        },
+        upper_bound: match operator {
+            Some(ast::Operator::Less | ast::Operator::LessEquals) => Some(0),
+            _ => None,
+        },
+    }
 }
