@@ -1258,3 +1258,113 @@ fn test_rollback_conflict_on_attached_db_closes_savepoints(
     }
     Ok(())
 }
+
+/// SQLITE_FULL rolls back only the failing statement when the statement has a
+/// statement savepoint, and the transaction and its savepoints stay open. A
+/// statement that wrote only to an attached or temp database did not mark its
+/// statement savepoint for error cleanup, so Turso rolled back the whole
+/// transaction, a later `RELEASE b` committed the rows written after the
+/// error, and the final ROLLBACK failed. Each script runs on SQLite and on
+/// Turso, and the result of every statement and the rows after it must match.
+#[test]
+fn test_database_full_on_attached_db_rolls_back_only_the_statement() -> anyhow::Result<()> {
+    let tail: &[&str] = &[
+        "SAVEPOINT a",
+        "INSERT INTO {db}.t VALUES(2,2)",
+        "INSERT INTO {db}.t VALUES(11, zeroblob(5000)), (12, zeroblob(5000)), \
+         (13, zeroblob(5000))",
+        "SAVEPOINT b",
+        "INSERT INTO {db}.t VALUES(3,3)",
+        "ROLLBACK TO b",
+        "INSERT INTO {db}.t VALUES(4,4)",
+        "RELEASE b",
+        "ROLLBACK TO a",
+        "INSERT INTO {db}.t VALUES(5,5)",
+        "INSERT INTO {db}.t VALUES(21, zeroblob(5000)), (22, zeroblob(5000)), \
+         (23, zeroblob(5000))",
+        "SAVEPOINT c",
+        "INSERT INTO {db}.t VALUES(6,6)",
+        "RELEASE c",
+        "ROLLBACK",
+        "BEGIN",
+        "INSERT INTO {db}.t VALUES(7,7)",
+        "INSERT INTO {db}.t VALUES(31, zeroblob(5000)), (32, zeroblob(5000)), \
+         (33, zeroblob(5000))",
+        "COMMIT",
+    ];
+    for (db_name, attach) in [
+        ("aux", Some(true)),
+        ("aux", Some(false)),
+        ("temp", None),
+        ("main", None),
+    ] {
+        let tmp_db = attach_enabled_db(DatabaseOpts::new());
+        let sqlite_dir = TempDir::new()?;
+        let limbo = tmp_db.connect_limbo();
+        let sqlite = RusqliteConnection::open(sqlite_dir.path().join("main.db"))?;
+        let label = format!("{db_name}, attach file: {attach:?}");
+        if let Some(on_disk) = attach {
+            let (limbo_aux, sqlite_aux) = if on_disk {
+                (
+                    tmp_db
+                        .path
+                        .parent()
+                        .unwrap()
+                        .join("full_aux.db")
+                        .to_string_lossy()
+                        .to_string(),
+                    sqlite_dir
+                        .path()
+                        .join("full_aux.db")
+                        .to_string_lossy()
+                        .to_string(),
+                )
+            } else {
+                (":memory:".to_string(), ":memory:".to_string())
+            };
+            limbo.execute(format!("ATTACH '{limbo_aux}' AS aux"))?;
+            sqlite.execute_batch(&format!("ATTACH '{sqlite_aux}' AS aux"))?;
+        }
+        let setup = [
+            "CREATE TABLE {db}.t(a INTEGER PRIMARY KEY, b)",
+            "INSERT INTO {db}.t VALUES(1,1)",
+        ];
+        let rows_sql = format!("SELECT a FROM {db_name}.t ORDER BY a");
+        let mut full_errors = 0;
+        for sql in setup
+            .iter()
+            .chain(tail.iter())
+            .map(|s| s.replace("{db}", db_name))
+        {
+            let limbo_result = limbo.execute(&sql).map_err(|e| e.to_string());
+            let sqlite_result = sqlite.execute_batch(&sql).map_err(|e| e.to_string());
+            if sqlite_result
+                .as_ref()
+                .is_err_and(|e| e.contains("database or disk is full"))
+            {
+                full_errors += 1;
+            }
+            assert_eq!(
+                limbo_result.is_ok(),
+                sqlite_result.is_ok(),
+                "{label}: `{sql}`: turso {limbo_result:?}, sqlite {sqlite_result:?}"
+            );
+            assert_eq!(
+                limbo_exec_rows(&limbo, &rows_sql),
+                sqlite_exec_rows(&sqlite, &rows_sql),
+                "{label}: rows after `{sql}`"
+            );
+            if sql.starts_with("INSERT INTO") && sql.contains("VALUES(1,1)") {
+                // Leave room for the small rows only: the table and the
+                // schema already use the pages below this limit.
+                let page_count: i64 =
+                    sqlite.query_row(&format!("PRAGMA {db_name}.page_count"), [], |r| r.get(0))?;
+                let pragma = format!("PRAGMA {db_name}.max_page_count={}", page_count + 1);
+                limbo_exec_rows(&limbo, &pragma);
+                sqlite.query_row(&pragma, [], |_| Ok(()))?;
+            }
+        }
+        assert_eq!(full_errors, 3, "{label}: every large insert must fail");
+    }
+    Ok(())
+}
