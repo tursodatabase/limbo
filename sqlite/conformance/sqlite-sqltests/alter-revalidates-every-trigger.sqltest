@@ -128,3 +128,50 @@ test rename-and-drop-column-keep-trigger-with-aliases-and-subqueries {
 expect {
     y
 }
+
+setup dqs_dml {
+    .dbconfig dqs_dml on
+}
+
+# With double-quoted string literals on, a double-quoted name that is no
+# column is a string, so the trigger does not fail the ALTER.
+@backend cli
+@setup dqs_dml
+@cross-check-integrity
+test rename-and-drop-column-keep-trigger-with-double-quoted-strings {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(x, z);
+    CREATE TABLE log(v);
+    CREATE TRIGGER tr AFTER INSERT ON t WHEN "1" BEGIN
+        INSERT INTO log VALUES("hello");
+        UPDATE log SET v = "q" WHERE "zz";
+        DELETE FROM log WHERE v = "nope";
+    END;
+    ALTER TABLE u RENAME COLUMN x TO y;
+    ALTER TABLE u RENAME TO u2;
+    ALTER TABLE u2 DROP COLUMN z;
+    INSERT INTO t VALUES(1, 2);
+    SELECT v FROM log;
+}
+expect {
+    hello
+}
+
+# A parenthesized join shows the columns of its tables; with an alias, under
+# the alias.
+@cross-check-integrity
+test rename-keeps-trigger-that-reads-a-parenthesized-join {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(x);
+    CREATE TABLE log(v, w);
+    CREATE TRIGGER tr AFTER UPDATE ON t BEGIN
+        INSERT INTO log SELECT a, v FROM (t JOIN log ON t.a = log.v);
+        INSERT INTO log SELECT j.b, j.w FROM (t JOIN log ON t.a = log.v) AS j;
+    END;
+    ALTER TABLE u RENAME TO u2;
+    ALTER TABLE u2 RENAME COLUMN x TO y;
+    SELECT name FROM pragma_table_info('u2');
+}
+expect {
+    y
+}

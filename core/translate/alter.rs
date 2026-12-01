@@ -5420,7 +5420,22 @@ fn collect_select_table_visible_columns(
             }
             visible
         }
-        ast::SelectTable::Sub(from_clause, _) => collect_from_clause_output_columns(from_clause),
+        ast::SelectTable::Sub(from_clause, alias) => {
+            // A parenthesized join shows the columns of its tables. With an
+            // alias it is a subquery: its columns are qualified by the alias
+            // only, not by the names of the tables inside it.
+            let visible = collect_from_clause_visible_columns(from_clause, cx);
+            let Some(alias) = alias else {
+                return visible;
+            };
+            let qualifier = normalize_ident(alias.name().as_str());
+            let bare: Vec<String> = visible
+                .into_iter()
+                .filter(|name| !name.contains('.'))
+                .collect();
+            let qualified = bare.iter().map(|name| format!("{qualifier}.{name}"));
+            bare.iter().cloned().chain(qualified).collect()
+        }
     }
 }
 
@@ -5514,28 +5529,6 @@ fn collect_qualified_table_visible_columns(
     visible
 }
 
-fn collect_select_output_columns(select: &ast::Select) -> Vec<String> {
-    collect_one_select_output_columns(&select.body.select)
-}
-
-fn collect_from_clause_output_columns(from_clause: &ast::FromClause) -> Vec<String> {
-    collect_select_table_visible_columns_from_output(&from_clause.select)
-}
-
-fn collect_select_table_visible_columns_from_output(
-    select_table: &ast::SelectTable,
-) -> Vec<String> {
-    match select_table {
-        ast::SelectTable::Table(..) | ast::SelectTable::TableCall(..) => Vec::new(),
-        ast::SelectTable::Select { select, .. } => collect_select_output_columns(select),
-        ast::SelectTable::Sub(from_clause, _) => collect_from_clause_output_columns(from_clause),
-    }
-}
-
-fn collect_one_select_output_columns(one_select: &ast::OneSelect) -> Vec<String> {
-    crate::schema::alter_table::output_column_aliases(one_select)
-}
-
 /// Check a single expression node for invalid column references after a DROP COLUMN.
 /// Returns `Some(bad_column_description)` if invalid, `None` if OK.
 fn check_column_ref_valid(
@@ -5546,8 +5539,12 @@ fn check_column_ref_valid(
     match e {
         ast::Expr::Id(col) | ast::Expr::Name(col) => {
             let col_norm = normalize_ident(col.as_str());
+            // With double-quoted string literals enabled, a double-quoted
+            // name that is no column is a string, as when the trigger runs.
+            let is_string_literal = col.quoted_with('"') && cx.resolver.dqs_dml.is_enabled();
             if !valid_columns.contains(&col_norm)
                 && !valid_columns.iter().any(|valid| valid == UNNAMED_COLUMN)
+                && !is_string_literal
             {
                 return Some(col.to_string());
             }
