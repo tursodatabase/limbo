@@ -716,24 +716,7 @@ pub fn has_relevant_triggers_type_only(
     table: &BTreeTable,
 ) -> bool {
     let mut triggers = schema.get_triggers_for_table(namespace, table.name.as_str());
-
-    // Filter triggers by event
-    triggers.any(|trigger| {
-        // Check event matches
-        match (&trigger.event, &event) {
-            (TriggerEvent::Delete, TriggerEvent::Delete) => true,
-            (TriggerEvent::Insert, TriggerEvent::Insert) => true,
-            (TriggerEvent::Update, TriggerEvent::Update) => true,
-            (TriggerEvent::UpdateOf(trigger_cols), TriggerEvent::Update) => {
-                // For UPDATE OF, we need to check if any of the specified columns
-                // are in the UPDATE SET clause
-                let updated_cols =
-                    updated_column_names.expect("UPDATE should contain some updated columns");
-                any_trigger_column_updated(trigger_cols, updated_cols)
-            }
-            _ => false,
-        }
-    })
+    triggers.any(|trigger| trigger_fires_on_event(trigger, &event, updated_column_names))
 }
 
 /// Check if there are any triggers for a given event (regardless of time).
@@ -750,29 +733,8 @@ pub fn get_relevant_triggers_type_and_time<'a>(
 
     // Filter triggers by event
     triggers
-        .filter(move |trigger| -> bool {
-            // Check event matches
-            let event_matches = match (&trigger.event, &event) {
-                (TriggerEvent::Delete, TriggerEvent::Delete) => true,
-                (TriggerEvent::Insert, TriggerEvent::Insert) => true,
-                (TriggerEvent::Update, TriggerEvent::Update) => true,
-                (TriggerEvent::UpdateOf(trigger_cols), TriggerEvent::Update) => {
-                    // For UPDATE OF, we need to check if any of the specified columns
-                    // are in the UPDATE SET clause
-                    if let Some(updated_cols) = updated_column_names {
-                        any_trigger_column_updated(trigger_cols, updated_cols)
-                    } else {
-                        false
-                    }
-                }
-                _ => false,
-            };
-
-            if !event_matches {
-                return false;
-            }
-
-            trigger.time == time
+        .filter(move |trigger| {
+            trigger_fires_on_event(trigger, &event, updated_column_names) && trigger.time == time
         })
         .cloned()
 }
@@ -902,6 +864,7 @@ pub fn has_triggers_including_temp(
         // Check temp schema for triggers that target this database.
         let has_temp = resolver.with_schema(crate::TEMP_DB_ID, |s| {
             s.get_triggers_for_table(NamespaceId::ROOT, table.name.as_str())
+                .filter(|trigger| trigger_fires_on_event(trigger, &event, updated_column_names))
                 .any(|trigger| match trigger.target_database_id {
                     Some(target_db) => target_db == database_id,
                     None => s
@@ -914,6 +877,28 @@ pub fn has_triggers_including_temp(
         }
     }
     false
+}
+
+/// Returns true when `trigger` fires for a statement of kind `event` that
+/// assigns the columns `updated_column_names`.
+fn trigger_fires_on_event(
+    trigger: &Trigger,
+    event: &TriggerEvent,
+    updated_column_names: Option<&[ast::Name]>,
+) -> bool {
+    match (&trigger.event, event) {
+        (TriggerEvent::Delete, TriggerEvent::Delete) => true,
+        (TriggerEvent::Insert, TriggerEvent::Insert) => true,
+        (TriggerEvent::Update, TriggerEvent::Update) => true,
+        (TriggerEvent::UpdateOf(trigger_cols), TriggerEvent::Update) => {
+            // For UPDATE OF, we need to check if any of the specified columns
+            // are in the UPDATE SET clause
+            let updated_cols =
+                updated_column_names.expect("UPDATE should contain some updated columns");
+            any_trigger_column_updated(trigger_cols, updated_cols)
+        }
+        _ => false,
+    }
 }
 
 #[turso_macros::trace_stack(detail = trigger_event_kind(&trigger.event))]
