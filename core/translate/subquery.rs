@@ -1733,6 +1733,39 @@ pub fn emit_from_clause_subqueries(
     tables: &mut TableReferences,
     join_order: &[JoinOrderMember],
 ) -> Result<()> {
+    let (visit_order, outer_table_set) =
+        from_clause_visit_order(program, t_ctx, tables, join_order)?;
+    let from_clause_has_right_or_full_join = tables.has_right_or_full_join();
+
+    for table_index in visit_order {
+        emit_from_clause_table(
+            program,
+            t_ctx,
+            tables,
+            join_order,
+            table_index,
+            from_clause_has_right_or_full_join,
+            &outer_table_set,
+        )?;
+    }
+
+    explain_right_join_passes(program, tables);
+    Ok(())
+}
+
+/// Returns the order in which the tables of a FROM clause are visited, and the
+/// set of tables that are the inner side of an outer join. It also emits
+/// bytecode: the ConstantRow line of the EXPLAIN output, and the code that
+/// pre-materializes the CTEs. This function is not inlined, so that its values
+/// are not in the frame of [emit_from_clause_subqueries] while the subqueries
+/// are emitted.
+#[inline(never)]
+fn from_clause_visit_order(
+    program: &mut ProgramBuilder,
+    t_ctx: &mut TranslateCtx,
+    tables: &mut TableReferences,
+    join_order: &[JoinOrderMember],
+) -> Result<(Vec<usize>, TableMask)> {
     if tables.joined_tables().is_empty() {
         emit_explain!(program, false, EqpDetail::ConstantRow);
     }
@@ -1742,7 +1775,6 @@ pub fn emit_from_clause_subqueries(
     // OpenDup a CTE whose backing table has not been created yet.
     pre_materialize_multi_ref_ctes_in_tables(program, tables, t_ctx, QueryLevel::Current)?;
 
-    let from_clause_has_right_or_full_join = tables.has_right_or_full_join();
     let mut visit_order: Vec<usize> = join_order
         .iter()
         .map(|member| member.original_idx)
@@ -1770,21 +1802,7 @@ pub fn emit_from_clause_subqueries(
         .filter(|m| m.is_outer)
         .map(|m| m.original_idx)
         .try_collect()?;
-
-    for table_index in visit_order {
-        emit_from_clause_table(
-            program,
-            t_ctx,
-            tables,
-            join_order,
-            table_index,
-            from_clause_has_right_or_full_join,
-            &outer_table_set,
-        )?;
-    }
-
-    explain_right_join_passes(program, tables);
-    Ok(())
+    Ok((visit_order, outer_table_set))
 }
 
 /// Emits the rows of one table of a FROM clause, if the table is a subquery,
@@ -1805,24 +1823,15 @@ fn emit_from_clause_table(
     from_clause_has_right_or_full_join: bool,
     outer_table_set: &TableMask,
 ) -> Result<()> {
-    allocate_cursors_read_by_lateral_subquery(program, t_ctx, tables, join_order, table_index)?;
-    let coroutine_would_rerun =
-        coroutine_would_rerun_for_outer_rows(tables, join_order, table_index);
+    let (execution_mode, reuses_materialized_cte) = prepare_from_clause_table(
+        program,
+        t_ctx,
+        tables,
+        join_order,
+        table_index,
+        from_clause_has_right_or_full_join,
+    )?;
     let table_reference = &mut tables.joined_tables_mut()[table_index];
-    let (execution_mode, reuses_materialized_cte) = match &table_reference.table {
-        Table::FromClauseSubquery(from_clause_subquery) => (
-            Some(choose_from_clause_subquery_execution_mode(
-                &table_reference.op,
-                from_clause_subquery.as_ref(),
-                from_clause_has_right_or_full_join,
-                coroutine_would_rerun,
-            )),
-            from_clause_subquery
-                .cte_id()
-                .is_some_and(|cte_id| program.get_materialized_cte(cte_id).is_some()),
-        ),
-        _ => (None, false),
-    };
     // As in SQLite, the MATERIALIZE step that fills a subquery's table comes
     // before the step that reads the table. A coroutine's body stays below the
     // step that reads it.
@@ -1847,26 +1856,14 @@ fn emit_from_clause_table(
     }
 
     if let Some(execution_mode) = &execution_mode {
-        let JoinedTable {
-            table: Table::FromClauseSubquery(from_clause_subquery),
-            col_used_mask,
-            identifier,
-            internal_id,
-            ..
-        } = table_reference
-        else {
-            unreachable!("only a FROM clause subquery has an execution mode");
-        };
-        let from_clause_subquery = Arc::make_mut(from_clause_subquery);
-        if from_clause_subquery.parenthesized_join_columns.is_some() {
-            keep_used_join_group_columns(from_clause_subquery, col_used_mask, execution_mode);
-        }
-        if !reuse_materialized_cte(program, from_clause_subquery, identifier, *internal_id) {
+        if let Some((from_clause_subquery, internal_id)) =
+            subquery_rows_to_emit(program, table_reference, execution_mode)
+        {
             emit_from_clause_subquery_rows(
                 program,
                 t_ctx,
                 from_clause_subquery,
-                *internal_id,
+                internal_id,
                 execution_mode,
             )?;
         }
@@ -1885,6 +1882,74 @@ fn emit_from_clause_table(
     }
     program.pop_current_parent_explain();
     Ok(())
+}
+
+/// Allocates the cursors that a LATERAL subquery reads, and chooses how a table
+/// of a FROM clause is emitted. Returns the execution mode of a subquery, and
+/// whether the subquery is a reference to a CTE that is already materialized.
+/// This function is not inlined, so that its values are not in the frame of
+/// [emit_from_clause_table] while the subquery is emitted.
+#[inline(never)]
+fn prepare_from_clause_table(
+    program: &mut ProgramBuilder,
+    t_ctx: &mut TranslateCtx,
+    tables: &mut TableReferences,
+    join_order: &[JoinOrderMember],
+    table_index: usize,
+    from_clause_has_right_or_full_join: bool,
+) -> Result<(Option<FromClauseSubqueryExecutionMode>, bool)> {
+    allocate_cursors_read_by_lateral_subquery(program, t_ctx, tables, join_order, table_index)?;
+    let coroutine_would_rerun =
+        coroutine_would_rerun_for_outer_rows(tables, join_order, table_index);
+    let table_reference = &tables.joined_tables()[table_index];
+    Ok(match &table_reference.table {
+        Table::FromClauseSubquery(from_clause_subquery) => (
+            Some(choose_from_clause_subquery_execution_mode(
+                &table_reference.op,
+                from_clause_subquery.as_ref(),
+                from_clause_has_right_or_full_join,
+                coroutine_would_rerun,
+            )),
+            from_clause_subquery
+                .cte_id()
+                .is_some_and(|cte_id| program.get_materialized_cte(cte_id).is_some()),
+        ),
+        _ => (None, false),
+    })
+}
+
+/// Returns the subquery of a table of a FROM clause and its table id, if its
+/// rows must be emitted. A subquery that is a reference to a CTE that is
+/// already materialized reuses the rows of the earlier reference, and gives
+/// nothing. For such a subquery, this function emits the code that reuses the
+/// rows, through [reuse_materialized_cte]. This function is not inlined, so
+/// that its values are not in the frame of [emit_from_clause_table] while the
+/// subquery is emitted.
+#[inline(never)]
+fn subquery_rows_to_emit<'a>(
+    program: &mut ProgramBuilder,
+    table_reference: &'a mut JoinedTable,
+    execution_mode: &FromClauseSubqueryExecutionMode,
+) -> Option<(&'a mut FromClauseSubquery, TableInternalId)> {
+    let JoinedTable {
+        table: Table::FromClauseSubquery(from_clause_subquery),
+        col_used_mask,
+        identifier,
+        internal_id,
+        ..
+    } = table_reference
+    else {
+        unreachable!("only a FROM clause subquery has an execution mode");
+    };
+    let from_clause_subquery = Arc::make_mut(from_clause_subquery);
+    if from_clause_subquery.parenthesized_join_columns.is_some() {
+        keep_used_join_group_columns(from_clause_subquery, col_used_mask, execution_mode);
+    }
+    if reuse_materialized_cte(program, from_clause_subquery, identifier, *internal_id) {
+        None
+    } else {
+        Some((from_clause_subquery, *internal_id))
+    }
 }
 
 /// Lists one table of a FROM clause in the query plan. This function is not
@@ -1958,9 +2023,10 @@ fn keep_used_join_group_columns(
     }
 }
 
-/// Makes a reference to a CTE read the rows that an earlier reference stored,
-/// if the CTE is already materialized. Returns whether it did. In that case,
-/// the subquery is not emitted again.
+/// If the subquery is a reference to a CTE that is already materialized, emits
+/// the code that reuses the rows that an earlier reference stored (a Gosub to
+/// the fill subroutine, and an OpenDup for a later reference). Returns whether
+/// it did. In that case, the subquery is not emitted again.
 #[inline(never)]
 fn reuse_materialized_cte(
     program: &mut ProgramBuilder,
@@ -2031,56 +2097,91 @@ fn emit_from_clause_subquery_rows(
     internal_id: TableInternalId,
     execution_mode: &FromClauseSubqueryExecutionMode,
 ) -> Result<()> {
-    let result_columns_start = match execution_mode {
-        FromClauseSubqueryExecutionMode::Coroutine => Some(emit_from_clause_subquery(
-            program,
-            from_clause_subquery.plan.as_mut(),
-            t_ctx,
-        )?),
-        FromClauseSubqueryExecutionMode::MaterializedTable => {
-            let (result_columns_start, cursor_id, shared_table) = program
-                .with_materialization_eqp(
-                    from_clause_subquery.cte_id(),
-                    &from_clause_subquery.name,
-                    |program| {
-                        emit_materialized_subquery_table(
-                            program,
-                            from_clause_subquery.plan.as_mut(),
-                            t_ctx,
-                            &from_clause_subquery.columns,
-                        )
-                    },
+    let result_columns_start =
+        match execution_mode {
+            FromClauseSubqueryExecutionMode::Coroutine => Some(emit_from_clause_subquery(
+                program,
+                from_clause_subquery.plan.as_mut(),
+                t_ctx,
+            )?),
+            FromClauseSubqueryExecutionMode::MaterializedTable => Some(
+                emit_materialized_table_rows(program, t_ctx, from_clause_subquery)?,
+            ),
+            FromClauseSubqueryExecutionMode::DirectMaterializedIndex(direct_index) => {
+                emit_direct_index_rows(
+                    program,
+                    t_ctx,
+                    from_clause_subquery,
+                    internal_id,
+                    direct_index,
                 )?;
-            from_clause_subquery.materialized_cursor_id = Some(cursor_id);
-            if let (Some(cte_id), Some(cte_info)) = (from_clause_subquery.cte_id(), shared_table) {
-                program.register_materialized_cte(cte_id, cte_info);
+                None
             }
-            Some(result_columns_start)
-        }
-        FromClauseSubqueryExecutionMode::DirectMaterializedIndex(direct_index) => {
-            program.with_materialization_eqp(
-                from_clause_subquery.cte_id(),
-                &from_clause_subquery.name,
-                |program| {
-                    emit_indexed_materialized_subquery(
-                        program,
-                        from_clause_subquery.plan.as_mut(),
-                        t_ctx,
-                        internal_id,
-                        direct_index.index.clone(),
-                        direct_index.affinity_str.clone(),
-                    )
-                },
-            )?;
-            None
-        }
-    };
+        };
 
     from_clause_subquery.result_columns_start_reg = result_columns_start;
     if let Some(result_columns_start) = result_columns_start {
         program.set_subquery_result_reg(internal_id, result_columns_start);
     }
     Ok(())
+}
+
+/// Emits a FROM clause subquery into an ephemeral table, and records its
+/// cursor. Returns the first register of its result columns. This function is
+/// not inlined, so that its values are not in the frame of
+/// [emit_from_clause_subquery_rows] while a subquery in coroutine mode is
+/// emitted.
+#[inline(never)]
+fn emit_materialized_table_rows(
+    program: &mut ProgramBuilder,
+    t_ctx: &mut TranslateCtx,
+    from_clause_subquery: &mut FromClauseSubquery,
+) -> Result<usize> {
+    let (result_columns_start, cursor_id, shared_table) = program.with_materialization_eqp(
+        from_clause_subquery.cte_id(),
+        &from_clause_subquery.name,
+        |program| {
+            emit_materialized_subquery_table(
+                program,
+                from_clause_subquery.plan.as_mut(),
+                t_ctx,
+                &from_clause_subquery.columns,
+            )
+        },
+    )?;
+    from_clause_subquery.materialized_cursor_id = Some(cursor_id);
+    if let (Some(cte_id), Some(cte_info)) = (from_clause_subquery.cte_id(), shared_table) {
+        program.register_materialized_cte(cte_id, cte_info);
+    }
+    Ok(result_columns_start)
+}
+
+/// Emits a FROM clause subquery directly into an ephemeral index. This
+/// function is not inlined, so that its values are not in the frame of
+/// [emit_from_clause_subquery_rows] while a subquery in coroutine mode is
+/// emitted.
+#[inline(never)]
+fn emit_direct_index_rows(
+    program: &mut ProgramBuilder,
+    t_ctx: &mut TranslateCtx,
+    from_clause_subquery: &mut FromClauseSubquery,
+    internal_id: TableInternalId,
+    direct_index: &DirectMaterializedSubquery,
+) -> Result<()> {
+    program.with_materialization_eqp(
+        from_clause_subquery.cte_id(),
+        &from_clause_subquery.name,
+        |program| {
+            emit_indexed_materialized_subquery(
+                program,
+                from_clause_subquery.plan.as_mut(),
+                t_ctx,
+                internal_id,
+                direct_index.index.clone(),
+                direct_index.affinity_str.clone(),
+            )
+        },
+    )
 }
 
 /// Lists each RIGHT JOIN pass in the query plan, after the plans of the normal
@@ -2346,6 +2447,7 @@ fn new_subquery_translate_ctx<'a>(
 /// This skips the intermediate EphemeralTable when we only need seek access and do
 /// not need table-backed sharing via OpenDup. Result columns for this path are read
 /// back from the index using `pos_in_table` mapping rather than raw index position.
+#[inline(never)]
 fn emit_indexed_materialized_subquery(
     program: &mut ProgramBuilder,
     plan: &mut Plan,
@@ -2403,6 +2505,7 @@ fn emit_indexed_materialized_subquery(
     Ok(())
 }
 
+#[inline(never)]
 fn emit_materialized_subquery_table(
     program: &mut ProgramBuilder,
     plan: &mut Plan,
@@ -2521,8 +2624,15 @@ fn emit_compound_subquery(
     plan: &mut Plan,
     resolver: &Resolver,
 ) -> Result<Option<usize>> {
-    let resolver = resolver.fork_with_expr_cache();
+    let resolver = fork_resolver_boxed(resolver);
     emit_program_for_compound_select(program, &resolver, plan)
+}
+
+/// Forks a resolver into a Box. This function is not inlined, so that the
+/// large [Resolver] is made in this frame, and not in the frame of the caller.
+#[inline(never)]
+fn fork_resolver_boxed<'a>(resolver: &Resolver<'a>) -> Box<Resolver<'a>> {
+    Box::new(resolver.fork_with_expr_cache())
 }
 
 /// Translate a subquery that is not part of the FROM clause.
