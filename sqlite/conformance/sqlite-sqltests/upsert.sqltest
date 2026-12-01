@@ -1635,3 +1635,25 @@ test upsert-excluded-reads-the-generated-rowid {
 expect {
     1|10|b22
 }
+
+@cross-check-integrity
+test upsert-excluded-reads-a-column-named-rowid {
+    CREATE TABLE p(a INTEGER PRIMARY KEY, rowid TEXT);
+    INSERT INTO p VALUES (1, 'x');
+    INSERT INTO p VALUES (1, 'y') ON CONFLICT DO UPDATE SET rowid = excluded.rowid;
+    SELECT * FROM p;
+}
+expect {
+    1|y
+}
+
+@cross-check-integrity
+test upsert-do-update-reads-a-column-named-oid {
+    CREATE TABLE p(a INTEGER PRIMARY KEY, oid TEXT, b TEXT);
+    INSERT INTO p VALUES (1, 'x', 'b');
+    INSERT INTO p VALUES (1, 'y', 'c') ON CONFLICT DO UPDATE SET oid = excluded.oid || p.oid || oid, b = excluded.rowid || p._rowid_ || rowid;
+    SELECT * FROM p;
+}
+expect {
+    1|yxx|111
+}
