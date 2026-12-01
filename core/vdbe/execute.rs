@@ -6367,10 +6367,7 @@ pub fn op_program(
                                 return Err(LimboError::Busy.into());
                             }
                         },
-                        Err(error)
-                            if error.is_constraint_failure()
-                                && !error.is_foreign_key_constraint() =>
-                        {
+                        Err(error) if error.takes_statement_conflict_clause() => {
                             if program.resolve_type != ResolveType::Ignore {
                                 subprogram_aborted = true;
                                 finish_subprogram(
@@ -17562,6 +17559,49 @@ pub fn op_rename_table(
                 let trigger = Arc::make_mut(trigger_arc);
                 rewrite_trigger_for_table_rename(&conn, trigger, &normalized_from, &normalized_to);
             }
+
+            // The same temp views whose stored text the ALTER TABLE
+            // program rewrote (see temp_views_after_table_rename).
+            if namespace.is_root() {
+                let db_name = conn
+                    .namespace_name(*db)
+                    .unwrap_or_else(|| "main".to_string());
+                let main_has_table = *db != crate::MAIN_DB_ID
+                    && conn.with_schema(crate::MAIN_DB_ID, |main| {
+                        main.get_table(NamespaceId::ROOT, &normalized_from)
+                            .is_some()
+                    });
+                let unqualified_names_table =
+                    crate::translate::alter::temp_view_names_renamed_table(
+                        *db,
+                        temp_shadows_old_name,
+                        main_has_table,
+                    );
+                let mut view_rewrites = Vec::new();
+                for (view_name, view) in schema.views(NamespaceId::ROOT) {
+                    if let Some(rewrite) =
+                        crate::schema::alter_table::rewrite_temp_view_sql_for_table_rename(
+                            conn.dialect().as_ref(),
+                            &view.sql,
+                            &normalized_from,
+                            to,
+                            &db_name,
+                            unqualified_names_table,
+                        )?
+                    {
+                        view_rewrites.push((view_name.to_string(), rewrite));
+                    }
+                }
+                for (view_name, (new_sql, new_select)) in view_rewrites {
+                    let view = Arc::make_mut(
+                        schema
+                            .view_mut(NamespaceId::ROOT, &view_name)
+                            .expect("view being rewritten should be in schema"),
+                    );
+                    view.sql = new_sql;
+                    view.select_stmt = new_select;
+                }
+            }
             Ok(())
         })??;
     }
@@ -17755,17 +17795,39 @@ pub fn op_drop_column(
         if !dependents.is_empty() {
             return Err(LimboError::dependent_objects(dropped, dependents));
         }
-        for (view_name, view) in schema.views(*namespace) {
-            let view_select_sql = select_from_view_sql(&conn, *db, schema, *namespace, view_name);
-            let _ = conn.prepare(view_select_sql.as_str()).map_err(|e| {
-                LimboError::ParseError(format!(
-                    "cannot drop column \"{}\": referenced in VIEW {view_name}: {}. {e}",
-                    column_name, view.sql,
-                ))
-            })?;
+        if !conn.dialect().alter_table_checks_every_view() {
+            for (view_name, view) in schema.views(*namespace) {
+                let view_select_sql =
+                    select_from_view_sql(&conn, *db, schema, *namespace, view_name);
+                let _ = conn.prepare(view_select_sql.as_str()).map_err(|e| {
+                    LimboError::ParseError(format!(
+                        "cannot drop column \"{}\": referenced in VIEW {view_name}: {}. {e}",
+                        column_name, view.sql,
+                    ))
+                })?;
+            }
         }
         Ok(())
     })?;
+    if conn.dialect().alter_table_checks_every_view() {
+        // Like SQLite, check every view of the database and of temp after the
+        // drop, and name the view in SQLite's words.
+        let views = crate::translate::alter::collect_views_for_alter_target(
+            &conn,
+            crate::namespace::NamespaceRef {
+                database_id: *db,
+                id: *namespace,
+            },
+        );
+        if let Some((view_name, message)) =
+            crate::translate::alter::first_view_that_fails_to_prepare(&conn, &views, |_| true)
+        {
+            return Err(LimboError::ParseError(format!(
+                "error in view {view_name} after drop column: {message}"
+            ))
+            .into());
+        }
+    }
 
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
@@ -17816,7 +17878,7 @@ fn views_broken_by_dropped_column(
 /// A statement that reads view `view_name` of `namespace` in database `db`,
 /// named so that it resolves without a search path: by the namespace's name
 /// when the namespace is stored, else by the database's name.
-fn select_from_view_sql(
+pub(crate) fn select_from_view_sql(
     conn: &Connection,
     db: usize,
     schema: &crate::schema::Schema,
@@ -17940,6 +18002,7 @@ pub fn op_alter_column(
                         *namespace,
                         table_name.as_str(),
                         &target_db_name,
+                        None,
                         &old_column_name,
                         &new_name,
                     )? {
@@ -17958,6 +18021,18 @@ pub fn op_alter_column(
         )?;
         // Also search temp schema for views referencing the renamed column.
         if *db != crate::TEMP_DB_ID {
+            let target_columns: Vec<String> = conn.with_schema(*db, |schema| {
+                schema
+                    .get_table(*namespace, &normalized_table_name)
+                    .map(|table| {
+                        table
+                            .columns()
+                            .iter()
+                            .filter_map(|column| column.name.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            });
             let temp_rewrites = conn.with_schema(
                 crate::TEMP_DB_ID,
                 |schema| -> crate::Result<Vec<(NamespaceRef, String, RewrittenView)>> {
@@ -17970,6 +18045,7 @@ pub fn op_alter_column(
                             NamespaceId::ROOT,
                             table_name.as_str(),
                             &target_db_name,
+                            Some(&target_columns),
                             &old_column_name,
                             &new_name,
                         )? {
@@ -18198,10 +18274,20 @@ pub fn op_alter_column(
                     let view_select_sql =
                         select_from_view_sql(&conn, *db, schema, NamespaceId::ROOT, view_name);
                     let _ = conn.prepare(view_select_sql.as_str()).map_err(|e| {
-                        LimboError::ParseError(format!(
-                            "cannot rename column \"{}\": referenced in VIEW {view_name}: {}. {e}",
-                            old_column_name, view.sql,
-                        ))
+                        if conn.dialect().alter_table_checks_every_view() {
+                            let message = match e {
+                                LimboError::ParseError(message) => message,
+                                other => other.to_string(),
+                            };
+                            LimboError::ParseError(format!(
+                                "error in view {view_name} after rename: {message}"
+                            ))
+                        } else {
+                            LimboError::ParseError(format!(
+                                "cannot rename column \"{}\": referenced in VIEW {view_name}: {}. {e}",
+                                old_column_name, view.sql,
+                            ))
+                        }
                     })?;
                 }
                 Ok(())

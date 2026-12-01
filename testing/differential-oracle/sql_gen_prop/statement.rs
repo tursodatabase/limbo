@@ -112,8 +112,8 @@ impl fmt::Display for SqlStatement {
 impl SqlStatement {
     /// Returns true if this is a SELECT statement with LIMIT but no ORDER BY.
     ///
-    /// Such queries may return different rows between database implementations
-    /// since the order is undefined.
+    /// Unspecified by SQL: which rows LIMIT keeps without ORDER BY, so such
+    /// queries may return different rows in different engines.
     pub fn has_unordered_limit(&self) -> bool {
         match self {
             SqlStatement::Select(s) => s.has_unordered_limit(),

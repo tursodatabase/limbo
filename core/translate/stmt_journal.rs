@@ -332,7 +332,14 @@ pub(crate) fn set_update_stmt_journal_flags(
     let may_abort = has_returning
         || has_materialized_views
         || has_index_method
-        || has_fks
+        || update_checks_fks(
+            connection,
+            resolver,
+            plan,
+            &btree_table,
+            &updated_cols,
+            any_replace,
+        )?
         || constraint_may_abort(
             has_statement_conflict,
             or_conflict,
@@ -346,6 +353,49 @@ pub(crate) fn set_update_stmt_journal_flags(
         );
     program.set_may_abort(may_abort);
     Ok(())
+}
+
+/// Whether an UPDATE checks a foreign key: it assigns a child key column of the table,
+/// it may change a parent key that another table references, or it may delete a row
+/// that another table references by a REPLACE conflict resolution. As in SQLite
+/// (sqlite3FkRequired), an UPDATE that changes no key column and deletes no row checks
+/// no foreign key, so a foreign key does not make it abort.
+pub(crate) fn update_checks_fks(
+    connection: &Connection,
+    resolver: &Resolver,
+    plan: &UpdatePlan,
+    btree_table: &crate::schema::BTreeTable,
+    updated_cols: &ColumnMask,
+    any_replace: bool,
+) -> Result<bool> {
+    if !connection.foreign_keys_enabled() {
+        return Ok(false);
+    }
+    // A REPLACE deletes the conflicting row and checks the foreign keys that reference
+    // it. When that check fails, the statement must roll back the delete.
+    let namespace = plan.target_table.namespace;
+    if any_replace
+        && resolver.with_schema(namespace.database_id, |s| {
+            s.any_resolved_fks_referencing(namespace.id, &btree_table.name.to_ascii_lowercase())
+        })
+    {
+        return Ok(true);
+    }
+    let affected_cols = btree_table.columns_affected_by_update(updated_cols)?;
+    if btree_table
+        .foreign_keys
+        .iter()
+        .any(|fk| fk.child_key_assigned(btree_table, &affected_cols))
+    {
+        return Ok(true);
+    }
+    let parent_fks = crate::translate::fkeys::affected_parent_fks_for_update(
+        resolver,
+        btree_table,
+        updated_cols,
+        plan.target_table.namespace,
+    )?;
+    Ok(!parent_fks.is_empty())
 }
 
 /// Set multi_write / may_abort for DELETE statements.

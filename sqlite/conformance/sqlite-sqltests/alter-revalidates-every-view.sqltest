@@ -1,0 +1,145 @@
+@database :memory:
+
+# ALTER TABLE ... RENAME TO, RENAME COLUMN and DROP COLUMN check every view of
+# the altered database and of temp, as SQLite does. A view that no longer
+# resolves fails the ALTER even when it does not read the altered table.
+
+test rename-table-rejects-view-of-dropped-table {
+    CREATE TABLE t(a, b);
+    CREATE TABLE z(x);
+    CREATE VIEW v AS SELECT x FROM z;
+    DROP TABLE z;
+    ALTER TABLE t RENAME TO t2;
+}
+expect error {
+    error in view v: no such table: main.z
+}
+
+test rename-column-rejects-view-of-missing-column {
+    CREATE TABLE t(a, b);
+    CREATE TABLE z(x);
+    CREATE VIEW v AS SELECT x FROM z;
+    DROP TABLE z;
+    CREATE TABLE z(y);
+    ALTER TABLE t RENAME COLUMN a TO aa;
+}
+expect error {
+    error in view v: no such column: x
+}
+
+test drop-column-rejects-view-of-dropped-view {
+    CREATE TABLE t(a, b);
+    CREATE TABLE z(x);
+    CREATE VIEW v AS SELECT x FROM z;
+    CREATE VIEW w AS SELECT * FROM v;
+    DROP VIEW v;
+    ALTER TABLE t DROP COLUMN a;
+}
+expect error {
+    error in view w: no such table: main.v
+}
+
+test rename-column-rejects-temp-view-of-dropped-table {
+    CREATE TABLE t(a, b);
+    CREATE TABLE z(x);
+    CREATE TEMP VIEW v AS SELECT x FROM z;
+    DROP TABLE z;
+    ALTER TABLE t RENAME COLUMN a TO aa;
+}
+expect error {
+    error in view v: no such table: z
+}
+
+test rename-table-names-the-view-that-is-broken {
+    CREATE TABLE t(a, b);
+    CREATE TABLE z(x);
+    CREATE VIEW v AS SELECT x FROM z;
+    CREATE VIEW w AS SELECT * FROM v;
+    DROP TABLE z;
+    CREATE TABLE z(y);
+    ALTER TABLE t RENAME TO t2;
+}
+expect error {
+    error in view v: no such column: x
+}
+
+test drop-column-rejects-view-that-reads-the-column {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT b FROM t;
+    CREATE VIEW w AS SELECT * FROM v;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in view v after drop column: no such column: b
+}
+
+test drop-column-rejects-temp-view-that-reads-the-column {
+    CREATE TABLE t(a, b);
+    CREATE TEMP VIEW v AS SELECT u.b FROM t AS u;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in view v after drop column: no such column: u.b
+}
+
+test alter-keeps-valid-views {
+    CREATE TABLE t(a, b, c);
+    CREATE TABLE z(x);
+    INSERT INTO t VALUES(1, 2, 3);
+    INSERT INTO z VALUES(4);
+    CREATE VIEW v AS WITH q(k) AS (SELECT x FROM z) SELECT k FROM q;
+    CREATE VIEW w AS SELECT a, b FROM t;
+    CREATE TEMP VIEW tv AS SELECT x FROM z;
+    ALTER TABLE t RENAME COLUMN a TO aa;
+    ALTER TABLE t DROP COLUMN c;
+    ALTER TABLE t RENAME TO t2;
+    SELECT * FROM v, w, tv;
+}
+expect {
+    4|1|2|4
+}
+
+# RENAME TO and RENAME COLUMN rewrite the temp views that read the table, so
+# the temp views still resolve at the next ALTER.
+@cross-check-integrity
+test rename-table-rewrites-temp-views {
+    CREATE TABLE u(x, z);
+    CREATE TABLE w(p, q);
+    CREATE TEMP VIEW v AS SELECT x FROM u;
+    CREATE TEMP VIEW v2 AS SELECT z FROM main.u;
+    ALTER TABLE u RENAME TO u2;
+    ALTER TABLE w RENAME COLUMN p TO p2;
+    INSERT INTO u2 VALUES(1, 2);
+    SELECT * FROM v, v2;
+}
+expect {
+    1|2
+}
+
+@cross-check-integrity
+test rename-column-rewrites-temp-views {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(x);
+    CREATE TEMP VIEW v AS SELECT b FROM main.t WHERE b > 0;
+    CREATE TEMP VIEW v2 AS SELECT t.b AS c FROM t;
+    ALTER TABLE t RENAME COLUMN b TO b2;
+    ALTER TABLE u RENAME TO u2;
+    INSERT INTO t VALUES(1, 2);
+    SELECT b2, c FROM v, v2;
+}
+expect {
+    2|2
+}
+
+# A temp table hides the main table of the same name from a temp view.
+test rename-table-keeps-temp-view-of-temp-table {
+    CREATE TABLE t(a, b);
+    CREATE TEMP TABLE t(c);
+    CREATE TEMP VIEW v AS SELECT c FROM t;
+    ALTER TABLE main.t RENAME TO t2;
+    INSERT INTO temp.t VALUES(5);
+    SELECT * FROM v;
+}
+expect {
+    5
+}

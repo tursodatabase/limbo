@@ -146,6 +146,17 @@ pub struct Table {
     #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
     pub database: Option<String>,
     pub strict: bool,
+    /// The column lists of the table's PRIMARY KEY and UNIQUE constraints.
+    /// An upsert can name each of them as its conflict target.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Vec::is_empty"))]
+    pub unique_constraints: Vec<Vec<String>>,
+    /// True when a constraint of the table declares ON CONFLICT REPLACE,
+    /// IGNORE or FAIL. Then the rows that a multi-row UPDATE changes depend on
+    /// the order in which the UPDATE visits them.
+    pub has_order_dependent_conflict: bool,
+    /// True when the INTEGER PRIMARY KEY of the table declares ON CONFLICT
+    /// REPLACE.
+    pub rowid_conflict_replace: bool,
 }
 
 impl Table {
@@ -155,16 +166,37 @@ impl Table {
             columns,
             database: None,
             strict: false,
+            unique_constraints: Vec::new(),
+            has_order_dependent_conflict: false,
+            rowid_conflict_replace: false,
         }
     }
 
     pub fn new_strict(name: impl Into<String>, columns: Vec<ColumnDef>) -> Self {
         Self {
-            name: name.into(),
-            columns,
-            database: None,
             strict: true,
+            ..Self::new(name, columns)
         }
+    }
+
+    /// Add the column list of a PRIMARY KEY or UNIQUE constraint.
+    pub fn with_unique_constraint(mut self, columns: Vec<String>) -> Self {
+        self.unique_constraints.push(columns);
+        self
+    }
+
+    /// Mark that a constraint of the table declares ON CONFLICT REPLACE,
+    /// IGNORE or FAIL.
+    pub fn with_order_dependent_conflict(mut self) -> Self {
+        self.has_order_dependent_conflict = true;
+        self
+    }
+
+    /// Mark that the INTEGER PRIMARY KEY of the table declares ON CONFLICT
+    /// REPLACE.
+    pub fn with_rowid_conflict_replace(mut self) -> Self {
+        self.rowid_conflict_replace = true;
+        self
     }
 
     /// Returns the qualified table name (e.g. "aux.t1" or just "t1").
@@ -214,6 +246,8 @@ pub struct Index {
     pub table_name: String,
     pub columns: Vec<String>,
     pub unique: bool,
+    /// True for a partial index (`CREATE INDEX ... WHERE ...`).
+    pub partial: bool,
     #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
     pub database: Option<String>,
 }
@@ -229,12 +263,18 @@ impl Index {
             table_name: table_name.into(),
             columns,
             unique: false,
+            partial: false,
             database: None,
         }
     }
 
     pub fn unique(mut self) -> Self {
         self.unique = true;
+        self
+    }
+
+    pub fn partial(mut self) -> Self {
+        self.partial = true;
         self
     }
 

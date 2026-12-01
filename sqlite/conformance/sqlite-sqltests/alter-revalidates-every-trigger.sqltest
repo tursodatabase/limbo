@@ -1,0 +1,246 @@
+@database :memory:
+
+# SQLite re-resolves every trigger of the schema during ALTER TABLE ... RENAME
+# TO, RENAME COLUMN and DROP COLUMN, and rejects the ALTER when a trigger has a
+# column reference that does not resolve, even when the trigger does not use
+# the altered table. ADD COLUMN does not check the triggers. A bare column name
+# in a trigger never resolves against the trigger's own table: the trigger must
+# write NEW.b or OLD.b.
+
+test rename-column-of-other-table-rejects-trigger-with-bare-when-column {
+    CREATE TABLE t(a, b);
+    CREATE TRIGGER tr AFTER DELETE ON t WHEN b BEGIN SELECT 1; END;
+    CREATE TABLE u(x);
+    ALTER TABLE u RENAME COLUMN x TO y;
+}
+expect error {
+    error in trigger tr: no such column: b
+}
+
+test rename-other-table-rejects-trigger-with-bare-when-column {
+    CREATE TABLE t(a, b);
+    CREATE TRIGGER tr AFTER DELETE ON t WHEN b BEGIN SELECT 1; END;
+    CREATE TABLE u(x);
+    ALTER TABLE u RENAME TO u2;
+}
+expect error {
+    error in trigger tr: no such column: b
+}
+
+test rename-column-of-other-table-rejects-trigger-with-unknown-column {
+    CREATE TABLE t(a);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT nosuch FROM t; END;
+    CREATE TABLE u(x);
+    ALTER TABLE u RENAME COLUMN x TO y;
+}
+expect error {
+    error in trigger tr: no such column: nosuch
+}
+
+test rename-own-table-rejects-trigger-with-bare-body-column {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(x);
+    CREATE TRIGGER tr AFTER DELETE ON t BEGIN INSERT INTO u VALUES(b); END;
+    ALTER TABLE t RENAME TO t2;
+}
+expect error {
+    error in trigger tr: no such column: b
+}
+
+test rename-column-of-own-table-rejects-trigger-with-bare-when-column {
+    CREATE TABLE t(a, b, c);
+    CREATE TRIGGER tr AFTER DELETE ON t WHEN b BEGIN SELECT 1; END;
+    ALTER TABLE t RENAME COLUMN c TO d;
+}
+expect error {
+    error in trigger tr: no such column: b
+}
+
+test drop-column-of-own-table-rejects-trigger-with-bare-when-column {
+    CREATE TABLE t(a, b, c);
+    CREATE TRIGGER tr AFTER DELETE ON t WHEN b BEGIN SELECT 1; END;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    error in trigger tr: no such column: b
+}
+
+test drop-column-of-own-table-rejects-trigger-with-bare-where-column {
+    CREATE TABLE t(a, b, c);
+    CREATE TABLE u(x);
+    CREATE TRIGGER tr AFTER DELETE ON t BEGIN DELETE FROM u WHERE x = b; END;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    error in trigger tr: no such column: b
+}
+
+test add-column-does-not-check-triggers {
+    CREATE TABLE t(a, b);
+    CREATE TRIGGER tr AFTER DELETE ON t WHEN b BEGIN SELECT 1; END;
+    CREATE TABLE u(x);
+    ALTER TABLE u ADD COLUMN y;
+    SELECT name FROM pragma_table_info('u') ORDER BY cid;
+}
+expect {
+    x
+    y
+}
+
+@cross-check-integrity
+test rename-column-of-other-table-keeps-valid-trigger {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(x);
+    CREATE TABLE log(v);
+    CREATE TRIGGER tr AFTER DELETE ON t WHEN old.b BEGIN INSERT INTO log VALUES(old.a); END;
+    ALTER TABLE u RENAME COLUMN x TO y;
+    INSERT INTO t VALUES(1, 1), (2, 0);
+    DELETE FROM t;
+    SELECT v FROM log;
+}
+expect {
+    1
+}
+
+# The check must resolve the names that SQLite resolves: result column aliases
+# in WHERE, GROUP BY, HAVING and ORDER BY, the column1... names of VALUES, the
+# columns that `*` brings out of a subquery, view columns, and the columns of
+# a table-valued function and of the tables to its left.
+@cross-check-integrity
+test rename-and-drop-column-keep-trigger-with-aliases-and-subqueries {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(x, x2);
+    CREATE TABLE log(v);
+    CREATE VIEW vw(p, q) AS SELECT a, b + 1 FROM t;
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+        INSERT INTO log SELECT a AS z FROM t WHERE z > 0 ORDER BY z;
+        INSERT INTO log SELECT count(*) AS n FROM t GROUP BY b HAVING n > 0;
+        INSERT INTO log SELECT column1 FROM (VALUES (1), (2));
+        INSERT INTO log SELECT k FROM (SELECT * FROM (SELECT a AS k FROM t));
+        INSERT INTO log SELECT q FROM vw;
+        INSERT INTO log SELECT j.value FROM t, json_each(t.b) AS j;
+    END;
+    ALTER TABLE u RENAME COLUMN x TO y;
+    ALTER TABLE u RENAME TO u2;
+    ALTER TABLE u2 DROP COLUMN x2;
+    SELECT name FROM pragma_table_info('u2');
+}
+expect {
+    y
+}
+
+setup dqs_dml {
+    .dbconfig dqs_dml on
+}
+
+# With double-quoted string literals on, a double-quoted name that is no
+# column is a string, so the trigger does not fail the ALTER.
+@backend cli
+@setup dqs_dml
+@cross-check-integrity
+test rename-and-drop-column-keep-trigger-with-double-quoted-strings {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(x, z);
+    CREATE TABLE log(v);
+    CREATE TRIGGER tr AFTER INSERT ON t WHEN "1" BEGIN
+        INSERT INTO log VALUES("hello");
+        UPDATE log SET v = "q" WHERE "zz";
+        DELETE FROM log WHERE v = "nope";
+    END;
+    ALTER TABLE u RENAME COLUMN x TO y;
+    ALTER TABLE u RENAME TO u2;
+    ALTER TABLE u2 DROP COLUMN z;
+    INSERT INTO t VALUES(1, 2);
+    SELECT v FROM log;
+}
+expect {
+    hello
+}
+
+# A parenthesized join shows the columns of its tables; with an alias, under
+# the alias.
+@cross-check-integrity
+test rename-keeps-trigger-that-reads-a-parenthesized-join {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(x);
+    CREATE TABLE log(v, w);
+    CREATE TRIGGER tr AFTER UPDATE ON t BEGIN
+        INSERT INTO log SELECT a, v FROM (t JOIN log ON t.a = log.v);
+        INSERT INTO log SELECT j.b, j.w FROM (t JOIN log ON t.a = log.v) AS j;
+    END;
+    ALTER TABLE u RENAME TO u2;
+    ALTER TABLE u2 RENAME COLUMN x TO y;
+    SELECT name FROM pragma_table_info('u2');
+}
+expect {
+    y
+}
+
+# SQLite names a subquery or CTE result column that is a column reference,
+# such as `t.b` or `new.a`, by the column name alone, so the outer query reads
+# it as `s.b` or `b`.
+@cross-check-integrity
+test rename-and-drop-column-keep-trigger-that-reads-qualified-columns-through-a-subquery {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(x, z);
+    CREATE TABLE log(v);
+    CREATE TABLE k(c);
+    INSERT INTO k VALUES(5);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+        INSERT INTO log SELECT s.b FROM (SELECT t.b FROM t) s;
+        INSERT INTO log SELECT b FROM (SELECT t.b FROM t);
+        INSERT INTO log SELECT w.b FROM (WITH w AS (SELECT t.b FROM t) SELECT w.b FROM w) w;
+        INSERT INTO log SELECT m.c FROM (SELECT main.k.c FROM main.k) m;
+    END;
+    ALTER TABLE u RENAME TO u2;
+    ALTER TABLE u2 RENAME COLUMN x TO y;
+    ALTER TABLE u2 DROP COLUMN z;
+    INSERT INTO t VALUES(1, 2);
+    SELECT v FROM log ORDER BY v;
+}
+expect {
+    2
+    2
+    2
+    5
+}
+
+# The trigger does not run here: when it runs, Turso does not yet resolve
+# `n.a` through `(SELECT new.a) n`, which is a separate bug.
+@cross-check-integrity
+test rename-and-drop-column-keep-trigger-that-reads-new-column-through-a-subquery {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(x, z);
+    CREATE TABLE log(v);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+        INSERT INTO log SELECT n.a FROM (SELECT new.a) n;
+    END;
+    ALTER TABLE u RENAME TO u2;
+    ALTER TABLE u2 RENAME COLUMN x TO y;
+    ALTER TABLE u2 DROP COLUMN z;
+    SELECT name FROM pragma_table_info('u2');
+}
+expect {
+    y
+}
+
+# The check does not work out the name SQLite gives a result column such as
+# `b + 0` or the columns of a table-valued function, so any name resolves to
+# them.
+@cross-check-integrity
+test rename-keeps-trigger-that-reads-expression-and-function-columns {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(x);
+    CREATE TABLE log(v);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+        INSERT INTO log SELECT s."b + 0" FROM (SELECT b + 0 FROM t) s;
+        INSERT INTO log SELECT value FROM json_each('[7]');
+    END;
+    ALTER TABLE u RENAME TO u2;
+    INSERT INTO t VALUES(1, 2);
+    SELECT v FROM log ORDER BY v;
+}
+expect {
+    2
+    7
+}

@@ -4,6 +4,9 @@
 //! NULL and empty text, can collapse integer and real values, and loses the
 //! result arity when a query returns no rows. This crate keeps those properties
 //! explicit and compares result rows as a multiset.
+//!
+//! Unspecified by SQL: the order of result rows without ORDER BY. That is why
+//! rows are compared as a multiset.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -351,7 +354,7 @@ pub fn diff_result_sets(left: &ResultSet, right: &ResultSet) -> ResultSetDiff {
 /// Compare two typed result sets as multisets, where in each column `i` with
 /// `chosen[i] == Some(chosen_value)` any two values equal under
 /// `chosen_value` match. Such a column shows one value chosen from several
-/// that compare equal, and SQL leaves open which one (a GROUP BY key under
+/// that compare equal. Unspecified by SQL: which one it shows (a GROUP BY key under
 /// NOCASE may show 'a' or 'A'). Every other column, and every column past
 /// `chosen.len()`, compares exactly.
 pub fn diff_result_sets_with_chosen_values(

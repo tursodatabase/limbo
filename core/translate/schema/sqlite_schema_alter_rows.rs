@@ -20,7 +20,7 @@ use crate::{LimboError, Result, TEMP_DB_ID};
 
 /// Renames a table in every row of `sqlite_schema` of its database, in its
 /// row of `sqlite_sequence`, in the row of its AUTOINCREMENT backing table,
-/// and in the triggers of the temp database.
+/// and in the triggers and views of the temp database.
 pub(super) fn emit_rename_table_rows(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
@@ -53,6 +53,21 @@ pub(super) fn emit_rename_table_rows(
         &[old_name_argument.to_string(), new_name_argument.clone()],
         table.written_old_name,
     );
+    for view in table.temp_views {
+        emit_update_of_stored_sql(
+            program,
+            ctx,
+            &StoredSqlUpdate {
+                database_id: TEMP_DB_ID,
+                object_type: "view",
+                name_for_errors: &view.name,
+                name: &view.name,
+                sql: &view.sql,
+                new_tbl_name: None,
+                statement: table.statement,
+            },
+        )?;
+    }
     if table.is_virtual {
         return Ok(());
     }

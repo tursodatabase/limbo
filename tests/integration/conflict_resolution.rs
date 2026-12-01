@@ -702,6 +702,255 @@ fn test_datatype_mismatch_ignores_conflict_clause(tmp_db: TempDatabase) -> anyho
     Ok(())
 }
 
+/// A STRICT type error is not a conflict that the statement's conflict clause
+/// resolves. SQLite raises it with OP_TypeCheck, which always uses OE_Abort, so
+/// under every clause the statement fails, its changes are undone and the
+/// transaction stays open. The same applies when the type error happens in a
+/// trigger that the statement fires.
+#[turso_macros::test]
+fn test_strict_type_error_ignores_conflict_clause(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    drop(tmp_db);
+
+    let ddl = [
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER) STRICT",
+        "CREATE TABLE log(id INTEGER PRIMARY KEY, v INTEGER) STRICT",
+    ];
+    let mut failures: Vec<String> = Vec::new();
+
+    let trigger_sets: [&[&str]; 2] = [
+        &[],
+        &[
+            "CREATE TRIGGER t_ai AFTER INSERT ON t WHEN new.v = 99 BEGIN \
+             INSERT INTO log VALUES (new.id, 'x'); END",
+            "CREATE TRIGGER t_au AFTER UPDATE ON t WHEN new.v = 99 BEGIN \
+             INSERT INTO log VALUES (new.id, 'x'); END",
+        ],
+    ];
+
+    for triggers in trigger_sets {
+        for clause in ["ROLLBACK", "FAIL", "ABORT", "IGNORE", "REPLACE"] {
+            for failing_sql in [
+                format!("INSERT OR {clause} INTO t VALUES (4, 'x')"),
+                format!("UPDATE OR {clause} t SET v = 'x' WHERE id = 1"),
+                format!("INSERT OR {clause} INTO t VALUES (4, 99)"),
+                format!("UPDATE OR {clause} t SET v = 99 WHERE id = 1"),
+            ] {
+                let label = format!("{failing_sql} with triggers {triggers:?}");
+                let label = label.as_str();
+
+                let limbo_db = TempDatabase::builder()
+                    .with_db_name("strict_type_error.db")
+                    .build();
+                let limbo_conn = limbo_db.connect_limbo();
+                let sqlite_conn = rusqlite::Connection::open_in_memory().unwrap();
+
+                for sql in ddl
+                    .into_iter()
+                    .chain(["INSERT INTO t VALUES (1, 1), (2, 2)"])
+                    .chain(triggers.iter().copied())
+                    .chain(["BEGIN", "INSERT INTO t VALUES (3, 3)"])
+                {
+                    limbo_conn.execute(sql).unwrap();
+                    sqlite_conn.execute_batch(sql).unwrap();
+                }
+
+                let limbo_result = limbo_try_exec(&limbo_conn, &failing_sql);
+                let sqlite_result = sqlite_try_exec(&sqlite_conn, &failing_sql);
+                if limbo_result != sqlite_result {
+                    failures.push(format!(
+                        "[{label}] result: sqlite={sqlite_result:?}, limbo={limbo_result:?}"
+                    ));
+                }
+
+                let limbo_autocommit = limbo_conn.get_auto_commit();
+                let sqlite_autocommit = sqlite_conn.is_autocommit();
+                if limbo_autocommit != sqlite_autocommit {
+                    failures.push(format!(
+                        "[{label}] autocommit: sqlite={sqlite_autocommit}, limbo={limbo_autocommit}"
+                    ));
+                }
+
+                for query in [
+                    "SELECT id, v FROM t ORDER BY id",
+                    "SELECT id, v FROM log ORDER BY id",
+                ] {
+                    if let Some(e) = compare_tables(label, &sqlite_conn, &limbo_conn, query) {
+                        failures.push(e);
+                    }
+                }
+            }
+        }
+    }
+
+    if !failures.is_empty() {
+        panic!(
+            "{} failure(s) in STRICT type error test:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
+    Ok(())
+}
+
+/// An UPDATE that changes no foreign key column checks no foreign key, so a
+/// foreign key does not make it open a statement journal (SQLite's
+/// sqlite3FkRequired). SQLite before 3.54 (rusqlite bundles 3.50.2) then keeps
+/// the rows that the statement changed before an error that has no conflict
+/// resolution, such as a STRICT type error. Each UPDATE below changes row 1
+/// and then fails on row 2. The UPDATEs that change a key column check the
+/// foreign key and undo row 1.
+#[turso_macros::test]
+fn test_update_of_non_key_column_ignores_foreign_keys_for_statement_journal(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    drop(tmp_db);
+
+    let ddl = [
+        "PRAGMA foreign_keys=ON",
+        "CREATE TABLE p(x INTEGER PRIMARY KEY, y INTEGER) STRICT",
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER REFERENCES p(x), c INTEGER) STRICT",
+        "INSERT INTO p VALUES (1, 1), (2, 2), (11, 11)",
+        "INSERT INTO t VALUES (1, 1, 1), (2, 2, 2)",
+    ];
+    let mut failures: Vec<String> = Vec::new();
+
+    for clause in ["", "OR FAIL ", "OR ABORT "] {
+        for failing_sql in [
+            format!("UPDATE {clause}t SET c = CASE a WHEN 1 THEN 10 ELSE 'x' END"),
+            format!("UPDATE {clause}t SET c = CASE a WHEN 1 THEN 10 ELSE 'x' END, b = 2"),
+            format!("UPDATE {clause}p SET y = CASE x WHEN 1 THEN 10 ELSE 'x' END"),
+            format!(
+                "UPDATE {clause}p SET y = CASE x WHEN 1 THEN 10 ELSE 'x' END, x = x + 20 \
+                 WHERE x < 10"
+            ),
+        ] {
+            let label = failing_sql.as_str();
+
+            let limbo_db = TempDatabase::builder()
+                .with_db_name("update_non_key_fk.db")
+                .build();
+            let limbo_conn = limbo_db.connect_limbo();
+            let sqlite_conn = rusqlite::Connection::open_in_memory().unwrap();
+
+            for sql in ddl.into_iter().chain(["BEGIN"]) {
+                limbo_conn.execute(sql).unwrap();
+                sqlite_conn.execute_batch(sql).unwrap();
+            }
+
+            let limbo_result = limbo_try_exec(&limbo_conn, &failing_sql);
+            let sqlite_result = sqlite_try_exec(&sqlite_conn, &failing_sql);
+            if limbo_result != sqlite_result {
+                failures.push(format!(
+                    "[{label}] result: sqlite={sqlite_result:?}, limbo={limbo_result:?}"
+                ));
+            }
+
+            for query in [
+                "SELECT a, b, c FROM t ORDER BY a",
+                "SELECT x, y FROM p ORDER BY x",
+            ] {
+                if let Some(e) = compare_tables(label, &sqlite_conn, &limbo_conn, query) {
+                    failures.push(e);
+                }
+            }
+        }
+    }
+
+    if !failures.is_empty() {
+        panic!(
+            "{} failure(s) in UPDATE foreign key journal test:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
+    Ok(())
+}
+
+/// A REPLACE conflict resolution in an UPDATE deletes the conflicting row and
+/// checks the foreign keys that reference it. When that check fails, the
+/// statement must undo the delete, so the UPDATE opens a statement journal even
+/// when it changes no parent key column. Each UPDATE below deletes row 2 of p,
+/// which a row of c references, and fails on the foreign key.
+#[turso_macros::test]
+fn test_update_or_replace_of_referenced_parent_undoes_statement(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    drop(tmp_db);
+
+    let mut failures: Vec<String> = Vec::new();
+
+    for (parent_ddl, child_ddl, failing_sql) in [
+        (
+            "CREATE TABLE p(x INTEGER PRIMARY KEY, y UNIQUE)",
+            "CREATE TABLE c(a REFERENCES p(x))",
+            "UPDATE OR REPLACE p SET y = 2 WHERE x = 1",
+        ),
+        (
+            "CREATE TABLE p(x INTEGER PRIMARY KEY, y UNIQUE ON CONFLICT REPLACE)",
+            "CREATE TABLE c(a REFERENCES p(x))",
+            "UPDATE p SET y = 2 WHERE x = 1",
+        ),
+        (
+            "CREATE TABLE p(x INTEGER PRIMARY KEY, y UNIQUE)",
+            "CREATE TABLE c(a REFERENCES p(y))",
+            "UPDATE OR REPLACE p SET x = 2 WHERE x = 1",
+        ),
+    ] {
+        let label = format!("{parent_ddl}; {child_ddl}; {failing_sql}");
+
+        let limbo_db = TempDatabase::builder()
+            .with_db_name("update_or_replace_parent_fk.db")
+            .build();
+        let limbo_conn = limbo_db.connect_limbo();
+        let sqlite_conn = rusqlite::Connection::open_in_memory().unwrap();
+
+        for sql in [
+            "PRAGMA foreign_keys=ON",
+            parent_ddl,
+            child_ddl,
+            "INSERT INTO p VALUES (1, 1), (2, 2)",
+            "INSERT INTO c VALUES (2)",
+            "BEGIN",
+        ] {
+            limbo_conn.execute(sql).unwrap();
+            sqlite_conn.execute_batch(sql).unwrap();
+        }
+
+        let limbo_result = limbo_try_exec(&limbo_conn, failing_sql);
+        let sqlite_result = sqlite_try_exec(&sqlite_conn, failing_sql);
+        if limbo_result != sqlite_result {
+            failures.push(format!(
+                "[{label}] result: sqlite={sqlite_result:?}, limbo={limbo_result:?}"
+            ));
+        }
+
+        limbo_conn.execute("COMMIT").unwrap();
+        sqlite_conn.execute_batch("COMMIT").unwrap();
+
+        for query in [
+            "SELECT x, y FROM p ORDER BY x",
+            "SELECT a FROM c ORDER BY a",
+            "PRAGMA foreign_key_check",
+        ] {
+            if let Some(e) = compare_tables(&label, &sqlite_conn, &limbo_conn, query) {
+                failures.push(e);
+            }
+        }
+    }
+
+    if !failures.is_empty() {
+        panic!(
+            "{} failure(s) in UPDATE OR REPLACE parent foreign key test:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
+    Ok(())
+}
+
 /// A trigger body that halts with an error at runtime makes the firing
 /// statement may-abort, so the statement opens a savepoint and the error
 /// undoes the rows it wrote before, whatever its conflict clause. SQLite

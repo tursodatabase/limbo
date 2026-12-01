@@ -1147,7 +1147,7 @@ pub struct SelectConfig {
     pub limit_probability: f64,
 
     /// When true, any SELECT that has a LIMIT will also include ORDER BY.
-    /// This avoids undefined row-order behavior from unordered LIMIT queries.
+    /// Unspecified by SQL: which rows LIMIT keeps without ORDER BY.
     pub require_order_by_with_limit: bool,
 
     /// Probability of generating OFFSET clause (only if LIMIT exists).
@@ -1442,13 +1442,21 @@ pub struct InsertConfig {
     /// Probability of generating a CTE (WITH clause) for INSERT.
     pub cte_probability: f64,
 
-    // Stubs (not yet implemented, probability 0.0)
+    /// Probability that a literal value repeats a value that an earlier
+    /// INSERT or UPDATE wrote to the same column, so that PRIMARY KEY and
+    /// UNIQUE constraints conflict.
+    pub reuse_stored_value_probability: f64,
+
     /// Probability of INSERT ... SELECT instead of VALUES.
     pub insert_select_probability: f64,
 
-    /// Probability of ON CONFLICT clause.
+    /// Probability of an upsert (ON CONFLICT ... DO NOTHING / DO UPDATE).
     pub upsert_probability: f64,
 
+    /// Settings for the upsert clauses.
+    pub upsert_config: UpsertConfig,
+
+    // Stubs (not yet implemented, probability 0.0)
     /// Probability of DEFAULT VALUES.
     pub default_values_probability: f64,
 
@@ -1468,9 +1476,11 @@ impl Default for InsertConfig {
             expression_value_probability: 0.3,
             expression_value_max_depth: 2,
             cte_probability: 0.1,
-            // Stubs
+            reuse_stored_value_probability: 0.0,
             insert_select_probability: 0.0,
             upsert_probability: 0.0,
+            upsert_config: UpsertConfig::default(),
+            // Stubs
             default_values_probability: 0.0,
             returning_probability: 0.0,
         }
@@ -1493,6 +1503,43 @@ impl InsertConfig {
             min_rows: 1,
             max_rows,
             ..Default::default()
+        }
+    }
+}
+
+/// Configuration for the upsert clauses of an INSERT
+/// (`ON CONFLICT [(target)] DO NOTHING | DO UPDATE SET ... [WHERE ...]`).
+#[derive(Debug, Clone)]
+pub struct UpsertConfig {
+    /// Maximum number of ON CONFLICT clauses in one INSERT.
+    pub max_clauses: usize,
+
+    /// Probability that the last clause names no conflict target. Every
+    /// other clause names one, as SQLite requires.
+    pub omit_last_target_probability: f64,
+
+    /// Probability that a clause is DO NOTHING instead of DO UPDATE.
+    pub do_nothing_probability: f64,
+
+    /// Probability that a DO UPDATE has a WHERE clause.
+    pub where_probability: f64,
+
+    /// Probability that a DO UPDATE SET value reads the `excluded` row.
+    pub excluded_reference_probability: f64,
+
+    /// Maximum number of assignments in a DO UPDATE SET.
+    pub max_set_clauses: usize,
+}
+
+impl Default for UpsertConfig {
+    fn default() -> Self {
+        Self {
+            max_clauses: 2,
+            omit_last_target_probability: 0.3,
+            do_nothing_probability: 0.3,
+            where_probability: 0.3,
+            excluded_reference_probability: 0.5,
+            max_set_clauses: 2,
         }
     }
 }
@@ -1551,6 +1598,23 @@ pub struct UpdateConfig {
 
     /// Probability that a SET clause references a FROM-side column.
     pub from_set_reference_probability: f64,
+
+    /// Probability that a SET literal repeats a value that an earlier INSERT
+    /// or UPDATE wrote to the same column, so that PRIMARY KEY and UNIQUE
+    /// constraints conflict.
+    pub reuse_stored_value_probability: f64,
+
+    /// When the result of an UPDATE depends on the order in which it visits
+    /// rows, the generator fixes that order. With this probability it does so
+    /// with `INDEXED BY` an index of the table and a WHERE term that the index
+    /// can serve; otherwise, and when the table has no such index, with
+    /// `NOT INDEXED`.
+    pub indexed_by_probability: f64,
+
+    /// Probability that the first SET assignment writes a column of a PRIMARY
+    /// KEY or UNIQUE constraint of the table, when the table has one, so
+    /// that the UPDATE can conflict.
+    pub unique_column_probability: f64,
 }
 
 impl Default for UpdateConfig {
@@ -1572,6 +1636,9 @@ impl Default for UpdateConfig {
             subquery_from_probability: 0.0,
             target_alias_probability: 0.0,
             from_set_reference_probability: 0.0,
+            reuse_stored_value_probability: 0.0,
+            indexed_by_probability: 0.0,
+            unique_column_probability: 0.0,
         }
     }
 }
@@ -1697,6 +1764,20 @@ pub struct CreateTableConfig {
     /// Probability of generating a STRICT table.
     pub strict_probability: f64,
 
+    /// Probability that a PRIMARY KEY, NOT NULL or UNIQUE constraint has an
+    /// `ON CONFLICT <algorithm>` clause.
+    pub constraint_conflict_probability: f64,
+
+    /// Weights of the algorithms in a constraint's ON CONFLICT clause.
+    pub constraint_conflict_weights: ConflictAlgorithmWeights,
+
+    /// Maximum number of table-level `UNIQUE (...)` constraints.
+    pub max_table_unique_constraints: usize,
+
+    /// Probability of adding each table-level `UNIQUE (...)` constraint, up
+    /// to `max_table_unique_constraints`.
+    pub table_unique_probability: f64,
+
     // Stubs (not yet implemented, probability 0.0)
     /// Probability of FOREIGN KEY.
     pub foreign_key_probability: f64,
@@ -1726,12 +1807,38 @@ impl Default for CreateTableConfig {
             if_not_exists_probability: 0.5,
             check_constraint_probability: 0.15,
             strict_probability: 0.2,
+            constraint_conflict_probability: 0.0,
+            constraint_conflict_weights: ConflictAlgorithmWeights::default(),
+            max_table_unique_constraints: 2,
+            table_unique_probability: 0.0,
             // Stubs
             foreign_key_probability: 0.0,
             autoincrement_probability: 0.0,
             generated_column_probability: 0.15,
             as_select_probability: 0.0,
             array_column_probability: 0.0,
+        }
+    }
+}
+
+/// Weights of the conflict resolution algorithms of an ON CONFLICT clause.
+#[derive(Debug, Clone)]
+pub struct ConflictAlgorithmWeights {
+    pub rollback: u32,
+    pub abort: u32,
+    pub fail: u32,
+    pub ignore: u32,
+    pub replace: u32,
+}
+
+impl Default for ConflictAlgorithmWeights {
+    fn default() -> Self {
+        Self {
+            rollback: 10,
+            abort: 15,
+            fail: 15,
+            ignore: 25,
+            replace: 35,
         }
     }
 }
@@ -1771,6 +1878,18 @@ pub struct CreateIndexConfig {
     /// Probability of IF NOT EXISTS clause.
     pub if_not_exists_probability: f64,
 
+    /// Probability that the first column of the index is not a column of a
+    /// PRIMARY KEY or UNIQUE constraint of the table, when the table has such
+    /// columns and others. An UPDATE that scans such an index can write a
+    /// UNIQUE column, and with ON CONFLICT REPLACE delete rows that the scan
+    /// has not reached yet.
+    pub non_key_first_column_probability: f64,
+
+    /// Probability that the index goes on a table whose constraints declare
+    /// ON CONFLICT REPLACE, IGNORE or FAIL, when such a table exists. An
+    /// UPDATE on such a table that scans an index visits rows in index order.
+    pub conflict_table_probability: f64,
+
     // Stubs (not yet implemented, probability 0.0)
     /// Probability of WHERE clause on index.
     pub partial_index_probability: f64,
@@ -1785,6 +1904,8 @@ impl Default for CreateIndexConfig {
             max_columns: 3,
             unique_probability: 0.2,
             if_not_exists_probability: 0.5,
+            non_key_first_column_probability: 0.0,
+            conflict_table_probability: 0.0,
             // Stubs
             partial_index_probability: 0.0,
             expression_index_probability: 0.0,
@@ -1939,9 +2060,6 @@ pub struct IdentifierConfig {
     /// Whether to generate column aliases.
     pub generate_column_aliases: bool,
 
-    /// Prefix for generated table aliases.
-    pub table_alias_prefix: String,
-
     /// Prefix for generated column aliases.
     pub column_alias_prefix: String,
 
@@ -1950,9 +2068,6 @@ pub struct IdentifierConfig {
 
     /// Maximum length for generated identifiers.
     pub max_identifier_length: usize,
-
-    /// Range for alias suffix numbers (e.g., t0-t999 with range 1000).
-    pub alias_suffix_range: usize,
 
     /// Range for generated name suffix numbers (e.g., trg_users_0 to trg_users_9999 with range 10000).
     pub name_suffix_range: usize,
@@ -1963,11 +2078,9 @@ impl Default for IdentifierConfig {
         Self {
             generate_table_aliases: true,
             generate_column_aliases: true,
-            table_alias_prefix: "t".to_string(),
             column_alias_prefix: "col".to_string(),
             expr_alias_prefix: "expr".to_string(),
             max_identifier_length: 64,
-            alias_suffix_range: 1000,
             name_suffix_range: 10000,
         }
     }
@@ -2230,6 +2343,9 @@ impl FunctionConfig {
     }
 
     /// Create a config with only deterministic functions.
+    ///
+    /// Unspecified by SQL: the value a non-deterministic function such as
+    /// random() returns.
     ///
     /// Array functions are excluded by default (Turso-only, not in SQLite).
     pub fn deterministic() -> Self {

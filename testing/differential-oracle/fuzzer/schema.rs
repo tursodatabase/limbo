@@ -12,6 +12,66 @@ use sql_gen::{ColumnDef, DataType, Index, Schema, SchemaBuilder, Table};
 /// Introspects schema from a database connection.
 pub struct SchemaIntrospector;
 
+/// What the introspector reads about a table from its CREATE TABLE text.
+struct TableInfo {
+    name: String,
+    strict: bool,
+    has_order_dependent_conflict: bool,
+    rowid_conflict_replace: bool,
+    /// The columns of the table-level `UNIQUE (column) ON CONFLICT REPLACE`
+    /// constraints over a single column, in upper case.
+    unique_replace_columns: Vec<String>,
+}
+
+impl TableInfo {
+    fn from_sql(name: String, sql: Option<&str>) -> Self {
+        Self {
+            name,
+            strict: sql.is_some_and(SchemaIntrospector::sql_is_strict),
+            has_order_dependent_conflict: sql
+                .is_some_and(SchemaIntrospector::sql_has_order_dependent_conflict),
+            rowid_conflict_replace: sql
+                .is_some_and(SchemaIntrospector::sql_has_rowid_conflict_replace),
+            unique_replace_columns: sql
+                .map(SchemaIntrospector::sql_unique_replace_columns)
+                .unwrap_or_default(),
+        }
+    }
+
+    fn into_table(self, columns: Vec<ColumnDef>, db_name: Option<&str>) -> Table {
+        let mut table = if self.strict {
+            Table::new_strict(self.name, columns)
+        } else {
+            Table::new(self.name, columns)
+        };
+        if self.has_order_dependent_conflict {
+            table = table.with_order_dependent_conflict();
+        }
+        // A UNIQUE constraint over only the INTEGER PRIMARY KEY merges into
+        // the PRIMARY KEY, and the PRIMARY KEY takes its ON CONFLICT clause.
+        let unique_replaces_rowid = table.columns.iter().any(|c| {
+            c.primary_key
+                && c.data_type == DataType::Integer
+                && self.unique_replace_columns.contains(&c.name.to_uppercase())
+        });
+        if self.rowid_conflict_replace || unique_replaces_rowid {
+            table = table.with_rowid_conflict_replace();
+        }
+        match db_name {
+            Some(db_name) => table.in_database(db_name.to_string()),
+            None => table,
+        }
+    }
+}
+
+/// The indexes of a table: the ones that CREATE INDEX made, and the column
+/// lists of the ones that PRIMARY KEY and UNIQUE constraints made.
+#[derive(Default)]
+struct TableIndexes {
+    created: Vec<Index>,
+    constraint_columns: Vec<Vec<String>>,
+}
+
 impl SchemaIntrospector {
     /// Introspect schema from a Turso connection.
     pub fn from_turso(conn: &Arc<turso_core::Connection>) -> Result<Schema> {
@@ -23,12 +83,12 @@ impl SchemaIntrospector {
         Self::populate_sqlite_schema(conn, SchemaBuilder::new(), None).map(SchemaBuilder::build)
     }
 
-    /// Get table names and STRICT flags from a Turso connection.
+    /// Get table names and what their CREATE TABLE text declares from a Turso connection.
     /// If `db_name` is Some, queries that attached database; otherwise queries `sqlite_master`.
     fn get_table_info_turso(
         conn: &Arc<turso_core::Connection>,
         db_name: Option<&str>,
-    ) -> Result<Vec<(String, bool)>> {
+    ) -> Result<Vec<TableInfo>> {
         let mut tables = Vec::new();
         let prefix = match db_name {
             Some(db) => format!("{db}."),
@@ -44,11 +104,11 @@ impl SchemaIntrospector {
 
         rows.run_with_row_callback(|row| {
             if let turso_core::Value::Text(name) = row.get_value(0) {
-                let strict = match row.get_value(1) {
-                    turso_core::Value::Text(sql) => Self::sql_is_strict(sql.as_str()),
-                    _ => false,
+                let sql = match row.get_value(1) {
+                    turso_core::Value::Text(sql) => Some(sql.as_str()),
+                    _ => None,
                 };
-                tables.push((name.as_str().to_string(), strict));
+                tables.push(TableInfo::from_sql(name.as_str().to_string(), sql));
             }
             Ok(())
         })
@@ -57,12 +117,12 @@ impl SchemaIntrospector {
         Ok(tables)
     }
 
-    /// Get table names and STRICT flags from a SQLite connection.
+    /// Get table names and what their CREATE TABLE text declares from a SQLite connection.
     /// If `db_name` is Some, queries that attached database; otherwise queries `sqlite_master`.
     fn get_table_info_sqlite(
         conn: &rusqlite::Connection,
         db_name: Option<&str>,
-    ) -> Result<Vec<(String, bool)>> {
+    ) -> Result<Vec<TableInfo>> {
         let prefix = match db_name {
             Some(db) => format!("{db}."),
             None => String::new(),
@@ -78,8 +138,7 @@ impl SchemaIntrospector {
             .query_map([], |row| {
                 let name: String = row.get(0)?;
                 let sql: Option<String> = row.get(1)?;
-                let strict = sql.is_some_and(|s| Self::sql_is_strict(&s));
-                Ok((name, strict))
+                Ok(TableInfo::from_sql(name, sql.as_deref()))
             })
             .context("Failed to query tables")?
             .collect::<std::result::Result<Vec<_>, _>>()
@@ -153,6 +212,39 @@ impl SchemaIntrospector {
         } else {
             false
         }
+    }
+
+    /// Whether a CREATE TABLE statement gives a constraint the ON CONFLICT
+    /// algorithm REPLACE, IGNORE or FAIL. The generator writes each clause as
+    /// `ON CONFLICT <algorithm>` with single spaces.
+    fn sql_has_order_dependent_conflict(sql: &str) -> bool {
+        let sql = sql.to_uppercase();
+        ["REPLACE", "IGNORE", "FAIL"]
+            .iter()
+            .any(|algorithm| sql.contains(&format!("ON CONFLICT {algorithm}")))
+    }
+
+    /// Whether a CREATE TABLE statement gives its INTEGER PRIMARY KEY the ON
+    /// CONFLICT algorithm REPLACE. The generator writes it as
+    /// `INTEGER PRIMARY KEY ON CONFLICT REPLACE`.
+    fn sql_has_rowid_conflict_replace(sql: &str) -> bool {
+        sql.to_uppercase()
+            .contains("INTEGER PRIMARY KEY ON CONFLICT REPLACE")
+    }
+
+    /// The columns of the table-level `UNIQUE (column) ON CONFLICT REPLACE`
+    /// constraints over a single column, in upper case. The generator writes
+    /// such a constraint with single spaces.
+    fn sql_unique_replace_columns(sql: &str) -> Vec<String> {
+        let sql = sql.to_uppercase();
+        sql.match_indices("UNIQUE (")
+            .filter_map(|(start, prefix)| {
+                let rest = &sql[start + prefix.len()..];
+                let (column, after) = rest.split_once(')')?;
+                (!column.contains(',') && after.starts_with(" ON CONFLICT REPLACE"))
+                    .then(|| column.trim().to_string())
+            })
+            .collect()
     }
 
     /// Introspect schema from a Turso connection, including attached databases.
@@ -287,26 +379,23 @@ impl SchemaIntrospector {
             builder = builder.database(db_name.to_string());
         }
 
-        for (table_name, strict) in Self::get_table_info_turso(conn, db_name)? {
+        for info in Self::get_table_info_turso(conn, db_name)? {
+            let table_name = info.name.clone();
             let columns_query = match db_name {
                 Some(db_name) => format!("PRAGMA {db_name}.table_info(\"{table_name}\")"),
                 None => format!("PRAGMA table_info(\"{table_name}\")"),
             };
             let columns = Self::get_columns_turso_query(conn, &columns_query)?;
+            let indexes = Self::get_indexes_turso(conn, db_name, &table_name)?;
             if !columns.is_empty() {
-                let table = if strict {
-                    Table::new_strict(table_name.clone(), columns)
-                } else {
-                    Table::new(table_name.clone(), columns)
-                };
-                let table = match db_name {
-                    Some(db_name) => table.in_database(db_name.to_string()),
-                    None => table,
-                };
+                let table = Self::with_unique_constraints(
+                    info.into_table(columns, db_name),
+                    indexes.constraint_columns,
+                );
                 builder = builder.table(table);
             }
 
-            for index in Self::get_indexes_turso(conn, db_name, &table_name)? {
+            for index in indexes.created {
                 builder = builder.index(index);
             }
         }
@@ -327,22 +416,19 @@ impl SchemaIntrospector {
             builder = builder.database(db_name.to_string());
         }
 
-        for (table_name, strict) in Self::get_table_info_sqlite(conn, db_name)? {
+        for info in Self::get_table_info_sqlite(conn, db_name)? {
+            let table_name = info.name.clone();
             let columns = Self::get_columns_sqlite_query(conn, db_name, &table_name)?;
+            let indexes = Self::get_indexes_sqlite(conn, db_name, &table_name)?;
             if !columns.is_empty() {
-                let table = if strict {
-                    Table::new_strict(table_name.clone(), columns)
-                } else {
-                    Table::new(table_name.clone(), columns)
-                };
-                let table = match db_name {
-                    Some(db_name) => table.in_database(db_name.to_string()),
-                    None => table,
-                };
+                let table = Self::with_unique_constraints(
+                    info.into_table(columns, db_name),
+                    indexes.constraint_columns,
+                );
                 builder = builder.table(table);
             }
 
-            for index in Self::get_indexes_sqlite(conn, db_name, &table_name)? {
+            for index in indexes.created {
                 builder = builder.index(index);
             }
         }
@@ -352,6 +438,24 @@ impl SchemaIntrospector {
         }
 
         Ok(builder)
+    }
+
+    /// Add the PRIMARY KEY and UNIQUE constraints to `table`. An INTEGER
+    /// PRIMARY KEY has no index, so it is added from the columns.
+    fn with_unique_constraints(mut table: Table, constraint_columns: Vec<Vec<String>>) -> Table {
+        let primary_key: Vec<String> = table
+            .columns
+            .iter()
+            .filter(|column| column.primary_key)
+            .map(|column| column.name.clone())
+            .collect();
+        if !primary_key.is_empty() && !constraint_columns.contains(&primary_key) {
+            table = table.with_unique_constraint(primary_key);
+        }
+        for columns in constraint_columns {
+            table = table.with_unique_constraint(columns);
+        }
+        table
     }
 
     fn get_columns_sqlite_query(
@@ -401,12 +505,12 @@ impl SchemaIntrospector {
         conn: &Arc<turso_core::Connection>,
         db_name: Option<&str>,
         table_name: &str,
-    ) -> Result<Vec<Index>> {
+    ) -> Result<TableIndexes> {
         let query = match db_name {
             Some(db_name) => format!("PRAGMA {db_name}.index_list(\"{table_name}\")"),
             None => format!("PRAGMA index_list(\"{table_name}\")"),
         };
-        let mut indexes = Vec::new();
+        let mut indexes = TableIndexes::default();
         let mut rows = conn
             .query(&query)
             .context("Failed to query index info")?
@@ -425,25 +529,35 @@ impl SchemaIntrospector {
                 turso_core::Value::Text(s) => Some(s.as_str().to_string()),
                 _ => None,
             };
-            if origin.as_deref().is_some_and(|origin| origin != "c")
-                || name.starts_with("sqlite_autoindex_")
-            {
-                return Ok(());
-            }
-
+            let partial = match row.get_value(4) {
+                turso_core::Value::Numeric(turso_core::Numeric::Integer(i)) => *i != 0,
+                _ => false,
+            };
             let columns = Self::get_index_columns_turso(conn, db_name, &name).map_err(|err| {
                 turso_core::LimboError::InternalError(format!(
                     "Failed to introspect index columns for {name}: {err}"
                 ))
             })?;
+            if origin.as_deref().is_some_and(|origin| origin != "c")
+                || name.starts_with("sqlite_autoindex_")
+            {
+                if matches!(origin.as_deref(), Some("u" | "pk")) {
+                    indexes.constraint_columns.push(columns);
+                }
+                return Ok(());
+            }
+
             let mut index = Index::new(name, table_name.to_string(), columns);
             if unique {
                 index = index.unique();
             }
+            if partial {
+                index = index.partial();
+            }
             if let Some(db_name) = db_name {
                 index = index.in_database(db_name.to_string());
             }
-            indexes.push(index);
+            indexes.created.push(index);
             Ok(())
         })
         .context("Failed to iterate index_list")?;
@@ -455,7 +569,7 @@ impl SchemaIntrospector {
         conn: &rusqlite::Connection,
         db_name: Option<&str>,
         table_name: &str,
-    ) -> Result<Vec<Index>> {
+    ) -> Result<TableIndexes> {
         let query = match db_name {
             Some(db_name) => format!("PRAGMA {db_name}.index_list(\"{table_name}\")"),
             None => format!("PRAGMA index_list(\"{table_name}\")"),
@@ -464,30 +578,37 @@ impl SchemaIntrospector {
             .prepare(&query)
             .context("Failed to prepare PRAGMA index_list")?;
 
-        let mut indexes = Vec::new();
+        let mut indexes = TableIndexes::default();
         let rows = stmt
             .query_map([], |row| {
                 let name: String = row.get(1)?;
                 let unique: i64 = row.get(2)?;
                 let origin: String = row.get::<_, String>(3)?;
-                Ok((name, unique != 0, origin))
+                let partial: i64 = row.get(4)?;
+                Ok((name, unique != 0, origin, partial != 0))
             })
             .context("Failed to query index_list")?;
 
         for row in rows {
-            let (name, unique, origin) = row.context("Failed to read index_list row")?;
+            let (name, unique, origin, partial) = row.context("Failed to read index_list row")?;
+            let columns = Self::get_index_columns_sqlite(conn, db_name, &name)?;
             if origin != "c" || name.starts_with("sqlite_autoindex_") {
+                if origin == "u" || origin == "pk" {
+                    indexes.constraint_columns.push(columns);
+                }
                 continue;
             }
-            let columns = Self::get_index_columns_sqlite(conn, db_name, &name)?;
             let mut index = Index::new(name, table_name.to_string(), columns);
             if unique {
                 index = index.unique();
             }
+            if partial {
+                index = index.partial();
+            }
             if let Some(db_name) = db_name {
                 index = index.in_database(db_name.to_string());
             }
-            indexes.push(index);
+            indexes.created.push(index);
         }
 
         Ok(indexes)
@@ -635,6 +756,35 @@ mod tests {
             SchemaIntrospector::parse_type("BOOLEAN"),
             DataType::Numeric
         ));
+    }
+
+    /// SQLite merges a UNIQUE constraint over only the INTEGER PRIMARY KEY
+    /// into the PRIMARY KEY, which then takes its ON CONFLICT REPLACE.
+    #[test]
+    fn test_unique_replace_over_the_rowid_column_marks_rowid_conflict_replace() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE merged(a INTEGER PRIMARY KEY, b, UNIQUE (a) ON CONFLICT REPLACE);
+            CREATE TABLE other(a INTEGER PRIMARY KEY, b, UNIQUE (b) ON CONFLICT REPLACE);
+            CREATE TABLE pair(a INTEGER PRIMARY KEY, b, UNIQUE (a, b) ON CONFLICT REPLACE);
+            ",
+        )
+        .unwrap();
+
+        let schema = SchemaIntrospector::from_sqlite_with_attached(&conn).unwrap();
+        let rowid_replace = |name: &str| {
+            schema
+                .tables
+                .iter()
+                .find(|t| t.name == name)
+                .unwrap()
+                .rowid_conflict_replace
+        };
+
+        assert!(rowid_replace("merged"));
+        assert!(!rowid_replace("other"));
+        assert!(!rowid_replace("pair"));
     }
 
     #[test]

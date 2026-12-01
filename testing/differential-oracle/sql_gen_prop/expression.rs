@@ -79,14 +79,16 @@ pub enum Expression {
     Exists { subquery: Box<SelectStatement> },
     /// NOT EXISTS subquery (e.g., `NOT EXISTS (SELECT ...)`).
     NotExists { subquery: Box<SelectStatement> },
-    /// IN subquery (e.g., `expr IN (SELECT ...)`).
+    /// IN subquery (e.g., `expr IN (SELECT ...)`). With more than one
+    /// expression, the left side is a row value: `(a, b) IN (SELECT x, y ...)`.
     InSubquery {
-        expr: Box<Expression>,
+        exprs: Vec<Expression>,
         subquery: Box<SelectStatement>,
     },
-    /// NOT IN subquery (e.g., `expr NOT IN (SELECT ...)`).
+    /// NOT IN subquery (e.g., `expr NOT IN (SELECT ...)`). With more than one
+    /// expression, the left side is a row value.
     NotInSubquery {
-        expr: Box<Expression>,
+        exprs: Vec<Expression>,
         subquery: Box<SelectStatement>,
     },
 }
@@ -278,9 +280,33 @@ impl fmt::Display for Expression {
             Expression::IsNotNull { expr } => write!(f, "{expr} IS NOT NULL"),
             Expression::Exists { subquery } => write!(f, "EXISTS ({subquery})"),
             Expression::NotExists { subquery } => write!(f, "NOT EXISTS ({subquery})"),
-            Expression::InSubquery { expr, subquery } => write!(f, "{expr} IN ({subquery})"),
-            Expression::NotInSubquery { expr, subquery } => {
-                write!(f, "{expr} NOT IN ({subquery})")
+            Expression::InSubquery { exprs, subquery } => {
+                write!(f, "{} IN ({subquery})", RowValue(exprs))
+            }
+            Expression::NotInSubquery { exprs, subquery } => {
+                write!(f, "{} NOT IN ({subquery})", RowValue(exprs))
+            }
+        }
+    }
+}
+
+/// The left side of an IN subquery: one expression as is, several as a
+/// parenthesized row value.
+struct RowValue<'a>(&'a [Expression]);
+
+impl fmt::Display for RowValue<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            [expr] => write!(f, "{expr}"),
+            exprs => {
+                write!(f, "(")?;
+                for (i, expr) in exprs.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{expr}")?;
+                }
+                write!(f, ")")
             }
         }
     }
@@ -371,7 +397,7 @@ impl Expression {
     /// Create an IN subquery expression.
     pub fn in_subquery(expr: Expression, subquery: SelectStatement) -> Self {
         Expression::InSubquery {
-            expr: Box::new(expr),
+            exprs: vec![expr],
             subquery: Box::new(subquery),
         }
     }
@@ -379,7 +405,7 @@ impl Expression {
     /// Create a NOT IN subquery expression.
     pub fn not_in_subquery(expr: Expression, subquery: SelectStatement) -> Self {
         Expression::NotInSubquery {
-            expr: Box::new(expr),
+            exprs: vec![expr],
             subquery: Box::new(subquery),
         }
     }
@@ -465,9 +491,9 @@ impl Expression {
             Expression::Exists { subquery } | Expression::NotExists { subquery } => {
                 subquery.has_unordered_limit()
             }
-            Expression::InSubquery { expr, subquery }
-            | Expression::NotInSubquery { expr, subquery } => {
-                expr.has_unordered_limit() || subquery.has_unordered_limit()
+            Expression::InSubquery { exprs, subquery }
+            | Expression::NotInSubquery { exprs, subquery } => {
+                exprs.iter().any(|e| e.has_unordered_limit()) || subquery.has_unordered_limit()
             }
             Expression::BinaryOp { left, right, .. } => {
                 left.has_unordered_limit() || right.has_unordered_limit()
@@ -1411,7 +1437,7 @@ fn subquery_expression_strategy(
             move |table| {
                 let schema = schema.clone();
                 // Scalar subqueries must return exactly 1 column
-                crate::select::select_single_column_for_table(&table, &schema, &profile)
+                crate::select::select_columns_for_table(&table, &schema, &profile, 1)
                     .prop_map(|select| Expression::Subquery(Box::new(select)))
             }
         })
@@ -1494,30 +1520,39 @@ fn in_subquery_expression_strategy(
         .base
         .with_decremented_subquery_depth();
 
-    (
-        proptest::sample::select(col_names),
-        proptest::sample::select((*tables).clone()),
-    )
+    proptest::sample::select((*tables).clone())
         .prop_flat_map({
             let profile = inner_profile;
-            move |(col_name, table)| {
+            move |table| {
+                // The left side is one column, or a row value of up to three
+                // columns: `(a, b) IN (SELECT x, y ...)`.
+                let max_width = col_names.len().min(table.columns.len()).min(3);
+                let width = if max_width >= 2 {
+                    prop_oneof![3 => Just(1usize), 1 => 2..=max_width].boxed()
+                } else {
+                    Just(1usize).boxed()
+                };
                 let schema = schema.clone();
-                // FIXME: SQL supports row-value IN like (a,b) IN (SELECT x,y ...) but Turso
-                // doesn't yet. For now, generate only single-column subqueries.
-                crate::select::select_single_column_for_table(&table, &schema, &profile)
-                    .prop_map(move |select| (col_name.clone(), select))
+                let col_names = col_names.clone();
+                let profile = profile.clone();
+                width.prop_flat_map(move |width| {
+                    (
+                        proptest::sample::subsequence(col_names.clone(), width),
+                        crate::select::select_columns_for_table(&table, &schema, &profile, width),
+                    )
+                })
             }
         })
-        .prop_map(move |(col_name, select)| {
-            let expr = Expression::Column(col_name);
+        .prop_map(move |(col_names, select)| {
+            let exprs = col_names.into_iter().map(Expression::Column).collect();
             if negated {
                 Expression::NotInSubquery {
-                    expr: Box::new(expr),
+                    exprs,
                     subquery: Box::new(select),
                 }
             } else {
                 Expression::InSubquery {
-                    expr: Box::new(expr),
+                    exprs,
                     subquery: Box::new(select),
                 }
             }

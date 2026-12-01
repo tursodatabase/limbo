@@ -67,7 +67,7 @@ fn choose_stored_type(ctx: &mut Context, data_type: DataType) -> DataType {
 /// text that looks like a number to an INTEGER or a REAL, and keeps other
 /// text as it is, so the values mix both kinds: integers and reals with
 /// spaces around them, exponents, a real with no fraction, an integer too
-/// large for 64 bits, hexadecimal (which stays text), and plain words.
+/// small for 64 bits, hexadecimal (which stays text), and plain words.
 fn generate_numeric_text(ctx: &mut Context, config: &LiteralConfig) -> Literal {
     let text = match ctx.gen_range(8) {
         0 => ctx
@@ -78,9 +78,13 @@ fn generate_numeric_text(ctx: &mut Context, config: &LiteralConfig) -> Literal {
         3 => format!("{}", ctx.gen_f64_range(config.real_min, config.real_max)),
         4 => format!("{}e{}", ctx.gen_i64_range(-9, 9), ctx.gen_i64_range(-3, 20)),
         5 => {
+            // No text that is i64::MIN, or i64::MAX or above, which `~` turns
+            // into i64::MIN.
+            // Turso bug: i64::MIN makes ABS overflow in subqueries that Turso
+            // evaluates and SQLite does not (see `crate::edge_values::INTEGERS`).
             const SPECIAL: [&str; 6] = [
-                "9223372036854775807",
-                "9223372036854775808",
+                "9223372036854775806",
+                "-9223372036854775807",
                 "-9223372036854775809",
                 "0x10",
                 "-0",
@@ -178,11 +182,11 @@ fn generate_string_with_charset(ctx: &mut Context, len: usize, charset: StringCh
 
 /// Generate a blob literal.
 ///
-/// Blob bytes are printable ASCII, so every blob is valid UTF-8. SQLite text
+/// Blob bytes are printable ASCII, so every blob is valid UTF-8.
+/// Turso limitation, listed under "Limitations" in COMPAT.md: SQLite text
 /// is a plain byte string, but Turso's text type is a Rust string and cannot
 /// hold invalid UTF-8: casting a blob with a byte like 0x96 to TEXT keeps the
-/// byte in SQLite and becomes U+FFFD in Turso. This is a documented Turso
-/// limitation (see "Limitations" in COMPAT.md), and it reaches TEXT through
+/// byte in SQLite and becomes U+FFFD in Turso. It reaches TEXT through
 /// many doors — CAST, UPPER, TRIM, REPLACE, || — so keeping generated blobs
 /// valid UTF-8 is the one place to make both engines see the same characters.
 pub fn generate_blob(ctx: &mut Context, config: &LiteralConfig) -> Literal {

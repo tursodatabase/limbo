@@ -21,8 +21,8 @@ use super::{
 };
 use crate::{
     schema::alter_table::{
-        rename_identifiers, rewrite_check_expr_table_refs, rewrite_trigger_cmd_table_refs,
-        rewrite_view_sql_for_column_rename,
+        rename_identifiers, rewrite_check_expr_table_refs, rewrite_temp_view_sql_for_table_rename,
+        rewrite_trigger_cmd_table_refs, rewrite_view_sql_for_column_rename,
     },
     schema::{
         collect_column_dependencies_of_expr, BTreeTable, CheckConstraint, Column, ColumnLayout,
@@ -109,6 +109,175 @@ fn collect_triggers_for_alter_target(
         );
     }
     triggers
+}
+
+/// A view that RENAME TO, RENAME COLUMN and DROP COLUMN re-check.
+pub(crate) struct SchemaViewEntry {
+    pub(crate) namespace: NamespaceRef,
+    pub(crate) name: String,
+    pub(crate) view: Arc<crate::schema::View>,
+}
+
+/// The views of `target`'s namespace and of temp, which SQLite re-checks when
+/// a table of `target` is altered. The views of other attached databases are
+/// not checked.
+pub(crate) fn collect_views_for_alter_target(
+    connection: &crate::Connection,
+    target: NamespaceRef,
+) -> Vec<SchemaViewEntry> {
+    let mut namespaces = vec![target];
+    if target.database_id != crate::TEMP_DB_ID {
+        namespaces.push(NamespaceRef::root_of(crate::TEMP_DB_ID));
+    }
+    let mut views = Vec::new();
+    for namespace in namespaces {
+        connection.with_schema(namespace.database_id, |schema| {
+            views.extend(
+                schema
+                    .views(namespace.id)
+                    .map(|(name, view)| SchemaViewEntry {
+                        namespace,
+                        name: name.to_string(),
+                        view: view.clone(),
+                    }),
+            );
+        });
+    }
+    views
+}
+
+/// Fails with SQLite's "error in view V: ..." when a view of the altered
+/// database or of temp does not resolve in the schema as it is before the
+/// ALTER. SQLite re-resolves every view during RENAME TO, RENAME COLUMN and
+/// DROP COLUMN, so a view that was already broken fails the ALTER even when
+/// it does not use the altered table.
+fn validate_views_before_alter(
+    resolver: &Resolver,
+    connection: &Arc<crate::Connection>,
+    target: NamespaceRef,
+) -> Result<()> {
+    if !connection.dialect().alter_table_checks_every_view() {
+        return Ok(());
+    }
+    let views = collect_views_for_alter_target(connection, target);
+    // Missing tables are found from the view's own text first, so the error
+    // can name the table with its database as SQLite does, and so a view
+    // that reads a broken view is not blamed for it.
+    for entry in &views {
+        let view_database_id = entry.namespace.database_id;
+        let mut check = RenameTableRefCheck {
+            altered_table_norm: "",
+            resolver,
+            trigger_database_id: view_database_id,
+            altered_database_id: view_database_id,
+            ctes_in_scope: Vec::new(),
+            missing: None,
+            missing_qualifier: None,
+        };
+        crate::util::visit_select(&entry.view.select_stmt, &mut check)?;
+        if let Some(missing) = check.missing {
+            // SQLite names an unqualified table with the database of the
+            // view, except for a view in temp.
+            let qualifier = check.missing_qualifier.or_else(|| {
+                (view_database_id != crate::TEMP_DB_ID)
+                    .then(|| resolver.namespace_name(view_database_id))
+                    .flatten()
+            });
+            let missing = match qualifier {
+                Some(qualifier) => format!("{qualifier}.{missing}"),
+                None => missing,
+            };
+            return Err(LimboError::ParseError(format!(
+                "error in view {}: no such table: {missing}",
+                entry.name
+            )));
+        }
+    }
+    // Only a name that does not resolve fails the ALTER. A view that Turso
+    // cannot prepare for another reason, such as an unsupported feature in a
+    // view that SQLite created, did not stop the ALTER before this check.
+    let unresolved_name = |message: &str| {
+        message.starts_with("no such column:") || message.starts_with("no such table:")
+    };
+    if let Some((view_name, message)) =
+        first_view_that_fails_to_prepare(connection, &views, unresolved_name)
+    {
+        return Err(LimboError::ParseError(format!(
+            "error in view {view_name}: {message}"
+        )));
+    }
+    Ok(())
+}
+
+/// Prepares a SELECT from each of `views` and returns the name of a view that
+/// fails and the error message, considering only messages for which `counts`
+/// is true. A view that reads another failing view fails with that view's
+/// error, so the view whose own text is wrong is returned, as SQLite returns
+/// the first failing view in schema order and a view comes after the views
+/// it reads.
+pub(crate) fn first_view_that_fails_to_prepare(
+    connection: &Arc<crate::Connection>,
+    views: &[SchemaViewEntry],
+    counts: impl Fn(&str) -> bool,
+) -> Option<(String, String)> {
+    let mut failing: Vec<(&SchemaViewEntry, String)> = Vec::new();
+    for entry in views {
+        let sql = connection.with_schema(entry.namespace.database_id, |schema| {
+            crate::vdbe::execute::select_from_view_sql(
+                connection,
+                entry.namespace.database_id,
+                schema,
+                entry.namespace.id,
+                &entry.name,
+            )
+        });
+        if let Err(error) = connection.prepare(sql.as_str()) {
+            let message = match error {
+                LimboError::ParseError(message) => message,
+                other => other.to_string(),
+            };
+            if counts(&message) {
+                failing.push((entry, message));
+            }
+        }
+    }
+    // The schema keeps views in a hash map; sort so the choice among several
+    // unrelated failing views does not change from run to run.
+    failing.sort_by(|a, b| {
+        (a.0.namespace.database_id, &a.0.name).cmp(&(b.0.namespace.database_id, &b.0.name))
+    });
+    let mut current = failing.first()?;
+    let mut visited = vec![current.0.name.clone()];
+    loop {
+        let mut read_names = Vec::new();
+        let _ = crate::util::visit_select(
+            &current.0.view.select_stmt,
+            &mut ReadTableNames(&mut read_names),
+        );
+        let Some(read_failing) = failing
+            .iter()
+            .find(|(entry, _)| read_names.contains(&entry.name) && !visited.contains(&entry.name))
+        else {
+            break;
+        };
+        visited.push(read_failing.0.name.clone());
+        current = read_failing;
+    }
+    Some((current.0.name.clone(), current.1.clone()))
+}
+
+/// Collects the normalized name of every table a SELECT reads.
+struct ReadTableNames<'a>(&'a mut Vec<String>);
+
+impl crate::util::AstVisitor for ReadTableNames<'_> {
+    fn expr(&mut self, _expr: &ast::Expr) -> Result<WalkControl> {
+        Ok(WalkControl::Continue)
+    }
+
+    fn table(&mut self, name: &ast::QualifiedName) -> Result<()> {
+        self.0.push(normalize_ident(name.name.as_str()));
+        Ok(())
+    }
 }
 
 /// Check if an expression is a valid "constant" default for ALTER TABLE ADD COLUMN.
@@ -913,6 +1082,7 @@ pub fn translate_alter_table(
                 t.columns_mut().remove(dropped_index);
                 t
             };
+            validate_views_before_alter(resolver, connection, namespace)?;
             let table_name_norm = normalize_ident(table_name);
             for trigger_entry in collect_triggers_for_alter_target(resolver, namespace) {
                 if let Some(missing_table) = validate_trigger_table_refs_after_rename(
@@ -927,20 +1097,14 @@ pub fn translate_alter_table(
                         trigger_entry.trigger.name, missing_table
                     )));
                 }
-                if let Some(bad_col) = validate_trigger_columns_after_drop(
-                    &trigger_entry.trigger,
+                validate_trigger_columns_before_alter(
+                    &trigger_entry,
                     &table_name_norm,
                     &btree,
                     resolver,
-                    trigger_entry.namespace.database_id,
                     database_id,
-                )? {
-                    return Err(LimboError::ParseError(format!(
-                        "error in trigger {}: no such column: {}",
-                        trigger_entry.trigger.name, bad_col
-                    )));
-                }
-                if let Some(bad_col) = validate_trigger_columns_after_drop(
+                )?;
+                if let Some(bad_col) = validate_trigger_columns(
                     &trigger_entry.trigger,
                     &table_name_norm,
                     &post_drop_btree,
@@ -1366,6 +1530,7 @@ pub fn translate_alter_table(
                 )));
             }
 
+            validate_views_before_alter(resolver, connection, namespace)?;
             for trigger_entry in collect_triggers_for_alter_target(resolver, namespace) {
                 if let Some(missing_table) = validate_trigger_table_refs_after_rename(
                     &trigger_entry.trigger,
@@ -1379,6 +1544,13 @@ pub fn translate_alter_table(
                         trigger_entry.trigger.name, missing_table
                     )));
                 }
+                validate_trigger_columns_before_alter(
+                    &trigger_entry,
+                    &normalized_old_name,
+                    &original_btree,
+                    resolver,
+                    database_id,
+                )?;
                 if trigger_entry.namespace.database_id == crate::TEMP_DB_ID {
                     let temp_trigger_targets_renamed_table =
                         normalize_ident(&trigger_entry.trigger.table_name) == normalized_old_name
@@ -1416,7 +1588,16 @@ pub fn translate_alter_table(
                 }
             }
 
-            let temp_schema_version = if !temp_triggers_to_rewrite.is_empty() {
+            let temp_views_to_rewrite = temp_views_after_table_rename(
+                resolver,
+                connection,
+                namespace,
+                &normalized_old_name,
+                new_name,
+            )?;
+            let temp_schema_version = if !temp_triggers_to_rewrite.is_empty()
+                || !temp_views_to_rewrite.is_empty()
+            {
                 let schema_cookie = resolver.with_schema(crate::TEMP_DB_ID, |s| s.schema_version);
                 program.begin_write_on_database(crate::TEMP_DB_ID, schema_cookie)?;
                 Some(schema_cookie)
@@ -1440,6 +1621,7 @@ pub fn translate_alter_table(
                     stored_old_name: &mangled_table_name,
                     stored_new_name: &mangled_new_name,
                     temp_triggers: &temp_triggers_to_rewrite,
+                    temp_views: &temp_views_to_rewrite,
                     statement: input,
                 }),
             )?;
@@ -1790,6 +1972,7 @@ pub fn translate_alter_table(
                 // in the update list. This matches SQLite's approach and avoids
                 // incomplete detection heuristics that miss expression-level refs
                 // (e.g., `SELECT b FROM src` in a trigger on a different table).
+                validate_views_before_alter(resolver, connection, namespace)?;
                 let target_table_name = normalize_ident(table_name);
                 for trigger_entry in collect_triggers_for_alter_target(resolver, namespace) {
                     if let Some(missing_table) = validate_trigger_table_refs_after_rename(
@@ -1804,6 +1987,13 @@ pub fn translate_alter_table(
                             trigger_entry.trigger.name, missing_table
                         )));
                     }
+                    validate_trigger_columns_before_alter(
+                        &trigger_entry,
+                        &target_table_name,
+                        &original_btree,
+                        resolver,
+                        database_id,
+                    )?;
                     match rewrite_trigger_sql_for_column_rename(
                         connection.dialect().as_ref(),
                         &trigger_entry.trigger.sql,
@@ -1862,6 +2052,7 @@ pub fn translate_alter_table(
                             namespace.id,
                             table_name,
                             &target_db_name,
+                            None,
                             from,
                             col_name,
                         )? {
@@ -1877,6 +2068,7 @@ pub fn translate_alter_table(
                 // Also search temp schema for views referencing the renamed column
                 // (temp views can reference main/attached tables).
                 if database_id != crate::TEMP_DB_ID {
+                    let target_columns = column_names(original_btree.columns());
                     let temp_rewrites =
                         resolver.with_schema(crate::TEMP_DB_ID, |s| -> Result<_> {
                             let mut rewrites = Vec::new();
@@ -1888,6 +2080,7 @@ pub fn translate_alter_table(
                                     NamespaceId::ROOT,
                                     table_name,
                                     &target_db_name,
+                                    Some(&target_columns),
                                     from,
                                     col_name,
                                 )? {
@@ -2739,6 +2932,20 @@ fn translate_rename_virtual_table(
         new_name_reg,
     });
     let old_name_norm = normalize_ident(old_name);
+    let temp_views_to_rewrite = temp_views_after_table_rename(
+        resolver,
+        connection,
+        namespace,
+        &old_name_norm,
+        new_name.as_str(),
+    )?;
+    let temp_schema_version = if temp_views_to_rewrite.is_empty() {
+        None
+    } else {
+        let schema_cookie = resolver.with_schema(crate::TEMP_DB_ID, |s| s.schema_version);
+        program.begin_write_on_database(crate::TEMP_DB_ID, schema_cookie)?;
+        Some(schema_cookie)
+    };
     let cmd_context = CmdContext::new(connection, resolver, database_id);
     resolver.catalog.dialect.catalog().emit(
         program,
@@ -2754,10 +2961,20 @@ fn translate_rename_virtual_table(
             stored_old_name: &old_name_norm,
             stored_new_name: &new_name_norm,
             temp_triggers: &[],
+            temp_views: &temp_views_to_rewrite,
             statement: input,
         }),
     )?;
     let schema_cur = cmd_context.sqlite_schema_cursor(program);
+
+    if let Some(temp_schema_version) = temp_schema_version {
+        program.emit_insn(Insn::SetCookie {
+            db: crate::TEMP_DB_ID,
+            cookie: Cookie::SchemaVersion,
+            value: temp_schema_version as i32 + 1,
+            p5: 0,
+        });
+    }
 
     // Bump schema cookie
     program.emit_insn(Insn::SetCookie {
@@ -2782,6 +2999,68 @@ fn translate_rename_virtual_table(
     });
 
     Ok(())
+}
+
+/// The temp views whose text names the table `old_name_norm` of
+/// `namespace`, with their text after RENAME TO `new_name`. SQLite rewrites
+/// the temp views together with the views of the table's own database; a
+/// temp view left with the old name would fail every later ALTER TABLE,
+/// which checks every temp view.
+fn temp_views_after_table_rename(
+    resolver: &Resolver,
+    connection: &Arc<crate::Connection>,
+    namespace: NamespaceRef,
+    old_name_norm: &str,
+    new_name: &str,
+) -> Result<Vec<RewrittenView>> {
+    let database_id = namespace.database_id;
+    if database_id == crate::TEMP_DB_ID || !namespace.id.is_root() {
+        return Ok(Vec::new());
+    }
+    let db_name = resolver
+        .namespace_name(database_id)
+        .unwrap_or_else(|| "main".to_string());
+    // A name without a qualifier in a temp view is a table of temp first,
+    // then of main.
+    let unqualified_names_table = temp_view_names_renamed_table(
+        database_id,
+        resolver.with_schema(crate::TEMP_DB_ID, |s| {
+            s.get_table(NamespaceId::ROOT, old_name_norm).is_some()
+        }),
+        resolver.with_schema(crate::MAIN_DB_ID, |s| {
+            s.get_table(NamespaceId::ROOT, old_name_norm).is_some()
+        }),
+    );
+    resolver.with_schema(crate::TEMP_DB_ID, |s| -> Result<_> {
+        let mut rewrites = Vec::new();
+        for (view_name, view) in s.views(NamespaceId::ROOT) {
+            if let Some((sql, _)) = rewrite_temp_view_sql_for_table_rename(
+                connection.dialect().as_ref(),
+                &view.sql,
+                old_name_norm,
+                new_name,
+                &db_name,
+                unqualified_names_table,
+            )? {
+                rewrites.push(RewrittenView {
+                    namespace: NamespaceRef::root_of(crate::TEMP_DB_ID),
+                    name: view_name.to_string(),
+                    sql,
+                });
+            }
+        }
+        Ok(rewrites)
+    })
+}
+
+/// Whether a table name without a qualifier in a temp view names the table
+/// of `database_id`, given whether temp and main have a table of that name.
+pub(crate) fn temp_view_names_renamed_table(
+    database_id: usize,
+    temp_has_table: bool,
+    main_has_table: bool,
+) -> bool {
+    !temp_has_table && (database_id == crate::MAIN_DB_ID || !main_has_table)
 }
 
 /* Triggers must be rewritten when a column is renamed, and DROP COLUMN on table T must be forbidden if any trigger on T references the column.
@@ -3060,26 +3339,13 @@ fn rewrite_trigger_sql_for_column_rename(
         &new_commands,
     );
 
-    // Validate the rewritten trigger against the dropped column.
-    //
-    // For temp-schema triggers the `UPDATE sqlite_schema` recompile
-    // backstop never runs (temp rows are rewritten in-place), so we
-    // need an explicit validation pass here. We only run it when the
-    // trigger's owning table IS the altered table — i.e. when the
-    // rename actually changes columns the trigger's NEW/OLD refs
-    // bind against. Cross-table references inside the trigger body
-    // (e.g. `SELECT other_col FROM other_table` where the rename is
-    // on `other_table`) are already handled by the per-expression
-    // rewrite above and don't need the extra pass; `validate_trigger_
-    // columns_after_drop` only resolves against the trigger's owning
-    // table and would false-positive on such cross-table refs.
-    //
-    // The old guard was `trigger_db == TEMP && target_db == TEMP`
-    // which silently skipped TEMP-trigger-on-MAIN (case C:
-    // `CREATE TEMP TRIGGER tr ON main.t`); adding
-    // `is_renaming_trigger_table` restores that coverage without
-    // breaking cross-table body refs.
-    if trigger_database_id == crate::TEMP_DB_ID && is_renaming_trigger_table {
+    // SQLite checks a TEMP trigger on a renamed TEMP table against the table
+    // as it was before the rename, so a NEW or OLD reference to the renamed
+    // column fails: `new.b` rewritten to `new.c` is "no such column: new.c".
+    if trigger_database_id == crate::TEMP_DB_ID
+        && target_database_id == crate::TEMP_DB_ID
+        && is_renaming_trigger_table
+    {
         let rewritten_trigger = crate::schema::Trigger::new(
             trigger_name.name.as_str().to_string(),
             new_sql.clone(),
@@ -3092,7 +3358,7 @@ fn rewrite_trigger_sql_for_column_rename(
             temporary,
             Some(target_database_id),
         );
-        if let Some(bad_column) = validate_trigger_columns_after_drop(
+        if let Some(bad_column) = validate_trigger_columns(
             &rewritten_trigger,
             &target_table_name,
             trigger_table.as_ref(),
@@ -3106,6 +3372,69 @@ fn rewrite_trigger_sql_for_column_rename(
                 bad_column
             )));
         }
+    }
+
+    // SQLite resolves the rewritten trigger against the renamed table and fails
+    // the ALTER when a reference no longer resolves. The rewrite above renames
+    // references to the column, but a name that reached the column through a
+    // CTE or subquery result column without an alias (`WITH c AS (SELECT b
+    // FROM t) SELECT c.b FROM c`) still uses the old name.
+    let renamed_table = resolver
+        .with_schema(target_database_id, |schema| {
+            schema.get_btree_table(NamespaceId::ROOT, &target_table_name)
+        })
+        .map(|table| {
+            let mut table = (*table).clone();
+            for column in table.columns_mut().iter_mut() {
+                if column.name.as_deref().map(normalize_ident).as_deref() == Some(&old_col_norm) {
+                    column.name = Some(new_col_norm.clone());
+                }
+            }
+            table
+        })
+        .ok_or_else(|| {
+            LimboError::ParseError(format!("target table not found: {target_table_name}"))
+        })?;
+    // Check the trigger parsed from the new SQL, as it will be read back. The
+    // rewritten AST keeps the old implicit name of a result column such as
+    // `b` in `SELECT b FROM t`, but parsing `SELECT bb FROM t` names it `bb`.
+    let Some(ast::Cmd::Stmt(ast::Stmt::CreateTrigger {
+        trigger_name: reparsed_name,
+        time: reparsed_time,
+        event: reparsed_event,
+        tbl_name: reparsed_table_name,
+        for_each_row: reparsed_for_each_row,
+        when_clause: reparsed_when_clause,
+        commands: reparsed_commands,
+        temporary: reparsed_temporary,
+        ..
+    })) = crate::dialect::parse_statement(dialect, &new_sql)?
+    else {
+        return Err(LimboError::ParseError(format!(
+            "failed to parse rewritten trigger SQL: {new_sql}"
+        )));
+    };
+    let rewritten_trigger = crate::schema::Trigger::new(
+        reparsed_name.name.as_str().to_string(),
+        new_sql.clone(),
+        reparsed_table_name.name.as_str().to_string(),
+        reparsed_time,
+        reparsed_event,
+        reparsed_for_each_row,
+        reparsed_when_clause.map(|expr| *expr),
+        reparsed_commands,
+        reparsed_temporary,
+        trigger_table_namespace.map(|namespace| namespace.database_id),
+    );
+    if let Some(bad_column) = validate_trigger_columns(
+        &rewritten_trigger,
+        &target_table_name,
+        &renamed_table,
+        resolver,
+        trigger_database_id,
+        target_database_id,
+    )? {
+        return Err(no_such_column_error(&bad_column));
     }
 
     Ok(new_sql)
@@ -4454,12 +4783,44 @@ fn rewrite_trigger_cmd_for_column_rename(
     Ok(cmd)
 }
 
-/// Validate all column references in a trigger after a DROP COLUMN operation.
-/// Like SQLite, this re-validates the entire trigger — any unresolvable column
-/// reference (whether related to the drop or pre-existing) causes the drop to fail.
+/// Fails with SQLite's "error in trigger NAME: no such column: COL" when a
+/// column reference in the trigger does not resolve in the schema as it is
+/// before the ALTER. SQLite re-resolves every trigger of the schema during
+/// RENAME TABLE, RENAME COLUMN and DROP COLUMN, so a trigger that was already
+/// broken fails the ALTER even when it does not use the altered table.
+fn validate_trigger_columns_before_alter(
+    trigger_entry: &SchemaTriggerEntry,
+    altered_table_norm: &str,
+    altered_table: &BTreeTable,
+    resolver: &Resolver,
+    altered_database_id: usize,
+) -> Result<()> {
+    if let Some(bad_column) = validate_trigger_columns(
+        &trigger_entry.trigger,
+        altered_table_norm,
+        altered_table,
+        resolver,
+        trigger_entry.namespace.database_id,
+        altered_database_id,
+    )? {
+        return Err(LimboError::ParseError(format!(
+            "error in trigger {}: no such column: {}",
+            trigger_entry.trigger.name, bad_column
+        )));
+    }
+    Ok(())
+}
+
+/// Validate all column references in a trigger. The table named
+/// `altered_table_norm` in `altered_database_id` resolves to `post_drop_table`,
+/// which is that table before or after the ALTER; every other table resolves
+/// from the schema. Like SQLite, this checks the entire trigger: a column
+/// reference that does not resolve fails the ALTER, whether the ALTER caused it
+/// or it was already there. A bare column name resolves only against the tables
+/// of the command that contains it, never against the trigger's own table.
 ///
 /// Returns `Some(column_name)` if a bad column reference is found, `None` if all OK.
-fn validate_trigger_columns_after_drop(
+fn validate_trigger_columns(
     trigger: &crate::schema::Trigger,
     altered_table_norm: &str,
     post_drop_table: &BTreeTable,
@@ -4468,35 +4829,46 @@ fn validate_trigger_columns_after_drop(
     altered_database_id: usize,
 ) -> Result<Option<String>> {
     let trigger_table_norm = normalize_ident(&trigger.table_name);
-    let allow_bare_owning_columns =
-        trigger_database_id == altered_database_id && trigger_table_norm == *altered_table_norm;
+
+    // The database of the trigger's own table: the one its `ON db.t` names, or
+    // for a TEMP trigger without a qualifier, temp when temp has the table and
+    // main otherwise.
+    let owning_database_id = match trigger.target_database_id {
+        Some(crate::INVALID_DB_ID) => None,
+        Some(database_id) => Some(database_id),
+        None => trigger_table_namespace(resolver, trigger_database_id, &trigger_table_norm, None)
+            .map(|namespace| namespace.database_id),
+    };
 
     // Determine the trigger's owning table columns (post-drop if it's the altered table)
-    let owning_table_columns: Option<Vec<String>> = if trigger_database_id == altered_database_id
-        && trigger_table_norm == *altered_table_norm
-    {
-        Some(referenceable_column_names(post_drop_table))
-    } else {
-        resolver.with_schema(trigger_database_id, |s| {
+    let owning_table_columns: Option<Vec<String>> = match owning_database_id {
+        Some(database_id)
+            if database_id == altered_database_id && trigger_table_norm == *altered_table_norm =>
+        {
+            Some(referenceable_column_names(post_drop_table))
+        }
+        Some(database_id) => resolver.with_schema(database_id, |s| {
             s.get_table(NamespaceId::ROOT, &trigger_table_norm)
                 .and_then(|t| t.btree().map(|bt| referenceable_column_names(&bt)))
-        })
+        }),
+        None => None,
     };
+
+    let cx = TriggerColumnScope {
+        altered_table_norm,
+        post_drop_table,
+        resolver,
+        trigger_database_id,
+        altered_database_id,
+        owning_table_columns,
+        ctes: Vec::new(),
+    };
+    let cx = &cx;
 
     // Validate WHEN clause — NEW/OLD refs resolve against the trigger's owning table
     if let Some(ref when_expr) = trigger.when_clause {
-        if owning_table_columns.is_some() {
-            if let Some(bad) = validate_expr_column_refs_after_drop(
-                when_expr,
-                &[],
-                &owning_table_columns,
-                allow_bare_owning_columns,
-                altered_table_norm,
-                post_drop_table,
-                resolver,
-                trigger_database_id,
-                altered_database_id,
-            )? {
+        if cx.owning_table_columns.is_some() {
+            if let Some(bad) = validate_expr_column_refs_after_drop(when_expr, &[], cx)? {
                 return Ok(Some(bad));
             }
         }
@@ -4512,40 +4884,19 @@ fn validate_trigger_columns_after_drop(
                 ..
             } => {
                 let cmd_table_norm = normalize_ident(tbl_name.as_str());
-                let cmd_table_cols = get_table_columns(
-                    &cmd_table_norm,
-                    altered_table_norm,
-                    post_drop_table,
-                    resolver,
-                    trigger_database_id,
-                    altered_database_id,
-                    None,
-                );
-                let mut visible_columns = cmd_table_cols.clone().unwrap_or_default();
+                let mut visible_columns =
+                    bare_columns(get_table_columns(&cmd_table_norm, cx, None));
                 if let Some(from_clause) = from {
                     if let Some(bad) = validate_from_clause_column_refs_after_drop(
                         from_clause,
                         &visible_columns,
-                        &owning_table_columns,
-                        allow_bare_owning_columns,
-                        altered_table_norm,
-                        post_drop_table,
-                        resolver,
-                        trigger_database_id,
-                        altered_database_id,
+                        cx,
                     )? {
                         return Ok(Some(bad));
                     }
                     visible_columns = merge_column_lists(
                         &visible_columns,
-                        &collect_from_clause_visible_columns(
-                            from_clause,
-                            altered_table_norm,
-                            post_drop_table,
-                            resolver,
-                            trigger_database_id,
-                            altered_database_id,
-                        ),
+                        &collect_from_clause_visible_columns(from_clause, cx),
                     );
                 }
                 // Check expressions in SET values and WHERE. They can use the
@@ -4553,32 +4904,16 @@ fn validate_trigger_columns_after_drop(
                 // Note: SET target column names are NOT checked here — SQLite defers
                 // that validation to trigger execution time.
                 for set in sets {
-                    if let Some(bad) = validate_expr_column_refs_after_drop(
-                        &set.expr,
-                        &visible_columns,
-                        &owning_table_columns,
-                        allow_bare_owning_columns,
-                        altered_table_norm,
-                        post_drop_table,
-                        resolver,
-                        trigger_database_id,
-                        altered_database_id,
-                    )? {
+                    if let Some(bad) =
+                        validate_expr_column_refs_after_drop(&set.expr, &visible_columns, cx)?
+                    {
                         return Ok(Some(bad));
                     }
                 }
                 if let Some(ref where_expr) = where_clause {
-                    if let Some(bad) = validate_expr_column_refs_after_drop(
-                        where_expr,
-                        &visible_columns,
-                        &owning_table_columns,
-                        allow_bare_owning_columns,
-                        altered_table_norm,
-                        post_drop_table,
-                        resolver,
-                        trigger_database_id,
-                        altered_database_id,
-                    )? {
+                    if let Some(bad) =
+                        validate_expr_column_refs_after_drop(where_expr, &visible_columns, cx)?
+                    {
                         return Ok(Some(bad));
                     }
                 }
@@ -4587,17 +4922,7 @@ fn validate_trigger_columns_after_drop(
             // validation to trigger execution time. But expressions in
             // INSERT ... VALUES and INSERT ... SELECT are checked.
             ast::TriggerCmd::Insert { select, .. } => {
-                if let Some(bad) = validate_select_column_refs_after_drop(
-                    select,
-                    &[],
-                    &owning_table_columns,
-                    allow_bare_owning_columns,
-                    altered_table_norm,
-                    post_drop_table,
-                    resolver,
-                    trigger_database_id,
-                    altered_database_id,
-                )? {
+                if let Some(bad) = validate_select_column_refs_after_drop(select, &[], cx)? {
                     return Ok(Some(bad));
                 }
             }
@@ -4607,43 +4932,17 @@ fn validate_trigger_columns_after_drop(
                 ..
             } => {
                 let cmd_table_norm = normalize_ident(tbl_name.as_str());
-                let cmd_table_cols = get_table_columns(
-                    &cmd_table_norm,
-                    altered_table_norm,
-                    post_drop_table,
-                    resolver,
-                    trigger_database_id,
-                    altered_database_id,
-                    None,
-                );
+                let visible_columns = bare_columns(get_table_columns(&cmd_table_norm, cx, None));
                 if let Some(ref where_expr) = where_clause {
-                    if let Some(bad) = validate_expr_column_refs_after_drop(
-                        where_expr,
-                        cmd_table_cols.as_deref().unwrap_or(&[]),
-                        &owning_table_columns,
-                        allow_bare_owning_columns,
-                        altered_table_norm,
-                        post_drop_table,
-                        resolver,
-                        trigger_database_id,
-                        altered_database_id,
-                    )? {
+                    if let Some(bad) =
+                        validate_expr_column_refs_after_drop(where_expr, &visible_columns, cx)?
+                    {
                         return Ok(Some(bad));
                     }
                 }
             }
             ast::TriggerCmd::Select(select) => {
-                if let Some(bad) = validate_select_column_refs_after_drop(
-                    select,
-                    &[],
-                    &owning_table_columns,
-                    allow_bare_owning_columns,
-                    altered_table_norm,
-                    post_drop_table,
-                    resolver,
-                    trigger_database_id,
-                    altered_database_id,
-                )? {
+                if let Some(bad) = validate_select_column_refs_after_drop(select, &[], cx)? {
                     return Ok(Some(bad));
                 }
             }
@@ -4651,6 +4950,25 @@ fn validate_trigger_columns_after_drop(
     }
 
     Ok(None)
+}
+
+/// What the column references in a trigger resolve against while
+/// `validate_trigger_columns` checks it.
+#[derive(Clone)]
+struct TriggerColumnScope<'a> {
+    /// The normalized name of the table that the ALTER changes.
+    altered_table_norm: &'a str,
+    /// The altered table, before or after the ALTER.
+    post_drop_table: &'a BTreeTable,
+    resolver: &'a Resolver<'a>,
+    trigger_database_id: usize,
+    altered_database_id: usize,
+    /// The columns NEW and OLD refer to, or `None` when the trigger's own
+    /// table does not exist.
+    owning_table_columns: Option<Vec<String>>,
+    /// The CTEs of the enclosing WITH clauses and their column names, the
+    /// innermost last.
+    ctes: Vec<(String, Vec<ColumnName>)>,
 }
 
 fn validate_trigger_table_refs_after_rename(
@@ -4665,7 +4983,9 @@ fn validate_trigger_table_refs_after_rename(
         resolver,
         trigger_database_id,
         altered_database_id,
+        ctes_in_scope: Vec::new(),
         missing: None,
+        missing_qualifier: None,
     };
     crate::util::visit_trigger(trigger, &mut check)?;
     Ok(check.missing)
@@ -4681,7 +5001,12 @@ struct RenameTableRefCheck<'a> {
     resolver: &'a Resolver<'a>,
     trigger_database_id: usize,
     altered_database_id: usize,
+    /// The CTE names of each enclosing WITH clause. A bare name that matches
+    /// one of them is the CTE, not a table.
+    ctes_in_scope: Vec<Vec<String>>,
     missing: Option<String>,
+    /// The database name written before `missing`, if any.
+    missing_qualifier: Option<String>,
 }
 
 impl crate::util::AstVisitor for RenameTableRefCheck<'_> {
@@ -4693,6 +5018,17 @@ impl crate::util::AstVisitor for RenameTableRefCheck<'_> {
         if self.missing.is_some() {
             return Ok(());
         }
+        if name.namespace.is_none() {
+            let name_norm = normalize_ident(name.name.as_str());
+            if self
+                .ctes_in_scope
+                .iter()
+                .flatten()
+                .any(|cte| *cte == name_norm)
+            {
+                return Ok(());
+            }
+        }
         let exists = table_reference_exists_after_rename(
             name.name.as_str(),
             name.namespace.as_ref().map(|db| db.as_str()),
@@ -4703,8 +5039,22 @@ impl crate::util::AstVisitor for RenameTableRefCheck<'_> {
         );
         if !exists {
             self.missing = Some(name.name.as_str().to_string());
+            self.missing_qualifier = name.namespace.as_ref().map(|db| db.as_str().to_string());
         }
         Ok(())
+    }
+
+    fn enter_with(&mut self, with: &ast::With) {
+        self.ctes_in_scope.push(
+            with.ctes
+                .iter()
+                .map(|cte| normalize_ident(cte.tbl_name.as_str()))
+                .collect(),
+        );
+    }
+
+    fn leave_with(&mut self) {
+        self.ctes_in_scope.pop();
     }
 
     fn resolve_from_before_columns(&self) -> bool {
@@ -4781,71 +5131,24 @@ fn table_reference_exists_after_rename(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn validate_expr_column_refs_after_drop(
     expr: &ast::Expr,
-    visible_columns: &[String],
-    owning_table_columns: &Option<Vec<String>>,
-    allow_bare_owning_columns: bool,
-    altered_table_norm: &str,
-    post_drop_table: &BTreeTable,
-    resolver: &Resolver,
-    trigger_database_id: usize,
-    altered_database_id: usize,
+    visible_columns: &[VisibleColumn],
+    cx: &TriggerColumnScope,
 ) -> Result<Option<String>> {
     match expr {
         ast::Expr::Exists(select) | ast::Expr::Subquery(select) => {
-            return validate_select_column_refs_after_drop(
-                select,
-                visible_columns,
-                owning_table_columns,
-                allow_bare_owning_columns,
-                altered_table_norm,
-                post_drop_table,
-                resolver,
-                trigger_database_id,
-                altered_database_id,
-            );
+            return validate_select_column_refs_after_drop(select, visible_columns, cx);
         }
         ast::Expr::InSelect { lhs, rhs, .. } => {
-            let lhs_bad = validate_expr_column_refs_after_drop(
-                lhs,
-                visible_columns,
-                owning_table_columns,
-                allow_bare_owning_columns,
-                altered_table_norm,
-                post_drop_table,
-                resolver,
-                trigger_database_id,
-                altered_database_id,
-            )?;
+            let lhs_bad = validate_expr_column_refs_after_drop(lhs, visible_columns, cx)?;
             if lhs_bad.is_some() {
                 return Ok(lhs_bad);
             }
-            return validate_select_column_refs_after_drop(
-                rhs,
-                visible_columns,
-                owning_table_columns,
-                allow_bare_owning_columns,
-                altered_table_norm,
-                post_drop_table,
-                resolver,
-                trigger_database_id,
-                altered_database_id,
-            );
+            return validate_select_column_refs_after_drop(rhs, visible_columns, cx);
         }
         _ => {
-            if let Some(bad) = check_column_ref_valid(
-                expr,
-                visible_columns,
-                owning_table_columns,
-                allow_bare_owning_columns,
-                altered_table_norm,
-                post_drop_table,
-                resolver,
-                trigger_database_id,
-                altered_database_id,
-            ) {
+            if let Some(bad) = check_column_ref_valid(expr, visible_columns, cx) {
                 return Ok(Some(bad));
             }
         }
@@ -4858,58 +5161,18 @@ fn validate_expr_column_refs_after_drop(
         }
         match e {
             ast::Expr::Exists(select) | ast::Expr::Subquery(select) => {
-                bad = validate_select_column_refs_after_drop(
-                    select,
-                    visible_columns,
-                    owning_table_columns,
-                    allow_bare_owning_columns,
-                    altered_table_norm,
-                    post_drop_table,
-                    resolver,
-                    trigger_database_id,
-                    altered_database_id,
-                )?;
+                bad = validate_select_column_refs_after_drop(select, visible_columns, cx)?;
                 Ok(WalkControl::SkipChildren)
             }
             ast::Expr::InSelect { lhs, rhs, .. } => {
-                bad = validate_expr_column_refs_after_drop(
-                    lhs,
-                    visible_columns,
-                    owning_table_columns,
-                    allow_bare_owning_columns,
-                    altered_table_norm,
-                    post_drop_table,
-                    resolver,
-                    trigger_database_id,
-                    altered_database_id,
-                )?;
+                bad = validate_expr_column_refs_after_drop(lhs, visible_columns, cx)?;
                 if bad.is_none() {
-                    bad = validate_select_column_refs_after_drop(
-                        rhs,
-                        visible_columns,
-                        owning_table_columns,
-                        allow_bare_owning_columns,
-                        altered_table_norm,
-                        post_drop_table,
-                        resolver,
-                        trigger_database_id,
-                        altered_database_id,
-                    )?;
+                    bad = validate_select_column_refs_after_drop(rhs, visible_columns, cx)?;
                 }
                 Ok(WalkControl::SkipChildren)
             }
             _ => {
-                bad = check_column_ref_valid(
-                    e,
-                    visible_columns,
-                    owning_table_columns,
-                    allow_bare_owning_columns,
-                    altered_table_norm,
-                    post_drop_table,
-                    resolver,
-                    trigger_database_id,
-                    altered_database_id,
-                );
+                bad = check_column_ref_valid(e, visible_columns, cx);
                 if bad.is_some() {
                     Ok(WalkControl::SkipChildren)
                 } else {
@@ -4921,62 +5184,39 @@ fn validate_expr_column_refs_after_drop(
     Ok(bad)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn validate_select_column_refs_after_drop(
     select: &ast::Select,
-    outer_visible_columns: &[String],
-    owning_table_columns: &Option<Vec<String>>,
-    allow_bare_owning_columns: bool,
-    altered_table_norm: &str,
-    post_drop_table: &BTreeTable,
-    resolver: &Resolver,
-    trigger_database_id: usize,
-    altered_database_id: usize,
+    outer_visible_columns: &[VisibleColumn],
+    cx: &TriggerColumnScope,
 ) -> Result<Option<String>> {
-    if let Some(with_clause) = &select.with {
-        for cte in &with_clause.ctes {
-            if let Some(bad) = validate_select_column_refs_after_drop(
-                &cte.select,
-                &[],
-                owning_table_columns,
-                allow_bare_owning_columns,
-                altered_table_norm,
-                post_drop_table,
-                resolver,
-                trigger_database_id,
-                altered_database_id,
-            )? {
-                return Ok(Some(bad));
+    let with_scope;
+    let cx = match &select.with {
+        Some(with_clause) => {
+            with_scope = scope_with_ctes(cx, with_clause);
+            // Every CTE of the WITH clause is visible in each CTE body, which
+            // is how a recursive CTE reads itself.
+            for cte in &with_clause.ctes {
+                if let Some(bad) =
+                    validate_select_column_refs_after_drop(&cte.select, &[], &with_scope)?
+                {
+                    return Ok(Some(bad));
+                }
             }
+            &with_scope
         }
-    }
+        None => cx,
+    };
 
-    if let Some(bad) = validate_one_select_column_refs_after_drop(
-        &select.body.select,
-        outer_visible_columns,
-        owning_table_columns,
-        allow_bare_owning_columns,
-        altered_table_norm,
-        post_drop_table,
-        resolver,
-        trigger_database_id,
-        altered_database_id,
-    )? {
+    if let Some(bad) =
+        validate_one_select_column_refs_after_drop(&select.body.select, outer_visible_columns, cx)?
+    {
         return Ok(Some(bad));
     }
 
     for compound in &select.body.compounds {
-        if let Some(bad) = validate_one_select_column_refs_after_drop(
-            &compound.select,
-            outer_visible_columns,
-            owning_table_columns,
-            allow_bare_owning_columns,
-            altered_table_norm,
-            post_drop_table,
-            resolver,
-            trigger_database_id,
-            altered_database_id,
-        )? {
+        if let Some(bad) =
+            validate_one_select_column_refs_after_drop(&compound.select, outer_visible_columns, cx)?
+        {
             return Ok(Some(bad));
         }
     }
@@ -4986,63 +5226,39 @@ fn validate_select_column_refs_after_drop(
             outer_visible_columns,
             &from
                 .as_ref()
-                .map(|from| {
-                    collect_from_clause_visible_columns(
-                        from,
-                        altered_table_norm,
-                        post_drop_table,
-                        resolver,
-                        trigger_database_id,
-                        altered_database_id,
-                    )
-                })
+                .map(|from| collect_from_clause_visible_columns(from, cx))
                 .unwrap_or_default(),
         ),
         ast::OneSelect::Values(_) => outer_visible_columns.to_vec(),
     };
+    let body_visible_columns = select
+        .body
+        .compounds
+        .iter()
+        .map(|compound| &compound.select)
+        .chain(std::iter::once(&select.body.select))
+        .fold(body_visible_columns, |visible, one_select| {
+            merge_column_lists(&visible, &result_column_aliases(one_select))
+        });
 
     for sorted_col in &select.order_by {
-        if let Some(bad) = validate_expr_column_refs_after_drop(
-            &sorted_col.expr,
-            &body_visible_columns,
-            owning_table_columns,
-            allow_bare_owning_columns,
-            altered_table_norm,
-            post_drop_table,
-            resolver,
-            trigger_database_id,
-            altered_database_id,
-        )? {
+        if let Some(bad) =
+            validate_expr_column_refs_after_drop(&sorted_col.expr, &body_visible_columns, cx)?
+        {
             return Ok(Some(bad));
         }
     }
 
     if let Some(limit) = &select.limit {
-        if let Some(bad) = validate_expr_column_refs_after_drop(
-            &limit.expr,
-            &body_visible_columns,
-            owning_table_columns,
-            allow_bare_owning_columns,
-            altered_table_norm,
-            post_drop_table,
-            resolver,
-            trigger_database_id,
-            altered_database_id,
-        )? {
+        if let Some(bad) =
+            validate_expr_column_refs_after_drop(&limit.expr, &body_visible_columns, cx)?
+        {
             return Ok(Some(bad));
         }
         if let Some(offset) = &limit.offset {
-            if let Some(bad) = validate_expr_column_refs_after_drop(
-                offset,
-                &body_visible_columns,
-                owning_table_columns,
-                allow_bare_owning_columns,
-                altered_table_norm,
-                post_drop_table,
-                resolver,
-                trigger_database_id,
-                altered_database_id,
-            )? {
+            if let Some(bad) =
+                validate_expr_column_refs_after_drop(offset, &body_visible_columns, cx)?
+            {
                 return Ok(Some(bad));
             }
         }
@@ -5051,17 +5267,31 @@ fn validate_select_column_refs_after_drop(
     Ok(None)
 }
 
-#[allow(clippy::too_many_arguments)]
+/// `cx` with the CTEs of `with` added. A CTE without a column list takes the
+/// names of the result columns of its first SELECT, which can use the CTEs
+/// before it.
+fn scope_with_ctes<'a>(cx: &TriggerColumnScope<'a>, with: &ast::With) -> TriggerColumnScope<'a> {
+    let mut scope = cx.clone();
+    for cte in &with.ctes {
+        let columns = if cte.columns.is_empty() {
+            subquery_output_column_names(&cte.select, &scope)
+        } else {
+            cte.columns
+                .iter()
+                .map(|column| ColumnName::Named(normalize_ident(column.col_name.as_str())))
+                .collect()
+        };
+        scope
+            .ctes
+            .push((normalize_ident(cte.tbl_name.as_str()), columns));
+    }
+    scope
+}
+
 fn validate_one_select_column_refs_after_drop(
     one_select: &ast::OneSelect,
-    outer_visible_columns: &[String],
-    owning_table_columns: &Option<Vec<String>>,
-    allow_bare_owning_columns: bool,
-    altered_table_norm: &str,
-    post_drop_table: &BTreeTable,
-    resolver: &Resolver,
-    trigger_database_id: usize,
-    altered_database_id: usize,
+    outer_visible_columns: &[VisibleColumn],
+    cx: &TriggerColumnScope,
 ) -> Result<Option<String>> {
     match one_select {
         ast::OneSelect::Select {
@@ -5076,16 +5306,7 @@ fn validate_one_select_column_refs_after_drop(
                 outer_visible_columns,
                 &from
                     .as_ref()
-                    .map(|from| {
-                        collect_from_clause_visible_columns(
-                            from,
-                            altered_table_norm,
-                            post_drop_table,
-                            resolver,
-                            trigger_database_id,
-                            altered_database_id,
-                        )
-                    })
+                    .map(|from| collect_from_clause_visible_columns(from, cx))
                     .unwrap_or_default(),
             );
 
@@ -5093,13 +5314,7 @@ fn validate_one_select_column_refs_after_drop(
                 if let Some(bad) = validate_from_clause_column_refs_after_drop(
                     from_clause,
                     outer_visible_columns,
-                    owning_table_columns,
-                    allow_bare_owning_columns,
-                    altered_table_norm,
-                    post_drop_table,
-                    resolver,
-                    trigger_database_id,
-                    altered_database_id,
+                    cx,
                 )? {
                     return Ok(Some(bad));
                 }
@@ -5107,34 +5322,24 @@ fn validate_one_select_column_refs_after_drop(
 
             for column in columns {
                 if let ast::ResultColumn::Expr(expr, _) = column {
-                    if let Some(bad) = validate_expr_column_refs_after_drop(
-                        expr,
-                        &local_visible_columns,
-                        owning_table_columns,
-                        allow_bare_owning_columns,
-                        altered_table_norm,
-                        post_drop_table,
-                        resolver,
-                        trigger_database_id,
-                        altered_database_id,
-                    )? {
+                    if let Some(bad) =
+                        validate_expr_column_refs_after_drop(expr, &local_visible_columns, cx)?
+                    {
                         return Ok(Some(bad));
                     }
                 }
             }
 
+            // SQLite resolves a name that matches no column of the FROM
+            // clause against the aliases of the result columns, in WHERE,
+            // GROUP BY and HAVING as well as in ORDER BY.
+            let local_visible_columns =
+                merge_column_lists(&local_visible_columns, &result_column_aliases(one_select));
+
             if let Some(where_clause) = where_clause {
-                if let Some(bad) = validate_expr_column_refs_after_drop(
-                    where_clause,
-                    &local_visible_columns,
-                    owning_table_columns,
-                    allow_bare_owning_columns,
-                    altered_table_norm,
-                    post_drop_table,
-                    resolver,
-                    trigger_database_id,
-                    altered_database_id,
-                )? {
+                if let Some(bad) =
+                    validate_expr_column_refs_after_drop(where_clause, &local_visible_columns, cx)?
+                {
                     return Ok(Some(bad));
                 }
             }
@@ -5143,49 +5348,25 @@ fn validate_one_select_column_refs_after_drop(
                 .iter()
                 .flat_map(|distinctness| distinctness.exprs())
             {
-                if let Some(bad) = validate_expr_column_refs_after_drop(
-                    expr,
-                    &local_visible_columns,
-                    owning_table_columns,
-                    allow_bare_owning_columns,
-                    altered_table_norm,
-                    post_drop_table,
-                    resolver,
-                    trigger_database_id,
-                    altered_database_id,
-                )? {
+                if let Some(bad) =
+                    validate_expr_column_refs_after_drop(expr, &local_visible_columns, cx)?
+                {
                     return Ok(Some(bad));
                 }
             }
 
             if let Some(group_by) = group_by {
                 for expr in &group_by.exprs {
-                    if let Some(bad) = validate_expr_column_refs_after_drop(
-                        expr,
-                        &local_visible_columns,
-                        owning_table_columns,
-                        allow_bare_owning_columns,
-                        altered_table_norm,
-                        post_drop_table,
-                        resolver,
-                        trigger_database_id,
-                        altered_database_id,
-                    )? {
+                    if let Some(bad) =
+                        validate_expr_column_refs_after_drop(expr, &local_visible_columns, cx)?
+                    {
                         return Ok(Some(bad));
                     }
                 }
                 if let Some(having) = &group_by.having {
-                    if let Some(bad) = validate_expr_column_refs_after_drop(
-                        having,
-                        &local_visible_columns,
-                        owning_table_columns,
-                        allow_bare_owning_columns,
-                        altered_table_norm,
-                        post_drop_table,
-                        resolver,
-                        trigger_database_id,
-                        altered_database_id,
-                    )? {
+                    if let Some(bad) =
+                        validate_expr_column_refs_after_drop(having, &local_visible_columns, cx)?
+                    {
                         return Ok(Some(bad));
                     }
                 }
@@ -5193,17 +5374,9 @@ fn validate_one_select_column_refs_after_drop(
 
             for window in window_clause {
                 for partition in &window.window.partition_by {
-                    if let Some(bad) = validate_expr_column_refs_after_drop(
-                        partition,
-                        &local_visible_columns,
-                        owning_table_columns,
-                        allow_bare_owning_columns,
-                        altered_table_norm,
-                        post_drop_table,
-                        resolver,
-                        trigger_database_id,
-                        altered_database_id,
-                    )? {
+                    if let Some(bad) =
+                        validate_expr_column_refs_after_drop(partition, &local_visible_columns, cx)?
+                    {
                         return Ok(Some(bad));
                     }
                 }
@@ -5211,13 +5384,7 @@ fn validate_one_select_column_refs_after_drop(
                     if let Some(bad) = validate_expr_column_refs_after_drop(
                         &order.expr,
                         &local_visible_columns,
-                        owning_table_columns,
-                        allow_bare_owning_columns,
-                        altered_table_norm,
-                        post_drop_table,
-                        resolver,
-                        trigger_database_id,
-                        altered_database_id,
+                        cx,
                     )? {
                         return Ok(Some(bad));
                     }
@@ -5227,17 +5394,9 @@ fn validate_one_select_column_refs_after_drop(
         ast::OneSelect::Values(rows) => {
             for row in rows {
                 for expr in row {
-                    if let Some(bad) = validate_expr_column_refs_after_drop(
-                        expr,
-                        outer_visible_columns,
-                        owning_table_columns,
-                        allow_bare_owning_columns,
-                        altered_table_norm,
-                        post_drop_table,
-                        resolver,
-                        trigger_database_id,
-                        altered_database_id,
-                    )? {
+                    if let Some(bad) =
+                        validate_expr_column_refs_after_drop(expr, outer_visible_columns, cx)?
+                    {
                         return Ok(Some(bad));
                     }
                 }
@@ -5248,78 +5407,34 @@ fn validate_one_select_column_refs_after_drop(
     Ok(None)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn validate_from_clause_column_refs_after_drop(
     from_clause: &ast::FromClause,
-    outer_visible_columns: &[String],
-    owning_table_columns: &Option<Vec<String>>,
-    allow_bare_owning_columns: bool,
-    altered_table_norm: &str,
-    post_drop_table: &BTreeTable,
-    resolver: &Resolver,
-    trigger_database_id: usize,
-    altered_database_id: usize,
+    outer_visible_columns: &[VisibleColumn],
+    cx: &TriggerColumnScope,
 ) -> Result<Option<String>> {
     let mut visible_columns = outer_visible_columns.to_vec();
 
-    if let Some(bad) = validate_select_table_column_refs_after_drop(
-        &from_clause.select,
-        owning_table_columns,
-        allow_bare_owning_columns,
-        altered_table_norm,
-        post_drop_table,
-        resolver,
-        trigger_database_id,
-        altered_database_id,
-    )? {
+    if let Some(bad) =
+        validate_select_table_column_refs_after_drop(&from_clause.select, &visible_columns, cx)?
+    {
         return Ok(Some(bad));
     }
     visible_columns = merge_column_lists(
         &visible_columns,
-        &collect_select_table_visible_columns(
-            &from_clause.select,
-            altered_table_norm,
-            post_drop_table,
-            resolver,
-            trigger_database_id,
-            altered_database_id,
-        ),
+        &collect_select_table_visible_columns(&from_clause.select, cx),
     );
 
     for join in &from_clause.joins {
-        if let Some(bad) = validate_select_table_column_refs_after_drop(
-            &join.table,
-            owning_table_columns,
-            allow_bare_owning_columns,
-            altered_table_norm,
-            post_drop_table,
-            resolver,
-            trigger_database_id,
-            altered_database_id,
-        )? {
+        if let Some(bad) =
+            validate_select_table_column_refs_after_drop(&join.table, &visible_columns, cx)?
+        {
             return Ok(Some(bad));
         }
-        let join_visible_columns = collect_select_table_visible_columns(
-            &join.table,
-            altered_table_norm,
-            post_drop_table,
-            resolver,
-            trigger_database_id,
-            altered_database_id,
-        );
+        let join_visible_columns = collect_select_table_visible_columns(&join.table, cx);
         let on_visible_columns = merge_column_lists(&visible_columns, &join_visible_columns);
         if let Some(ast::JoinConstraint::On(expr)) = &join.constraint {
-            if let Some(bad) = validate_expr_column_refs_after_drop(
-                expr,
-                &on_visible_columns,
-                owning_table_columns,
-                allow_bare_owning_columns,
-                altered_table_norm,
-                post_drop_table,
-                resolver,
-                trigger_database_id,
-                altered_database_id,
-            )? {
+            if let Some(bad) = validate_expr_column_refs_after_drop(expr, &on_visible_columns, cx)?
+            {
                 return Ok(Some(bad));
             }
         }
@@ -5329,53 +5444,31 @@ fn validate_from_clause_column_refs_after_drop(
     Ok(None)
 }
 
-#[allow(clippy::too_many_arguments)]
+/// `left_visible_columns` are the columns of the FROM items to the left of
+/// `select_table` and of the enclosing queries. The arguments of a
+/// table-valued function and a LATERAL subquery can use them, as in
+/// `FROM t, json_each(t.a)`.
 fn validate_select_table_column_refs_after_drop(
     select_table: &ast::SelectTable,
-    owning_table_columns: &Option<Vec<String>>,
-    allow_bare_owning_columns: bool,
-    altered_table_norm: &str,
-    post_drop_table: &BTreeTable,
-    resolver: &Resolver,
-    trigger_database_id: usize,
-    altered_database_id: usize,
+    left_visible_columns: &[VisibleColumn],
+    cx: &TriggerColumnScope,
 ) -> Result<Option<String>> {
     match select_table {
-        ast::SelectTable::Select { select, .. } => validate_select_column_refs_after_drop(
+        ast::SelectTable::Select {
+            select, lateral, ..
+        } => validate_select_column_refs_after_drop(
             select,
-            &[],
-            owning_table_columns,
-            allow_bare_owning_columns,
-            altered_table_norm,
-            post_drop_table,
-            resolver,
-            trigger_database_id,
-            altered_database_id,
+            if *lateral { left_visible_columns } else { &[] },
+            cx,
         ),
-        ast::SelectTable::Sub(from_clause, _) => validate_from_clause_column_refs_after_drop(
-            from_clause,
-            &[],
-            owning_table_columns,
-            allow_bare_owning_columns,
-            altered_table_norm,
-            post_drop_table,
-            resolver,
-            trigger_database_id,
-            altered_database_id,
-        ),
+        ast::SelectTable::Sub(from_clause, _) => {
+            validate_from_clause_column_refs_after_drop(from_clause, &[], cx)
+        }
         ast::SelectTable::TableCall(_, args, _) => {
             for arg in args {
-                if let Some(bad) = validate_expr_column_refs_after_drop(
-                    arg,
-                    &[],
-                    owning_table_columns,
-                    allow_bare_owning_columns,
-                    altered_table_norm,
-                    post_drop_table,
-                    resolver,
-                    trigger_database_id,
-                    altered_database_id,
-                )? {
+                if let Some(bad) =
+                    validate_expr_column_refs_after_drop(arg, left_visible_columns, cx)?
+                {
                     return Ok(Some(bad));
                 }
             }
@@ -5385,33 +5478,85 @@ fn validate_select_table_column_refs_after_drop(
     }
 }
 
+/// The name of a column of a table, view, CTE, subquery or table-valued
+/// function, as the trigger check sees it.
+#[derive(Clone, Debug, PartialEq)]
+enum ColumnName {
+    /// A column whose normalized name the check knows.
+    Named(String),
+    /// A column whose name the check does not work out: a subquery or CTE
+    /// column that SQLite names after the text of its expression, such as
+    /// `a+1` in `SELECT a+1 FROM t`, or a column of a table-valued function or
+    /// of a FROM item that the check cannot find. Every name resolves to it,
+    /// so the check misses a wrong name there instead of rejecting a trigger
+    /// that SQLite accepts.
+    Unnamed,
+}
+
+impl ColumnName {
+    /// Whether a reference to the normalized name `column` can resolve to
+    /// this column.
+    fn matches(&self, column: &str) -> bool {
+        match self {
+            ColumnName::Named(name) => name == column,
+            ColumnName::Unnamed => true,
+        }
+    }
+}
+
+/// A column that a column reference in a trigger can resolve to, with the
+/// qualifier the reference writes before the column name.
+#[derive(Clone, Debug, PartialEq)]
+struct VisibleColumn {
+    /// The normalized table name or alias, or `database.table`, that the
+    /// reference writes before the column. `None` for a bare column name.
+    qualifier: Option<String>,
+    name: ColumnName,
+}
+
+impl VisibleColumn {
+    fn bare(name: ColumnName) -> Self {
+        Self {
+            qualifier: None,
+            name,
+        }
+    }
+
+    fn qualified(qualifier: &str, name: ColumnName) -> Self {
+        Self {
+            qualifier: Some(qualifier.to_string()),
+            name,
+        }
+    }
+}
+
+/// `columns` as bare column names. `None`, the columns of a table that the
+/// check cannot find, gives one `Unnamed` column, so every bare name resolves.
+fn bare_columns(columns: Option<Vec<ColumnName>>) -> Vec<VisibleColumn> {
+    columns
+        .unwrap_or_else(|| vec![ColumnName::Unnamed])
+        .into_iter()
+        .map(VisibleColumn::bare)
+        .collect()
+}
+
+/// The aliases of the result columns of `one_select`, as bare column names.
+fn result_column_aliases(one_select: &ast::OneSelect) -> Vec<VisibleColumn> {
+    crate::schema::alter_table::output_column_aliases(one_select)
+        .into_iter()
+        .map(|alias| VisibleColumn::bare(ColumnName::Named(alias)))
+        .collect()
+}
+
 fn collect_from_clause_visible_columns(
     from_clause: &ast::FromClause,
-    altered_table_norm: &str,
-    post_drop_table: &BTreeTable,
-    resolver: &Resolver,
-    trigger_database_id: usize,
-    altered_database_id: usize,
-) -> Vec<String> {
-    let mut visible_columns = collect_select_table_visible_columns(
-        &from_clause.select,
-        altered_table_norm,
-        post_drop_table,
-        resolver,
-        trigger_database_id,
-        altered_database_id,
-    );
+    cx: &TriggerColumnScope,
+) -> Vec<VisibleColumn> {
+    let mut visible_columns = collect_select_table_visible_columns(&from_clause.select, cx);
     for join in &from_clause.joins {
         visible_columns = merge_column_lists(
             &visible_columns,
-            &collect_select_table_visible_columns(
-                &join.table,
-                altered_table_norm,
-                post_drop_table,
-                resolver,
-                trigger_database_id,
-                altered_database_id,
-            ),
+            &collect_select_table_visible_columns(&join.table, cx),
         );
     }
     visible_columns
@@ -5419,125 +5564,156 @@ fn collect_from_clause_visible_columns(
 
 fn collect_select_table_visible_columns(
     select_table: &ast::SelectTable,
-    altered_table_norm: &str,
-    post_drop_table: &BTreeTable,
-    resolver: &Resolver,
-    trigger_database_id: usize,
-    altered_database_id: usize,
-) -> Vec<String> {
+    cx: &TriggerColumnScope,
+) -> Vec<VisibleColumn> {
     match select_table {
         ast::SelectTable::Table(qualified_name, alias, _) => {
-            collect_qualified_table_visible_columns(
-                qualified_name,
-                alias.as_ref(),
-                altered_table_norm,
-                post_drop_table,
-                resolver,
-                trigger_database_id,
-                altered_database_id,
-            )
+            collect_qualified_table_visible_columns(qualified_name, alias.as_ref(), cx)
         }
         ast::SelectTable::TableCall(qualified_name, _, alias) => {
-            collect_qualified_table_visible_columns(
-                qualified_name,
-                alias.as_ref(),
-                altered_table_norm,
-                post_drop_table,
-                resolver,
-                trigger_database_id,
-                altered_database_id,
-            )
+            collect_qualified_table_visible_columns(qualified_name, alias.as_ref(), cx)
         }
-        ast::SelectTable::Select { select, .. } => collect_select_output_columns(select),
-        ast::SelectTable::Sub(from_clause, _) => collect_from_clause_output_columns(from_clause),
+        ast::SelectTable::Select { select, alias, .. } => {
+            let columns = subquery_output_column_names(select, cx);
+            let qualifier = alias
+                .as_ref()
+                .map(|alias| normalize_ident(alias.name().as_str()));
+            columns_with_qualifiers(&columns, qualifier.as_slice())
+        }
+        ast::SelectTable::Sub(from_clause, alias) => {
+            // A parenthesized join shows the columns of its tables. With an
+            // alias it is a subquery: its columns are qualified by the alias
+            // only, not by the names of the tables inside it.
+            let visible = collect_from_clause_visible_columns(from_clause, cx);
+            let Some(alias) = alias else {
+                return visible;
+            };
+            let qualifier = normalize_ident(alias.name().as_str());
+            let columns: Vec<ColumnName> = visible
+                .into_iter()
+                .filter(|column| column.qualifier.is_none())
+                .map(|column| column.name)
+                .collect();
+            columns_with_qualifiers(&columns, &[qualifier])
+        }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// `columns` as bare column names and under each of `qualifiers`.
+fn columns_with_qualifiers(columns: &[ColumnName], qualifiers: &[String]) -> Vec<VisibleColumn> {
+    let bare = columns.iter().cloned().map(VisibleColumn::bare);
+    let qualified = qualifiers.iter().flat_map(|qualifier| {
+        columns
+            .iter()
+            .cloned()
+            .map(|column| VisibleColumn::qualified(qualifier, column))
+    });
+    bare.chain(qualified).collect()
+}
+
+/// The names of the result columns of `select`, a subquery in a FROM clause
+/// or the body of a CTE, as SQLite names them: by the alias when there is
+/// one, by the column name for a column reference such as `t.b` or `new.a`,
+/// and after the text of the expression otherwise, which the check does not
+/// work out. A `*` or `t.*` result column expands to the columns of the
+/// subquery's FROM clause, and a VALUES subquery names its columns column1,
+/// column2 and so on.
+fn subquery_output_column_names(select: &ast::Select, cx: &TriggerColumnScope) -> Vec<ColumnName> {
+    let (columns, from) = match &select.body.select {
+        ast::OneSelect::Values(rows) => {
+            let width = rows.first().map_or(0, Vec::len);
+            return (1..=width)
+                .map(|i| ColumnName::Named(format!("column{i}")))
+                .collect();
+        }
+        ast::OneSelect::Select { columns, from, .. } => (columns, from),
+    };
+    let from_columns = from
+        .as_ref()
+        .map(|from| collect_from_clause_visible_columns(from, cx))
+        .unwrap_or_default();
+    let mut names = Vec::new();
+    for column in columns {
+        match column {
+            ast::ResultColumn::Star => names.extend(
+                from_columns
+                    .iter()
+                    .filter(|visible| visible.qualifier.is_none())
+                    .map(|visible| visible.name.clone()),
+            ),
+            ast::ResultColumn::TableStar(table) => {
+                let qualifier = normalize_ident(table.as_str());
+                let expanded: Vec<ColumnName> = from_columns
+                    .iter()
+                    .filter(|visible| visible.qualifier.as_deref() == Some(qualifier.as_str()))
+                    .map(|visible| visible.name.clone())
+                    .collect();
+                if expanded.is_empty() {
+                    names.push(ColumnName::Unnamed);
+                } else {
+                    names.extend(expanded);
+                }
+            }
+            ast::ResultColumn::Expr(expr, alias) => {
+                let name = match (alias, expr.as_ref()) {
+                    (Some(alias), _) if alias.is_explicit() => {
+                        ColumnName::Named(normalize_ident(alias.name().as_str()))
+                    }
+                    (_, ast::Expr::Id(name) | ast::Expr::Name(name))
+                    | (_, ast::Expr::Qualified(_, name))
+                    | (_, ast::Expr::DoublyQualified(_, _, name)) => {
+                        ColumnName::Named(normalize_ident(name.as_str()))
+                    }
+                    _ => ColumnName::Unnamed,
+                };
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
 fn collect_qualified_table_visible_columns(
     qualified_name: &ast::QualifiedName,
     alias: Option<&ast::As>,
-    altered_table_norm: &str,
-    post_drop_table: &BTreeTable,
-    resolver: &Resolver,
-    trigger_database_id: usize,
-    altered_database_id: usize,
-) -> Vec<String> {
+    cx: &TriggerColumnScope,
+) -> Vec<VisibleColumn> {
+    let table = normalize_ident(qualified_name.name.as_str());
     let columns = get_table_columns(
-        &normalize_ident(qualified_name.name.as_str()),
-        altered_table_norm,
-        post_drop_table,
-        resolver,
-        trigger_database_id,
-        altered_database_id,
+        &table,
+        cx,
         qualified_name.namespace.as_ref().map(|name| name.as_str()),
     )
-    .unwrap_or_default();
-    let qualifier = alias.map_or_else(
-        || normalize_ident(qualified_name.name.as_str()),
+    .unwrap_or_else(|| vec![ColumnName::Unnamed]);
+    let mut qualifiers = vec![alias.map_or_else(
+        || table.clone(),
         |alias| normalize_ident(alias.name().as_str()),
-    );
-    let mut visible = columns.clone();
-    visible.extend(columns.iter().map(|column| format!("{qualifier}.{column}")));
+    )];
     if alias.is_none() {
         if let Some(db_name) = &qualified_name.namespace {
-            let database = normalize_ident(db_name.as_str());
-            let table = normalize_ident(qualified_name.name.as_str());
-            visible.extend(
-                columns
-                    .iter()
-                    .map(|column| format!("{database}.{table}.{column}")),
-            );
+            qualifiers.push(format!("{}.{table}", normalize_ident(db_name.as_str())));
         }
     }
-    visible
-}
-
-fn collect_select_output_columns(select: &ast::Select) -> Vec<String> {
-    collect_one_select_output_columns(&select.body.select)
-}
-
-fn collect_from_clause_output_columns(from_clause: &ast::FromClause) -> Vec<String> {
-    collect_select_table_visible_columns_from_output(&from_clause.select)
-}
-
-fn collect_select_table_visible_columns_from_output(
-    select_table: &ast::SelectTable,
-) -> Vec<String> {
-    match select_table {
-        ast::SelectTable::Table(..) | ast::SelectTable::TableCall(..) => Vec::new(),
-        ast::SelectTable::Select { select, .. } => collect_select_output_columns(select),
-        ast::SelectTable::Sub(from_clause, _) => collect_from_clause_output_columns(from_clause),
-    }
-}
-
-fn collect_one_select_output_columns(one_select: &ast::OneSelect) -> Vec<String> {
-    crate::schema::alter_table::output_column_aliases(one_select)
+    columns_with_qualifiers(&columns, &qualifiers)
 }
 
 /// Check a single expression node for invalid column references after a DROP COLUMN.
 /// Returns `Some(bad_column_description)` if invalid, `None` if OK.
-#[allow(clippy::too_many_arguments)]
 fn check_column_ref_valid(
     e: &ast::Expr,
-    valid_columns: &[String],
-    owning_table_columns: &Option<Vec<String>>,
-    allow_bare_owning_columns: bool,
-    altered_table_norm: &str,
-    post_drop_table: &BTreeTable,
-    resolver: &Resolver,
-    trigger_database_id: usize,
-    altered_database_id: usize,
+    valid_columns: &[VisibleColumn],
+    cx: &TriggerColumnScope,
 ) -> Option<String> {
     match e {
         ast::Expr::Id(col) | ast::Expr::Name(col) => {
             let col_norm = normalize_ident(col.as_str());
-            let is_visible = valid_columns.contains(&col_norm)
-                || (allow_bare_owning_columns
-                    && owning_table_columns
-                        .as_ref()
-                        .is_some_and(|cols| cols.contains(&col_norm)));
-            if !is_visible {
+            // With double-quoted string literals enabled, a double-quoted
+            // name that is no column is a string, as when the trigger runs.
+            let is_string_literal = col.quoted_with('"') && cx.resolver.dqs_dml.is_enabled();
+            let resolves = valid_columns
+                .iter()
+                .any(|valid| valid.qualifier.is_none() && valid.name.matches(&col_norm));
+            if !resolves && !is_string_literal {
                 return Some(col.to_string());
             }
         }
@@ -5546,35 +5722,20 @@ fn check_column_ref_valid(
             let col_norm = normalize_ident(col.as_str());
             if ns_norm.eq_ignore_ascii_case("new") || ns_norm.eq_ignore_ascii_case("old") {
                 // NEW.col / OLD.col — validate against owning table columns
-                if let Some(ref cols) = owning_table_columns {
+                if let Some(ref cols) = cx.owning_table_columns {
                     if !cols.contains(&col_norm) {
                         return Some(format!("{ns}.{col}"));
                     }
                 }
             } else {
-                let qualified_col = format!("{ns_norm}.{col_norm}");
-                if valid_columns.contains(&qualified_col) {
-                    return None;
-                }
-                let qualifier_prefix = format!("{ns_norm}.");
-                if valid_columns
-                    .iter()
-                    .any(|valid| valid.starts_with(&qualifier_prefix))
-                {
-                    return Some(format!("{ns}.{col}"));
+                match lookup_qualified_column(valid_columns, &ns_norm, &col_norm) {
+                    QualifiedLookup::Found => return None,
+                    QualifiedLookup::NoSuchColumn => return Some(format!("{ns}.{col}")),
+                    QualifiedLookup::NoSuchQualifier => {}
                 }
                 // table.col — validate against that table's columns
-                let table_cols = get_table_columns(
-                    &ns_norm,
-                    altered_table_norm,
-                    post_drop_table,
-                    resolver,
-                    trigger_database_id,
-                    altered_database_id,
-                    None,
-                );
-                if let Some(cols) = table_cols {
-                    if !cols.contains(&col_norm) {
+                if let Some(cols) = get_table_columns(&ns_norm, cx, None) {
+                    if !cols.iter().any(|c| c.matches(&col_norm)) {
                         return Some(format!("{ns}.{col}"));
                     }
                 }
@@ -5584,28 +5745,16 @@ fn check_column_ref_valid(
             let database_norm = normalize_ident(db_name.as_str());
             let table_norm = normalize_ident(table_name.as_str());
             let col_norm = normalize_ident(col.as_str());
-            let qualifier_prefix = format!("{database_norm}.{table_norm}.");
-            let qualified_col = format!("{qualifier_prefix}{col_norm}");
-            if valid_columns.contains(&qualified_col) {
-                return None;
+            let qualifier = format!("{database_norm}.{table_norm}");
+            match lookup_qualified_column(valid_columns, &qualifier, &col_norm) {
+                QualifiedLookup::Found => return None,
+                QualifiedLookup::NoSuchColumn => {
+                    return Some(format!("{db_name}.{table_name}.{col}"))
+                }
+                QualifiedLookup::NoSuchQualifier => {}
             }
-            if valid_columns
-                .iter()
-                .any(|valid| valid.starts_with(&qualifier_prefix))
-            {
-                return Some(format!("{db_name}.{table_name}.{col}"));
-            }
-            let table_cols = get_table_columns(
-                &table_norm,
-                altered_table_norm,
-                post_drop_table,
-                resolver,
-                trigger_database_id,
-                altered_database_id,
-                Some(db_name.as_str()),
-            );
-            if let Some(cols) = table_cols {
-                if !cols.contains(&col_norm) {
+            if let Some(cols) = get_table_columns(&table_norm, cx, Some(db_name.as_str())) {
+                if !cols.iter().any(|c| c.matches(&col_norm)) {
                     return Some(format!("{db_name}.{table_name}.{col}"));
                 }
             }
@@ -5615,32 +5764,76 @@ fn check_column_ref_valid(
     None
 }
 
+/// How a column reference `qualifier.column` resolves in a list of visible
+/// columns.
+enum QualifiedLookup {
+    /// A visible column under `qualifier` matches `column`.
+    Found,
+    /// Columns are visible under `qualifier`, but none matches `column`.
+    NoSuchColumn,
+    /// No column is visible under `qualifier`.
+    NoSuchQualifier,
+}
+
+fn lookup_qualified_column(
+    visible_columns: &[VisibleColumn],
+    qualifier: &str,
+    column: &str,
+) -> QualifiedLookup {
+    let mut under_qualifier = visible_columns
+        .iter()
+        .filter(|visible| visible.qualifier.as_deref() == Some(qualifier))
+        .peekable();
+    if under_qualifier.peek().is_none() {
+        return QualifiedLookup::NoSuchQualifier;
+    }
+    if under_qualifier.any(|visible| visible.name.matches(column)) {
+        QualifiedLookup::Found
+    } else {
+        QualifiedLookup::NoSuchColumn
+    }
+}
+
 /// Get the column names for a table, using the post-drop schema if it's the altered table.
 fn get_table_columns(
     table_name_norm: &str,
-    altered_table_norm: &str,
-    post_drop_table: &BTreeTable,
-    resolver: &Resolver,
-    trigger_database_id: usize,
-    altered_database_id: usize,
+    cx: &TriggerColumnScope,
     explicit_db_name: Option<&str>,
-) -> Option<Vec<String>> {
+) -> Option<Vec<ColumnName>> {
+    if explicit_db_name.is_none() {
+        if let Some((_, columns)) = cx
+            .ctes
+            .iter()
+            .rev()
+            .find(|(name, _)| name == table_name_norm)
+        {
+            return Some(columns.clone());
+        }
+    }
     let lookup_namespace = trigger_table_namespace(
-        resolver,
-        trigger_database_id,
+        cx.resolver,
+        cx.trigger_database_id,
         table_name_norm,
         explicit_db_name,
     )?;
 
-    if lookup_namespace.database_id == altered_database_id && table_name_norm == altered_table_norm
+    let names = if lookup_namespace.database_id == cx.altered_database_id
+        && table_name_norm == cx.altered_table_norm
     {
-        Some(referenceable_column_names(post_drop_table))
+        referenceable_column_names(cx.post_drop_table)
     } else {
-        resolver.with_schema(lookup_namespace.database_id, |s| {
-            s.get_table(lookup_namespace.id, table_name_norm)
-                .and_then(|t| t.btree().map(|bt| referenceable_column_names(&bt)))
-        })
-    }
+        cx.resolver.with_schema(lookup_namespace.database_id, |s| {
+            if let Some(table) = s.get_table(lookup_namespace.id, table_name_norm) {
+                return Some(match table.btree() {
+                    Some(btree) => referenceable_column_names(&btree),
+                    None => column_names(table.columns()),
+                });
+            }
+            s.get_view(lookup_namespace.id, table_name_norm)
+                .map(|view| column_names(&view.columns))
+        })?
+    };
+    Some(names.into_iter().map(ColumnName::Named).collect())
 }
 
 fn trigger_table_namespace(
@@ -5672,11 +5865,7 @@ fn trigger_table_namespace(
 /// Names that an expression can use to refer to a column of `table`, including
 /// the implicit rowid names when the table has a rowid.
 fn referenceable_column_names(table: &BTreeTable) -> Vec<String> {
-    let mut names: Vec<String> = table
-        .columns()
-        .iter()
-        .filter_map(|c| c.name.as_deref().map(normalize_ident))
-        .collect();
+    let mut names = column_names(table.columns());
     if table.has_rowid {
         for rowid_name in ROWID_STRS {
             if !names.iter().any(|name| name == rowid_name) {
@@ -5685,6 +5874,14 @@ fn referenceable_column_names(table: &BTreeTable) -> Vec<String> {
         }
     }
     names
+}
+
+/// The normalized names of the named columns in `columns`.
+fn column_names(columns: &[Column]) -> Vec<String> {
+    columns
+        .iter()
+        .filter_map(|c| c.name.as_deref().map(normalize_ident))
+        .collect()
 }
 
 fn resolve_trigger_command_table_for_alter(
@@ -5709,7 +5906,7 @@ fn resolve_trigger_command_table_for_alter(
     }
 }
 
-fn merge_column_lists(left: &[String], right: &[String]) -> Vec<String> {
+fn merge_column_lists<T: Clone + PartialEq>(left: &[T], right: &[T]) -> Vec<T> {
     let mut result = left.to_vec();
     for col in right {
         if !result.contains(col) {

@@ -4,8 +4,9 @@ use crate::SqlGen;
 use crate::ast::{
     AlterTableAction, AlterTableActionKind, AlterTableStmt, BinOp, ColumnDefStmt, ConflictClause,
     CreateIndexStmt, CreateTableStmt, CreateTriggerStmt, DeleteStmt, DropIndexStmt, DropTableStmt,
-    DropTriggerStmt, Expr, InsertStmt, Literal, PragmaForeignKeyListStmt, Stmt, TemporaryKeyword,
-    TriggerBodyStmtKind, TriggerEvent, TriggerEventKind, TriggerStmt, TriggerTiming, UpdateStmt,
+    DropTriggerStmt, Expr, InsertSelect, InsertStmt, Literal, PragmaForeignKeyListStmt, Stmt,
+    TemporaryKeyword, TriggerBodyStmtKind, TriggerEvent, TriggerEventKind, TriggerStmt,
+    TriggerTiming, UniqueConstraint, UpdateStmt, UpsertAction, UpsertClause,
 };
 use crate::capabilities::Capabilities;
 use crate::context::{Context, TransactionState};
@@ -13,8 +14,8 @@ use crate::error::GenError;
 use crate::generate::expr::{generate_condition, generate_expr};
 use crate::generate::literal::generate_literal;
 use crate::generate::select::{generate_select, generate_with_clause};
-use crate::policy::AlterTableConfig;
-use crate::schema::{ColumnDef, DataType, Table};
+use crate::policy::{AlterTableConfig, ConflictAlgorithmWeights};
+use crate::schema::{ColumnDef, DataType, Index, Table};
 use crate::trace::{Origin, StmtKind};
 use sql_gen_macros::trace_gen;
 
@@ -318,20 +319,39 @@ pub fn generate_insert<C: Capabilities>(
         true,
     );
 
-    // Generate values (push table into scope for expression generation)
-    let values = ctx.with_table_scope([(table.clone(), None)], |ctx| {
-        generate_insert_values(generator, ctx, &columns)
-    });
+    // The rows come from VALUES or from a SELECT of another table.
+    let (values, select) = if ctx.gen_bool_with_prob(insert_config.insert_select_probability) {
+        (
+            Vec::new(),
+            Some(generate_insert_select(generator, ctx, &table, &columns)?),
+        )
+    } else {
+        // Push the table into scope for expression generation.
+        let values = ctx.with_table_scope([(table.clone(), None)], |ctx| {
+            generate_insert_values(generator, ctx, &columns)
+        });
+        (values, None)
+    };
 
-    // --- INSERT ... SELECT (not yet implemented) ---
-    if ctx.gen_bool_with_prob(insert_config.insert_select_probability) {
-        return generate_insert_select(generator, ctx).map(|_| unreachable!());
-    }
-
-    // --- Upsert (not yet implemented) ---
-    if ctx.gen_bool_with_prob(insert_config.upsert_probability) {
-        let _ = generate_upsert(generator, ctx);
-    }
+    // No upsert on a table whose INTEGER PRIMARY KEY has ON CONFLICT REPLACE:
+    //   CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT REPLACE,
+    //     b UNIQUE ON CONFLICT IGNORE, c UNIQUE);
+    //   INSERT INTO t VALUES (1,'x',1),(2,'y',2);
+    //   INSERT INTO t VALUES (2,'x',3) ON CONFLICT(c) DO NOTHING;
+    // SQLite 3.50.4 keeps both rows but removes row 2's index entries before the
+    // IGNORE on b, so PRAGMA integrity_check reports missing index entries
+    // (fixed in SQLite 3.54.1). Turso deletes the row with the same rowid before it
+    // checks the other UNIQUE constraints, so the IGNORE on b leaves row 2
+    // deleted: SELECT returns only row 1 where SQLite returns rows 1 and 2
+    // (tursodatabase/turso#12813 fixes this). Both differences would be reported as
+    // failures, so the generator writes no upsert on such a table.
+    let upsert = if !table.rowid_conflict_replace
+        && ctx.gen_bool_with_prob(insert_config.upsert_probability)
+    {
+        generate_upsert(generator, ctx, &table)?
+    } else {
+        Vec::new()
+    };
 
     // --- DEFAULT VALUES (not yet implemented) ---
     if ctx.gen_bool_with_prob(insert_config.default_values_probability) {
@@ -348,7 +368,9 @@ pub fn generate_insert<C: Capabilities>(
         table: table.qualified_name(),
         columns,
         values,
+        select,
         conflict,
+        upsert,
     }))
 }
 
@@ -366,6 +388,7 @@ fn generate_insert_values<C: Capabilities>(
     let insert_config = &generator.policy().insert_config;
     let expr_prob = insert_config.expression_value_probability;
     let expr_max_depth = insert_config.expression_value_max_depth;
+    let reuse_prob = insert_config.reuse_stored_value_probability;
     let num_rows = ctx.gen_range_inclusive(insert_config.min_rows, insert_config.max_rows);
     let mut values = Vec::with_capacity(num_rows);
 
@@ -396,14 +419,40 @@ fn generate_insert_values<C: Capabilities>(
                     }
                 }
             }
-            let lit = generate_literal(ctx, col.data_type, generator.policy());
-            ctx.remember_stored_literal(&table_name, &col.name, &lit);
+            let lit = generate_value_literal(generator, ctx, &table_name, col, reuse_prob);
             row.push(Expr::literal(ctx, lit));
         }
         values.push(row);
     }
 
     values
+}
+
+/// Generate the literal that an INSERT or UPDATE writes to `column`, and
+/// remember it for later conditions. With probability `reuse_prob` the literal
+/// repeats a value written to the column before, so that a PRIMARY KEY or
+/// UNIQUE constraint on the column conflicts.
+fn generate_value_literal<C: Capabilities>(
+    generator: &SqlGen<C>,
+    ctx: &mut Context,
+    table_name: &str,
+    column: &ColumnDef,
+    reuse_prob: f64,
+) -> Literal {
+    let stored = if reuse_prob > 0.0 && ctx.gen_bool_with_prob(reuse_prob) {
+        ctx.choose_stored_literal(table_name, &column.name)
+    } else {
+        None
+    };
+    let lit = stored.unwrap_or_else(|| generate_literal(ctx, column.data_type, generator.policy()));
+    ctx.remember_stored_literal(table_name, &column.name, &lit);
+    lit
+}
+
+/// True while the generator writes the body of a trigger. A trigger body
+/// cannot use INDEXED BY or NOT INDEXED.
+fn in_trigger_body(ctx: &Context) -> bool {
+    ctx.current_origin_path().0.contains(&Origin::TriggerBody)
 }
 
 /// Generate an UPDATE statement.
@@ -468,15 +517,18 @@ pub fn generate_update<C: Capabilities>(
         (None, vec![])
     };
 
+    let in_trigger = in_trigger_body(ctx);
     ctx.with_table_scope(scope_tables, |ctx| {
-        // Generate conflict clause. OR FAIL is excluded: a multi-row UPDATE
-        // that hits it keeps whichever rows were visited first, and that order
-        // is not guaranteed to match between engines.
+        // Unspecified by SQL: the order in which an UPDATE visits rows. With
+        // OR FAIL a multi-row UPDATE keeps the rows changed before the
+        // conflicting one. Outside a trigger body the statement fixes the
+        // order of the rows below, so OR FAIL is allowed there. A trigger body
+        // cannot fix the order: it gets no OR FAIL.
         let conflict = generate_conflict_clause(
             ctx,
             update_config.or_replace_probability,
             update_config.or_ignore_probability,
-            false,
+            !in_trigger,
         );
 
         // Generate SET clause
@@ -506,6 +558,41 @@ pub fn generate_update<C: Capabilities>(
             None
         };
 
+        // Unspecified by SQL: the order in which an UPDATE visits rows. When a
+        // constraint resolves conflicts with REPLACE, IGNORE or FAIL, the rows
+        // that the UPDATE keeps depend on that order, and the two engines'
+        // planners may pick different orders. Fix the order. UPDATE ... FROM
+        // already scans NOT INDEXED.
+        let depends_on_row_order = conflict.is_some_and(ConflictClause::depends_on_row_order)
+            || table.has_order_dependent_conflict;
+        let mut indexed_by = None;
+        let mut where_clause = where_clause;
+        let mut not_indexed = from_clause.is_some();
+        if depends_on_row_order && from_clause.is_none() {
+            if in_trigger {
+                // A trigger body cannot name an index or NOT INDEXED. Limit
+                // the UPDATE to at most one row, whose result does not depend
+                // on an order.
+                let single_row = single_row_condition(generator, ctx, &table);
+                where_clause = Some(and_condition(ctx, single_row, where_clause));
+            } else if let Some((index, seek)) = choose_index_scan(
+                generator,
+                ctx,
+                &table,
+                &sets,
+                update_config.indexed_by_probability,
+            ) {
+                // Both engines scan the index from the first key that the
+                // seek term allows, in index order. With RETURNING both
+                // collect the rowids first and change the rows in rowid order.
+                indexed_by = Some(index);
+                where_clause = Some(and_condition(ctx, seek, where_clause));
+            } else {
+                // Both engines scan the table in rowid order.
+                not_indexed = true;
+            }
+        }
+
         Ok(Stmt::Update(UpdateStmt {
             with_clause: with_clause.clone(),
             table: table.qualified_name(),
@@ -516,13 +603,116 @@ pub fn generate_update<C: Capabilities>(
             where_clause,
             conflict,
             returning,
-            // An UPDATE ... FROM whose join matches a target row against several
-            // source rows uses one of them, chosen by scan order. Force a table
+            // Unspecified by SQL: which source row an UPDATE ... FROM uses
+            // when its join matches a target row against several source rows.
+            // The engine picks one by scan order. Force a table
             // scan on the target and sources so SQLite and Turso pick the same
-            // one. Plain UPDATEs are order-independent and keep their coverage.
-            not_indexed: from_clause.is_some(),
+            // one. An UPDATE whose result depends on the order of the rows
+            // also gets NOT INDEXED or INDEXED BY (see above).
+            not_indexed,
+            indexed_by,
         }))
     })
+}
+
+/// Returns `left AND right`, or `left` when there is no `right`.
+fn and_condition(ctx: &mut Context, left: Expr, right: Option<Expr>) -> Expr {
+    match right {
+        Some(right) => Expr::binary_op(ctx, left, BinOp::And, right),
+        None => left,
+    }
+}
+
+/// A condition that at most one row of `table` matches: its INTEGER PRIMARY
+/// KEY, or else its rowid, equals an integer.
+fn single_row_condition<C: Capabilities>(
+    generator: &SqlGen<C>,
+    ctx: &mut Context,
+    table: &Table,
+) -> Expr {
+    let key = table
+        .columns
+        .iter()
+        .find(|c| c.primary_key && c.data_type == DataType::Integer)
+        .map_or_else(|| "rowid".to_string(), |c| c.name.clone());
+    let column = ColumnDef::new(key.clone(), DataType::Integer);
+    let value = loop {
+        // NULL matches no row, but keep the condition useful.
+        let lit = generate_value_literal(generator, ctx, &table.name, &column, 0.8);
+        if !matches!(lit, Literal::Null) {
+            break lit;
+        }
+    };
+    let left = Expr::column_ref(ctx, None, key);
+    let right = Expr::literal(ctx, value);
+    Expr::binary_op(ctx, left, BinOp::Eq, right)
+}
+
+/// With probability `probability`, pick an index of `table` for `INDEXED BY`
+/// and a term that the index can seek on: its first column compared with a
+/// literal. Returns `None` otherwise, or when the table has no such index.
+///
+/// The choice prefers an index that has none of the columns that `sets`
+/// writes. An UPDATE that writes a column of the index it scans collects the
+/// rowids before it changes rows, and an UPDATE that does not write one can
+/// change rows while it scans; the preference keeps the second kind common.
+///
+/// The term is a plain comparison, not an IN list. Unspecified by SQL: the
+/// order in which an engine visits the values of an IN list (list order or
+/// sorted order).
+fn choose_index_scan<C: Capabilities>(
+    generator: &SqlGen<C>,
+    ctx: &mut Context,
+    table: &Table,
+    sets: &[(String, Expr)],
+    probability: f64,
+) -> Option<(String, Expr)> {
+    if probability <= 0.0 || !ctx.gen_bool_with_prob(probability) {
+        return None;
+    }
+    let candidates: Vec<(&Index, &ColumnDef)> = generator
+        .schema()
+        .indexes_for_table_in_database(&table.name, table.database.as_deref())
+        .into_iter()
+        .filter(|index| !index.partial)
+        .filter_map(|index| {
+            let first = index.columns.first()?;
+            let column = table
+                .columns
+                .iter()
+                .find(|c| &c.name == first && !c.data_type.is_array())?;
+            Some((index, column))
+        })
+        .collect();
+    let not_written: Vec<(&Index, &ColumnDef)> = candidates
+        .iter()
+        .filter(|(index, _)| {
+            !index
+                .columns
+                .iter()
+                .any(|c| sets.iter().any(|(name, _)| name == c))
+        })
+        .copied()
+        .collect();
+    let candidates = if !not_written.is_empty() && ctx.gen_bool_with_prob(0.8) {
+        not_written
+    } else {
+        candidates
+    };
+    let (index, column) = ctx.choose(&candidates).copied()?;
+    let (index_name, column) = (index.name.clone(), column.clone());
+    let ops = [BinOp::Eq, BinOp::Lt, BinOp::Le, BinOp::Gt, BinOp::Ge];
+    let op = *ctx.choose(&ops).unwrap();
+    let value = loop {
+        // `x < NULL` matches no row.
+        let lit = generate_value_literal(generator, ctx, &table.name, &column, 0.7);
+        if !matches!(lit, Literal::Null) {
+            break lit;
+        }
+    };
+    let left = Expr::column_ref(ctx, None, column.name.clone());
+    let right = Expr::literal(ctx, value);
+    Some((index_name, Expr::binary_op(ctx, left, op, right)))
 }
 
 /// Generate the SET clause for an UPDATE statement.
@@ -545,10 +735,18 @@ fn generate_update_sets<C: Capabilities>(
     let expr_prob = update_config.expression_value_probability;
     let expr_max_depth = update_config.expression_value_max_depth;
     let from_ref_prob = update_config.from_set_reference_probability;
+    let reuse_prob = update_config.reuse_stored_value_probability;
 
     // Read table columns from scope
     let table_columns = ctx.tables_in_scope()[0].table.columns.clone();
     let table_name = ctx.tables_in_scope()[0].table.name.clone();
+    let unique_columns: Vec<String> = ctx.tables_in_scope()[0]
+        .table
+        .unique_constraints
+        .iter()
+        .flatten()
+        .cloned()
+        .collect();
 
     // Collect FROM-side tables for cross-table references
     let from_tables: Vec<_> = if ctx.tables_in_scope().len() > 1 {
@@ -589,8 +787,20 @@ fn generate_update_sets<C: Capabilities>(
         None
     };
 
-    for _ in 0..num_sets {
-        let col = ctx.choose(&candidates).unwrap();
+    let first_unique = candidates
+        .iter()
+        .filter(|c| unique_columns.contains(&c.name))
+        .cloned()
+        .collect::<Vec<_>>();
+    for i in 0..num_sets {
+        let col = if i == 0
+            && !first_unique.is_empty()
+            && ctx.gen_bool_with_prob(update_config.unique_column_probability)
+        {
+            ctx.choose(&first_unique).unwrap()
+        } else {
+            ctx.choose(&candidates).unwrap()
+        };
 
         // For array columns, 50% chance of read-modify-write expression
         if col.data_type.is_array() && ctx.gen_bool_with_prob(0.5) {
@@ -645,8 +855,7 @@ fn generate_update_sets<C: Capabilities>(
                 }
             }
         }
-        let lit = generate_literal(ctx, col.data_type, generator.policy());
-        ctx.remember_stored_literal(&table_name, &col.name, &lit);
+        let lit = generate_value_literal(generator, ctx, &table_name, col, reuse_prob);
         sets.push((col.name.clone(), Expr::literal(ctx, lit)));
     }
 
@@ -704,10 +913,10 @@ fn generate_from_column_ref(
 /// plus equal weights for Abort, Fail, and Rollback. If neither or_replace nor or_ignore
 /// has any probability, no conflict clause is generated.
 ///
-/// `allow_fail` gates OR FAIL. OR FAIL keeps the rows updated before the
-/// conflicting one, so for a multi-row UPDATE the surviving rows depend on the
-/// order rows are visited — which SQLite and Turso need not share. Callers
-/// whose result would then be order-dependent pass `false`.
+/// `allow_fail` gates OR FAIL. Unspecified by SQL: the order in which a
+/// multi-row UPDATE visits rows. OR FAIL keeps the rows updated before the
+/// conflicting one, so the surviving rows depend on that order. Callers whose
+/// result would then be order-dependent pass `false`.
 fn generate_conflict_clause(
     ctx: &mut Context,
     or_replace_prob: f64,
@@ -821,13 +1030,20 @@ pub fn generate_create_table<C: Capabilities>(
     // First column is usually the primary key
     let pk_name = ctx.gen_unique_name("col", &col_names);
     col_names.insert(pk_name.clone());
+    let conflict_prob = create_table_config.constraint_conflict_probability;
+    let conflict_weights = &create_table_config.constraint_conflict_weights;
     columns.push(ColumnDefStmt {
         name: pk_name,
         data_type: DataType::Integer,
         type_name: None,
         primary_key: true,
+        primary_key_conflict: generate_constraint_conflict(ctx, conflict_prob, conflict_weights),
+        // An INTEGER PRIMARY KEY is never NULL, and the statement does not
+        // write its NOT NULL.
         not_null: true,
+        not_null_conflict: None,
         unique: false,
+        unique_conflict: None,
         default: None,
         check: None,
         generated: None,
@@ -876,10 +1092,15 @@ pub fn generate_create_table<C: Capabilities>(
         };
 
         // Generated columns cannot have DEFAULT, NOT NULL, or UNIQUE.
-        // A generated column without a declared type is not generated: the
-        // bundled SQLite 3.50.2 stores an integral REAL that such a column
-        // copies from a REAL column as an INTEGER, while Turso and SQLite 3.54
-        // keep the REAL.
+        // A generated column without a declared type is not generated.
+        // SQLite bug, in 3.50.4 and still in 3.54.1: an index on such a column
+        // stores an integral REAL that the column copies from a REAL column as
+        // an INTEGER, so the value read through the index has another type:
+        //   CREATE TABLE t(a REAL, c AS (a)); INSERT INTO t(a) VALUES (2.0);
+        //   CREATE INDEX i ON t(c);
+        //   SELECT typeof(c) FROM t INDEXED BY i WHERE c > 0;
+        // SQLite returns 'integer', and 'real' with NOT INDEXED. Turso returns
+        // 'real' in both.
         let generated = if default.is_none()
             && !matches!(
                 data_type,
@@ -901,16 +1122,55 @@ pub fn generate_create_table<C: Capabilities>(
             unique = false;
         }
 
+        let not_null_conflict = if not_null {
+            generate_constraint_conflict(ctx, conflict_prob, conflict_weights)
+        } else {
+            None
+        };
+        let unique_conflict = if unique {
+            generate_constraint_conflict(ctx, conflict_prob, conflict_weights)
+        } else {
+            None
+        };
         columns.push(ColumnDefStmt {
             name,
             data_type,
             type_name,
             primary_key: false,
+            primary_key_conflict: None,
             not_null,
+            not_null_conflict,
             unique,
+            unique_conflict,
             default,
             check,
             generated,
+        });
+    }
+
+    // Table-level UNIQUE constraints over columns that are not generated.
+    // Array columns cannot be compared, so they are left out.
+    let mut unique_constraints = Vec::new();
+    let unique_candidates: Vec<String> = columns
+        .iter()
+        .filter(|c| c.generated.is_none() && !c.data_type.is_array())
+        .map(|c| c.name.clone())
+        .collect();
+    for _ in 0..create_table_config.max_table_unique_constraints {
+        if unique_candidates.is_empty()
+            || !ctx.gen_bool_with_prob(create_table_config.table_unique_probability)
+        {
+            continue;
+        }
+        let mut pool = unique_candidates.clone();
+        let count = ctx.gen_range_inclusive(1, pool.len().min(3));
+        let mut unique_columns = Vec::with_capacity(count);
+        for _ in 0..count {
+            unique_columns.push(pool.swap_remove(ctx.gen_range(pool.len())));
+        }
+        unique_constraints.push(UniqueConstraint {
+            columns: unique_columns,
+            conflict: generate_constraint_conflict(ctx, conflict_prob, conflict_weights),
         });
     }
 
@@ -944,7 +1204,12 @@ pub fn generate_create_table<C: Capabilities>(
 
     // STRICT tables allow only INT, INTEGER, REAL, TEXT, BLOB and ANY:
     // convert the other types to Integer and declare an untyped column ANY.
-    // The bundled SQLite does not type-check generated columns in STRICT tables, so drop them.
+    // A STRICT table gets no generated columns.
+    // SQLite 3.50.4 bug, fixed in 3.54.1: 3.50.4 does not type-check a
+    // generated column of a STRICT table. `CREATE TABLE t(a TEXT, b INTEGER
+    // AS (a)) STRICT; INSERT INTO t(a) VALUES ('x')` succeeds in 3.50.4 and
+    // fails in 3.54.1 and Turso with "cannot store TEXT value in INTEGER
+    // column t.b".
     if strict {
         for col in &mut columns {
             if matches!(col.data_type, DataType::Null | DataType::Numeric) {
@@ -961,10 +1226,32 @@ pub fn generate_create_table<C: Capabilities>(
     Ok(Stmt::CreateTable(CreateTableStmt {
         table: qualified_table_name,
         columns,
+        unique_constraints,
         if_not_exists: ctx.gen_bool_with_prob(create_table_config.if_not_exists_probability),
         strict,
         temporary,
     }))
+}
+
+/// With probability `probability`, pick the conflict resolution algorithm of
+/// an `ON CONFLICT` clause on a PRIMARY KEY, NOT NULL or UNIQUE constraint.
+fn generate_constraint_conflict(
+    ctx: &mut Context,
+    probability: f64,
+    weights: &ConflictAlgorithmWeights,
+) -> Option<ConflictClause> {
+    if probability <= 0.0 || !ctx.gen_bool_with_prob(probability) {
+        return None;
+    }
+    let items = [
+        (ConflictClause::Rollback, weights.rollback),
+        (ConflictClause::Abort, weights.abort),
+        (ConflictClause::Fail, weights.fail),
+        (ConflictClause::Ignore, weights.ignore),
+        (ConflictClause::Replace, weights.replace),
+    ];
+    let item_weights: Vec<u32> = items.iter().map(|(_, w)| *w).collect();
+    ctx.weighted_index(&item_weights).map(|i| items[i].0)
 }
 
 /// Pick the type name to declare a column of type `data_type` with, when it
@@ -1102,8 +1389,11 @@ fn generate_alter_table_action<C: Capabilities>(
                 data_type,
                 type_name,
                 primary_key: false,
+                primary_key_conflict: None,
                 not_null,
+                not_null_conflict: None,
                 unique: false,
+                unique_conflict: None,
                 default: None,
                 check: None,
                 generated: None,
@@ -1132,10 +1422,20 @@ pub fn generate_create_index<C: Capabilities>(
 ) -> Result<Stmt, GenError> {
     let create_index_config = &generator.policy().create_index_config;
 
-    let table = ctx
-        .choose(&generator.schema().tables)
-        .ok_or_else(|| GenError::schema_empty("tables"))?
-        .clone();
+    let tables = &generator.schema().tables;
+    let conflict_tables: Vec<&Table> = tables
+        .iter()
+        .filter(|t| t.has_order_dependent_conflict)
+        .collect();
+    let table = if !conflict_tables.is_empty()
+        && ctx.gen_bool_with_prob(create_index_config.conflict_table_probability)
+    {
+        (*ctx.choose(&conflict_tables).unwrap()).clone()
+    } else {
+        ctx.choose(tables)
+            .ok_or_else(|| GenError::schema_empty("tables"))?
+            .clone()
+    };
 
     // Generate unique index name.
     //
@@ -1156,9 +1456,28 @@ pub fn generate_create_index<C: Capabilities>(
     // Select columns for the index
     let max_cols = table.columns.len().min(create_index_config.max_columns);
     let num_cols = ctx.gen_range_inclusive(1, max_cols);
-    let columns: Vec<String> = (0..num_cols)
+    let mut columns: Vec<String> = (0..num_cols)
         .filter_map(|_| ctx.choose(&table.columns).map(|c| c.name.clone()))
         .collect();
+    let non_key: Vec<String> = table
+        .columns
+        .iter()
+        .filter(|c| {
+            !table
+                .unique_constraints
+                .iter()
+                .flatten()
+                .any(|k| k == &c.name)
+        })
+        .map(|c| c.name.clone())
+        .collect();
+    if !columns.is_empty()
+        && !non_key.is_empty()
+        && non_key.len() < table.columns.len()
+        && ctx.gen_bool_with_prob(create_index_config.non_key_first_column_probability)
+    {
+        columns[0].clone_from(ctx.choose(&non_key).unwrap());
+    }
 
     if columns.is_empty() {
         return Err(GenError::exhausted("create_index", "no columns for index"));
@@ -1451,20 +1770,220 @@ pub fn generate_drop_trigger<C: Capabilities>(
 
 // ---- INSERT features ----
 
+/// Generate the `SELECT` that gives the rows of `INSERT INTO table (columns)
+/// SELECT ...`. The rows come from a table in the same database as `table`.
+///
+/// The SELECT orders the rows by rowid. With OR REPLACE, OR IGNORE, OR FAIL or
+/// an upsert, the rows that the INSERT keeps depend on the order in which it
+/// inserts them. Unspecified by SQL: the order of the rows of a SELECT without
+/// ORDER BY.
 #[trace_gen(Origin::InsertSelect)]
 fn generate_insert_select<C: Capabilities>(
-    _generator: &SqlGen<C>,
-    _ctx: &mut Context,
-) -> Result<Vec<Vec<Expr>>, GenError> {
-    todo!("INSERT ... SELECT generation")
+    generator: &SqlGen<C>,
+    ctx: &mut Context,
+    table: &Table,
+    columns: &[String],
+) -> Result<InsertSelect, GenError> {
+    let reuse_prob = generator
+        .policy()
+        .insert_config
+        .reuse_stored_value_probability;
+    let sources: Vec<&Table> = generator
+        .schema()
+        .tables
+        .iter()
+        .filter(|t| t.database == table.database && !t.columns.is_empty())
+        .collect();
+    let source = (*ctx
+        .choose(&sources)
+        .ok_or_else(|| GenError::schema_empty("tables"))?)
+    .clone();
+
+    let mut select_columns = Vec::with_capacity(columns.len());
+    for name in columns {
+        let target = table
+            .columns
+            .iter()
+            .find(|c| &c.name == name)
+            .expect("INSERT column is a column of the table");
+        let copyable: Vec<String> = source
+            .columns
+            .iter()
+            .filter(|c| can_copy_column(table, target, &source, c))
+            .map(|c| c.name.clone())
+            .collect();
+        if !copyable.is_empty() && ctx.gen_bool_with_prob(0.7) {
+            let column = ctx.choose(&copyable).unwrap().clone();
+            select_columns.push(Expr::column_ref(ctx, None, column));
+        } else {
+            let lit = generate_value_literal(generator, ctx, &table.name, target, reuse_prob);
+            select_columns.push(Expr::literal(ctx, lit));
+        }
+    }
+    let order_by = vec![Expr::column_ref(ctx, None, "rowid".to_string())];
+    Ok(InsertSelect {
+        columns: select_columns,
+        table: source.qualified_name(),
+        where_clause: None,
+        order_by,
+    })
 }
 
+/// True when an INSERT or upsert may copy a value of column `source` of
+/// `source_table` into column `target` of `table`.
+///
+/// An INTEGER PRIMARY KEY gets a copy only from itself. Unspecified by SQL:
+/// the rowid that an INSERT picks after the largest rowid,
+/// 9223372036854775807, is used; both engines pick a random one. A copied
+/// value can be that largest rowid. The generator does not write that value
+/// as an integer literal.
+fn can_copy_column(
+    table: &Table,
+    target: &ColumnDef,
+    source_table: &Table,
+    source: &ColumnDef,
+) -> bool {
+    let target_is_rowid = target.primary_key && target.data_type == DataType::Integer;
+    !target_is_rowid
+        || (source_table.name == table.name
+            && source_table.database == table.database
+            && source.name == target.name)
+}
+
+/// Generate the `ON CONFLICT ... DO ...` clauses of an INSERT into `table`.
+///
+/// A conflict target names the columns of the PRIMARY KEY, of a UNIQUE
+/// constraint or of a unique index that is not partial. Every clause but the
+/// last names a target, as SQLite requires.
 #[trace_gen(Origin::Upsert)]
 fn generate_upsert<C: Capabilities>(
-    _generator: &SqlGen<C>,
-    _ctx: &mut Context,
-) -> Result<(), GenError> {
-    todo!("ON CONFLICT (upsert) generation")
+    generator: &SqlGen<C>,
+    ctx: &mut Context,
+    table: &Table,
+) -> Result<Vec<UpsertClause>, GenError> {
+    let config = &generator.policy().insert_config.upsert_config;
+    let mut targets: Vec<Vec<String>> = table.unique_constraints.clone();
+    for index in generator
+        .schema()
+        .indexes_for_table_in_database(&table.name, table.database.as_deref())
+    {
+        if index.unique && !index.partial && !targets.contains(&index.columns) {
+            targets.push(index.columns.clone());
+        }
+    }
+
+    let count = ctx.gen_range_inclusive(1, config.max_clauses.max(1));
+    let mut clauses = Vec::with_capacity(count);
+    for i in 0..count {
+        let last = i + 1 == count;
+        let target = if targets.is_empty()
+            || (last && ctx.gen_bool_with_prob(config.omit_last_target_probability))
+        {
+            if !last {
+                // Only the last clause may omit the target.
+                continue;
+            }
+            None
+        } else {
+            // A target that an earlier clause names would never be used.
+            let index = ctx.gen_range(targets.len());
+            Some(targets.swap_remove(index))
+        };
+        let action = if ctx.gen_bool_with_prob(config.do_nothing_probability) {
+            UpsertAction::Nothing
+        } else {
+            generate_upsert_update(generator, ctx, table)
+        };
+        clauses.push(UpsertClause { target, action });
+        if clauses.last().is_some_and(|c| c.target.is_none()) {
+            break;
+        }
+    }
+    Ok(clauses)
+}
+
+/// Generate the `DO UPDATE SET ... [WHERE ...]` action of an upsert into
+/// `table`. A value is a literal, a column of the existing row, or a column
+/// of the `excluded` row that the INSERT tried to insert.
+fn generate_upsert_update<C: Capabilities>(
+    generator: &SqlGen<C>,
+    ctx: &mut Context,
+    table: &Table,
+) -> UpsertAction {
+    let config = &generator.policy().insert_config.upsert_config;
+    let reuse_prob = generator
+        .policy()
+        .update_config
+        .reuse_stored_value_probability;
+    let count = ctx.gen_range_inclusive(1, config.max_set_clauses.max(1).min(table.columns.len()));
+    let mut columns: Vec<&ColumnDef> = table.columns.iter().collect();
+    let mut sets = Vec::with_capacity(count);
+    for _ in 0..count {
+        let column = columns.swap_remove(ctx.gen_range(columns.len()));
+        let copyable: Vec<String> = table
+            .columns
+            .iter()
+            .filter(|c| can_copy_column(table, column, table, c))
+            // SQLite 3.50 keeps the earlier rows of a multi-row upsert when
+            // DO UPDATE SET writes a value of the wrong type to a STRICT
+            // column and the statement fails inside a transaction. Turso and
+            // SQLite 3.54 roll the statement back. Write only a column of the
+            // same type.
+            .filter(|c| !table.strict || c.data_type == column.data_type)
+            .map(|c| c.name.clone())
+            .collect();
+        let value = if !copyable.is_empty()
+            && ctx.gen_bool_with_prob(config.excluded_reference_probability)
+        {
+            let source = ctx.choose(&copyable).unwrap().clone();
+            Expr::column_ref(ctx, Some("excluded".to_string()), source)
+        } else if !copyable.is_empty() && ctx.gen_bool_with_prob(0.2) {
+            let source = ctx.choose(&copyable).unwrap().clone();
+            Expr::column_ref(ctx, None, source)
+        } else {
+            let lit = generate_value_literal(generator, ctx, &table.name, column, reuse_prob);
+            Expr::literal(ctx, lit)
+        };
+        sets.push((column.name.clone(), value));
+    }
+    let where_clause = if ctx.gen_bool_with_prob(config.where_probability) {
+        Some(generate_upsert_update_where(generator, ctx, table))
+    } else {
+        None
+    };
+    UpsertAction::Update { sets, where_clause }
+}
+
+/// Generate the WHERE of an upsert's DO UPDATE: a column of the existing row
+/// or of the `excluded` row compared with a literal, or whether a column of
+/// the `excluded` row is NULL.
+fn generate_upsert_update_where<C: Capabilities>(
+    generator: &SqlGen<C>,
+    ctx: &mut Context,
+    table: &Table,
+) -> Expr {
+    let column = ctx.choose(&table.columns).unwrap().clone();
+    if ctx.gen_bool() {
+        let excluded = Expr::column_ref(ctx, Some("excluded".to_string()), column.name);
+        let null = Expr::literal(ctx, Literal::Null);
+        let op = if ctx.gen_bool() {
+            BinOp::Is
+        } else {
+            BinOp::IsNot
+        };
+        return Expr::binary_op(ctx, excluded, op, null);
+    }
+    let ops = [BinOp::Eq, BinOp::Ne, BinOp::Lt, BinOp::Gt];
+    let op = *ctx.choose(&ops).unwrap();
+    let row = if ctx.gen_bool() {
+        Some("excluded".to_string())
+    } else {
+        None
+    };
+    let left = Expr::column_ref(ctx, row, column.name.clone());
+    let lit = generate_value_literal(generator, ctx, &table.name, &column, 0.7);
+    let right = Expr::literal(ctx, lit);
+    Expr::binary_op(ctx, left, op, right)
 }
 
 #[trace_gen(Origin::InsertDefaultValues)]
