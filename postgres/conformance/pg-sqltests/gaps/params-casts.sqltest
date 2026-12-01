@@ -512,6 +512,28 @@ expect {
     3|3|3
 }
 
+# float8(x) and float4(x) are the casts to double precision and real.
+test float8-call-reads-text-as-the-cast-does {
+    SELECT float8('abc');
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type double precision: "abc"
+}
+
+test float4-call-checks-the-range-of-real {
+    SELECT float4('1e40');
+}
+@sqlstate 22003
+expect error {}
+
+test float8-and-float4-calls {
+    SELECT float8('1.5')::text, float4(2)::text;
+}
+expect {
+    1.5|2
+}
+
 # numeric_float4 writes the numeric as text and reads it with float4in.
 test numeric-with-a-scale-cast-to-float4-underflow {
     CREATE TABLE n (y numeric(100,60));
