@@ -1106,22 +1106,14 @@ fn generate_window_function(
         .map(|_| pick_scoped_column_ref(ctx).map(|e| (e, dir)))
         .collect::<Result<_, _>>()?;
 
-    // Unspecified by SQL: how a float such as percent_rank = 1/3 is written
-    // as text. percent_rank and cume_dist are wrapped in `printf('%.4f', ...)`
-    // so that a text comparison agrees. The oracle compares typed values, and
-    // over 7 rows Turso and SQLite 3.50.4 return the same values to the last
-    // bit, so the wrapping may be unneeded.
-    let win = Expr::window_function(ctx, name.to_string(), args, partition_by, order_by, frame);
-    if matches!(name, "percent_rank" | "cume_dist") {
-        let fmt_str = Expr::literal(ctx, Literal::Text("%.4f".to_string()));
-        Ok(Expr::function_call(
-            ctx,
-            "printf".to_string(),
-            vec![fmt_str, win],
-        ))
-    } else {
-        Ok(win)
-    }
+    Ok(Expr::window_function(
+        ctx,
+        name.to_string(),
+        args,
+        partition_by,
+        order_by,
+        frame,
+    ))
 }
 
 /// Generate an explicit frame within the configured feature set.
