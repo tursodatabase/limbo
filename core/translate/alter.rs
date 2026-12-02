@@ -874,9 +874,10 @@ pub fn translate_alter_table(
                 }
             }
 
-            // Handle CHECK constraints:
-            // - Column-level CHECK constraints for the dropped column are silently removed
-            // - Table-level CHECK constraints referencing the dropped column cause an error
+            // Handle CHECK constraints as SQLite does:
+            // - CHECK constraints on the dropped column are removed with the column.
+            // - Any other CHECK constraint, table-level or on another column, that
+            //   references the dropped column causes an error.
             // If the dropped column is named rowid, oid or _rowid_ and the table has a
             // rowid, the name refers to the rowid after the drop. Then a CHECK constraint
             // that uses the name stays valid, and SQLite allows the drop.
@@ -885,11 +886,14 @@ pub fn translate_alter_table(
                     .iter()
                     .any(|name| name.eq_ignore_ascii_case(&col_normalized));
             for check in &btree.check_constraints {
-                if check.column.is_some() {
-                    // Column-level constraint: will be removed below
+                if check
+                    .column
+                    .as_ref()
+                    .is_some_and(|col| normalize_ident(col) == col_normalized)
+                {
+                    // Constraint on the dropped column: removed below
                     continue;
                 }
-                // Table-level constraint: check if it references the dropped column
                 if !name_means_rowid_after_drop
                     && check_expr_references_column(&check.expr, &col_normalized)
                 {
