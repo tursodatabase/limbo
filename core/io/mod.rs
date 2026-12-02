@@ -2269,7 +2269,7 @@ mod shuttle_tests {
     /// `Poll::Pending`, and only the waker makes them poll again.
     fn step_once_then_sleep(io: &dyn IO, c: &Completion) {
         io.step().unwrap();
-        // Under shuttle, `Context::set_waker` yields. A yield between the
+        // Under shuttle, `Completion::set_waker` yields. A yield between the
         // write and `step()` makes the schedules that lose a wakeup rare, so
         // this function sets the waker after `step()`.
         let parker = std::sync::Arc::new(Parker {
@@ -2286,7 +2286,7 @@ mod shuttle_tests {
     /// A waker that a shuttle thread sleeps on. Shuttle sees the thread as
     /// blocked while it sleeps, so a waker that nobody calls gives a deadlock
     /// report. `shuttle::future::block_on` gives no such report: the yield in
-    /// `Context::set_waker` wakes its task, so it polls until the step limit.
+    /// `Completion::set_waker` wakes its task, so it polls until the step limit.
     struct Parker {
         woken: shuttle::sync::Mutex<bool>,
         cv: shuttle::sync::Condvar,

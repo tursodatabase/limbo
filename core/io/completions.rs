@@ -2,13 +2,11 @@ use crate::{turso_assert, turso_assert_eq};
 use core::fmt::{self, Debug};
 use std::{
     future::Future,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc, OnceLock,
-    },
+    sync::{Arc, OnceLock},
     task::{Poll, Waker},
 };
 
+use crate::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use crate::sync::Mutex;
 use smallvec::SmallVec;
 
@@ -45,69 +43,21 @@ impl Future for Completion {
     }
 }
 
-#[derive(Debug, Default)]
-struct ContextInner {
-    /// A waker for each task waiting on the completion. Waking the completion wakes them all.
-    wakers: SmallVec<[Waker; 1]>,
-    // TODO: add abort signal
-}
-
-#[derive(Debug, Clone)]
-pub struct Context {
-    inner: Arc<Mutex<ContextInner>>,
-}
-
-impl ContextInner {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Registers `waker` unless a waker of the same task is registered already. Registering
-    /// wakes no task: each waiting task keeps its waker until the completion wakes.
-    pub fn set_waker(&mut self, waker: &Waker) {
-        if !self.wakers.iter().any(|w| w.will_wake(waker)) {
-            self.wakers.push(waker.clone());
-        }
-    }
-}
-
-impl Default for Context {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Context {
-    pub fn new() -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(ContextInner::new())),
-        }
-    }
-
-    /// Takes the wakers under the lock and wakes them after releasing it, because a waker may
-    /// register again on the same completion from its wake.
-    pub fn wake(&self) {
-        let wakers = std::mem::take(&mut self.inner.lock().wakers);
-        for waker in wakers {
-            waker.wake();
-        }
-    }
-
-    pub fn set_waker(&self, waker: &Waker) {
-        // Shuttle cannot see the std `OnceLock` that holds a completion's result, so yield here
-        // to let it finish a completion between a test of that result and this store.
-        #[cfg(shuttle)]
-        crate::thread::yield_now();
-        self.inner.lock().set_waker(waker);
-    }
-}
+/// Bit flags stored in `CompletionInner::state` so ungrouped, unwaked
+/// completions skip both mutexes on the hot completion path, and waker
+/// registration stays race-free against completion on a single atomic byte.
+const STATE_FINISHED: u8 = 1 << 0;
+const STATE_HAS_WAKER: u8 = 1 << 1;
+const STATE_HAS_PARENT: u8 = 1 << 2;
 
 pub(super) struct CompletionInner {
     completion_type: CompletionType,
     /// None means we completed successfully
     // Thread safe with OnceLock
     pub(super) result: crate::sync::OnceLock<Option<CompletionError>>,
-    context: Context,
+    state: AtomicU8,
+    /// A waker for each task waiting on the completion. Waking the completion wakes them all.
+    wakers: Mutex<SmallVec<[Waker; 1]>>,
     /// The group this completion belongs to, if any. `CompletionGroup::add`
     /// sets it before the completion is submitted, so by the time the
     /// completion finishes and its callback counts it into the group, the
@@ -116,6 +66,32 @@ pub(super) struct CompletionInner {
     /// Keeps the write buffer alive for async I/O backends (io_uring, VFS)
     /// where pwrite returns before the kernel has consumed the buffer.
     write_buffer: OnceLock<Arc<Buffer>>,
+}
+
+impl CompletionInner {
+    fn new(completion_type: CompletionType) -> Self {
+        Self {
+            completion_type,
+            result: OnceLock::new(),
+            state: AtomicU8::new(0),
+            wakers: Mutex::new(SmallVec::new()),
+            parent: Mutex::new(None),
+            write_buffer: OnceLock::new(),
+        }
+    }
+
+    /// Takes all registered wakers under the lock and wakes them after releasing
+    /// it, because a waker may register again on the same completion from its wake.
+    fn wake_wakers(&self) {
+        let wakers = {
+            let mut guard = self.wakers.lock();
+            self.state.fetch_and(!STATE_HAS_WAKER, Ordering::Relaxed);
+            std::mem::take(&mut *guard)
+        };
+        for waker in wakers {
+            waker.wake();
+        }
+    }
 }
 
 impl fmt::Debug for CompletionInner {
@@ -182,9 +158,11 @@ impl CompletionGroup {
     fn add(&mut self, c: &Completion) {
         self.completions.push(c.clone());
         self.inner.outstanding.fetch_add(1, Ordering::SeqCst);
-        let mut parent = c.get_inner().parent.lock();
+        let inner = c.get_inner();
+        let mut parent = inner.parent.lock();
         turso_assert!(parent.is_none(), "completion can only be linked once");
         *parent = Some(self.completion.clone());
+        inner.state.fetch_or(STATE_HAS_PARENT, Ordering::Release);
         drop(parent);
         turso_assert!(
             !c.finished(),
@@ -302,18 +280,6 @@ pub enum CompletionType {
     Yield,
 }
 
-impl CompletionInner {
-    fn new(completion_type: CompletionType) -> Self {
-        Self {
-            completion_type,
-            result: OnceLock::new(),
-            context: Context::new(),
-            parent: Mutex::new(None),
-            write_buffer: OnceLock::new(),
-        }
-    }
-}
-
 impl Completion {
     pub fn new(completion_type: CompletionType) -> Self {
         Self {
@@ -396,7 +362,9 @@ impl Completion {
 
     pub fn wake(&self) {
         if let Some(inner) = &self.inner {
-            inner.context.wake();
+            if inner.state.load(Ordering::Acquire) & STATE_HAS_WAKER != 0 {
+                inner.wake_wakers();
+            }
         }
     }
 
@@ -410,11 +378,16 @@ impl Completion {
     /// drains the CQ, the resubmitted chunks pile up and the task deadlocks.
     pub fn wake_progress(&self) {
         if let Some(inner) = &self.inner {
-            let group = inner.parent.lock().clone();
-            if let Some(group) = group {
-                group.wake();
+            let state = inner.state.load(Ordering::Acquire);
+            if state & STATE_HAS_PARENT != 0 {
+                let group = inner.parent.lock().clone();
+                if let Some(group) = group {
+                    group.wake();
+                }
             }
-            inner.context.wake();
+            if state & STATE_HAS_WAKER != 0 {
+                inner.wake_wakers();
+            }
         }
     }
 
@@ -424,9 +397,23 @@ impl Completion {
         match &self.inner {
             None => waker.wake_by_ref(),
             Some(inner) => {
-                inner.context.set_waker(waker);
-                if self.finished() {
-                    inner.context.wake();
+                // Shuttle cannot see the std `OnceLock` that holds a completion's result, so yield
+                // here to let it finish a completion between a test of that result and this store.
+                #[cfg(shuttle)]
+                crate::thread::yield_now();
+                let already_finished = {
+                    let mut guard = inner.wakers.lock();
+                    if !guard.iter().any(|w| w.will_wake(waker)) {
+                        guard.push(waker.clone());
+                    }
+                    // Update `STATE_HAS_WAKER` under the lock so `wake_wakers` cannot clear it
+                    // for a waker it did not drain. Because `callback` sets `STATE_FINISHED` on
+                    // the same atomic byte, either we observe `STATE_FINISHED` here or `callback`
+                    // observes `STATE_HAS_WAKER`.
+                    inner.state.fetch_or(STATE_HAS_WAKER, Ordering::AcqRel) & STATE_FINISHED != 0
+                };
+                if already_finished || self.finished() {
+                    inner.wake_wakers();
                 }
             }
         }
@@ -516,15 +503,19 @@ impl Completion {
             // Use callback error if present, otherwise use the original IO error
             callback_error.or_else(|| result.err())
         });
+        // Publish `STATE_FINISHED` and read `STATE_HAS_PARENT | STATE_HAS_WAKER` in one atomic op.
+        let prev = inner.state.fetch_or(STATE_FINISHED, Ordering::AcqRel);
         // Only the call that finished this completion counts it into its
         // group.
-        if first {
+        if first && (prev & STATE_HAS_PARENT != 0) {
             let parent = inner.parent.lock().take();
             if let Some(group) = parent {
                 group.group_one_done(inner.result.get().and_then(|e| *e));
             }
         }
-        inner.context.wake();
+        if prev & STATE_HAS_WAKER != 0 {
+            inner.wake_wakers();
+        }
     }
 
     fn group_one_done(&self, err: Option<CompletionError>) {
@@ -1454,5 +1445,31 @@ mod tests {
             (progressed, task.wakes())
         });
         assert_eq!(wakes, (1, 2));
+    }
+
+    #[test]
+    fn set_waker_racing_complete_always_wakes() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::thread;
+        for i in 0..5_000 {
+            let c = Completion::new_wait();
+            let task = PollingTask::new(&c);
+            let go = Arc::new(AtomicBool::new(false));
+            let (c2, go2) = (c.clone(), go.clone());
+            let t = thread::spawn(move || {
+                while !go2.load(Ordering::Acquire) {
+                    std::hint::spin_loop();
+                }
+                c2.complete(0);
+            });
+            go.store(true, Ordering::Release);
+            c.set_waker(&Waker::from(task.clone()));
+            t.join().unwrap();
+            assert_ne!(
+                task.wakes(),
+                0,
+                "iteration {i}: completion finished without waking its waker"
+            );
+        }
     }
 }
