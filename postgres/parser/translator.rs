@@ -10445,6 +10445,8 @@ pub enum FrontendStmt {
     Grant(PgGrantStmt),
     CopyFrom(PgCopyFromStmt),
     CopyTo(crate::copy::CopyToStdout),
+    Prepare(crate::prepared::PgPrepareStmt),
+    Deallocate(crate::prepared::PgDeallocateStmt),
 }
 
 /// The statement of `parse_result` if the frontend runs it itself, `None` if
@@ -10457,6 +10459,12 @@ pub fn frontend_stmt(
         parse_result.protobuf.nodes().first().map(|(node, ..)| node)
     {
         return Err(crate::create_function::reject_create_function(sql, stmt));
+    }
+    if let Some(stmt) = crate::prepared::try_extract_prepare(parse_result)? {
+        return Ok(Some(FrontendStmt::Prepare(stmt)));
+    }
+    if let Some(stmt) = crate::prepared::try_extract_deallocate(parse_result) {
+        return Ok(Some(FrontendStmt::Deallocate(stmt)));
     }
     if let Some(stmt) = try_extract_set(parse_result) {
         return Ok(Some(FrontendStmt::Set(stmt)));
@@ -11275,6 +11283,8 @@ mod tests {
                 FrontendStmt::Grant(_) => "grant",
                 FrontendStmt::CopyFrom(_) => "copy from",
                 FrontendStmt::CopyTo(_) => "copy to",
+                FrontendStmt::Prepare(_) => "prepare",
+                FrontendStmt::Deallocate(_) => "deallocate",
             })
         };
         for (sql, want) in [

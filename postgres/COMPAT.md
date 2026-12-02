@@ -815,7 +815,7 @@ Upgrade is not supported.
 | psql \bind | ❌ Not supported | |
 | psql \dconfig | ❌ Not supported | |
 | psql pipeline queries | ❌ Not supported | |
-| psql named prepared statements | ❌ Not supported | SQL-level PREPARE/EXECUTE/DEALLOCATE are not translated |
+| psql named prepared statements | 🟡 Partial | SQL-level PREPARE, EXECUTE and DEALLOCATE work when every parameter is written in PREPARE with the type oid, as pg_dump does, and each EXECUTE argument is a literal constant or a signed number. A parameter of another type is refused, because the query is compiled without the types of its parameters. A statement named in PREPARE and one named in a Parse message are separate sets, so a name can be used in both |
 | Version aware psql | ❌ Not supported | |
 
 ## Additional Modules (contrib)
