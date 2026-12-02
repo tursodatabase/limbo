@@ -1,0 +1,53 @@
+//! Foreign keys between tables of different schemas of one database, for
+//! example from `public.profiles` to `auth.users`.
+//!
+//! A PostgreSQL session of tursopg does not check foreign keys yet. That is
+//! gap D-01 in `conformance/pg-sqltests/gaps/errors.sqltest`. Gap E-38 in
+//! `ddl-catalog.sqltest` is the same gap for a foreign key between schemas.
+//! Each test here turns the checks on with `connect_with_foreign_keys`.
+//!
+//! Each test has three parts. `GIVEN` is the state before the statement under
+//! test, `WHEN` is that statement, and `THEN` is its result.
+//!
+//! A test asserts the PostgreSQL 18 result. A test of an open gap has
+//! `tursopg_returns_wrong_result` in its name and asserts the current wrong
+//! tursopg result. A comment above it gives the PostgreSQL result. When you
+//! fix a gap, its test fails: change the assert to the PostgreSQL result and
+//! remove `tursopg_returns_wrong_result` from the name. See
+//! postgres/CONTRIBUTING.md.
+//!
+//! Run the tests with
+//! `cargo test -p turso_pg_tests --test integration_tests cross_schema_foreign_keys::`.
+
+mod declarations;
+
+use crate::common::TempDatabase;
+use turso_core::Value;
+use turso_pg::Connection;
+
+/// A connection that checks foreign keys. Remove the call that turns the
+/// checks on when the PostgreSQL frontend checks foreign keys by default.
+fn connect_with_foreign_keys(db: &TempDatabase) -> Connection {
+    let conn = db.connect_postgres();
+    conn.inner().set_foreign_keys_enabled(true);
+    conn
+}
+
+/// The rows that `sql` returns, as text: the rows are joined by ` ; ` and the
+/// cells of a row by `|`. NULL is `NULL`.
+fn rows(conn: &Connection, sql: &str) -> String {
+    let rows = conn.prepare(sql).unwrap().run_collect_rows().unwrap();
+    rows.iter()
+        .map(|row| {
+            let cells: Vec<String> = row
+                .iter()
+                .map(|value| match value {
+                    Value::Null => "NULL".to_owned(),
+                    value => value.to_string(),
+                })
+                .collect();
+            cells.join("|")
+        })
+        .collect::<Vec<_>>()
+        .join(" ; ")
+}
