@@ -2811,6 +2811,17 @@ expect {
     "to_json_reg_columns"|"integer"|"\\\\x00ff"
 }
 
+test to-json-writes-int2vector-and-oidvector-as-arrays {
+    CREATE TABLE to_json_vectors (id int, v int2vector, o oidvector);
+    INSERT INTO to_json_vectors VALUES (1, '1 2', '3 4');
+    SELECT to_json('1 2 3'::int2vector), to_jsonb('1 2 3'::oidvector), array_to_json('1 2'::int2vector),
+           to_json(v), to_json(o)
+    FROM to_json_vectors;
+}
+expect {
+    [1,2,3]|["1", "2", "3"]|[1,2]|[1,2]|["3","4"]
+}
+
 test to-jsonb-writes-the-jsonb-output-format {
     CREATE TABLE to_jsonb_documents (j json);
     INSERT INTO to_jsonb_documents VALUES ('{"b": 1,  "a":2, "aa": [1,{"y":1,"x":2.50}], "b": 3}');

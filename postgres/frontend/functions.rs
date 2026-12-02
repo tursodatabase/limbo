@@ -1789,10 +1789,7 @@ fn exec_array_to_json(connection: &Connection, args: &[Register]) -> Result<Opti
     if matches!(array, Value::Null) {
         return Ok(None);
     }
-    let array_type = types[0].get_value().to_string();
-    let element_type = array_type.trim_end_matches("[]");
-    let dimensions = (array_type.len() - element_type.len()) / 2;
-    let element = JsonElement::of_type(element_type);
+    let (element, dimensions) = json_array_layout(&types[0].get_value().to_string());
     let mut json = String::new();
     write_json_array(
         connection,
@@ -1847,9 +1844,7 @@ fn write_json_of_type(
     type_name: &str,
     json: &mut String,
 ) -> Result<()> {
-    let element_type = type_name.trim_end_matches("[]");
-    let dimensions = (type_name.len() - element_type.len()) / 2;
-    let element = JsonElement::of_type(element_type);
+    let (element, dimensions) = json_array_layout(type_name);
     if dimensions > 0 || (matches!(element, JsonElement::Unknown) && holds_array(value)) {
         let layout = JsonArrayLayout {
             element,
@@ -1859,6 +1854,27 @@ fn write_json_of_type(
         return write_json_array(connection, value, &layout, json);
     }
     write_json_element(connection, value, element, json)
+}
+
+/// How the elements of a value of the type `type_name` are written as JSON,
+/// and the number of dimensions of the type, which is 0 for a type that is
+/// not an array. `integer[]` has one dimension, and so has int2vector.
+fn json_array_layout(type_name: &str) -> (JsonElement, usize) {
+    let element_type = type_name.trim_end_matches("[]");
+    let dimensions = (type_name.len() - element_type.len()) / 2;
+    // A type whose values are arrays, such as int2vector, says so where it
+    // is registered, and adds one dimension.
+    let element_of_values = crate::pg_type::BUILT_IN_TYPES
+        .iter()
+        .find(|ty| ty.name == element_type)
+        .and_then(|ty| match &ty.support {
+            crate::pg_type::Support::Registered(ty) => ty.array_element(),
+            crate::pg_type::Support::NotRegistered(_) => None,
+        });
+    match element_of_values {
+        Some(element) => (JsonElement::of_type(element), dimensions + 1),
+        None => (JsonElement::of_type(element_type), dimensions),
+    }
 }
 
 struct JsonArrayLayout {
