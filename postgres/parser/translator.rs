@@ -7577,7 +7577,7 @@ pub fn map_pg_type(pg_type: &str, params: &[i64]) -> Option<PgTypeMapping> {
 
         // Base types (no Turso custom type needed)
         "REAL" | "FLOAT4" | "DOUBLE PRECISION" | "FLOAT8" => "REAL".into(),
-        "TEXT" | "BPCHAR" | "NAME" => "TEXT".into(),
+        "TEXT" | "BPCHAR" => "TEXT".into(),
         "BLOB" => "BLOB".into(),
 
         // Network types → custom types for proper PG wire OIDs
@@ -7589,6 +7589,7 @@ pub fn map_pg_type(pg_type: &str, params: &[i64]) -> Option<PgTypeMapping> {
         "MONEY" => "REAL".into(),
         "BIT" | "VARBIT" => "TEXT".into(),
         "OID" => "oid".into(),
+        "NAME" => "name".into(),
         "REGCLASS" => "regclass".into(),
         "REGTYPE" => "regtype".into(),
         "REGPROC" | "REGPROCEDURE" | "REGOPER" | "REGOPERATOR" | "REGCONFIG" | "REGDICTIONARY"
@@ -8199,6 +8200,7 @@ fn pg_type_name_to_ast_type(
         ("TEXT", false) => "text",
         ("UUID", false) => "uuid",
         ("OID", false) => "oid",
+        ("NAME", _) => "name",
         ("REGCLASS", false) => "regclass",
         ("REGTYPE", false) => "regtype",
         ("SERIAL" | "SMALLSERIAL" | "OID" | "REGCLASS" | "REGTYPE", _) => "INTEGER",
@@ -8224,8 +8226,8 @@ fn pg_type_name_to_ast_type(
         ("JSONB", false) => "jsonb",
         // For CAST expressions, map all text-like PG types to TEXT.
         (
-            "TEXT" | "VARCHAR" | "CHAR" | "BPCHAR" | "NAME" | "UUID" | "INET" | "JSON" | "JSONB"
-            | "XML" | "CIDR" | "MACADDR" | "BIT" | "VARBIT" | "TSVECTOR" | "TSQUERY",
+            "TEXT" | "VARCHAR" | "CHAR" | "BPCHAR" | "UUID" | "INET" | "JSON" | "JSONB" | "XML"
+            | "CIDR" | "MACADDR" | "BIT" | "VARBIT" | "TSVECTOR" | "TSQUERY",
             _,
         ) => "TEXT",
         ("BYTEA", false) => "bytea",
@@ -9469,6 +9471,11 @@ pub fn unnamed_index_name<E>(
 /// PostgreSQL keeps only the first 63 bytes (NAMEDATALEN - 1) of an
 /// identifier, and refuses an enum label longer than that.
 const MAX_IDENTIFIER_BYTES: usize = 63;
+
+/// `s` cut to the longest identifier, at the end of a character.
+pub fn clip_to_identifier_length(s: &str) -> &str {
+    char_boundary_prefix(s, MAX_IDENTIFIER_BYTES)
+}
 
 /// Chooses a generated relation name, adding a suffix until the namespace
 /// accepts it. Rebuild each candidate so the suffix fits in the identifier limit.

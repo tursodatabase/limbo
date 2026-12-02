@@ -11,7 +11,9 @@
 use crate::catalog::regclass_text;
 use crate::error::sqlstate_error;
 use crate::functions::{built_in_input_error, float8_text, format_type};
-use crate::pg_type::{bytea_to_int, check_oid_range, int_to_bytea, type_input, IntegerType};
+use crate::pg_type::{
+    bytea_to_int, check_oid_range, int_to_bytea, name_input, type_input, IntegerType,
+};
 use crate::pg_type::{regtype_text, vector_text};
 use crate::text::{encode_bytea, value_text, TextType};
 use std::sync::Arc;
@@ -32,6 +34,7 @@ pub(crate) enum CastType {
     Float8,
     Numeric,
     Text,
+    Name,
     Bool,
     Oid,
     RegClass,
@@ -47,6 +50,12 @@ pub(crate) enum CastType {
 }
 
 impl CastType {
+    /// Whether the type is one of the string types, which a value of any type
+    /// casts to through its text.
+    fn is_string(self) -> bool {
+        matches!(self, Self::Text | Self::Name)
+    }
+
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Int2 => "int2",
@@ -56,6 +65,7 @@ impl CastType {
             Self::Float8 => "float8",
             Self::Numeric => "numeric",
             Self::Text => "text",
+            Self::Name => "name",
             Self::Bool => "bool",
             Self::Oid => "oid",
             Self::RegClass => "regclass",
@@ -91,6 +101,7 @@ impl CastType {
             "float8" => Self::Float8,
             "numeric" => Self::Numeric,
             "text" => Self::Text,
+            "name" => Self::Name,
             "bool" => Self::Bool,
             "oid" => Self::Oid,
             "regclass" => Self::RegClass,
@@ -162,6 +173,8 @@ use CastContext::{Assignment as A, Explicit as E, Implicit as I};
 use CastType::*;
 
 const CASTS: &[Cast] = &[
+    cast(Name, Text, I),
+    cast(Text, Name, I),
     cast(Int2, Int4, I),
     cast(Int2, Int8, I),
     cast(Int4, Int8, I),
@@ -297,8 +310,8 @@ pub(crate) fn resolve(
     let listed = CASTS
         .iter()
         .any(|cast| cast.source == source && cast.target == target && cast.context <= context);
-    let through_text = (target == Text && context >= CastContext::Assignment)
-        || (source == Text && context == CastContext::Explicit);
+    let through_text = (target.is_string() && context >= CastContext::Assignment)
+        || (source.is_string() && context == CastContext::Explicit);
     if listed || through_text {
         return Ok(Resolution::Convert);
     }
@@ -329,8 +342,8 @@ pub(crate) fn convert(
     source: CastType,
     target: CastType,
 ) -> Result<Value> {
-    if let (Value::Text(text), CastType::Text, Some(read)) =
-        (value, source, type_input(target.oid()))
+    if let (Value::Text(text), true, Some(read)) =
+        (value, source.is_string(), type_input(target.oid()))
     {
         return read(Some(connection), text.as_str());
     }
@@ -340,7 +353,7 @@ pub(crate) fn convert(
     if let (Some(source), Bytea) = (source.integer_type(), target) {
         return to_bytea(value, source);
     }
-    if source == Jsonb && target != Json && target != Text {
+    if source == Jsonb && target != Json && !target.is_string() {
         return from_jsonb(connection, value, target);
     }
     if let (Value::Text(text), Json, Jsonb) = (value, source, target) {
@@ -358,8 +371,23 @@ pub(crate) fn convert(
     }
     match target {
         Text => to_text(connection, value, source),
+        Name => to_name(connection, value, source),
         Bool => to_bool(value),
         _ => Ok(value.clone()),
+    }
+}
+
+/// The name that the output of `value` is, as the cast of a value to a string type goes
+/// through the output function of its type.
+fn to_name(connection: &Arc<Connection>, value: &Value, source: CastType) -> Result<Value> {
+    if let (Value::Numeric(Numeric::Integer(n)), Bool) = (value, source) {
+        return Ok(Value::build_text(
+            if *n == 0 { "f" } else { "t" }.to_string(),
+        ));
+    }
+    match to_text(connection, value, source)? {
+        Value::Text(text) => name_input(text.as_str()),
+        other => Ok(other),
     }
 }
 
