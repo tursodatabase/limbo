@@ -29,6 +29,7 @@ mod child_writes;
 mod declarations;
 mod parent_writes;
 mod referential_actions;
+mod roles_and_row_security;
 mod schema_changes;
 mod transactions;
 
