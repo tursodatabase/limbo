@@ -348,6 +348,20 @@ pragma after the database has been initialized is silently ignored. Opening a da
 that already has auto-vacuum enabled without the flag logs a warning and opens the
 connection read-only.
 
+<Warning>
+Turso 0.9.0-pre.8 and earlier computed the positions of the pointer-map pages of an
+auto-vacuum database from the page size. Later versions compute them from the usable size,
+which is the page size minus the reserved bytes at the end of each page, as SQLite does. The
+positions are the same when the pages have no reserved bytes. An encrypted database has
+reserved bytes. If an earlier version wrote to an auto-vacuum database that has reserved
+bytes, a write from a later version can overwrite table data, and `PRAGMA integrity_check`
+does not find the damage. Before the first write with a later version, use that version to
+copy the database with [`VACUUM INTO`](/docs/sql-reference/statements/vacuum#vacuum-into),
+and use the copy. `VACUUM INTO` writes the copy of an encrypted database without
+encryption. An earlier version can damage the copy in the same way, so do not write to the
+copy with an earlier version.
+</Warning>
+
 ### cache_size
 
 Returns or sets the suggested maximum number of database pages held in memory.
