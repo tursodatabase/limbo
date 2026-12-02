@@ -28,6 +28,7 @@ mod child_writes;
 mod declarations;
 mod parent_writes;
 mod referential_actions;
+mod schema_changes;
 mod transactions;
 
 use crate::common::TempDatabase;
