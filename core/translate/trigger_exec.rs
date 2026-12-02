@@ -579,7 +579,6 @@ fn execute_trigger_commands(
     emit_trigger_program_call(
         program,
         resolver,
-        ctx,
         &subprogram_ctx,
         built_subprogram,
         ignore_jump_target,
@@ -599,7 +598,6 @@ fn execute_trigger_commands(
 fn emit_trigger_program_call(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
-    ctx: &TriggerContext,
     subprogram_ctx: &TriggerSubprogramContext,
     built_subprogram: crate::Program,
     ignore_jump_target: BranchOffset,
@@ -630,7 +628,8 @@ fn emit_trigger_program_call(
     }
 
     // Each parameter reads the parent register that the allocator recorded for it.
-    let param_registers = subprogram_ctx.param_alloc.into_inner().param_registers;
+    let param_registers =
+        std::mem::take(&mut subprogram_ctx.param_alloc.borrow_mut().param_registers);
 
     program.emit_insn(Insn::Program {
         param_registers,
