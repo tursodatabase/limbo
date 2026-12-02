@@ -206,6 +206,41 @@ fn test_alter_add_generated_column_survives_reopen() {
     }
 }
 
+/// ALTER TABLE writes a `REFERENCES` clause back into its column and a
+/// FOREIGN KEY table constraint back after the columns, so a reopened
+/// database drops a column with its `REFERENCES` clause and still refuses to
+/// drop a column of a FOREIGN KEY table constraint, as SQLite does.
+#[test]
+fn test_alter_table_keeps_foreign_key_placement_on_reopen() {
+    let temp_dir = TempDir::new().unwrap();
+    let path = temp_dir.path().join("alter_table_fk_placement_reopen.db");
+
+    {
+        let db = TempDatabase::new_with_existent(&path);
+        let conn = db.connect_limbo();
+        conn.execute("CREATE TABLE p(a PRIMARY KEY)").unwrap();
+        conn.execute(
+            "CREATE TABLE c(a REFERENCES p(a), b REFERENCES p(a), x, y,
+                CONSTRAINT fk_x FOREIGN KEY(x) REFERENCES p(a))",
+        )
+        .unwrap();
+        conn.execute("ALTER TABLE c DROP COLUMN a").unwrap();
+        conn.close().unwrap();
+    }
+
+    {
+        let db = TempDatabase::new_with_existent(&path);
+        let conn = db.connect_limbo();
+        conn.execute("ALTER TABLE c DROP COLUMN b").unwrap();
+        let err = conn.execute("ALTER TABLE c DROP COLUMN x").unwrap_err();
+        assert_that!(err.to_string()).contains("unknown column \"x\" in foreign key definition");
+        conn.execute("PRAGMA foreign_keys = ON").unwrap();
+        let err = conn.execute("INSERT INTO c VALUES (1, 2)").unwrap_err();
+        assert_that!(err.to_string()).contains("FOREIGN KEY constraint failed");
+        conn.close().unwrap();
+    }
+}
+
 #[test]
 fn test_alter_table_add_column_preserves_collation_on_reopen() {
     let temp_dir = TempDir::new().unwrap();
