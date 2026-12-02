@@ -3939,20 +3939,10 @@ pub fn halt(
         if let Some(resolve_type) = on_error {
             return Err(LimboError::Raise(resolve_type, Box::new(error)).into());
         }
-        // ON CONFLICT FAIL does not apply to foreign key violations: an
-        // autocommit FAIL statement that has an immediate violation fails
-        // with the foreign key error instead.
-        if program.resolve_type == ResolveType::Fail
-            && can_autocommit_now
-            && connection.foreign_keys_enabled()
-            && state.get_fk_immediate_violations_during_stmt() > 0
-        {
-            return Err(state.immediate_foreign_key_error().into());
-        }
-
         // abort() applies the resolve type. A FAIL error keeps the changes
-        // made before it, and the dispatch loop commits them in autocommit
-        // mode (see `Program::finish_pending_fail`).
+        // made before it, unless a foreign key violation replaces it, and the
+        // dispatch loop commits them in autocommit mode (see
+        // `Program::finish_pending_fail`).
         return Err(error.into());
     }
 

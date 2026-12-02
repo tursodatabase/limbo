@@ -2982,6 +2982,7 @@ impl Program {
     /// commits them. Every step can wait for IO. The loop then calls this
     /// function again, and the steps that are done do nothing the second
     /// time. None means the IO finished inline and the loop starts over.
+    /// A foreign key violation replaces the FAIL error and keeps nothing.
     #[cold]
     #[inline(never)]
     fn finish_pending_fail(
@@ -2995,6 +2996,27 @@ impl Program {
             .pending_fail_error
             .take()
             .expect("the caller checked the pending error");
+        // While the commit waits for IO, `commit_state` is not `Ready`, so
+        // this is true again when the loop calls this function again.
+        let can_autocommit_now = state.can_autocommit_now(connection, true);
+        // FAIL does not apply to foreign key violations. As in SQLite
+        // (sqlite3VdbeHalt), a statement that leaves an immediate violation,
+        // or an autocommit statement that leaves a deferred violation, fails
+        // with the foreign key error, and its changes roll back as for ABORT.
+        if connection.foreign_keys_enabled() {
+            let fk_error = if state.get_fk_immediate_violations_during_stmt() > 0 {
+                Some(state.immediate_foreign_key_error())
+            } else if can_autocommit_now && connection.get_deferred_foreign_key_violations() > 0 {
+                Some(LimboError::ForeignKeyConstraint(
+                    "FOREIGN KEY constraint failed".to_string(),
+                ))
+            } else {
+                None
+            };
+            if let Some(fk_error) = fk_error {
+                return self.fail_step(state, connection, pager, fk_error);
+            }
+        }
         let prepared = match self.maintain_views_for_kept_changes(state, connection, pager) {
             Ok(IOResult::Done(())) => execute::index_method_stage_statement_all(state),
             Ok(IOResult::IO(io)) => Ok(IOResult::IO(io)),
@@ -3028,9 +3050,7 @@ impl Program {
                 return Some(ProgramStep::Error(prepare_error));
             }
         }
-        // While the commit waits for IO, `commit_state` is not `Ready`, so
-        // this check is true again when the loop calls this function again.
-        if state.can_autocommit_now(connection, true) {
+        if can_autocommit_now {
             match self.commit_kept_changes(state, connection, pager) {
                 Ok(IOResult::Done(())) => {}
                 Ok(IOResult::IO(io)) => {

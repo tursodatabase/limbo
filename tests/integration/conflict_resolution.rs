@@ -789,6 +789,119 @@ fn test_trigger_body_runtime_error_undoes_statement(tmp_db: TempDatabase) -> any
     Ok(())
 }
 
+/// FAIL keeps the rows that a statement wrote before the error, but not
+/// when the statement leaves a foreign key violation. As in SQLite
+/// (sqlite3VdbeHalt), a statement that leaves an immediate violation, or an
+/// autocommit statement that leaves a deferred violation, fails with the
+/// foreign key error, and its changes roll back. Inside an explicit
+/// transaction, a deferred violation waits for COMMIT, and FAIL keeps the
+/// rows. Each of the first three statements writes a row that breaks the
+/// foreign key, and then fails on its second row: with RAISE(FAIL) in a
+/// trigger, with a NOT NULL constraint that has ON CONFLICT FAIL, and with
+/// INSERT OR FAIL. In the last statement, the trigger itself writes a row
+/// that breaks a foreign key before its RAISE(FAIL).
+#[turso_macros::test(mvcc)]
+fn test_fail_does_not_keep_foreign_key_violations(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let mvcc = tmp_db.enable_mvcc;
+    drop(tmp_db);
+
+    let mut failures: Vec<String> = Vec::new();
+
+    for deferrable in ["", " DEFERRABLE INITIALLY DEFERRED"] {
+        for failing_sql in [
+            "INSERT INTO c VALUES (1, 99, 1, 1), (2, 1, -1, 2)",
+            "INSERT INTO c VALUES (1, 99, 1, 1), (2, 1, 2, NULL)",
+            "INSERT OR FAIL INTO c VALUES (1, 99, 1, 1), (2, 1, 1, 2)",
+            "INSERT INTO c VALUES (1, 1, 1, 1), (2, 1, 0, 2)",
+        ] {
+            for explicit_transaction in [false, true] {
+                let label = format!(
+                    "{failing_sql} (REFERENCES p(id){deferrable}, \
+                     explicit transaction: {explicit_transaction})"
+                );
+                let label = label.as_str();
+
+                let limbo_db = TempDatabase::builder()
+                    .with_db_name("fail_foreign_key.db")
+                    .with_mvcc(mvcc)
+                    .build();
+                let limbo_conn = limbo_db.connect_limbo();
+                let sqlite_conn = rusqlite::Connection::open_in_memory().unwrap();
+
+                let create_child = format!(
+                    "CREATE TABLE c(id INTEGER PRIMARY KEY, pid REFERENCES p(id){deferrable}, \
+                     u UNIQUE, n NOT NULL ON CONFLICT FAIL)"
+                );
+                let create_log = format!("CREATE TABLE log(pid REFERENCES p(id){deferrable})");
+                let setup = [
+                    "PRAGMA foreign_keys = ON",
+                    "CREATE TABLE p(id INTEGER PRIMARY KEY)",
+                    "INSERT INTO p VALUES (1)",
+                    create_child.as_str(),
+                    create_log.as_str(),
+                    "CREATE TRIGGER stop BEFORE INSERT ON c WHEN new.u < 0 BEGIN \
+                     SELECT RAISE(FAIL, 'stop'); END",
+                    "CREATE TRIGGER stop_after_log BEFORE INSERT ON c WHEN new.u = 0 BEGIN \
+                     INSERT INTO log VALUES (99); SELECT RAISE(FAIL, 'stop'); END",
+                ];
+                let transaction: &[&str] = if explicit_transaction {
+                    &["BEGIN", "INSERT INTO c VALUES (10, 1, 10, 10)"]
+                } else {
+                    &[]
+                };
+                for sql in setup.into_iter().chain(transaction.iter().copied()) {
+                    limbo_conn.execute(sql).unwrap();
+                    sqlite_conn.execute_batch(sql).unwrap();
+                }
+
+                let mut statements = vec![failing_sql];
+                if explicit_transaction {
+                    statements.push("COMMIT");
+                }
+                for sql in statements {
+                    let limbo_result = limbo_try_exec(&limbo_conn, sql);
+                    let sqlite_result = sqlite_try_exec(&sqlite_conn, sql);
+                    if limbo_result != sqlite_result {
+                        failures.push(format!(
+                            "[{label}] {sql}: sqlite={sqlite_result:?}, limbo={limbo_result:?}"
+                        ));
+                    }
+
+                    let limbo_autocommit = limbo_conn.get_auto_commit();
+                    let sqlite_autocommit = sqlite_conn.is_autocommit();
+                    if limbo_autocommit != sqlite_autocommit {
+                        failures.push(format!(
+                            "[{label}] autocommit after {sql}: sqlite={sqlite_autocommit}, \
+                             limbo={limbo_autocommit}"
+                        ));
+                    }
+
+                    for verify_sql in [
+                        "SELECT id, pid FROM c ORDER BY id",
+                        "SELECT pid FROM log ORDER BY pid",
+                    ] {
+                        if let Some(e) =
+                            compare_tables(label, &sqlite_conn, &limbo_conn, verify_sql)
+                        {
+                            failures.push(format!("{e} (after {sql})"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !failures.is_empty() {
+        panic!(
+            "{} failure(s) in FAIL foreign key test:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // UPDATE with table-level ON CONFLICT on rowid-alias PKs
 // ---------------------------------------------------------------------------
