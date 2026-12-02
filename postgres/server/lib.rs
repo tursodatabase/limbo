@@ -747,13 +747,15 @@ enum BinaryEncoding {
     Bytea,
     /// Four bytes, the oid as an unsigned number: regclass and regtype.
     OidAlias,
+    /// The byte 1, which is the version of the format, and then the text.
+    Jsonb,
 }
 
 impl BinaryEncoding {
     /// None for a type whose binary format tursopg neither reads nor writes.
     fn of(pg_type: &Type) -> Option<Self> {
         match *pg_type {
-            Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME => Some(Self::Text),
+            Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::JSON => Some(Self::Text),
             Type::BOOL => Some(Self::Bool),
             Type::INT2 => Some(Self::Int2),
             Type::INT4 => Some(Self::Int4),
@@ -761,6 +763,7 @@ impl BinaryEncoding {
             Type::FLOAT8 => Some(Self::Float8),
             Type::BYTEA => Some(Self::Bytea),
             Type::REGCLASS | Type::REGTYPE => Some(Self::OidAlias),
+            Type::JSONB => Some(Self::Jsonb),
             _ => None,
         }
     }
@@ -1028,7 +1031,8 @@ fn binary_parameter_value(
             | BinaryEncoding::Int4
             | BinaryEncoding::Int8
             | BinaryEncoding::Float8
-            | BinaryEncoding::OidAlias,
+            | BinaryEncoding::OidAlias
+            | BinaryEncoding::Jsonb,
         )
         | None => Err(binary_not_supported(&format!("parameter ${n}"), pg_type)),
     }
@@ -1127,7 +1131,7 @@ fn encode_binary(
     connection: &Arc<turso_core::Connection>,
 ) -> turso_core::Result<()> {
     use turso_core::Numeric::{Float, Integer};
-    use BinaryEncoding::{Bool, Bytea, Float8, Int2, Int4, Int8, OidAlias, Text};
+    use BinaryEncoding::{Bool, Bytea, Float8, Int2, Int4, Int8, Jsonb, OidAlias, Text};
     let encoding = BinaryEncoding::of(pg_type)
         .expect("build_field_info refuses binary format for a type without a binary encoding");
     let written = match (encoding, val) {
@@ -1155,6 +1159,20 @@ fn encode_binary(
             ),
             Err(_) => return Err(binary_value_not_supported(pg_type)),
         },
+        (Jsonb, _) => {
+            let text = turso_pg::value_text(val, text_type, connection);
+            let text = text
+                .as_deref()
+                .expect("a value that is not NULL has a text");
+            let bytes = [&[1], text.as_bytes()].concat();
+            // pgwire writes a byte slice as it is for Type::BYTEA.
+            encoder.encode_field_with_type_and_format(
+                &bytes.as_slice(),
+                &Type::BYTEA,
+                FieldFormat::Binary,
+                &FormatOptions::default(),
+            )
+        }
         (Bool | Int2 | Int4 | Int8 | OidAlias, Value::Numeric(Float(_)))
         | (Bytea, Value::Numeric(_))
         | (Bool | Int2 | Int4 | Int8 | Float8 | Bytea | OidAlias, Value::Text(_))
@@ -1701,6 +1719,20 @@ mod tests {
                 Type::FLOAT8,
                 b"\0\0\0\x08\x3f\xf0\0\0\0\0\0\0",
                 b"\0\0\0\x011",
+            ),
+            // The binary format of json is its text, and that of jsonb is
+            // the version byte 1 and then its text.
+            (
+                "SELECT '{\"a\":{\"b\":1}}'::json -> 'a'",
+                Type::JSON,
+                b"\0\0\0\x07{\"b\":1}",
+                b"\0\0\0\x07{\"b\":1}",
+            ),
+            (
+                "SELECT '{\"a\":{\"b\":1}}'::jsonb -> 'a'",
+                Type::JSONB,
+                b"\0\0\0\x09\x01{\"b\": 1}",
+                b"\0\0\0\x08{\"b\": 1}",
             ),
         ] {
             for (format, expected) in [(Format::UnifiedBinary, binary), (Format::UnifiedText, text)]
