@@ -195,10 +195,12 @@ impl BindScope<'_> {
             .unwrap_or(usize::MAX)
     }
 
-    /// The tables that a subquery in this clause can name from outside its own
+    /// The tables that a subquery in this clause can read from outside its own
     /// FROM clause: the joined tables of `tables`, except the hidden ones, at
-    /// scope depth 0, and the outer tables of `tables` that this clause can
-    /// name, one level deeper.
+    /// scope depth 0, and the outer tables of `tables`, one level deeper.
+    /// A name finds no table beyond [BindScope::queries_named], but a copy of
+    /// an alias value is bound already, so it can read such a table, as in
+    /// SQLite's resolveAlias.
     pub(crate) fn flatten(
         &self,
         tables: &TableReferences,
@@ -219,11 +221,9 @@ impl BindScope<'_> {
                 outer_join_may_null_extend: tables.outer_join_may_null_extend(t.internal_id),
                 scope_depth: 0,
             });
-        let queries_named = self.queries_named();
         let outer = tables
             .outer_query_refs()
             .iter()
-            .filter(|t| t.scope_depth < queries_named)
             .map(|t| OuterQueryReference {
                 col_used_mask: ColumnUsedMask::default(),
                 rowid_referenced: false,

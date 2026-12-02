@@ -294,3 +294,42 @@ expect {
     2|6
 }
 
+
+# SQLite 3.50 binds ORDER BY and GROUP BY with no enclosing query, so a
+# subquery there cannot name t. But the alias k is a copy of a bound column,
+# t.b, so the subquery reads t through the copy.
+@setup tu
+test alias-of-outer-column-in-subquery-in-order-by {
+    SELECT (SELECT b AS k FROM u w ORDER BY (SELECT k) LIMIT 1) FROM t;
+}
+expect {
+    10
+    20
+}
+
+@setup tu
+test alias-of-outer-and-inner-column-in-subquery-in-order-by {
+    SELECT (SELECT b + x AS k FROM u w ORDER BY (SELECT k) LIMIT 1) FROM t;
+}
+expect {
+    15
+    25
+}
+
+@setup tu
+test alias-of-outer-column-in-subquery-in-group-by {
+    SELECT (SELECT b AS k FROM u w GROUP BY (SELECT k) LIMIT 1) FROM t;
+}
+expect {
+    10
+    20
+}
+
+# The subquery still cannot name t itself.
+@setup tu
+test outer-column-in-subquery-in-order-by {
+    SELECT (SELECT 1 FROM u w ORDER BY (SELECT t.a) LIMIT 1) FROM t;
+}
+expect error {
+    no such column: t.a
+}
