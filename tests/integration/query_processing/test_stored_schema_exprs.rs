@@ -331,6 +331,23 @@ fn malformed_schema_errors(create: &str, name: &str, bad: &str) -> (String, Stri
     (sqlite_err, turso_err)
 }
 
+/// A generated column refuses a qualified column name. The schema qualifier
+/// is the "." operator when it names the database of the table, and another
+/// schema name is a column that does not exist. SQLite does not load a stored
+/// schema with either, and Turso does not open it.
+#[test]
+fn test_stored_generated_column_with_qualified_name() {
+    let generated = "CREATE TABLE t(a, b, c AS (abs(a)));";
+    for bad in ["t.a", "main.t.a", "temp.t.a"] {
+        let (sqlite_err, turso_err) = malformed_schema_errors(generated, "t", bad);
+        assert!(
+            sqlite_err.starts_with("malformed database schema (t) - "),
+            "{bad}: {sqlite_err}"
+        );
+        assert_eq!(turso_err, sqlite_err, "{bad}");
+    }
+}
+
 /// While SQLite reads the stored schema, a call of an unknown function is not
 /// an error, but FILTER, OVER and ORDER BY on it are. Then SQLite does not
 /// load the schema, and each statement fails with "malformed database

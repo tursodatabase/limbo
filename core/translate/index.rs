@@ -1126,7 +1126,13 @@ fn resolve_sorted_columns_with_catalog(
                 expr,
             }
         } else {
-            let ty = expression_type(unwrapped_expr, table, schema, syms)?;
+            let mut resolved_expr = without_table_qualifiers(unwrapped_expr)?;
+            crate::schema::resolve_gencol_expr_columns(
+                &mut resolved_expr,
+                table.name.as_str(),
+                table.columns(),
+            )?;
+            let ty = expression_type(&resolved_expr, table, schema, syms);
             let collation = key_collation(explicit_collation, &ty, schema)?;
             let expr = without_table_qualifiers(&sc.expr)?;
             IndexColumn {
@@ -1167,27 +1173,26 @@ fn without_table_qualifiers(expr: &Expr) -> crate::Result<Box<Expr>> {
 }
 
 /// The order of the type of an index expression over `table`'s columns, such
-/// as numeric's order for `n * 2` when n is numeric.
+/// as numeric's order for `n * 2` when n is numeric. The columns of `expr` are
+/// bound to [TableInternalId::SELF_TABLE].
 pub(crate) fn expression_type_ordering(
     expr: &Expr,
     table: &BTreeTable,
     schema: &Schema,
     syms: &SymbolTable,
-) -> crate::Result<Option<TypeOrdering>> {
-    let ty = expression_type(expr, table, schema, syms)?;
-    Ok(type_ordering(&ty, schema))
+) -> Option<TypeOrdering> {
+    type_ordering(&expression_type(expr, table, schema, syms), schema)
 }
 
-/// The type of an index expression over `table`'s columns.
+/// The type of an index expression over `table`'s columns, whose columns are
+/// bound to [TableInternalId::SELF_TABLE].
 fn expression_type(
     expr: &Expr,
     table: &BTreeTable,
     schema: &Schema,
     syms: &SymbolTable,
-) -> crate::Result<ExprType> {
-    let mut expr = expr.clone();
-    crate::schema::resolve_gencol_expr_columns(&mut expr, None, table.columns())?;
-    Ok(type_of(&expr, &TypeEnv::over_table(table, schema, syms)))
+) -> ExprType {
+    type_of(expr, &TypeEnv::over_table(table, schema, syms))
 }
 
 /// Extracts collation sequence from an expression if it is a Collate expression.

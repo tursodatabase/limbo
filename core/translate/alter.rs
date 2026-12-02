@@ -2240,12 +2240,8 @@ fn reject_change_of_indexed_column_order(
         .as_deref()
         .expect("ALTER COLUMN target must be named");
     let new_column = &rewritten_table.columns()[column_index];
-    let new_column_name = new_column
-        .name
-        .as_deref()
-        .expect("ALTER COLUMN replacement must be named");
     for index in indexes {
-        for index_column in &index.columns {
+        for (pos, index_column) in index.columns.iter().enumerate() {
             let order_changes = if index_column.pos_in_table == column_index {
                 // After a reopen the index column takes the new column's
                 // order, unless the index names its own COLLATE, which a
@@ -2262,15 +2258,14 @@ fn reject_change_of_indexed_column_order(
                 }
             } else if index_column.pos_in_table == EXPR_INDEX_SENTINEL {
                 // An index expression sorts in the order of its type, which
-                // the column's new type can change, as for `x * 2`.
-                let expr = index_column
-                    .expr
-                    .as_ref()
+                // the column's new type can change, as for `x * 2`. The bound
+                // expression names columns by position, which ALTER COLUMN
+                // does not change.
+                let expr = index
+                    .bound_key_expr(pos)?
                     .expect("expression index column must have an expression");
-                let mut renamed = expr.as_ref().clone();
-                rename_identifiers(&mut renamed, column_name, new_column_name);
-                expression_type_ordering(expr, original_table, schema, syms)?
-                    != expression_type_ordering(&renamed, rewritten_table, schema, syms)?
+                expression_type_ordering(expr, original_table, schema, syms)
+                    != expression_type_ordering(expr, rewritten_table, schema, syms)
             } else {
                 false
             };
