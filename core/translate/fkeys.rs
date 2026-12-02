@@ -15,7 +15,7 @@ use crate::{
     error::SQLITE_CONSTRAINT_FOREIGNKEY,
     schema::{BTreeTable, ColumnLayout, ForeignKey, Index, ResolvedFkRef},
     sync::{Arc, OnceLock, Weak},
-    translate::{collate::CollationSeq, emitter::Resolver},
+    translate::{collate::CollationSeq, emitter::Resolver, planner::ROWID_STRS},
     vdbe::{
         builder::{CursorType, DmlColumnContext, QueryMode},
         insn::{CmpInsFlags, ConstraintInfo, Insn, Subprogram},
@@ -122,6 +122,9 @@ impl Drop for FkActionCompileStackGuard {
 enum FkActionParentChange {
     /// The parent row was deleted.
     Delete,
+    /// The parent row was deleted by DROP TABLE, and the action reaches only
+    /// the child rows after it in rowid order.
+    DropTable,
     /// The parent key was updated.
     Update,
 }
@@ -1680,6 +1683,19 @@ pub struct FkActionContext {
     /// Whether the NEW key registers hold the parent's stored key, which the
     /// action writes into the child without ENCODE.
     pub new_key_is_stored: bool,
+    /// The child rows that the action reaches, when it reaches only some.
+    pub rows_after: Option<RowsAfter>,
+}
+
+/// The child rows of a DROP TABLE action on the table itself: those after
+/// the deleted parent row in rowid order. SQLite's `sqlite3FkDropTable`
+/// deletes the rows in rowid order, so the rows before it are gone.
+#[derive(Debug)]
+pub struct RowsAfter {
+    /// The register with the rowid of the deleted parent row.
+    pub rowid_register: usize,
+    /// A name that refers to the rowid of the child table in SQL.
+    pub rowid_name: String,
 }
 
 impl FkActionContext {
@@ -1688,6 +1704,14 @@ impl FkActionContext {
             old_key_registers,
             new_key_registers: None,
             new_key_is_stored: false,
+            rows_after: None,
+        }
+    }
+
+    pub fn new_for_drop_table(old_key_registers: Vec<usize>, rows_after: RowsAfter) -> Self {
+        Self {
+            rows_after: Some(rows_after),
+            ..Self::new_for_delete(old_key_registers)
         }
     }
 
@@ -1700,19 +1724,21 @@ impl FkActionContext {
             old_key_registers,
             new_key_registers: Some(new_key_registers),
             new_key_is_stored,
+            rows_after: None,
         }
     }
 
     /// Return which generated action program this context runs.
     ///
     /// Delete actions only have old parent key values. Update actions have old
-    /// and new parent key values. The recursive compile stack uses this to keep
-    /// delete and update action programs separate for the same foreign key.
+    /// and new parent key values. A DROP TABLE action also has a rowid bound.
+    /// The recursive compile stack uses this to keep these action programs
+    /// separate for the same foreign key.
     fn parent_change(&self) -> FkActionParentChange {
-        if self.new_key_registers.is_some() {
-            FkActionParentChange::Update
-        } else {
-            FkActionParentChange::Delete
+        match (&self.new_key_registers, &self.rows_after) {
+            (Some(_), _) => FkActionParentChange::Update,
+            (None, Some(_)) => FkActionParentChange::DropTable,
+            (None, None) => FkActionParentChange::Delete,
         }
     }
 }
@@ -1724,6 +1750,9 @@ struct FkSubprogramContext {
     old_param_start: usize,
     /// Map from column index to parameter index (1-indexed) for NEW key values (UPDATE only)
     new_param_start: Option<usize>,
+    /// The name of the child's rowid and the parameter with the rowid that
+    /// the matched child rows must come after.
+    rows_after: Option<(String, NonZero<usize>)>,
 }
 
 impl FkSubprogramContext {
@@ -1731,6 +1760,20 @@ impl FkSubprogramContext {
         Self {
             old_param_start: 1,
             new_param_start: if has_new { Some(num_cols + 1) } else { None },
+            rows_after: None,
+        }
+    }
+
+    /// For a delete action. The rowid parameter of `ctx.rows_after` follows
+    /// the old key.
+    fn for_delete(num_cols: usize, ctx: &FkActionContext) -> Self {
+        let rows_after = ctx.rows_after.as_ref().map(|rows| {
+            let param = NonZero::new(num_cols + 1).expect("param index should be non-zero");
+            (rows.rowid_name.clone(), param)
+        });
+        Self {
+            rows_after,
+            ..Self::new(num_cols, false)
         }
     }
 
@@ -1916,6 +1959,9 @@ fn emit_fk_action_subprogram(
     let mut param_registers = ctx.old_key_registers.to_vec();
     if let Some(new_regs) = &ctx.new_key_registers {
         param_registers.extend(new_regs.iter().copied());
+    }
+    if let Some(rows_after) = &ctx.rows_after {
+        param_registers.push(rows_after.rowid_register);
     }
     let ignore_jump_target = program.allocate_label();
     program.emit_insn(Insn::Program {
@@ -2139,15 +2185,24 @@ fn build_fk_match_where_clause(
         conditions.push(cond);
     }
 
-    // Combine the clauses with AND
-    if conditions.len() == 1 {
-        conditions.remove(0)
-    } else {
-        conditions
-            .into_iter()
-            .reduce(|acc, cond| Expr::Binary(Box::new(acc), ast::Operator::And, Box::new(cond)))
-            .expect("at least one condition")
+    if let Some((rowid_name, param_idx)) = &ctx.rows_after {
+        let rowid_param = ast::Variable::indexed(
+            u32::try_from(param_idx.get())
+                .ok()
+                .and_then(std::num::NonZeroU32::new)
+                .expect("fk parameter index must fit into NonZeroU32"),
+        );
+        conditions.push(Expr::Binary(
+            Box::new(Expr::Id(Name::exact(rowid_name.clone()))),
+            ast::Operator::Greater,
+            Box::new(Expr::Variable(rowid_param)),
+        ));
     }
+
+    conditions
+        .into_iter()
+        .reduce(|acc, cond| Expr::Binary(Box::new(acc), ast::Operator::And, Box::new(cond)))
+        .expect("at least one condition")
 }
 
 /// The name of the child table's namespace, to qualify the child table of
@@ -2175,7 +2230,7 @@ fn fire_fk_cascade_delete(
 ) -> Result<()> {
     let db_name = child_namespace_name(resolver, fk_ref, database_id);
     let child_cols = &fk_ref.fk.child_columns;
-    let subprog_ctx = FkSubprogramContext::new(child_cols.len(), false);
+    let subprog_ctx = FkSubprogramContext::for_delete(child_cols.len(), ctx);
     let stmt = generate_cascade_delete_stmt(
         &fk_ref.child_table.name.to_ascii_lowercase(),
         child_cols,
@@ -2207,7 +2262,7 @@ fn fire_fk_set_null(
 ) -> Result<()> {
     let db_name = child_namespace_name(resolver, fk_ref, database_id);
     let child_cols = &fk_ref.fk.child_columns;
-    let subprog_ctx = FkSubprogramContext::new(child_cols.len(), false);
+    let subprog_ctx = FkSubprogramContext::for_delete(child_cols.len(), ctx);
     let stmt = generate_set_null_stmt(
         &fk_ref.child_table.name.to_ascii_lowercase(),
         child_cols,
@@ -2239,7 +2294,7 @@ fn fire_fk_set_default(
 ) -> Result<()> {
     let db_name = child_namespace_name(resolver, fk_ref, database_id);
     let child_cols = &fk_ref.fk.child_columns;
-    let subprog_ctx = FkSubprogramContext::new(child_cols.len(), false);
+    let subprog_ctx = FkSubprogramContext::for_delete(child_cols.len(), ctx);
     let stmt = generate_set_default_stmt(
         &fk_ref.child_table,
         child_cols,
@@ -2755,24 +2810,9 @@ pub fn emit_fk_drop_table_check(
                 .name
                 .eq_ignore_ascii_case(parent_tbl.name.as_str())
     };
-    // Get all FK references to this parent table. SQLite's
-    // `sqlite3FkDropTable` deletes the rows in rowid order, so the child rows
-    // of a key of the table on itself go away together with the parent rows,
-    // and the counts cancel. Only RESTRICT fails at once, when a parent row
-    // is deleted before a row that references it.
-    let fk_refs: Vec<_> = resolver
-        .with_schema(database_id, |s| {
-            s.resolved_fks_referencing(namespace.id, parent_table_name)
-        })?
-        .into_iter()
-        .filter(|fk_ref| {
-            !is_self_ref(fk_ref) || resolver.fk_action_is_restrict(fk_ref.fk.on_delete)
-        })
-        .collect();
-
-    if fk_refs.is_empty() {
-        return Ok(());
-    }
+    let fk_refs = resolver.with_schema(database_id, |s| {
+        s.resolved_fks_referencing(namespace.id, parent_table_name)
+    })?;
 
     // Separate FK refs by action type:
     // - action_fk_refs: CASCADE, SET NULL, SET DEFAULT - need to fire action subprograms
@@ -2786,10 +2826,20 @@ pub fn emit_fk_drop_table_check(
             )
         })
         .collect();
+    // SQLite's `sqlite3FkDropTable` deletes the rows in rowid order, so the
+    // child rows of a key of the table on itself go away together with the
+    // parent rows, and the counts cancel. Only RESTRICT fails at once, when a
+    // parent row is deleted before a row that references it. The actions of
+    // such a key still run, and fire triggers, as they do in SQLite.
     let check_fk_refs: Vec<_> = fk_refs
         .iter()
         .filter(|fk| matches!(fk.fk.on_delete, RefAct::Restrict | RefAct::NoAction))
+        .filter(|fk| !is_self_ref(fk) || resolver.fk_action_is_restrict(fk.fk.on_delete))
         .collect();
+
+    if action_fk_refs.is_empty() && check_fk_refs.is_empty() {
+        return Ok(());
+    }
 
     // Collect all parent rowids into a RowSet
     // r[rowset_reg] = NULL (initializes RowSet)
@@ -2877,7 +2927,19 @@ pub fn emit_fk_drop_table_check(
         decode_fk_key_registers(program, resolver, &parent_tbl, parent_cols, key_regs_start)?;
 
         let old_key_registers: Vec<usize> = (key_regs_start..key_regs_start + ncols).collect();
-        let ctx = FkActionContext::new_for_delete(old_key_registers);
+        let ctx = match is_self_ref(fk_ref)
+            .then(|| rowid_name(&fk_ref.child_table))
+            .flatten()
+        {
+            Some(rowid_name) => FkActionContext::new_for_drop_table(
+                old_key_registers,
+                RowsAfter {
+                    rowid_register: current_rowid_reg,
+                    rowid_name,
+                },
+            ),
+            None => FkActionContext::new_for_delete(old_key_registers),
+        };
 
         match fk_ref.fk.on_delete {
             RefAct::Cascade => {
@@ -2963,6 +3025,24 @@ pub fn emit_fk_drop_table_check(
     }
 
     Ok(())
+}
+
+/// A name that refers to the rowid of `table` in SQL. A column hides a rowid
+/// name, so this is the first of `rowid`, `oid` and `_rowid_` that names no
+/// column, or else the INTEGER PRIMARY KEY column. None when every rowid name
+/// is a column and no column is the INTEGER PRIMARY KEY.
+fn rowid_name(table: &BTreeTable) -> Option<String> {
+    ROWID_STRS
+        .iter()
+        .find(|name| table.get_column(name).is_none())
+        .map(|name| name.to_string())
+        .or_else(|| {
+            table
+                .columns()
+                .iter()
+                .find(|column| column.is_rowid_alias())
+                .and_then(|column| column.name.clone())
+        })
 }
 
 /// Before DROP TABLE removes a child table, subtracts from the deferred
