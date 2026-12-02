@@ -58,6 +58,15 @@ pub(super) fn emit_custom_type_operator(
     Ok(Some(result_reg))
 }
 
+/// The form in which the operands of a comparison are compared.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ComparedForm {
+    /// The stored values of a type with a DECODE.
+    Stored,
+    /// The values DECODE returns.
+    Decoded,
+}
+
 /// Translates `operand`, which is compared with `other`, into `reg`. A string
 /// literal or parameter compared with a value of a custom type is read as a
 /// value of the type, as PostgreSQL reads it: it is stored as a column of the
@@ -70,12 +79,21 @@ pub(crate) fn translate_compared_operand(
     referenced_tables: Option<&TableReferences>,
     operand: &ast::Expr,
     other: &ast::Expr,
+    form: ComparedForm,
     reg: usize,
     resolver: &Resolver,
 ) -> Result<usize> {
     let len = row_value_len(operand)?;
     if len <= 1 {
-        return translate_compared_value(program, referenced_tables, operand, other, reg, resolver);
+        return translate_compared_value(
+            program,
+            referenced_tables,
+            operand,
+            other,
+            form,
+            reg,
+            resolver,
+        );
     }
     // Each component is translated as one value, so a row value nested
     // inside another is "row value misused", as in SQLite.
@@ -87,6 +105,7 @@ pub(crate) fn translate_compared_operand(
             referenced_tables,
             &component,
             &other_component,
+            form,
             reg + i,
             resolver,
         )?;
@@ -101,9 +120,24 @@ fn translate_compared_value(
     referenced_tables: Option<&TableReferences>,
     operand: &ast::Expr,
     other: &ast::Expr,
+    form: ComparedForm,
     reg: usize,
     resolver: &Resolver,
 ) -> Result<usize> {
+    if form == ComparedForm::Stored {
+        if let Some(resolved) = stored_comparison_type(operand, other, referenced_tables, resolver)?
+        {
+            translate_compared_stored(
+                program,
+                referenced_tables,
+                operand,
+                &resolved,
+                reg,
+                resolver,
+            )?;
+            return Ok(reg);
+        }
+    }
     match untyped_operand_type(operand, other, referenced_tables, resolver)? {
         Some(resolved) => translate_untyped_operand_as(
             program,
@@ -262,17 +296,35 @@ fn is_stored_table_column(
 
 /// Translates the two operands of a comparison into `lhs_reg` and `rhs_reg`.
 /// See [translate_compared_operand].
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn translate_compared_pair(
     program: &mut ProgramBuilder,
     referenced_tables: Option<&TableReferences>,
     lhs: &ast::Expr,
     rhs: &ast::Expr,
+    form: ComparedForm,
     lhs_reg: usize,
     rhs_reg: usize,
     resolver: &Resolver,
 ) -> Result<()> {
-    translate_compared_operand(program, referenced_tables, lhs, rhs, lhs_reg, resolver)?;
-    translate_compared_operand(program, referenced_tables, rhs, lhs, rhs_reg, resolver)?;
+    translate_compared_operand(
+        program,
+        referenced_tables,
+        lhs,
+        rhs,
+        form,
+        lhs_reg,
+        resolver,
+    )?;
+    translate_compared_operand(
+        program,
+        referenced_tables,
+        rhs,
+        lhs,
+        form,
+        rhs_reg,
+        resolver,
+    )?;
     Ok(())
 }
 

@@ -73,6 +73,7 @@ fn emit_row_valued_binary_expr(
         referenced_tables,
         e1,
         e2,
+        ComparedForm::Stored,
         lhs_reg,
         rhs_reg,
         resolver,

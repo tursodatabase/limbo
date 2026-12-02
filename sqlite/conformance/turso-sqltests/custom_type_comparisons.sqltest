@@ -2197,3 +2197,18 @@ expect {
     2
     1
 }
+
+@requires strict "uses STRICT tables"
+test cmp-row-value-compares-stored-values {
+    CREATE TYPE lossy_ci(value text) BASE text ENCODE value DECODE lower(value);
+    CREATE TABLE t(id INTEGER PRIMARY KEY, c lossy_ci) STRICT;
+    INSERT INTO t VALUES (1, 'A'), (2, 'a');
+    SELECT id FROM t WHERE (c, 1) = ('a', 1);
+    SELECT id FROM t WHERE (c, 1) <> ('a', 1);
+    SELECT a.id FROM t a, t b WHERE (a.c, 1) = (b.c, 1) AND b.id = 2;
+}
+expect {
+    2
+    1
+    2
+}

@@ -2001,6 +2001,7 @@ fn translate_function_call_expr(
                             referenced_tables,
                             &args[0],
                             &args[1],
+                            ComparedForm::Decoded,
                             first_reg,
                             second_reg,
                             resolver,
