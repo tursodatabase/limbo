@@ -1,0 +1,35 @@
+@database :memory:
+
+# Tests for CHECK constraints in ALTER TABLE DROP COLUMN.
+
+# When several errors apply, DROP COLUMN gives the same error as SQLite.
+# SQLite parses the changed CREATE TABLE statement. A foreign key error stops
+# the parse. Of the errors at the end of the statement, the last one is kept.
+
+@cross-check-integrity
+test drop-last-plain-column-named-by-table-check {
+    CREATE TABLE t(a, b AS (1), CHECK(b > a));
+    ALTER TABLE t DROP COLUMN a;
+}
+expect error {
+    error in table t after drop column: must have at least one non-generated column
+}
+
+@cross-check-integrity
+test drop-last-plain-column-named-by-check-of-generated-column {
+    CREATE TABLE t(a, b AS (1) CHECK(b > a));
+    ALTER TABLE t DROP COLUMN a;
+}
+expect error {
+    error in table t after drop column: must have at least one non-generated column
+}
+
+@cross-check-integrity
+test drop-column-named-by-table-check-and-foreign-key {
+    CREATE TABLE p(x PRIMARY KEY);
+    CREATE TABLE t(a, b, c, CHECK(b > a), FOREIGN KEY(a) REFERENCES p);
+    ALTER TABLE t DROP COLUMN a;
+}
+expect error {
+    error in table t after drop column: unknown column "a" in foreign key definition
+}
