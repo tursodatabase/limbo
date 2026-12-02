@@ -630,7 +630,7 @@ fn join_lhs_and_rhs(
         join_order.last().unwrap().table_id,
         rhs_table_reference.internal_id
     );
-    let Some(method) = find_best_access_method_for_join_order(
+    let Some(mut best_access_method) = find_best_access_method_for_join_order(
         rhs_table_reference,
         rhs_constraints,
         lhs_mask,
@@ -654,7 +654,6 @@ fn join_lhs_and_rhs(
 
     let lhs_cost = lhs.map_or(Cost(0.0), |l| l.cost);
     // If we have a previous table, consider hash join as an alternative
-    let mut best_access_method = method;
     add_where_cost(
         &mut best_access_method,
         ready_where,
@@ -1730,12 +1729,19 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
                         access_methods_arena,
                         cost_upper_bound,
                         replace_cost,
-                    )?;
+                    );
                     join_order.clear();
 
-                    let Some(rel) = rel else {
-                        access_methods_arena.truncate(arena_len);
-                        continue;
+                    // One match on the result, and not `?` and then `let Some`:
+                    // for each of these, the compiler copies the whole result,
+                    // also when it holds no plan, which is the common case.
+                    let rel = match rel {
+                        Ok(Some(rel)) => rel,
+                        Ok(None) => {
+                            access_methods_arena.truncate(arena_len);
+                            continue;
+                        }
+                        Err(err) => return Err(err),
                     };
 
                     // If this plan is worse than our overall best, it might still be the best ordered plan.
