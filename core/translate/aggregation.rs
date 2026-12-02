@@ -18,9 +18,10 @@ use crate::{
 use super::{
     emitter::{OperationMode, Resolver, TranslateCtx},
     expr::{
-        aggregate_stored_type, emit_decode, resolve_expr, translate_aggregate_argument_stored,
-        translate_condition_expr, translate_expr, translate_expr_no_constant_opt, walk_expr,
-        ConditionMetadata, NoConstantOptReason, WalkControl,
+        aggregate_stored_type, emit_decode, resolve_expr, stored_column_type,
+        translate_aggregate_argument_stored, translate_condition_expr, translate_expr,
+        translate_expr_no_constant_opt, walk_expr, ConditionMetadata, NoConstantOptReason,
+        WalkControl,
     },
     expression_index::selected_expression_index,
     plan::{
@@ -441,6 +442,41 @@ impl<'a> AggArgumentSource<'a> {
         }
     }
 
+    /// Emits the check that skips the step for a value that DISTINCT has seen.
+    /// An argument that is a column of a type with a DECODE is checked by its
+    /// stored value, and `expr_reg` holds the value that the step reads.
+    fn deduplicate(
+        &self,
+        program: &mut ProgramBuilder,
+        referenced_tables: &TableReferences,
+        resolver: &Resolver,
+        expr_reg: usize,
+    ) -> Result<()> {
+        if !self.distinctness().is_distinct() {
+            return Ok(());
+        }
+        if let AggArgumentSource::Expression { args, .. } = self {
+            if let [arg] = args.as_slice() {
+                if let Some(resolved) = stored_column_type(arg, Some(referenced_tables), resolver)?
+                {
+                    let stored_reg = program.alloc_register();
+                    translate_aggregate_argument_stored(
+                        program,
+                        referenced_tables,
+                        arg,
+                        &resolved,
+                        stored_reg,
+                        resolver,
+                    )?;
+                    handle_distinct(program, self.distinctness(), stored_reg);
+                    return Ok(());
+                }
+            }
+        }
+        handle_distinct(program, self.distinctness(), expr_reg);
+        Ok(())
+    }
+
     /// Emit bytecode to read an aggregate function argument into a register.
     pub fn translate(
         &self,
@@ -706,7 +742,7 @@ pub fn translate_aggregation_step(
                 crate::bail_parse_error!("avg bad number of arguments");
             }
             let expr_reg = agg_arg_source.translate(program, referenced_tables, resolver, 0)?;
-            handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
+            agg_arg_source.deduplicate(program, referenced_tables, resolver, expr_reg)?;
             program.emit_insn(Insn::AggStep {
                 data: Box::new(AggStepData {
                     acc_reg: target_register,
@@ -722,7 +758,7 @@ pub fn translate_aggregation_step(
         AggFunc::Count0 => {
             let expr = ast::Expr::Literal(ast::Literal::Numeric("1".to_string()));
             let expr_reg = translate_const_arg(program, referenced_tables, resolver, &expr)?;
-            handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
+            agg_arg_source.deduplicate(program, referenced_tables, resolver, expr_reg)?;
             program.emit_insn(Insn::AggStep {
                 data: Box::new(AggStepData {
                     acc_reg: target_register,
@@ -740,7 +776,7 @@ pub fn translate_aggregation_step(
                 crate::bail_parse_error!("count bad number of arguments");
             }
             let expr_reg = agg_arg_source.translate(program, referenced_tables, resolver, 0)?;
-            handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
+            agg_arg_source.deduplicate(program, referenced_tables, resolver, expr_reg)?;
             program.emit_insn(Insn::AggStep {
                 data: Box::new(AggStepData {
                     acc_reg: target_register,
@@ -767,7 +803,7 @@ pub fn translate_aggregation_step(
             };
 
             let expr_reg = agg_arg_source.translate(program, referenced_tables, resolver, 0)?;
-            handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
+            agg_arg_source.deduplicate(program, referenced_tables, resolver, expr_reg)?;
 
             program.emit_insn(Insn::AggStep {
                 data: Box::new(AggStepData {
@@ -787,7 +823,7 @@ pub fn translate_aggregation_step(
                 crate::bail_parse_error!("max bad number of arguments");
             }
             let expr_reg = agg_arg_source.translate(program, referenced_tables, resolver, 0)?;
-            handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
+            agg_arg_source.deduplicate(program, referenced_tables, resolver, expr_reg)?;
             let expr = &agg_arg_source.arg_at(0);
             let arg_collation =
                 ExprContext::new(Some(referenced_tables), resolver).expr_collation(expr)?;
@@ -808,7 +844,7 @@ pub fn translate_aggregation_step(
                 crate::bail_parse_error!("min bad number of arguments");
             }
             let expr_reg = agg_arg_source.translate(program, referenced_tables, resolver, 0)?;
-            handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
+            agg_arg_source.deduplicate(program, referenced_tables, resolver, expr_reg)?;
             let expr = &agg_arg_source.arg_at(0);
             let arg_collation =
                 ExprContext::new(Some(referenced_tables), resolver).expr_collation(expr)?;
@@ -830,7 +866,7 @@ pub fn translate_aggregation_step(
                 crate::bail_parse_error!("max bad number of arguments");
             }
             let expr_reg = agg_arg_source.translate(program, referenced_tables, resolver, 0)?;
-            handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
+            agg_arg_source.deduplicate(program, referenced_tables, resolver, expr_reg)?;
             let value_reg = agg_arg_source.translate(program, referenced_tables, resolver, 1)?;
 
             program.emit_insn(Insn::AggStep {
@@ -851,7 +887,7 @@ pub fn translate_aggregation_step(
                 crate::bail_parse_error!("max bad number of arguments");
             }
             let expr_reg = agg_arg_source.translate(program, referenced_tables, resolver, 0)?;
-            handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
+            agg_arg_source.deduplicate(program, referenced_tables, resolver, expr_reg)?;
             program.emit_insn(Insn::AggStep {
                 data: Box::new(AggStepData {
                     acc_reg: target_register,
@@ -891,7 +927,7 @@ pub fn translate_aggregation_step(
                 crate::bail_parse_error!("sum bad number of arguments");
             }
             let expr_reg = agg_arg_source.translate(program, referenced_tables, resolver, 0)?;
-            handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
+            agg_arg_source.deduplicate(program, referenced_tables, resolver, expr_reg)?;
             program.emit_insn(Insn::AggStep {
                 data: Box::new(AggStepData {
                     acc_reg: target_register,
@@ -909,7 +945,7 @@ pub fn translate_aggregation_step(
                 crate::bail_parse_error!("total bad number of arguments");
             }
             let expr_reg = agg_arg_source.translate(program, referenced_tables, resolver, 0)?;
-            handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
+            agg_arg_source.deduplicate(program, referenced_tables, resolver, expr_reg)?;
             program.emit_insn(Insn::AggStep {
                 data: Box::new(AggStepData {
                     acc_reg: target_register,
@@ -928,7 +964,7 @@ pub fn translate_aggregation_step(
                 crate::bail_parse_error!("array_agg bad number of arguments");
             }
             let expr_reg = agg_arg_source.translate(program, referenced_tables, resolver, 0)?;
-            handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
+            agg_arg_source.deduplicate(program, referenced_tables, resolver, expr_reg)?;
             program.emit_insn(Insn::AggStep {
                 data: Box::new(AggStepData {
                     acc_reg: target_register,
@@ -1029,7 +1065,7 @@ pub fn translate_aggregation_step(
             };
             // invariant: distinct aggregates are only supported for single-argument functions
             if argc == 1 {
-                handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
+                agg_arg_source.deduplicate(program, referenced_tables, resolver, expr_reg)?;
             }
             program.emit_insn(Insn::AggStep {
                 data: Box::new(AggStepData {
