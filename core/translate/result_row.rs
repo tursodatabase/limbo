@@ -47,13 +47,23 @@ pub fn emit_select_result(
             .expect("DISTINCT ON registers are allocated before the rows are read");
         let mut key_collations = Vec::with_capacity(keys.len());
         for (i, key) in keys.iter().enumerate() {
-            translate_expr(
-                program,
-                Some(&plan.table_references),
-                key,
-                registers.reg_key_start + i,
-                resolver,
-            )?;
+            if stored_column_type(key, Some(&plan.table_references), resolver)?.is_some() {
+                translate_stored_column(
+                    program,
+                    Some(&plan.table_references),
+                    key,
+                    registers.reg_key_start + i,
+                    resolver,
+                )?;
+            } else {
+                translate_expr(
+                    program,
+                    Some(&plan.table_references),
+                    key,
+                    registers.reg_key_start + i,
+                    resolver,
+                )?;
+            }
             key_collations.push(
                 ExprContext::new(Some(&plan.table_references), resolver).expr_collation(key)?,
             );

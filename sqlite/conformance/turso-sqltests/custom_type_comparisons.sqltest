@@ -2522,3 +2522,29 @@ expect {
     1
     1
 }
+
+@requires strict "uses STRICT tables"
+test cmp-distinct-on-compares-stored-values {
+    CREATE TYPE lossy_ci(value text) BASE text ENCODE value DECODE lower(value);
+    CREATE TABLE t(id INTEGER PRIMARY KEY, c lossy_ci) STRICT;
+    INSERT INTO t VALUES (1, 'A'), (2, 'a'), (3, 'b'), (4, 'a');
+    SELECT DISTINCT ON (c) id, c FROM t ORDER BY c, id;
+}
+expect {
+    1|a
+    2|a
+    3|b
+}
+
+@requires strict "uses STRICT tables"
+test cmp-distinct-on-rows-in-order-of-an-indexed-column {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, n numeric(10,2)) STRICT;
+    CREATE INDEX ti ON t(n);
+    INSERT INTO t VALUES (1, 1.5), (2, 1.50), (3, 2), (4, NULL), (5, NULL);
+    SELECT DISTINCT ON (n) id, n FROM t ORDER BY n, id;
+}
+expect {
+    4|
+    1|1.50
+    3|2.00
+}
