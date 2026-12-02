@@ -1,7 +1,7 @@
 @database :memory:
 @requires-file custom_types "uses custom types"
 
-# abs, round, trunc, ceil and floor of a numeric compute exactly, and give
+# abs, round, trunc, ceil, floor and mod of a numeric compute exactly, and give
 # what PostgreSQL gives, digit for digit.
 
 setup numbers {
@@ -91,6 +91,25 @@ expect {
     1.50000
     10000.00000
     12345678901234567890.50000
+}
+
+# mod of a numeric is exact and has the sign of the dividend, as `%` is.
+@requires strict "uses STRICT tables"
+@setup numbers
+test numeric-mod {
+    SELECT a, mod(a, 7), mod(a, 0.3), mod(a, -2) FROM t ORDER BY a;
+    SELECT mod(a, NULL) IS NULL FROM t WHERE a = 0;
+}
+expect {
+    -1234.56789|-2.56789|-0.06789|-0.56789
+    -2.05000|-2.05000|-0.25000|-0.05000
+    -0.50000|-0.50000|-0.20000|-0.50000
+    0.00000|0.00000|0.00000|0.00000
+    0.00049|0.00049|0.00049|0.00049
+    1.50000|1.50000|0.00000|1.50000
+    9999.99999|3.99999|0.09999|1.99999
+    12345678901234567890.50000|1.50000|0.20000|0.50000
+    1
 }
 
 # A domain has the functions of the type it is based on.
