@@ -144,11 +144,11 @@ test reopen-keeps-mvcc-and-data {
 #
 # The insert can fail with `database is locked` when it runs during the pull (the SDK gate).
 #
-# Fails on main: in some orders the pull fails with `Commit dependency aborted`. The insert
-# starts its transaction before the pull, the gate then fails the insert, and the pull's
-# commit depended on the transaction of the insert. The error is not busy, so an app cannot
-# know that a retry is safe. Only the shuttle orders show this bug; no `step` order found it.
-@skip [rust] "fails on main: the pull fails with Commit dependency aborted"
+# In some orders the insert starts its commit before the pull, and the pull's commit depends
+# on the transaction of the insert. The gate lets a commit that cannot be undone finish. When
+# the gate failed this commit, the pull failed with `Commit dependency aborted`. That error is
+# not busy, so an app cannot know that a retry is safe. Only the shuttle orders show this case.
+# No `step` order found it.
 test pull-and-local-insert {
     server exec PRAGMA journal_mode = 'mvcc';
     server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
