@@ -1237,7 +1237,8 @@ pub fn translate_alter_table(
                     default_requires_empty_table(default) || !is_strict_constant_default(default)
                 });
                 computes_default_for_existing_rows = (has_non_constant_default
-                    || dialect_converts_default(&column, resolver)?)
+                    || dialect_converts_default(&column, resolver)?
+                    || has_older_stored_form(&column, btree.is_strict, resolver)?)
                     && connection
                         .dialect()
                         .add_column_computes_default_for_existing_rows();
@@ -2070,6 +2071,23 @@ fn dialect_converts_default(column: &Column, resolver: &Resolver) -> Result<bool
     let converted =
         crate::translate::emitter::new_values::assignment_cast(default, &source, column, resolver)?;
     Ok(converted.is_some_and(|converted| converted != *default))
+}
+
+/// Whether `column` has a DEFAULT and a type that stored another form in an
+/// older version (see `Type::older_stored_form`). A row that does not store
+/// the column reads that form, so the DEFAULT must be written into the rows
+/// that exist.
+fn has_older_stored_form(column: &Column, is_strict: bool, resolver: &Resolver) -> Result<bool> {
+    if column.default.is_none() {
+        return Ok(false);
+    }
+    let Some(resolved) = resolver.schema().resolve_type(&column.ty_str, is_strict)? else {
+        return Ok(false);
+    };
+    Ok(resolved
+        .chain
+        .iter()
+        .any(|type_def| type_def.older_stored_form().is_some()))
 }
 
 /// Translates `ALTER TABLE name OWNER TO role`, and the same for the other

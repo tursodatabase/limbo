@@ -1044,7 +1044,7 @@ fn exec_json_strip_nulls(value: &Value) -> Result<Option<String>> {
         }
     };
     // Validate first, so the walk below can assume well-formed input.
-    serde_json::from_str::<serde::de::IgnoredAny>(json).map_err(|_| invalid_json())?;
+    serde_json::from_str::<serde::de::IgnoredAny>(json).map_err(|_| invalid_json(None))?;
     let mut stripped = String::with_capacity(json.len());
     copy_without_null_fields(json, &mut 0, 0, &mut stripped)?;
     Ok(Some(stripped))
@@ -1061,7 +1061,7 @@ pub(crate) fn exec_json_each(value: &Value, rows: &mut Vec<[Value; 2]>) -> Resul
         other => return Err(undefined_function("json_each", &[pg_type_name(other)])),
     };
     // Validate first, so the walk below can assume well-formed input.
-    serde_json::from_str::<serde::de::IgnoredAny>(json).map_err(|_| invalid_json())?;
+    serde_json::from_str::<serde::de::IgnoredAny>(json).map_err(|_| invalid_json(None))?;
     let bytes = json.as_bytes();
     let mut pos = 0;
     skip_json_whitespace(bytes, &mut pos);
@@ -1201,13 +1201,7 @@ fn json_value_text(value: &str) -> Result<Option<String>> {
         // allows. PostgreSQL then fails when it makes the jsonb value.
         return turso_core::format_numeric_text(value)
             .map(Some)
-            .map_err(|_| {
-                sqlstate_error(
-                    SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
-                    "value overflows numeric format",
-                    None,
-                )
-            });
+            .map_err(|_| numeric_overflow());
     }
     Ok((value != "null").then(|| value.to_string()))
 }
@@ -1405,7 +1399,7 @@ fn json_document<'a>(value: &'a Value, op: &str, right_type: &str) -> Result<Opt
             return Err(undefined_operator(pg_type_name(value), op, right_type))
         }
     };
-    serde_json::from_str::<serde::de::IgnoredAny>(json).map_err(|_| invalid_json())?;
+    serde_json::from_str::<serde::de::IgnoredAny>(json).map_err(|_| invalid_json(None))?;
     Ok(Some(json))
 }
 
@@ -1549,7 +1543,7 @@ enum JsonNode {
 /// do not fit in them.
 fn read_json_document(json: &str) -> Result<JsonNode> {
     // Validate first, so the reading below can assume well-formed input.
-    serde_json::from_str::<serde::de::IgnoredAny>(json).map_err(|_| invalid_json())?;
+    serde_json::from_str::<serde::de::IgnoredAny>(json).map_err(|_| invalid_json(None))?;
     let bytes = json.as_bytes();
     let mut pos = 0;
     // The objects and arrays that are open, innermost last, each with the
@@ -1566,11 +1560,7 @@ fn read_json_document(json: &str) -> Result<JsonNode> {
             }
             b'{' | b'[' => {
                 if open.len() == MAX_JSON_DEPTH {
-                    return Err(sqlstate_error(
-                        SQLSTATE_STATEMENT_TOO_COMPLEX,
-                        "stack depth limit exceeded",
-                        None,
-                    ));
+                    return Err(json_nested_too_deep());
                 }
                 let container = if bytes[pos] == b'{' {
                     OpenJsonContainer::Object(Vec::new())
@@ -1621,13 +1611,9 @@ fn read_json_document(json: &str) -> Result<JsonNode> {
                 // A JSON number is also valid numeric text, so the only error
                 // is a number with more digits than numeric allows. jsonb
                 // stores its numbers as numeric, so PostgreSQL fails then too.
-                let number = json[start..pos].parse::<Decimal>().map_err(|_| {
-                    sqlstate_error(
-                        SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
-                        "value overflows numeric format",
-                        None,
-                    )
-                })?;
+                let number = json[start..pos]
+                    .parse::<Decimal>()
+                    .map_err(|_| numeric_overflow())?;
                 JsonNode::Number(number)
             }
         };
@@ -1969,22 +1955,35 @@ pub(crate) fn float8_text(value: f64) -> String {
     }
 }
 
-/// The nesting limit of the walk below, the same as core's jsonb parser. Past
-/// it PostgreSQL also errors, at a depth that depends on max_stack_depth.
-const MAX_JSON_DEPTH: usize = 1000;
+/// The nesting limit of the walks of JSON text in the frontend and of a value
+/// that jsonb stores. PostgreSQL fails with the same error when the nesting
+/// uses up its stack, at a depth that depends on max_stack_depth: about 16000
+/// levels with the default.
+pub(crate) const MAX_JSON_DEPTH: usize = 1000;
 
-pub(crate) fn invalid_json() -> LimboError {
+/// `detail` is the DETAIL of the error, as `json_errdetail` writes it.
+pub(crate) fn invalid_json(detail: Option<String>) -> LimboError {
     sqlstate_error(
         SQLSTATE_INVALID_TEXT_REPRESENTATION,
         "invalid input syntax for type json",
-        None,
+        detail,
     )
 }
 
-pub(crate) fn unsupported_unicode_escape() -> LimboError {
+/// `detail` is the DETAIL of the error, as `json_errdetail` writes it.
+pub(crate) fn unsupported_unicode_escape(detail: Option<String>) -> LimboError {
     sqlstate_error(
         SQLSTATE_UNTRANSLATABLE_CHARACTER,
         "unsupported Unicode escape sequence",
+        detail,
+    )
+}
+
+/// The error of a number that numeric cannot hold.
+pub(crate) fn numeric_overflow() -> LimboError {
+    sqlstate_error(
+        SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+        "value overflows numeric format",
         None,
     )
 }
@@ -2000,11 +1999,7 @@ fn copy_without_null_fields(
     let bytes = json.as_bytes();
     skip_json_whitespace(bytes, pos);
     if matches!(bytes[*pos], b'{' | b'[') && depth == MAX_JSON_DEPTH {
-        return Err(sqlstate_error(
-            SQLSTATE_STATEMENT_TOO_COMPLEX,
-            "stack depth limit exceeded",
-            None,
-        ));
+        return Err(json_nested_too_deep());
     }
     match bytes[*pos] {
         b'{' => {
@@ -2084,7 +2079,18 @@ fn copy_without_null_fields(
     Ok(())
 }
 
-fn skip_json_whitespace(bytes: &[u8], pos: &mut usize) {
+/// The error of JSON text nested deeper than `MAX_JSON_DEPTH`.
+pub(crate) fn json_nested_too_deep() -> LimboError {
+    sqlstate_error(
+        SQLSTATE_STATEMENT_TOO_COMPLEX,
+        "stack depth limit exceeded",
+        None,
+    )
+}
+
+/// Moves `pos` past the white space that JSON allows: space, tab, line feed
+/// and carriage return.
+pub(crate) fn skip_json_whitespace(bytes: &[u8], pos: &mut usize) {
     while matches!(bytes.get(*pos), Some(b' ' | b'\t' | b'\n' | b'\r')) {
         *pos += 1;
     }
@@ -2103,9 +2109,10 @@ fn decode_json_string(json: &str, pos: &mut usize) -> Result<String> {
         }
     }
     *pos += 1;
-    let decoded: String = serde_json::from_str(&json[start..*pos]).map_err(|_| invalid_json())?;
+    let decoded: String =
+        serde_json::from_str(&json[start..*pos]).map_err(|_| invalid_json(None))?;
     if decoded.contains('\0') {
-        return Err(unsupported_unicode_escape());
+        return Err(unsupported_unicode_escape(None));
     }
     Ok(decoded)
 }
@@ -2569,17 +2576,6 @@ fn hand_written_input_error(
         "timestamp" => check_temporal_input(input, "timestamp"),
         "timestamptz" => check_temporal_input(input, "timestamptz"),
         "time" => check_temporal_input(input, "time"),
-        "json" | "jsonb" => {
-            if is_valid_json(trimmed) {
-                None
-            } else {
-                let type_label = if typname == "jsonb" { "jsonb" } else { "json" };
-                Some((
-                    format!("invalid input syntax for type {type_label}: \"{input}\""),
-                    "22P02".to_string(),
-                ))
-            }
-        }
         "bytea" => {
             // Accept \x hex format
             if let Some(hex) = trimmed.strip_prefix("\\x") {
@@ -2696,62 +2692,6 @@ fn check_temporal_input(input: &str, type_name: &'static str) -> Option<(String,
         }
         Err(other) => unreachable!("temporal_encode of text failed with {other}"),
     }
-}
-
-/// Minimal JSON validation without requiring serde_json.
-fn is_valid_json(s: &str) -> bool {
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    // Quick structural check: must start with {, [, ", digit, true, false, or null
-    let first = trimmed.as_bytes()[0];
-    match first {
-        b'{' => trimmed.ends_with('}') && validate_json_braces(trimmed),
-        b'[' => trimmed.ends_with(']') && validate_json_braces(trimmed),
-        b'"' => trimmed.len() >= 2 && trimmed.ends_with('"'),
-        b't' => trimmed == "true",
-        b'f' => trimmed == "false",
-        b'n' => trimmed == "null",
-        b'0'..=b'9' | b'-' => trimmed.parse::<f64>().is_ok(),
-        _ => false,
-    }
-}
-
-/// Check that braces/brackets are balanced in a JSON string.
-fn validate_json_braces(s: &str) -> bool {
-    let mut stack = Vec::new();
-    let mut in_string = false;
-    let mut escape = false;
-
-    for ch in s.chars() {
-        if escape {
-            escape = false;
-            continue;
-        }
-        if ch == '\\' && in_string {
-            escape = true;
-            continue;
-        }
-        if ch == '"' {
-            in_string = !in_string;
-            continue;
-        }
-        if in_string {
-            continue;
-        }
-        match ch {
-            '{' => stack.push('}'),
-            '[' => stack.push(']'),
-            '}' | ']' => {
-                if stack.pop() != Some(ch) {
-                    return false;
-                }
-            }
-            _ => {}
-        }
-    }
-    stack.is_empty() && !in_string
 }
 
 /// Format a number using PG's to_char numeric format patterns.

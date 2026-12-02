@@ -37,6 +37,11 @@ mod builtin;
 mod custom_type;
 
 pub(crate) use builtin::builtin_types;
+/// The conversions of the built-in json and jsonb types. The jsonb type of the
+/// PostgreSQL frontend stores values in the same form, and its json type
+/// stores a value that is not text in the same form.
+#[cfg(feature = "json")]
+pub use builtin::{json_text, jsonb_encode};
 pub use custom_type::{Conversion, ConversionFn, TextInput, TextOutput, Type, UserType};
 
 /// SQLite by default uses 2000 as maximum numbers in a row.

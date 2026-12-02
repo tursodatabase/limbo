@@ -4231,7 +4231,7 @@ fn test_pg_input_error_info_extended_types(db: TempDatabase) {
     let row = rows.row().unwrap();
     assert_eq!(
         row.get_value(0).to_string(),
-        "invalid input syntax for type json: \"not json\""
+        "invalid input syntax for type json"
     );
     assert_eq!(row.get_value(1).to_string(), "22P02");
     drop(rows);

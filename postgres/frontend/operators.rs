@@ -727,7 +727,7 @@ const CHECKED_TYPES: [i64; 17] = [
 ];
 
 /// FIXME(pg-catalog): This hand-codes the implicit casts of pg_cast, which is not filled yet: a type is taken to cast implicitly to every type of its typcategory, and so varchar, which has no operators of its own, to text. A lookup in a pg_cast table replaces this.
-/// FIXME(pg-catalog): The engine gives the type text to a uuid, json, jsonb, inet, cidr or macaddr value that a cast or a function returns. So a text operand is taken to be of any string, network or user-defined type, and only its comparisons are decided: those types have other operators in pg_operator that are not rows here. A type for each value, from pg_type, replaces this.
+/// FIXME(pg-catalog): The engine gives the type text to a uuid, json or jsonb value that a function returns, and to an inet, cidr or macaddr value that a cast or a function returns. So a text operand is taken to be of any string, network or user-defined type, and only its comparisons are decided: those types have other operators in pg_operator that are not rows here. A type for each value, from pg_type, replaces this.
 /// Whether an operand of type `operand` may be given to an operator that
 /// takes `expected`. `None` is an operand that fits any type.
 fn fits(operand: Option<i64>, expected: i64) -> bool {

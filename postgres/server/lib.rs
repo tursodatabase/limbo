@@ -17,7 +17,8 @@ use turso_pg::{
 use turso_pg_parser::cmdtag::CommandTag;
 use turso_pg_parser::copy::{parse_copy_to_stdout, CopyToStdout};
 use turso_pg_parser::sqlstate::{
-    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_PROTOCOL_VIOLATION,
+    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE,
+    SQLSTATE_PROTOCOL_VIOLATION,
 };
 use turso_pg_parser::ParseResult;
 
@@ -49,6 +50,13 @@ use pgwire::messages::{PgWireBackendMessage, PgWireFrontendMessage};
 use pgwire::tokio::process_socket;
 use pgwire::types::format::FormatOptions;
 
+/// The size of the stack of each thread of the server, on which statements
+/// run. It is the size of the stack of a main thread on Linux and macOS.
+/// tokio gives a thread 2 MiB, which is not sufficient: the jsonb code of
+/// core recurses once for each level of nesting, and in a debug build a value
+/// of 500 levels, the most that the jsonb of core stores, needs about 3 MiB.
+const THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;
+
 pub struct TursoPgServer {
     address: String,
     db_file: String,
@@ -79,7 +87,10 @@ impl TursoPgServer {
     }
 
     pub fn run(&self) -> anyhow::Result<()> {
-        let rt = tokio::runtime::Runtime::new()?;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_stack_size(THREAD_STACK_SIZE)
+            .build()?;
         rt.block_on(self.run_async())
     }
 
@@ -496,11 +507,11 @@ impl ExtendedQueryHandler for TursoPgHandler {
         }
 
         let mut stmt = conn.prepare(query).map_err(pg_error)?;
+        let parsed = parse_statement(query)?;
 
         // Bind parameters from the portal
-        bind_portal_parameters(&mut stmt, portal)?;
+        bind_portal_parameters(&mut stmt, portal, &parsed)?;
 
-        let parsed = parse_statement(query)?;
         if stmt.result_kind() != StatementResultKind::Rows {
             return execute_non_query(&mut stmt, &parsed)
                 .map(|response| with_transaction_state(conn, response));
@@ -739,6 +750,9 @@ enum BinaryEncoding {
     /// The binary format of these types is the text's UTF-8 bytes, the same
     /// bytes as their text format.
     Text,
+    /// The version number 1 in one byte, then the JSON text, as `jsonb_send`
+    /// writes it and `jsonb_recv` reads it.
+    Jsonb,
     Bool,
     Int2,
     Int4,
@@ -753,7 +767,8 @@ impl BinaryEncoding {
     /// None for a type whose binary format tursopg neither reads nor writes.
     fn of(pg_type: &Type) -> Option<Self> {
         match *pg_type {
-            Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME => Some(Self::Text),
+            Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::JSON => Some(Self::Text),
+            Type::JSONB => Some(Self::Jsonb),
             Type::BOOL => Some(Self::Bool),
             Type::INT2 => Some(Self::Int2),
             Type::INT4 => Some(Self::Int4),
@@ -971,6 +986,7 @@ fn wire_transaction_status(conn: &PgConnection) -> TransactionStatus {
 fn bind_portal_parameters(
     stmt: &mut turso_pg::Statement,
     portal: &Portal<String>,
+    parsed: &ParseResult,
 ) -> PgWireResult<()> {
     let binary = binary_formats(
         &portal.parameter_format,
@@ -978,16 +994,27 @@ fn bind_portal_parameters(
         "parameter",
     )?;
     let connection = stmt.connection().clone();
+    // The search of the parse tree takes time, so it runs only for a
+    // parameter that has no declared type.
+    let mut cast_types = None;
     for (i, (bytes, binary)) in portal.parameters.iter().zip(binary).enumerate() {
         let declared = portal.statement.parameter_types.get(i);
         let value = match bytes {
             None => Value::Null,
             Some(bytes) => {
-                let pg_type = declared.and_then(|t| t.as_ref()).unwrap_or(&Type::UNKNOWN);
+                let pg_type = declared
+                    .and_then(|t| t.clone())
+                    .filter(|t| *t != Type::UNKNOWN)
+                    .or_else(|| {
+                        let cast_types = cast_types
+                            .get_or_insert_with(|| turso_pg_parser::parameter_cast_types(parsed));
+                        json_cast_type(cast_types, i + 1)
+                    })
+                    .unwrap_or(Type::UNKNOWN);
                 if binary {
-                    binary_parameter_value(bytes, pg_type, i + 1, &connection)?
+                    binary_parameter_value(bytes, &pg_type, i + 1, &connection)?
                 } else {
-                    pg_bytes_to_value(bytes, pg_type, Some(&connection))?
+                    pg_bytes_to_value(bytes, &pg_type, Some(&connection))?
                 }
             }
         };
@@ -1005,6 +1032,28 @@ fn bind_portal_parameters(
     Ok(())
 }
 
+/// FIXME(pg-catalog): PostgreSQL gives a parameter with no declared type the type that its context requires. This gives one only the type of a cast to json or jsonb that takes it, as in `$1::jsonb`. The guess for a parameter of unknown type reads `true` as the integer 1, which the cast then turns into the JSON number 1, where PostgreSQL reads the text as `jsonb_in` does and gives `true`. A typed expression tree that gives every parameter its type replaces this.
+/// json or jsonb, when a cast to that type takes the parameter `$number`.
+fn json_cast_type(
+    cast_types: &std::collections::HashMap<i32, turso_pg_parser::WrittenTypeName>,
+    number: usize,
+) -> Option<Type> {
+    let written = cast_types.get(&i32::try_from(number).ok()?)?;
+    if written.array_dimensions != 0
+        || written
+            .schema
+            .as_deref()
+            .is_some_and(|schema| schema != "pg_catalog")
+    {
+        return None;
+    }
+    match written.name.as_str() {
+        "json" => Some(Type::JSON),
+        "jsonb" => Some(Type::JSONB),
+        _ => None,
+    }
+}
+
 /// FIXME(pg-catalog): This refuses a binary parameter of unknown type because Turso cannot work out its type from the query. A typed expression tree replaces this refusal.
 /// Reads parameter `$n` sent in binary format as `pg_type`, the type Parse
 /// declared for it. A type whose binary format is its text is read as in text
@@ -1019,6 +1068,17 @@ fn binary_parameter_value(
 ) -> PgWireResult<Value> {
     match BinaryEncoding::of(pg_type) {
         Some(BinaryEncoding::Text) => pg_bytes_to_value(bytes, pg_type, Some(connection)),
+        Some(BinaryEncoding::Jsonb) => match bytes.split_first() {
+            Some((1, text)) => pg_bytes_to_value(text, pg_type, Some(connection)),
+            Some((version, _)) => Err(wire_error(
+                SQLSTATE_INTERNAL_ERROR,
+                format!("unsupported jsonb version number {version}"),
+            )),
+            None => Err(wire_error(
+                SQLSTATE_PROTOCOL_VIOLATION,
+                "insufficient data left in message".to_string(),
+            )),
+        },
         // A failed allocation of the copy is an out-of-memory error.
         Some(BinaryEncoding::Bytea) => Value::from_slice(bytes)
             .map_err(|error| pg_error(turso_core::LimboError::from(error).into())),
@@ -1127,12 +1187,17 @@ fn encode_binary(
     connection: &Arc<turso_core::Connection>,
 ) -> turso_core::Result<()> {
     use turso_core::Numeric::{Float, Integer};
-    use BinaryEncoding::{Bool, Bytea, Float8, Int2, Int4, Int8, OidAlias, Text};
+    use BinaryEncoding::{Bool, Bytea, Float8, Int2, Int4, Int8, Jsonb, OidAlias, Text};
     let encoding = BinaryEncoding::of(pg_type)
         .expect("build_field_info refuses binary format for a type without a binary encoding");
     let written = match (encoding, val) {
         (Text, _) => encode_text(encoder, val, text_type, connection),
         (_, Value::Null) => encoder.encode_field(&None::<i8>),
+        (Jsonb, _) => {
+            let text = turso_pg::value_text(val, text_type, connection)
+                .expect("a value that is not NULL has a text");
+            encoder.encode_field(&[b"\x01", text.as_bytes()].concat().as_slice())
+        }
         (Bool, Value::Numeric(Integer(i))) => encoder.encode_field(&(*i != 0)),
         (Int2, Value::Numeric(Integer(i))) => match i16::try_from(*i) {
             Ok(i) => encoder.encode_field(&i),
@@ -1702,6 +1767,20 @@ mod tests {
                 b"\0\0\0\x08\x3f\xf0\0\0\0\0\0\0",
                 b"\0\0\0\x011",
             ),
+            // json is its text in binary format, and jsonb is the version
+            // number 1 and then its text.
+            (
+                "SELECT '[1, 2]'::json",
+                Type::JSON,
+                b"\0\0\0\x06[1, 2]",
+                b"\0\0\0\x06[1, 2]",
+            ),
+            (
+                "SELECT '[1,2]'::jsonb",
+                Type::JSONB,
+                b"\0\0\0\x06\x01[1,2]",
+                b"\0\0\0\x05[1,2]",
+            ),
         ] {
             for (format, expected) in [(Format::UnifiedBinary, binary), (Format::UnifiedText, text)]
             {
@@ -1755,24 +1834,67 @@ mod tests {
         assert_eq!(sqlstate(error), SQLSTATE_INVALID_PARAMETER_VALUE);
 
         // Parameter types declared in Parse, the binary bytes, and the value
-        // bound, or None for a refused parameter.
+        // bound or the SQLSTATE of the error.
         for (declared, bytes, expected) in [
             (
                 vec![Some(Type::TEXT)],
                 &b"42"[..],
-                Some(Value::from_text("42")),
+                Ok(Value::from_text("42")),
             ),
             // Type OID 0: PostgreSQL reads `SELECT $1::int4` with these bytes
             // as 42.
-            (vec![None], b"\0\0\0\x2a", None),
+            (
+                vec![None],
+                b"\0\0\0\x2a",
+                Err(SQLSTATE_FEATURE_NOT_SUPPORTED),
+            ),
             (
                 vec![Some(Type::BYTEA)],
                 b"\\x41",
-                Some(Value::from_slice(b"\\x41").unwrap()),
+                Ok(Value::from_slice(b"\\x41").unwrap()),
             ),
-            (vec![Some(Type::INT8)], b"\0\0\0\0\0\0\0\x2a", None),
-            (vec![Some(Type::TIMESTAMPTZ)], b"\0\0\0\0\0\0\0\0", None),
-            (vec![], b"42", None),
+            (
+                vec![Some(Type::INT8)],
+                b"\0\0\0\0\0\0\0\x2a",
+                Err(SQLSTATE_FEATURE_NOT_SUPPORTED),
+            ),
+            (
+                vec![Some(Type::TIMESTAMPTZ)],
+                b"\0\0\0\0\0\0\0\0",
+                Err(SQLSTATE_FEATURE_NOT_SUPPORTED),
+            ),
+            (vec![], b"42", Err(SQLSTATE_FEATURE_NOT_SUPPORTED)),
+            (
+                vec![Some(Type::JSON)],
+                b"[1, 2]",
+                Ok(Value::from_text("[1, 2]")),
+            ),
+            (
+                vec![Some(Type::JSONB)],
+                b"\x01[1, 2]",
+                Ok(Value::from_text("[1, 2]")),
+            ),
+            // jsonb_recv reads only version 1, and the INPUT reads the text.
+            (
+                vec![Some(Type::JSONB)],
+                b"\x02[1]",
+                Err(SQLSTATE_INTERNAL_ERROR),
+            ),
+            (
+                vec![Some(Type::JSONB)],
+                b"",
+                Err(SQLSTATE_PROTOCOL_VIOLATION),
+            ),
+            (
+                vec![Some(Type::JSONB)],
+                b"\x01{a:1}",
+                Err(SQLSTATE_INVALID_TEXT_REPRESENTATION),
+            ),
+            (
+                vec![Some(Type::JSON)],
+                b"{a:1}",
+                Err(SQLSTATE_INVALID_TEXT_REPRESENTATION),
+            ),
         ] {
             let mut portal = Portal::<String>::default();
             portal.statement =
@@ -1780,9 +1902,13 @@ mod tests {
             portal.parameter_format = Format::UnifiedBinary;
             portal.parameters = vec![Some(bytes.to_vec().into())];
             let mut stmt = conn.prepare("SELECT $1").unwrap();
-            match (bind_portal_parameters(&mut stmt, &portal), expected) {
-                (Ok(()), Some(value)) => assert_eq!(stmt.run_collect_rows().unwrap(), [[value]]),
-                (Err(error), None) => assert_eq!(sqlstate(error), SQLSTATE_FEATURE_NOT_SUPPORTED),
+            let parsed = parse_statement("SELECT $1").unwrap();
+            match (
+                bind_portal_parameters(&mut stmt, &portal, &parsed),
+                expected,
+            ) {
+                (Ok(()), Ok(value)) => assert_eq!(stmt.run_collect_rows().unwrap(), [[value]]),
+                (Err(error), Err(code)) => assert_eq!(sqlstate(error), code, "{bytes:?}"),
                 (result, expected) => panic!("{bytes:?}: {result:?}, expected {expected:?}"),
             }
         }
@@ -1793,7 +1919,7 @@ mod tests {
     #[test]
     fn untyped_parameters_are_text_input_for_time_and_json_types() {
         let conn = memory_connection();
-        conn.execute("CREATE TABLE w (j json, ts timestamp)")
+        conn.execute("CREATE TABLE w (j json, ts timestamp, b jsonb)")
             .unwrap();
         let bind = |sql: &str, text: &str| {
             let mut portal = Portal::<String>::default();
@@ -1804,7 +1930,7 @@ mod tests {
             ));
             portal.parameters = vec![Some(text.as_bytes().to_vec().into())];
             let mut stmt = conn.prepare(sql).unwrap();
-            bind_portal_parameters(&mut stmt, &portal).unwrap();
+            bind_portal_parameters(&mut stmt, &portal, &parse_statement(sql).unwrap()).unwrap();
             stmt.run_collect_rows().unwrap()
         };
         bind("INSERT INTO w (j) VALUES ($1)", "123");
@@ -1823,6 +1949,28 @@ mod tests {
                 Value::from_text("x")
             ]]
         );
+        // A cast to json or jsonb that takes the parameter gives it the type
+        // of the cast, as in PostgreSQL, so `true` is the JSON value true.
+        assert_eq!(
+            bind("SELECT $1::jsonb::boolean::text", "true"),
+            [[Value::from_text("true")]]
+        );
+        assert_eq!(
+            bind("SELECT CAST($1 AS jsonb)::text", "false"),
+            [[Value::from_text("false")]]
+        );
+        assert_eq!(
+            bind("SELECT $1::json::text", "1.50"),
+            [[Value::from_text("1.50")]]
+        );
+        bind("INSERT INTO w (b) VALUES ($1::jsonb)", "true");
+        assert_eq!(
+            bind(
+                "SELECT b::boolean::text FROM w WHERE b IS NOT NULL AND $1",
+                "true"
+            ),
+            [[Value::from_text("true")]]
+        );
     }
 
     /// Known gap: PostgreSQL stores the text 'true' of an untyped parameter in
@@ -1839,8 +1987,9 @@ mod tests {
             vec![None],
         ));
         portal.parameters = vec![Some(b"true".to_vec().into())];
-        let mut stmt = conn.prepare("INSERT INTO w VALUES ($1)").unwrap();
-        bind_portal_parameters(&mut stmt, &portal).unwrap();
+        let sql = "INSERT INTO w VALUES ($1)";
+        let mut stmt = conn.prepare(sql).unwrap();
+        bind_portal_parameters(&mut stmt, &portal, &parse_statement(sql).unwrap()).unwrap();
         stmt.run_collect_rows().unwrap();
         let mut stmt = conn.prepare("SELECT j::text FROM w").unwrap();
         let rows = stmt.run_collect_rows().unwrap();
@@ -1863,8 +2012,9 @@ mod tests {
             vec![None],
         ));
         portal.parameters = vec![Some(b"20240101".to_vec().into())];
-        let mut stmt = conn.prepare("SELECT count(*) FROM w WHERE d = $1").unwrap();
-        bind_portal_parameters(&mut stmt, &portal).unwrap();
+        let sql = "SELECT count(*) FROM w WHERE d = $1";
+        let mut stmt = conn.prepare(sql).unwrap();
+        bind_portal_parameters(&mut stmt, &portal, &parse_statement(sql).unwrap()).unwrap();
         // PostgreSQL 18 returns one row with count 1.
         let error = stmt.run_collect_rows().unwrap_err();
         assert_eq!(error.sqlstate, "22007");
@@ -2462,6 +2612,21 @@ mod tests {
         ] {
             assert!(pg_bytes_to_value(text.as_bytes(), &Type::UUID, None).is_err());
         }
+    }
+
+    #[test]
+    fn test_pg_bytes_to_value_json_and_jsonb_are_read_by_their_input() {
+        for pg_type in [Type::JSON, Type::JSONB] {
+            let text = r#"{"b": 2,  "a":1}"#;
+            let value = pg_bytes_to_value(text.as_bytes(), &pg_type, None).unwrap();
+            assert_eq!(value, Value::from_text(text.to_owned()), "{pg_type}");
+            let Err(error) = pg_bytes_to_value(b"{a:1}", &pg_type, None) else {
+                panic!("{pg_type}: no error");
+            };
+            assert_eq!(sqlstate(error), SQLSTATE_INVALID_TEXT_REPRESENTATION);
+        }
+        assert!(pg_bytes_to_value(br#""\u0000""#, &Type::JSON, None).is_ok());
+        assert!(pg_bytes_to_value(br#""\u0000""#, &Type::JSONB, None).is_err());
     }
 
     #[test]

@@ -9,14 +9,14 @@
 //! - Empty field = empty string (not NULL)
 //! - Lines starting with `\.` = end of data
 
-use crate::error::sqlstate_error;
+use crate::error::{invalid_byte_sequence, sqlstate_error};
 use crate::session::relation_lookup_namespaces;
 use crate::text::{value_text, TextType};
 use std::sync::Arc;
 use turso_core::{Connection, LimboError, Result, Row};
 use turso_pg_parser::sqlstate::{
-    SQLSTATE_BAD_COPY_FILE_FORMAT, SQLSTATE_CHARACTER_NOT_IN_REPERTOIRE, SQLSTATE_UNDEFINED_COLUMN,
-    SQLSTATE_UNDEFINED_TABLE, SQLSTATE_WRONG_OBJECT_TYPE,
+    SQLSTATE_BAD_COPY_FILE_FORMAT, SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_TABLE,
+    SQLSTATE_WRONG_OBJECT_TYPE,
 };
 use turso_pg_parser::{copy::CopyToStdout, quote_identifier};
 
@@ -252,27 +252,6 @@ fn unescape_copy_field(field: &str) -> Result<String> {
         None => Ok(String::from_utf8(result).expect("checked above")),
         Some(start) => Err(invalid_byte_sequence(&result[start..])),
     }
-}
-
-/// Builds PostgreSQL's error for a bad byte sequence. Like PostgreSQL, it names
-/// every byte of the character the lead byte starts, not only the first one.
-fn invalid_byte_sequence(bytes: &[u8]) -> LimboError {
-    let char_len = match bytes[0] {
-        0xc0..=0xdf => 2,
-        0xe0..=0xef => 3,
-        0xf0..=0xf7 => 4,
-        _ => 1,
-    };
-    let shown = bytes[..char_len.min(bytes.len())]
-        .iter()
-        .map(|b| format!("0x{b:02x}"))
-        .collect::<Vec<_>>()
-        .join(" ");
-    sqlstate_error(
-        SQLSTATE_CHARACTER_NOT_IN_REPERTOIRE,
-        format!("invalid byte sequence for encoding \"UTF8\": {shown}"),
-        None,
-    )
 }
 
 #[cfg(test)]

@@ -3,7 +3,7 @@
 
 use crate::sqlstate::SQLSTATE_SYNTAX_ERROR;
 use crate::ParseError;
-use pg_query::protobuf::{a_const, node::Node, Token, TypeName};
+use pg_query::protobuf::{node::Node, Token};
 
 /// A type name as PostgreSQL's grammar reads it. The grammar turns the SQL
 /// spellings into the name of the pg_type row: `integer` is `int4`,
@@ -72,7 +72,10 @@ pub fn parse_type_name(text: &str) -> Result<WrittenTypeName, ParseError> {
     if !is_null_constant || type_name.setof || type_name.pct_type {
         return Err(invalid());
     }
-    let mut written = written_type_name(type_name).ok_or_else(invalid)?;
+    let mut written = serde_json::to_value(type_name)
+        .ok()
+        .and_then(|type_name| written_type_name(&type_name))
+        .ok_or_else(invalid)?;
     if written.schema.as_deref() == Some("pg_catalog") && !names_pg_catalog(text) {
         written.schema = None;
     }
@@ -102,14 +105,14 @@ fn names_pg_catalog(text: &str) -> bool {
         .is_some_and(|schema| schema.eq_ignore_ascii_case("pg_catalog"))
 }
 
-fn written_type_name(type_name: &TypeName) -> Option<WrittenTypeName> {
+/// The name that `type_name`, a TypeName node in the serde form of a parse
+/// tree, writes.
+pub(crate) fn written_type_name(type_name: &serde_json::Value) -> Option<WrittenTypeName> {
     let mut names = type_name
-        .names
+        .get("names")?
+        .as_array()?
         .iter()
-        .map(|name| match name.node.as_ref() {
-            Some(Node::String(name)) => Some(name.sval.clone()),
-            _ => None,
-        })
+        .map(|name| Some(name.pointer("/node/String/sval")?.as_str()?.to_string()))
         .collect::<Option<Vec<_>>>()?;
     let name = names.pop()?;
     let schema = names.pop();
@@ -117,21 +120,16 @@ fn written_type_name(type_name: &TypeName) -> Option<WrittenTypeName> {
         return None;
     }
     let modifiers = type_name
-        .typmods
+        .get("typmods")?
+        .as_array()?
         .iter()
-        .map(|modifier| match modifier.node.as_ref() {
-            Some(Node::AConst(constant)) => match constant.val.as_ref() {
-                Some(a_const::Val::Ival(integer)) => Some(i64::from(integer.ival)),
-                _ => None,
-            },
-            _ => None,
-        })
+        .map(|modifier| modifier.pointer("/node/AConst/val/Ival/ival")?.as_i64())
         .collect::<Option<Vec<_>>>()?;
     Some(WrittenTypeName {
         schema,
         name,
         modifiers,
-        array_dimensions: u32::try_from(type_name.array_bounds.len()).ok()?,
+        array_dimensions: u32::try_from(type_name.get("array_bounds")?.as_array()?.len()).ok()?,
     })
 }
 

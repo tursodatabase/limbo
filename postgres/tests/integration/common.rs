@@ -37,6 +37,7 @@ pub struct TempDatabaseBuilder {
     opts: Option<turso_core::DatabaseOpts>,
     init_sql: Option<String>,
     enable_views: bool,
+    copy_of: Option<PathBuf>,
 }
 
 struct TestIo {
@@ -121,6 +122,7 @@ impl TempDatabaseBuilder {
             opts: None,
             init_sql: None,
             enable_views: false,
+            copy_of: None,
         }
     }
 
@@ -151,6 +153,13 @@ impl TempDatabaseBuilder {
         self
     }
 
+    /// Opens a copy of the database file `fixture` and of its MVCC log,
+    /// `<fixture>-log`, such as a file that an older version wrote.
+    pub fn with_copy_of(mut self, fixture: impl Into<PathBuf>) -> Self {
+        self.copy_of = Some(fixture.into());
+        self
+    }
+
     pub fn build(self) -> TempDatabase {
         let mut opts = self
             .opts
@@ -167,6 +176,16 @@ impl TempDatabaseBuilder {
         let temp_dir = TempDir::new().unwrap();
         let db_path = temp_dir.path().join(db_name);
         delete_at_process_exit(temp_dir);
+
+        if let Some(fixture) = &self.copy_of {
+            let log_of = |path: &PathBuf| {
+                let mut log = path.clone().into_os_string();
+                log.push("-log");
+                log
+            };
+            std::fs::copy(fixture, &db_path).unwrap();
+            std::fs::copy(log_of(fixture), log_of(&db_path)).unwrap();
+        }
 
         if let Some(init_sql) = &self.init_sql {
             let connection = rusqlite::Connection::open(&db_path).unwrap();

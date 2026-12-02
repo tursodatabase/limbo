@@ -225,13 +225,13 @@ impl Type for Jsonb {
 
 /// The JSON text of `value`, as the SQL function `json()` gives it.
 #[cfg(feature = "json")]
-fn json_text(value: &Value, _params: &[Value]) -> Result<Value> {
+pub fn json_text(value: &Value, _params: &[Value]) -> Result<Value> {
     crate::json::get_json(value, None)
 }
 
 /// The binary JSON of `value`, as the SQL function `jsonb()` gives it.
 #[cfg(feature = "json")]
-fn jsonb_encode(value: &Value, _params: &[Value]) -> Result<Value> {
+pub fn jsonb_encode(value: &Value, _params: &[Value]) -> Result<Value> {
     crate::json::jsonb(value, &crate::json::JsonCacheCell::new())
 }
 
