@@ -7733,9 +7733,11 @@ pub fn create_table(
                     defer_clause,
                 } = &c.constraint
                 {
+                    // As in SQLite, the names keep the spelling of the FOREIGN
+                    // KEY clause, which the stored SQL and errors show.
                     let child_columns: Box<[String]> = columns
                         .iter()
-                        .map(|ic| normalize_ident(ic.col_name.as_str()))
+                        .map(|ic| ic.col_name.as_str().to_owned())
                         .try_collect()?;
                     // derive parent columns: explicit or default to parent PK
                     let mangled_parent_table = normalize_ident(clause.tbl_name.as_str());
@@ -8270,7 +8272,9 @@ pub fn _build_pseudo_table(columns: &[ResultColumn]) -> PseudoCursorType {
 #[derive(Debug, Clone)]
 pub struct ForeignKey {
     pub constraint_name: Option<String>,
-    /// Columns in this table (child side). Never empty (validated at parse time).
+    /// Columns in this table (child side), spelled as the `FOREIGN KEY (...)`
+    /// clause or the column definition wrote them. Compare them without case.
+    /// Never empty (validated at parse time).
     pub child_columns: Box<[String]>,
     /// The referenced (parent) table, as the REFERENCES clause wrote its
     /// name.
