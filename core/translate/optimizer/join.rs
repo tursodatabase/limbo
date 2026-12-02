@@ -746,6 +746,15 @@ fn join_lhs_and_rhs(
             if build_table_idx != last_lhs_table_idx {
                 continue;
             }
+            // A hash join needs an equality term of the build table and the
+            // probe table, and such a term reads both tables. Without a term
+            // that reads both, try_hash_join_access_method finds no join keys,
+            // and the checks below only give values to the debug log.
+            if !log_hash_join_checks
+                && !where_terms.table_connections[build_table_idx].get(rhs_table_idx)
+            {
+                break;
+            }
             let build_table = &joined_tables[build_table_idx];
             let build_has_rowid = build_table.btree().is_some_and(|btree| btree.has_rowid);
             let build_access_method = lhs
