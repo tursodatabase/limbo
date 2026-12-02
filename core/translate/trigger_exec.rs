@@ -1,7 +1,7 @@
 use crate::alloc::StatementAllocationSite;
 use crate::ast::{self, Expr, TriggerEvent, TriggerTime};
 use crate::namespace::{NamespaceId, NamespaceRef};
-use crate::schema::{BTreeTable, Column, Schema, Trigger};
+use crate::schema::{BTreeTable, Column, Trigger};
 use crate::sync::Arc;
 use crate::translate::collate::column_collation;
 use crate::translate::emitter::RegisterColumn;
@@ -704,7 +704,16 @@ pub fn get_triggers_including_temp(
                 updated_column_names,
                 table,
             )
-            .filter(|trigger| temp_trigger_targets_database(s, trigger, database_id))
+            .filter(|trigger| match trigger.target_database_id {
+                // Explicit qualifier: include if it matches this database.
+                Some(target_db) => target_db == database_id,
+                // Unqualified: the trigger targets the temp schema's table if one
+                // exists, otherwise it targets main/attached. Include it only when
+                // no temp table with that name shadows it.
+                None => s
+                    .get_table(NamespaceId::ROOT, &trigger.table_name)
+                    .is_none(),
+            })
             .collect()
         });
         // TEMP triggers fire before the table's own triggers, and among
@@ -758,28 +767,18 @@ pub fn has_triggers_including_temp(
         let has_temp = resolver.with_schema(crate::TEMP_DB_ID, |s| {
             s.get_triggers_for_table(NamespaceId::ROOT, table.name.as_str())
                 .filter(|trigger| trigger_fires_on_event(trigger, &event, updated_column_names))
-                .any(|trigger| temp_trigger_targets_database(s, trigger, database_id))
+                .any(|trigger| match trigger.target_database_id {
+                    Some(target_db) => target_db == database_id,
+                    None => s
+                        .get_table(NamespaceId::ROOT, &trigger.table_name)
+                        .is_none(),
+                })
         });
         if has_temp {
             return true;
         }
     }
     false
-}
-
-/// Returns true when `trigger`, which the temp schema `temp` stores, is on a
-/// table of the database `database_id`.
-fn temp_trigger_targets_database(temp: &Schema, trigger: &Trigger, database_id: usize) -> bool {
-    match trigger.target_database_id {
-        // Explicit qualifier: include if it matches this database.
-        Some(target_db) => target_db == database_id,
-        // Unqualified: the trigger targets the temp schema's table if one
-        // exists, otherwise it targets main/attached. Include it only when
-        // no temp table with that name shadows it.
-        None => temp
-            .get_table(NamespaceId::ROOT, &trigger.table_name)
-            .is_none(),
-    }
 }
 
 /// Returns true when `trigger` fires for a statement of kind `event` that
