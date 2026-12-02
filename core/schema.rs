@@ -4431,14 +4431,27 @@ impl Schema {
                 crate::security::roles::RoleId::SUPERUSER,
                 crate::statement::StatementOrigin::InternalHelper,
             );
-            let bind = |expr: &Expr, table: &Table, id: NamespaceId, kind: SelfReference| {
+            // `name` is the name of the schema row that holds the expression.
+            // A Corrupt error means that SQLite does not load the schema, and
+            // then this pass fails. Another error is kept with the expression.
+            let bind = |expr: &Expr,
+                        table: &Table,
+                        id: NamespaceId,
+                        kind: SelfReference,
+                        name: &str|
+             -> Result<Result<Expr>> {
                 let mut expr = expr.clone();
                 let namespace = crate::namespace::NamespaceRef {
                     database_id: crate::MAIN_DB_ID,
                     id,
                 };
-                bind_stored_self_reference(&mut expr, table, namespace, kind, &resolver)
-                    .map(|()| expr)
+                match bind_stored_self_reference(&mut expr, table, namespace, kind, &resolver) {
+                    Ok(()) => Ok(Ok(expr)),
+                    Err(LimboError::Corrupt(err)) => Err(LimboError::Corrupt(format!(
+                        "malformed database schema ({name}) - {err}"
+                    ))),
+                    Err(err) => Ok(Err(err)),
+                }
             };
             let skip = |id: NamespaceId, name: &str| only.is_some_and(|o| o != (id, name));
             for (&id, namespace) in &self.namespaces {
@@ -4456,10 +4469,17 @@ impl Schema {
                         .check_constraints
                         .iter()
                         .map(|c| match c.bound {
-                            Some(_) => None,
-                            None => Some(bind(&c.expr, table, id, SelfReference::Check)),
+                            Some(_) => Ok(None),
+                            None => bind(
+                                &c.expr,
+                                table,
+                                id,
+                                SelfReference::Check,
+                                btree.name.as_str(),
+                            )
+                            .map(Some),
                         })
-                        .collect();
+                        .try_collect::<Result<_>>()??;
                     bound_checks.push((id, name.clone(), checks));
                 }
                 for (table_name, indexes) in &namespace.indexes {
@@ -4473,18 +4493,25 @@ impl Schema {
                         let Some(table) = namespace.tables.get(table_name) else {
                             continue;
                         };
+                        let name = index.name.as_str();
                         let keys = index
                             .columns
                             .iter()
                             .map(|c| {
-                                let expr = c.expression()?;
-                                Some(bind(expr, table, id, SelfReference::IndexExpression))
+                                c.expression()
+                                    .map(|expr| {
+                                        bind(expr, table, id, SelfReference::IndexExpression, name)
+                                    })
+                                    .transpose()
                             })
-                            .collect();
+                            .collect::<Result<_>>()?;
                         let where_clause = index
                             .where_clause
                             .as_deref()
-                            .map(|expr| bind(expr, table, id, SelfReference::PartialIndexWhere));
+                            .map(|expr| {
+                                bind(expr, table, id, SelfReference::PartialIndexWhere, name)
+                            })
+                            .transpose()?;
                         let bound = BoundIndexExpressions { keys, where_clause };
                         bound_indexes.push((id, table_name.clone(), pos, bound));
                     }
