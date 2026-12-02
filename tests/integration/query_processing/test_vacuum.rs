@@ -7586,6 +7586,158 @@ fn test_vacuum_into_encryption_checks_opt_in_before_key() -> anyhow::Result<()> 
     Ok(())
 }
 
+/// An attached database uses the encryption opt-in of the main database, so VACUUM INTO can
+/// write an encrypted copy of a plaintext attachment.
+#[turso_macros::test]
+fn test_vacuum_into_encrypts_plaintext_attached_source(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    let dir = TempDir::new()?;
+    let aux_path = dir.path().join("aux.db");
+    conn.execute(format!(
+        "ATTACH '{}' AS aux",
+        escape_sqlite_string_literal(aux_path.to_str().unwrap())
+    ))?;
+    let sentinel = "ATTACHED_PLAINTEXT_SENTINEL";
+    conn.execute("CREATE TABLE aux.t(id INTEGER PRIMARY KEY, value TEXT)")?;
+    conn.execute(format!("INSERT INTO aux.t VALUES (1, '{sentinel}')"))?;
+
+    let dest_path = dir.path().join("encrypted.db");
+    let uri = format!(
+        "file:{}?cipher={VACUUM_ENC_CIPHER}&hexkey={VACUUM_ENC_HEXKEY}",
+        dest_path.display()
+    );
+    conn.execute(format!("VACUUM aux INTO '{uri}'"))?;
+
+    assert!(!file_contains(&dest_path, sentinel));
+    let (_io, dest_conn) = Connection::from_uri(
+        &uri,
+        DatabaseOpts::new().with_encryption(true),
+        Arc::new(SqliteDialect),
+    )?;
+    let rows: Vec<(i64, String)> = dest_conn.exec_rows("SELECT id, value FROM t");
+    assert_eq!(rows, vec![(1, sentinel.to_string())]);
+    assert_eq!(run_integrity_check(&dest_conn), "ok");
+    Ok(())
+}
+
+/// Without the encryption opt-in, VACUUM INTO refuses an encrypted copy of a plaintext
+/// attachment before it creates a file. An attachment opened with its own cipher and key can
+/// still be copied with encryption, because ATTACH accepts URI credentials without the opt-in.
+#[test]
+fn test_vacuum_into_attached_source_without_opt_in() -> anyhow::Result<()> {
+    let tmp_db = TempDatabase::builder()
+        .with_opts(DatabaseOpts::new().with_attach(true))
+        .build();
+    let conn = tmp_db.connect_limbo();
+    let dir = TempDir::new()?;
+    let plain_path = dir.path().join("plain.db");
+    conn.execute(format!(
+        "ATTACH '{}' AS plain",
+        escape_sqlite_string_literal(plain_path.to_str().unwrap())
+    ))?;
+    conn.execute("CREATE TABLE plain.t(x)")?;
+    conn.execute("INSERT INTO plain.t VALUES ('plain row')")?;
+    let enc_uri = format!(
+        "file:{}?cipher={VACUUM_ENC_CIPHER}&hexkey={VACUUM_ENC_HEXKEY}",
+        dir.path().join("enc.db").display()
+    );
+    conn.execute(format!("ATTACH '{enc_uri}' AS enc"))?;
+    conn.execute("CREATE TABLE enc.t(x)")?;
+    conn.execute("INSERT INTO enc.t VALUES ('encrypted row')")?;
+
+    let plain_copy = dir.path().join("plain-copy.db");
+    let err = conn
+        .execute(format!(
+            "VACUUM plain INTO 'file:{}?cipher={VACUUM_ENC_CIPHER}&hexkey={VACUUM_ENC_HEXKEY}'",
+            plain_copy.display()
+        ))
+        .expect_err("a plaintext attachment needs the opt-in for an encrypted copy");
+    assert!(matches!(
+        err,
+        LimboError::InvalidArgument(ref message) if message == "encryption is an opt in feature"
+    ));
+    assert!(!plain_copy.exists());
+
+    let enc_copy = dir.path().join("enc-copy.db");
+    let enc_copy_uri = format!(
+        "file:{}?cipher={VACUUM_ENC_CIPHER}&hexkey={VACUUM_ENC_HEXKEY}",
+        enc_copy.display()
+    );
+    conn.execute(format!("VACUUM enc INTO '{enc_copy_uri}'"))?;
+    conn.execute(format!("ATTACH '{enc_copy_uri}' AS enc_copy"))?;
+    let rows: Vec<(String,)> = conn.exec_rows("SELECT x FROM enc_copy.t");
+    assert_eq!(rows, vec![("encrypted row".to_string(),)]);
+    assert!(!file_contains(&enc_copy, "encrypted row"));
+    Ok(())
+}
+
+/// The encryption opt-in for the copy of an attachment comes from the main database of the
+/// connection that runs VACUUM INTO, also when another connection in this process opened the
+/// attached file first.
+#[test]
+fn test_vacuum_into_attached_source_uses_opt_in_of_running_connection() -> anyhow::Result<()> {
+    let with_opt_in = TempDatabase::builder()
+        .with_opts(DatabaseOpts::new().with_attach(true).with_encryption(true))
+        .build();
+    let without_opt_in = TempDatabase::builder()
+        .with_opts(DatabaseOpts::new().with_attach(true))
+        .build();
+    let dir = TempDir::new()?;
+    let encrypted_uri = |path: &Path| {
+        format!(
+            "file:{}?cipher={VACUUM_ENC_CIPHER}&hexkey={VACUUM_ENC_HEXKEY}",
+            path.display()
+        )
+    };
+
+    let first_path = dir.path().join("first-opened-with-opt-in.db");
+    let first_path_sql = escape_sqlite_string_literal(first_path.to_str().unwrap());
+    let opted_in_opener = with_opt_in.connect_limbo();
+    opted_in_opener.execute(format!("ATTACH '{first_path_sql}' AS aux"))?;
+    opted_in_opener.execute("CREATE TABLE aux.t(x)")?;
+    opted_in_opener.execute("INSERT INTO aux.t VALUES ('first row')")?;
+    let plain_runner = without_opt_in.connect_limbo();
+    plain_runner.execute(format!("ATTACH '{first_path_sql}' AS aux"))?;
+    let refused_copy = dir.path().join("refused.db");
+    let err = plain_runner
+        .execute(format!(
+            "VACUUM aux INTO '{}'",
+            encrypted_uri(&refused_copy)
+        ))
+        .expect_err("the connection that runs VACUUM INTO did not opt in to encryption");
+    assert!(
+        matches!(
+            err,
+            LimboError::InvalidArgument(ref message) if message == "encryption is an opt in feature"
+        ),
+        "{err}"
+    );
+    assert!(!refused_copy.exists());
+
+    let second_path = dir.path().join("first-opened-without-opt-in.db");
+    let second_path_sql = escape_sqlite_string_literal(second_path.to_str().unwrap());
+    let plain_opener = without_opt_in.connect_limbo();
+    plain_opener.execute(format!("ATTACH '{second_path_sql}' AS aux"))?;
+    plain_opener.execute("CREATE TABLE aux.t(x)")?;
+    plain_opener.execute("INSERT INTO aux.t VALUES ('second row')")?;
+    let opted_in_runner = with_opt_in.connect_limbo();
+    opted_in_runner.execute(format!("ATTACH '{second_path_sql}' AS aux"))?;
+    let encrypted_copy = dir.path().join("encrypted.db");
+    opted_in_runner.execute(format!(
+        "VACUUM aux INTO '{}'",
+        encrypted_uri(&encrypted_copy)
+    ))?;
+    assert!(!file_contains(&encrypted_copy, "second row"));
+    let (_io, copy_conn) = Connection::from_uri(
+        &encrypted_uri(&encrypted_copy),
+        DatabaseOpts::new().with_encryption(true),
+        Arc::new(SqliteDialect),
+    )?;
+    let rows: Vec<(String,)> = copy_conn.exec_rows("SELECT x FROM t");
+    assert_eq!(rows, vec![("second row".to_string(),)]);
+    Ok(())
+}
+
 /// An empty destination that another connection in this process has open as plaintext cannot
 /// become encrypted. The error names that cause, also when that connection did not opt in to
 /// encryption.
@@ -7917,4 +8069,11 @@ fn test_vacuum_into_encryption_page_layout_per_cipher(tmp_db: TempDatabase) -> a
         assert_eq!(run_integrity_check(&dest_conn), "ok", "{cipher}");
     }
     Ok(())
+}
+
+fn file_contains(path: &Path, needle: &str) -> bool {
+    let bytes = std::fs::read(path).unwrap_or_default();
+    bytes
+        .windows(needle.len())
+        .any(|window| window == needle.as_bytes())
 }

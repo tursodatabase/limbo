@@ -20190,7 +20190,12 @@ fn op_vacuum_into_inner(
                 let source_db = connection.get_source_database(source_db_id);
                 // Mirror source feature flags to the output so schema replay
                 // can resolve custom types, generated columns, vtab modules, etc.
-                let output_opts = vacuum_target_opts_from_source(&source_db);
+                // A connection opens an encrypted database only with its cipher and key, so the
+                // copy of an encrypted source does not need the encryption opt-in.
+                let output_opts = vacuum_target_opts_from_source(&source_db).with_encryption(
+                    connection.db.experimental_encryption_enabled()
+                        || source_db.encryption_cipher() != CipherMode::None,
+                );
                 // Check the options as the open of the destination does, before the source
                 // transaction starts. Keep the cipher and the key that the check parsed.
                 let encryption = encryption_opts
