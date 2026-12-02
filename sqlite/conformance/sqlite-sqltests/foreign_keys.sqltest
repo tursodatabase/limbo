@@ -4361,6 +4361,52 @@ test fk-drop-parent-mixed-with-restrict {
 expect error {
 }
 
+# DROP TABLE checks ON DELETE RESTRICT before an ON DELETE CASCADE of another
+# foreign key deletes the referencing row.
+@cross-check-integrity
+test fk-drop-parent-restrict-child-row-also-deleted-by-cascade {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY, u INT UNIQUE);
+    CREATE TABLE c(a INT REFERENCES p(id) ON DELETE CASCADE, b INT REFERENCES p(u) ON DELETE RESTRICT);
+    INSERT INTO p VALUES (2, 1);
+    INSERT INTO c VALUES (2, 1);
+    DROP TABLE p;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+# The CASCADE that deletes the referencing row starts in another child table.
+@cross-check-integrity
+test fk-drop-parent-restrict-child-row-deleted-by-cascade-of-another-table {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c1(id INTEGER PRIMARY KEY REFERENCES p(id) ON DELETE CASCADE);
+    CREATE TABLE c2(x INT REFERENCES p(id) ON DELETE RESTRICT, y INT REFERENCES c1(id) ON DELETE CASCADE);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c1 VALUES (1);
+    INSERT INTO c2 VALUES (1, 1);
+    DROP TABLE p;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+# NO ACTION is checked after the CASCADE has deleted the referencing row.
+@cross-check-integrity
+test fk-drop-parent-no-action-child-row-deleted-by-cascade {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY, u INT UNIQUE);
+    CREATE TABLE c(a INT REFERENCES p(id) ON DELETE CASCADE, b INT REFERENCES p(u));
+    INSERT INTO p VALUES (2, 1);
+    INSERT INTO c VALUES (2, 1);
+    DROP TABLE p;
+    SELECT name FROM sqlite_schema;
+}
+expect {
+    c
+}
+
 # DROP parent with recursive CASCADE (A->B->C)
 @cross-check-integrity
 test fk-drop-parent-cascade-recursive {
