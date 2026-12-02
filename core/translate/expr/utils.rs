@@ -69,6 +69,15 @@ pub fn unwrap_parens(expr: &ast::Expr) -> Result<&ast::Expr> {
     }
 }
 
+/// `expr` without the parentheses and the unary plus around it, which give
+/// their operand unchanged.
+pub fn unwrap_parens_and_plus(expr: &ast::Expr) -> Result<&ast::Expr> {
+    match unwrap_parens(expr)? {
+        ast::Expr::Unary(ast::UnaryOperator::Positive, inner) => unwrap_parens_and_plus(inner),
+        other => Ok(other),
+    }
+}
+
 /// If the right-hand side of `IS` / `IS NOT` is the TRUE or FALSE keyword —
 /// possibly inside parentheses or under COLLATE — return its boolean value.
 /// `x IS TRUE` and friends then test the truth of x instead of comparing

@@ -18,8 +18,8 @@ use crate::translate::{
     expr::expr_type::{column_type, type_of, type_ordering, ExprType, TypeEnv},
     expr::{
         bind_and_rewrite_expr, emit_stored_column, emit_table_column, translate_condition_expr,
-        translate_expr, unwrap_parens, walk_expr, walk_expr_mut, BindingBehavior,
-        ConditionMetadata, WalkControl,
+        translate_expr, unwrap_parens, unwrap_parens_and_plus, walk_expr, walk_expr_mut,
+        BindingBehavior, ConditionMetadata, WalkControl,
     },
     insert::format_unique_violation_desc,
     plan::{ColumnUsedMask, IterationDirection, JoinedTable, Operation, Scan, TableReferences},
@@ -246,6 +246,18 @@ pub fn translate_create_index(
     // Block CREATE INDEX on STRUCT/UNION columns, on types that can't be sorted
     // and on lossy types
     for col in &columns {
+        // An expression that is a column with parentheses or a unary plus around
+        // it compares as the column does, so it is a key on the column.
+        if let Some(expr) = col.expression() {
+            if let Some((_, _, column)) = unwrap_parens_and_plus(expr)
+                .ok()
+                .and_then(|expr| resolve_index_column(expr, &tbl))
+            {
+                resolver
+                    .schema()
+                    .check_column_can_be_key(column, tbl.is_strict)?;
+            }
+        }
         // A table column, including a virtual generated column. `col.expr` also
         // holds a virtual generated column's expression, so it cannot tell.
         if col.expression().is_none() {

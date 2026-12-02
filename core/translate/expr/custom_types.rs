@@ -190,8 +190,10 @@ pub(crate) fn resolve_compared_value(
 }
 
 /// The type whose stored values `operand` and `other` are compared as, if
-/// they are: both are values of one custom type with a DECODE, or one is and
-/// the other is a string literal or parameter.
+/// they are: both are columns of one custom type with a DECODE, or one is and
+/// the other is a string literal or parameter. Any other value of the type
+/// is the value DECODE returned, which ENCODE does not always turn back into
+/// the stored value, so it is compared as DECODE returns it.
 fn stored_comparison_type(
     operand: &ast::Expr,
     other: &ast::Expr,
@@ -204,14 +206,23 @@ fn stored_comparison_type(
     let env = TypeEnv::new(referenced_tables, resolver);
     let operand_type = type_of(operand, &env);
     let other_type = type_of(other, &env);
+    let is_stored = |expr: &ast::Expr| is_stored_table_column(expr, referenced_tables, resolver);
     let type_def = match (&operand_type, &other_type) {
         (ExprType::Custom { type_def: a, .. }, ExprType::Custom { type_def: b, .. })
-            if same_type_def(a, b) =>
+            if same_type_def(a, b) && is_stored(operand) && is_stored(other) =>
         {
             a
         }
-        (ExprType::Custom { type_def, .. }, _) if is_untyped_operand(other)? => type_def,
-        (_, ExprType::Custom { type_def, .. }) if is_untyped_operand(operand)? => type_def,
+        (ExprType::Custom { type_def, .. }, _)
+            if is_untyped_operand(other)? && is_stored(operand) =>
+        {
+            type_def
+        }
+        (_, ExprType::Custom { type_def, .. })
+            if is_untyped_operand(operand)? && is_stored(other) =>
+        {
+            type_def
+        }
         _ => return Ok(None),
     };
     let resolved = resolver
@@ -250,37 +261,53 @@ pub(crate) fn translate_compared_stored(
         }
         return Ok(());
     }
-    if is_stored_table_column(operand, referenced_tables, resolver) {
-        return translate_stored_column(program, referenced_tables, operand, reg, resolver);
-    }
-    translate_expr(program, referenced_tables, operand, reg, resolver)?;
-    emit_encode_for_comparison(
-        program,
-        &resolved.chain,
-        resolved.storage_class()?,
-        reg,
-        resolver,
-    )
+    turso_assert!(
+        is_stored_table_column(operand, referenced_tables, resolver),
+        "stored_comparison_type accepts only columns and string literals"
+    );
+    translate_stored_column(program, referenced_tables, operand, reg, resolver)
 }
 
 /// Whether `expr` is a column of a table that holds the values as stored, so
 /// reading it without its DECODE gives the stored value. A column whose value
 /// is cached in a register as the user sees it is not.
-fn is_stored_table_column(
+pub(crate) fn is_stored_table_column(
     expr: &ast::Expr,
     referenced_tables: Option<&TableReferences>,
     resolver: &Resolver,
 ) -> bool {
+    let holds_user_value = |expr: &ast::Expr| {
+        resolver
+            .resolve_cached_expr_reg(expr)
+            .is_some_and(|(_, holds_stored_value)| !holds_stored_value)
+    };
+    if holds_user_value(expr) {
+        return false;
+    }
+    let Ok(peeled) = unwrap_parens_and_plus(expr) else {
+        return false;
+    };
+    // An expression index supplies the value of the whole expression, such as
+    // `+c`, as the user sees it.
+    let wrapped = !std::ptr::eq(peeled, expr);
+    if wrapped
+        && referenced_tables.is_some_and(|tables| {
+            tables
+                .joined_tables()
+                .iter()
+                .any(|t| !t.expression_index_usages.is_empty())
+        })
+    {
+        return false;
+    }
+    let expr = peeled;
     let ast::Expr::Column { table, column, .. } = expr else {
         return false;
     };
     if table.is_self_table() {
         return false;
     }
-    if resolver
-        .resolve_cached_expr_reg(expr)
-        .is_some_and(|(_, holds_stored_value)| !holds_stored_value)
-    {
+    if holds_user_value(expr) {
         return false;
     }
     let Some((_, Table::BTree(btree))) =

@@ -835,6 +835,8 @@ fn expectation(form: Form, ty: &TypeSpec, generated: Generated) -> Expect {
         {
             Expect::RefuseExisting("generated column \"c\" cannot be part of the PRIMARY KEY".into())
         }
+        // `+c` compares as `c` does, so a key on it is a key on `c`.
+        Form::IndexExprPlus if lossy => Expect::RefuseLossyKey,
         // No key on `c`, or a key on an expression whose value is what the
         // query sees (explicit conversions stay allowed on every type). A
         // partial index keys on `k`; `c` only appears in its WHERE.

@@ -1,7 +1,8 @@
 use super::*;
 use crate::ast::{self, NullsOrder};
 use crate::schema::Column;
-use crate::translate::expr::expr_type::{column_type, ExprType, TypeEnv};
+use crate::translate::expr::expr_type::{column_type, same_type_def, type_of, ExprType, TypeEnv};
+use crate::translate::expr::translate_stored_column;
 use crate::translate::expr_context::TableMetadata;
 use crate::translate::plan::BitSet;
 use crate::vdbe::insn::NullMatchingMask;
@@ -34,6 +35,7 @@ pub(super) fn encode_seek_keys_for_custom_types<'e>(
     keys: impl IntoIterator<Item = Option<&'e ast::Expr>>,
     idx_col_offset: usize,
     in_list_affinity: Option<&str>,
+    already_stored: &[bool],
     resolver: &Resolver<'_>,
 ) -> crate::Result<()> {
     let table = tables
@@ -53,6 +55,9 @@ pub(super) fn encode_seek_keys_for_custom_types<'e>(
         }
         let idx_col = &seek_index.columns[idx_col_pos];
         let reg = start_reg + i;
+        if already_stored.get(i).copied().unwrap_or(false) {
+            continue;
+        }
         // A scan reads a string literal or parameter compared with a value of
         // a custom type as a value of the type, so the key is converted as the
         // scan converts it. A column holds the stored value; an expression
@@ -119,6 +124,44 @@ pub(super) fn encode_seek_keys_for_custom_types<'e>(
         }
     }
     Ok(())
+}
+
+/// For each key, whether it is a column of the same custom type as the index
+/// column, which a scan compares as stored. Such a key is translated as
+/// stored, and not encoded.
+fn keys_that_are_stored_columns<'e>(
+    tables: &TableReferences,
+    seek_index: &Arc<Index>,
+    keys: impl IntoIterator<Item = Option<&'e ast::Expr>>,
+    idx_col_offset: usize,
+    resolver: &Resolver<'_>,
+) -> crate::Result<Vec<bool>> {
+    let table = tables
+        .find_table_by_identifier(&seek_index.table_name)
+        .or_else(|| tables.find_table_by_table_name(&seek_index.table_name));
+    let env = TypeEnv::new(Some(tables), resolver);
+    keys.into_iter()
+        .enumerate()
+        .map(|(i, key)| {
+            let (Some(table), Some(key), Some(idx_col)) =
+                (table, key, seek_index.columns.get(idx_col_offset + i))
+            else {
+                return Ok(false);
+            };
+            if idx_col.expression().is_some()
+                || !crate::translate::expr::is_stored_table_column(key, Some(tables), resolver)
+            {
+                return Ok(false);
+            }
+            let column_type = index_column_value_type(table, idx_col, resolver)?;
+            Ok(match (type_of(key, &env), column_type) {
+                (ExprType::Custom { type_def: a, .. }, ExprType::Custom { type_def: b, .. }) => {
+                    same_type_def(&a, &b) && a.decode().is_some()
+                }
+                _ => false,
+            })
+        })
+        .collect()
 }
 
 /// The type of the values the index column holds, as a scan reads them.
@@ -274,18 +317,43 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
             return Ok(());
         }
 
+        let stored_keys = match self.seek_index {
+            Some(idx) => keys_that_are_stored_columns(
+                self.tables,
+                idx,
+                self.seek_def
+                    .iter(&self.seek_def.start)
+                    .map(|key| match key {
+                        SeekKeyComponent::Expr(expr) => Some(expr),
+                        _ => None,
+                    }),
+                0,
+                &self.t_ctx.resolver,
+            )?,
+            None => Vec::new(),
+        };
         for (i, key) in self.seek_def.iter(&self.seek_def.start).enumerate() {
             let reg = self.start_reg + i;
             match key {
                 SeekKeyComponent::Expr(expr) => {
-                    translate_expr_no_constant_opt(
-                        self.program,
-                        Some(self.tables),
-                        expr,
-                        reg,
-                        &self.t_ctx.resolver,
-                        NoConstantOptReason::RegisterReuse,
-                    )?;
+                    if stored_keys.get(i).copied().unwrap_or(false) {
+                        translate_stored_column(
+                            self.program,
+                            Some(self.tables),
+                            expr,
+                            reg,
+                            &self.t_ctx.resolver,
+                        )?;
+                    } else {
+                        translate_expr_no_constant_opt(
+                            self.program,
+                            Some(self.tables),
+                            expr,
+                            reg,
+                            &self.t_ctx.resolver,
+                            NoConstantOptReason::RegisterReuse,
+                        )?;
+                    }
                     // A NULL key can never satisfy `=`, so the loop is done as
                     // soon as one shows up. `IS` matches NULL instead: keep the
                     // NULL in the seek register and let the index comparison
@@ -338,6 +406,7 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
                 keys,
                 0,
                 None,
+                &stored_keys,
                 &self.t_ctx.resolver,
             )?;
             let affinities = index_seek_affinities(self.seek_def, &self.seek_def.start);
@@ -449,14 +518,34 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
         let last_reg = self.start_reg + self.seek_def.prefix.len();
         match &self.seek_def.end.last_component {
             SeekKeyComponent::Expr(expr) => {
-                translate_expr_no_constant_opt(
-                    self.program,
-                    Some(self.tables),
-                    expr,
-                    last_reg,
-                    &self.t_ctx.resolver,
-                    NoConstantOptReason::RegisterReuse,
-                )?;
+                let stored_keys = match self.seek_index {
+                    Some(idx) => keys_that_are_stored_columns(
+                        self.tables,
+                        idx,
+                        [Some(expr)],
+                        self.seek_def.prefix.len(),
+                        &self.t_ctx.resolver,
+                    )?,
+                    None => Vec::new(),
+                };
+                if stored_keys.first().copied().unwrap_or(false) {
+                    translate_stored_column(
+                        self.program,
+                        Some(self.tables),
+                        expr,
+                        last_reg,
+                        &self.t_ctx.resolver,
+                    )?;
+                } else {
+                    translate_expr_no_constant_opt(
+                        self.program,
+                        Some(self.tables),
+                        expr,
+                        last_reg,
+                        &self.t_ctx.resolver,
+                        NoConstantOptReason::RegisterReuse,
+                    )?;
+                }
                 if let Some(idx) = self.seek_index {
                     encode_seek_keys_for_custom_types(
                         self.program,
@@ -466,6 +555,7 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
                         [Some(expr)],
                         self.seek_def.prefix.len(),
                         None,
+                        &stored_keys,
                         &self.t_ctx.resolver,
                     )?;
                     let affinities = index_seek_affinities(self.seek_def, &self.seek_def.end);

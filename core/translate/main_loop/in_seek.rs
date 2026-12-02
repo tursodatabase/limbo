@@ -111,6 +111,7 @@ pub(super) fn emit_in_seek_key(
             [None],
             0,
             None,
+            &[],
             resolver,
         )?;
     }
@@ -200,6 +201,7 @@ pub(super) fn open_in_seek_source_cursor(
                         [Some(value)],
                         0,
                         Some(&affinity_str),
+                        &[],
                         resolver,
                     )?;
                 }

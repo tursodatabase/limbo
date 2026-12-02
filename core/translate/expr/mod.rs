@@ -115,8 +115,8 @@ pub(crate) use custom_types::{
     translate_stored_column,
 };
 pub(crate) use custom_types::{
-    in_list_form, runs_custom_type_function, stored_common_type, takes_input_of_type,
-    translate_compared_stored, ComparedForm,
+    in_list_form, is_stored_table_column, runs_custom_type_function, stored_common_type,
+    takes_input_of_type, translate_compared_stored, ComparedForm,
 };
 pub use emission::{
     emit_function_call, emit_literal, process_returning_clause, ReturningBufferCtx,
@@ -132,7 +132,7 @@ pub use translator::{
 };
 pub use utils::{
     as_binary_components, maybe_apply_affinity, sanitize_string, truth_test_rhs, unwrap_parens,
-    unwrap_parens_owned,
+    unwrap_parens_and_plus, unwrap_parens_owned,
 };
 pub use vectors::expr_vector_size;
 pub(crate) use walk::expression_can_fail_on_input;

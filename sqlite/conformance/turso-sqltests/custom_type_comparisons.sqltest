@@ -2189,13 +2189,15 @@ test cmp-compares-stored-values-not-decoded-values {
     CREATE TABLE t(id INTEGER PRIMARY KEY, c lossy_ci) STRICT;
     INSERT INTO t VALUES (1, 'A'), (2, 'a');
     SELECT id FROM t WHERE c = 'a';
-    SELECT id FROM t WHERE c = CAST('a' AS lossy_ci);
     SELECT id FROM t WHERE c <> 'a';
+    SELECT id FROM t WHERE (c) = 'a';
+    SELECT id FROM t WHERE +c = 'a';
 }
 expect {
     2
-    2
     1
+    2
+    2
 }
 
 @requires strict "uses STRICT tables"
@@ -2222,7 +2224,6 @@ test cmp-in-list-compares-stored-values {
     SELECT id FROM t WHERE c IN ('a', 'b') ORDER BY id;
     SELECT id FROM t WHERE c NOT IN ('a') ORDER BY id;
     SELECT id FROM t WHERE c IN (d);
-    SELECT id FROM t WHERE c IN (CAST('a' AS lossy_ci));
     SELECT id FROM t WHERE 'a' IN (c, 'z');
 }
 expect {
@@ -2231,7 +2232,6 @@ expect {
     3
     1
     3
-    2
     2
     2
 }
@@ -2251,4 +2251,27 @@ expect {
     1|other
     2|same
     3|other
+}
+
+@requires strict "uses STRICT tables"
+test cmp-join-on-indexed-column-of-same-type {
+    -- The seek key is a column of the same type as the indexed column. The
+    -- join finds the same rows as a join of the columns without an index.
+    CREATE TABLE a(id INTEGER PRIMARY KEY, n numeric(10,2)) STRICT;
+    CREATE TABLE b(id INTEGER PRIMARY KEY, n numeric(10,2)) STRICT;
+    INSERT INTO a VALUES (1, 1.5), (2, 2.50), (3, 9), (4, NULL);
+    INSERT INTO b VALUES (10, 1.50), (20, 2.5), (30, 3), (40, NULL);
+    SELECT a.id, b.id FROM a JOIN b ON a.n = b.n ORDER BY 1, 2;
+    CREATE INDEX bi ON b(n);
+    SELECT a.id, b.id FROM a JOIN b ON a.n = b.n ORDER BY 1, 2;
+    SELECT a.id, b.id FROM a JOIN b ON a.n < b.n ORDER BY 1, 2;
+}
+expect {
+    1|10
+    2|20
+    1|10
+    2|20
+    1|20
+    1|30
+    2|30
 }
