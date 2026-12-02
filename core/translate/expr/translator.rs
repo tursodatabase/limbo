@@ -2233,8 +2233,17 @@ fn translate_id_expr(
     let ast::Expr::Id(id) = expr else {
         unreachable!("translate_id_expr expects Expr::Id");
     };
-    // Check for custom type expression overrides (e.g. `value` placeholder)
-    if let Some(&reg) = program.id_register_overrides.get(id.as_str()) {
+    // Check for custom type expression overrides (e.g. `value` placeholder).
+    // They are keyed by normalized name, as `Value` and `"VALUE"` name `value`.
+    let override_reg = if program.id_register_overrides.is_empty() {
+        None
+    } else {
+        program
+            .id_register_overrides
+            .get(&normalize_ident(id.as_str()))
+            .copied()
+    };
+    if let Some(reg) = override_reg {
         program.emit_insn(Insn::Copy {
             src_reg: reg,
             dst_reg: target_register,

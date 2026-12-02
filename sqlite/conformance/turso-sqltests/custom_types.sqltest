@@ -96,6 +96,13 @@ expect {
     5|CREATE TYPE c(value "integer", "my p" integer) BASE integer ENCODE value * 100 DECODE value / 100
 }
 
+test create-type-duplicate-param-name {
+    CREATE TYPE c(value integer, p integer, "P" integer) BASE integer ENCODE value DECODE value;
+}
+expect error {
+    type c has parameter "p" more than once
+}
+
 test create-type-bracket-quoted-param-type-and-base {
     CREATE TYPE c(value [Integer]) BASE [integer] ENCODE value * 100 DECODE value / 100;
     SELECT sql FROM __turso_internal_types WHERE name = 'c';

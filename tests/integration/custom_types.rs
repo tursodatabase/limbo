@@ -690,6 +690,27 @@ mod tests {
         conn.execute("INSERT INTO t VALUES (-1)").unwrap();
     }
 
+    /// ENCODE, DECODE and COERCE find `value` and the type parameters by
+    /// name, and a name is the same name in any ASCII case, quoted or not.
+    #[test]
+    fn test_type_param_names_ignore_case_and_quotes() {
+        let opts = turso_core::DatabaseOpts::new().with_custom_types(true);
+        let db = TempDatabase::builder().with_opts(opts).build();
+        let conn = db.connect_limbo();
+        conn.execute(
+            "CREATE TYPE c(value integer) BASE integer ENCODE \"Value\" * 100 DECODE VALUE / 100",
+        )
+        .unwrap();
+        conn.execute(
+            "CREATE TYPE s(value text, MaxLen integer) BASE text ENCODE value DECODE value COERCE substr(value, 1, maxlen)",
+        )
+        .unwrap();
+        conn.execute("CREATE TABLE t(a c, b s(2)) STRICT").unwrap();
+        conn.execute("INSERT INTO t VALUES (3, 'abc')").unwrap();
+        let rows: Vec<(i64, String)> = conn.exec_rows("SELECT a, b FROM t");
+        assert_eq!(rows, vec![(3, "ab".to_string())]);
+    }
+
     /// Indexes on custom-type columns must keep their order after reopening:
     /// the stored-value order of a user type, and numeric's own order, both for
     /// column indexes and for expression indexes.

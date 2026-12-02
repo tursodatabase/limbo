@@ -102,7 +102,7 @@ The ENCODE expression is the place to put validation logic. If the ENCODE expres
 
 ### Parameters
 
-Custom types can accept parameters. Parameters are declared as a parenthesized list after the type name. Each parameter has a name and an optional type annotation. Only the COERCE expression can use them; an ENCODE or DECODE that names a parameter fails with `ENCODE cannot use type parameter "maxlen": only COERCE can`.
+Custom types can accept parameters. Parameters are declared as a parenthesized list after the type name. Each parameter has a name and an optional type annotation. Two parameters cannot have the same name: `CREATE TYPE c(value integer, p integer, "P" integer) ...` fails with `type c has parameter "p" more than once`. Only the COERCE expression can use them; an ENCODE or DECODE that names a parameter fails with `ENCODE cannot use type parameter "maxlen": only COERCE can`.
 
 ```sql
 CREATE TYPE varchar(value text, maxlen integer) BASE text

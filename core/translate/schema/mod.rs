@@ -2938,6 +2938,14 @@ pub fn translate_create_type(
         if let Some(ref decode) = decode {
             validate_type_expr(decode, "DECODE", &resolver.catalog)?;
         }
+        // ENCODE, DECODE and COERCE find a parameter by its normalized name,
+        // so `p` and `"P"` would be the same parameter.
+        for (i, param) in params.iter().enumerate() {
+            let name = normalize_ident(&param.name);
+            if params[..i].iter().any(|p| normalize_ident(&p.name) == name) {
+                bail_parse_error!("type {normalized_name} has parameter \"{name}\" more than once");
+            }
+        }
         crate::schema::check_type_param_use(params, encode, decode)?;
         let type_def = TypeDef::from_create_type(
             resolver.schema().enum_ranks(),

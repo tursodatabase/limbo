@@ -977,7 +977,9 @@ fn emit_expr_with_bindings(
         for (name, bound_expr) in bindings {
             let reg = program.alloc_register();
             translate_expr(program, None, bound_expr, reg, resolver)?;
-            program.id_register_overrides.insert(name.to_string(), reg);
+            program
+                .id_register_overrides
+                .insert(normalize_ident(name), reg);
         }
         Ok(())
     })();
