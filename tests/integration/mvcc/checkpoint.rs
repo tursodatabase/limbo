@@ -5321,6 +5321,40 @@ fn passive_checkpoint_publish_keeps_header_values_committed_after_staging() {
     );
 }
 
+/// When a statement still fails with SchemaUpdated after its last reprepare, the implicit
+/// transaction it started must end. Otherwise the next autocommit write on the connection runs
+/// inside it, returns Ok and is never committed (#11499).
+#[test]
+fn schema_updated_after_last_reprepare_ends_autocommit_transaction() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn = db.connect();
+    conn.execute("CREATE TABLE u(x)").unwrap();
+    let mvstore = db.get_mvcc_store();
+    let cookie = mvstore
+        .with_header(|h| h.schema_cookie.get(), None)
+        .unwrap();
+
+    // A header cookie that does not match the schema makes every attempt fail.
+    mvstore
+        .with_global_header_mut_for_testing(|h| h.schema_cookie = (cookie - 1).into())
+        .unwrap();
+    let reader = db.connect();
+    assert!(matches!(
+        reader.execute("SELECT * FROM u"),
+        Err(LimboError::SchemaUpdated)
+    ));
+    assert!(reader.get_mv_tx().is_none());
+    mvstore
+        .with_global_header_mut_for_testing(|h| h.schema_cookie = cookie.into())
+        .unwrap();
+
+    reader.execute("INSERT INTO u VALUES (42)").unwrap();
+    assert_eq!(
+        get_rows(&db.connect(), "SELECT count(*) FROM u"),
+        vec![vec![Value::from_i64(1)]]
+    );
+}
+
 #[test]
 fn dropping_passive_checkpoint_after_pager_commit_does_not_release_write_lock_twice() {
     let db = MvccTestDbNoConn::new_with_random_db_passive();
