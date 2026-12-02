@@ -1,0 +1,25 @@
+# Fails when Rust code that a Quint model in model/ describes changes.
+# model/check_bindings.py hashes the MIR of each function that a `// @code`
+# binding reaches and compares the hashes with model/bindings.lock.
+# When it fails: read the change, update the model if necessary, then run
+# `model/check_bindings.py --update` (add --docker on a host that is not
+# x86_64 Linux) and commit model/bindings.lock.
+name: model bindings
+on:
+  pull_request:
+    paths: ["core/**", "model/**", "Cargo.lock", "rust-toolchain.toml", ".github/workflows/model-bindings.yml"]
+  push:
+    branches: [main]
+jobs:
+  check:
+    # The lock is for x86_64-unknown-linux-gnu, so the runner must be x86_64 Linux.
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned toolchain and target
+        run: rustup show && rustup target add x86_64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target/mir-check"
+      - name: Check model bindings
+        run: python3 model/check_bindings.py
