@@ -953,8 +953,10 @@ pub(super) fn btree_access_order_consumed(
                     order: column.order,
                     nulls_order: column.nulls_order,
                     collation: column.collation,
+                    // A virtual generated column matches only a reference
+                    // to the column, as in SQLite.
                     expr: index
-                        .index_column_expr(pos)
+                        .bound_key_expr(pos)
                         .expect("the planner reads only a usable index"),
                 }),
             index.columns.len(),
@@ -1008,7 +1010,7 @@ fn temporary_index_order_consumed(
             order: SortOrder::Asc,
             nulls_order: None,
             collation: column.collation(),
-            expr: column.generated_expr(),
+            expr: column.bound_generated_expr(),
         }
     });
 

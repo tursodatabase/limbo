@@ -23,10 +23,7 @@ use crate::schema::alter_table::{
     RewrittenView,
 };
 use crate::schema::ident::Ident;
-use crate::schema::{
-    render_gencol_expr_sql_with_new_names, ForeignKey, Schema, Table, EXPR_INDEX_SENTINEL,
-    SCHEMA_TABLE_NAME,
-};
+use crate::schema::{ForeignKey, Schema, Table, EXPR_INDEX_SENTINEL, SCHEMA_TABLE_NAME};
 use crate::security::permission::{Action, Object, PermissionDenied};
 use crate::state_machine::StateMachine;
 use crate::storage::btree::{
@@ -17544,7 +17541,6 @@ pub fn op_drop_column(
         });
         btree.drop_foreign_keys_of_column(&column_name);
 
-        btree.shift_generated_column_indices_after_drop(*column_index)?;
         Ok(())
     })??;
 
@@ -17886,21 +17882,14 @@ pub fn op_alter_column(
             }
         }
 
+        let old_col_normalized = normalize_ident(&old_column_name);
+        for column in btree.columns_mut().iter_mut() {
+            if let Some(expr) = column.generated_expr_mut() {
+                rename_identifiers(expr, &old_col_normalized, &new_name);
+            }
+        }
         if *rename {
             btree.columns_mut()[*column_index].name = Some(new_name.clone());
-
-            // Refresh the cached sql in generated columns
-            let column_count = btree.columns().len();
-            for i in 0..column_count {
-                let cols_view = btree.columns();
-                if let Some(new_sql) = cols_view[i]
-                    .generated_expr()
-                    .map(|expr| render_gencol_expr_sql_with_new_names(expr, cols_view))
-                    .transpose()?
-                {
-                    btree.columns_mut()[i].set_generated_original_sql(new_sql)
-                }
-            }
         } else {
             btree.columns_mut()[*column_index] = new_column.clone();
         }
@@ -17947,7 +17936,6 @@ pub fn op_alter_column(
         btree.rename_column_in_keys(&old_column_name, &new_name);
 
         // Update CHECK constraint expressions to reference the new column name
-        let old_col_normalized = normalize_ident(&old_column_name);
         for check in &mut btree.check_constraints {
             rename_identifiers(&mut check.expr, &old_col_normalized, &new_name);
             // The captured source text no longer matches the rewritten

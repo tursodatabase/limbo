@@ -766,7 +766,7 @@ fn collect_indexes_to_update(
         let mut expression_cols_used = ColumnUsedMask::default();
 
         for (pos, col) in idx.columns.iter().enumerate() {
-            if let Some(expr) = idx.index_column_expr(pos)? {
+            if let Some(expr) = idx.index_column_expr(pos, table.columns())? {
                 let cols_used = expression_index_column_usage(expr);
                 expression_cols_used.union_with(&cols_used)?;
 

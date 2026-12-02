@@ -236,7 +236,8 @@ pub(crate) enum TypeEnv<'a> {
         resolver: &'a Resolver<'a>,
     },
     /// An expression over the columns of one table, such as an index
-    /// expression read from the schema. Its columns are `SELF_TABLE` columns.
+    /// expression read from the schema. Its columns are `SELF_TABLE` columns
+    /// or names of the table's columns.
     Table {
         table: &'a BTreeTable,
         schema: &'a Schema,
@@ -307,8 +308,17 @@ impl<'a> TypeEnv<'a> {
     /// The type of a name in a CREATE TYPE body: `value` or a parameter.
     /// Anywhere else a name is not bound yet.
     fn name_type(&self, name: &str) -> ExprType {
-        let Self::TypeBody { value, .. } = self else {
-            return ExprType::NotKnownYet;
+        let value = match self {
+            Self::TypeBody { value, .. } => value,
+            // The schema reads an index expression before it binds it.
+            Self::Table { table, schema, .. } => {
+                return table
+                    .get_column(name)
+                    .map_or(ExprType::NotKnownYet, |(_, column)| {
+                        column_type(column, table.is_strict, schema)
+                    })
+            }
+            Self::Statement { .. } => return ExprType::NotKnownYet,
         };
         if name.eq_ignore_ascii_case("value") {
             return value.clone();

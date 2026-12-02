@@ -19,8 +19,7 @@ use turso_core::{
     namespace::mangle_name,
     native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule},
     schema::{
-        generated_expr_with_names, BTreeTable, GeneratedType, Schema, Sequence, Table, UniqueSet,
-        AUTOINCREMENT_SEQ_PREFIX,
+        BTreeTable, GeneratedType, Schema, Sequence, Table, UniqueSet, AUTOINCREMENT_SEQ_PREFIX,
     },
     security::policy::RowPolicy,
     security::roles::RoleId,
@@ -3312,10 +3311,7 @@ impl SnapshotRows for PgAttrdefTable {
                 }
                 let default = match (&col.default, col.generated_type()) {
                     (Some(default_expr), _) => default_expr.as_ref().clone(),
-                    (None, GeneratedType::Stored { expr, .. }) => {
-                        generated_expr_with_names(expr, btree.columns())
-                            .expect("stored generated column expression resolves its columns")
-                    }
+                    (None, GeneratedType::Stored { expr, .. }) => expr.as_ref().clone(),
                     (None, _) => continue,
                 };
                 // A default with a form the printer does not know is shown

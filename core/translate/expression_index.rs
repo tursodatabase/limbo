@@ -26,10 +26,15 @@ pub fn index_expression_position(
     expr: &ast::Expr,
     table_reference: &JoinedTable,
 ) -> Option<usize> {
+    // The key of a virtual generated column holds the column value, which
+    // can differ from the value of its expression (by affinity or custom type
+    // encoding). As in SQLite's whereIndexExprTrans, only a reference to the
+    // column reads that key, so only key expressions are compared here.
     (0..index.columns.len()).position(|pos| {
-        let key = index.index_column_expr(pos);
         schema_expr_is(
-            key.expect("the planner reads only a usable index"),
+            index
+                .bound_key_expr(pos)
+                .expect("the planner reads only a usable index"),
             expr,
             table_reference,
         )

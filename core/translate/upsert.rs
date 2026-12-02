@@ -134,7 +134,7 @@ fn upsert_index_is_affected(
     };
     let mut referenced_cols = ColumnUsedMask::default();
     for pos in 0..idx.columns.len() {
-        if let Some(expr) = idx.index_column_expr(pos)? {
+        if let Some(expr) = idx.index_column_expr(pos, target.table.columns())? {
             referenced_cols.union_with(&expression_index_column_usage(expr))?;
         }
     }

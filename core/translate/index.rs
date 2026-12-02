@@ -1130,13 +1130,12 @@ fn resolve_sorted_columns_with_catalog(
                 expr,
             }
         } else {
-            let mut resolved_expr = without_table_qualifiers(unwrapped_expr)?;
-            crate::schema::resolve_gencol_expr_columns(
-                &mut resolved_expr,
-                table.name.as_str(),
-                table.columns(),
-            )?;
-            let ty = expression_type(&resolved_expr, table, schema, syms);
+            let ty = expression_type(
+                &*without_table_qualifiers(unwrapped_expr)?,
+                table,
+                schema,
+                syms,
+            );
             let collation = key_collation(explicit_collation, &ty, schema)?;
             let expr = without_table_qualifiers(&sc.expr)?;
             IndexColumn {
@@ -1188,8 +1187,7 @@ pub(crate) fn expression_type_ordering(
     type_ordering(&expression_type(expr, table, schema, syms), schema)
 }
 
-/// The type of an index expression over `table`'s columns, whose columns are
-/// bound to [TableInternalId::SELF_TABLE].
+/// The type of an index expression over `table`'s columns.
 fn expression_type(
     expr: &Expr,
     table: &BTreeTable,
