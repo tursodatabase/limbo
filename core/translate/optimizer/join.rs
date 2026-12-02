@@ -1446,24 +1446,6 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
     if num_tables > GREEDY_JOIN_THRESHOLD {
         return compute_greedy_join_order(&search, access_methods_arena);
     }
-    compute_exhaustive_join_order(&search, access_methods_arena)
-}
-
-/// Dynamic programming over the subsets of the tables: the best plan of each
-/// subset is extended by each table that is not in it. O(2^n) time.
-fn compute_exhaustive_join_order(
-    search: &JoinSearch,
-    access_methods_arena: &mut Vec<AccessMethod>,
-) -> Result<Option<BestJoinOrderResult>> {
-    let JoinSearch {
-        joined_tables,
-        planning_context,
-        constraints,
-        where_terms,
-        schema,
-        ..
-    } = *search;
-    let num_tables = joined_tables.len();
 
     // Each plan that the search keeps adds its access method to the arena.
     // For the searches of the TPC-H, TPC-DS, JOB and ClickBench queries, the
@@ -1474,7 +1456,7 @@ fn compute_exhaustive_join_order(
     access_methods_arena.reserve(4 << num_tables);
 
     // Compute naive left-to-right plan to use as pruning threshold
-    let naive_plan = compute_naive_left_deep_plan(search, access_methods_arena)?;
+    let naive_plan = compute_naive_left_deep_plan(&search, access_methods_arena)?;
 
     // Keep track of both 1. the best plan overall (not considering sorting), and 2. the best ordered plan (which might not be the same).
     // We assign Some Cost (tm) to any required sort operation, so the best ordered plan may end up being
@@ -1548,7 +1530,7 @@ fn compute_exhaustive_join_order(
         };
         turso_assert_eq!(join_order.len(), 1);
         let rel = join_lhs_and_rhs(
-            search,
+            &search,
             None,
             &join_order,
             access_methods_arena,
@@ -1679,7 +1661,7 @@ fn compute_exhaustive_join_order(
                     // Calculate the best way to join LHS with RHS.
                     let arena_len = access_methods_arena.len();
                     let rel = join_lhs_and_rhs(
-                        search,
+                        &search,
                         Some(lhs),
                         &join_order,
                         access_methods_arena,
