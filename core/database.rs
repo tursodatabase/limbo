@@ -2610,6 +2610,47 @@ impl Database {
         }
     }
 
+    /// Returns the path that [`Database::get_database_canonical_path`] gives for a database at
+    /// `path` after an open with create makes the file. The open follows symbolic links, so the
+    /// result is the canonical directory of the file at the end of the links, joined with the
+    /// name of that file. No part of the result is a link, so an open of the result gets that
+    /// file and no other. As in the Unix VFS of SQLite, a `/` or `/.` at the end of a name has no
+    /// effect. It follows at most 200 links, so a loop of links ends. Returns `None` if a
+    /// directory on the way does not exist or cannot be used, or if the links do not end within
+    /// 200 links. On WASI the result is `path`.
+    pub(crate) fn canonical_path_before_create(path: &str) -> Option<std::path::PathBuf> {
+        if cfg!(target_os = "wasi") {
+            // `std::fs::canonicalize` always fails on WASI, so `get_database_canonical_path`
+            // gives the path as given.
+            return Some(path.into());
+        }
+        // `file_name` and `parent` ignore a `/` or `/.` at the end. The `./` in front of a
+        // relative name gives it a parent.
+        let mut target = std::path::Path::new(".").join(path);
+        for _ in 0..=200 {
+            let Some(name) = target.file_name() else {
+                // The path is `.`, ends with `..` or is a root, so it names a directory.
+                return std::fs::canonicalize(&target).ok();
+            };
+            let dir = target.parent().expect("a path with a name has a parent");
+            // The text of a link is joined to a canonical directory, not to the path so far,
+            // so the path does not grow past PATH_MAX after a few links.
+            let dir = std::fs::canonicalize(dir).ok()?;
+            let file = dir.join(name);
+            match std::fs::symlink_metadata(&file) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    target = dir.join(std::fs::read_link(&file).ok()?);
+                }
+                // A file system that ignores letter case can keep the name in another case, and
+                // `get_database_canonical_path` gives the name as it is kept.
+                Ok(_) => return std::fs::canonicalize(&file).ok(),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some(file),
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
     pub(crate) fn encryption_cipher(&self) -> CipherMode {
         self.pager_state.encryption_cipher()
     }

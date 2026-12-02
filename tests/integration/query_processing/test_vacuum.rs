@@ -872,6 +872,263 @@ fn test_vacuum_into_refuses_destination_with_existing_mvcc_log() -> anyhow::Resu
     Ok(())
 }
 
+/// The open of the VACUUM INTO destination follows symbolic links, and the copy uses the MVCC log
+/// of the file that the links lead to. A link to `app.bak` gets the same refusal as `app.bak`,
+/// because `app.bak` uses `app.db-log`, the live log of the source.
+#[cfg(unix)]
+#[test]
+fn test_vacuum_into_refuses_symlink_to_destination_with_existing_mvcc_log() -> anyhow::Result<()> {
+    let tmp_db = TempDatabase::builder().with_mvcc(true).build();
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t(x)")?;
+    conn.execute("INSERT INTO t VALUES (1), (2), (3)")?;
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")?;
+
+    let copy_path = tmp_db.path.with_extension("bak");
+    let link_path = tmp_db.path.with_file_name("link.db");
+    std::os::unix::fs::symlink(copy_path.file_name().unwrap(), &link_path)?;
+    let err = conn
+        .execute(format!(
+            "VACUUM INTO '{}'",
+            escape_sqlite_string_literal(link_path.to_str().unwrap())
+        ))
+        .expect_err("the copy behind the link would share the MVCC log file of the source");
+    let log_path = std::fs::canonicalize(&tmp_db.path)?.with_extension("db-log");
+    assert!(
+        matches!(
+            err,
+            LimboError::InvalidArgument(ref message)
+                if *message == format!(
+                    "the MVCC log file of the VACUUM INTO destination already exists: {}",
+                    log_path.display()
+                )
+        ),
+        "{err}"
+    );
+    assert!(!copy_path.exists());
+
+    conn.execute("INSERT INTO t VALUES (4)")?;
+    assert_eq!(scalar_i64(&conn, "SELECT count(*) FROM t"), 4);
+    Ok(())
+}
+
+/// As in SQLite, a `/` or `/.` at the end of the VACUUM INTO destination has no effect, also in
+/// the text of a symbolic link. So `link.db/`, `link.db/.` and a link to `link.db/` all lead to
+/// `app.bak`, which uses `app.db-log`, the live log of the source.
+#[cfg(unix)]
+#[test]
+fn test_vacuum_into_refuses_symlink_with_trailing_slash_to_destination_with_existing_mvcc_log(
+) -> anyhow::Result<()> {
+    let tmp_db = TempDatabase::builder().with_mvcc(true).build();
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t(x)")?;
+    conn.execute("INSERT INTO t VALUES (1), (2), (3)")?;
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")?;
+
+    let copy_path = tmp_db.path.with_extension("bak");
+    let link_path = tmp_db.path.with_file_name("link.db");
+    std::os::unix::fs::symlink(copy_path.file_name().unwrap(), &link_path)?;
+    let link_to_slash_path = tmp_db.path.with_file_name("link2.db");
+    std::os::unix::fs::symlink("link.db/", &link_to_slash_path)?;
+    let log_path = std::fs::canonicalize(&tmp_db.path)?.with_extension("db-log");
+    let link = link_path.to_str().unwrap();
+    for dest in [
+        format!("{link}/"),
+        format!("{link}/."),
+        link_to_slash_path.to_str().unwrap().to_string(),
+    ] {
+        let err = conn
+            .execute(format!(
+                "VACUUM INTO '{}'",
+                escape_sqlite_string_literal(&dest)
+            ))
+            .expect_err("the copy behind the link would share the MVCC log file of the source");
+        assert!(
+            matches!(
+                err,
+                LimboError::InvalidArgument(ref message)
+                    if *message == format!(
+                        "the MVCC log file of the VACUUM INTO destination already exists: {}",
+                        log_path.display()
+                    )
+            ),
+            "{dest}: {err}"
+        );
+        assert!(!copy_path.exists());
+    }
+
+    conn.execute("INSERT INTO t VALUES (4)")?;
+    assert_eq!(scalar_i64(&conn, "SELECT count(*) FROM t"), 4);
+    Ok(())
+}
+
+/// The check that the VACUUM INTO destination is empty must look at the file that the open
+/// writes. As in SQLite, a `/`, `/.` or `//` at the end of the name has no effect, and the open
+/// follows more symbolic links than the kernel does (32 on macOS, 40 on Linux). So each name
+/// below is the existing database `other.db`.
+#[cfg(unix)]
+#[test]
+fn test_vacuum_into_refuses_existing_database_behind_trailing_slash_or_long_symlink_chain(
+) -> anyhow::Result<()> {
+    let tmp_db = TempDatabase::builder().build();
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t(x)")?;
+    conn.execute("INSERT INTO t VALUES (1)")?;
+
+    let dir = TempDir::new()?;
+    let other_path = dir.path().join("other.db");
+    {
+        let other_conn = SqliteConnection::open(&other_path)?;
+        other_conn.execute_batch("CREATE TABLE u(y); INSERT INTO u VALUES ('keep me');")?;
+    }
+    // link0 -> link1 -> ... -> link40 -> other.db
+    let mut next = "other.db".to_string();
+    for i in (0..41).rev() {
+        let link = format!("link{i}");
+        std::os::unix::fs::symlink(&next, dir.path().join(&link))?;
+        next = link;
+    }
+    let before = std::fs::read(&other_path)?;
+    let other = other_path.to_str().unwrap();
+    for dest in [
+        format!("{other}/"),
+        format!("{other}/."),
+        format!("{other}//"),
+        dir.path().join("link0").to_str().unwrap().to_string(),
+    ] {
+        let err = conn
+            .execute(format!(
+                "VACUUM INTO '{}'",
+                escape_sqlite_string_literal(&dest)
+            ))
+            .expect_err("the destination is an existing database");
+        assert!(
+            matches!(
+                err,
+                LimboError::ParseError(ref message)
+                    if *message == format!("output file already exists: {dest}")
+            ),
+            "{dest}: {err}"
+        );
+    }
+    assert_eq!(std::fs::read(&other_path)?, before);
+    Ok(())
+}
+
+/// The open follows at most 200 symbolic links, as SQLite does, so a loop of links ends. VACUUM
+/// INTO refuses a longer chain before it makes a file: the MVCC log check cannot see the file at
+/// the end of the chain.
+#[cfg(unix)]
+#[test]
+fn test_vacuum_into_refuses_symlink_chain_longer_than_200_links() -> anyhow::Result<()> {
+    let tmp_db = TempDatabase::builder().with_mvcc(true).build();
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t(x)")?;
+    conn.execute("INSERT INTO t VALUES (1), (2), (3)")?;
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")?;
+
+    let copy_path = tmp_db.path.with_extension("bak");
+    // link0 -> link1 -> ... -> link200 -> app.bak: 201 links from link0, 200 links from link1.
+    let mut next = copy_path.file_name().unwrap().to_str().unwrap().to_string();
+    for i in (0..=200).rev() {
+        let link = format!("link{i}");
+        std::os::unix::fs::symlink(&next, tmp_db.path.with_file_name(&link))?;
+        next = link;
+    }
+    let log_path = std::fs::canonicalize(&tmp_db.path)?.with_extension("db-log");
+    let link1 = tmp_db.path.with_file_name("link1");
+    let err = conn
+        .execute(format!(
+            "VACUUM INTO '{}'",
+            escape_sqlite_string_literal(link1.to_str().unwrap())
+        ))
+        .expect_err("the copy at the end of 200 links would share the MVCC log file of the source");
+    assert!(
+        matches!(
+            err,
+            LimboError::InvalidArgument(ref message)
+                if *message == format!(
+                    "the MVCC log file of the VACUUM INTO destination already exists: {}",
+                    log_path.display()
+                )
+        ),
+        "{err}"
+    );
+    let link0 = tmp_db.path.with_file_name("link0");
+    let err = conn
+        .execute(format!(
+            "VACUUM INTO '{}'",
+            escape_sqlite_string_literal(link0.to_str().unwrap())
+        ))
+        .expect_err("201 links are too many");
+    assert!(
+        matches!(
+            err,
+            LimboError::InvalidArgument(ref message)
+                if *message == format!("unable to open database: {}", link0.display())
+        ),
+        "{err}"
+    );
+    assert!(!copy_path.exists());
+
+    conn.execute("INSERT INTO t VALUES (4)")?;
+    assert_eq!(scalar_i64(&conn, "SELECT count(*) FROM t"), 4);
+    Ok(())
+}
+
+/// The open reads the text of each symbolic link from the directory of that link, so the texts
+/// of all the links together can be longer than PATH_MAX (1024 bytes on macOS, 4096 on Linux).
+/// The MVCC log check must still find the file at the end of the links.
+#[cfg(unix)]
+#[test]
+fn test_vacuum_into_refuses_symlinks_with_long_texts_to_destination_with_existing_mvcc_log(
+) -> anyhow::Result<()> {
+    let tmp_db = TempDatabase::builder().with_mvcc(true).build();
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t(x)")?;
+    conn.execute("INSERT INTO t VALUES (1), (2), (3)")?;
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")?;
+
+    let copy_path = tmp_db.path.with_extension("bak");
+    // Each link goes into a directory with a 250-byte name and back out with `..`:
+    // link0 -> ddd.../../link1 -> ... -> link19 -> ddd.../../app.bak
+    let long_dir = "d".repeat(250);
+    std::fs::create_dir(tmp_db.path.with_file_name(&long_dir))?;
+    let mut next = copy_path.file_name().unwrap().to_str().unwrap().to_string();
+    for i in (0..20).rev() {
+        let link = format!("link{i}");
+        std::os::unix::fs::symlink(
+            format!("{long_dir}/../{next}"),
+            tmp_db.path.with_file_name(&link),
+        )?;
+        next = link;
+    }
+    let log_path = std::fs::canonicalize(&tmp_db.path)?.with_extension("db-log");
+    let link0 = tmp_db.path.with_file_name("link0");
+    let err = conn
+        .execute(format!(
+            "VACUUM INTO '{}'",
+            escape_sqlite_string_literal(link0.to_str().unwrap())
+        ))
+        .expect_err("the copy at the end of the links would share the MVCC log file of the source");
+    assert!(
+        matches!(
+            err,
+            LimboError::InvalidArgument(ref message)
+                if *message == format!(
+                    "the MVCC log file of the VACUUM INTO destination already exists: {}",
+                    log_path.display()
+                )
+        ),
+        "{err}"
+    );
+    assert!(!copy_path.exists());
+
+    conn.execute("INSERT INTO t VALUES (4)")?;
+    assert_eq!(scalar_i64(&conn, "SELECT count(*) FROM t"), 4);
+    Ok(())
+}
+
 /// Each handle keeps the auto-vacuum mode that the file had when the handle was opened. A copy
 /// of an auto-vacuum source into an empty file that another handle has open, for example as an
 /// attached database, would leave that handle without auto-vacuum: its writes would put data on
