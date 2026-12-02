@@ -403,7 +403,7 @@ fn translate_in_subquery_lhs_stored(
         .ok_or_else(|| {
             LimboError::InternalError(format!("type {} does not resolve", type_def.name))
         })?;
-    if is_stored_table_column(lhs_column, referenced_tables, resolver)
+    if is_stored_operand(lhs_column, referenced_tables, resolver)?
         || is_untyped_operand(lhs_column)?
     {
         return translate_compared_stored(
@@ -811,6 +811,7 @@ fn translate_case_expr(
     //   CASE WHEN is_good THEN 'good' WHEN is_bad THEN 'bad' ELSE 'okay' END
     // This just changes which sort of branching instruction to issue, after we
     // generate the expression if needed.
+    let stored = program.take_stored_returns_request();
     let return_label = program.allocate_label();
     let mut next_case_label = program.allocate_label();
     // Only allocate a reg to hold the base expression if one was provided.
@@ -934,6 +935,7 @@ fn translate_case_expr(
             referenced_tables,
             then_expr,
             values_type.as_ref(),
+            stored.as_ref(),
             target_register,
             resolver,
         )?;
@@ -952,6 +954,7 @@ fn translate_case_expr(
                 referenced_tables,
                 expr,
                 values_type.as_ref(),
+                stored.as_ref(),
                 target_register,
                 resolver,
             )?;
@@ -1639,6 +1642,7 @@ fn translate_function_call_expr(
                 ),
                 ScalarFunc::Coalesce => {
                     let args = expect_arguments_min!(args, 2, srf);
+                    let stored = program.take_stored_returns_request();
 
                     // coalesce function is implemented as a series of not null checks
                     // whenever a not null check succeeds, we jump to the end of the series
@@ -1654,6 +1658,7 @@ fn translate_function_call_expr(
                             referenced_tables,
                             arg,
                             values_type.as_ref(),
+                            stored.as_ref(),
                             target_register,
                             resolver,
                         )?;
@@ -1739,6 +1744,7 @@ fn translate_function_call_expr(
                         );
                     }
 
+                    let stored = program.take_stored_returns_request();
                     let values_type = untyped_values_type(
                         args.iter().map(|arg| arg.as_ref()),
                         referenced_tables,
@@ -1750,6 +1756,7 @@ fn translate_function_call_expr(
                         referenced_tables,
                         &args[0],
                         values_type.as_ref(),
+                        stored.as_ref(),
                         temp_reg,
                         resolver,
                     )?;
@@ -1764,6 +1771,7 @@ fn translate_function_call_expr(
                         referenced_tables,
                         &args[1],
                         values_type.as_ref(),
+                        stored.as_ref(),
                         temp_reg,
                         resolver,
                     )?;
@@ -1778,6 +1786,7 @@ fn translate_function_call_expr(
                 }
                 ScalarFunc::Iif => {
                     let args = expect_arguments_min!(args, 2, srf);
+                    let stored = program.take_stored_returns_request();
 
                     let iif_end_label = program.allocate_label();
                     let condition_reg = program.alloc_register();
@@ -1812,6 +1821,7 @@ fn translate_function_call_expr(
                             referenced_tables,
                             value_expr,
                             values_type.as_ref(),
+                            stored.as_ref(),
                             target_register,
                             resolver,
                         )?;
@@ -1828,6 +1838,7 @@ fn translate_function_call_expr(
                             referenced_tables,
                             args.last().unwrap(),
                             values_type.as_ref(),
+                            stored.as_ref(),
                             target_register,
                             resolver,
                         )?;

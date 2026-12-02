@@ -15,7 +15,7 @@ use super::{
     expr::{
         expr_type::{type_of, TypeEnv},
         stored_column_type, translate_expr, translate_expr_no_constant_opt,
-        translate_stored_column, NoConstantOptReason,
+        translate_stored_column, translate_stored_value, NoConstantOptReason,
     },
     expr_context::ExprContext,
     plan::{
@@ -127,7 +127,7 @@ pub fn emit_select_result(
         }) {
             let reg = start_reg + i;
             if stored_columns.get(i).copied().unwrap_or(false) {
-                translate_stored_column(
+                translate_stored_value(
                     program,
                     Some(&plan.table_references),
                     &rc.expr,

@@ -2548,3 +2548,55 @@ expect {
     1|1.50
     3|2.00
 }
+
+@requires strict "uses STRICT tables"
+test cmp-coalesce-and-ifnull-return-stored-values {
+    CREATE TYPE lossy_ci(value text) BASE text ENCODE value DECODE lower(value);
+    CREATE TABLE t(id INTEGER PRIMARY KEY, c lossy_ci, d lossy_ci) STRICT;
+    INSERT INTO t VALUES (1, 'A', 'a'), (2, 'a', 'a'), (3, 'A', NULL);
+    SELECT id FROM t WHERE c = coalesce(d, 'A') ORDER BY id;
+    SELECT id FROM t WHERE c = ifnull(d, 'A') ORDER BY id;
+    SELECT id FROM t WHERE coalesce(d, 'A') = c ORDER BY id;
+    SELECT id, coalesce(d, c) FROM t ORDER BY id;
+}
+expect {
+    2
+    3
+    2
+    3
+    2
+    3
+    1|a
+    2|a
+    3|a
+}
+
+@requires strict "uses STRICT tables"
+test cmp-iif-and-case-return-stored-values {
+    CREATE TYPE lossy_ci(value text) BASE text ENCODE value DECODE lower(value);
+    CREATE TABLE t(id INTEGER PRIMARY KEY, c lossy_ci, d lossy_ci) STRICT;
+    INSERT INTO t VALUES (1, 'A', 'a'), (2, 'a', 'a'), (3, 'A', 'A');
+    SELECT id FROM t WHERE c = iif(id < 3, d, c) ORDER BY id;
+    SELECT id FROM t WHERE c = CASE WHEN id < 3 THEN d ELSE c END ORDER BY id;
+}
+expect {
+    2
+    3
+    2
+    3
+}
+
+@requires strict "uses STRICT tables"
+test cmp-in-subquery-of-coalesce-compares-stored-values {
+    CREATE TYPE lossy_ci(value text) BASE text ENCODE value DECODE lower(value);
+    CREATE TABLE t(id INTEGER PRIMARY KEY, c lossy_ci) STRICT;
+    CREATE TABLE u(id INTEGER PRIMARY KEY, d lossy_ci) STRICT;
+    INSERT INTO t VALUES (1, 'A'), (2, 'a'), (3, 'b');
+    INSERT INTO u VALUES (1, 'a'), (2, NULL);
+    SELECT id FROM t WHERE c IN (SELECT coalesce(d, 'B') FROM u) ORDER BY id;
+    SELECT id FROM t WHERE coalesce(c, 'x') IN (SELECT d FROM u) ORDER BY id;
+}
+expect {
+    2
+    2
+}

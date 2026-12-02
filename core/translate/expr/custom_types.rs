@@ -282,9 +282,25 @@ pub(crate) fn translate_compared_stored(
     if is_stored_table_column(operand, referenced_tables, resolver) {
         return translate_stored_column(program, referenced_tables, operand, reg, resolver);
     }
+    if matches!(
+        unwrap_parens(operand)?,
+        ast::Expr::Literal(ast::Literal::Null)
+    ) {
+        return translate_expr(program, referenced_tables, operand, reg, resolver).map(|_| ());
+    }
+    if is_stored_returning(operand, referenced_tables, resolver)? {
+        return translate_stored_returning(
+            program,
+            referenced_tables,
+            operand,
+            resolved,
+            reg,
+            resolver,
+        );
+    }
     turso_assert!(
         stored_cast_type(operand, referenced_tables, resolver)?.is_some(),
-        "stored_comparison_type accepts only columns, casts and string literals"
+        "stored_comparison_type accepts only columns, casts, string literals and the values they return"
     );
     translate_stored_cast(program, referenced_tables, operand, reg, resolver)
 }
@@ -354,13 +370,114 @@ fn translate_stored_cast(
 
 /// Whether the value of `expr`, of a custom type, can be read as stored: a
 /// column of a table, or a CAST to the type.
-fn is_stored_operand(
+pub(crate) fn is_stored_operand(
     expr: &ast::Expr,
     referenced_tables: Option<&TableReferences>,
     resolver: &Resolver,
 ) -> Result<bool> {
     Ok(is_stored_table_column(expr, referenced_tables, resolver)
-        || stored_cast_type(expr, referenced_tables, resolver)?.is_some())
+        || stored_cast_type(expr, referenced_tables, resolver)?.is_some()
+        || is_stored_returning(expr, referenced_tables, resolver)?)
+}
+
+/// The values that `expr` returns one of, when it is a coalesce, ifnull, iif
+/// or CASE, with or without parentheses or a unary plus.
+fn returned_values<'e>(
+    expr: &'e ast::Expr,
+    resolver: &Resolver,
+) -> Result<Option<Vec<&'e ast::Expr>>> {
+    use crate::function::{Func, ScalarFunc};
+    Ok(match unwrap_parens_and_plus(expr)? {
+        ast::Expr::Case {
+            when_then_pairs,
+            else_expr,
+            ..
+        } => Some(
+            when_then_pairs
+                .iter()
+                .map(|(_, then)| then.as_ref())
+                .chain(else_expr.as_deref())
+                .collect(),
+        ),
+        ast::Expr::FunctionCall { name, args, .. } => {
+            match resolver.resolve_function(name.as_str(), args.len())? {
+                Some(Func::Scalar(ScalarFunc::Coalesce | ScalarFunc::IfNull)) => {
+                    Some(args.iter().map(|arg| arg.as_ref()).collect())
+                }
+                Some(Func::Scalar(ScalarFunc::Iif)) => {
+                    Some(iif_values(args).map(|arg| arg.as_ref()).collect())
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    })
+}
+
+/// Whether `expr` is a coalesce, ifnull, iif or CASE of values of one custom
+/// type that can each be read as stored, string literals, parameters and NULL
+/// among them, so that it can return one of them as stored.
+fn is_stored_returning(
+    expr: &ast::Expr,
+    referenced_tables: Option<&TableReferences>,
+    resolver: &Resolver,
+) -> Result<bool> {
+    let Some(values) = returned_values(expr, resolver)? else {
+        return Ok(false);
+    };
+    let supplied_by_expression_index = referenced_tables.is_some_and(|tables| {
+        tables
+            .joined_tables()
+            .iter()
+            .any(|t| !t.expression_index_usages.is_empty())
+    });
+    if supplied_by_expression_index || resolver.resolve_cached_expr_reg(expr).is_some() {
+        return Ok(false);
+    }
+    let env = TypeEnv::new(referenced_tables, resolver);
+    let ExprType::Custom { type_def, .. } = type_of(expr, &env) else {
+        return Ok(false);
+    };
+    for value in values {
+        if is_untyped_operand(value)?
+            || matches!(
+                unwrap_parens(value)?,
+                ast::Expr::Literal(ast::Literal::Null)
+            )
+        {
+            continue;
+        }
+        let ExprType::Custom {
+            type_def: value_type,
+            ..
+        } = type_of(value, &env)
+        else {
+            return Ok(false);
+        };
+        if !same_type_def(&type_def, &value_type)
+            || !is_stored_operand(value, referenced_tables, resolver)?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Translates the coalesce, ifnull, iif or CASE `expr` into `reg`, returning
+/// its value as `resolved` stores it.
+fn translate_stored_returning(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    expr: &ast::Expr,
+    resolved: &ResolvedType,
+    reg: usize,
+    resolver: &Resolver,
+) -> Result<()> {
+    let inner = unwrap_parens_and_plus(expr)?;
+    program.request_stored_returns(resolved.clone());
+    let result = translate_expr(program, referenced_tables, inner, reg, resolver);
+    program.take_stored_returns_request();
+    result.map(|_| ())
 }
 
 /// Whether `expr` is a column of a table that holds the values as stored, so
@@ -631,7 +748,7 @@ pub(crate) fn in_subquery_column_is_stored(
     resolver: &Resolver,
 ) -> Result<bool> {
     if resolver.schema().type_registry.is_empty()
-        || !is_stored_table_column(result, Some(subquery_tables), resolver)
+        || !is_stored_operand(result, Some(subquery_tables), resolver)?
     {
         return Ok(false);
     }
@@ -653,8 +770,10 @@ pub(crate) fn in_subquery_column_is_stored(
         return Ok(false);
     }
     match type_of(lhs, &TypeEnv::new(lhs_tables, resolver)) {
-        ExprType::Custom { type_def, .. } => Ok(same_type_def(&type_def, &result_type)
-            && is_stored_table_column(lhs, lhs_tables, resolver)),
+        ExprType::Custom { type_def, .. } => {
+            Ok(same_type_def(&type_def, &result_type)
+                && is_stored_operand(lhs, lhs_tables, resolver)?)
+        }
         _ => is_untyped_operand(lhs),
     }
 }
@@ -923,9 +1042,31 @@ pub(crate) fn translate_returned_value(
     referenced_tables: Option<&TableReferences>,
     value: &ast::Expr,
     values_type: Option<&ResolvedType>,
+    stored: Option<&ResolvedType>,
     reg: usize,
     resolver: &Resolver,
 ) -> Result<usize> {
+    if let Some(resolved) = stored {
+        if is_untyped_operand(value)? {
+            let value_reg = program.alloc_register();
+            translate_compared_stored(
+                program,
+                referenced_tables,
+                value,
+                resolved,
+                value_reg,
+                resolver,
+            )?;
+            program.emit_insn(Insn::Copy {
+                src_reg: value_reg,
+                dst_reg: reg,
+                extra_amount: 0,
+            });
+        } else {
+            translate_compared_stored(program, referenced_tables, value, resolved, reg, resolver)?;
+        }
+        return Ok(reg);
+    }
     if translate_untyped_value(
         program,
         referenced_tables,
@@ -1502,6 +1643,34 @@ pub(crate) fn translate_expr_stored(
     let value_reg = program.alloc_register();
     translate_expr(program, referenced_tables, expr, value_reg, resolver)?;
     emit_encode(program, to, value_reg, reg, resolver)
+}
+
+/// Translates `expr`, which [is_stored_operand] accepts, into `reg` as the
+/// type stores it.
+pub(crate) fn translate_stored_value(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    expr: &ast::Expr,
+    reg: usize,
+    resolver: &Resolver,
+) -> Result<()> {
+    if is_stored_table_column(expr, referenced_tables, resolver) {
+        return translate_stored_column(program, referenced_tables, expr, reg, resolver);
+    }
+    let ExprType::Custom { type_def, .. } =
+        type_of(expr, &TypeEnv::new(referenced_tables, resolver))
+    else {
+        return Err(LimboError::InternalError(
+            "a stored value has no custom type".to_string(),
+        ));
+    };
+    let resolved = resolver
+        .schema()
+        .resolve_type_unchecked(&type_def.name)?
+        .ok_or_else(|| {
+            LimboError::InternalError(format!("type {} does not resolve", type_def.name))
+        })?;
+    translate_compared_stored(program, referenced_tables, expr, &resolved, reg, resolver)
 }
 
 /// Translates the column `expr` into `reg` as the column stores it.
