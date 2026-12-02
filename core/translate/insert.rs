@@ -3839,17 +3839,20 @@ fn plan_insert_returning(
     );
 
     // Plan CTEs and add them as outer query references for the subqueries of
-    // RETURNING and of DO UPDATE
+    // RETURNING and of DO UPDATE. Only the CTEs use the names of the tables
+    // that the subqueries read, so these are collected only for a WITH clause.
     let mut subquery_table_refs = Vec::new();
-    for column in returning.iter() {
-        if let ResultColumn::Expr(expr, _) = column {
-            collect_subquery_table_refs_in_expr(expr, &mut subquery_table_refs);
-        }
-    }
-    for (_, _, upsert) in upsert_actions {
-        if let UpsertDo::Set { sets, where_clause } = &upsert.do_clause {
-            for expr in sets.iter().map(|set| &set.expr).chain(where_clause) {
+    if with.is_some() {
+        for column in returning.iter() {
+            if let ResultColumn::Expr(expr, _) = column {
                 collect_subquery_table_refs_in_expr(expr, &mut subquery_table_refs);
+            }
+        }
+        for (_, _, upsert) in upsert_actions {
+            if let UpsertDo::Set { sets, where_clause } = &upsert.do_clause {
+                for expr in sets.iter().map(|set| &set.expr).chain(where_clause) {
+                    collect_subquery_table_refs_in_expr(expr, &mut subquery_table_refs);
+                }
             }
         }
     }

@@ -2755,7 +2755,7 @@ impl<'a> Parser<'a> {
             return Ok(vec![]);
         }
 
-        let mut columns = vec![self.parse_eid()?];
+        let mut columns = list_with_first(self.parse_eid()?);
         loop {
             match self.peek()? {
                 Some(tok) if tok.token_type == TK_COMMA => {
@@ -2972,7 +2972,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_nm_list(&mut self) -> Result<Vec<Name>> {
-        let mut names = vec![self.parse_nm()?];
+        let mut names = list_with_first(self.parse_nm()?);
 
         loop {
             match self.peek()? {
@@ -3342,7 +3342,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_select_columns(&mut self) -> Result<Vec<ResultColumn>> {
-        let mut result = vec![self.parse_select_column()?];
+        let mut result = list_with_first(self.parse_select_column()?);
 
         while let Some(tok) = self.peek()? {
             if tok.token_type == TK_COMMA {
@@ -3362,7 +3362,7 @@ impl<'a> Parser<'a> {
         let first = self.parse_expr(0)?;
         // Tallest element, reported via `last_expr_height` for the caller.
         let mut max_h = self.last_expr_height;
-        let mut result = vec![first];
+        let mut result = list_with_first(first);
         while let Some(tok) = self.peek()? {
             if tok.token_type == TK_COMMA {
                 eat_assert!(self, TK_COMMA);
@@ -3434,7 +3434,7 @@ impl<'a> Parser<'a> {
     #[inline(never)]
     fn parse_values(&mut self) -> Result<OneSelect> {
         eat_expect!(self, TK_LP);
-        let mut values = vec![self.parse_nexpr_list()?];
+        let mut values = list_with_first(self.parse_nexpr_list()?);
         eat_expect!(self, TK_RP);
 
         while let Some(tok) = self.peek()? {
@@ -3543,7 +3543,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_sort_list(&mut self) -> Result<Vec<SortedColumn>> {
-        let mut columns = vec![self.parse_sorted_column()?];
+        let mut columns = list_with_first(self.parse_sorted_column()?);
         // Tallest sort expression, reported via `last_expr_height` so callers that
         // fold these clauses into their own height (function calls) see them.
         let mut max_h = self.last_expr_height;
@@ -3895,7 +3895,7 @@ impl<'a> Parser<'a> {
         match tok.token_type {
             TK_AS => Ok(CreateTableBody::AsSelect(self.parse_select()?)),
             TK_LP => {
-                let mut columns = vec![self.parse_column_definition(false)?];
+                let mut columns = list_with_first(self.parse_column_definition(false)?);
                 let mut generated_count = 0;
                 let mut has_primary_key = false;
                 for cs in &columns[0].constraints {
@@ -4846,7 +4846,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_set_list(&mut self) -> Result<Vec<Set>> {
-        let mut results = vec![self.parse_set()?];
+        let mut results = list_with_first(self.parse_set()?);
         loop {
             match self.peek()? {
                 Some(tok) if tok.token_type == TK_COMMA => {
@@ -5805,6 +5805,15 @@ impl<'a> Parser<'a> {
             _ => Ok(Stmt::Optimize { idx_name: None }),
         }
     }
+}
+
+/// Starts a comma-separated list with its first item, with room for four
+/// items. A list from `vec![first]` has room for one item, and the push of
+/// the second item moves it to a new allocation for four items.
+fn list_with_first<T>(first: T) -> Vec<T> {
+    let mut list = Vec::with_capacity(4);
+    list.push(first);
+    list
 }
 
 #[cfg(test)]

@@ -330,14 +330,18 @@ pub fn prepare_delete_plan(
     }];
     let mut table_references = TableReferences::new(joined_tables, vec![]);
 
-    // Plan CTEs and add them as outer query references for subquery resolution
+    // Plan CTEs and add them as outer query references for subquery resolution.
+    // Only the CTEs use the names of the tables that the subqueries read, so
+    // these are collected only for a WITH clause.
     let mut subquery_table_refs = Vec::new();
-    if let Some(where_clause) = &where_clause {
-        collect_subquery_table_refs_in_expr(where_clause, &mut subquery_table_refs);
-    }
-    for column in &returning {
-        if let ResultColumn::Expr(expr, _) = column {
-            collect_subquery_table_refs_in_expr(expr, &mut subquery_table_refs);
+    if with.is_some() {
+        if let Some(where_clause) = &where_clause {
+            collect_subquery_table_refs_in_expr(where_clause, &mut subquery_table_refs);
+        }
+        for column in &returning {
+            if let ResultColumn::Expr(expr, _) = column {
+                collect_subquery_table_refs_in_expr(expr, &mut subquery_table_refs);
+            }
         }
     }
     plan_ctes_as_outer_refs(

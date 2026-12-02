@@ -2517,22 +2517,25 @@ impl HashTable {
                 metrics.load_bytes_read = metrics.load_bytes_read.saturating_add(data_len as u64);
             }
 
-            let data_guard = partition.read_buffer.read();
-            let data = &data_guard[..data_len];
-            let parse_buf = if partition.partial_entry.is_empty() {
-                data.iter().copied().try_collect()?
+            // The read of this chunk is complete, so no completion writes to
+            // the read buffer before the next read. The chunk is parsed where
+            // it is, without a copy, and the empty buffer goes back at the end.
+            let mut chunk = std::mem::replace(&mut *partition.read_buffer.write(), vec![]);
+            let combined;
+            let parse_buf: &[u8] = if partition.partial_entry.is_empty() {
+                &chunk[..data_len]
             } else {
-                let mut combined =
+                let data = &chunk[..data_len];
+                let mut buf =
                     Vec::try_with_capacity_ext(partition.partial_entry.len() + data.len())?;
-                combined.extend_from_slice(&partition.partial_entry);
-                combined.extend_from_slice(data);
-                combined
+                buf.extend_from_slice(&partition.partial_entry);
+                buf.extend_from_slice(data);
+                combined = buf;
+                &combined
             };
-            drop(data_guard);
 
             partition.partial_entry.clear();
             partition.buffer_len.store(0, atomic::Ordering::Release);
-            partition.read_buffer.write().clear();
             partition.io_state.set(SpillIOState::None);
 
             let mut offset = 0;
@@ -2572,6 +2575,8 @@ impl HashTable {
                 partition.parsed_entries += 1;
                 offset += total_needed;
             }
+            chunk.clear();
+            *partition.read_buffer.write() = chunk;
 
             partition.current_chunk_idx += 1;
 

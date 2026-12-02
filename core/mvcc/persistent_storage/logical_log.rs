@@ -2192,11 +2192,30 @@ impl StreamingLogicalLogReader {
             let payload_len = usize::try_from(payload_len)
                 .map_err(|e| LimboError::Corrupt(format!("payload_len overflows usize: {e}")))?;
 
-            let payload = match return_if_io!(self.try_consume_bytes(payload_len)) {
-                Some(bytes) => bytes,
-                None => return Ok(IOResult::Done(PayloadOutcome::Eof)),
+            let Some(payload_start) = return_if_io!(self.try_consume_buffered(payload_len)) else {
+                return Ok(IOResult::Done(PayloadOutcome::Eof));
             };
-            running_crc = crc32c::crc32c_append(running_crc, &payload);
+            // The payload of a table op starts with the varint of its rowid.
+            // Only the record after the varint is copied out of the buffer, so
+            // the record is not moved again to remove the rowid. An error of
+            // the varint is reported with the op below.
+            let (payload, table_rowid) = {
+                let buffer = self.buffer.read();
+                let bytes = &buffer[payload_start..payload_start + payload_len];
+                running_crc = crc32c::crc32c_append(running_crc, bytes);
+                if matches!(tag, OP_UPSERT_TABLE | OP_DELETE_TABLE) {
+                    let rowid = read_varint(bytes);
+                    let record_start = rowid
+                        .as_ref()
+                        .map_or(bytes.len(), |&(_, len)| len.min(bytes.len()));
+                    (
+                        crate::types::value_blob_from_slice(&bytes[record_start..])?,
+                        Some(rowid),
+                    )
+                } else {
+                    (crate::types::value_blob_from_slice(bytes)?, None)
+                }
+            };
 
             let (portable_extension, extension_total_bytes) = if has_portable_extension {
                 let (extension_len, extension_len_bytes, extension_len_bytes_len) =
@@ -2230,23 +2249,22 @@ impl StreamingLogicalLogReader {
             let parsed_op = match tag {
                 OP_UPSERT_TABLE => {
                     let table_id = table_id.expect("table op must carry table id");
-                    let (rowid_u64, rowid_len) = read_varint(&payload).map_err(|e| {
-                        LimboError::Corrupt(format!(
-                            "failed to read rowid varint in upsert op: {e}"
-                        ))
-                    })?;
+                    let (rowid_u64, rowid_len) = table_rowid
+                        .expect("the varint of the rowid of a table op is read")
+                        .map_err(|e| {
+                            LimboError::Corrupt(format!(
+                                "failed to read rowid varint in upsert op: {e}"
+                            ))
+                        })?;
                     let rowid_i64 = rowid_u64 as i64;
-                    if rowid_len > payload.len() {
+                    if rowid_len > payload_len {
                         return Err(LimboError::Corrupt(
                             "upsert op rowid varint extends beyond payload".to_string(),
                         )
                         .into());
                     }
-                    // The payload is a buffer of its own, so the rowid bytes
-                    // are removed in place instead of copying the record into
-                    // a new buffer.
-                    let mut record_bytes = payload;
-                    record_bytes.drain(..rowid_len);
+                    // The payload holds the record without the rowid.
+                    let record_bytes = payload;
                     let rowid = RowID::new(table_id, RowKey::Int(rowid_i64));
                     ParsedOp::UpsertTable {
                         table_id,
@@ -2258,22 +2276,22 @@ impl StreamingLogicalLogReader {
                 }
                 OP_DELETE_TABLE => {
                     let table_id = table_id.expect("table op must carry table id");
-                    let (rowid_u64, rowid_len) = read_varint(&payload).map_err(|e| {
-                        LimboError::Corrupt(format!(
-                            "failed to read rowid varint in delete op: {e}"
-                        ))
-                    })?;
-                    if rowid_len > payload.len() {
+                    let (rowid_u64, rowid_len) = table_rowid
+                        .expect("the varint of the rowid of a table op is read")
+                        .map_err(|e| {
+                            LimboError::Corrupt(format!(
+                                "failed to read rowid varint in delete op: {e}"
+                            ))
+                        })?;
+                    if rowid_len > payload_len {
                         return Err(LimboError::Corrupt(format!(
-                            "delete op rowid varint len {rowid_len} > payload len {}",
-                            payload.len()
+                            "delete op rowid varint len {rowid_len} > payload len {payload_len}"
                         ))
                         .into());
                     }
                     let rowid_i64 = rowid_u64 as i64;
-                    // See OP_UPSERT_TABLE: the rowid bytes are removed in place.
+                    // See OP_UPSERT_TABLE: the payload holds the record without the rowid.
                     let mut record_bytes = payload;
-                    record_bytes.drain(..rowid_len);
                     let mut pk_record_bytes = crate::alloc::vec![];
                     if !portable_extension.is_empty() {
                         let decoded = decode_delete_portable_extension(&portable_extension)?;
@@ -2884,16 +2902,27 @@ impl StreamingLogicalLogReader {
     }
 
     fn try_consume_bytes(&mut self, amount: usize) -> IOResultOr<Option<crate::ValueBlob>> {
+        let Some(start) = return_if_io!(self.try_consume_buffered(amount)) else {
+            return Ok(IOResult::Done(None));
+        };
+        let buffer = self.buffer.read();
+        let bytes = crate::types::value_blob_from_slice(&buffer[start..start + amount])?;
+        Ok(IOResult::Done(Some(bytes)))
+    }
+
+    /// Consumes the next `amount` bytes without a copy, and returns the
+    /// position of the first one in `buffer`. The position is valid until the
+    /// next read from the file, which can compact the buffer. Returns None
+    /// when fewer than `amount` bytes remain.
+    #[inline]
+    fn try_consume_buffered(&mut self, amount: usize) -> IOResultOr<Option<usize>> {
         if self.remaining_bytes() < amount {
             return Ok(IOResult::Done(None));
         }
         return_if_io!(self.read_more_data(amount));
-        let buffer = self.buffer.read();
         let start = self.buffer_offset;
-        let end = start + amount;
-        let bytes = crate::types::value_blob_from_slice(&buffer[start..end])?;
-        self.buffer_offset = end;
-        Ok(IOResult::Done(Some(bytes)))
+        self.buffer_offset = start + amount;
+        Ok(IOResult::Done(Some(start)))
     }
 
     /// Reads the header of a transaction frame into a stack buffer, without

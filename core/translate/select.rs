@@ -1251,10 +1251,15 @@ fn prepare_values_plan(
 
     let mut table_references = TableReferences::new(vec![], outer_query_refs.to_vec());
 
-    // Plan CTEs from WITH clause so they're available for subqueries in VALUES
+    // Plan CTEs from WITH clause so they're available for subqueries in VALUES.
+    // Only the CTEs use the names of the tables that the subqueries read, so
+    // the values are walked only when there is a WITH clause, as in
+    // prepare_select_head.
     let mut subquery_table_refs = Vec::new();
-    for expr in values.iter().flatten() {
-        collect_subquery_table_refs_in_expr(expr, &mut subquery_table_refs);
+    if with.is_some() {
+        for expr in values.iter().flatten() {
+            collect_subquery_table_refs_in_expr(expr, &mut subquery_table_refs);
+        }
     }
     plan_ctes_as_outer_refs(
         with,
