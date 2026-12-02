@@ -1,8 +1,9 @@
 use crate::alloc::TursoIteratorExt;
 use crate::ast::{self, TableInternalId};
 use crate::dialect::{
-    AccessStatement, AddColumn, AlterColumn, CatalogCmd, CmdContext, DropColumn, NewOwner,
-    RenameColumn, RenameTable, RewrittenTrigger, RewrittenView, TempTriggerOfRenamedTable,
+    AccessStatement, AddColumn, AlterColumn, CatalogCmd, CmdContext, DropColumn,
+    DropColumnInTableForeignKey, NewOwner, RenameColumn, RenameTable, RewrittenTrigger,
+    RewrittenView, TempTriggerOfRenamedTable,
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::RelationKind;
@@ -849,22 +850,27 @@ pub fn translate_alter_table(
             // replaces the earlier ones. Thus "must have at least one non-generated
             // column" replaces the errors for CHECK constraints and generated columns.
 
-            // As in SQLite, a REFERENCES clause of the dropped column goes away
-            // with the column, but a FOREIGN KEY table constraint on it refuses
-            // the drop.
-            if let Some(child) = btree
-                .foreign_keys
-                .iter()
-                .filter(|fk| fk.placement == ConstraintPlacement::Table)
-                .find_map(|fk| {
-                    fk.child_columns
+            // A REFERENCES clause of the dropped column goes away with the
+            // column. A FOREIGN KEY table constraint on it refuses the drop or
+            // goes away too, as the dialect says.
+            match resolver.catalog.dialect.drop_column_in_table_foreign_key() {
+                DropColumnInTableForeignKey::Refuse => {
+                    if let Some(child) = btree
+                        .foreign_keys
                         .iter()
-                        .find(|c| c.eq_ignore_ascii_case(column_name))
-                })
-            {
-                return Err(LimboError::UndefinedColumn(format!(
-                    "error in table {table_name} after drop column: unknown column \"{child}\" in foreign key definition"
-                )));
+                        .filter(|fk| fk.placement == ConstraintPlacement::Table)
+                        .find_map(|fk| {
+                            fk.child_columns
+                                .iter()
+                                .find(|c| c.eq_ignore_ascii_case(column_name))
+                        })
+                    {
+                        return Err(LimboError::UndefinedColumn(format!(
+                            "error in table {table_name} after drop column: unknown column \"{child}\" in foreign key definition"
+                        )));
+                    }
+                }
+                DropColumnInTableForeignKey::DropConstraint => {}
             }
             btree.drop_foreign_keys_of_column(column_name);
 
