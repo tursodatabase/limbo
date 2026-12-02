@@ -351,6 +351,9 @@ pub(crate) fn bind_stored_self_reference(
     kind: SelfReference,
     resolver: &Resolver<'_>,
 ) -> Result<()> {
+    if kind == SelfReference::GeneratedColumn {
+        drop_ignored_clauses(expr, resolver);
+    }
     bind_self_reference_of(
         expr,
         table,
@@ -360,6 +363,42 @@ pub(crate) fn bind_stored_self_reference(
         resolver,
         true,
     )
+}
+
+/// Removes FILTER and ORDER BY from each call of a known function that is not
+/// an aggregate or a window function in `expr`, a stored generated column.
+/// Older Turso versions accepted these clauses in a generated column and
+/// ignored them, and SQLite refuses such a schema. Their databases must still
+/// open, and the column must keep the value that those versions computed.
+/// A function that the connection does not have keeps its clauses, so that
+/// the bind refuses them as SQLite does.
+fn drop_ignored_clauses(expr: &mut ast::Expr, resolver: &Resolver<'_>) {
+    walk_expr_mut(expr, &mut |e: &mut Expr| -> Result<WalkControl> {
+        let (name, argc, filter_over, order_by) = match e {
+            Expr::FunctionCall {
+                name,
+                args,
+                filter_over,
+                order_by,
+                ..
+            } => (name, args.len(), filter_over, Some(order_by)),
+            Expr::FunctionCallStar { name, filter_over } => (name, 0, filter_over, None),
+            _ => return Ok(WalkControl::Continue),
+        };
+        // Older Turso versions also stored calls with a wrong argument
+        // count, and the lookup without the count finds their function.
+        let func = resolver
+            .resolve_function(name.as_str(), argc)
+            .or_else(|_| Func::resolve_function(name.as_str(), argc));
+        if matches!(func, Ok(Some(f)) if !f.is_aggregate() && !matches!(f, Func::Window(_))) {
+            filter_over.filter_clause = None;
+            if let Some(order_by) = order_by {
+                order_by.clear();
+            }
+        }
+        Ok(WalkControl::Continue)
+    })
+    .expect("the closure does not fail");
 }
 
 /// A copy of `expr`, a schema expression that is bound to
@@ -1156,16 +1195,22 @@ fn check_schema_expr_node(
         }
     }
     let expr: &Expr = expr;
-    not_valid_in_schema(expr, kind, &|name, argc| match resolver
-        .catalog
-        .resolve_function(name, argc)?
-    {
-        Some(func) => Ok(Some(func)),
-        None if stored_schema => {
-            refuse_clauses_of_unknown_function(expr)?;
-            Ok(None)
+    not_valid_in_schema(expr, kind, &|name, argc| {
+        match resolver.catalog.resolve_function(name, argc) {
+            Ok(Some(func)) => Ok(Some(func)),
+            Ok(None) if stored_schema => {
+                refuse_clauses_of_unknown_function(expr)?;
+                Ok(None)
+            }
+            Ok(None) => crate::bail_parse_error!("no such function: {name}"),
+            // Older Turso versions stored generated columns that call a
+            // built-in function with an argument count that it does not
+            // take. A generated column that does not bind stops the schema
+            // load, so this error is left to the statement that runs the
+            // call, and such a database still opens.
+            Err(_) if stored_schema && kind == SelfReference::GeneratedColumn => Ok(None),
+            Err(err) => Err(err),
         }
-        None => crate::bail_parse_error!("no such function: {name}"),
     })
 }
 

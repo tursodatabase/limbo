@@ -341,7 +341,11 @@ fn test_unknown_function_with_filter_over_or_order_by_in_schema() {
     let check = "CREATE TABLE t(a, b, CHECK(abs(a) > 0));";
     let index = "CREATE TABLE t(a, b); CREATE INDEX i ON t(abs(a));";
     let partial = "CREATE TABLE t(a, b); CREATE INDEX i ON t(b) WHERE abs(a) > 0;";
+    let generated = "CREATE TABLE t(a, b, c AS (abs(a)));";
     let cases = [
+        (generated, "t", "nosuchfn(a ORDER BY b)"),
+        (generated, "t", "nosuchfn(a) FILTER (WHERE b > 0)"),
+        (generated, "t", "nosuchfn(a) OVER ()"),
         (check, "t", "nosuchfn(a ORDER BY b)"),
         (check, "t", "nosuchfn(a) FILTER (WHERE b > 0)"),
         (check, "t", "nosuchfn(a) OVER ()"),
@@ -359,4 +363,39 @@ fn test_unknown_function_with_filter_over_or_order_by_in_schema() {
         );
         assert_eq!(turso_err, sqlite_err, "{bad}");
     }
+}
+
+/// Older Turso versions accepted FILTER and ORDER BY on a known function that
+/// is not an aggregate in a generated column, and ignored them. SQLite refuses
+/// such a schema, but these databases must still open, and the columns keep
+/// the values that those versions computed. CREATE TABLE refuses the clauses.
+#[test]
+fn test_stored_generated_column_with_ignored_filter_or_order_by() {
+    let dir = TempDir::new().unwrap();
+    let db = sqlite_database(
+        &dir,
+        "CREATE TABLE t(a, b, c AS (abs(a)), d AS (upper(b)));
+         INSERT INTO t VALUES (-1, 'x');",
+        "t",
+        "abs(a)), d AS (upper(b))",
+        "abs(a) FILTER (WHERE a > 0)), d AS (upper(b ORDER BY a))",
+    );
+    let conn = db.connect_limbo();
+    conn.execute("INSERT INTO t VALUES (-2, 'y')").unwrap();
+    let rows: Vec<(i64, String, i64, String)> = conn.exec_rows("SELECT * FROM t ORDER BY a");
+    assert_eq!(
+        rows,
+        vec![
+            (-2, "y".to_string(), 2, "Y".to_string()),
+            (-1, "x".to_string(), 1, "X".to_string()),
+        ]
+    );
+    let err = conn
+        .execute("CREATE TABLE u(a, b AS (abs(a) FILTER (WHERE a > 0)))")
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("FILTER may not be used with non-aggregate abs()"),
+        "{err}"
+    );
 }

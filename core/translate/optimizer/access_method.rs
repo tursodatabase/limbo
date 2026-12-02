@@ -307,28 +307,6 @@ pub(super) fn choose_best_btree_candidate(
         {
             continue;
         }
-        // A partial index whose WHERE clause does not bind is not usable.
-        let partial_selectivity = match candidate
-            .index
-            .as_ref()
-            .filter(|index| index.where_clause.is_some())
-        {
-            Some(index) => {
-                let Some(selectivity) =
-                    super::constraints::estimate_partial_index_where_selectivity(
-                        index,
-                        rhs_table,
-                        schema,
-                        available_indexes,
-                        params,
-                    )
-                else {
-                    continue;
-                };
-                Some(selectivity)
-            }
-            None => None,
-        };
         has_valid_candidate = true;
 
         let index_info = match candidate.index.as_ref() {
@@ -422,9 +400,20 @@ pub(super) fn choose_best_btree_candidate(
         // values pass the index's WHERE clause. Discount the row count estimate
         // accordingly so the cost model recognizes the partial index as cheaper
         // than a full table scan.
-        let candidate_base_row_count = match partial_selectivity {
-            Some(selectivity) => {
-                let selectivity = selectivity.clamp(1e-6, 1.0);
+        let candidate_base_row_count = match candidate
+            .index
+            .as_ref()
+            .filter(|index| index.where_clause.is_some())
+        {
+            Some(index) => {
+                let selectivity = super::constraints::estimate_partial_index_where_selectivity(
+                    index,
+                    rhs_table,
+                    schema,
+                    available_indexes,
+                    params,
+                )
+                .clamp(1e-6, 1.0);
                 RowCountEstimate::AnalyzeStats((*base_row_count * selectivity).max(1.0))
             }
             None => base_row_count,

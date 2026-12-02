@@ -327,13 +327,18 @@ pub fn translate_create_index(
     }
     // The terms were checked above. A refill of the index returns an error
     // that the check skipped.
-    let bound = BoundIndexExpressions {
-        keys: columns
-            .iter()
-            .map(|c| Some(bind(c.expression()?, SelfReference::IndexExpression)))
-            .collect(),
-        where_clause: bound_where_clause.map(Ok),
-    };
+    let bound = columns
+        .iter()
+        .map(|c| {
+            c.expression()
+                .map(|expr| bind(expr, SelfReference::IndexExpression))
+                .transpose()
+        })
+        .try_collect::<crate::Result<_>>()?
+        .map(|keys| BoundIndexExpressions {
+            keys,
+            where_clause: bound_where_clause,
+        });
     let idx = Arc::new(Index {
         // The name as the statement wrote it, as in SQLite.
         name: Ident::new(original_idx_name.name.as_str().to_string()),

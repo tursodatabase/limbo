@@ -828,7 +828,7 @@ fn target_matches_order_column(
     match (&target_col.target, idx_col.expr) {
         (ColumnTarget::Column(col_no), _) => idx_col.pos_in_table == *col_no,
         (ColumnTarget::Expr(expr), Some(idx_expr)) => {
-            schema_expr_is(Ok(Some(idx_expr)), unsafe { &**expr }, table_ref)
+            schema_expr_is(Some(idx_expr), unsafe { &**expr }, table_ref)
         }
         _ => false,
     }
@@ -944,18 +944,19 @@ pub(super) fn btree_access_order_consumed(
             order_target,
             target_columns,
             resolver,
-            // A key expression that does not bind supplies no order. The
-            // columns stop before it, so neither it nor a later key can
-            // satisfy an order term, and the index is not a unique prefix.
-            index.columns.iter().enumerate().map_while(|(pos, column)| {
-                Some(IndexOrderColumn {
+            index
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(pos, column)| IndexOrderColumn {
                     pos_in_table: column.pos_in_table,
                     order: column.order,
                     nulls_order: column.nulls_order,
                     collation: column.collation,
-                    expr: index.index_column_expr(pos).ok()?,
-                })
-            }),
+                    expr: index
+                        .index_column_expr(pos)
+                        .expect("the planner reads only a usable index"),
+                }),
             index.columns.len(),
             index.has_rowid,
             rowid_alias_col,
