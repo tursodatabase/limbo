@@ -2685,7 +2685,7 @@ impl Schema {
             }))) => {
                 let type_def = TypeDef::from_domain(
                     domain_name.as_str(),
-                    &base_type,
+                    base_type.as_str(),
                     not_null,
                     &constraints,
                     default,
@@ -5228,11 +5228,11 @@ where
     Ok((order.len() == nodes.len()).then_some(order))
 }
 
-/// The key of a type name in the type registry. A column's declared type can
-/// keep its quotes, so the key removes them, and folds ASCII case only, as
-/// `normalize_ident` does for the names that CREATE and DROP store.
+/// The key of a type name, without quotes, in the type registry. It folds
+/// ASCII case only, as `normalize_ident` does for the names that CREATE and
+/// DROP store.
 pub(crate) fn type_registry_key(type_name: &str) -> String {
-    normalize_ident(&crate::util::dequote(type_name))
+    normalize_ident(type_name)
 }
 
 impl TryClone for UniqueSet {

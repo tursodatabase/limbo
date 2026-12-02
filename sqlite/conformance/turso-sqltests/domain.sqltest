@@ -476,6 +476,85 @@ expect {
     abc|5|integer
 }
 
+# A name keeps the quote characters that remain after its own quotes are
+# removed: "[int]" is the domain [int], not INT.
+@requires custom_types "uses CREATE DOMAIN"
+test domain-name-starting-with-quote {
+    CREATE TABLE old(a INT) STRICT;
+    CREATE DOMAIN "[int]" AS text CHECK (value LIKE 'x%');
+    CREATE TABLE t(a "[int]") STRICT;
+    INSERT INTO t VALUES ('xyz');
+    INSERT INTO old VALUES (5);
+    SELECT a, typeof(a) FROM t;
+    SELECT a, typeof(a) FROM old;
+}
+expect {
+    xyz|text
+    5|integer
+}
+
+@requires custom_types "uses CREATE DOMAIN"
+test domain-name-starting-with-quote-check-fail {
+    CREATE DOMAIN "[int]" AS text CHECK (value LIKE 'x%');
+    CREATE TABLE t(a "[int]") STRICT;
+    INSERT INTO t VALUES ('abc');
+}
+expect error {
+    CHECK constraint failed
+}
+
+@requires custom_types "uses CREATE DOMAIN"
+test domain-name-starting-with-doubled-quote {
+    CREATE DOMAIN pos AS integer CHECK (value > 0);
+    CREATE DOMAIN """pos""" AS text;
+    CREATE TABLE t(a """pos""") STRICT;
+    INSERT INTO t VALUES ('-1');
+    SELECT a, typeof(a) FROM t;
+}
+expect {
+    -1|text
+}
+
+# A column or CAST type "[pos]" names the type [pos], not the domain pos.
+@requires custom_types "uses CREATE DOMAIN"
+test domain-quoted-type-name-starting-with-quote {
+    CREATE DOMAIN pos AS integer CHECK (value > 0);
+    CREATE TABLE t(a "[pos]") STRICT;
+}
+expect error {
+    unknown datatype for t.a: "\[pos\]"
+}
+
+@requires custom_types "uses CREATE DOMAIN"
+test domain-cast-to-name-starting-with-quote {
+    CREATE DOMAIN pos AS integer CHECK (value > 0);
+    SELECT CAST('-5' AS "[pos]"), typeof(CAST('-5' AS "[pos]"));
+}
+expect {
+    -5|integer
+}
+
+@requires custom_types "uses CREATE DOMAIN"
+test domain-drop-name-starting-with-quote {
+    CREATE DOMAIN pos AS integer CHECK (value > 0);
+    DROP DOMAIN IF EXISTS "[pos]";
+    DROP DOMAIN IF EXISTS `'pos'`;
+    CREATE TABLE t(a pos) STRICT;
+    INSERT INTO t VALUES (-1);
+}
+expect error {
+    CHECK constraint failed
+}
+
+@requires custom_types "uses CREATE DOMAIN"
+test domain-base-starting-with-quote {
+    CREATE DOMAIN pos AS integer CHECK (value > 0);
+    CREATE DOMAIN d AS "[pos]";
+}
+expect error {
+    base type "\[pos\]" does not exist
+}
+
 @requires custom_types "uses CREATE DOMAIN"
 test domain-drop-table-dep-ok {
     CREATE DOMAIN drop_d AS integer;

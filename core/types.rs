@@ -72,7 +72,11 @@ impl StrictType {
     /// whole like `"INT"`. None for a name a STRICT table refuses, such as
     /// FLOAT.
     pub fn named(type_name: &str) -> Option<Self> {
-        let name = crate::util::strip_type_name_quotes(type_name).unwrap_or(type_name);
+        Self::named_unquoted(crate::util::strip_type_name_quotes(type_name).unwrap_or(type_name))
+    }
+
+    /// The STRICT column type named `name`, a name without quotes.
+    pub fn named_unquoted(name: &str) -> Option<Self> {
         turso_macros::match_ignore_ascii_case!(match name.as_bytes() {
             b"INTEGER" | b"INT" => Some(Self::Stores(StorageClass::Integer)),
             b"REAL" => Some(Self::Stores(StorageClass::Real)),

@@ -242,7 +242,7 @@ pub enum Stmt {
         /// domain name
         domain_name: Name,
         /// base type (primitive or another domain/custom type)
-        base_type: String,
+        base_type: Name,
         /// default expression
         default: Option<Box<Expr>>,
         /// NOT NULL constraint
@@ -1816,8 +1816,7 @@ pub struct TypeOperator {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TypeParam {
     pub name: String,
-    /// Type annotation, with its quotes as written. None means untyped
-    /// (backward compat).
+    /// Type annotation, without quotes. None means untyped (backward compat).
     pub ty: Option<String>,
 }
 

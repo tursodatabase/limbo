@@ -32,7 +32,7 @@ A custom type wraps one of the four base storage types with user-defined logic. 
 
 Custom types work only with STRICT tables. Using a custom type name in a non-STRICT table has no effect.
 
-The type name is an identifier. A quoted name, such as `"cents"`, `` `cents` `` or `[cents]`, is the same name as `cents`, and the case of ASCII letters does not count (as in SQLite, `É` and `é` are different names). An empty name (`""`) is an error (`type name cannot be empty`). The same rules apply to the base type and to the parameter names and types. An earlier version kept the quotes of a quoted name in the stored type name; such a type loads with the quotes removed, but DROP TYPE does not remove its stored row, so recreate the database to remove it.
+The type name is an identifier. A quoted name, such as `"cents"`, `` `cents` `` or `[cents]`, is the same name as `cents`, and the case of ASCII letters does not count (as in SQLite, `É` and `é` are different names). An empty name (`""`) is an error (`type name cannot be empty`). The same rules apply to the base type, to the parameter names and types, and to the field types of STRUCT and UNION. Only the outer quotes are removed: `"[cents]"` is the name `[cents]`, not `cents`. An earlier version kept the quotes of a quoted name in the stored type name; such a type loads with the quotes removed, but DROP TYPE does not remove its stored row, so recreate the database to remove it. An earlier version also stored a quoted STRUCT or UNION field type, such as `x "pos"`, with extra quotes; such a field keeps one pair of quotes and does not find its type, so recreate that type.
 
 ## Clauses
 

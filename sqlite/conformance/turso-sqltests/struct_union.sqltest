@@ -1376,3 +1376,34 @@ test nested-union-update {
 expect {
     1|x
 }
+
+# A quoted field type is the same type as the unquoted name. The stored SQL
+# quotes it once, so the type name has no quotes after a reload.
+test nested-struct-quoted-field-type {
+    CREATE TYPE inner_t AS STRUCT(a INT, b TEXT);
+    CREATE TYPE outer_t AS STRUCT(i "inner_t", n INT);
+    CREATE TABLE t(o outer_t) STRICT;
+    INSERT INTO t VALUES (struct_pack(struct_pack(1, 'x'), 2));
+    SELECT o.i.b, (SELECT sql FROM __turso_internal_types WHERE name = 'outer_t') FROM t;
+}
+expect {
+    x|CREATE TYPE outer_t AS STRUCT(i inner_t, n INT)
+}
+
+test drop-domain-used-by-quoted-struct-field-fails {
+    CREATE DOMAIN pos AS INTEGER;
+    CREATE TYPE s AS STRUCT(x "pos");
+    DROP DOMAIN pos;
+}
+expect error {
+    cannot drop type pos: type s depends on it
+}
+
+test drop-domain-used-by-quoted-union-variant-fails {
+    CREATE DOMAIN pos AS INTEGER;
+    CREATE TYPE u AS UNION(i "pos", t TEXT);
+    DROP DOMAIN pos;
+}
+expect error {
+    cannot drop type pos: type u depends on it
+}

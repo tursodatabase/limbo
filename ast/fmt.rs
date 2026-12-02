@@ -746,14 +746,14 @@ impl WriteSql for Stmt {
                                 }
                                 s.text(&Name::exact(param.name.clone()).as_ident())?;
                                 if let Some(ref ty) = param.ty {
-                                    s.text(ty)?;
+                                    s.text(&Name::exact(ty.clone()).as_ident())?;
                                 }
                             }
                             s.punct(")")?;
                         }
                         // BASE
                         s.text("BASE")?;
-                        s.text(base)?;
+                        s.text(&Name::exact(base.clone()).as_ident())?;
                         // ENCODE
                         if let Some(ref encode) = encode {
                             s.text("ENCODE")?;
@@ -803,7 +803,7 @@ impl WriteSql for Stmt {
                 }
                 domain_name.write_sql(s, context)?;
                 s.keyword("AS")?;
-                s.text(base_type)?;
+                base_type.write_sql(s, context)?;
                 if let Some(ref def) = default {
                     s.keyword("DEFAULT")?;
                     def.write_sql(s, context)?;

@@ -5256,10 +5256,8 @@ impl<'a> Parser<'a> {
                     let param_name = self.parse_nm()?.as_str().to_owned();
                     // Check for optional type annotation (next token is ID, not comma/RP)
                     let param_ty = match self.peek()? {
-                        // Keep the quotes as written, as for a column type:
-                        // core removes them when it looks the type up.
                         Some(t) if matches!(t.token_type, TK_ID | TK_STRING | TK_LBRACKET) => {
-                            Some(self.parse_nm()?.as_ident().to_lowercase())
+                            Some(self.parse_nm()?.as_str().to_ascii_lowercase())
                         }
                         _ => None,
                     };
@@ -5292,7 +5290,7 @@ impl<'a> Parser<'a> {
 
         let base = match self.peek()? {
             Some(tok) if matches!(tok.token_type, TK_ID | TK_STRING | TK_LBRACKET) => {
-                self.parse_nm()?.as_str().to_lowercase()
+                self.parse_nm()?.as_str().to_ascii_lowercase()
             }
             _ => return Err(Error::ParseError("expected base type name".to_owned())),
         };
@@ -5457,11 +5455,9 @@ impl<'a> Parser<'a> {
         eat_expect!(self, TK_AS);
 
         // Parse base type name (any identifier — primitive, custom type, or another domain)
-        // Keep the quotes as written: the stored SQL repeats this text, and
-        // core removes the quotes when it looks the type up.
         let base_type = match self.peek()? {
             Some(tok) if matches!(tok.token_type, TK_ID | TK_STRING | TK_LBRACKET) => {
-                self.parse_nm()?.as_ident()
+                self.parse_nm()?
             }
             _ => return Err(Error::ParseError("expected base type name".to_owned())),
         };
