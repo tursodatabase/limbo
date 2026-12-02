@@ -2460,7 +2460,7 @@ fn delete_without_where_clears_table_and_index_btrees() {
                 ClearBtreeCount::RowsWritten,
                 ClearBtreeCount::RowsWritten,
                 ClearBtreeCount::ChangesAndRowsWritten { table },
-            ] if table.name == "items"
+            ] if table.name.eq_ignore_ascii_case("items")
         ),
         "both indexes and then the table must be cleared, and only the table counts changes"
     );

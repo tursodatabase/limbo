@@ -425,7 +425,7 @@ impl Drop for ChangeRegistry {
 
 impl crate::Connection {
     pub(crate) fn subscription_route(&self, table: &BTreeTable) -> Capture {
-        if table.root_page == 1 || crate::schema::is_system_table(&table.name) {
+        if table.root_page == 1 || crate::schema::is_system_table(table.name.as_str()) {
             // Internal writes are accounted for, even for listeners that register later.
             return Capture::Unwatched(u64::MAX);
         }
@@ -439,11 +439,11 @@ impl crate::Connection {
                 }
             };
             let namespace = schema
-                .btree_table_with_root(&table.name, table.root_page)
+                .btree_table_with_root(table.name.as_str(), table.root_page)
                 .and_then(|(id, _)| schema.namespace_name(id));
             match namespace {
-                Some(namespace) => format!("{}.{}", name(namespace), name(&table.name)),
-                None => name(&table.name),
+                Some(namespace) => format!("{}.{}", name(namespace), name(table.name.as_str())),
+                None => name(table.name.as_str()),
             }
         })
     }

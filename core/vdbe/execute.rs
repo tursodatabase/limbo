@@ -12698,7 +12698,7 @@ pub fn op_insert(
                     }
                 }
                 if !state.active_op_state.insert().is_noop_update
-                    && flag.has(InsertFlags::SKIP_LAST_ROWID)
+                    && !flag.has(InsertFlags::SET_LAST_ROWID)
                     && !flag.has(InsertFlags::UPDATE_ROWID_CHANGE)
                 {
                     let key = return_if_io!(
