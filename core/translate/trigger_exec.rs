@@ -579,8 +579,7 @@ fn execute_trigger_commands(
     emit_trigger_program_call(
         program,
         resolver,
-        ctx,
-        &subprogram_ctx,
+        subprogram_ctx,
         built_subprogram,
         ignore_jump_target,
     )?;
@@ -599,8 +598,7 @@ fn execute_trigger_commands(
 fn emit_trigger_program_call(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
-    ctx: &TriggerContext,
-    subprogram_ctx: &TriggerSubprogramContext,
+    subprogram_ctx: TriggerSubprogramContext,
     built_subprogram: crate::Program,
     ignore_jump_target: BranchOffset,
 ) -> Result<()> {
