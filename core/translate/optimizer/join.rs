@@ -497,9 +497,23 @@ struct WhereTermsInfo {
     terms: Vec<WhereTermInfo>,
     /// For each table, the union of the table masks of the terms that read it.
     table_connections: Vec<TableMask>,
-    /// The positions of the unconsumed terms that do more work than one simple
-    /// condition.
-    terms_with_extra_work: Vec<usize>,
+    /// The unconsumed terms that do more work than one simple condition.
+    terms_with_extra_work: Vec<ExtraWorkTerm>,
+}
+
+/// What [ready_where_work] reads about a `WHERE` term that does more work
+/// than one simple condition. The search reads it for each join order that it
+/// tries, so it is kept here, and not read from the larger [WhereTerm] and
+/// [WhereTermInfo] each time.
+struct ExtraWorkTerm {
+    /// The position of the term in the `WHERE` clause.
+    term_idx: usize,
+    /// The [WhereTermInfo::extra_steps] of the term.
+    extra_steps: usize,
+    /// The table whose outer join the term belongs to, if any.
+    outer_table: Option<TableInternalId>,
+    /// The [WhereTermInfo::table_mask] of the term.
+    table_mask: TableMask,
 }
 
 impl JoinN {
@@ -589,7 +603,6 @@ fn join_lhs_and_rhs(
     let mut joined_mask = lhs_mask.try_clone()?;
     joined_mask.set(rhs_table_number)?;
     let ready_where = ready_where_work(
-        where_clause,
         where_terms,
         &joined_mask,
         rhs_table_number,
@@ -2309,8 +2322,15 @@ impl WhereTermsInfo {
             .zip(&terms)
             .enumerate()
             .filter(|(_, (term, info))| !term.consumed && info.extra_steps > 0)
-            .map(|(term_idx, _)| term_idx)
-            .collect();
+            .map(|(term_idx, (term, info))| {
+                Ok(ExtraWorkTerm {
+                    term_idx,
+                    extra_steps: info.extra_steps,
+                    outer_table: term.origin.join_origin().and_then(JoinOrigin::outer_table),
+                    table_mask: info.table_mask.try_clone()?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             terms,
             table_connections,
@@ -2354,7 +2374,6 @@ fn build_where_term_info(
 
 /// Return the extra `WHERE` work that can run after this table.
 fn ready_where_work(
-    where_clause: &[WhereTerm],
     where_terms: &WhereTermsInfo,
     joined_mask: &TableMask,
     rhs_table_number: usize,
@@ -2363,20 +2382,15 @@ fn ready_where_work(
     where_terms
         .terms_with_extra_work
         .iter()
-        .filter_map(|&term_idx| {
-            let info = &where_terms.terms[term_idx];
-            let outer_table = where_clause[term_idx]
-                .origin
-                .join_origin()
-                .and_then(JoinOrigin::outer_table);
-            let ready = match outer_table {
+        .filter_map(|term| {
+            let ready = match term.outer_table {
                 Some(table_id) => table_id == rhs_table_id,
                 None => {
-                    info.table_mask.get(rhs_table_number)
-                        && joined_mask.contains_all_set_bits_of(&info.table_mask)
+                    term.table_mask.get(rhs_table_number)
+                        && joined_mask.contains_all_set_bits_of(&term.table_mask)
                 }
             };
-            ready.then_some((term_idx, info.extra_steps))
+            ready.then_some((term.term_idx, term.extra_steps))
         })
         .collect()
 }
@@ -2643,12 +2657,10 @@ mod tests {
 
         let mut joined_mask = TableMask::default();
         joined_mask.set(0)?;
-        assert!(
-            ready_where_work(&two_table_where, &where_terms, &joined_mask, 0, first_id).is_empty()
-        );
+        assert!(ready_where_work(&where_terms, &joined_mask, 0, first_id).is_empty());
 
         joined_mask.set(1)?;
-        let ready = ready_where_work(&two_table_where, &where_terms, &joined_mask, 1, second_id);
+        let ready = ready_where_work(&where_terms, &joined_mask, 1, second_id);
         assert_eq!(ready.as_slice(), &[(0, where_terms.terms[0].extra_steps)]);
         let mut term = WhereTerm::from(Expr::Binary(
             Box::new(check(first_id)),
@@ -2667,12 +2679,10 @@ mod tests {
 
         let mut joined_mask = TableMask::default();
         joined_mask.set(0)?;
-        assert!(
-            ready_where_work(&outer_join_where, &where_terms, &joined_mask, 0, first_id).is_empty()
-        );
+        assert!(ready_where_work(&where_terms, &joined_mask, 0, first_id).is_empty());
 
         joined_mask.set(1)?;
-        let ready = ready_where_work(&outer_join_where, &where_terms, &joined_mask, 1, second_id);
+        let ready = ready_where_work(&where_terms, &joined_mask, 1, second_id);
         assert_eq!(ready.as_slice(), &[(0, where_terms.terms[0].extra_steps)]);
         Ok(())
     }
