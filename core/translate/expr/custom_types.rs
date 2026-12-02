@@ -224,20 +224,20 @@ pub(crate) fn stored_comparison_type(
     let env = TypeEnv::new(referenced_tables, resolver);
     let operand_type = type_of(operand, &env);
     let other_type = type_of(other, &env);
-    let is_stored = |expr: &ast::Expr| is_stored_table_column(expr, referenced_tables, resolver);
+    let is_stored = |expr: &ast::Expr| is_stored_operand(expr, referenced_tables, resolver);
     let type_def = match (&operand_type, &other_type) {
         (ExprType::Custom { type_def: a, .. }, ExprType::Custom { type_def: b, .. })
-            if same_type_def(a, b) && is_stored(operand) && is_stored(other) =>
+            if same_type_def(a, b) && is_stored(operand)? && is_stored(other)? =>
         {
             a
         }
         (ExprType::Custom { type_def, .. }, _)
-            if is_untyped_operand(other)? && is_stored(operand) =>
+            if is_untyped_operand(other)? && is_stored(operand)? =>
         {
             type_def
         }
         (_, ExprType::Custom { type_def, .. })
-            if is_untyped_operand(operand)? && is_stored(other) =>
+            if is_untyped_operand(operand)? && is_stored(other)? =>
         {
             type_def
         }
@@ -279,11 +279,88 @@ pub(crate) fn translate_compared_stored(
         }
         return Ok(());
     }
+    if is_stored_table_column(operand, referenced_tables, resolver) {
+        return translate_stored_column(program, referenced_tables, operand, reg, resolver);
+    }
     turso_assert!(
-        is_stored_table_column(operand, referenced_tables, resolver),
-        "stored_comparison_type accepts only columns and string literals"
+        stored_cast_type(operand, referenced_tables, resolver)?.is_some(),
+        "stored_comparison_type accepts only columns, casts and string literals"
     );
-    translate_stored_column(program, referenced_tables, operand, reg, resolver)
+    translate_stored_cast(program, referenced_tables, operand, reg, resolver)
+}
+
+/// The type of `expr` when it is a CAST to a custom type with a DECODE, with or
+/// without parentheses or a unary plus, whose stored value the CAST can leave in
+/// its register: not a domain, not an array, and not a CAST that the dialect
+/// does by its own rules.
+pub(crate) fn stored_cast_type(
+    expr: &ast::Expr,
+    referenced_tables: Option<&TableReferences>,
+    resolver: &Resolver,
+) -> Result<Option<ResolvedType>> {
+    use super::translator::{apply_dialect_cast, custom_type_cast_chain};
+    use crate::dialect::CastDecision;
+    let cast = unwrap_parens_and_plus(expr)?;
+    let ast::Expr::Cast {
+        expr: operand,
+        type_name: Some(type_name),
+    } = cast
+    else {
+        return Ok(None);
+    };
+    let supplied_by_expression_index = referenced_tables.is_some_and(|tables| {
+        tables
+            .joined_tables()
+            .iter()
+            .any(|t| !t.expression_index_usages.is_empty())
+    });
+    if type_name.array_dimensions > 0
+        || supplied_by_expression_index
+        || resolver.resolve_cached_expr_reg(cast).is_some()
+        || resolver.resolve_cached_expr_reg(expr).is_some()
+    {
+        return Ok(None);
+    }
+    let applied = apply_dialect_cast(
+        referenced_tables,
+        operand,
+        Some(type_name),
+        crate::dialect::CastContext::Explicit,
+        resolver,
+    )?;
+    if !matches!(applied, CastDecision::EngineRules) {
+        return Ok(None);
+    }
+    let Some(resolved) = custom_type_cast_chain(type_name, resolver.schema())? else {
+        return Ok(None);
+    };
+    Ok((!resolved.is_domain() && resolved.has_decode()).then_some(resolved))
+}
+
+/// Translates the CAST `expr` into `reg` as the type stores it, without DECODE.
+fn translate_stored_cast(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    expr: &ast::Expr,
+    reg: usize,
+    resolver: &Resolver,
+) -> Result<()> {
+    let cast = unwrap_parens_and_plus(expr)?;
+    program.request_cast_stored_value();
+    let result = translate_expr(program, referenced_tables, cast, reg, resolver);
+    program.take_cast_stored_value_request();
+    result.map(|_| ())
+}
+
+/// Whether the value of `expr`, of a custom type, can be read as stored: a
+/// column of a table, or a CAST to the type.
+fn is_stored_operand(
+    expr: &ast::Expr,
+    referenced_tables: Option<&TableReferences>,
+    resolver: &Resolver,
+) -> Result<bool> {
+    Ok(is_stored_table_column(expr, referenced_tables, resolver)
+        || stored_cast_type(expr, referenced_tables, resolver)?.is_some())
 }
 
 /// Whether `expr` is a column of a table that holds the values as stored, so

@@ -361,6 +361,9 @@ pub struct ProgramBuilder {
     /// of its columns hold stored values of a custom type instead of the values
     /// DECODE returns.
     stored_ephemeral_columns: HashMap<CursorID, Vec<bool>>,
+    /// Set for the next CAST to a custom type that is translated: it leaves the
+    /// stored value in its register, without DECODE.
+    cast_keeps_stored_value: bool,
     /// Hash join build signatures keyed by hash table id.
     hash_build_signatures: HashMap<usize, HashBuildSignature>,
     /// Hash tables to keep open across subplans (e.g. materialization).
@@ -953,6 +956,7 @@ impl ProgramBuilder {
             cursor_overrides: Vec::new(),
             id_register_overrides: HashMap::default(),
             stored_ephemeral_columns: HashMap::default(),
+            cast_keeps_stored_value: false,
             hash_build_signatures: HashMap::default(),
             hash_tables_to_keep_open: BitSet::default(),
             subquery_result_regs: HashMap::default(),
@@ -1531,6 +1535,17 @@ impl ProgramBuilder {
         } else {
             self.alloc_cursor_index(Some(key), index)
         }
+    }
+
+    /// Asks the next CAST to a custom type that is translated to keep the stored value.
+    pub fn request_cast_stored_value(&mut self) {
+        self.cast_keeps_stored_value = true;
+    }
+
+    /// Whether the CAST being translated was asked to keep the stored value. The
+    /// request ends, so a CAST inside the operand is not affected.
+    pub fn take_cast_stored_value_request(&mut self) -> bool {
+        std::mem::take(&mut self.cast_keeps_stored_value)
     }
 
     /// Records which columns of the ephemeral index `cursor_id` hold stored values.

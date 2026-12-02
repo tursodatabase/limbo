@@ -979,6 +979,7 @@ fn translate_cast_expr(
     let ast::Expr::Cast { expr, type_name } = expr else {
         unreachable!("translate_cast_expr expects Expr::Cast");
     };
+    let keep_stored = program.take_cast_stored_value_request();
     let applied = apply_dialect_cast(
         referenced_tables,
         expr,
@@ -1027,7 +1028,14 @@ fn translate_cast_expr(
                     tn.array_dimensions,
                     ArrayInput::Text(&crate::vdbe::insn::ArrayEncodeTarget::Cast),
                     |program, leaf_reg| {
-                        emit_custom_type_cast(program, resolved, &element_type, leaf_reg, resolver)
+                        emit_custom_type_cast(
+                            program,
+                            resolved,
+                            &element_type,
+                            leaf_reg,
+                            false,
+                            resolver,
+                        )
                     },
                 )?;
                 return Ok(target_register);
@@ -1063,7 +1071,14 @@ fn translate_cast_expr(
             return Ok(target_register);
         }
         if let Some(resolved) = custom_type_cast_chain(tn, resolver.schema())? {
-            emit_custom_type_cast(program, resolved, tn, target_register, resolver)?;
+            emit_custom_type_cast(
+                program,
+                resolved,
+                tn,
+                target_register,
+                keep_stored,
+                resolver,
+            )?;
             return Ok(target_register);
         }
     }
@@ -1117,6 +1132,7 @@ fn emit_custom_type_cast(
     resolved: crate::schema::ResolvedType,
     type_name: &ast::Type,
     reg: usize,
+    keep_stored: bool,
     resolver: &Resolver,
 ) -> Result<()> {
     let chain = &resolved.chain;
@@ -1158,6 +1174,9 @@ fn emit_custom_type_cast(
         Coerce::WithArgs(&ty_params),
         resolver,
     )?;
+    if keep_stored && !is_domain {
+        return Ok(());
+    }
     emit_decode(program, &resolved, reg, resolver)?;
     // The domain's CHECKs see the value after DECODE, as they do on a
     // column of the domain.
@@ -1172,7 +1191,7 @@ fn emit_custom_type_cast(
 /// domain stores through every type under it, then checks its constraints on
 /// the stored value. A CAST with type arguments applies their limits too:
 /// CAST('3.504' AS numeric(10,2)) is 3.50. Array types are not covered here.
-fn custom_type_cast_chain(
+pub(crate) fn custom_type_cast_chain(
     type_name: &ast::Type,
     schema: &crate::schema::Schema,
 ) -> Result<Option<crate::schema::ResolvedType>> {
