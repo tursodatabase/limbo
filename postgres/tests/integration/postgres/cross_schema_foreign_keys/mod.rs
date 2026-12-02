@@ -26,6 +26,7 @@
 
 mod catalog;
 mod child_writes;
+mod connections;
 mod declarations;
 mod parent_writes;
 mod referential_actions;
