@@ -542,6 +542,12 @@ impl<'a> Resolver<'a> {
         }
     }
 
+    /// Tells whether the planner is in a query that it binds, so that the
+    /// current query is in another query.
+    pub(crate) fn is_in_query(&self) -> bool {
+        self.query_nesting_depth.get() > 0
+    }
+
     /// Counts one more level of nested query until the returned guard is
     /// dropped. The planner and the code generator recurse one time for each
     /// level, so the depth is bounded by [ast::MAX_QUERY_DEPTH], as in

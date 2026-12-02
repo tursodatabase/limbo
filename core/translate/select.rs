@@ -34,6 +34,7 @@ use crate::translate::planner::{
 use crate::translate::result_row::emit_select_result;
 use crate::translate::subquery::{bind_subqueries_from_values, plan_subqueries_of_query};
 use crate::translate::window::plan_windows;
+use crate::turso_debug_assert;
 use crate::util::{exprs_are_equivalent, exprs_are_equivalent_as_written, normalize_ident};
 use crate::vdbe::builder::ProgramBuilderOpts;
 use crate::vdbe::insn::Insn;
@@ -281,6 +282,12 @@ pub fn prepare_select_plan(
     query_destination: QueryDestination,
     connection: &Arc<crate::Connection>,
 ) -> Result<Plan> {
+    // A subquery is planned with the query that contains it. If this function
+    // planned it, the subqueries in it would be planned two times.
+    turso_debug_assert!(
+        !resolver.is_in_query(),
+        "prepare_select_plan is for a query that no other query contains"
+    );
     let mut plan = bind_select_plan(
         select,
         resolver,
