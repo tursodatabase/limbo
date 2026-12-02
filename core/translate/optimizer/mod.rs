@@ -2517,6 +2517,11 @@ fn group_count_from_analyze(plan: &SelectPlan, group_by: &GroupBy, schema: &Sche
         })
 }
 
+/// SQLite caps the estimated rows of every GROUP BY at 100. Without an ANALYZE group count,
+/// assume 100 rows per GROUP BY column instead, so a GROUP BY on several columns is not
+/// estimated as tiny.
+const GROUP_BY_ROWS_WITHOUT_STATS: f64 = 100.0;
+
 /// Estimate the rows returned by a SELECT after grouping or an aggregate.
 fn estimate_select_output_rows(plan: &SelectPlan, input_rows: f64, schema: &Schema) -> f64 {
     let calls = plan.input_cardinality_hint.unwrap_or(1.0);
@@ -2532,6 +2537,10 @@ fn estimate_select_output_rows(plan: &SelectPlan, input_rows: f64, schema: &Sche
     }
     if let Some(groups) = group_count_from_analyze(plan, group_by, schema) {
         return input_rows.min(calls * groups.max(1.0));
+    }
+    if !group_by.synthesized {
+        let groups = GROUP_BY_ROWS_WITHOUT_STATS.powi(group_by.exprs.len() as i32);
+        return input_rows.min(calls * groups);
     }
 
     let mut table_ids: SmallVec<[TableInternalId; 2]> = SmallVec::new();

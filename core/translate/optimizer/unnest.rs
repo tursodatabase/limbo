@@ -612,6 +612,7 @@ fn try_rewrite_single_value_aggregate(
         sort_elided: false,
         having: None,
         columns_read_by_group_subqueries: Vec::new(),
+        synthesized: true,
     });
 
     let mut grouped_table = JoinedTable::new_subquery(
@@ -810,6 +811,7 @@ fn rewrite_aggregate_as_join_then_group(
         sort_elided: false,
         having: Some(vec![having]),
         columns_read_by_group_subqueries: Vec::new(),
+        synthesized: true,
     });
     plan.non_from_clause_subqueries.remove(subquery_index);
     Ok(Some(AggregateRewrite::Joined))
