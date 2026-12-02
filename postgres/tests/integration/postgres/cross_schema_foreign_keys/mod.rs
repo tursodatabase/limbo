@@ -24,6 +24,7 @@
 //! Run the tests with
 //! `cargo test -p turso_pg_tests --test integration_tests cross_schema_foreign_keys::`.
 
+mod catalog;
 mod child_writes;
 mod declarations;
 mod parent_writes;
