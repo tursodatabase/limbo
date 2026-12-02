@@ -1,0 +1,39 @@
+@database :memory:
+
+# A FULL JOIN whose inner loop is a rowid range scan. When the inner table is
+# empty, the program sets a null row on the inner cursor, reads its rowid, and
+# then calls Next on it. The formal/vdbe-lean decider rejected this program when
+# its model let RowId clear the null row flag: then Next could go back to the
+# loop body, where the outer rowid register is not yet defined.
+
+setup schema {
+    CREATE TABLE g(a INTEGER PRIMARY KEY);
+}
+
+@setup schema
+test full-join-rowid-range-empty {
+    SELECT k.a FROM g, g AS h FULL JOIN g AS k ON g.a > k.a;
+}
+expect {
+}
+
+@setup schema
+test full-join-rowid-range-rows {
+    INSERT INTO g VALUES (1), (2), (3);
+    SELECT g.a, h.a, k.a FROM g, g AS h FULL JOIN g AS k ON g.a > k.a ORDER BY 1, 2, 3;
+}
+expect {
+    ||3
+    1|1|
+    1|2|
+    1|3|
+    2|1|1
+    2|2|1
+    2|3|1
+    3|1|1
+    3|1|2
+    3|2|1
+    3|2|2
+    3|3|1
+    3|3|2
+}

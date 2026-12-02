@@ -580,7 +580,9 @@ def search (fuel : Nat) (mul : Nat) (c : Ctx) (p : Program) (near : Bool := fals
   -- The states of each pc that `step` already used.
   let mut last : Inv := Array.replicate n #[]
   let mut wl : Std.TreeSet Nat compare := Std.TreeSet.empty.insert 0
-  let mut budget := 100 * n + 1000
+  -- A limit on the number of steps of one search. A FULL JOIN of eight tables
+  -- with `unpos` flags on each cursor needs more than 200 steps for each pc.
+  let mut budget := 400 * n + 1000
   let mut fuel := fuel
   -- A step with few guards also has fixed costs, so a guard counts as 1/4.
   let cost := 1 + c.guards.size / 4

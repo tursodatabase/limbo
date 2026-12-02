@@ -51,7 +51,8 @@ inductive CurFlag where
   | hashEmpty
   /-- The b-tree cursor has no saved position, no record and no `skip_advance`.
   `OpenRead` makes a new cursor in this state (execute.rs;
-  btree.rs). A write through a peer cursor saves nothing in
+  btree.rs), and the jump of `Rewind` or `Last` puts the cursor in it
+  (Cursors.lean gives the reason). A write through a peer cursor saves nothing in
   this state (btree.rs), and `invalidate_btree_cache` keeps it
   (btree.rs). So `rowid` reads only the null row flag and changes
   nothing (btree.rs; mvcc/cursor.rs). -/

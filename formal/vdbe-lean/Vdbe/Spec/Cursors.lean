@@ -67,7 +67,7 @@ def moveOps : List String :=
   ["VFilter", "VColumn", "VNext", "SeekGE", "SeekGT", "SeekLE", "SeekLT", "SeekRowid", "SeekEnd", "NotExists", "Found",
    "NotFound", "NoConflict", "IdxGE", "IdxGT", "IdxLE", "IdxLT", "IdxRowId",
    "DeferredSeek", "FinishSeek", "Count", "Filter", "FilterAdd", "SorterSort",
-   "SorterNext", "SorterCompare", "RowId", "RowData", "Sequence", "ColumnHasField",
+   "SorterNext", "SorterCompare", "RowData", "Sequence", "ColumnHasField",
    "NewRowid", "Delete", "IdxDelete", "ResetSorter"]
 
 /-- Opcodes that open, close or fill the cursors that they name, and change no
@@ -226,7 +226,7 @@ def noRowidCursors (kinds : Array String) (ts : Array Tree) : List Nat :=
     kinds[c]? == some "btree_table_without_rowid" && !other.contains c
 
 /-- The cursors with a tracked `unpos` flag: b-tree cursors with a tracked
-`nullRow` flag that only `OpenRead` opens and that `IdxRowId` names. A quiet
+`nullRow` flag that only `OpenRead` opens and that `IdxRowId` or `RowId` names. A quiet
 cursor needs no flag. `OpenRead` makes a b-tree cursor for these kinds
 (execute.rs). -/
 def unposCursors (tr : Tracked) (kinds : Array String) (ts : Array Tree) : List Nat :=
@@ -236,7 +236,7 @@ def unposCursors (tr : Tracked) (kinds : Array String) (ts : Array Tree) : List 
     n.startsWith "IndexMethod"
   let others := names fun n => (n.startsWith "Open" && n != "OpenRead") || n == "SorterOpen" ||
     n == "VOpen" || n.startsWith "IndexMethod"
-  (names (· == "IdxRowId")).eraseDups.filter fun c =>
+  (names fun n => n == "IdxRowId" || n == "RowId").eraseDups.filter fun c =>
     tr.nullRow.contains c && !tr.quiet.contains c && opened.contains c && !others.contains c &&
       ["btree_index", "btree_table", "btree_table_without_rowid"].contains (kinds[c]?.getD "")
 
@@ -282,13 +282,23 @@ def curFlags0 (tr : Tracked) (pc : Nat) (t : Tree) (bs : Array Branch) :
                br .always (clrN c) (.pc (pc + 1))]
     else pure (add (clrN c ++ clrU c))
   -- execute.rs op_rewind, op_last: jump when the b-tree has no rows.
+  -- The jump comes from `is_empty`, which is `!has_record` (btree.rs), so
+  -- after the jump the cursor has no record. `rewind` and `last` (btree.rs)
+  -- clear the saved position and `skip_advance` with `clear_saved_seek`, or
+  -- return early on an `Invalid` cursor. Only the constructor makes a cursor
+  -- `Invalid` (btree.rs). A saved position and `skip_advance` come only after
+  -- `save_context`, which makes the state `RequireSeek`. So an `Invalid` cursor
+  -- has neither. Thus the jump gives the `unpos` state.
   | "Rewind" | "Last" => do
     let c ← nat fs "cursor_id"
     let j ← off fs "pc_if_empty"
+    let onEmpty := clrN c ++ (if isU c then [.set (.cur .unpos c) (some (.int 1))] else [])
     if (isE c || isNE c) && j != pc + 1 then
-      pure #[br (if isNE c then .flagUnset (.cur .nonEmpty c) else .always) (clrN c ++ clrU c) (.pc j),
+      pure #[br (if isNE c then .flagUnset (.cur .nonEmpty c) else .always) onEmpty (.pc j),
              br (if isE c then .flagUnset (.cur .empty c) else .always) (clrN c ++ clrU c)
                (.pc (pc + 1))]
+    else if isU c && j != pc + 1 then
+      pure (bs.map fun b => { b with ops := b.ops ++ if b.tgt == .pc j then onEmpty else clrN c ++ clrU c })
     else pure (add (clrN c ++ clrU c))
   -- execute.rs op_open_ephemeral: a new b-tree or a cleared one.
   -- OpenAutoindex uses the same function. The cleared b-tree
@@ -325,7 +335,10 @@ def curFlags0 (tr : Tracked) (pc : Nat) (t : Tree) (bs : Array Branch) :
   -- saved position, and the seek clears the null row flag (btree.rs).
   -- Only then does it read the flag. A quiet cursor has no saved position.
   -- With the `unpos` flag, `rowid` changes nothing (btree.rs).
-  | "IdxRowId" => do
+  -- execute.rs op_row_id calls the same `rowid`. With a pending deferred
+  -- seek it reads only the null row flag, and a `NullRow` placeholder gives
+  -- NULL; both change nothing.
+  | "IdxRowId" | "RowId" => do
     let c ← nat fs "cursor_id"
     if tr.quiet.contains c then pure bs
     else if isU c then
