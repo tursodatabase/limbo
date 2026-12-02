@@ -881,7 +881,7 @@ fn bind_aggregate_call(
                 subquery.same_query = None;
                 subquery.origin = owner_clause.clause;
                 if let crate::translate::plan::SubqueryState::Unevaluated { plan: Some(plan) } =
-                    &mut subquery.state
+                    &subquery.state
                 {
                     // This query reads the aggregate, so it still reads the
                     // tables of the enclosing queries that the subquery
@@ -897,7 +897,6 @@ fn bind_aggregate_call(
                             }
                         }
                     }
-                    move_outer_tables_out(plan, -(owner as isize));
                 }
                 owner_subqueries.borrow_mut().push(subquery);
             }
@@ -2063,8 +2062,7 @@ fn bind_subquery(
 /// to `scope.subqueries`. Its tables keep their ids, as sqlite3SrcListDup keeps
 /// iCursor: the copies are evaluated one after another and can share cursors.
 /// `depth` is the number of queries between the query of `alias_scope` and the
-/// query of `scope`; the tables that the copy reads from outside it move that
-/// many queries out, as incrAggFunctionDepth moves an aggregate.
+/// query of `scope`.
 fn copy_subqueries_of_alias_value(
     value: &mut Expr,
     alias_scope: &BindScope<'_>,
@@ -2119,19 +2117,6 @@ fn copy_subqueries_of_alias_value(
         {
             crate::bail_parse_error!("aggregate functions are not allowed in the GROUP BY clause");
         }
-        if depth > 0 {
-            // Like resolveAlias, incrAggFunctionDepth moves only the
-            // aggregates outside the subqueries of the copy. An aggregate in
-            // a subquery keeps its queries_out, so its code looks for it in
-            // the query that is as many queries out from the copy as it was
-            // from the alias (expr.c, TK_AGG_FUNCTION).
-            let crate::translate::plan::SubqueryState::Unevaluated { plan: Some(plan) } =
-                &mut copy.state
-            else {
-                unreachable!("a bound subquery has a plan");
-            };
-            move_outer_tables_out(plan, depth as isize);
-        }
         *subquery_id = copy_id;
         scope
             .subqueries
@@ -2141,69 +2126,6 @@ fn copy_subqueries_of_alias_value(
         Ok(WalkControl::Continue)
     })?;
     Ok(())
-}
-
-/// Adds `depth` to the scope depth of each table that `plan` reads from
-/// outside it, in `plan` and in the subqueries of its clauses. A negative
-/// `depth` moves `plan` into an enclosing query. The tables of the queries
-/// that `plan` leaves are removed: an aggregate moves to the nearest query
-/// whose table its arguments read, so `plan` reads none of them.
-fn move_outer_tables_out(plan: &mut crate::translate::plan::Plan, depth: isize) {
-    use crate::translate::plan::Plan;
-    let (outside, left): (Vec<_>, Vec<_>) = match plan {
-        Plan::Select(select) => select.table_references.outer_query_refs(),
-        Plan::CompoundSelect { right_most, .. } => right_most.table_references.outer_query_refs(),
-        _ => unreachable!("a subquery is a SELECT"),
-    }
-    .iter()
-    .partition(|table| table.scope_depth.checked_add_signed(depth).is_some());
-    let outside: Vec<TableInternalId> = outside.iter().map(|table| table.internal_id).collect();
-    let left: Vec<TableInternalId> = left.iter().map(|table| table.internal_id).collect();
-    move_tables_out(plan, &outside, &left, depth);
-}
-
-fn move_tables_out(
-    plan: &mut crate::translate::plan::Plan,
-    outside: &[TableInternalId],
-    left: &[TableInternalId],
-    depth: isize,
-) {
-    use crate::translate::plan::{Plan, SubqueryState};
-    let selects: Vec<&mut crate::translate::plan::SelectPlan> = match plan {
-        Plan::Select(select) => vec![select],
-        Plan::CompoundSelect {
-            left, right_most, ..
-        } => left
-            .iter_mut()
-            .map(|(select, _)| select)
-            .chain(std::iter::once(right_most.as_mut()))
-            .collect(),
-        _ => unreachable!("a subquery is a SELECT"),
-    };
-    for select in selects {
-        let tables = select.table_references.outer_query_refs_mut();
-        tables.retain(|table| {
-            let removed = left.contains(&table.internal_id);
-            crate::turso_assert!(
-                !removed || !table.is_used(),
-                "a moved aggregate reads no table of the queries that it leaves"
-            );
-            !removed
-        });
-        for table in tables.iter_mut() {
-            if outside.contains(&table.internal_id) {
-                table.scope_depth = table
-                    .scope_depth
-                    .checked_add_signed(depth)
-                    .expect("a table outside the moved plan stays outside it");
-            }
-        }
-        for subquery in select.non_from_clause_subqueries.iter_mut() {
-            if let SubqueryState::Unevaluated { plan: Some(plan) } = &mut subquery.state {
-                move_tables_out(plan.as_mut(), outside, left, depth);
-            }
-        }
-    }
 }
 
 /// Fails when `expr` uses an operator that no function of its operands' types
