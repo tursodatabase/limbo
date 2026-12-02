@@ -40,7 +40,8 @@ use crate::{
 
 use super::{
     constraints::{
-        usable_constraints_for_join_order, usable_constraints_for_lhs_mask, TableConstraints,
+        fill_usable_constraints_for_lhs_mask, usable_constraints_for_join_order,
+        usable_constraints_for_lhs_mask, TableConstraints,
     },
     cost::{
         estimate_btree_depth, estimate_cost_for_scan_or_seek, estimate_ephemeral_index_build_cost,
@@ -301,14 +302,19 @@ pub(super) fn choose_best_btree_candidate(
     let mut rhs_table_mask = TableMask::default();
     rhs_table_mask.set(rhs_table_idx)?;
 
+    // One buffer holds the refs of each candidate in turn. The best candidate
+    // takes the refs out of it.
+    let mut usable_constraint_refs = SmallVec::new();
     // Estimate cost for each candidate index (including the rowid index) and
     // keep the best candidate.
     for candidate in rhs_constraints.candidates.iter() {
-        let usable_constraint_refs = usable_constraints_for_lhs_mask(
+        usable_constraint_refs.clear();
+        fill_usable_constraints_for_lhs_mask(
             &rhs_constraints.constraints,
             &candidate.refs,
             lhs_mask,
             rhs_table_idx,
+            &mut usable_constraint_refs,
         );
         // The unmatched-row pass reads expressions from the table cursor after
         // a full index scan ends. An expression-index cursor cannot supply
@@ -487,7 +493,7 @@ pub(super) fn choose_best_btree_candidate(
         *best_choice = ChosenBtreeCandidate {
             iter_dir,
             index: candidate.index.clone(),
-            constraint_refs: usable_constraint_refs,
+            constraint_refs: std::mem::take(&mut usable_constraint_refs),
             base_row_count: candidate_base_row_count,
             cost,
         };
