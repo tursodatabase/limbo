@@ -436,6 +436,7 @@ jobs:
       - name: ast-grep rules
         run: |
           npm install --global @ast-grep/cli@0.51.3
+          scripts/lint/gen-funnel-rules.sh --check
           scripts/lint/run.sh
 
   simulator:

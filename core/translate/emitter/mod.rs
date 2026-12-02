@@ -2068,6 +2068,22 @@ pub(crate) fn init_limit(
 /// Non-rowid target columns are allocated in target order, once per distinct column.
 /// Rowid-alias columns resolve to `rowid_reg`, so callers that need an unpacked contiguous key or record must
 /// materialize one from `DmlColumnContext::to_column_reg`.
+// DML code reads table columns only here or through emit_stored_column. A raw
+// read returns the stored bytes: it is wrong for a VIRTUAL generated column, and
+// it skips the ENCODE of a default for a row written before ADD COLUMN (PR 11087).
+#[turso_macros::funnel(
+    id = "table-column-read",
+    bans = ["Insn::Column { $$$ }", "$P.emit_column_or_rowid($$$)"],
+    scope = [
+        "core/translate/emitter/**/*.rs",
+        "core/translate/insert.rs",
+        "core/translate/update.rs",
+        "core/translate/delete.rs",
+        "core/translate/upsert.rs",
+        "core/translate/fkeys.rs",
+        "core/translate/alter.rs",
+    ],
+)]
 pub(crate) fn emit_columns_and_dependencies(
     program: &mut ProgramBuilder,
     table: &BTreeTable,

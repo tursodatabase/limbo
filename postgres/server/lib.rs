@@ -119,7 +119,7 @@ impl TursoPgServer {
                                 if let Err(e) = process_socket(socket, None, factory).await {
                                     error!("Error processing connection from {}: {}", addr, e);
                                 }
-                                if let Err(e) = session.close() {
+                                if let Err(e) = run_blocking(|| session.close()) {
                                     error!("Error closing the session of {}: {}", addr, e);
                                 }
                             });
@@ -304,12 +304,13 @@ impl SimpleQueryHandler for TursoPgHandler {
             let mut stmt = conn.prepare(sql).map_err(pg_error)?;
             let parsed = parse_statement(sql)?;
 
-            if stmt.result_kind() != StatementResultKind::Rows {
-                responses.push(execute_non_query(&mut stmt, &parsed)?);
+            let response = if stmt.result_kind() != StatementResultKind::Rows {
+                execute_non_query(&mut stmt, &parsed)?
             } else {
                 let header = Arc::new(build_field_info(&stmt, &Format::UnifiedText)?);
-                responses.push(execute_query(&mut stmt, header)?);
-            }
+                execute_query(&mut stmt, header)?
+            };
+            responses.push(response);
         }
 
         Ok(responses)
@@ -374,10 +375,7 @@ where
     PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
 {
     let mut stmt = conn.prepare_copy_to_stdout(copy).map_err(pg_error)?;
-    let mut has_row = stmt
-        .run_one_step_blocking(|| Ok(()), || Ok(()))
-        .map_err(pg_error)?
-        .is_some();
+    let mut has_row = step_statement(&mut stmt).map_err(pg_error)?;
     let encoder = turso_pg::CopyTextEncoder::new(&stmt);
     let column_count = i16::try_from(stmt.num_columns())
         .map_err(|error| PgWireError::UserError(Box::new(error_info(&error.to_string()))))?;
@@ -396,10 +394,7 @@ where
             .send(PgWireBackendMessage::CopyData(CopyData::new(data.into())))
             .await?;
         row_count += 1;
-        has_row = stmt
-            .run_one_step_blocking(|| Ok(()), || Ok(()))
-            .map_err(pg_error)?
-            .is_some();
+        has_row = step_statement(&mut stmt).map_err(pg_error)?;
     }
     client
         .send(PgWireBackendMessage::CopyDone(CopyDone::new()))
@@ -871,7 +866,7 @@ fn execute_query(
     let connection = stmt.connection().clone();
     let mut encode_failed = false;
 
-    let result = stmt.run_with_row_callback(|row| {
+    let on_row = |row: &turso_core::Row| {
         let mut encoder = DataRowEncoder::new(header_clone.clone());
         for (i, val) in row.get_values().enumerate() {
             let (pg_type, format) = header_clone
@@ -892,7 +887,8 @@ fn execute_query(
         }
         rows.push(encoder.finish());
         Ok(())
-    });
+    };
+    let result = run_statement(stmt, on_row);
     if encode_failed {
         stop_statement(stmt)?;
     }
@@ -907,7 +903,8 @@ fn execute_query(
 /// that an autocommit `INSERT ... RETURNING` has already written.
 fn stop_statement(stmt: &mut turso_pg::Statement) -> PgWireResult<()> {
     stmt.interrupt();
-    match stmt.run_ignore_rows() {
+    let result = run_statement(stmt, |_| Ok(()));
+    match result {
         Err(error) if matches!(error.core_error(), turso_core::LimboError::Interrupt) => Ok(()),
         Err(error) => Err(pg_error(error)),
         Ok(()) => unreachable!("a statement interrupted after returning a row ran to its end"),
@@ -919,7 +916,7 @@ fn execute_non_query(
     stmt: &mut turso_pg::Statement,
     parsed: &ParseResult,
 ) -> PgWireResult<Response> {
-    stmt.run_ignore_rows().map_err(pg_error)?;
+    run_statement(stmt, |_| Ok(())).map_err(pg_error)?;
 
     let affected = stmt.n_change() as usize;
     // A COMMIT that ended an aborted block performed a rollback; its tag
@@ -929,6 +926,26 @@ fn execute_non_query(
         None => wire_tag(CommandTag::of(parsed), affected),
     };
     Ok(Response::Execution(tag))
+}
+
+/// Runs `stmt` to its end and gives each row to `on_row`. The run can block on
+/// I/O, so it runs inside run_blocking.
+#[turso_macros::funnel(id = "pg-nonblocking-step")]
+fn run_statement(
+    stmt: &mut turso_pg::Statement,
+    on_row: impl FnMut(&turso_core::Row) -> turso_pg::Result<()>,
+) -> turso_pg::Result<()> {
+    run_blocking(|| stmt.run_with_row_callback(on_row))
+}
+
+/// Runs `stmt` until its next row and returns true if it returned a row. The
+/// run can block on I/O, so it runs inside run_blocking.
+#[turso_macros::funnel(id = "pg-nonblocking-step")]
+fn step_statement(stmt: &mut turso_pg::Statement) -> turso_pg::Result<bool> {
+    run_blocking(|| {
+        stmt.run_one_step_blocking(|| Ok(()), || Ok(()))
+            .map(|row| row.is_some())
+    })
 }
 
 fn wire_tag(tag: CommandTag, affected_rows: usize) -> Tag {
@@ -1313,6 +1330,18 @@ where
     Ok(())
 }
 
+/// Runs synchronous work, such as a statement, from an async handler. On a
+/// multi-thread runtime, block_in_place lets tokio move the other tasks of
+/// this worker to a different thread meanwhile. block_in_place panics on a
+/// current-thread runtime, so there the work runs in place.
+fn run_blocking<R>(work: impl FnOnce() -> R) -> R {
+    let flavor = tokio::runtime::Handle::try_current().map(|handle| handle.runtime_flavor());
+    match flavor {
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(work),
+        _ => work(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1549,7 +1578,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
         std::thread::spawn(move || {
-            tokio::runtime::Builder::new_current_thread()
+            tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
                 .unwrap()
