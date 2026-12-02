@@ -53,14 +53,20 @@ pub(super) fn translate_in_list(
 ) -> Result<()> {
     let lhs_arity = expr_vector_size(lhs)?;
     let lhs_reg = program.alloc_registers(lhs_arity);
-    translate_row_value(
-        program,
-        referenced_tables,
-        lhs,
-        lhs_arity,
-        lhs_reg,
-        resolver,
-    )?;
+    let (form, stored_lhs_type) = in_list_form(lhs, rhs, referenced_tables, resolver)?;
+    match &stored_lhs_type {
+        Some(resolved) => {
+            translate_compared_stored(program, referenced_tables, lhs, resolved, lhs_reg, resolver)?
+        }
+        None => translate_row_value(
+            program,
+            referenced_tables,
+            lhs,
+            lhs_arity,
+            lhs_reg,
+            resolver,
+        )?,
+    }
     let mut check_null_reg = 0;
     let mut check_null_in_row_values_reg = 0;
     let label_ok = program.allocate_label();
@@ -108,7 +114,7 @@ pub(super) fn translate_in_list(
             referenced_tables,
             expr,
             lhs,
-            ComparedForm::Decoded,
+            form,
             rhs_reg,
             resolver,
         )?;
@@ -120,6 +126,7 @@ pub(super) fn translate_in_list(
             lhs_reg,
             lhs_arity,
             expr,
+            form,
             resolver,
         )?;
 

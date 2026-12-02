@@ -2212,3 +2212,26 @@ expect {
     1
     2
 }
+
+@requires strict "uses STRICT tables"
+test cmp-in-list-compares-stored-values {
+    CREATE TYPE lossy_ci(value text) BASE text ENCODE value DECODE lower(value);
+    CREATE TABLE t(id INTEGER PRIMARY KEY, c lossy_ci, d lossy_ci) STRICT;
+    INSERT INTO t VALUES (1, 'A', 'a'), (2, 'a', 'a'), (3, 'b', 'a');
+    SELECT id FROM t WHERE c IN ('a');
+    SELECT id FROM t WHERE c IN ('a', 'b') ORDER BY id;
+    SELECT id FROM t WHERE c NOT IN ('a') ORDER BY id;
+    SELECT id FROM t WHERE c IN (d);
+    SELECT id FROM t WHERE c IN (CAST('a' AS lossy_ci));
+    SELECT id FROM t WHERE 'a' IN (c, 'z');
+}
+expect {
+    2
+    2
+    3
+    1
+    3
+    2
+    2
+    2
+}

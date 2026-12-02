@@ -114,7 +114,10 @@ pub(crate) use custom_types::{
     emit_trigger_decode_registers, emit_untyped_operand_store, emit_user_facing_column_value,
     translate_stored_column,
 };
-pub(crate) use custom_types::{runs_custom_type_function, takes_input_of_type, ComparedForm};
+pub(crate) use custom_types::{
+    in_list_form, runs_custom_type_function, takes_input_of_type, translate_compared_stored,
+    ComparedForm,
+};
 pub use emission::{
     emit_function_call, emit_literal, process_returning_clause, ReturningBufferCtx,
 };

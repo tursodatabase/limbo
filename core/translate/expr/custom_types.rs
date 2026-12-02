@@ -226,7 +226,7 @@ fn stored_comparison_type(
 /// Translates `operand`, which is compared with a value of `resolved`, into
 /// `reg` as the type stores it. A string literal or parameter is converted as
 /// [translate_untyped_operand_as] converts it, but not read back.
-fn translate_compared_stored(
+pub(crate) fn translate_compared_stored(
     program: &mut ProgramBuilder,
     referenced_tables: Option<&TableReferences>,
     operand: &ast::Expr,
@@ -328,12 +328,40 @@ pub(crate) fn translate_compared_pair(
     Ok(())
 }
 
+/// How a string literal or parameter in a comparison is read.
+enum ReadAs {
+    /// As the value of the type that DECODE returns.
+    Value(ResolvedType),
+    /// As the stored value of the type.
+    Stored(ResolvedType),
+}
+
+/// How `component`, which is compared with `other`, is read when it is a
+/// string literal or parameter, or None when it is compared as written.
+fn untyped_component_read_as(
+    component: &ast::Expr,
+    other: &ast::Expr,
+    form: ComparedForm,
+    referenced_tables: Option<&TableReferences>,
+    resolver: &Resolver,
+) -> Result<Option<ReadAs>> {
+    if form == ComparedForm::Stored && is_untyped_operand(component)? {
+        if let Some(resolved) =
+            stored_comparison_type(component, other, referenced_tables, resolver)?
+        {
+            return Ok(Some(ReadAs::Stored(resolved)));
+        }
+    }
+    Ok(untyped_operand_type(component, other, referenced_tables, resolver)?.map(ReadAs::Value))
+}
+
 /// The registers holding `lhs` as it is compared with `element`, an element of
 /// the list on the right of IN. PostgreSQL reads `x IN (a, b)` as
 /// `x = a OR x = b`, so a string literal or parameter in `lhs` is read as the
 /// type of each element it is compared with. `lhs_reg` holds `lhs` as written
 /// in `lhs_arity` registers; it is returned when nothing in `lhs` is read as a
 /// custom type, and otherwise a copy with those components converted.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn translate_in_lhs_for_element(
     program: &mut ProgramBuilder,
     referenced_tables: Option<&TableReferences>,
@@ -341,6 +369,7 @@ pub(crate) fn translate_in_lhs_for_element(
     lhs_reg: usize,
     lhs_arity: usize,
     element: &ast::Expr,
+    form: ComparedForm,
     resolver: &Resolver,
 ) -> Result<usize> {
     if resolver.schema().type_registry.is_empty() {
@@ -351,17 +380,18 @@ pub(crate) fn translate_in_lhs_for_element(
         ast::Expr::Parenthesized(components) if components.len() > 1 => {
             for (i, component) in components.iter().enumerate() {
                 let other = row_value_component_expr(element, i)?;
-                if let Some(resolved) =
-                    untyped_operand_type(component, &other, referenced_tables, resolver)?
+                if let Some(read_as) =
+                    untyped_component_read_as(component, &other, form, referenced_tables, resolver)?
                 {
-                    converted.push((i, component.as_ref(), resolved));
+                    converted.push((i, component.as_ref(), read_as));
                 }
             }
         }
         _ => {
-            if let Some(resolved) = untyped_operand_type(lhs, element, referenced_tables, resolver)?
+            if let Some(read_as) =
+                untyped_component_read_as(lhs, element, form, referenced_tables, resolver)?
             {
-                converted.push((0, lhs, resolved));
+                converted.push((0, lhs, read_as));
             }
         }
     }
@@ -374,8 +404,18 @@ pub(crate) fn translate_in_lhs_for_element(
     // before the copy would.
     for i in 0..lhs_arity {
         match converted.iter().find(|(index, _, _)| *index == i) {
-            Some((_, component, resolved)) => {
+            Some((_, component, ReadAs::Value(resolved))) => {
                 translate_untyped_operand_as(
+                    program,
+                    referenced_tables,
+                    component,
+                    resolved,
+                    reg + i,
+                    resolver,
+                )?;
+            }
+            Some((_, component, ReadAs::Stored(resolved))) => {
+                translate_compared_stored(
                     program,
                     referenced_tables,
                     component,
@@ -394,6 +434,42 @@ pub(crate) fn translate_in_lhs_for_element(
         }
     }
     Ok(reg)
+}
+
+/// The form in which the left side of the IN list `lhs IN (elements)` and the
+/// elements are compared. A value of a type with a DECODE is compared stored
+/// when it is compared with a string literal, a parameter or another value of
+/// its type in every element, because one register holds it for all of them.
+/// A row value is compared as DECODE returns it.
+pub(crate) fn in_list_form(
+    lhs: &ast::Expr,
+    elements: &[Box<ast::Expr>],
+    referenced_tables: Option<&TableReferences>,
+    resolver: &Resolver,
+) -> Result<(ComparedForm, Option<ResolvedType>)> {
+    let decoded = Ok((ComparedForm::Decoded, None));
+    if row_value_len(lhs)? > 1 || resolver.schema().type_registry.is_empty() {
+        return decoded;
+    }
+    let env = TypeEnv::new(referenced_tables, resolver);
+    if !matches!(type_of(lhs, &env), ExprType::Custom { .. }) {
+        return Ok((ComparedForm::Stored, None));
+    }
+    let mut common: Option<ResolvedType> = None;
+    for element in elements {
+        let Some(resolved) = stored_comparison_type(lhs, element, referenced_tables, resolver)?
+        else {
+            return decoded;
+        };
+        if common
+            .as_ref()
+            .is_some_and(|seen| seen.leaf().name != resolved.leaf().name)
+        {
+            return decoded;
+        }
+        common = Some(resolved);
+    }
+    Ok((ComparedForm::Stored, common))
 }
 
 /// Translates the arguments of a scalar min or max into `start_reg..`. Their
