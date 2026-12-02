@@ -20106,20 +20106,32 @@ fn op_vacuum_into_inner(
                 };
                 let dest_path = dest_path.as_str().to_string();
                 let target = crate::util::OpenOptions::parse(&dest_path)?;
-                if target.cipher.is_some() || target.hexkey.is_some() {
-                    return Err(LimboError::InvalidArgument(
-                        "VACUUM INTO does not support the cipher and hexkey URI parameters"
-                            .to_string(),
-                    )
-                    .into());
-                }
+                let encryption_opts = target.encryption_opts()?;
+                let source_db = connection.get_source_database(source_db_id);
+                // Mirror source feature flags to the output so schema replay
+                // can resolve custom types, generated columns, vtab modules, etc.
+                // A connection opens an encrypted database only with its cipher and key, so the
+                // copy of an encrypted source does not need the encryption opt-in.
+                let output_opts = vacuum_target_opts_from_source(&source_db).with_encryption(
+                    connection.db.experimental_encryption_enabled()
+                        || source_db.encryption_cipher() != CipherMode::None,
+                );
+                // Check the options as the open of the destination does, before the source
+                // transaction starts. Keep the cipher and the key that the check parsed.
+                let encryption = encryption_opts
+                    .as_ref()
+                    .map(|encryption| {
+                        crate::Database::validate_encryption_opts(&output_opts, encryption)
+                    })
+                    .transpose()?;
                 let output_in_memory = target.path.is_empty()
                     || target.path == crate::util::MEMORY_PATH
                     || target.mode == crate::util::OpenMode::Memory;
                 if !output_in_memory {
                     if target.mode != crate::util::OpenMode::ReadWriteCreate {
                         return Err(LimboError::InvalidArgument(format!(
-                            "unable to open database: {dest_path}"
+                            "unable to open database: {}",
+                            target.path
                         ))
                         .into());
                     }
@@ -20137,7 +20149,6 @@ fn op_vacuum_into_inner(
                 // async work starts with the schema scan in vacuum_target_build_step.
                 // Spelled BEGIN DEFERRED so a non-SQLite dialect (postgres maps
                 // plain BEGIN to BEGIN CONCURRENT) cannot reinterpret it.
-                let source_db = connection.get_source_database(source_db_id);
                 connection.execute("BEGIN DEFERRED")?;
                 state.auto_txn_cleanup = TxnCleanup::RollbackTxn;
                 let page_size: u32 = extract_pragma_int(
@@ -20174,9 +20185,13 @@ fn op_vacuum_into_inner(
                         .io
                         .block(|| pager.with_header(|header| header.reserved_space))?
                 };
+                let (encryption_key, reserved_bytes) = match encryption {
+                    Some((cipher_mode, key)) => (Some(key), cipher_mode.metadata_size() as u8),
+                    None => (None, reserved_space),
+                };
                 // Like SQLite, a valid size from the last PRAGMA page_size wins over the
                 // source's, except when the source is in memory. A 512-byte page has too
-                // little usable space for more than 32 reserved bytes, so SQLite uses 1024.
+                // little usable space for more than 32 reserved bytes, so use 1024.
                 let next_page_size = connection.next_page_size.load(Ordering::SeqCst);
                 let page_size =
                     if PageSize::new(next_page_size).is_some() && !source_db.is_in_memory_db() {
@@ -20184,15 +20199,18 @@ fn op_vacuum_into_inner(
                     } else {
                         page_size
                     };
-                let page_size = if reserved_space > 32 && page_size == 512 {
+                let page_size = if reserved_bytes > 32 && page_size == 512 {
                     1024
                 } else {
                     page_size
                 };
-
-                // Mirror source feature flags to the output so schema replay
-                // can resolve custom types, generated columns, vtab modules, etc.
-                let output_opts = vacuum_target_opts_from_source(&source_db);
+                // Built-in encryption fixes the page layout when the database is opened, so
+                // the open gets the page size. Plaintext and external-codec destinations keep
+                // the prior open-then-reset behavior, including for a live empty database in
+                // the process-wide registry.
+                let open_page_size = encryption_key
+                    .is_some()
+                    .then(|| PageSize::new(page_size).expect("valid vacuum page size"));
 
                 let (io, dest_path): (Arc<dyn crate::IO>, String) = if output_in_memory {
                     (
@@ -20208,34 +20226,31 @@ fn op_vacuum_into_inner(
                     (Arc::new(crate::io::PlatformIO::new()?), target.path)
                 };
                 let page_codec = source_pager.page_codec_external();
-                let output_db = match &page_codec {
-                    Some(codec) => crate::Database::open(
-                        io,
-                        &dest_path,
-                        crate::OpenOptions::new(source_db.dialect())
-                            .flags(OpenFlags::Create)
-                            .db_opts(output_opts)
-                            .page_codec(codec.clone()),
-                    )?,
-                    None => crate::Database::open_file_with_flags(
-                        io,
-                        &dest_path,
-                        OpenFlags::Create,
-                        output_opts,
-                        None,
-                        source_db.dialect(),
-                    )?,
+                let output_open_options = crate::OpenOptions::new(source_db.dialect())
+                    .flags(OpenFlags::Create)
+                    .db_opts(output_opts)
+                    .encryption(encryption_opts);
+                let output_open_options = match open_page_size {
+                    Some(page_size) => output_open_options.page_size(page_size),
+                    None => output_open_options,
                 };
+                let output_db = crate::Database::open(
+                    io,
+                    &dest_path,
+                    output_open_options.page_codec(page_codec.clone()),
+                )?;
                 let output_conn = match page_codec {
                     Some(codec) => output_db
                         .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec))?,
-                    None => output_db.connect(ConnectOpts::new(SessionRole::Superuser))?,
+                    None => output_db.connect(
+                        ConnectOpts::new(SessionRole::Superuser)
+                            .with_encryption_key(encryption_key),
+                    )?,
                 };
-                output_conn.reset_page_size(MAIN_DB_ID, page_size)?;
-                // set reserved_space on output to match source
-                // this is important for databases using encryption or checksums
-                // must be set before page 1 is allocated (before any schema operations)
-                output_conn.set_reserved_bytes(reserved_space)?;
+                if open_page_size.is_none() {
+                    output_conn.reset_page_size(MAIN_DB_ID, page_size)?;
+                }
+                output_conn.set_reserved_bytes(reserved_bytes)?;
 
                 mirror_symbols(connection, &output_conn);
                 let source_custom_types = capture_custom_types(connection, source_db_id);
