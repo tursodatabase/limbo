@@ -552,6 +552,8 @@ struct JoinSearch<'a, 'p, 'w> {
 
 /// Join n-1 tables with the n'th table, which is the last table of `join_order`.
 /// Returns None if the plan is worse than the provided cost upper bound or if no valid access method is found.
+/// Also returns None for a plan below the upper bound that does not cost less than
+/// `replace_cost`: the caller drops such a plan, so it is not made.
 ///
 /// Hash-joins:
 /// - We only consider hash join once there is a non-empty LHS.
@@ -566,6 +568,7 @@ fn join_lhs_and_rhs(
     join_order: &[JoinOrderMember],
     access_methods_arena: &mut Vec<AccessMethod>,
     cost_upper_bound: Cost,
+    replace_cost: Cost,
 ) -> Result<Option<JoinN>> {
     let JoinSearch {
         joined_tables,
@@ -1164,6 +1167,13 @@ fn join_lhs_and_rhs(
     if cost > cost_upper_bound {
         return Ok(None);
     }
+    // The caller keeps a plan below the upper bound only if it costs less than
+    // `replace_cost`. Thus the output cardinality and the plan are not made for
+    // the other plans below the bound. A plan at the bound can still be the best
+    // ordered plan of the caller.
+    if cost < cost_upper_bound && cost >= replace_cost {
+        return Ok(None);
+    }
     // ============================================================================
     // OUTPUT CARDINALITY CALCULATION
     // ============================================================================
@@ -1566,6 +1576,7 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
             &join_order,
             access_methods_arena,
             cost_upper_bound,
+            Cost(f64::INFINITY),
         )?;
         if let Some(rel) = rel {
             best_plan_memo.entry(mask).or_default().insert(i, rel);
@@ -1673,7 +1684,12 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
                     join_order.push(members[rhs_idx]);
                     turso_assert_eq!(join_order.len(), subset_size);
 
-                    // Calculate the best way to join LHS with RHS.
+                    // Calculate the best way to join LHS with RHS. A plan below
+                    // the upper bound replaces the plan for this subset and last
+                    // table only if it costs less.
+                    let replace_cost = best_for_mask_by_last
+                        .get(&rhs_idx)
+                        .map_or(Cost(f64::INFINITY), |existing| existing.cost);
                     let arena_len = access_methods_arena.len();
                     let rel = join_lhs_and_rhs(
                         &search,
@@ -1681,6 +1697,7 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
                         &join_order,
                         access_methods_arena,
                         cost_upper_bound,
+                        replace_cost,
                     )?;
                     join_order.clear();
 
@@ -1722,6 +1739,10 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
                         continue;
                     }
 
+                    // join_lhs_and_rhs does not make a plan below the upper bound
+                    // that costs `replace_cost` or more, because this test drops
+                    // such a plan. If this test changes, change that early return
+                    // too.
                     let should_replace = match best_for_mask_by_last.get(&rhs_idx) {
                         Some(existing) => rel.cost < existing.cost,
                         None => true,
@@ -1889,6 +1910,7 @@ fn compute_greedy_join_order(
         &join_order,
         access_methods_arena,
         Cost(f64::MAX),
+        Cost(f64::INFINITY),
     )?;
 
     if current_plan.is_none() {
@@ -1934,6 +1956,7 @@ fn compute_greedy_join_order(
                 &join_order,
                 access_methods_arena,
                 Cost(f64::MAX),
+                Cost(f64::INFINITY),
             )? {
                 if best.as_ref().is_none_or(|(_, b)| plan.cost < b.cost) {
                     best = Some((idx, plan));
@@ -2286,6 +2309,7 @@ fn compute_naive_left_deep_plan(
         &join_order[..1],
         access_methods_arena,
         Cost(f64::MAX),
+        Cost(f64::INFINITY),
     )?;
     if best_plan.is_none() {
         return Ok(None);
@@ -2299,6 +2323,7 @@ fn compute_naive_left_deep_plan(
             &join_order[..=i],
             access_methods_arena,
             Cost(f64::MAX),
+            Cost(f64::INFINITY),
         )?;
         if best_plan.is_none() {
             return Ok(None);
