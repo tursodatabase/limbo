@@ -270,8 +270,9 @@ fn test_open_refuses_file_with_postgres_table() {
 
 /// Earlier Turso versions accepted built-in function calls with an argument
 /// count the function does not take, such as `lpad` with 4 arguments, in
-/// generated columns and expression indexes. A database with such a schema must
-/// still open; only statements that evaluate the call fail.
+/// generated columns, CHECK constraints, index keys and partial index WHERE
+/// clauses. A database with such a schema must still open; only statements
+/// that evaluate the call fail.
 #[test]
 fn test_open_file_with_wrong_argument_count_in_schema() {
     let tmp_dir = tempfile::TempDir::new().unwrap();
@@ -282,13 +283,14 @@ fn test_open_file_with_wrong_argument_count_in_schema() {
             "CREATE TABLE g(a, b AS (upper(a)));
              CREATE TABLE i(a);
              CREATE INDEX ia ON i(upper(a));
+             CREATE TABLE c(a CHECK(upper(a) IS NOT NULL));
+             CREATE TABLE p(a);
+             CREATE INDEX pa ON p(a) WHERE upper(a) IS NOT NULL;
              INSERT INTO g(a) VALUES ('x');
              INSERT INTO i VALUES ('y');
              PRAGMA writable_schema = ON;
-             UPDATE sqlite_schema SET sql = 'CREATE TABLE g(a, b AS (lpad(a, 3, ''x'', ''y'')))'
-              WHERE name = 'g';
-             UPDATE sqlite_schema SET sql = 'CREATE INDEX ia ON i(lpad(a, 3, ''x'', ''y''))'
-              WHERE name = 'ia';",
+             UPDATE sqlite_schema SET sql = replace(sql, 'upper(a)', 'lpad(a, 3, ''x'', ''y'')')
+              WHERE name IN ('g', 'ia', 'c', 'pa');",
         )
         .unwrap();
     drop(sqlite);
@@ -302,7 +304,15 @@ fn test_open_file_with_wrong_argument_count_in_schema() {
     let rows: Vec<(String,)> = conn.exec_rows("SELECT a FROM i");
     assert_eq!(rows, vec![("y".to_string(),)]);
 
-    for sql in ["SELECT b FROM g", "INSERT INTO i VALUES ('z')"] {
+    let rows: Vec<(String,)> = conn.exec_rows("SELECT a FROM i ORDER BY a");
+    assert_eq!(rows, vec![("y".to_string(),)]);
+
+    for sql in [
+        "SELECT b FROM g",
+        "INSERT INTO i VALUES ('z')",
+        "INSERT INTO c VALUES ('z')",
+        "INSERT INTO p VALUES ('z')",
+    ] {
         let err = conn.execute(sql).unwrap_err();
         assert_that!(err.to_string()).contains("wrong number of arguments to function lpad()");
     }

@@ -7108,18 +7108,6 @@ impl BTreeTable {
                 if guard[i].is_generated() {
                     has_generated_columns = true;
                     let mut expr = guard[i].generated_expr().cloned().unwrap();
-                    // A database file can store an expression that CREATE TABLE
-                    // refuses. SQLite refuses such a schema when it loads it.
-                    // A call with a wrong argument count fails only when it
-                    // runs, so that older databases with one still open.
-                    walk_expr(&expr, &mut |e| {
-                        crate::translate::expr::not_valid_in_schema(
-                            e,
-                            crate::translate::expr::SelfReference::GeneratedColumn,
-                            &|name, argc| Ok(Func::resolve_function(name, argc).ok().flatten()),
-                        )?;
-                        Ok(WalkControl::Continue)
-                    })?;
                     resolve_gencol_expr_columns(&mut expr, &table_name, &guard)?;
                     *guard[i].generated_expr_mut().unwrap() = expr;
                 }

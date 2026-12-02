@@ -401,12 +401,16 @@ fn test_stored_generated_column_with_qualified_name() {
 }
 
 /// While SQLite reads the stored schema, a call of an unknown function is not
-/// an error, but FILTER, OVER and ORDER BY on it are. Then SQLite does not
-/// load the schema, and each statement fails with "malformed database
-/// schema". Turso loads the schema when it opens the file, so the open fails
-/// with the same message.
+/// an error, but FILTER, OVER and ORDER BY on it are, and on a known function
+/// that is not an aggregate. Then SQLite does not load the schema, and each
+/// statement fails with "malformed database schema". Turso loads the schema
+/// when it opens the file, so the open fails with the same message. A wrong
+/// argument count fails too, except on a scalar function without these
+/// clauses, which older Turso versions wrote. Turso ignores FILTER and ORDER
+/// BY on a known scalar function, because older Turso versions wrote them (see
+/// test_stored_schema_with_ignored_filter_or_order_by).
 #[test]
-fn test_unknown_function_with_filter_over_or_order_by_in_schema() {
+fn test_non_aggregate_function_with_filter_over_or_order_by_in_schema() {
     let check = "CREATE TABLE t(a, b, CHECK(abs(a) > 0));";
     let index = "CREATE TABLE t(a, b); CREATE INDEX i ON t(abs(a));";
     let partial = "CREATE TABLE t(a, b); CREATE INDEX i ON t(b) WHERE abs(a) > 0;";
@@ -423,6 +427,10 @@ fn test_unknown_function_with_filter_over_or_order_by_in_schema() {
         (index, "i", "nosuchfn(a) OVER ()"),
         (partial, "i", "nosuchfn(a) FILTER (WHERE b > 0)"),
         (partial, "i", "nosuchfn(a ORDER BY b)"),
+        (generated, "t", "abs(a) OVER ()"),
+        (check, "t", "abs(a) FILTER (WHERE b > 0) OVER ()"),
+        (generated, "t", "abs(a, b) OVER ()"),
+        (generated, "t", "count(a, b)"),
     ];
     for (create, name, bad) in cases {
         let (sqlite_err, turso_err) = malformed_schema_errors(create, name, bad);
@@ -467,4 +475,54 @@ fn test_stored_generated_column_with_ignored_filter_or_order_by() {
             .contains("FILTER may not be used with non-aggregate abs()"),
         "{err}"
     );
+}
+
+/// Older Turso versions accepted FILTER and ORDER BY on a known function that
+/// is not an aggregate in a CHECK constraint, an index expression and a
+/// partial index WHERE clause, and ignored them. SQLite refuses such a schema,
+/// but these databases must still open, and the expressions keep the values
+/// that those versions computed.
+#[test]
+fn test_stored_schema_with_ignored_filter_or_order_by() {
+    let cases = [
+        (
+            "CREATE TABLE t(a, b, CHECK(abs(a) >= 1));",
+            "t",
+            "abs(a) >= 1",
+            "abs(a) FILTER (WHERE a > 0) >= 1",
+        ),
+        (
+            "CREATE TABLE t(a, b); CREATE INDEX i ON t(abs(a));",
+            "i",
+            "abs(a)",
+            "abs(a ORDER BY b)",
+        ),
+        (
+            "CREATE TABLE t(a, b); CREATE INDEX i ON t(b) WHERE abs(a) > 0;",
+            "i",
+            "abs(a) > 0",
+            "abs(a) FILTER (WHERE a > 0) > 0",
+        ),
+    ];
+    for (create, name, from, to) in cases {
+        let dir = TempDir::new().unwrap();
+        let db = sqlite_database(
+            &dir,
+            &format!("{create} INSERT INTO t VALUES (-1, 1);"),
+            name,
+            from,
+            to,
+        );
+        let conn = db.connect_limbo();
+        conn.execute("INSERT INTO t VALUES (-2, 2)").unwrap();
+        // The CHECK constraint is abs(a) >= 1, also for a negative a.
+        let check = conn.execute("INSERT INTO t VALUES (0, 3)");
+        assert_eq!(check.is_err(), name == "t", "{to}");
+        let rows: Vec<(i64, i64)> = conn.exec_rows("SELECT a, b FROM t ORDER BY a");
+        assert_eq!(rows[..2], [(-2, 2), (-1, 1)], "{to}");
+        let rows: Vec<(i64,)> = conn.exec_rows("SELECT b FROM t WHERE abs(a) > 0 ORDER BY b");
+        assert_eq!(rows, vec![(1,), (2,)], "{to}");
+        let rows: Vec<(String,)> = conn.exec_rows("PRAGMA integrity_check");
+        assert_eq!(rows, vec![("ok".to_string(),)], "{to}");
+    }
 }
