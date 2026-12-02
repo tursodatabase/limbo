@@ -560,7 +560,7 @@ pub fn begin_read_page(
     let buf = buffer_pool.get_page();
     #[allow(clippy::arc_with_non_send_sync)]
     let buf = Arc::new(buf);
-    let complete = Box::new(move |res: Result<(Arc<Buffer>, i32), CompletionError>| {
+    let complete = move |res: Result<(Arc<Buffer>, i32), CompletionError>| {
         let Ok((buf, bytes_read)) = res else {
             page.clear_locked();
             return None; // IO error already captured in completion
@@ -597,7 +597,7 @@ pub fn begin_read_page(
         };
         finish_read_page(page_idx, buffer, page);
         None
-    });
+    };
     let c = Completion::new_read(buf, complete);
     start_in_group(group, c, |c| db_file.read_page(page_idx, io_ctx, c))
 }
@@ -634,19 +634,17 @@ pub fn begin_write_btree_page(
     let buffer = page.get().buffer().cloned().expect("buffer not loaded");
     let buf_len = buffer.len();
 
-    let write_complete = {
-        Box::new(move |res: Result<i32, CompletionError>| {
-            let Ok(bytes_written) = res else {
-                return;
-            };
-            tracing::trace!("finish_write_btree_page");
+    let write_complete = move |res: Result<i32, CompletionError>| {
+        let Ok(bytes_written) = res else {
+            return;
+        };
+        tracing::trace!("finish_write_btree_page");
 
-            page_finish.clear_dirty();
-            turso_assert!(
-                bytes_written == buf_len as i32,
-                "wrote({bytes_written}) != expected({buf_len})"
-            );
-        })
+        page_finish.clear_dirty();
+        turso_assert!(
+            bytes_written == buf_len as i32,
+            "wrote({bytes_written}) != expected({buf_len})"
+        );
     };
     let c = Completion::new_write(write_complete);
     let io_ctx = pager.io_ctx.read();
@@ -1747,11 +1745,10 @@ impl StreamingWalReader {
     fn read_header(self: Arc<Self>) -> crate::Result<Completion> {
         let header_buf = Arc::new(Buffer::new_temporary(WAL_HEADER_SIZE));
         let reader = self.clone();
-        let completion: Box<ReadComplete> = Box::new(move |res| {
+        let c = Completion::new_read(header_buf, move |res| {
             let _reader = reader.clone();
             _reader.handle_header_read(res)
         });
-        let c = Completion::new_read(header_buf, completion);
         self.file.pread(0, c)
     }
 
@@ -1780,12 +1777,11 @@ impl StreamingWalReader {
 
         let buf = Arc::new(Buffer::new_temporary(read_size));
         let me = self.clone();
-        let completion: Box<ReadComplete> = Box::new(move |res| {
+        let c = Completion::new_read(buf, move |res| {
             tracing::debug!("WAL chunk read complete");
             let reader = me.clone();
             reader.handle_chunk_read(offset, res)
         });
-        let c = Completion::new_read(buf, completion);
         let guard = self.file.pread(offset, c)?;
         Ok((read_size, guard))
     }
@@ -2060,7 +2056,9 @@ pub fn begin_read_wal_frame_raw<F: File + ?Sized>(
 ) -> Result<Completion> {
     tracing::trace!("begin_read_wal_frame_raw(offset={})", offset);
     let buf = Arc::new(buffer_pool.get_wal_frame());
-    let c = Completion::new_read(buf, complete);
+    let c = Completion::new(crate::io::CompletionType::Read(
+        crate::io::ReadCompletion::new(buf, complete),
+    ));
     let c = io.pread(offset, c)?;
     Ok(c)
 }
@@ -2150,7 +2148,9 @@ pub fn begin_read_wal_frame<F: File + ?Sized>(
         }
         PageTransform::None => complete,
     };
-    let c = Completion::new_read(buf, complete);
+    let c = Completion::new(crate::io::CompletionType::Read(
+        crate::io::ReadCompletion::new(buf, complete),
+    ));
     start_in_group(group, c, |c| io.pread(offset, c))
 }
 

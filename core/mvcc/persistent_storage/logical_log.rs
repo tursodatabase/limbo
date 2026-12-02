@@ -242,7 +242,7 @@ use crate::turso_assert;
 use crate::types::IOResultOr;
 use crate::{
     alloc::ConcurrentAllocator,
-    io::{start_in_group, CompletionGroup, ReadComplete},
+    io::{start_in_group, CompletionGroup},
     io_yield_one,
     mvcc::database::{LogRecord, MVTableId, Row, RowID, RowKey, RowVersion, SortableIndexKey},
     return_if_io,
@@ -3026,7 +3026,7 @@ impl StreamingLogicalLogReader {
             let header_buf = Arc::new(Buffer::new_temporary(len));
             let out = Arc::new(RwLock::new(Vec::with_capacity(len)));
             let out_clone = out.clone();
-            let completion: Box<ReadComplete> = Box::new(move |res| {
+            let c = Completion::new_read(header_buf, move |res| {
                 let out = out_clone.clone();
                 let mut out = out.write();
                 let Ok((buf, bytes_read)) = res else {
@@ -3038,7 +3038,6 @@ impl StreamingLogicalLogReader {
                 }
                 None
             });
-            let c = Completion::new_read(header_buf, completion);
             let c = self.file.pread(pos, c)?;
             self.in_flight_read = Some(InFlightRead::Exact {
                 completion: c,
@@ -3140,7 +3139,7 @@ impl StreamingLogicalLogReader {
 
             let header_buf = Arc::new(Buffer::new_temporary(to_read));
             let buffer = self.buffer.clone();
-            let completion: Box<ReadComplete> = Box::new(move |res| match res {
+            let c = Completion::new_read(header_buf, move |res| match res {
                 Ok((buf, bytes_read)) => {
                     let mut buffer = buffer.write();
                     let buf = buf.as_slice();
@@ -3151,7 +3150,6 @@ impl StreamingLogicalLogReader {
                 }
                 Err(err) => Some(err),
             });
-            let c = Completion::new_read(header_buf, completion);
             let c = self.file.pread(self.offset as u64, c)?;
             self.in_flight_read = Some(InFlightRead::Chunk {
                 completion: c,

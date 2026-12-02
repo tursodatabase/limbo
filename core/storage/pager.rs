@@ -2364,7 +2364,7 @@ impl Pager {
 
         let write_complete = {
             let buf_copy = buffer.clone();
-            Box::new(move |res: Result<i32, CompletionError>| {
+            move |res: Result<i32, CompletionError>| {
                 let Ok(bytes_written) = res else {
                     return;
                 };
@@ -2382,7 +2382,7 @@ impl Pager {
                 cur_savepoint
                     .write_offset
                     .fetch_add(page_size as u64 + 4, Ordering::SeqCst);
-            })
+            }
         };
         let c = Completion::new_write(write_complete);
 
@@ -5435,13 +5435,11 @@ impl Pager {
                     if read.completion.is_none() {
                         let header_buf = read.header_buf.clone();
                         let bytes_read = read.bytes_read.clone();
-                        let completion = Completion::new_read(header_buf, {
-                            Box::new(move |res| {
-                                if let Ok((_buf, count)) = res {
-                                    bytes_read.store(count as usize, Ordering::Release);
-                                }
-                                None
-                            })
+                        let completion = Completion::new_read(header_buf, move |res| {
+                            if let Ok((_buf, count)) = res {
+                                bytes_read.store(count as usize, Ordering::Release);
+                            }
+                            None
                         });
                         let c = if read.read_page {
                             self.db_file.read_page(
@@ -6769,8 +6767,7 @@ mod tests {
     #[test]
     fn checkpoint_reset_does_not_reuse_failed_header_read() {
         let pager = pager_with_cache_capacity(10, 2);
-        let completion =
-            Completion::new_read(Arc::new(Buffer::new_temporary(4096)), Box::new(|_| None));
+        let completion = Completion::new_read(Arc::new(Buffer::new_temporary(4096)), |_| None);
         completion.abort();
         *pager.header_ref_state.write() = super::HeaderRefState::CreateHeader {
             page: default_page1(None),
@@ -6920,8 +6917,7 @@ mod tests {
         let pager = pager_with_cache_capacity(5, 2);
         let page = Arc::new(Page::new(2));
         page.set_loaded();
-        let completion =
-            Completion::new_read(Arc::new(Buffer::new_temporary(4096)), Box::new(|_| None));
+        let completion = Completion::new_read(Arc::new(Buffer::new_temporary(4096)), |_| None);
         completion.error(CompletionError::PageCodecError { page_idx: 2 });
         *pager.cacheflush_state.write() = CacheFlushState::WaitingForRead {
             state: CollectingState::default(),

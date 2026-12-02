@@ -3883,7 +3883,7 @@ impl Wal for WalFile {
         let page_transform = self.io_ctx.read().page_transform().clone();
         let raw_buf = scratch_buf.unwrap_or_else(|| Arc::new(Buffer::new_temporary(total)));
 
-        let complete = Box::new(move |res: Result<(Arc<Buffer>, i32), CompletionError>| {
+        let complete = move |res: Result<(Arc<Buffer>, i32), CompletionError>| {
             let clear_slots_on_err = |slots: &[(PageRef, Arc<Buffer>)]| {
                 for (page, _) in slots {
                     page.clear_locked();
@@ -3976,7 +3976,7 @@ impl Wal for WalFile {
                 page.set_wal_tag(start_frame + i as u64, epoch);
             }
             None
-        });
+        };
 
         let c = Completion::new_read(raw_buf, complete);
         start_in_group(group, c, |c| self.coordination.wal_file()?.pread(offset, c))
@@ -5629,12 +5629,12 @@ fn read_exact_bytes_from_file(
         offset,
         Completion::new_read(read_buf.clone(), {
             let bytes_read = bytes_read.clone();
-            Box::new(move |res| {
+            move |res| {
                 if let Ok((_buf, count)) = res {
                     bytes_read.store(count as usize, Ordering::Release);
                 }
                 None
-            })
+            }
         }),
     )?;
     io.wait_for_completion(c)?;
@@ -5716,12 +5716,12 @@ fn read_database_identity_from_storage(
     let bytes_read = Arc::new(AtomicUsize::new(usize::MAX));
     let c = db_file.read_header(Completion::new_read(read_buf.clone(), {
         let bytes_read = bytes_read.clone();
-        Box::new(move |res| {
+        move |res| {
             if let Ok((_buf, count)) = res {
                 bytes_read.store(count as usize, Ordering::Release);
             }
             None
-        })
+        }
     }))?;
     io.wait_for_completion(c)?;
     if bytes_read.load(Ordering::Acquire) < DatabaseHeader::SIZE {

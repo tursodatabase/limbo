@@ -782,7 +782,7 @@ impl SortedChunk {
         let stored_buffer_copy = self.buffer.clone();
         let stored_buffer_len_copy = self.buffer_len.clone();
         let total_bytes_read_copy = self.total_bytes_read.clone();
-        let read_complete = Box::new(move |res: Result<(Arc<Buffer>, i32), CompletionError>| {
+        let read_complete = move |res: Result<(Arc<Buffer>, i32), CompletionError>| {
             let Ok((buf, bytes_read)) = res else {
                 return None;
             };
@@ -806,7 +806,7 @@ impl SortedChunk {
             stored_buffer_len_copy.store(stored_buf_len, atomic::Ordering::SeqCst);
             total_bytes_read_copy.fetch_add(bytes_read, atomic::Ordering::SeqCst);
             None
-        });
+        };
 
         let c = Completion::new_read(read_buffer_ref, read_complete);
         let offset =
@@ -844,7 +844,7 @@ impl SortedChunk {
 
         let buffer_ref_copy = buffer_ref.clone();
         let chunk_io_state_copy = self.io_state.clone();
-        let write_complete = Box::new(move |res: Result<i32, CompletionError>| {
+        let write_complete = move |res: Result<i32, CompletionError>| {
             let Ok(bytes_written) = res else {
                 *chunk_io_state_copy.write() = SortedChunkIOState::WriteError;
                 return;
@@ -856,7 +856,7 @@ impl SortedChunk {
             } else {
                 *chunk_io_state_copy.write() = SortedChunkIOState::WriteComplete;
             }
-        });
+        };
 
         let c = Completion::new_write(write_complete);
         let c = self.file.pwrite(self.start_offset, buffer_ref, c)?;

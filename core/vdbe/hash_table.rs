@@ -1581,7 +1581,7 @@ impl HashTable {
         io_state.set(SpillIOState::WaitingForWrite);
 
         let buffer_ref = Arc::new(buffer);
-        let write_complete = Box::new(move |res: Result<i32, crate::CompletionError>| match res {
+        let write_complete = move |res: Result<i32, crate::CompletionError>| match res {
             Ok(_) => {
                 tracing::trace!("Successfully wrote spilled partition to disk");
                 io_state.set(SpillIOState::WriteComplete);
@@ -1590,7 +1590,7 @@ impl HashTable {
                 tracing::error!("Error writing spilled partition to disk: {e:?}");
                 io_state.set(SpillIOState::Error);
             }
-        });
+        };
 
         let completion = Completion::new_write(write_complete);
         let file = spill_state.temp_file.file.clone();
@@ -1750,7 +1750,7 @@ impl HashTable {
         // Submit single I/O write
         let buffer_ref = Arc::new(buffer);
         let _buffer_ref_clone = buffer_ref.clone();
-        let write_complete = Box::new(move |res: Result<i32, crate::CompletionError>| match res {
+        let write_complete = move |res: Result<i32, crate::CompletionError>| match res {
             Ok(_) => {
                 let _buf = _buffer_ref_clone.clone();
                 tracing::trace!(
@@ -1767,7 +1767,7 @@ impl HashTable {
                     io_state.set(SpillIOState::Error);
                 }
             }
-        });
+        };
 
         let completion = Completion::new_write(write_complete);
         let file = spill_state.temp_file.file.clone();
@@ -2897,13 +2897,13 @@ impl HashTable {
 
         io_state.set(SpillIOState::WaitingForWrite);
         let buffer_ref = Arc::new(buffer);
-        let write_complete = Box::new(move |res: Result<i32, crate::CompletionError>| match res {
+        let write_complete = move |res: Result<i32, crate::CompletionError>| match res {
             Ok(_) => io_state.set(SpillIOState::WriteComplete),
             Err(e) => {
                 tracing::error!("Error writing probe partition to disk: {e:?}");
                 io_state.set(SpillIOState::Error);
             }
-        });
+        };
 
         let completion = Completion::new_write(write_complete);
         let file = probe_state.temp_file.file.clone();

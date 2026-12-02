@@ -173,61 +173,58 @@ impl DatabaseStorage for DatabaseFile {
                 let original_c = c;
                 let codec_context =
                     PageCodecContext::from_page_idx(page_idx, PageLocation::Database)?;
-                let decode_complete =
-                    Box::new(move |res: Result<(Arc<Buffer>, i32), CompletionError>| {
-                        let (buf, bytes_read) = match res {
-                            Ok((buf, bytes_read)) => (buf, bytes_read),
-                            Err(err) => {
-                                tracing::error!(err = ?err);
-                                original_c.error(err);
-                                return original_c.get_error();
-                            }
-                        };
-                        if bytes_read == 0 {
+                let decode_complete = move |res: Result<(Arc<Buffer>, i32), CompletionError>| {
+                    let (buf, bytes_read) = match res {
+                        Ok((buf, bytes_read)) => (buf, bytes_read),
+                        Err(err) => {
+                            tracing::error!(err = ?err);
+                            original_c.error(err);
+                            return original_c.get_error();
+                        }
+                    };
+                    if bytes_read == 0 {
+                        original_c.complete(bytes_read);
+                        return original_c.get_error();
+                    }
+                    turso_assert_greater_than!(
+                        bytes_read,
+                        0,
+                        "database: expected positive bytes for page codec page",
+                        { "page_idx": page_idx }
+                    );
+                    let expected = original_c.as_read().buf().len();
+                    if bytes_read as usize != expected {
+                        original_c.error(CompletionError::ShortRead {
+                            page_idx,
+                            expected,
+                            actual: bytes_read as usize,
+                        });
+                        return original_c.get_error();
+                    }
+                    let original_buf = original_c.as_read().buf();
+                    match page_codec.decode_page(
+                        codec_context,
+                        buf.as_slice(),
+                        original_buf.as_mut_slice(),
+                    ) {
+                        Ok(()) => {
                             original_c.complete(bytes_read);
-                            return original_c.get_error();
+                            original_c.get_error()
                         }
-                        turso_assert_greater_than!(
-                            bytes_read,
-                            0,
-                            "database: expected positive bytes for page codec page",
-                            { "page_idx": page_idx }
-                        );
-                        let expected = original_c.as_read().buf().len();
-                        if bytes_read as usize != expected {
-                            original_c.error(CompletionError::ShortRead {
-                                page_idx,
-                                expected,
-                                actual: bytes_read as usize,
-                            });
-                            return original_c.get_error();
+                        Err(e) => {
+                            tracing::error!(
+                                "Failed to decode page data for page_id={page_idx}: {e}"
+                            );
+                            turso_assert!(
+                                !original_c.failed(),
+                                "Original completion already has an error"
+                            );
+                            original_c
+                                .error(page_codec_completion_error(page_codec.as_ref(), page_idx));
+                            original_c.get_error()
                         }
-                        let original_buf = original_c.as_read().buf();
-                        match page_codec.decode_page(
-                            codec_context,
-                            buf.as_slice(),
-                            original_buf.as_mut_slice(),
-                        ) {
-                            Ok(()) => {
-                                original_c.complete(bytes_read);
-                                original_c.get_error()
-                            }
-                            Err(e) => {
-                                tracing::error!(
-                                    "Failed to decode page data for page_id={page_idx}: {e}"
-                                );
-                                turso_assert!(
-                                    !original_c.failed(),
-                                    "Original completion already has an error"
-                                );
-                                original_c.error(page_codec_completion_error(
-                                    page_codec.as_ref(),
-                                    page_idx,
-                                ));
-                                original_c.get_error()
-                            }
-                        }
-                    });
+                    }
+                };
                 let wrapped_completion = Completion::new_read(read_buffer, decode_complete);
                 self.file.pread(pos, wrapped_completion)
             }
@@ -236,38 +233,37 @@ impl DatabaseStorage for DatabaseFile {
                 let read_buffer = r.buf_arc();
                 let original_c = c.clone();
 
-                let verify_complete =
-                    Box::new(move |res: Result<(Arc<Buffer>, i32), CompletionError>| {
-                        let (buf, bytes_read) = match res {
-                            Ok((buf, bytes_read)) => (buf, bytes_read),
-                            Err(err) => {
-                                original_c.error(err);
-                                return original_c.get_error();
-                            }
-                        };
-                        if bytes_read <= 0 {
-                            tracing::trace!("Read page {page_idx} with {} bytes", bytes_read);
-                            original_c.complete(bytes_read);
+                let verify_complete = move |res: Result<(Arc<Buffer>, i32), CompletionError>| {
+                    let (buf, bytes_read) = match res {
+                        Ok((buf, bytes_read)) => (buf, bytes_read),
+                        Err(err) => {
+                            original_c.error(err);
                             return original_c.get_error();
                         }
-                        match checksum_ctx.verify_checksum(buf.as_mut_slice(), page_idx) {
-                            Ok(_) => {
-                                original_c.complete(bytes_read);
-                                original_c.get_error()
-                            }
-                            Err(e) => {
-                                tracing::error!(
-                                    "Failed to verify checksum for page_id={page_idx}: {e}"
-                                );
-                                turso_assert!(
-                                    !original_c.failed(),
-                                    "Original completion already has an error"
-                                );
-                                original_c.error(e);
-                                original_c.get_error()
-                            }
+                    };
+                    if bytes_read <= 0 {
+                        tracing::trace!("Read page {page_idx} with {} bytes", bytes_read);
+                        original_c.complete(bytes_read);
+                        return original_c.get_error();
+                    }
+                    match checksum_ctx.verify_checksum(buf.as_mut_slice(), page_idx) {
+                        Ok(_) => {
+                            original_c.complete(bytes_read);
+                            original_c.get_error()
                         }
-                    });
+                        Err(e) => {
+                            tracing::error!(
+                                "Failed to verify checksum for page_id={page_idx}: {e}"
+                            );
+                            turso_assert!(
+                                !original_c.failed(),
+                                "Original completion already has an error"
+                            );
+                            original_c.error(e);
+                            original_c.get_error()
+                        }
+                    }
+                };
 
                 let wrapped_completion = Completion::new_read(read_buffer, verify_complete);
                 self.file.pread(pos, wrapped_completion)
