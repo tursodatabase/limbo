@@ -154,12 +154,17 @@ fn keys_that_are_stored_columns<'e>(
                 return Ok(false);
             }
             let column_type = index_column_value_type(table, idx_col, resolver)?;
-            Ok(match (type_of(key, &env), column_type) {
-                (ExprType::Custom { type_def: a, .. }, ExprType::Custom { type_def: b, .. }) => {
-                    same_type_def(&a, &b) && a.decode().is_some()
+            match (type_of(key, &env), column_type) {
+                (ExprType::Custom { type_def: a, .. }, ExprType::Custom { type_def: b, .. })
+                    if same_type_def(&a, &b) =>
+                {
+                    Ok(resolver
+                        .schema()
+                        .resolve_type_unchecked(&a.name)?
+                        .is_some_and(|resolved| resolved.has_decode()))
                 }
-                _ => false,
-            })
+                _ => Ok(false),
+            }
         })
         .collect()
 }

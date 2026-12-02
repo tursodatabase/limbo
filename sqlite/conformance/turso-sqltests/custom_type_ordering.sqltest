@@ -1029,3 +1029,23 @@ expect {
     3
     1|0|0|SCAN t USING COVERING INDEX ti
 }
+
+# A domain over a type with a DECODE sorts and groups by the stored value, as
+# the type does.
+@requires strict "uses STRICT tables"
+test domain-over-a-type-with-decode-sorts-by-stored-value {
+    CREATE TYPE ci(value text) BASE text ENCODE value DECODE lower(value);
+    CREATE DOMAIN dom_ci AS ci;
+    CREATE TABLE t(id INTEGER PRIMARY KEY, c dom_ci) STRICT;
+    INSERT INTO t VALUES (1, 'a'), (2, 'B'), (3, 'b');
+    SELECT c FROM t ORDER BY c, id;
+    SELECT id FROM t ORDER BY c, id;
+}
+expect {
+    b
+    a
+    b
+    2
+    1
+    3
+}

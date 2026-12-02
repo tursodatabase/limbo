@@ -62,7 +62,11 @@ pub(crate) fn sort_key_stored_form_type(
     schema: &Schema,
 ) -> Option<std::sync::Arc<crate::schema::TypeDef>> {
     let (column, type_def) = result_column_custom_type_info(expr, referenced_tables, schema)?;
-    (!column.is_array() && type_def.decode().is_some()).then_some(type_def)
+    let ast::Expr::Column { table, .. } = expr else {
+        return None;
+    };
+    let (_, table) = referenced_tables.find_table_by_internal_id(*table)?;
+    (!column.is_array() && schema.column_has_decode(column, table.is_strict())).then_some(type_def)
 }
 
 // Metadata for handling ORDER BY operations
@@ -352,21 +356,12 @@ impl EmitOrderBy {
                     &plan.table_references,
                     t_ctx.resolver.schema(),
                 ) {
-                    if let Some(decode) = type_def.decode() {
-                        let skip_label = program.allocate_label();
-                        program.emit_insn(Insn::IsNull {
-                            reg,
-                            target_pc: skip_label,
-                        });
-                        super::expr::emit_conversion(
-                            program,
-                            &type_def,
-                            "DECODE",
-                            decode,
-                            reg,
-                            &t_ctx.resolver,
-                        )?;
-                        program.preassign_label_to_next_insn(skip_label);
+                    if let Some(resolved) = t_ctx
+                        .resolver
+                        .schema()
+                        .resolve_type_unchecked(&type_def.name)?
+                    {
+                        super::expr::emit_decode(program, &resolved, reg, &t_ctx.resolver)?;
                     }
                 }
             }
