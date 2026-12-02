@@ -1514,3 +1514,249 @@ module reachRootGuardFires {
     FixAlterRecovery = true
   ).* from "./MvccPassiveSchema"
 }
+
+// Expect NoLeakedPages to fail: a pass allocates new roots after an earlier committed pass fails before publish.
+// Invariants: NoLeakedPages
+module failedCommit {
+  import MvccPassiveSchema(
+    Objs = Set("t1"),
+    Pages = Set(2, 3),
+    Readers = Set(),
+    MaxTs = 2,
+    FixPublishFailedCommit = false,
+    FixStampAtPagerCommit = false,
+    FixCleanupPublishes = false,
+    CheckpointFailures = true,
+    MaxCheckpoints = 2,
+    Indexes = Set(),
+    IdxTable = "t1",
+    Alters = false,
+    GuardMatCheck = true,
+    GuardCoversBegin = true,
+    GuardCoversEnd = true,
+    GuardRetireOnDestroy = true,
+    GuardBindingGcLwm = true,
+    GuardAllocRetiresStale = true,
+    GuardOpenFallback = true,
+    GuardBusyOnUnpublished = true,
+    GuardGenerationGate = true,
+    GuardCookieCheck = true,
+    GuardPatchKeepsEnd = true,
+    GuardEndedCreated = true,
+    GuardFreedOnly = true,
+    GuardRefreshRoot = true,
+    GuardFrozenMark = true,
+    FixDisjointIds = true,
+    FixPersistIds = true,
+    FixHeaderCookieMax = true,
+    FixInnerTxChecks = true,
+    FixDdlRebases = true,
+    FixAlterPatch = true,
+    FixAlterRecovery = true
+  ).* from "./MvccPassiveSchema"
+}
+
+// Expect no error: the failed committed pass publishes before another pass allocates roots.
+// Invariants: TypeOK ReadsCorrect OpenCorrect NoSharedOwner RecoveryCorrect PagesAccounted CookieNotBehind KindsMatch NoLiveDestroy SchemaRowCurrent StampsAtOrAfterBinding GcNeverRunsUnderNewerBinding NoLeakedPages
+module failedCommitFixed {
+  import MvccPassiveSchema(
+    Objs = Set("t1"),
+    Pages = Set(2, 3),
+    Readers = Set(),
+    MaxTs = 2,
+    FixPublishFailedCommit = true,
+    FixStampAtPagerCommit = false,
+    FixCleanupPublishes = false,
+    CheckpointFailures = true,
+    MaxCheckpoints = 2,
+    Indexes = Set(),
+    IdxTable = "t1",
+    Alters = false,
+    GuardMatCheck = true,
+    GuardCoversBegin = true,
+    GuardCoversEnd = true,
+    GuardRetireOnDestroy = true,
+    GuardBindingGcLwm = true,
+    GuardAllocRetiresStale = true,
+    GuardOpenFallback = true,
+    GuardBusyOnUnpublished = true,
+    GuardGenerationGate = true,
+    GuardCookieCheck = true,
+    GuardPatchKeepsEnd = true,
+    GuardEndedCreated = true,
+    GuardFreedOnly = true,
+    GuardRefreshRoot = true,
+    GuardFrozenMark = true,
+    FixDisjointIds = true,
+    FixPersistIds = true,
+    FixHeaderCookieMax = true,
+    FixInnerTxChecks = true,
+    FixDdlRebases = true,
+    FixAlterPatch = true,
+    FixAlterRecovery = true
+  ).* from "./MvccPassiveSchema"
+}
+
+// Expect NeverFailsBeforePublish to fail: a pager commit allocates a root and fails before publish.
+// Invariants: NeverFailsBeforePublish
+module reachFailedCommit {
+  import MvccPassiveSchema(
+    Objs = Set("t1"),
+    Pages = Set(2, 3),
+    Readers = Set(),
+    MaxTs = 2,
+    FixPublishFailedCommit = false,
+    FixStampAtPagerCommit = false,
+    FixCleanupPublishes = false,
+    CheckpointFailures = true,
+    MaxCheckpoints = 2,
+    Indexes = Set(),
+    IdxTable = "t1",
+    Alters = false,
+    GuardMatCheck = true,
+    GuardCoversBegin = true,
+    GuardCoversEnd = true,
+    GuardRetireOnDestroy = true,
+    GuardBindingGcLwm = true,
+    GuardAllocRetiresStale = true,
+    GuardOpenFallback = true,
+    GuardBusyOnUnpublished = true,
+    GuardGenerationGate = true,
+    GuardCookieCheck = true,
+    GuardPatchKeepsEnd = true,
+    GuardEndedCreated = true,
+    GuardFreedOnly = true,
+    GuardRefreshRoot = true,
+    GuardFrozenMark = true,
+    FixDisjointIds = true,
+    FixPersistIds = true,
+    FixHeaderCookieMax = true,
+    FixInnerTxChecks = true,
+    FixDdlRebases = true,
+    FixAlterPatch = true,
+    FixAlterRecovery = true
+  ).* from "./MvccPassiveSchema"
+}
+
+// Expect NeverRepairsRoots to fail: a failed committed pass resumes and publishes its saved roots.
+// Invariants: NeverRepairsRoots
+module reachRepairedRoots {
+  import MvccPassiveSchema(
+    Objs = Set("t1"),
+    Pages = Set(2, 3),
+    Readers = Set(),
+    MaxTs = 2,
+    FixPublishFailedCommit = true,
+    FixStampAtPagerCommit = false,
+    FixCleanupPublishes = false,
+    CheckpointFailures = true,
+    MaxCheckpoints = 2,
+    Indexes = Set(),
+    IdxTable = "t1",
+    Alters = false,
+    GuardMatCheck = true,
+    GuardCoversBegin = true,
+    GuardCoversEnd = true,
+    GuardRetireOnDestroy = true,
+    GuardBindingGcLwm = true,
+    GuardAllocRetiresStale = true,
+    GuardOpenFallback = true,
+    GuardBusyOnUnpublished = true,
+    GuardGenerationGate = true,
+    GuardCookieCheck = true,
+    GuardPatchKeepsEnd = true,
+    GuardEndedCreated = true,
+    GuardFreedOnly = true,
+    GuardRefreshRoot = true,
+    GuardFrozenMark = true,
+    FixDisjointIds = true,
+    FixPersistIds = true,
+    FixHeaderCookieMax = true,
+    FixInnerTxChecks = true,
+    FixDdlRebases = true,
+    FixAlterPatch = true,
+    FixAlterRecovery = true
+  ).* from "./MvccPassiveSchema"
+}
+
+// Expect no error: cleanup publishes committed roots instead of losing them.
+// Invariants: TypeOK ReadsCorrect OpenCorrect NoSharedOwner RecoveryCorrect PagesAccounted CookieNotBehind KindsMatch NoLiveDestroy SchemaRowCurrent StampsAtOrAfterBinding GcNeverRunsUnderNewerBinding NoLeakedPages
+module rustFix {
+  import MvccPassiveSchema(
+    Objs = Set("t1"),
+    Pages = Set(2, 3),
+    Readers = Set("r1"),
+    MaxTs = 3,
+    FixPublishFailedCommit = false,
+    FixStampAtPagerCommit = true,
+    FixCleanupPublishes = true,
+    CheckpointFailures = true,
+    MaxCheckpoints = 2,
+    Indexes = Set(),
+    IdxTable = "t1",
+    Alters = false,
+    GuardMatCheck = true,
+    GuardCoversBegin = true,
+    GuardCoversEnd = true,
+    GuardRetireOnDestroy = true,
+    GuardBindingGcLwm = true,
+    GuardAllocRetiresStale = true,
+    GuardOpenFallback = true,
+    GuardBusyOnUnpublished = true,
+    GuardGenerationGate = true,
+    GuardCookieCheck = true,
+    GuardPatchKeepsEnd = true,
+    GuardEndedCreated = true,
+    GuardFreedOnly = true,
+    GuardRefreshRoot = true,
+    GuardFrozenMark = true,
+    FixDisjointIds = true,
+    FixPersistIds = true,
+    FixHeaderCookieMax = true,
+    FixInnerTxChecks = true,
+    FixDdlRebases = true,
+    FixAlterPatch = true,
+    FixAlterRecovery = true
+  ).* from "./MvccPassiveSchema"
+}
+
+// Expect NeverCleanupPublishes to fail: cleanup publishes roots from a failed committed pass.
+// Invariants: NeverCleanupPublishes
+module reachCleanupPublish {
+  import MvccPassiveSchema(
+    Objs = Set("t1"),
+    Pages = Set(2, 3),
+    Readers = Set("r1"),
+    MaxTs = 3,
+    FixPublishFailedCommit = false,
+    FixStampAtPagerCommit = true,
+    FixCleanupPublishes = true,
+    CheckpointFailures = true,
+    MaxCheckpoints = 2,
+    Indexes = Set(),
+    IdxTable = "t1",
+    Alters = false,
+    GuardMatCheck = true,
+    GuardCoversBegin = true,
+    GuardCoversEnd = true,
+    GuardRetireOnDestroy = true,
+    GuardBindingGcLwm = true,
+    GuardAllocRetiresStale = true,
+    GuardOpenFallback = true,
+    GuardBusyOnUnpublished = true,
+    GuardGenerationGate = true,
+    GuardCookieCheck = true,
+    GuardPatchKeepsEnd = true,
+    GuardEndedCreated = true,
+    GuardFreedOnly = true,
+    GuardRefreshRoot = true,
+    GuardFrozenMark = true,
+    FixDisjointIds = true,
+    FixPersistIds = true,
+    FixHeaderCookieMax = true,
+    FixInnerTxChecks = true,
+    FixDdlRebases = true,
+    FixAlterPatch = true,
+    FixAlterRecovery = true
+  ).* from "./MvccPassiveSchema"
+}
