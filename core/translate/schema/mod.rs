@@ -3306,7 +3306,7 @@ pub fn translate_create_domain(
     check_name_not_cast_to("domain", &normalized_name, resolver)?;
 
     // Validate base type exists — must be a primitive or a registered type
-    let base_normalized = normalize_ident(base_type);
+    let base_normalized = type_registry_key(base_type);
     let is_primitive = turso_macros::match_ignore_ascii_case!(match base_normalized.as_bytes() {
         b"INT" | b"INTEGER" | b"REAL" | b"TEXT" | b"BLOB" => true,
         _ => false,
@@ -3317,7 +3317,7 @@ pub fn translate_create_domain(
             .get_type_def_unchecked(&base_normalized)
             .is_none()
     {
-        bail_parse_error!("base type \"{base_type}\" does not exist");
+        bail_parse_error!("base type \"{base_normalized}\" does not exist");
     }
 
     // Validate no cycles — check if base type chain is acyclic

@@ -429,6 +429,17 @@ expect error {
 }
 
 @requires custom_types "uses CREATE DOMAIN"
+test domain-quoted-builtin-base {
+    CREATE DOMAIN small AS "INT" CHECK (value < 10);
+    CREATE TABLE t1(x small) STRICT;
+    INSERT INTO t1 VALUES (5);
+    SELECT x, typeof(x) FROM t1;
+}
+expect {
+    5|integer
+}
+
+@requires custom_types "uses CREATE DOMAIN"
 test domain-quoted-constraint-name {
     CREATE DOMAIN posint AS integer CONSTRAINT "must be positive" CHECK (value > 0);
     CREATE TABLE t1(x posint) STRICT;
