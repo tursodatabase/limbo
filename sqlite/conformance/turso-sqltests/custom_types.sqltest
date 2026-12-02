@@ -77,6 +77,33 @@ expect error {
     type name cannot be empty
 }
 
+test create-type-quoted-base-type {
+    CREATE TYPE c(value integer) BASE "INTEGER";
+    SELECT sql FROM __turso_internal_types WHERE name = 'c';
+}
+expect {
+    CREATE TYPE c(value integer) BASE integer
+}
+
+@requires strict "uses STRICT tables"
+test create-type-quoted-param-name-and-type {
+    CREATE TYPE c("value" "Integer", "my p" integer) BASE integer ENCODE value * 100 DECODE value / 100;
+    CREATE TABLE t(a c(3)) STRICT;
+    INSERT INTO t VALUES (5);
+    SELECT a, (SELECT sql FROM __turso_internal_types WHERE name = 'c') FROM t;
+}
+expect {
+    5|CREATE TYPE c(value "integer", "my p" integer) BASE integer ENCODE value * 100 DECODE value / 100
+}
+
+test create-type-bracket-quoted-param-type-and-base {
+    CREATE TYPE c(value [Integer]) BASE [integer] ENCODE value * 100 DECODE value / 100;
+    SELECT sql FROM __turso_internal_types WHERE name = 'c';
+}
+expect {
+    CREATE TYPE c(value [integer]) BASE integer ENCODE value * 100 DECODE value / 100
+}
+
 @requires strict "uses STRICT tables"
 test drop-type-if-exists {
     DROP TYPE IF EXISTS nonexistent;

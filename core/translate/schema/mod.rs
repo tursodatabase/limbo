@@ -3081,7 +3081,7 @@ fn build_create_type_sql(name: &str, body: &ast::CreateTypeBody) -> Result<Strin
                 let param_strs: Vec<String> = params
                     .iter()
                     .map(|p| match &p.ty {
-                        Some(ty) => format!("{} {}", quote_ident(&p.name), ty),
+                        Some(ty) => format!("{} {ty}", quote_ident(&p.name)),
                         None => quote_ident(&p.name),
                     })
                     .collect();

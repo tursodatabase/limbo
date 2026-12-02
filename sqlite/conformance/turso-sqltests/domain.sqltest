@@ -450,6 +450,19 @@ expect error {
 }
 
 @requires custom_types "uses CREATE DOMAIN"
+test domain-bracket-quoted-base {
+    CREATE TYPE [x y](value text) BASE text ENCODE value DECODE value;
+    CREATE DOMAIN d AS [x y];
+    CREATE DOMAIN e AS [integer] CHECK (value > 0);
+    CREATE TABLE t1(a d, b e) STRICT;
+    INSERT INTO t1 VALUES ('abc', 5);
+    SELECT a, b, typeof(b) FROM t1;
+}
+expect {
+    abc|5|integer
+}
+
+@requires custom_types "uses CREATE DOMAIN"
 test domain-drop-table-dep-ok {
     CREATE DOMAIN drop_d AS integer;
     CREATE TABLE t1(x drop_d) STRICT;

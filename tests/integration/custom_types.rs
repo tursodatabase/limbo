@@ -607,8 +607,9 @@ mod tests {
         assert_eq!(rows, vec![("neg".to_string(),)]);
     }
 
-    /// Quoted type and domain names are stored without their quotes, so the
-    /// stored SQL loads again after reopening and a DROP that spells the name
+    /// Quoted type, domain and parameter names are stored without their
+    /// quotes, and parameter types keep their quotes as written, so the stored
+    /// SQL loads again after reopening and a DROP that spells the name
     /// differently removes the stored row.
     #[test]
     fn test_quoted_type_names_persist_across_reopen() {
@@ -627,9 +628,13 @@ mod tests {
                 "CREATE TYPE \"My Cents\" BASE integer ENCODE value * 100 DECODE value / 100",
             )
             .unwrap();
+            conn.execute(
+                "CREATE TYPE \"Wrap\"(\"value\" \"my cents\") BASE \"integer\" ENCODE value + 1 DECODE value - 1",
+            )
+            .unwrap();
             conn.execute("CREATE DOMAIN \"pos\" AS integer CHECK (value > 0)")
                 .unwrap();
-            conn.execute("CREATE TABLE t(a \"my dom\", b \"my cents\") STRICT")
+            conn.execute("CREATE TABLE t(a \"my dom\", b \"my cents\", c wrap) STRICT")
                 .unwrap();
             conn.execute("DROP DOMAIN pos").unwrap();
             conn.close().unwrap();
@@ -641,16 +646,20 @@ mod tests {
             conn.exec_rows("SELECT name FROM __turso_internal_types ORDER BY name");
         assert_eq!(
             names,
-            vec![("my cents".to_string(),), ("my dom".to_string(),)]
+            vec![
+                ("my cents".to_string(),),
+                ("my dom".to_string(),),
+                ("wrap".to_string(),)
+            ]
         );
-        let err = conn.execute("INSERT INTO t VALUES (-1, 1)").unwrap_err();
+        let err = conn.execute("INSERT INTO t VALUES (-1, 1, 1)").unwrap_err();
         assert!(
             err.to_string().contains("CHECK constraint failed: is pos"),
             "{err}"
         );
-        conn.execute("INSERT INTO t VALUES (1, 42)").unwrap();
-        let rows: Vec<(i64, i64)> = conn.exec_rows("SELECT a, b FROM t");
-        assert_eq!(rows, vec![(1, 42)]);
+        conn.execute("INSERT INTO t VALUES (1, 42, 7)").unwrap();
+        let rows: Vec<(i64, i64, i64)> = conn.exec_rows("SELECT a, b, c FROM t");
+        assert_eq!(rows, vec![(1, 42, 7)]);
         conn.execute("CREATE DOMAIN pos AS text").unwrap();
     }
 

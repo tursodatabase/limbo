@@ -1816,7 +1816,8 @@ pub struct TypeOperator {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TypeParam {
     pub name: String,
-    /// Type annotation. None means untyped (backward compat).
+    /// Type annotation, with its quotes as written. None means untyped
+    /// (backward compat).
     pub ty: Option<String>,
 }
 

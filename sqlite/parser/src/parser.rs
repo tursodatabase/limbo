@@ -5253,16 +5253,13 @@ impl<'a> Parser<'a> {
             if tok.token_type == TK_LP {
                 eat_assert!(self, TK_LP);
                 loop {
-                    let param_tok = self.eat()?;
-                    let param_name = match param_tok {
-                        Some(t) if t.token_type == TK_ID => from_bytes(t.as_bytes()),
-                        _ => return Err(Error::ParseError("expected parameter name".to_owned())),
-                    };
+                    let param_name = self.parse_nm()?.as_str().to_owned();
                     // Check for optional type annotation (next token is ID, not comma/RP)
                     let param_ty = match self.peek()? {
-                        Some(t) if t.token_type == TK_ID => {
-                            let ty_tok = self.eat()?;
-                            Some(from_bytes(ty_tok.unwrap().as_bytes()).to_lowercase())
+                        // Keep the quotes as written, as for a column type:
+                        // core removes them when it looks the type up.
+                        Some(t) if matches!(t.token_type, TK_ID | TK_STRING | TK_LBRACKET) => {
+                            Some(self.parse_nm()?.as_ident().to_lowercase())
                         }
                         _ => None,
                     };
@@ -5293,9 +5290,10 @@ impl<'a> Parser<'a> {
             _ => return Err(Error::ParseError("expected BASE keyword".to_owned())),
         }
 
-        let base_type_tok = self.eat()?;
-        let base = match base_type_tok {
-            Some(tok) if tok.token_type == TK_ID => from_bytes(tok.as_bytes()).to_lowercase(),
+        let base = match self.peek()? {
+            Some(tok) if matches!(tok.token_type, TK_ID | TK_STRING | TK_LBRACKET) => {
+                self.parse_nm()?.as_str().to_lowercase()
+            }
             _ => return Err(Error::ParseError("expected base type name".to_owned())),
         };
 
@@ -5459,9 +5457,12 @@ impl<'a> Parser<'a> {
         eat_expect!(self, TK_AS);
 
         // Parse base type name (any identifier — primitive, custom type, or another domain)
-        let base_tok = self.eat()?;
-        let base_type = match base_tok {
-            Some(tok) if tok.token_type == TK_ID => from_bytes(tok.as_bytes()),
+        // Keep the quotes as written: the stored SQL repeats this text, and
+        // core removes the quotes when it looks the type up.
+        let base_type = match self.peek()? {
+            Some(tok) if matches!(tok.token_type, TK_ID | TK_STRING | TK_LBRACKET) => {
+                self.parse_nm()?.as_ident()
+            }
             _ => return Err(Error::ParseError("expected base type name".to_owned())),
         };
 
