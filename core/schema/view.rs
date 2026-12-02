@@ -494,21 +494,6 @@ fn view_merged_column(first_column: &ViewColumn) -> ViewColumn {
     }
 }
 
-fn deduplicate_view_column_name(column: &mut ViewColumn, counts: &mut HashMap<String, usize>) {
-    let name = column
-        .column
-        .name
-        .clone()
-        .unwrap_or_else(|| "?".to_string());
-    let count = counts.entry(normalize_ident(&name)).or_insert(0);
-    if *count > 0 {
-        column.column.name = Some(format!("{name}:{count}"));
-    } else {
-        column.column.name = Some(name);
-    }
-    *count += 1;
-}
-
 fn extract_view_columns_inner(
     namespace: NamespaceId,
     select_stmt: &ast::Select,
@@ -519,7 +504,6 @@ fn extract_view_columns_inner(
 
     let mut tables = Vec::new();
     let mut columns = Vec::new();
-    let mut column_name_counts = HashMap::default();
 
     let ast::OneSelect::Select {
         from,
@@ -547,7 +531,6 @@ fn extract_view_columns_inner(
                     .unwrap_or_else(|| expr.to_string());
                 let mut column = view_result_column(expr, &sources);
                 column.column.name = Some(name);
-                deduplicate_view_column_name(&mut column, &mut column_name_counts);
                 columns.push(column);
             }
             ast::ResultColumn::Star => {
@@ -562,10 +545,7 @@ fn extract_view_columns_inner(
                         ),
                     });
                 }
-                for mut column in expanded {
-                    deduplicate_view_column_name(&mut column, &mut column_name_counts);
-                    columns.push(column);
-                }
+                columns.extend(expanded);
             }
             ast::ResultColumn::TableStar(table_ref) => {
                 let qualifier = normalize_ident(table_ref.as_str());
@@ -580,14 +560,20 @@ fn extract_view_columns_inner(
                         .iter()
                         .filter(|column| !column.column.hidden())
                     {
-                        let mut column = view_star_column(&sources, source_index, source_column);
-                        deduplicate_view_column_name(&mut column, &mut column_name_counts);
-                        columns.push(column);
+                        columns.push(view_star_column(&sources, source_index, source_column));
                     }
                 }
             }
         }
     }
+
+    // A column without a name is named ?. The names are made unique as a
+    // FROM subquery makes them unique.
+    crate::translate::plan::make_column_names_unique(
+        columns
+            .iter_mut()
+            .map(|column| column.column.name.get_or_insert_with(|| "?".to_string())),
+    );
 
     Ok(ViewColumnSchema { tables, columns })
 }

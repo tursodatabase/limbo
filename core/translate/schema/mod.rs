@@ -13,7 +13,6 @@ use crate::dialect::{
     CreateVirtualTable, DropSchema, DropTable, DropType, TableText,
 };
 use crate::sync::Arc;
-use crate::HashMap;
 use crate::LimboError;
 
 use crate::ext::VTabImpl;
@@ -1037,21 +1036,12 @@ fn derive_ctas_schema(
         _ => None,
     };
 
-    // Collect names first, then deduplicate using SQLite's :N suffix convention.
+    // Collect names first, then make them unique as a FROM subquery does.
     let mut names: Vec<String> = result_columns
         .iter()
         .map(|col| col.name_or_expr(table_refs))
         .collect();
-
-    let mut seen: HashMap<String, usize> = HashMap::default();
-    for name in &mut names {
-        let lower = name.to_lowercase();
-        let count = seen.entry(lower).or_insert(0);
-        if *count > 0 {
-            *name = format!("{name}:{count}");
-        }
-        *count += 1;
-    }
+    crate::translate::plan::make_column_names_unique(&mut names);
 
     let mut sql_parts = Vec::with_capacity(result_columns.len());
     let mut col_defs = Vec::with_capacity(result_columns.len());
