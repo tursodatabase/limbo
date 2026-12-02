@@ -1062,6 +1062,7 @@ fn renamed_and_dropped_columns<'a>(
 ) {
     let mut renamed = Vec::new();
     let mut dropped = Vec::new();
+    let mut dropped_regular_column = false;
     let mut remote_columns = remote_columns.iter().peekable();
     for (index, local_column) in local_columns.iter().enumerate() {
         let local_name = &local_column.col_name;
@@ -1079,6 +1080,7 @@ fn renamed_and_dropped_columns<'a>(
             // This doesn't correctly handle a remote transaction that swaps two columns,
             // https://github.com/tursodatabase/turso/issues/9430 . But for now, this is the
             // best we can do. Note that this change didn't introduce the bug.
+            dropped_regular_column |= !is_generated(local_column);
             dropped.push(local_name);
         } else if local_columns[index..].iter().all(is_generated)
             && dropped
@@ -1094,6 +1096,22 @@ fn renamed_and_dropped_columns<'a>(
             // the column goes to the rename, as before: the remote can have
             // renamed it to the dropped name. A drop here would make the match
             // give that name to the next regular column, with its values.
+            dropped.push(local_name);
+        } else if !is_generated(remote_column)
+            && !dropped_regular_column
+            && local_columns[index..].iter().all(is_generated)
+        {
+            // The remote added the regular column `remote_name` where the local
+            // table has only generated columns left, for example after the
+            // remote dropped a generated column and added it again after the
+            // new column. A rename would make the generated column take the
+            // name of the regular column, so the replica would leave that
+            // column out of its row writes. The local columns from here on keep
+            // no values, so they are dropped and added again from the remote
+            // table, in its order. When a regular local column was dropped, the
+            // match before this column can be off, for example after the remote
+            // renamed columns in a chain. Then the column goes to the rename, as
+            // before, and the checks of the drop report the wrong match.
             dropped.push(local_name);
         } else {
             renamed.push((local_name, remote_name));

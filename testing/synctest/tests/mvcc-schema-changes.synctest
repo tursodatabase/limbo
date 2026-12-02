@@ -773,3 +773,37 @@ test rename-generated-column-to-name-of-renamed-column {
         1|10|2|20
     }
 }
+
+# The server drops the generated column at the end of the table, adds a regular column and
+# adds the generated column again, in one transaction. The client must not take its
+# generated column as renamed to the new regular column. The insert shows that the client
+# writes the new column.
+test add-regular-column-before-re-added-generated-column-in-one-transaction {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, s TEXT AS (a));
+    server exec INSERT INTO t (id, a) VALUES (1, 'Aa');
+    a init
+    server exec BEGIN;
+    server exec ALTER TABLE t DROP COLUMN s;
+    server exec ALTER TABLE t ADD COLUMN b TEXT;
+    server exec ALTER TABLE t ADD COLUMN s TEXT AS (a || b);
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT sql FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b TEXT, s TEXT AS (a || b))
+    }
+    server exec INSERT INTO t (id, a, b) VALUES (2, 'Bb', 'b2');
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT * FROM t ORDER BY 1;
+    expect {
+        1|Aa||
+        2|Bb|b2|Bbb2
+    }
+}
