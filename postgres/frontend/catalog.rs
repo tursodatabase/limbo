@@ -13,8 +13,10 @@ use turso_core::schema::RelationKind;
 use turso_core::{
     dialect::{
         call_builtin_scalar, identity_table_sql_marker, split_identity_table_sql_marker,
-        ClauseKind, ResultAliases, ScalarFuncContext, SortTermMatching, Visibility,
-        POSTGRES_TABLE_SQL_PREFIX,
+        BindingRules, ClauseScopes, CteBodyScope, ExistsResultAggregates, IndexTermColumns,
+        JoinConditionScope, QualifiedColumnSearch, ResultAliases, ScalarFuncContext,
+        SortTermMatching, StoredObjectNames, TableFunctionArgumentScope, UnknownQualifierError,
+        Visibility, POSTGRES_TABLE_SQL_PREFIX,
     },
     namespace::mangle_name,
     native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule},
@@ -63,6 +65,37 @@ const CONSTRAINT_OID_START: i64 = 1 << 30;
 
 #[derive(Debug)]
 pub struct PostgresDialect;
+
+/// The binding rules of PostgreSQL. [BindingRules] describes each rule and
+/// gives the PostgreSQL source that decides it.
+pub const POSTGRES_BINDING_RULES: BindingRules = BindingRules {
+    clauses: ClauseScopes {
+        where_clause: NO_RESULT_ALIASES,
+        on: NO_RESULT_ALIASES,
+        having: NO_RESULT_ALIASES,
+        group_by: RESULT_ALIAS_AS_WHOLE_TERM,
+        order_by: RESULT_ALIAS_AS_WHOLE_TERM,
+    },
+    qualified_column: QualifiedColumnSearch::StopsAtNearestTable,
+    unknown_qualifier: UnknownQualifierError::NoSuchTable,
+    table_function_arguments: TableFunctionArgumentScope::TablesOnTheLeft,
+    join_condition: JoinConditionScope::TablesSinceComma,
+    cte_body: CteBodyScope::WhereDefined,
+    exists_result_aggregates: ExistsResultAggregates::Checked,
+    sort_terms: SortTermMatching::Sql92,
+    index_term_columns: IndexTermColumns::QualifiedAllowed,
+    stored_object_names: StoredObjectNames::BoundAtCreate,
+};
+
+const NO_RESULT_ALIASES: Visibility = Visibility {
+    result_aliases: ResultAliases::None,
+    enclosing_queries: true,
+};
+
+const RESULT_ALIAS_AS_WHOLE_TERM: Visibility = Visibility {
+    result_aliases: ResultAliases::WholeTerm,
+    enclosing_queries: true,
+};
 
 impl Dialect for PostgresDialect {
     fn name(&self) -> &'static str {
@@ -359,42 +392,8 @@ impl Dialect for PostgresDialect {
         true
     }
 
-    fn qualified_column_uses_nearest_table_only(&self) -> bool {
-        true
-    }
-
-    fn table_function_arguments_read_only_earlier_tables(&self) -> bool {
-        true
-    }
-
-    fn join_condition_reads_only_tables_since_comma(&self) -> bool {
-        true
-    }
-
-    fn unknown_qualifier_is_missing_table(&self) -> bool {
-        true
-    }
-
-    fn clause_scope(&self, clause: ClauseKind) -> Visibility {
-        Visibility {
-            result_aliases: match clause {
-                ClauseKind::GroupBy | ClauseKind::OrderBy => ResultAliases::WholeTerm,
-                ClauseKind::Where | ClauseKind::On | ClauseKind::Having => ResultAliases::None,
-            },
-            enclosing_queries: true,
-        }
-    }
-
-    fn cte_body_sees_queries_around_its_use(&self) -> bool {
-        false
-    }
-
-    fn exists_checks_aggregates_of_its_result_columns(&self) -> bool {
-        true
-    }
-
-    fn binds_names_at_create(&self) -> bool {
-        true
+    fn binding_rules(&self) -> &'static BindingRules {
+        &POSTGRES_BINDING_RULES
     }
 
     fn relation_name_in_messages(
@@ -520,10 +519,6 @@ impl Dialect for PostgresDialect {
         out.push_str(&crate::text::encode_bytea(blob, true));
     }
 
-    fn sort_term_matching(&self) -> SortTermMatching {
-        SortTermMatching::Sql92
-    }
-
     fn constraint_errors_show_values(&self) -> bool {
         true
     }
@@ -571,10 +566,6 @@ impl Dialect for PostgresDialect {
     }
 
     fn converts_values_before_not_null(&self) -> bool {
-        true
-    }
-
-    fn allows_qualified_columns_in_index_terms(&self) -> bool {
         true
     }
 

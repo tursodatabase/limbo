@@ -1536,7 +1536,7 @@ fn bind_sort_term(
         return Ok(());
     }
     check_sort_name_is_one_output_column(expr, clause, plan, resolver)?;
-    let is_name = match resolver.catalog.dialect.sort_term_matching() {
+    let is_name = match resolver.binding_rules().sort_term_matching() {
         SortTermMatching::Sqlite => bare_name(skip_collate(expr)).is_some(),
         SortTermMatching::Sql92 => bare_name(expr).is_some(),
     };
@@ -1567,7 +1567,7 @@ pub(crate) fn clause_visibility<'a>(
     is_name: bool,
     result_columns: &'a [ResultSetColumn],
 ) -> (&'a [ResultSetColumn], bool) {
-    let visibility = resolver.catalog.dialect.clause_scope(clause);
+    let visibility = resolver.binding_rules().visibility(clause);
     let aliases = match visibility.result_aliases {
         ResultAliases::None => &[][..],
         ResultAliases::WholeTerm if !is_name => &[],
@@ -1745,7 +1745,7 @@ fn check_order_by_of_distinct_is_in_select_list(
     plan: &SelectPlan,
     resolver: &Resolver,
 ) -> Result<()> {
-    if resolver.catalog.dialect.sort_term_matching() == SortTermMatching::Sqlite {
+    if resolver.binding_rules().sort_term_matching() == SortTermMatching::Sqlite {
         return Ok(());
     }
     let is_in_select_list = |expr: &ast::Expr| {
@@ -1767,7 +1767,7 @@ fn check_sort_name_is_one_output_column(
     plan: &SelectPlan,
     resolver: &Resolver,
 ) -> Result<()> {
-    if resolver.catalog.dialect.sort_term_matching() == SortTermMatching::Sqlite {
+    if resolver.binding_rules().sort_term_matching() == SortTermMatching::Sqlite {
         return Ok(());
     }
     let Some(name) = bare_name(expr) else {
