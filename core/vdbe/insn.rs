@@ -67,14 +67,14 @@ impl Subprogram {
 
 /// Flags provided to comparison instructions (e.g. Eq, Ne) which determine behavior related to NULL values.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct CmpInsFlags(usize);
+pub struct CmpInsFlags(u8);
 
 impl CmpInsFlags {
-    const NULL_EQ: usize = 0x80;
-    const JUMP_IF_NULL: usize = 0x10;
-    const AFFINITY_MASK: usize = 0x47;
+    const NULL_EQ: u8 = 0x80;
+    const JUMP_IF_NULL: u8 = 0x10;
+    const AFFINITY_MASK: u8 = 0x47;
 
-    fn has(&self, flag: usize) -> bool {
+    fn has(&self, flag: u8) -> bool {
         (self.0 & flag) != 0
     }
 
@@ -97,13 +97,13 @@ impl CmpInsFlags {
     }
 
     pub fn with_affinity(mut self, affinity: Affinity) -> Self {
-        let aff_code = affinity.as_char_code() as usize;
+        let aff_code = affinity.as_char_code();
         self.0 = (self.0 & !Self::AFFINITY_MASK) | aff_code;
         self
     }
 
     pub fn get_affinity(&self) -> Affinity {
-        let aff_code = (self.0 & Self::AFFINITY_MASK) as u8;
+        let aff_code = self.0 & Self::AFFINITY_MASK;
         Affinity::from_char_code(aff_code)
     }
 }
@@ -276,6 +276,27 @@ impl From<BitSet> for NullMatchingMask {
     fn from(mask: BitSet) -> Self {
         Self((!mask.is_empty()).then(|| Box::new(mask)))
     }
+}
+
+/// Data for RenameTable instruction (boxed to keep Insn small).
+#[derive(Debug, Clone)]
+pub struct RenameTableData {
+    pub db: usize,
+    pub namespace: NamespaceId,
+    pub from: String,
+    pub to: String,
+}
+
+/// Data for SequenceComputeNext instruction (boxed to keep Insn small).
+#[derive(Debug, Clone)]
+pub struct SequenceComputeNextData {
+    pub db: usize,
+    pub namespace: NamespaceId,
+    pub seq_name: String,
+    pub in_value_reg: usize,
+    pub in_is_called_reg: usize,
+    pub was_empty_reg: usize,
+    pub out_value_reg: usize,
 }
 
 /// Data for AddColumn instruction (boxed to keep Insn small).
@@ -1211,7 +1232,7 @@ pub enum Insn {
         on_error: Option<ResolveType>,
         /// If set, read the error description from this register instead of
         /// the static `description` field (used by RAISE with expression messages).
-        description_reg: Option<usize>,
+        description_reg: Option<u32>,
     },
 
     /// Halt the program if P3 is null.
@@ -1588,8 +1609,8 @@ pub enum Insn {
     /// Function
     Function {
         constant_mask: i32, // P1
-        start_reg: usize,   // P2, start of argument registers
-        dest: usize,        // P3
+        start_reg: u32,     // P2, start of argument registers
+        dest: u32,          // P3
         func: FuncCtx,      // P4
     },
 
@@ -1934,13 +1955,7 @@ pub enum Insn {
     /// the backing table is empty, the next value is `start_value`. Returns
     /// `LimboError::SequenceExhausted` on overflow when `cycle` is false.
     SequenceComputeNext {
-        db: usize,
-        namespace: NamespaceId,
-        seq_name: String,
-        in_value_reg: usize,
-        in_is_called_reg: usize,
-        was_empty_reg: usize,
-        out_value_reg: usize,
+        data: Box<SequenceComputeNextData>,
     },
     /// Record this connection's currval for the sequence `seq_name` of
     /// database `db` after a successful nextval/setval. Pure synchronous
@@ -2210,10 +2225,7 @@ pub enum Insn {
         data: Box<IntegrityCkData>,
     },
     RenameTable {
-        db: usize,
-        namespace: NamespaceId,
-        from: String,
-        to: String,
+        data: Box<RenameTableData>,
     },
     DropColumn {
         db: usize,
@@ -2870,9 +2882,20 @@ mod tests {
         // variant past the current largest one silently degrades every query;
         // grow this bound only deliberately.
         assert!(
-            std::mem::size_of::<super::Insn>() <= 96,
+            std::mem::size_of::<super::Insn>() <= 64,
             "Insn grew to {} bytes",
             std::mem::size_of::<super::Insn>()
+        );
+    }
+
+    #[test]
+    fn test_register_size_does_not_grow() {
+        // Every statement allocates a contiguous slice of Registers; keeping
+        // rare variants boxed keeps the register file dense in L1 cache.
+        assert!(
+            std::mem::size_of::<crate::vdbe::Register>() <= 40,
+            "Register grew to {} bytes",
+            std::mem::size_of::<crate::vdbe::Register>()
         );
     }
 }

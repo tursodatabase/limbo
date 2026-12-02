@@ -945,8 +945,8 @@ pub(crate) fn emit_operator_call_on_registers(
 fn emit_function(program: &mut ProgramBuilder, call: &OperatorCall, start_reg: usize, dest: usize) {
     program.emit_insn(Insn::Function {
         constant_mask: 0,
-        start_reg,
-        dest,
+        start_reg: crate::vdbe::insn::to_u32(start_reg),
+        dest: crate::vdbe::insn::to_u32(dest),
         func: FuncCtx {
             func: call.func.clone(),
             arg_count: call.encode.len(),

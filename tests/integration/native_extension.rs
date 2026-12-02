@@ -1295,7 +1295,7 @@ fn live_aggregate_accumulators_cannot_be_copied() {
         Value::from_i64(17),
         Value::build_text("aggregate payload"),
     ]));
-    let external = Register::Aggregate(AggContext::External(ExternalAggState {
+    let external = Register::Aggregate(AggContext::External(Box::new(ExternalAggState {
         context: 0,
         state: std::ptr::null_mut(),
         argc: 2,
@@ -1303,7 +1303,7 @@ fn live_aggregate_accumulators_cannot_be_copied() {
         finalize_fn: unused_aggregate_finalize,
         aggregate_destructor: None,
         value_destructor: None,
-    }));
+    })));
     for source in [&builtin, &external, &original] {
         assert!(catch_unwind(AssertUnwindSafe(|| source.try_clone())).is_err());
         let mut destination = Register::Value(Value::from_i64(97));

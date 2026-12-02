@@ -1482,10 +1482,12 @@ pub fn translate_alter_table(
             });
 
             program.emit_insn(Insn::RenameTable {
-                db: database_id,
-                namespace: namespace.id,
-                from: table_name.to_owned(),
-                to: new_name.to_owned(),
+                data: Box::new(crate::vdbe::insn::RenameTableData {
+                    db: database_id,
+                    namespace: namespace.id,
+                    from: table_name.to_owned(),
+                    to: new_name.to_owned(),
+                }),
             });
         }
         body @ (ast::AlterTableBody::AlterColumn { .. }
@@ -2791,10 +2793,12 @@ fn translate_rename_virtual_table(
     });
 
     program.emit_insn(Insn::RenameTable {
-        db: database_id,
-        namespace: namespace.id,
-        from: old_name.to_owned(),
-        to: new_name_norm,
+        data: Box::new(crate::vdbe::insn::RenameTableData {
+            db: database_id,
+            namespace: namespace.id,
+            from: old_name.to_owned(),
+            to: new_name_norm,
+        }),
     });
 
     program.emit_insn(Insn::Close {

@@ -321,8 +321,8 @@ pub struct ProgramBuilder {
     /// What `Statement::get_column_type_info` reports for each result column. Only
     /// filled in when custom types are enabled.
     pub result_column_types: Vec<Option<crate::statement::ColumnTypeInfo>>,
-    /// Instruction, the function to execute it with, and its original index in the vector.
-    pub insns: Vec<(Insn, usize)>,
+    /// Bytecode instructions emitted so far.
+    pub insns: Vec<Insn>,
     /// Registry of materialized CTEs, keyed by cte_id.
     /// Used to share materialized data across multiple CTE references via OpenDup.
     materialized_ctes: HashMap<usize, MaterializedCteInfo>,
@@ -1233,7 +1233,7 @@ impl ProgramBuilder {
     pub fn has_emitted_program_call(&self) -> bool {
         self.insns
             .iter()
-            .any(|(insn, _)| matches!(insn, Insn::Program { .. }))
+            .any(|insn| matches!(insn, Insn::Program { .. }))
     }
 
     pub fn extend(&mut self, opts: &ProgramBuilderOpts) {
@@ -1616,7 +1616,7 @@ impl ProgramBuilder {
             self.emit_column_maybe_fused(cursor_id, column, dest, default);
             return;
         }
-        self.insns.push((insn, self.insns.len()));
+        self.insns.push(insn);
     }
 
     /// Whether a Halt or HaltIfNull with these operands raises an error that
@@ -1678,7 +1678,7 @@ impl ProgramBuilder {
         default: Option<Value>,
     ) {
         if self.column_run_fusable(cursor_id) && !self.label_targets_next_insn() {
-            if let Some((prev_insn, _)) = self.insns.last_mut() {
+            if let Some(prev_insn) = self.insns.last_mut() {
                 match prev_insn {
                     Insn::Column {
                         cursor_id: prev_cursor,
@@ -1715,15 +1715,12 @@ impl ProgramBuilder {
             }
         }
 
-        self.insns.push((
-            Insn::Column {
-                cursor_id,
-                column,
-                dest,
-                default,
-            },
-            self.insns.len(),
-        ));
+        self.insns.push(Insn::Column {
+            cursor_id,
+            column,
+            dest,
+            default,
+        });
     }
 
     fn column_run_fusable(&self, cursor_id: CursorID) -> bool {
@@ -1869,7 +1866,7 @@ impl ProgramBuilder {
         self.pop_current_parent_explain();
         if let (Some(cte_id), true) = (cte_id, self.mode.is_explain_query_plan()) {
             let node_ids: Vec<usize> = (insns_start..self.insns.len())
-                .filter(|&i| matches!(self.insns[i].0, Insn::Explain { .. }))
+                .filter(|&i| matches!(self.insns[i], Insn::Explain { .. }))
                 .collect();
             if !node_ids.is_empty() {
                 self.explain
@@ -1892,7 +1889,7 @@ impl ProgramBuilder {
         else {
             return;
         };
-        let (Insn::Explain { p2, .. }, _) = &self.insns[current] else {
+        let Insn::Explain { p2, .. } = &self.insns[current] else {
             unreachable!("current_parent_idx must point to an Explain insn");
         };
         let grandparent = *p2;
@@ -1930,42 +1927,45 @@ impl ProgramBuilder {
         // instructions back in the same buffer, so the instructions before the
         // first constant one stay where they are, and no second buffer for
         // the whole program is necessary.
-        // Since spans are sorted and non-overlapping, we track our position
-        // in the span list and never look back - O(n + m) total, where
-        // n = number of instructions, m = number of constant spans.
+        // Each walk over the spans is O(n + m), where n = number of
+        // instructions and m = number of constant spans.
         let len = self.insns.len();
-        // The spans are inclusive, so their lengths add up to the number of
-        // constant instructions. A `Vec` that starts empty copies all of its
-        // instructions each time it doubles.
-        let num_constant = self
-            .constant_spans
-            .iter()
-            .map(|&(start, end)| end.saturating_add(1).min(len).saturating_sub(start))
-            .sum::<usize>()
-            .min(len);
-        let mut constant = Vec::with_capacity(num_constant);
         let spans = &self.constant_spans;
+        // Spans can overlap, so their lengths do not give the number of
+        // constant instructions. The first walk counts them, so that the
+        // second walk knows the final position of each constant instruction.
         let mut span_idx = 0;
-        constant.extend(self.insns.extract_if(.., |&mut (_, idx)| {
-            // Advance past spans we've completely passed
-            while span_idx < spans.len() && spans[span_idx].1 < idx {
-                span_idx += 1;
-            }
-
-            // Check if current span contains this index
-            span_idx < spans.len() && spans[span_idx].0 <= idx
+        let num_non_constant = (0..len)
+            .filter(|&idx| !Self::insn_is_constant(spans, &mut span_idx, idx))
+            .count();
+        let mut constant = Vec::with_capacity(len - num_non_constant);
+        let mut old_to_new = vec![0usize; len];
+        let mut span_idx = 0;
+        let mut old_idx = 0;
+        let mut non_const_pos = 0;
+        let mut const_pos = num_non_constant;
+        constant.extend(self.insns.extract_if(.., |_| {
+            let idx = old_idx;
+            old_idx += 1;
+            let is_constant = Self::insn_is_constant(spans, &mut span_idx, idx);
+            let new_pos = if is_constant {
+                &mut const_pos
+            } else {
+                &mut non_const_pos
+            };
+            old_to_new[idx] = *new_pos;
+            *new_pos += 1;
+            is_constant
         }));
+        crate::turso_debug_assert!(
+            non_const_pos == num_non_constant && const_pos == len,
+            "both walks over the constant spans must classify each instruction the same way"
+        );
 
         // One more slot for the `Goto` that `epilogue` emits after the constant
         // instructions. Without it, a full buffer doubles for that push.
         self.insns.reserve_exact(constant.len() + 1);
         self.insns.extend(constant);
-
-        // Build old index -> new position mapping
-        let mut old_to_new = vec![0usize; self.insns.len()];
-        for (new_pos, (_, old_idx)) in self.insns.iter().enumerate() {
-            old_to_new[*old_idx] = new_pos;
-        }
 
         // A remapped anchor can be smaller than before, so the largest anchor
         // is found again.
@@ -1981,13 +1981,13 @@ impl ProgramBuilder {
 
         if self.mode.is_explain_query_plan() {
             for i in 0..self.insns.len() {
-                let (Insn::Explain { p2, .. }, _) = &self.insns[i] else {
+                let Insn::Explain { p2, .. } = &self.insns[i] else {
                     continue;
                 };
 
                 let new_p2 = p2.map(|old| old_to_new[old]);
 
-                let (Insn::Explain { p1, p2, .. }, _) = &mut self.insns[i] else {
+                let Insn::Explain { p1, p2, .. } = &mut self.insns[i] else {
                     unreachable!();
                 };
 
@@ -1998,6 +1998,16 @@ impl ProgramBuilder {
             let current_parent_idx = self.current_parent_idx_mut();
             *current_parent_idx = current_parent_idx.map(|old| old_to_new[old]);
         }
+    }
+
+    /// Tells if the instruction at `idx` is in a constant span. `span_idx` is
+    /// a cursor into the sorted `spans` that only moves forward, so the calls
+    /// must give each `idx` in increasing order, starting with `span_idx` at 0.
+    fn insn_is_constant(spans: &[(usize, usize)], span_idx: &mut usize, idx: usize) -> bool {
+        while *span_idx < spans.len() && spans[*span_idx].1 < idx {
+            *span_idx += 1;
+        }
+        *span_idx < spans.len() && spans[*span_idx].0 <= idx
     }
 
     pub const fn offset(&self) -> BranchOffset {
@@ -2079,7 +2089,7 @@ impl ProgramBuilder {
             }
             Ok(())
         };
-        for (insn, _) in self.insns.iter_mut() {
+        for insn in self.insns.iter_mut() {
             match insn {
                 Insn::Init { target_pc } => {
                     resolve(target_pc, "Init")?;
@@ -2812,7 +2822,7 @@ impl ProgramBuilder {
         self.resolve_labels()?;
 
         // Fill in the is_index field on Next and Prev, now that we know all cursor types
-        for (insn, _) in self.insns.iter_mut() {
+        for insn in self.insns.iter_mut() {
             if let Insn::Next {
                 cursor_id,
                 is_index,
@@ -2834,9 +2844,10 @@ impl ProgramBuilder {
         self.parameters.list.dedup();
 
         self.explain.build_ephemeral_cursors(&self.insns);
-        let destroys_btree = self.insns.iter().any(|(insn, _)| {
-            matches!(insn, Insn::Destroy { .. } | Insn::IndexMethodDestroy { .. })
-        });
+        let destroys_btree = self
+            .insns
+            .iter()
+            .any(|insn| matches!(insn, Insn::Destroy { .. } | Insn::IndexMethodDestroy { .. }));
 
         // Mirrors SQLite's: usesStmtJournal = isMultiWrite && mayAbort
         // Statement journals are only needed when a statement writes multiple rows AND could

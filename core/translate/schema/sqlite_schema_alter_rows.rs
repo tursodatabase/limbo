@@ -261,8 +261,8 @@ fn emit_rewrite_of_every_row(
         let out = program.alloc_registers(SQLITE_SCHEMA_COLUMN_COUNT);
         program.emit_insn(Insn::Function {
             constant_mask: 0,
-            start_reg: first_column,
-            dest: out,
+            start_reg: crate::vdbe::insn::to_u32(first_column),
+            dest: crate::vdbe::insn::to_u32(out),
             func: FuncCtx {
                 func: Func::AlterTable(func),
                 arg_count: SQLITE_SCHEMA_COLUMN_COUNT + arguments.len(),

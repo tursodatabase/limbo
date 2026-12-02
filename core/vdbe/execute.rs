@@ -4463,7 +4463,7 @@ pub fn op_halt(
     // (used by RAISE with expression-based error messages). Each statement
     // ends with a Halt, so the static description is borrowed, not copied.
     let desc = if let Some(reg) = description_reg {
-        std::borrow::Cow::Owned(state.registers[*reg].get_value().to_string())
+        std::borrow::Cow::Owned(state.registers[*reg as usize].get_value().to_string())
     } else {
         std::borrow::Cow::Borrowed(description.as_str())
     };
@@ -10731,6 +10731,8 @@ pub fn op_function(
         },
         insn
     );
+    let start_reg = &(*start_reg as usize);
+    let dest = &(*dest as usize);
     let arg_count = func.arg_count;
 
     match &func.func {
@@ -14781,18 +14783,16 @@ pub fn op_sequence_compute_next(
     connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
-    load_insn!(
-        SequenceComputeNext {
-            db,
-            namespace,
-            seq_name,
-            in_value_reg,
-            in_is_called_reg,
-            was_empty_reg,
-            out_value_reg,
-        },
-        insn
-    );
+    load_insn!(SequenceComputeNext { data }, insn);
+    let crate::vdbe::insn::SequenceComputeNextData {
+        db,
+        namespace,
+        seq_name,
+        in_value_reg,
+        in_is_called_reg,
+        was_empty_reg,
+        out_value_reg,
+    } = data.as_ref();
 
     let seq = connection
         .with_schema(*db, |s| s.get_sequence(*namespace, seq_name).cloned())
@@ -17305,15 +17305,13 @@ pub fn op_rename_table(
     connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
-    load_insn!(
-        RenameTable {
-            db,
-            namespace,
-            from,
-            to
-        },
-        insn
-    );
+    load_insn!(RenameTable { data }, insn);
+    let crate::vdbe::insn::RenameTableData {
+        db,
+        namespace,
+        from,
+        to,
+    } = data.as_ref();
 
     let normalized_from = normalize_ident(from.as_str());
     let normalized_to = normalize_ident(to.as_str());

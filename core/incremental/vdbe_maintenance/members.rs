@@ -140,8 +140,8 @@ pub(super) fn emit_member_columns(
     for column in 0..width {
         program.emit_insn(Insn::Function {
             constant_mask: 0,
-            start_reg: values_start + column,
-            dest: dest + width + column,
+            start_reg: crate::vdbe::insn::to_u32(values_start + column),
+            dest: crate::vdbe::insn::to_u32(dest + width + column),
             func: FuncCtx {
                 func: Func::Scalar(ScalarFunc::Typeof),
                 arg_count: 1,
