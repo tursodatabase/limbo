@@ -414,6 +414,7 @@ struct MaterializationSpec {
     mode: MaterializedBuildInputMode,
     prefix_tables: TableMask,
     key_exprs: Vec<Expr>,
+    key_stored: Vec<bool>,
     payload_columns: Vec<MaterializedColumnRef>,
 }
 
@@ -524,6 +525,19 @@ pub(crate) fn emit_materialized_build_inputs(
                     .iter()
                     .map(|key| key.get_build_expr(&plan.where_clause).clone())
                     .collect();
+                let key_stored = hash_join_op
+                    .join_keys
+                    .iter()
+                    .map(|key| {
+                        Ok(crate::translate::expr::stored_comparison_type(
+                            key.get_build_expr(&plan.where_clause),
+                            key.get_probe_expr(&plan.where_clause),
+                            Some(&plan.table_references),
+                            resolver,
+                        )?
+                        .is_some())
+                    })
+                    .collect::<Result<Vec<bool>>>()?;
                 let mode = MaterializedBuildInputMode::KeyPayload {
                     num_keys: key_exprs.len(),
                     payload_columns: payload_columns.clone(),
@@ -534,6 +548,7 @@ pub(crate) fn emit_materialized_build_inputs(
                     mode,
                     prefix_tables: included_tables,
                     key_exprs,
+                    key_stored,
                     payload_columns,
                 });
             } else {
@@ -545,6 +560,7 @@ pub(crate) fn emit_materialized_build_inputs(
                     mode: MaterializedBuildInputMode::RowidOnly,
                     prefix_tables: TableMask::default(),
                     key_exprs: Vec::new(),
+                    key_stored: Vec::new(),
                     payload_columns: Vec::new(),
                 });
             }
@@ -587,6 +603,7 @@ pub(crate) fn emit_materialized_build_inputs(
             ephemeral_table,
             &spec.mode,
             &spec.key_exprs,
+            &spec.key_stored,
             &spec.payload_columns,
             &build_inputs,
         )?;
@@ -939,6 +956,7 @@ fn build_materialized_build_input_plan(
     table: Arc<BTreeTable>,
     mode: &MaterializedBuildInputMode,
     key_exprs: &[Expr],
+    key_stored: &[bool],
     payload_columns: &[MaterializedColumnRef],
     materialized_build_inputs: &HashMap<usize, MaterializedBuildInput>,
 ) -> Result<SelectPlan> {
@@ -1126,14 +1144,14 @@ fn build_materialized_build_input_plan(
                 "materialized hash build input key count mismatch"
             );
             let mut result_columns: Vec<ResultSetColumn> = Vec::new();
-            for expr in key_exprs.iter() {
+            for (expr, stored) in key_exprs.iter().zip(key_stored) {
                 result_columns.push(ResultSetColumn {
                     expr: expr.clone(),
                     alias: None,
                     implicit_column_name: None,
                     contains_aggregates: false,
                     values_condition_type: None,
-                    holds_stored_value: false,
+                    holds_stored_value: *stored,
                 });
             }
             for payload in payload_columns.iter() {

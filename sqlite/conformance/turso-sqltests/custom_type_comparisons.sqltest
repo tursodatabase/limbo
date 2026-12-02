@@ -2672,3 +2672,24 @@ expect {
     2
     1
 }
+
+@requires strict "uses STRICT tables"
+test cmp-hash-join-compares-stored-values {
+    CREATE TYPE lossy_ci(value text) BASE text ENCODE value DECODE lower(value);
+    CREATE TABLE t(id INTEGER PRIMARY KEY, c lossy_ci, n numeric(10,2)) STRICT;
+    CREATE TABLE u(id INTEGER PRIMARY KEY, d lossy_ci, m numeric(10,2)) STRICT;
+    INSERT INTO t VALUES (1, 'A', 1), (2, 'a', 2.50), (3, 'B', 3);
+    INSERT INTO u VALUES (1, 'A', 1.0), (2, 'a', 2.5);
+    SELECT t.id, u.id FROM t JOIN u ON t.c = u.d ORDER BY 1, 2;
+    SELECT t.id, u.id FROM t JOIN u ON t.n = u.m ORDER BY 1, 2;
+    SELECT t.id, u.d FROM t LEFT JOIN u ON t.c = u.d ORDER BY 1, 2;
+}
+expect {
+    1|1
+    2|2
+    1|1
+    2|2
+    1|a
+    2|a
+    3|
+}

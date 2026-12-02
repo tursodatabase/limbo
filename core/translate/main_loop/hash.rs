@@ -2,7 +2,10 @@ use super::*;
 use crate::alloc::{TryClone, TursoIteratorExt};
 use crate::schema::GeneratedType;
 use crate::translate::emitter::HashLabels;
-use crate::translate::expr::{comparison_affinity, emit_table_column, maybe_apply_affinity};
+use crate::translate::expr::{
+    comparison_affinity, emit_table_column, maybe_apply_affinity, stored_comparison_type,
+    translate_compared_stored,
+};
 use crate::translate::expr_context::ExprContext;
 use crate::translate::plan::ColumnUsedMask;
 
@@ -340,11 +343,11 @@ impl<'a, 'plan> PreparedHashBuild<'a, 'plan> {
             }
         } else {
             for (idx, join_key) in planner.hash_join_op.join_keys.iter().enumerate() {
-                let build_expr = join_key.get_build_expr(planner.predicates);
-                translate_expr(
+                translate_join_key(
                     planner.program,
-                    Some(planner.table_references),
-                    build_expr,
+                    planner.table_references,
+                    join_key.get_build_expr(planner.predicates),
+                    join_key.get_probe_expr(planner.predicates),
                     build_key_start_reg + idx,
                     &planner.t_ctx.resolver,
                 )?;
@@ -672,11 +675,11 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
 
         let probe_key_start_reg = self.program.alloc_registers(num_keys);
         for (idx, join_key) in self.hash_join_op.join_keys.iter().enumerate() {
-            let probe_expr = join_key.get_probe_expr(self.predicates);
-            translate_expr(
+            translate_join_key(
                 self.program,
-                Some(self.table_references),
-                probe_expr,
+                self.table_references,
+                join_key.get_probe_expr(self.predicates),
+                join_key.get_build_expr(self.predicates),
                 probe_key_start_reg + idx,
                 &self.t_ctx.resolver,
             )?;
@@ -1176,6 +1179,29 @@ pub(super) fn emit_hash_join_unmatched_build_rows<'a>(
 
 /// The registers holding this hash join's payload, which the unmatched-row paths
 /// refill for every row they emit. Empty when the join carries no payload.
+/// Translates the key `key` of a hash join with `other` as the key on the other
+/// side: as the stored value when the join compares stored values.
+fn translate_join_key(
+    program: &mut ProgramBuilder,
+    table_references: &TableReferences,
+    key: &crate::ast::Expr,
+    other: &crate::ast::Expr,
+    reg: usize,
+    resolver: &Resolver,
+) -> Result<()> {
+    match stored_comparison_type(key, other, Some(table_references), resolver)? {
+        Some(resolved) => translate_compared_stored(
+            program,
+            Some(table_references),
+            key,
+            &resolved,
+            reg,
+            resolver,
+        ),
+        None => translate_expr(program, Some(table_references), key, reg, resolver).map(|_| ()),
+    }
+}
+
 fn payload_regs(start_reg: Option<usize>, num_payload: usize) -> Range<usize> {
     match start_reg {
         Some(start) => start..start + num_payload,
