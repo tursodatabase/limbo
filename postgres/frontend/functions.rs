@@ -1841,8 +1841,10 @@ fn write_json_element(element: &Value, kind: JsonElement, json: &mut String) -> 
         (JsonElement::Boolean, Value::Numeric(Numeric::Integer(0))) => json.push_str("false"),
         (JsonElement::Boolean, Value::Numeric(_)) => json.push_str("true"),
         (JsonElement::Json, Value::Text(text)) => json.push_str(text.as_str()),
-        // tursopg keeps a jsonb value as the text it was given, so it is read
-        // and written again in the form PostgreSQL gives it.
+        // A jsonb value that a column stores is in the form jsonb_out writes
+        // it. The value is read and written again all the same, so that a
+        // function whose jsonb result has another form does not give other
+        // JSON here.
         (JsonElement::Jsonb, Value::Text(text)) => {
             write_jsonb_text(&read_json_document(text.as_str())?, json)
         }
@@ -1882,6 +1884,14 @@ fn write_json_element(element: &Value, kind: JsonElement, json: &mut String) -> 
         (_, Value::Null) => json.push_str("null"),
     }
     Ok(())
+}
+
+/// The JSON document `json` in the form PostgreSQL's jsonb_out writes it,
+/// read with the errors of jsonb_in. It is the stored form of a jsonb value.
+pub(crate) fn jsonb_text(json: &str) -> Result<String> {
+    let mut text = String::new();
+    write_jsonb_text(&read_json_document(json)?, &mut text);
+    Ok(text)
 }
 
 /// Writes the jsonb value `node` as PostgreSQL's jsonb_out writes it: a space
