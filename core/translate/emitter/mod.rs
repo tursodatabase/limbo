@@ -110,6 +110,9 @@ pub struct CachedExprReg<'a> {
     pub expr: Cow<'a, ast::Expr>,
     pub reg: usize,
     pub needs_decode: bool,
+    /// The [Resolver::query_level] of the query that computes the aggregate
+    /// call `expr` into `reg`, or None if `expr` is not such a call.
+    pub aggregate_of_query_level: Option<usize>,
 }
 
 pub type CachedExprRegHit = (usize, bool);
@@ -146,6 +149,8 @@ pub struct Resolver<'a> {
     /// The `needs_custom_type_decode` flag is true for hash-join payload registers
     /// that contain raw encoded values and need DECODE applied when read.
     pub expr_to_reg_cache: Vec<CachedExprReg<'a>>,
+    /// The number of queries that the code being made is nested in.
+    pub(crate) query_level: usize,
     /// The column each register stands for, where column references were
     /// rewritten to Expr::Register: index expressions and partial index WHERE
     /// clauses during INSERT and UPDATE, UPSERT DO UPDATE, and NEW./OLD. in
@@ -434,6 +439,7 @@ impl<'a> Resolver<'a> {
             ),
             expr_to_reg_cache_enabled: false,
             expr_to_reg_cache: Vec::new(),
+            query_level: 0,
             register_columns: HashMap::default(),
             row_value_subqueries: Rc::default(),
             in_subquery_column_types: Rc::default(),
@@ -486,6 +492,7 @@ impl<'a> Resolver<'a> {
             catalog: self.catalog.fork(),
             expr_to_reg_cache_enabled: false,
             expr_to_reg_cache: Vec::new(),
+            query_level: self.query_level,
             register_columns: HashMap::default(),
             row_value_subqueries: self.row_value_subqueries.fork(),
             in_subquery_column_types: self.in_subquery_column_types.fork(),
@@ -508,6 +515,7 @@ impl<'a> Resolver<'a> {
             catalog: self.catalog.fork(),
             expr_to_reg_cache_enabled: self.expr_to_reg_cache_enabled,
             expr_to_reg_cache: self.expr_to_reg_cache.clone(),
+            query_level: self.query_level,
             register_columns: self.register_columns.clone(),
             row_value_subqueries: self.row_value_subqueries.fork(),
             in_subquery_column_types: self.in_subquery_column_types.fork(),
@@ -522,6 +530,15 @@ impl<'a> Resolver<'a> {
             role_is_not_superuser: self.role_is_not_superuser,
             row_security_role: self.row_security_role,
             origin: self.origin,
+        }
+    }
+
+    /// Forks the resolver to make the code of a subquery, one query level
+    /// deeper.
+    pub(crate) fn fork_for_subquery(&self) -> Resolver<'a> {
+        Resolver {
+            query_level: self.query_level + 1,
+            ..self.fork_with_expr_cache()
         }
     }
 
@@ -673,7 +690,36 @@ impl<'a> Resolver<'a> {
             expr,
             reg,
             needs_decode,
+            aggregate_of_query_level: None,
         });
+    }
+
+    /// Caches `reg` as the register of the aggregate call `expr`, which this
+    /// query computes.
+    pub(crate) fn cache_aggregate_reg(&mut self, expr: Cow<'a, ast::Expr>, reg: usize) {
+        self.expr_to_reg_cache.push(CachedExprReg {
+            expr,
+            reg,
+            needs_decode: false,
+            aggregate_of_query_level: Some(self.query_level),
+        });
+    }
+
+    /// Returns the register of the aggregate `call` that the query
+    /// `queries_out` queries out computes. Like SQLite's AggInfo of a
+    /// TK_AGG_FUNCTION, an equal aggregate of another query does not count.
+    pub(crate) fn resolve_aggregate_of_query_reg(
+        &self,
+        call: &ast::Expr,
+        queries_out: usize,
+    ) -> Option<CachedExprRegHit> {
+        let level = self.query_level.checked_sub(queries_out)?;
+        self.expr_to_reg_cache
+            .iter()
+            .rev()
+            .filter(|entry| entry.aggregate_of_query_level == Some(level))
+            .find(|entry| exprs_are_equivalent(call, &entry.expr))
+            .map(|entry| (entry.reg, entry.needs_decode))
     }
 
     pub fn resolve_collation(&self, name: &str) -> Result<TextCollation> {

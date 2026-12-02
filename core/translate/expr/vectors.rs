@@ -25,7 +25,7 @@ pub fn expr_vector_size(expr: &Expr) -> Result<usize> {
             }
             1
         }
-        Expr::Register { .. } | Expr::AggregateOfEnclosingQuery(_) => 1,
+        Expr::Register { .. } | Expr::AggregateOfEnclosingQuery { .. } => 1,
         Expr::Case {
             base,
             when_then_pairs,

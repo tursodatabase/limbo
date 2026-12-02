@@ -92,6 +92,9 @@ pub fn emit_query<'a>(
     plan: &'a mut SelectPlan,
     t_ctx: &mut TranslateCtx<'a>,
 ) -> Result<usize> {
+    if let Some(error) = plan.codegen_error.take() {
+        return Err(error);
+    }
     let after_main_loop_label = program.allocate_label();
     t_ctx.label_main_loop_end = Some(after_main_loop_label);
 
@@ -1201,6 +1204,7 @@ fn build_materialized_build_input_plan(
         estimated_output_rows: None,
         estimated_cost: None,
         simple_aggregate: None,
+        codegen_error: None,
     };
 
     prune_join_order_for_materialized_inputs(&mut materialize_plan, materialized_build_inputs)?;

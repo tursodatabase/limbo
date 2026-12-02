@@ -421,7 +421,7 @@ impl CrossDbCheckCtx<'_> {
                 ast::Expr::Between { .. }
                 | ast::Expr::Binary(..)
                 | ast::Expr::Register { .. }
-                | ast::Expr::AggregateOfEnclosingQuery(_)
+                | ast::Expr::AggregateOfEnclosingQuery { .. }
                 | ast::Expr::Case { .. }
                 | ast::Expr::Cast { .. }
                 | ast::Expr::Collate(..)

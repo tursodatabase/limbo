@@ -109,7 +109,7 @@ pub(crate) fn get_expr_affinity(expr: &ast::Expr, metadata: &impl ExprProperties
             .unwrap_or(Affinity::None),
         ast::Expr::Between { .. }
         | ast::Expr::Binary(..)
-        | ast::Expr::AggregateOfEnclosingQuery(_)
+        | ast::Expr::AggregateOfEnclosingQuery { .. }
         | ast::Expr::Case { .. }
         | ast::Expr::DoublyQualified(..)
         | ast::Expr::Exists(_)
@@ -164,7 +164,7 @@ pub(crate) fn expr_data_type(expr: &ast::Expr, metadata: &impl ExprProperties) -
         // TK_FUNCTION.
         ast::Expr::FunctionCall { .. }
         | ast::Expr::FunctionCallStar { .. }
-        | ast::Expr::AggregateOfEnclosingQuery(_)
+        | ast::Expr::AggregateOfEnclosingQuery { .. }
         | ast::Expr::MergedColumn(_)
         | ast::Expr::Variable(_) => StorageClassMask::all(),
         ast::Expr::Column { .. }

@@ -530,8 +530,10 @@ pub enum Expr {
     /// subquery that reads its value. Not SQL syntax. Like SQLite's
     /// TK_AGG_FUNCTION whose AggInfo belongs to an outer query, the subquery
     /// reads the value that the enclosing query computed for `call`, and
-    /// nothing reads inside `call` from the subquery.
-    AggregateOfEnclosingQuery(Box<Expr>),
+    /// nothing reads inside `call` from the subquery. `queries_out` is the
+    /// number of queries from the query of the expression out to the query
+    /// that computes `call`, as in the op2 of TK_AGG_FUNCTION.
+    AggregateOfEnclosingQuery { call: Box<Expr>, queries_out: usize },
     /// `CASE` expression
     Case {
         /// operand

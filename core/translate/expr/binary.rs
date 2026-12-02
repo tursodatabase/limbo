@@ -524,7 +524,7 @@ pub(crate) fn row_value_len(expr: &Expr) -> Result<usize> {
         | Expr::Qualified(..)
         | Expr::Raise(..)
         | Expr::Register { .. }
-        | Expr::AggregateOfEnclosingQuery(_)
+        | Expr::AggregateOfEnclosingQuery { .. }
         | Expr::RowId { .. }
         | Expr::Unary(..)
         | Expr::Variable(_) => 1,

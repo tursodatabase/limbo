@@ -385,7 +385,10 @@ fn plan_bound_subquery(
     {
         *order_by = None;
     }
-    let correlated = plan_has_outer_scope_dependency(plan);
+    // A subquery that reads an aggregate of an enclosing query, such as a
+    // copy of the alias of count(*), reads no column of it but still gets a
+    // new value for each row of that query.
+    let correlated = plan_has_outer_scope_dependency(plan) || subquery.reads_aggregate.is_some();
     if correlated {
         match subquery.origin {
             SubqueryOrigin::SelectLimitOffset => crate::bail_parse_error!(
@@ -1796,6 +1799,9 @@ fn new_subquery_translate_ctx<'a>(
     select_plan: &mut SelectPlan,
     t_ctx: &TranslateCtx<'a>,
 ) -> Result<Box<TranslateCtx<'a>>> {
+    // SQLite resolves a FROM clause subquery in the name context that
+    // contains its query (resolve.c, resolveSelectStep), so the subquery is
+    // at the query level of that query for the queries_out of an aggregate.
     let mut metadata = Box::new(TranslateCtx::new(
         program,
         t_ctx.resolver.fork_with_expr_cache(),
@@ -2070,11 +2076,15 @@ pub fn emit_non_from_clause_subquery(
             match plan {
                 Plan::Select(select_plan) => emit_program_for_select_with_resolver(
                     program,
-                    resolver.fork_with_expr_cache(),
+                    resolver.fork_for_subquery(),
                     *select_plan,
                 ),
                 mut compound @ Plan::CompoundSelect { .. } => {
-                    emit_program_for_compound_select(program, resolver, &mut compound)?;
+                    emit_program_for_compound_select(
+                        program,
+                        &resolver.fork_for_subquery(),
+                        &mut compound,
+                    )?;
                     Ok(())
                 }
                 _ => unreachable!("DML plans cannot be subqueries"),
@@ -2255,17 +2265,51 @@ fn assign_select_subquery_eval_phases(plan: &mut SelectPlan) -> Result<()> {
         // Binding marks a subquery that reads an aggregate this query computes.
         // It must run in the aggregate-output phase, after that aggregate has
         // been finalized into a register.
-        // In a query that computes no aggregate the subquery runs as any
-        // other, and finds no value for the aggregate, as in SQLite.
-        if subquery
+        // A subquery in a query that computes no aggregate, or outside the
+        // result columns, ORDER BY and HAVING (sqlite3Select), runs as any
+        // other and finds no value for the aggregate, as in SQLite.
+        let reads_aggregate_of_this_query = subquery
             .reads_aggregate
             .as_ref()
             .is_some_and(|(depth, _)| *depth == 0)
             && !plan.aggregates.is_empty()
-        {
-            // Binding refuses an aggregate in the arguments of an aggregate
-            // of the same query.
-            turso_assert!(!aggregate_subquery_ids.contains(&subquery.internal_id));
+            && matches!(
+                subquery.origin,
+                SubqueryOrigin::SelectList
+                    | SubqueryOrigin::SelectOrderBy
+                    | SubqueryOrigin::SelectHaving
+            );
+        if reads_aggregate_of_this_query && aggregate_subquery_ids.contains(&subquery.internal_id) {
+            // In the arguments of an aggregate of the same query, the
+            // subquery reads an aggregate that no query computes. SQLite
+            // codes the subquery with the arguments (AggStep), and its code
+            // reports the misuse (expr.c, TK_AGG_FUNCTION). SQLite codes each
+            // aggregate that it computes, also one in an ORDER BY that it
+            // drops or in an EXISTS query.
+            let (_, name) = subquery
+                .reads_aggregate
+                .as_ref()
+                .expect("the subquery reads an aggregate of this query");
+            let error = crate::LimboError::ParseError(format!("misuse of aggregate: {name}()"));
+            let SubqueryState::Unevaluated {
+                plan: Some(subquery_plan),
+            } = &mut subquery.state
+            else {
+                unreachable!("a subquery is planned before its phase is decided");
+            };
+            let held = match subquery_plan.as_mut() {
+                Plan::Select(select) => &mut select.codegen_error,
+                // The first SELECT of a compound is coded first.
+                Plan::CompoundSelect {
+                    left, right_most, ..
+                } => match left.first_mut() {
+                    Some((first, _)) => &mut first.codegen_error,
+                    None => &mut right_most.codegen_error,
+                },
+                _ => unreachable!("a subquery expression is a SELECT or a compound SELECT"),
+            };
+            held.get_or_insert(error);
+        } else if reads_aggregate_of_this_query {
             subquery.eval_phase = if has_grouped_output {
                 SubqueryEvalPhase::GroupedOutput
             } else {

@@ -306,6 +306,7 @@ fn split_window_layer(
         estimated_output_rows: None,
         estimated_cost: None,
         simple_aggregate: None,
+        codegen_error: None,
     });
     move_subqueries_read_by_inner_plan(outer_plan, &mut inner_plan)?;
     Ok((Box::new(current_window), inner_plan, subquery_id))
@@ -464,6 +465,12 @@ fn rewrite_terminal_expr(
                 | Expr::Exists(..)
                 | Expr::InSelect { .. }
                 | Expr::Subquery(..) => {
+                    // SQLite keeps a subquery in the outer query of the
+                    // rewrite (selectWindowRewriteExprCb), but computes the
+                    // aggregates in the inner query, so the code of an
+                    // aggregate of this query in the subquery reports the
+                    // misuse. Turso moves the subquery into the inner query,
+                    // where the code would find the aggregate.
                     if let Expr::SubqueryResult { subquery_id, .. } = expr {
                         let subquery = subqueries.iter().find(|s| s.internal_id == *subquery_id);
                         if let Some((0, name)) = subquery.and_then(|s| s.reads_aggregate.as_ref()) {

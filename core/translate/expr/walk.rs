@@ -171,7 +171,7 @@ where
                     | ast::Expr::Qualified(..)
                     | ast::Expr::Variable(_)
                     | ast::Expr::Register { .. }
-                    | ast::Expr::AggregateOfEnclosingQuery(_)
+                    | ast::Expr::AggregateOfEnclosingQuery { .. }
                     | ast::Expr::Default => {}
                     ast::Expr::FieldAccess { base, .. } => {
                         stack.push(WalkItem::Expr(base));
@@ -539,7 +539,7 @@ where
                     | ast::Expr::Qualified(..)
                     | ast::Expr::Variable(_)
                     | ast::Expr::Register { .. }
-                    | ast::Expr::AggregateOfEnclosingQuery(_)
+                    | ast::Expr::AggregateOfEnclosingQuery { .. }
                     | ast::Expr::Default => {}
                     ast::Expr::FieldAccess { base, .. } => {
                         stack.push(WalkItem::Expr(base));

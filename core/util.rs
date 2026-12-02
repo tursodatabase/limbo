@@ -878,7 +878,7 @@ fn exprs_match(
                             | Expr::InTable { .. }
                             | Expr::Subquery(_)
                             | Expr::MergedColumn(_)
-                            | Expr::AggregateOfEnclosingQuery(_)
+                            | Expr::AggregateOfEnclosingQuery { .. }
                     ),
                 "a schema expression has no subquery and no node of a statement"
             );

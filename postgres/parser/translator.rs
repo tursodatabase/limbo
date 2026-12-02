@@ -5614,8 +5614,16 @@ impl PostgreSQLTranslator {
             None => None,
         };
 
+        // OFFSET NULL stays in the query as OFFSET 0: it skips no row, but
+        // EXISTS evaluates the result columns of a query with OFFSET
+        // (simplify_EXISTS_query).
         let offset = match limit_offset {
-            Some(node) => self.translate_limit_value(node, "OFFSET", "0")?,
+            Some(node) => Some(
+                self.translate_limit_value(node, "OFFSET", "0")?
+                    .unwrap_or_else(|| {
+                        Box::new(ast::Expr::Literal(ast::Literal::Numeric("0".into())))
+                    }),
+            ),
             None => None,
         };
 

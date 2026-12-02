@@ -571,50 +571,24 @@ pub fn parse_where(
     program: &mut ProgramBuilder,
     connection: &crate::sync::Arc<crate::Connection>,
 ) -> Result<()> {
-    if let Some(where_expr) = where_clause {
-        let start_idx = out_where_clause.len();
-        break_predicate_at_and_boundaries(*where_expr, out_where_clause);
-        for expr in out_where_clause[start_idx..].iter_mut() {
-            rewrite_between_exprs(&mut expr.expr, Some(resolver))?;
-            bind_names_and_subqueries(
-                &mut expr.expr,
-                Some(table_references),
-                scope,
-                resolver,
-                program,
-                connection,
-            )?;
-        }
-        // BETWEEN in WHERE is rewritten to binary terms here so each side can be
+    if let Some(mut where_expr) = where_clause {
+        // BETWEEN is rewritten to binary terms here so each side can be
         // considered independently by constraint extraction and range planning.
-        // Re-break any ANDs that were created so they become separate WhereTerms for
-        // constraint extraction.
-        let mut i = start_idx;
-        while i < out_where_clause.len() {
-            if matches!(
-                &out_where_clause[i].expr,
-                Expr::Binary(_, ast::Operator::And, _)
-            ) {
-                let term = out_where_clause.remove(i);
-                let mut new_terms: Vec<WhereTerm> = Vec::new();
-                break_predicate_at_and_boundaries(term.expr, &mut new_terms);
-                // Preserve the source from the original term.
-                for new_term in new_terms.iter_mut() {
-                    new_term.origin = term.origin;
-                }
-                let count = new_terms.len();
-                for (j, new_term) in new_terms.into_iter().enumerate() {
-                    out_where_clause.insert(i + j, new_term);
-                }
-                i += count;
-            } else {
-                i += 1;
-            }
-        }
-        Ok(())
-    } else {
-        Ok(())
+        rewrite_between_exprs(&mut where_expr, Some(resolver))?;
+        // SQLite resolves the names of the whole WHERE expression in one walk
+        // (resolveSelectStep), and the order of the walk decides which error
+        // it reports. So the expression is split into terms after binding.
+        bind_names_and_subqueries(
+            &mut where_expr,
+            Some(table_references),
+            scope,
+            resolver,
+            program,
+            connection,
+        )?;
+        break_predicate_at_and_boundaries(*where_expr, out_where_clause);
     }
+    Ok(())
 }
 
 /// Binds the names of the ON terms in `where_terms`. They can name the tables

@@ -631,16 +631,35 @@ pub trait Dialect: Send + Sync + 'static {
         true
     }
 
-    /// Whether an aggregate in the result columns or the ORDER BY of an
-    /// EXISTS subquery is checked as if EXISTS evaluated it.
+    /// Whether EXISTS drops the result columns, the DISTINCT and the ORDER BY
+    /// of `query`, so that it never evaluates them.
     ///
-    /// SQLite reports a misused aggregate when it generates the code that
-    /// reads it (expr.c, TK_AGG_FUNCTION), and EXISTS generates no code for
-    /// its result columns or its ORDER BY (select.c, SRT_Exists). So
-    /// `SELECT a FROM t WHERE EXISTS (SELECT sum(t.a))` returns rows.
-    /// PostgreSQL checks every aggregate when it analyzes the query, and
-    /// PostgreSQL 18 reports 42803 for it.
-    fn exists_checks_aggregates_of_its_result_columns(&self) -> bool {
+    /// SQLite always drops them: it generates no code for the result columns
+    /// of EXISTS (select.c, selectInnerLoop with SRT_Exists) and drops its
+    /// ORDER BY (select.c, IgnorableDistinct). It also reports a misused
+    /// aggregate only when it generates the code that reads it (expr.c,
+    /// TK_AGG_FUNCTION), so `SELECT a FROM t WHERE EXISTS (SELECT sum(t.a))`
+    /// returns rows.
+    ///
+    /// PostgreSQL 18 drops them only when simplify_EXISTS_query
+    /// (subselect.c) accepts the query, and it runs the other queries as
+    /// they are. So `EXISTS (SELECT max(a), 1/0 FROM t)` fails.
+    fn exists_drops_result_columns(&self, query: &ExistsQuery) -> bool {
+        let _ = query;
+        true
+    }
+
+    /// Whether binding names stops at the first error.
+    /// - SQLite's resolver (resolve.c) goes on after an error, and each later
+    ///   error replaces the one before it (sqlite3ErrorMsg). It reports an
+    ///   aggregate that no query computes later, in the code that reads it
+    ///   (expr.c, TK_AGG_FUNCTION).
+    /// - PostgreSQL's parse analysis reports each error with ereport(ERROR),
+    ///   which leaves the statement at once (elog.c, errfinish), so the first
+    ///   error wins. A misused aggregate is one of these errors: 42803 from
+    ///   parse_agg.c, check_agglevels_and_constraints, when transformExpr
+    ///   reaches the call. Its planner never sees the statement.
+    fn binding_stops_at_first_error(&self) -> bool {
         false
     }
 
@@ -882,6 +901,23 @@ pub fn undefined_operator_message(op: &str, operand_types: &[String]) -> String 
         [left, right] => format!("operator does not exist: {left} {op} {right}"),
         _ => unreachable!("an operator has one or two operands"),
     }
+}
+
+/// The parts of the query of EXISTS that can make EXISTS evaluate its result
+/// columns. See [Dialect::exists_drops_result_columns].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ExistsQuery {
+    /// The query is a compound SELECT.
+    pub set_operation: bool,
+    /// The query has HAVING.
+    pub having: bool,
+    /// The query computes an aggregate or a window function. `None` before
+    /// the query is bound, when this is not known yet.
+    pub aggregates_or_windows: Option<bool>,
+    /// The query has OFFSET, also OFFSET NULL.
+    pub offset: bool,
+    /// The LIMIT of the query is the constant 0, or is not a constant.
+    pub limit_not_positive_constant: bool,
 }
 
 /// What a dialect decided for an operator.

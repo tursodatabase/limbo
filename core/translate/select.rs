@@ -7,7 +7,7 @@ use super::plan::{
 use crate::ast::ResultColumn;
 use crate::ast::SortOrder;
 use crate::ast::{self, CompoundSelect, Expr};
-use crate::dialect::{ClauseKind, ResultAliases};
+use crate::dialect::{ClauseKind, ExistsQuery, ResultAliases};
 use crate::schema::{Column, Table};
 use crate::stack::trace_stack;
 use crate::sync::Arc;
@@ -39,6 +39,7 @@ use crate::translate::window::plan_windows;
 use crate::util::{exprs_are_equivalent, exprs_are_equivalent_as_written, normalize_ident};
 use crate::vdbe::builder::ProgramBuilderOpts;
 use crate::vdbe::insn::Insn;
+use crate::HashSet;
 use crate::{vdbe::builder::ProgramBuilder, Result};
 use std::borrow::Cow;
 
@@ -698,6 +699,7 @@ fn finish_select_plan(
         estimated_output_rows: None,
         estimated_cost: None,
         simple_aggregate: None,
+        codegen_error: None,
     };
 
     // Like SQLite's resolveSelectStep, every name of every clause is bound
@@ -706,11 +708,13 @@ fn finish_select_plan(
     let subqueries = std::cell::RefCell::new(Vec::new());
     let first_scalar_subqueries = std::cell::RefCell::new(Vec::new());
     let aggregates = std::cell::RefCell::new(Vec::new());
+    let codegen_error = std::cell::RefCell::new(None);
     let scope = &BindScope {
         subqueries: Some(&subqueries),
         first_scalar_subqueries: Some(&first_scalar_subqueries),
         aggregates: Some(&aggregates),
         allows_aggregates: true,
+        codegen_error: Some(&codegen_error),
         ..*scope
     };
     // EXISTS only checks whether a row comes out, so ORDER BY and DISTINCT
@@ -729,6 +733,21 @@ fn finish_select_plan(
         plan.query_destination,
         QueryDestination::ExistsSubqueryResult { .. }
     ) && !offset_counts_distinct_on_groups;
+    let exists_query = ExistsQuery {
+        offset: limit.as_ref().is_some_and(|l| l.offset.is_some()),
+        limit_not_positive_constant: limit
+            .as_ref()
+            .is_some_and(|l| limit_is_not_positive_constant(&l.expr, resolver)),
+        having: group_by.as_ref().is_some_and(|g| g.having.is_some()),
+        // Binding finds the aggregates and the windows.
+        aggregates_or_windows: None,
+        ..ExistsQuery::default()
+    };
+    let bind_as_never_evaluated = columns_never_evaluated
+        && resolver
+            .catalog
+            .dialect
+            .exists_drops_result_columns(&exists_query);
     let mut named_windows: Vec<NamedWindowDef> = Vec::with_capacity(window_clause.len());
     {
         trace_stack!("bind_windows");
@@ -752,19 +771,6 @@ fn finish_select_plan(
                     )
                 })
                 .collect();
-            for expr in partition_by
-                .iter_mut()
-                .chain(order_by.iter_mut().map(|(expr, _, _)| expr))
-            {
-                bind_names_and_subqueries(
-                    expr,
-                    Some(&mut plan.table_references),
-                    scope,
-                    resolver,
-                    program,
-                    connection,
-                )?;
-            }
             // Chain a `w2 AS (w1 ORDER BY ...)` definition to its base
             // (sqlite3WindowChain, window.c:1276). SQLite's grammar
             // only chains within the WINDOW clause, so:
@@ -813,8 +819,32 @@ fn finish_select_plan(
                     partition_by,
                     order_by,
                 }),
+                names_bound: false,
             });
         }
+        // SQLite resolves the names in a named window only when a call uses
+        // the window: sqlite3WindowUpdate copies the window into the call,
+        // and resolveExprStep then resolves the copy (resolve.c:1315-1320).
+        // resolveSelectStep resolves the WINDOW clause itself only when it
+        // renames objects (resolve.c:1997). So a window that no call uses
+        // is dropped: it reports no error and computes no aggregate. The
+        // first call that uses a window binds it (bind_named_window).
+        let mut used_names = used_window_names(
+            columns
+                .iter()
+                .filter_map(|column| match column {
+                    ast::ResultColumn::Expr(expr, _) => Some(expr.as_ref()),
+                    _ => None,
+                })
+                .chain(order_by.iter().map(|column| column.expr.as_ref())),
+        )?;
+        // SQLite's parser puts each window at the front of the list, and
+        // windowFind (window.c:631) takes the first match, so a call uses the
+        // last window with its name. An earlier one is never resolved.
+        // A scan from the end keeps that window, and removes its name.
+        named_windows.reverse();
+        named_windows.retain(|named_window| used_names.remove(&named_window.name));
+        named_windows.reverse();
     }
     // The result columns and ORDER BY link their window function calls here.
     let windows = std::cell::RefCell::new((Vec::<Window>::new(), named_windows));
@@ -832,7 +862,7 @@ fn finish_select_plan(
                         Some(&mut plan.table_references),
                         &BindScope {
                             clause: SubqueryOrigin::SelectList,
-                            never_evaluated: columns_never_evaluated,
+                            never_evaluated: bind_as_never_evaluated,
                             windows: Some(&windows),
                             ..*scope
                         },
@@ -870,6 +900,10 @@ fn finish_select_plan(
     let mut having_predicates = None;
     let mut key = Vec::with_capacity(order_by.len());
     let aggregates_before_order_by;
+    let order_by_codegen_error = std::cell::RefCell::new(None);
+    // The error that the code of each ORDER BY term reports, in the order of
+    // `key`.
+    let mut order_by_errors: Vec<Option<crate::LimboError>> = Vec::with_capacity(order_by.len());
     {
         trace_stack!("bind_clauses");
         // Like SQLite's resolveSelectStep, only an aggregate query can call
@@ -1003,10 +1037,15 @@ fn finish_select_plan(
         aggregates_before_order_by = aggregates.borrow().len();
         // Like SQLite's sqlite3Select, only an aggregate query computes the
         // aggregates of its ORDER BY (select.c, sqlite3ExprAnalyzeAggList).
+        // SQLite drops the ORDER BY of an EXISTS query before it resolves the
+        // query (select.c:7475, IgnorableDistinct), so it computes none of them.
+        // The ORDER BY holds its own error, as it is dropped when SQLite
+        // does not code it.
         let order_by_scope = BindScope {
+            codegen_error: Some(&order_by_codegen_error),
             clause: SubqueryOrigin::SelectOrderBy,
-            never_evaluated: columns_never_evaluated,
-            aggregates: allows_aggregates.then_some(&aggregates),
+            never_evaluated: bind_as_never_evaluated,
+            aggregates: (allows_aggregates && !bind_as_never_evaluated).then_some(&aggregates),
             windows: Some(&windows),
             ..*scope
         };
@@ -1021,6 +1060,7 @@ fn finish_select_plan(
                 connection,
             )?;
             key.push((o.expr, o.order.unwrap_or(ast::SortOrder::Asc), o.nulls));
+            order_by_errors.push(order_by_codegen_error.take());
         }
         if let Some(ast::SelectDistinctness::DistinctOn(distinct_on)) = &mut distinctness {
             for expr in distinct_on.iter_mut() {
@@ -1111,6 +1151,7 @@ fn finish_select_plan(
             .any(|(prev, _, _)| exprs_are_equivalent(prev, &key[i].0))
         {
             key.remove(i);
+            order_by_errors.remove(i);
         } else {
             i += 1;
         }
@@ -1128,8 +1169,15 @@ fn finish_select_plan(
     // This means we truncate the ORDER BY to just the rowid column.
     // We do this for SQLite compatibility - SQLite truncates before validating, so
     // even invalid constructions like ORDER BY rowid, a IN (SELECT a, b FROM t) pass.
-    let mut terms_cut_after_rowid = Vec::new();
-    if key.len() > 1 && plan.table_references.joined_tables().len() == 1 {
+    // SQLite cuts the terms when the table loop gives the ORDER BY
+    // (wherePathSatisfiesOrderBy). It sorts the rows of a GROUP BY, and the
+    // rows of the inner query of the window rewrite (window.c,
+    // sqlite3WindowRewrite), which have no rowid, so it cuts no term then.
+    if key.len() > 1
+        && plan.table_references.joined_tables().len() == 1
+        && !has_group_by
+        && windows.is_empty()
+    {
         let joined = &plan.table_references.joined_tables()[0];
         let table_id = joined.internal_id;
         let rowid_alias_col = joined
@@ -1149,8 +1197,27 @@ fn finish_select_plan(
             } => *table == table_id,
             _ => false,
         };
-        if first_is_rowid {
-            terms_cut_after_rowid = key.split_off(1);
+        // wherePathSatisfiesOrderBy finds a later term satisfied when it
+        // reads the table (sqlite3WhereExprUsage), or reads no table and is a
+        // constant. A term such as random() or a subquery that reads no
+        // table is not, and then SQLite sorts by every term.
+        let later_terms_satisfied = || -> Result<bool> {
+            for (term, _, _) in &key[1..] {
+                let reads_table = !crate::translate::planner::table_mask_from_expr(
+                    term,
+                    &plan.table_references,
+                    &plan.non_from_clause_subqueries,
+                )?
+                .is_empty();
+                if !reads_table && !term.is_constant(resolver) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
+        if first_is_rowid && later_terms_satisfied()? {
+            key.truncate(1);
+            order_by_errors.truncate(1);
         }
     }
 
@@ -1170,30 +1237,10 @@ fn finish_select_plan(
         }
         let has_from = !plan.table_references.joined_tables().is_empty();
         // A query without FROM makes one row, so SQLite's sqlite3WhereBegin
-        // finds every ORDER BY term satisfied and never evaluates one.
-        if !has_from && !is_aggregate_query {
-            terms_cut_after_rowid = std::mem::take(&mut key);
-        }
-        // SQLite rejects an aggregate in the ORDER BY of a query that is not
-        // an aggregate query, such as SELECT f1 FROM t ORDER BY min(f1), when
-        // it evaluates the term, and reports the last one. A query without
-        // FROM evaluates no term, and the window rewrite evaluates also the
-        // terms after a rowid.
-        if !is_aggregate_query && !columns_never_evaluated {
-            let evaluated_cut_terms = match windows.is_empty() {
-                true => &[][..],
-                false => terms_cut_after_rowid.as_slice(),
-            };
-            let mut misused = None;
-            for (expr, _, _) in key.iter().chain(evaluated_cut_terms) {
-                walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
-                    misused = aggregate_call_name(e, resolver).or(misused);
-                    Ok(WalkControl::Continue)
-                })?;
-            }
-            if let Some(name) = misused {
-                crate::bail_parse_error!("misuse of aggregate: {}()", name);
-            }
+        // finds every ORDER BY term satisfied and never evaluates one. The
+        // window rewrite gives the query a FROM (window.c, sqlite3WindowRewrite).
+        if !has_from && !is_aggregate_query && windows.is_empty() {
+            key.clear();
         }
     }
     plan.order_by = key;
@@ -1218,6 +1265,40 @@ fn finish_select_plan(
         }
         plan.order_by.clear();
     }
+    // SQLite codes the ORDER BY terms that it keeps, after the other clauses.
+    // A term that it drops reports no error, and the subqueries in it are
+    // not coded.
+    // The DISTINCT ON terms are always coded.
+    let kept_terms = if plan.order_by.is_empty() {
+        0
+    } else {
+        order_by_errors.len()
+    };
+    let order_by_error = order_by_errors
+        .into_iter()
+        .take(kept_terms)
+        .chain(std::iter::once(order_by_codegen_error.take()))
+        .flatten()
+        .last();
+    if let Some(error) = order_by_error {
+        *codegen_error.borrow_mut() = Some(error);
+    }
+    let read = crate::translate::optimizer::collect_subquery_ids_from_exprs(
+        plan.result_columns
+            .iter()
+            .map(|column| &column.expr)
+            .chain(plan.order_by.iter().map(|(expr, _, _)| expr.as_ref()))
+            .chain(plan.aggregates.iter().flat_map(|agg| agg.input_exprs()))
+            .chain(windows.iter().flat_map(|window| {
+                window
+                    .partition_by
+                    .iter()
+                    .chain(window.order_by.iter().map(|(expr, _, _)| expr))
+            })),
+    )?;
+    plan.non_from_clause_subqueries.retain(|subquery| {
+        subquery.origin != SubqueryOrigin::SelectOrderBy || read.get(subquery.internal_id)
+    });
     let distinct_on_key_count = distinct_on_expr_count.min(plan.order_by.len());
     if distinct_on_key_count > 0 {
         check_distinct_on_can_run_after_the_sort(&plan, distinct_on_key_count, resolver)?;
@@ -1242,15 +1323,90 @@ fn finish_select_plan(
         );
     }
 
+    let computes_aggregates_or_windows = !plan.aggregates.is_empty() || !windows.is_empty();
+    let columns_never_evaluated = columns_never_evaluated
+        && resolver
+            .catalog
+            .dialect
+            .exists_drops_result_columns(&ExistsQuery {
+                aggregates_or_windows: Some(computes_aggregates_or_windows),
+                ..exists_query
+            });
     if columns_never_evaluated {
-        plan.order_by.clear();
         plan.distinctness = Distinctness::NonDistinct;
-        plan.non_from_clause_subqueries
-            .retain(|subquery| !subquery.never_evaluated);
+        // SQLite codes no result column of EXISTS (selectInnerLoop with
+        // SRT_Exists). It computes only the aggregates and the windows of the
+        // query. The aggregates are in `plan.aggregates`, and the window
+        // rewrite finds the window calls in the result columns. So only the
+        // window calls stay. Every other part becomes NULL, and the
+        // subqueries in it are removed below.
+        for column in plan.result_columns.iter_mut() {
+            keep_only_window_calls(&mut column.expr, &windows, |_| true)?;
+            column.contains_aggregates =
+                first_aggregate_without_over_clause(&column.expr, resolver)?.is_some();
+        }
+        // SQLite drops the ORDER BY of an EXISTS query before it codes the
+        // query, but the window calls in it are already linked to the query
+        // (sqlite3WindowLink). It links a call only when its window has the
+        // same definition as the window of the first call that it linked,
+        // and sqlite3WindowRewrite computes each linked call. So the ORDER BY
+        // keeps those calls until the window rewrite has found them.
+        let first_window = windows.first();
+        for (expr, _, _) in plan.order_by.iter_mut() {
+            keep_only_window_calls(expr, &windows, |window| {
+                first_window.is_some_and(|first| first.has_same_definition(window))
+            })?;
+        }
+        // A window call that no expression keeps is not computed.
+        for window in windows.iter_mut() {
+            let mut kept = vec![false; window.functions.len()];
+            let kept_exprs = plan
+                .result_columns
+                .iter()
+                .map(|column| &column.expr)
+                .chain(plan.order_by.iter().map(|(expr, _, _)| expr.as_ref()));
+            for expr in kept_exprs {
+                walk_expr(expr, &mut |e: &Expr| -> Result<WalkControl> {
+                    for (kept, function) in kept.iter_mut().zip(&window.functions) {
+                        *kept |= exprs_are_equivalent(e, &function.original_expr);
+                    }
+                    Ok(WalkControl::Continue)
+                })?;
+            }
+            let mut kept = kept.into_iter();
+            window
+                .functions
+                .retain(|_| kept.next().expect("one flag for each window function"));
+        }
+        // Only the subqueries that the aggregates and the windows read stay.
+        let read = crate::translate::optimizer::collect_subquery_ids_from_exprs(
+            plan.result_columns
+                .iter()
+                .map(|column| &column.expr)
+                .chain(plan.order_by.iter().map(|(expr, _, _)| expr.as_ref()))
+                .chain(plan.aggregates.iter().flat_map(|agg| agg.input_exprs()))
+                .chain(windows.iter().flat_map(|window| {
+                    window
+                        .partition_by
+                        .iter()
+                        .chain(window.order_by.iter().map(|(expr, _, _)| expr))
+                })),
+        )?;
+        plan.non_from_clause_subqueries.retain(|subquery| {
+            read.get(subquery.internal_id)
+                || !matches!(
+                    subquery.origin,
+                    SubqueryOrigin::SelectList | SubqueryOrigin::SelectOrderBy
+                )
+        });
     }
     if !windows.is_empty() {
         plan_windows(program, &mut plan, resolver, &mut windows)?;
     }
+    if columns_never_evaluated {
+        plan.order_by.clear();
+    }
+    plan.codegen_error = codegen_error.take();
     plan_subqueries_from_select_plan(program, &mut plan, resolver)?;
 
     {
@@ -1260,6 +1416,78 @@ fn finish_select_plan(
 
     // Return the unoptimized query plan
     Ok(Box::new(plan))
+}
+
+/// Whether a LIMIT is the constant 0, or is not a constant: it reads a
+/// subquery or calls a function such as random() that is not deterministic.
+// FIXME(pg-const-fold): PostgreSQL folds a constant LIMIT before it decides
+// (eval_const_expressions in simplify_EXISTS_query), so `LIMIT 1 - 1` counts
+// as 0. Turso does not fold LIMIT, so only the literal 0 counts. Constant
+// folding in the planner would replace this check.
+fn limit_is_not_positive_constant(limit: &Expr, resolver: &Resolver<'_>) -> bool {
+    if let Expr::Literal(ast::Literal::Numeric(value)) = limit {
+        return value.parse::<i64>().is_ok_and(|value| value <= 0);
+    }
+    !limit.is_constant(resolver)
+}
+
+/// The names of the named windows that the window calls in `exprs` use,
+/// directly or as the base of an inline window.
+fn used_window_names<'a>(exprs: impl Iterator<Item = &'a Expr>) -> Result<HashSet<String>> {
+    let mut names = HashSet::default();
+    for expr in exprs {
+        walk_expr(expr, &mut |expr: &Expr| -> Result<WalkControl> {
+            let (Expr::FunctionCall { filter_over, .. }
+            | Expr::FunctionCallStar { filter_over, .. }) = expr
+            else {
+                return Ok(WalkControl::Continue);
+            };
+            let name = match filter_over.over_clause.as_deref() {
+                Some(ast::Over::Name(name)) => Some(name),
+                Some(ast::Over::Window(window)) => window.base.as_ref(),
+                None => None,
+            };
+            names.extend(name.map(|name| normalize_ident(name.as_str())));
+            Ok(WalkControl::Continue)
+        })?;
+    }
+    Ok(names)
+}
+
+/// Replaces each part of `expr` with NULL, except the window calls in it for
+/// which `keep` returns true, given the window of the call in `windows`.
+fn keep_only_window_calls(
+    expr: &mut Expr,
+    windows: &[Window],
+    keep: impl Fn(&Window) -> bool,
+) -> Result<()> {
+    let window_of_call = |expr: &Expr| {
+        windows.iter().find(|window| {
+            window
+                .functions
+                .iter()
+                .any(|function| exprs_are_equivalent(&function.original_expr, expr))
+        })
+    };
+    walk_expr_mut(expr, &mut |expr: &mut Expr| -> Result<WalkControl> {
+        if let Some(window) = window_of_call(expr) {
+            if !keep(window) {
+                *expr = Expr::Literal(ast::Literal::Null);
+            }
+            return Ok(WalkControl::SkipChildren);
+        }
+        let mut has_window_call = false;
+        walk_expr(expr, &mut |e: &Expr| -> Result<WalkControl> {
+            has_window_call |= window_of_call(e).is_some();
+            Ok(WalkControl::Continue)
+        })?;
+        if has_window_call {
+            return Ok(WalkControl::Continue);
+        }
+        *expr = Expr::Literal(ast::Literal::Null);
+        Ok(WalkControl::SkipChildren)
+    })?;
+    Ok(())
 }
 
 /// Plans a VALUES clause. This function is not inlined, so that its large
@@ -1349,6 +1577,7 @@ fn prepare_values_plan(
         estimated_output_rows: None,
         estimated_cost: None,
         simple_aggregate: None,
+        codegen_error: None,
     };
 
     validate_expr_correct_column_counts(&plan)?;
@@ -2224,7 +2453,7 @@ pub fn emit_simple_count(
         .expect("simple count requires exactly one aggregate");
     t_ctx
         .resolver
-        .cache_expr_reg(Cow::Owned(agg.original_expr.clone()), target_reg, false);
+        .cache_aggregate_reg(Cow::Owned(agg.original_expr.clone()), target_reg);
     t_ctx.resolver.enable_expr_to_reg_cache();
 
     // The row counts against the LIMIT and OFFSET, which the arms of a
