@@ -379,26 +379,18 @@ fn gap_e_122_tursopg_returns_wrong_result_alter_table_adds_a_column_that_referen
     );
 }
 
-// E-123: DROP COLUMN of a foreign key column
-// tursopg: SQLSTATE 42601, the column cannot be dropped because the foreign
-// key names it.
-// PostgreSQL: drops the column and its foreign key. After that, user 1 can be
-// deleted.
 #[turso_macros::test]
-fn gap_e_123_tursopg_returns_wrong_result_drop_of_the_column_of_a_foreign_key_to_another_schema(
-    db: TempDatabase,
-) {
+fn drop_of_the_column_of_a_foreign_key_to_another_schema_drops_the_foreign_key(db: TempDatabase) {
     // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
     let conn = connect_to_users_and_profiles(&db);
 
     // WHEN: the column `user_id` of `profiles` is dropped.
-    let error = conn
-        .execute("ALTER TABLE profiles DROP COLUMN user_id")
-        .unwrap_err();
+    conn.execute("ALTER TABLE profiles DROP COLUMN user_id")
+        .unwrap();
 
-    // THEN: the statement fails, and the column and the foreign key stay.
-    assert_eq!(error.sqlstate, "42601");
-    assert_eq!(rows(&conn, "SELECT id, user_id FROM profiles"), "10|1");
+    // THEN: the column is gone, and user 1 can be deleted.
+    assert_eq!(rows(&conn, "SELECT id FROM profiles"), "10");
+    conn.execute("DELETE FROM auth.users WHERE id = 1").unwrap();
 }
 
 // E-124: ALTER TABLE SET SCHEMA
