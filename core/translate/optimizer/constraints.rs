@@ -335,11 +335,7 @@ pub(super) fn automatic_index_terms(
         let column = &columns[term
             .table_col_pos
             .expect("a term that can drive an index seek has a column")];
-        if schema.column_is_lossy(column, table.table.is_strict()) {
-            return false;
-        }
-        !column.index_order_differs_from_value_order(schema, table.table.is_strict())
-            || term.operator == ast::Operator::Equals.into()
+        !schema.column_is_lossy(column, table.table.is_strict())
     };
     let usable_constraints: SmallVec<[&Constraint; 4]> = constraints
         .constraints
@@ -1200,13 +1196,6 @@ pub fn table_constraints_from_where_clause(
                 }
                 if let Some(table_col_pos) = constraint.table_col_pos {
                     let constrained_column = &table_reference.table.columns()[table_col_pos];
-                    if constrained_column.index_order_differs_from_value_order(
-                        schema,
-                        table_reference.table.is_strict(),
-                    ) && constraint.operator != ast::Operator::Equals.into()
-                    {
-                        continue;
-                    }
                     let idx_col_aff = constrained_column.comparison_affinity();
                     if !constraint.satisfies_index_affinity(idx_col_aff) {
                         continue;

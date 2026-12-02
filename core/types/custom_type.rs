@@ -178,11 +178,6 @@ pub trait Type: Debug + Send + Sync {
         RangeOffsets::None
     }
 
-    /// Whether the stored form sorts in the same order as the values.
-    fn stored_form_sorts_in_value_order(&self) -> bool {
-        false
-    }
-
     /// FIXME(pg-catalog): This hand-codes the pg_cast entries from jsonb to boolean, smallint, integer, bigint, real, double precision and numeric. A lookup in a pg_cast table replaces this.
     /// Whether values of the type may be cast to number and boolean types, as
     /// PostgreSQL casts jsonb to the integer types, real, double precision,

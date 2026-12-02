@@ -149,7 +149,7 @@ The built-in `numeric` type uses both clauses: `ENCODE numeric_encode(value)` tu
 
 ### Sorting and comparing
 
-ORDER BY and indexes sort a custom type by its stored value, using SQLite's comparison for the base type. The comparison operators `=`, `<>`, `<`, `<=`, `>` and `>=`, `IS` and BETWEEN, also on row values, compare the stored values when each operand that is a value of the type is a column of a table, with or without parentheses or a unary plus, and the other is a string literal or parameter or a column of the same type. With `DECODE lower(value)` the values `'A'` and `'a'` are then different. A comparison with any other value of the type, such as a CAST or a subquery, compares the values DECODE returns. `x IN (list)` with a single value for `x` and `CASE x WHEN` do too. IN with a row value or a subquery, `nullif`, MIN and MAX still use the value DECODE returns. The two orders agree only when ENCODE keeps the order of its input, so a type with a DECODE must declare `OPERATOR '<'` to say that it does. Without it, ORDER BY on a column of the type fails with `type does not declare OPERATOR '<'`. A column of a type whose DECODE is anything other than `value` cannot be indexed or be any other key, with or without `OPERATOR '<'` (see [Restrictions](#restrictions)); for a type whose DECODE is just `value`, CREATE INDEX needs `OPERATOR '<'` like ORDER BY does. When ENCODE does not keep the order, ORDER BY follows the stored form:
+ORDER BY and indexes sort a custom type by its stored value, using SQLite's comparison for the base type. The comparison operators `=`, `<>`, `<`, `<=`, `>` and `>=`, `IS` and BETWEEN, also on row values, compare the stored values when each operand that is a value of the type is a column of a table, with or without parentheses or a unary plus, and the other is a string literal or parameter or a column of the same type. With `DECODE lower(value)` the values `'A'` and `'a'` are then different. A comparison with any other value of the type, such as a CAST or a subquery, compares the values DECODE returns. `x IN (list)` with a single value for `x` and `CASE x WHEN` do too. IN with a row value or a subquery, `nullif`, MIN and MAX still use the value DECODE returns. ORDER BY and CREATE INDEX need no declaration for this. A column of a type whose DECODE is anything other than `value` cannot be indexed or be any other key (see [Restrictions](#restrictions)). When ENCODE does not keep the order of its input, ORDER BY follows the stored form:
 
 ```sql
 CREATE TYPE reversed_text BASE text
@@ -198,7 +198,7 @@ The built-in types `date`, `numeric`, `smallint` and `bigint` have arithmetic op
 
 ### OPERATOR '<'
 
-`OPERATOR '<'`, with no function, says that the type can be sorted by its stored value (see [Sorting and comparing](#sorting-and-comparing)). It takes no function: `OPERATOR '<' f` fails with `OPERATOR '<' takes no function: a type that declares it sorts by its stored value`. It is the only OPERATOR clause CREATE TYPE accepts: `OPERATOR '+' f` fails with `CREATE TYPE does not accept OPERATOR '+': only OPERATOR '<' is supported`, and so do the other operators.
+`OPERATOR '<'`, with no function, is accepted and has no effect: every type is sorted by its stored value (see [Sorting and comparing](#sorting-and-comparing)). It takes no function: `OPERATOR '<' f` fails with `OPERATOR '<' takes no function: a type that declares it sorts by its stored value`. It is the only OPERATOR clause CREATE TYPE accepts: `OPERATOR '+' f` fails with `CREATE TYPE does not accept OPERATOR '+': only OPERATOR '<' is supported`, and so do the other operators.
 
 ### DEFAULT
 
@@ -662,7 +662,7 @@ INSERT INTO configs VALUES (2, 'not json');
 
 ### Unsigned Integer
 
-A non-negative integer type. The stored value is the integer itself, so it sorts in the same order and the type can declare `OPERATOR '<'`:
+A non-negative integer type. The stored value is the integer itself, so it sorts in the same order as the values:
 
 ```sql
 CREATE TYPE uint BASE integer

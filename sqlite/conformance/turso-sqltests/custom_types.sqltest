@@ -1020,9 +1020,9 @@ expect {
     1|changed|world
 }
 
-# A type with a DECODE and no OPERATOR '<' has no order to sort by.
+# A type with a DECODE and no OPERATOR '<' sorts by its stored value too.
 @requires strict "uses STRICT tables"
-test order-by-custom-type-without-lt {
+test order-by-custom-type-without-lt-sorts-by-stored-value {
     CREATE TYPE test_reverse BASE text ENCODE string_reverse(value) DECODE string_reverse(value);
     CREATE TABLE t1(val test_reverse) STRICT;
     INSERT INTO t1 VALUES ('apple');
@@ -1030,8 +1030,10 @@ test order-by-custom-type-without-lt {
     INSERT INTO t1 VALUES ('cherry');
     SELECT val FROM t1 ORDER BY val;
 }
-expect error {
-    cannot ORDER BY column 'val' of type 'test_reverse': type does not declare OPERATOR '<'
+expect {
+    banana
+    apple
+    cherry
 }
 
 # test_reverse stores reversed text: 'apple' -> 'elppa', 'banana' -> 'ananab'.

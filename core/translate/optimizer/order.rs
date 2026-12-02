@@ -1117,14 +1117,6 @@ fn index_columns_order_consumed<'a>(
             break;
         }
 
-        if let ColumnTarget::Column(col_no) = &target_col.target {
-            if let Some(col) = table_ref.table.columns().get(*col_no) {
-                if col.index_order_differs_from_value_order(schema, table_ref.table.is_strict()) {
-                    break;
-                }
-            }
-        }
-
         if target_col.collation != idx_col.collation {
             break;
         }

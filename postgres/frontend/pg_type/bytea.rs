@@ -41,10 +41,6 @@ impl Type for Bytea {
         }]
     }
 
-    fn stored_form_sorts_in_value_order(&self) -> bool {
-        true
-    }
-
     fn reads_as(&self) -> Option<StorageClass> {
         Some(StorageClass::Blob)
     }

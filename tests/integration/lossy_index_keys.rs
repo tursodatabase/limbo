@@ -114,12 +114,6 @@ struct TypeSpec {
     /// Names the refusal message may use for this type.
     names: &'static [&'static str],
     kind: Kind,
-    /// ORDER BY and window functions on the type work today (it declares
-    /// OPERATOR '<', has no DECODE, or is built in).
-    sortable: bool,
-    /// CREATE INDEX on the type is refused today with "type does not declare
-    /// OPERATOR '<'" (it has a DECODE but no OPERATOR '<').
-    index_needs_operator: bool,
     /// COLLATE on the type is refused with this message. Built-in types take a
     /// COLLATE as in SQLite; a custom type takes one only if it is stored as
     /// text, and an array never does.
@@ -181,8 +175,6 @@ fn types() -> Vec<TypeSpec> {
             base: "text",
             names: &["ci"],
             kind: Kind::Lossy,
-            sortable: true,
-            index_needs_operator: false,
             collation_error: None,
             is_domain: false,
             pool: text_pool,
@@ -194,8 +186,6 @@ fn types() -> Vec<TypeSpec> {
             base: "text",
             names: &["ci_plain"],
             kind: Kind::Lossy,
-            sortable: false,
-            index_needs_operator: true,
             collation_error: None,
             is_domain: false,
             pool: text_pool,
@@ -207,8 +197,6 @@ fn types() -> Vec<TypeSpec> {
             base: "real",
             names: &["round_t"],
             kind: Kind::Lossy,
-            sortable: true,
-            index_needs_operator: false,
             collation_error: Some("collations are not supported by type round_t"),
             is_domain: false,
             pool: &["1.2", "1.4", "2.6", "3.0", "2.4"],
@@ -220,8 +208,6 @@ fn types() -> Vec<TypeSpec> {
             base: "integer",
             names: &["case_t"],
             kind: Kind::Lossy,
-            sortable: true,
-            index_needs_operator: false,
             collation_error: Some("collations are not supported by type case_t"),
             is_domain: false,
             pool: &["-5", "-1", "0", "3", "7"],
@@ -233,8 +219,6 @@ fn types() -> Vec<TypeSpec> {
             base: "integer",
             names: &["abs_t"],
             kind: Kind::Lossy,
-            sortable: true,
-            index_needs_operator: false,
             collation_error: Some("collations are not supported by type abs_t"),
             is_domain: false,
             pool: &["-3", "3", "2", "-2", "5"],
@@ -248,8 +232,6 @@ fn types() -> Vec<TypeSpec> {
             base: "integer",
             names: &["neg_t"],
             kind: Kind::Lossy,
-            sortable: true,
-            index_needs_operator: false,
             collation_error: Some("collations are not supported by type neg_t"),
             is_domain: false,
             pool: &["1", "2", "3", "4", "5"],
@@ -261,8 +243,6 @@ fn types() -> Vec<TypeSpec> {
             base: "text",
             names: &["dom_ci", "ci"],
             kind: Kind::Lossy,
-            sortable: true,
-            index_needs_operator: false,
             collation_error: None,
             is_domain: true,
             pool: text_pool,
@@ -278,8 +258,6 @@ fn types() -> Vec<TypeSpec> {
             base: "text",
             names: &["dom_dom_ci", "dom_ci", "ci"],
             kind: Kind::Lossy,
-            sortable: true,
-            index_needs_operator: false,
             collation_error: None,
             is_domain: true,
             pool: text_pool,
@@ -292,8 +270,6 @@ fn types() -> Vec<TypeSpec> {
             base: "text",
             names: &[],
             kind: Kind::Allowed,
-            sortable: true,
-            index_needs_operator: false,
             collation_error: None,
             is_domain: false,
             pool: text_pool,
@@ -305,8 +281,6 @@ fn types() -> Vec<TypeSpec> {
             base: "integer",
             names: &[],
             kind: Kind::Allowed,
-            sortable: true,
-            index_needs_operator: false,
             collation_error: None,
             is_domain: false,
             pool: &["1", "2", "3", "10", "-4"],
@@ -318,8 +292,6 @@ fn types() -> Vec<TypeSpec> {
             base: "uuid",
             names: &[],
             kind: Kind::Allowed,
-            sortable: true,
-            index_needs_operator: false,
             collation_error: Some("collations are not supported by type uuid"),
             is_domain: false,
             pool: UUID_POOL,
@@ -332,8 +304,6 @@ fn types() -> Vec<TypeSpec> {
             base: "text",
             names: &[],
             kind: Kind::Allowed,
-            sortable: true,
-            index_needs_operator: false,
             collation_error: None,
             is_domain: false,
             pool: text_pool,
@@ -345,8 +315,6 @@ fn types() -> Vec<TypeSpec> {
             base: "text",
             names: &[],
             kind: Kind::Allowed,
-            sortable: false,
-            index_needs_operator: false,
             collation_error: None,
             is_domain: false,
             pool: text_pool,
@@ -358,8 +326,6 @@ fn types() -> Vec<TypeSpec> {
             base: "text",
             names: &[],
             kind: Kind::Allowed,
-            sortable: true,
-            index_needs_operator: false,
             collation_error: None,
             is_domain: false,
             pool: text_pool,
@@ -371,8 +337,6 @@ fn types() -> Vec<TypeSpec> {
             base: "text",
             names: &[],
             kind: Kind::Allowed,
-            sortable: false,
-            index_needs_operator: true,
             collation_error: None,
             is_domain: false,
             pool: text_pool,
@@ -384,8 +348,6 @@ fn types() -> Vec<TypeSpec> {
             base: "text",
             names: &[],
             kind: Kind::Allowed,
-            sortable: true,
-            index_needs_operator: false,
             collation_error: None,
             is_domain: true,
             pool: text_pool,
@@ -397,8 +359,6 @@ fn types() -> Vec<TypeSpec> {
             base: "integer",
             names: &[],
             kind: Kind::Allowed,
-            sortable: true,
-            index_needs_operator: false,
             collation_error: Some("collations are not supported by type dom_positive"),
             is_domain: true,
             pool: &["1", "2", "3", "10", "4"],
@@ -410,8 +370,6 @@ fn types() -> Vec<TypeSpec> {
             base: "uuid",
             names: &[],
             kind: Kind::Allowed,
-            sortable: true,
-            index_needs_operator: false,
             collation_error: Some("collations are not supported by type dom_uuid"),
             is_domain: true,
             pool: UUID_POOL,
@@ -424,8 +382,6 @@ fn types() -> Vec<TypeSpec> {
             base: "integer[]",
             names: &[],
             kind: Kind::Allowed,
-            sortable: true,
-            index_needs_operator: false,
             collation_error: Some("collations are not supported by type integer[]"),
             is_domain: false,
             pool: &["'{1,2}'", "'{1,3}'", "'{2}'", "'{1,2}'"],
@@ -437,8 +393,6 @@ fn types() -> Vec<TypeSpec> {
             base: "text[]",
             names: &["ci[]", "ci"],
             kind: Kind::Lossy,
-            sortable: true,
-            index_needs_operator: false,
             collation_error: Some("collations are not supported by type ci[]"),
             is_domain: false,
             pool: &["'{A}'", "'{a}'", "'{b}'", "'{B}'", "'{c}'"],
@@ -452,8 +406,6 @@ fn types() -> Vec<TypeSpec> {
             base: "text[]",
             names: &["dom_ci[]", "dom_ci", "ci"],
             kind: Kind::Lossy,
-            sortable: true,
-            index_needs_operator: false,
             collation_error: Some("collations are not supported by type dom_ci[]"),
             is_domain: true,
             pool: &["'{A}'", "'{a}'", "'{b}'", "'{B}'", "'{c}'"],
@@ -833,7 +785,9 @@ fn expectation(form: Form, ty: &TypeSpec, generated: Generated) -> Expect {
         Form::ColPk | Form::TblPk | Form::TblPkMulti | Form::FkReferenced
             if generated == Generated::Virtual =>
         {
-            Expect::RefuseExisting("generated column \"c\" cannot be part of the PRIMARY KEY".into())
+            Expect::RefuseExisting(
+                "generated column \"c\" cannot be part of the PRIMARY KEY".into(),
+            )
         }
         // `+c` compares as `c` does, so a key on it is a key on `c`.
         Form::IndexExprPlus if lossy => Expect::RefuseLossyKey,
@@ -866,21 +820,6 @@ fn expectation(form: Form, ty: &TypeSpec, generated: Generated) -> Expect {
         // This is checked before any key rule.
         Form::IndexCollate | Form::ColUniqueCollate if ty.collation_error.is_some() => {
             Expect::RefuseExisting(ty.collation_error.unwrap().into())
-        }
-        // A type with a DECODE and no OPERATOR '<' cannot be indexed today. Keep
-        // that exact message until OPERATOR '<' stops being required.
-        Form::IndexPlain
-        | Form::IndexParen
-        | Form::IndexCollate
-        | Form::IndexDesc
-        | Form::IndexMulti
-        | Form::IndexUnique
-            if ty.index_needs_operator =>
-        {
-            Expect::RefuseExisting(format!(
-                "cannot create index on column 'c' of type '{}': type does not declare OPERATOR '<'",
-                ty.name
-            ))
         }
         _ if lossy => Expect::RefuseLossyKey,
         _ => Expect::Allow,
@@ -991,8 +930,6 @@ fn source_only_types() -> Vec<TypeSpec> {
             base: "real",
             names: &[],
             kind: Kind::Allowed,
-            sortable: true,
-            index_needs_operator: false,
             collation_error: None,
             is_domain: false,
             pool: &["1.2", "1.4", "2.6", "3.0", "2.4"],
@@ -1004,8 +941,6 @@ fn source_only_types() -> Vec<TypeSpec> {
             base: "text[]",
             names: &[],
             kind: Kind::Allowed,
-            sortable: true,
-            index_needs_operator: false,
             collation_error: Some("collations are not supported by type text[]"),
             is_domain: false,
             pool: &["'{A}'", "'{a}'", "'{b}'", "'{B}'", "'{c}'"],
@@ -1500,7 +1435,6 @@ struct Stats {
     expect_refuse_existing_rule: usize,
     comparisons: usize,
     skipped_baseline_error: usize,
-    skipped_operator_rule: usize,
     skipped_no_baseline: usize,
     alter_skipped: usize,
     dml_comparisons: usize,
@@ -2062,12 +1996,6 @@ fn compare_queries(case: &Case, built: &Built, stats: &mut Stats, scale: &Scale)
                 stats.comparisons += 1;
                 continue;
             }
-            // ORDER BY and window functions on a type without OPERATOR '<' are
-            // refused by a rule that already exists and is not part of this one.
-            Outcome::TestError(e) if !ty.sortable && e.contains("does not declare OPERATOR") => {
-                stats.skipped_operator_rule += 1;
-                continue;
-            }
             _ => stats.comparisons += 1,
         }
         let (cause, detail) = match &outcome {
@@ -2308,12 +2236,10 @@ fn report(stats: &Stats, findings: &[Finding]) -> String {
     );
     let _ = writeln!(
         out,
-        "  query comparisons: {} select, {} update/delete; skipped {} (baseline cannot answer) \
-         and {} (ORDER BY or window on a type without OPERATOR '<')",
+        "  query comparisons: {} select, {} update/delete; skipped {} (baseline cannot answer)",
         stats.comparisons - stats.dml_comparisons,
         stats.dml_comparisons,
-        stats.skipped_baseline_error,
-        stats.skipped_operator_rule
+        stats.skipped_baseline_error
     );
     let _ = writeln!(
         out,

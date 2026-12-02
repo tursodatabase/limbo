@@ -1,27 +1,30 @@
 @database :memory:
 @requires-file custom_types "uses custom types"
 
-# --- ERROR TESTS: types without OPERATOR '<' cannot be sorted or indexed ---
+# --- A type without OPERATOR '<' is sorted and indexed by its stored value ---
 
 @requires strict "uses STRICT tables"
-test order-by-blocked-for-non-orderable-type {
-    CREATE TYPE noorder BASE text ENCODE value DECODE value;
+test order-by-sorts-a-type-without-less-than-by-stored-value {
+    CREATE TYPE noorder BASE text ENCODE string_reverse(value) DECODE string_reverse(value);
     CREATE TABLE t1(id INTEGER PRIMARY KEY, val noorder) STRICT;
-    INSERT INTO t1 VALUES (1, 'a');
+    INSERT INTO t1 VALUES (1, 'apple'), (2, 'banana'), (3, 'cherry');
     SELECT val FROM t1 ORDER BY val;
 }
-expect error {
-    cannot ORDER BY column 'val' of type 'noorder': type does not declare OPERATOR '<'
+expect {
+    banana
+    apple
+    cherry
 }
 
 @requires strict "uses STRICT tables"
-test create-index-blocked-for-non-orderable-type {
+test create-index-on-a-type-without-less-than {
     CREATE TYPE noorder2 BASE text ENCODE value DECODE value;
     CREATE TABLE t2(id INTEGER PRIMARY KEY, val noorder2) STRICT;
     CREATE INDEX idx2 ON t2(val);
+    SELECT name FROM sqlite_schema WHERE type = 'index' AND name = 'idx2';
 }
-expect error {
-    cannot create index on column 'val' of type 'noorder2': type does not declare OPERATOR '<'
+expect {
+    idx2
 }
 
 # --- A type that declares OPERATOR '<' sorts and is indexed by its stored value ---
@@ -1003,4 +1006,26 @@ test alter-column-changes-the-order-of-a-column-without-an-index {
 expect {
     9.00
     10.00
+}
+
+# An index on a type with its own ENCODE holds stored values, which a range
+# compares with, so the index serves a range and ORDER BY.
+@requires strict "uses STRICT tables"
+test index-serves-a-range-and-order-by-on-a-user-type {
+    CREATE TYPE tag BASE text ENCODE upper(value) DECODE value;
+    CREATE TABLE t(id INTEGER PRIMARY KEY, g tag) STRICT;
+    INSERT INTO t VALUES (1, 'a'), (2, 'c'), (3, 'e');
+    SELECT id FROM t WHERE g > 'b' ORDER BY id;
+    CREATE INDEX ti ON t(g);
+    EXPLAIN QUERY PLAN SELECT id FROM t WHERE g > 'b';
+    SELECT id FROM t WHERE g > 'b' ORDER BY id;
+    EXPLAIN QUERY PLAN SELECT id FROM t ORDER BY g;
+}
+expect {
+    2
+    3
+    1|0|0|SEARCH t USING COVERING INDEX ti (g>?)
+    2
+    3
+    1|0|0|SCAN t USING COVERING INDEX ti
 }

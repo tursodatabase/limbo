@@ -313,10 +313,6 @@ impl Type for Date {
         less_than()
     }
 
-    fn stored_form_sorts_in_value_order(&self) -> bool {
-        true
-    }
-
     /// `date + integer`, `integer + date` and `date - integer` add or
     /// subtract days and give a date. `date - date` gives the number of days
     /// between them; a text literal on either side is encoded to a date
@@ -366,10 +362,6 @@ impl Type for DateTime {
 
     fn operators(&self) -> Vec<ast::TypeOperator> {
         less_than()
-    }
-
-    fn stored_form_sorts_in_value_order(&self) -> bool {
-        true
     }
 }
 

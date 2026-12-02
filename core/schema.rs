@@ -481,12 +481,6 @@ pub struct TypeDef {
     /// Whether values of the type take a COLLATE, as PostgreSQL's text types
     /// do. None for a domain, which takes the answer of its base type.
     pub accepts_collate: Option<bool>,
-    /// Whether the stored form of the type sorts in the same order as its
-    /// values, so an index on a column of the type can serve a range or ORDER
-    /// BY even though the type has no ordering of its own. True only for the
-    /// built-in date and time types, which store one text form with a 4-digit
-    /// year. False for a domain, whose index then serves only `=`.
-    pub stored_form_sorts_in_value_order: bool,
     /// Whether a comparison and the other conditions give a value of this
     /// type (see `Type::is_type_of_conditions`). False for a domain, a user
     /// type and a STRUCT or UNION.
@@ -662,16 +656,6 @@ impl TypeDef {
         }
     }
 
-    /// Whether ORDER BY and CREATE INDEX accept values of the type. A type
-    /// with its own order sorts in it. Otherwise values sort by their stored
-    /// value, which only keeps the order of the decoded values when the type
-    /// says so with OPERATOR '<' (or has no DECODE, so the two are the same).
-    pub fn is_sortable(&self) -> bool {
-        self.ordering().is_some()
-            || self.decode().is_none()
-            || self.operators().iter().any(|op| op.op == "<")
-    }
-
     /// Returns the operators (Custom types only, empty for Struct/Union).
     pub fn operators(&self) -> &[TypeOperator] {
         match &self.kind {
@@ -839,7 +823,6 @@ impl TypeDef {
                     is_domain: false,
                     range_offsets: Some(RangeOffsets::None),
                     accepts_collate: Some(false),
-                    stored_form_sorts_in_value_order: false,
                     is_type_of_conditions: false,
                     casts_to_numbers_and_booleans: false,
                     output: None,
@@ -879,7 +862,6 @@ impl TypeDef {
                     is_domain: false,
                     range_offsets: Some(RangeOffsets::None),
                     accepts_collate: Some(false),
-                    stored_form_sorts_in_value_order: false,
                     is_type_of_conditions: false,
                     casts_to_numbers_and_booleans: false,
                     output: None,
@@ -913,7 +895,6 @@ impl TypeDef {
             is_domain: false,
             range_offsets: Some(ty.range_offsets()),
             accepts_collate: Some(ty.accepts_collate()),
-            stored_form_sorts_in_value_order: ty.stored_form_sorts_in_value_order(),
             is_type_of_conditions: ty.is_type_of_conditions(),
             casts_to_numbers_and_booleans: ty.casts_to_numbers_and_booleans(),
             output: ty.output(),
@@ -954,7 +935,6 @@ impl TypeDef {
             is_domain: true,
             range_offsets: None,
             accepts_collate: None,
-            stored_form_sorts_in_value_order: false,
             is_type_of_conditions: false,
             casts_to_numbers_and_booleans: false,
             output: None,
@@ -8890,28 +8870,6 @@ impl Column {
     #[inline]
     pub fn type_ordering(&self) -> Option<TypeOrdering> {
         self.type_ordering
-    }
-    /// Whether an index on this column is ordered differently from how its
-    /// values compare. A custom type without an ordering is indexed by its
-    /// stored form, which does not sort like the values the column reads as,
-    /// so such an index can serve `=` but not a range or ORDER BY. An array
-    /// holds the values of its elements and is indexed by their stored forms,
-    /// so it follows its element type.
-    pub fn index_order_differs_from_value_order(&self, schema: &Schema, is_strict: bool) -> bool {
-        let ordering = if self.is_array() {
-            match schema.resolve_type(&self.ty_str, is_strict) {
-                Ok(resolved) => resolved.and_then(|resolved| resolved.ordering()),
-                // Resolving fails only for a circular type chain or when out of
-                // memory. Answer "differs", so the index serves only `=`.
-                Err(_) => return true,
-            }
-        } else {
-            self.type_ordering
-        };
-        ordering.is_none()
-            && schema
-                .get_type_def(&self.ty_str, is_strict)
-                .is_some_and(|type_def| !type_def.stored_form_sorts_in_value_order)
     }
     /// Fill in what a column of a STRICT table gets from its custom type: the
     /// type, affinity and key order of the type it is stored as. Every path

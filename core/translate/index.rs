@@ -272,13 +272,6 @@ pub fn translate_create_index(
                             col.name
                         );
                     }
-                    if column.type_ordering().is_none() && !type_def.is_sortable() {
-                        bail_parse_error!(
-                            "cannot create index on column '{}' of type '{}': type does not declare OPERATOR '<'",
-                            col.name,
-                            type_def.name
-                        );
-                    }
                 }
                 resolver
                     .schema()
