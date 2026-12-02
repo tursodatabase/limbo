@@ -1,0 +1,174 @@
+@database :memory:
+
+# An unqualified rowid name (rowid, oid, _rowid_) that finds no column and no
+# rowid in its own query finds the rowid of a table of an enclosing query, as
+# SQLite's lookupName tries the rowid in each name context (cntTab) before it
+# goes to the next one.
+
+setup tu {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE TABLE u(x);
+    INSERT INTO u VALUES (5), (6);
+    CREATE TABLE r(rowid, y);
+    INSERT INTO r VALUES (100, 1), (200, 2);
+}
+
+setup wr {
+    CREATE TABLE wr(k PRIMARY KEY, v) WITHOUT ROWID;
+    INSERT INTO wr VALUES (7, 70);
+}
+
+@setup tu
+test rowid-of-enclosing-query-in-order-by {
+    SELECT (SELECT 1 FROM u w ORDER BY (SELECT rowid) LIMIT 1) FROM t;
+}
+expect {
+    1
+    1
+}
+
+@setup tu
+test rowid-of-enclosing-query-in-where {
+    SELECT (SELECT 1 FROM u w WHERE (SELECT rowid) LIMIT 1) FROM t;
+}
+expect {
+    1
+    1
+}
+
+@setup tu
+test rowid-of-enclosing-query {
+    SELECT x, (SELECT rowid) FROM u;
+}
+expect {
+    5|1
+    6|2
+}
+
+@setup tu
+test oid-of-enclosing-query {
+    SELECT x, (SELECT oid) FROM u;
+}
+expect {
+    5|1
+    6|2
+}
+
+@setup tu
+test underscore-rowid-of-enclosing-query {
+    SELECT x, (SELECT _rowid_) FROM u;
+}
+expect {
+    5|1
+    6|2
+}
+
+@setup tu
+test rowid-two-queries-out {
+    SELECT x, (SELECT (SELECT rowid)) FROM u;
+}
+expect {
+    5|1
+    6|2
+}
+
+@setup tu
+test oid-three-queries-out {
+    SELECT x, (SELECT (SELECT (SELECT oid))) FROM u;
+}
+expect {
+    5|1
+    6|2
+}
+
+# t has a rowid, so the name finds it before it gets to u.
+@setup tu
+test rowid-of-nearest-query {
+    SELECT x, (SELECT (SELECT rowid) FROM t WHERE a = 2) FROM u;
+}
+expect {
+    5|2
+    6|2
+}
+
+# Two tables with a rowid in the same query make the name ambiguous.
+@setup tu
+test rowid-of-enclosing-query-with-two-tables {
+    SELECT (SELECT rowid) FROM u, t;
+}
+expect error {
+    ambiguous column name: rowid
+}
+
+@setup tu
+test rowid-with-two-tables {
+    SELECT rowid FROM u, t;
+}
+expect error {
+    ambiguous column name: rowid
+}
+
+# A column named rowid comes before the rowid.
+@setup tu
+test user-column-named-rowid-of-enclosing-query {
+    SELECT (SELECT rowid), (SELECT _rowid_) FROM r;
+}
+expect {
+    100|1
+    200|2
+}
+
+@setup tu
+test user-column-named-rowid-before-rowid-of-enclosing-query {
+    SELECT (SELECT rowid FROM r WHERE y = 1) FROM u;
+}
+expect {
+    100
+    100
+}
+
+# A WITHOUT ROWID table has no rowid to find, so the name goes to the
+# enclosing query.
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+@setup tu
+@setup wr
+test rowid-skips-without-rowid-table {
+    SELECT x, (SELECT rowid FROM wr) FROM u;
+}
+expect {
+    5|1
+    6|2
+}
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+@setup tu
+@setup wr
+test oid-skips-without-rowid-table-two-queries-out {
+    SELECT x, (SELECT (SELECT oid) FROM wr) FROM u;
+}
+expect {
+    5|1
+    6|2
+}
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+@setup tu
+@setup wr
+test rowid-skips-without-rowid-table-in-same-query {
+    SELECT rowid FROM wr, u;
+}
+expect {
+    1
+    2
+}
+
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
+@setup tu
+@setup wr
+test rowid-of-enclosing-without-rowid-table {
+    SELECT (SELECT rowid) FROM wr;
+}
+expect error {
+    no such column: rowid
+}

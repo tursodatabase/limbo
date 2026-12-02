@@ -12,7 +12,7 @@ use crate::translate::plan::{
     BoundSubquery, ColumnLookup, ColumnUsedMask, OuterQueryReference, ResolvedColumn,
     SubqueryOrigin,
 };
-use crate::translate::planner::{add_aggregate, link_window_function};
+use crate::translate::planner::{add_aggregate, link_window_function, ROWID_STRS};
 use crate::translate::select::aggregate_call_name;
 
 /// What the names of one clause of a SELECT can name besides the tables of the
@@ -265,7 +265,6 @@ pub(super) enum QualifiedMatch {
 ///     (definitively invalid; reported as "no such column: <id>" per SQLite).
 pub(super) fn resolve_qualified_on_ref(
     table: &Table,
-    internal_id: TableInternalId,
     normalized_id: &str,
 ) -> Result<Option<QualifiedMatch>> {
     if let Some(col_idx) = table.columns().iter().position(|c| {
@@ -280,24 +279,19 @@ pub(super) fn resolve_qualified_on_ref(
         }));
     }
 
-    match table {
-        Table::BTree(btree) => {
-            if parse_row_id(normalized_id, internal_id, || false)?.is_some() {
-                if !btree.has_rowid {
-                    crate::bail_parse_error!("no such column: {}", normalized_id);
-                }
-                return Ok(Some(QualifiedMatch::RowId));
-            }
-        }
-        Table::Virtual(_) => {
-            if parse_row_id(normalized_id, internal_id, || false)?.is_some() {
-                return Ok(Some(QualifiedMatch::RowId));
-            }
-        }
-        _ => {}
+    if !ROWID_STRS
+        .iter()
+        .any(|rowid| rowid.eq_ignore_ascii_case(normalized_id))
+    {
+        return Ok(None);
     }
-
-    Ok(None)
+    match table {
+        Table::BTree(btree) if !btree.has_rowid => {
+            crate::bail_parse_error!("no such column: {}", normalized_id)
+        }
+        Table::BTree(_) | Table::Virtual(_) => Ok(Some(QualifiedMatch::RowId)),
+        _ => Ok(None),
+    }
 }
 
 /// The result of one qualified-name search in one table reference.
@@ -1027,29 +1021,18 @@ fn bind_node(
 
                 // No real column matched. SQLite tries rowid names before outer scopes.
                 let names_rowid = scope.self_reference.is_none_or(SelfReference::names_rowid);
-                for joined_table in joined_tables.iter().filter(|_| names_rowid) {
-                    if let Table::BTree(btree) = &joined_table.table {
-                        if let Some(row_id_expr) =
-                            parse_row_id(&normalized_id, joined_tables[0].internal_id, || {
-                                joined_tables.len() != 1
-                            })?
-                        {
-                            if !btree.has_rowid {
-                                crate::bail_parse_error!("no such column: {}", id.as_str());
-                            }
-                            *expr = row_id_expr;
-                            return Ok(WalkControl::Continue);
-                        }
-                    } else if let Table::Virtual(_) = &joined_table.table {
-                        if let Some(row_id_expr) =
-                            parse_row_id(&normalized_id, joined_tables[0].internal_id, || {
-                                joined_tables.len() != 1
-                            })?
-                        {
-                            *expr = row_id_expr;
-                            return Ok(WalkControl::Continue);
-                        }
-                    }
+                if let Some(table) = find_unqualified_rowid(
+                    joined_tables
+                        .iter()
+                        .filter(|_| names_rowid)
+                        .map(|t| (t.internal_id, &t.table)),
+                    &normalized_id,
+                )? {
+                    *expr = Expr::RowId {
+                        database: None,
+                        table,
+                    };
+                    return Ok(WalkControl::Continue);
                 }
             }
 
@@ -2323,7 +2306,7 @@ fn resolve_unqualified_outer_name<'s>(
     column_name: &str,
 ) -> Result<Option<(ResolvedColumn, Option<AliasClause<'s>>)>> {
     let outer_refs = table_references.outer_query_refs();
-    let is_rowid_name = crate::translate::planner::ROWID_STRS
+    let is_rowid_name = ROWID_STRS
         .iter()
         .any(|name| name.eq_ignore_ascii_case(column_name));
     let deepest_table = outer_refs.iter().map(|r| r.scope_depth).max();
@@ -2365,6 +2348,22 @@ fn resolve_unqualified_outer_name<'s>(
             ));
             return Ok(Some((column, None)));
         }
+        if let Some(table) = find_unqualified_rowid(
+            tables.iter().map(|t| (t.internal_id, &t.table)),
+            column_name,
+        )? {
+            table_references.mark_rowid_referenced(table);
+            return Ok(Some((
+                ResolvedColumn {
+                    expr: Expr::RowId {
+                        database: None,
+                        table,
+                    },
+                    source_columns: smallvec::SmallVec::new(),
+                },
+                None,
+            )));
+        }
         if let Some(clause) = enclosing_clause {
             if let Some(result_column) = find_result_column_by_alias(clause.aliases, column_name) {
                 let value =
@@ -2376,6 +2375,35 @@ fn resolve_unqualified_outer_name<'s>(
         scope_depth += 1;
     }
     Ok(None)
+}
+
+/// The table whose rowid the unqualified name `name` finds among `tables`, the tables
+/// of one query, when it finds no column there. As in SQLite's lookupName
+/// (cntTab), only a table with a visible rowid can match, and two such tables
+/// make the name ambiguous. A WITHOUT ROWID table does not match, so the name
+/// can still find a table of an enclosing query.
+fn find_unqualified_rowid<'t>(
+    tables: impl Iterator<Item = (TableInternalId, &'t Table)>,
+    name: &str,
+) -> Result<Option<TableInternalId>> {
+    if !ROWID_STRS
+        .iter()
+        .any(|rowid| rowid.eq_ignore_ascii_case(name))
+    {
+        return Ok(None);
+    }
+    let mut candidates = tables.filter(|(_, table)| match table {
+        Table::BTree(btree) => btree.has_rowid,
+        Table::Virtual(_) => true,
+        _ => false,
+    });
+    let Some((table, _)) = candidates.next() else {
+        return Ok(None);
+    };
+    if candidates.next().is_some() {
+        crate::bail_parse_error!("ambiguous column name: {}", name);
+    }
+    Ok(Some(table))
 }
 
 /// A copy of an enclosing query's result column, to compute inside a subquery.
@@ -2524,7 +2552,6 @@ fn resolve_qualified_name(
         }
         let candidate = match_qualified_name_in_table(
             &joined_table.table,
-            joined_table.internal_id,
             qualifier_names_table(
                 &joined_table.table,
                 &joined_table.identifier,
@@ -2576,7 +2603,6 @@ fn resolve_qualified_name(
         }
         let candidate = match_qualified_name_in_table(
             &outer_ref.table,
-            outer_ref.internal_id,
             qualifier_names_table(
                 &outer_ref.table,
                 &outer_ref.identifier,
@@ -2693,7 +2719,6 @@ fn outer_ref_merges_column(outer_ref: &OuterQueryReference, column_index: usize)
 /// If no inner column matches, the query can use the group's alias.
 fn match_qualified_name_in_table(
     table: &Table,
-    table_id: TableInternalId,
     qualifier_names_table: bool,
     database_id: Option<usize>,
     table_name: &str,
@@ -2725,12 +2750,10 @@ fn match_qualified_name_in_table(
     if database_id.is_some() || !qualifier_names_table {
         return Ok(QualifiedTableMatch::NoTable);
     }
-    Ok(
-        match resolve_qualified_on_ref(table, table_id, column_name)? {
-            Some(column) => QualifiedTableMatch::Found(column),
-            None => QualifiedTableMatch::NoColumn,
-        },
-    )
+    Ok(match resolve_qualified_on_ref(table, column_name)? {
+        Some(column) => QualifiedTableMatch::Found(column),
+        None => QualifiedTableMatch::NoColumn,
+    })
 }
 
 /// A real column wins over an implicit rowid. Two real columns, or two
