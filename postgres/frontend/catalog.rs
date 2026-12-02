@@ -3825,7 +3825,7 @@ impl SnapshotRows for PgCastTable {
                     Value::from_i64(row.target.oid()),
                     Value::from_i64(row.function),
                     Value::build_text(row.context),
-                    Value::build_text(row.method),
+                    Value::build_text(row.method.to_string()),
                 ]
             })
             .collect()

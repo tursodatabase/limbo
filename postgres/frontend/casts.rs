@@ -17,6 +17,7 @@ use crate::text::{encode_bytea, value_text, TextType};
 use std::sync::Arc;
 use turso_core::dialect::CastContext;
 use turso_core::{Connection, LimboError, Numeric, Result, Value};
+use turso_pg_catalog::PG_CAST;
 use turso_pg_parser::sqlstate::{
     SQLSTATE_CANNOT_COERCE, SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_FEATURE_NOT_SUPPORTED,
     SQLSTATE_INVALID_TEXT_REPRESENTATION, SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
@@ -128,7 +129,7 @@ struct Cast {
     target: CastType,
     context: CastContext,
     /// The `oid` of the pg_proc row of the conversion function, 0 when pg_proc
-    /// does not have the function.
+    /// does not have the function or the cast has none.
     function: i64,
 }
 
@@ -221,24 +222,39 @@ pub(crate) struct CastRow {
     pub(crate) target: CastType,
     pub(crate) function: i64,
     pub(crate) context: &'static str,
-    pub(crate) method: &'static str,
+    /// `castmethod`: `f` for a conversion function, `i` for the output
+    /// function of the source and the input function of the target, `b` for
+    /// types whose values are the same.
+    pub(crate) method: char,
 }
 
-/// The rows of `pg_cast`. Every cast in `CASTS` goes through a conversion
-/// function.
+/// The rows of `pg_cast`. `castmethod` is the one of PostgreSQL's row, which
+/// says how PostgreSQL does the cast, not how tursopg does it.
 pub(crate) fn cast_rows() -> impl Iterator<Item = CastRow> {
     CASTS.iter().map(|cast| {
+        let (source, target) = (cast.source.oid(), cast.target.oid());
+        let pg_row = PG_CAST
+            .iter()
+            .find(|row| i64::from(row.castsource) == source && i64::from(row.casttarget) == target)
+            .expect("every cast of CASTS is a row of pg_cast");
         let context = match cast.context {
             CastContext::Implicit => "i",
             CastContext::Assignment => "a",
             CastContext::Explicit => "e",
         };
+        assert_eq!(
+            pg_row.castcontext.to_string(),
+            context,
+            "the context of the cast of {:?} to {:?} is the one of pg_cast",
+            cast.source,
+            cast.target
+        );
         CastRow {
             source: cast.source,
             target: cast.target,
             function: cast.function,
             context,
-            method: "f",
+            method: pg_row.castmethod,
         }
     })
 }
@@ -554,4 +570,16 @@ fn to_text(connection: &Arc<Connection>, value: &Value, source: CastType) -> Res
         _ => return Ok(value.clone()),
     };
     Ok(Value::build_text(text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each row of `CASTS` is a row of PostgreSQL's pg_cast, with the same
+    /// context. `cast_rows` checks both.
+    #[test]
+    fn every_cast_is_a_row_of_pg_cast() {
+        assert_eq!(cast_rows().count(), CASTS.len());
+    }
 }
