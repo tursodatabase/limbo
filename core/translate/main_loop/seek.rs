@@ -2,7 +2,7 @@ use super::*;
 use crate::ast::{self, NullsOrder};
 use crate::schema::Column;
 use crate::translate::expr::expr_type::{column_type, same_type_def, type_of, ExprType, TypeEnv};
-use crate::translate::expr::translate_stored_column;
+use crate::translate::expr::translate_stored_value;
 use crate::translate::expr_context::TableMetadata;
 use crate::translate::plan::BitSet;
 use crate::vdbe::insn::NullMatchingMask;
@@ -149,7 +149,7 @@ fn keys_that_are_stored_columns<'e>(
                 return Ok(false);
             };
             if idx_col.expression().is_some()
-                || !crate::translate::expr::is_stored_table_column(key, Some(tables), resolver)
+                || !crate::translate::expr::is_stored_operand(key, Some(tables), resolver)?
             {
                 return Ok(false);
             }
@@ -342,7 +342,7 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
             match key {
                 SeekKeyComponent::Expr(expr) => {
                     if stored_keys.get(i).copied().unwrap_or(false) {
-                        translate_stored_column(
+                        translate_stored_value(
                             self.program,
                             Some(self.tables),
                             expr,
@@ -534,7 +534,7 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
                     None => Vec::new(),
                 };
                 if stored_keys.first().copied().unwrap_or(false) {
-                    translate_stored_column(
+                    translate_stored_value(
                         self.program,
                         Some(self.tables),
                         expr,

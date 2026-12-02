@@ -2654,3 +2654,21 @@ expect {
     2|2
     3|2
 }
+
+@requires strict "uses STRICT tables"
+test cmp-index-seek-by-coalesce-and-scalar-subquery-compares-stored-values {
+    CREATE TYPE lossy_ci(value text) BASE text ENCODE value DECODE lower(value);
+    CREATE TABLE t(id INTEGER PRIMARY KEY, c lossy_ci) STRICT;
+    CREATE TABLE u(id INTEGER PRIMARY KEY, d lossy_ci) STRICT;
+    CREATE INDEX tc ON t(c);
+    INSERT INTO t VALUES (1, 'A'), (2, 'a'), (3, 'b');
+    INSERT INTO u VALUES (1, 'a');
+    SELECT id FROM t WHERE c = coalesce((SELECT d FROM u), 'z') ORDER BY id;
+    SELECT id FROM t WHERE c = (SELECT d FROM u) ORDER BY id;
+    SELECT id FROM t WHERE c = coalesce(NULL, CAST('A' AS lossy_ci)) ORDER BY id;
+}
+expect {
+    2
+    2
+    1
+}
