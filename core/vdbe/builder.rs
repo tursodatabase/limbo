@@ -1927,61 +1927,45 @@ impl ProgramBuilder {
         // instructions back in the same buffer, so the instructions before the
         // first constant one stay where they are, and no second buffer for
         // the whole program is necessary.
-        // Since spans are sorted and non-overlapping, we track our position
-        // in the span list and never look back - O(n + m) total, where
-        // n = number of instructions, m = number of constant spans.
+        // Each walk over the spans is O(n + m), where n = number of
+        // instructions and m = number of constant spans.
         let len = self.insns.len();
-        // The spans are inclusive, so their lengths add up to the number of
-        // constant instructions. A `Vec` that starts empty copies all of its
-        // instructions each time it doubles.
-        let num_constant = self
-            .constant_spans
-            .iter()
-            .map(|&(start, end)| end.saturating_add(1).min(len).saturating_sub(start))
-            .sum::<usize>()
-            .min(len);
-        let mut constant = Vec::with_capacity(num_constant);
-        let mut old_to_new = vec![0usize; len];
         let spans = &self.constant_spans;
+        // Spans can overlap, so their lengths do not give the number of
+        // constant instructions. The first walk counts them, so that the
+        // second walk knows the final position of each constant instruction.
+        let mut span_idx = 0;
+        let num_non_constant = (0..len)
+            .filter(|&idx| !Self::insn_is_constant(spans, &mut span_idx, idx))
+            .count();
+        let mut constant = Vec::with_capacity(len - num_non_constant);
+        let mut old_to_new = vec![0usize; len];
         let mut span_idx = 0;
         let mut old_idx = 0;
         let mut non_const_pos = 0;
-        let mut const_offset = 0;
+        let mut const_pos = num_non_constant;
         constant.extend(self.insns.extract_if(.., |_| {
             let idx = old_idx;
             old_idx += 1;
-            // Advance past spans we've completely passed
-            while span_idx < spans.len() && spans[span_idx].1 < idx {
-                span_idx += 1;
-            }
-
-            // Check if current span contains this index
-            let is_constant = span_idx < spans.len() && spans[span_idx].0 <= idx;
-            if is_constant {
-                // Tag constant indices from the top of usize until non_const_pos is final.
-                old_to_new[idx] = usize::MAX - const_offset;
-                const_offset += 1;
+            let is_constant = Self::insn_is_constant(spans, &mut span_idx, idx);
+            let new_pos = if is_constant {
+                &mut const_pos
             } else {
-                old_to_new[idx] = non_const_pos;
-                non_const_pos += 1;
-            }
+                &mut non_const_pos
+            };
+            old_to_new[idx] = *new_pos;
+            *new_pos += 1;
             is_constant
         }));
+        crate::turso_debug_assert!(
+            non_const_pos == num_non_constant && const_pos == len,
+            "both walks over the constant spans must classify each instruction the same way"
+        );
 
         // One more slot for the `Goto` that `epilogue` emits after the constant
         // instructions. Without it, a full buffer doubles for that push.
         self.insns.reserve_exact(constant.len() + 1);
         self.insns.extend(constant);
-
-        crate::turso_debug_assert!(
-            non_const_pos + const_offset == len,
-            "constant partition must account for every instruction"
-        );
-        for slot in &mut old_to_new {
-            if *slot >= len {
-                *slot = non_const_pos + (usize::MAX - *slot);
-            }
-        }
 
         // A remapped anchor can be smaller than before, so the largest anchor
         // is found again.
@@ -2014,6 +1998,16 @@ impl ProgramBuilder {
             let current_parent_idx = self.current_parent_idx_mut();
             *current_parent_idx = current_parent_idx.map(|old| old_to_new[old]);
         }
+    }
+
+    /// Tells if the instruction at `idx` is in a constant span. `span_idx` is
+    /// a cursor into the sorted `spans` that only moves forward, so the calls
+    /// must give each `idx` in increasing order, starting with `span_idx` at 0.
+    fn insn_is_constant(spans: &[(usize, usize)], span_idx: &mut usize, idx: usize) -> bool {
+        while *span_idx < spans.len() && spans[*span_idx].1 < idx {
+            *span_idx += 1;
+        }
+        *span_idx < spans.len() && spans[*span_idx].0 <= idx
     }
 
     pub const fn offset(&self) -> BranchOffset {
