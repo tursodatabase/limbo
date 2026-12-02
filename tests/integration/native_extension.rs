@@ -3172,14 +3172,45 @@ fn virtual_table_module_names_are_matched_case_insensitively() {
         .count();
     assert_eq!(dup_count, 1);
 
-    // Table-valued function module rejected as a virtual table regardless of case.
-    let err = conn
-        .execute("CREATE VIRTUAL TABLE vt_tvf USING mytvf")
-        .unwrap_err();
-    assert!(
-        err.to_string().contains("not a virtual table"),
-        "unexpected error: {err}"
+    // Table-valued function module is rejected as a virtual table regardless
+    // of case, using SQLite's "no such module" error.
+    for tvf_name in ["mytvf", "MYTVF"] {
+        let err = conn
+            .execute(format!("CREATE VIRTUAL TABLE vt_tvf USING {tvf_name}"))
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&format!("no such module: {tvf_name}")),
+            "unexpected error for {tvf_name}: {err}"
+        );
+    }
+
+    // C-extension registration preserves the registered spelling, so
+    // registering c_dup_mod followed by C_DUP_MOD exercises removing the
+    // differently-cased entry in SymbolTable::insert_vtab_module.
+    let api = unsafe { conn._build_turso_ext() };
+    assert_eq!(
+        unsafe { CDupModLower::register_CDupModLower(&api) },
+        ResultCode::OK
     );
+    assert_eq!(
+        unsafe { CDupModUpper::register_CDupModUpper(&api) },
+        ResultCode::OK
+    );
+    unsafe { conn._free_extension_ctx(api) };
+
+    let c_dup_names: Vec<String> = conn
+        .get_syms_vtab_mods()
+        .into_iter()
+        .filter(|name| name.eq_ignore_ascii_case("c_dup_mod"))
+        .collect();
+    assert_eq!(c_dup_names, vec!["C_DUP_MOD".to_string()]);
+
+    conn.execute("CREATE VIRTUAL TABLE vt_c_dup USING c_dup_mod")
+        .unwrap();
+    let mut stmt = conn.prepare("SELECT value FROM vt_c_dup").unwrap();
+    assert_eq!(collect(&mut stmt, &queue), vec![vec![Value::from_i64(99)]]);
+    conn.execute("DROP TABLE vt_c_dup").unwrap();
 
     // Missing module keeps the user's spelling in the error message.
     let err = conn
@@ -3214,5 +3245,47 @@ fn virtual_table_module_names_are_matched_case_insensitively() {
             vec![vec![Value::from_i64(expected)]],
             "reopened table {tbl}"
         );
+    }
+}
+
+#[derive(turso_ext::VTabModuleDerive)]
+struct CDupModLower;
+
+impl VTabModule for CDupModLower {
+    type Table = CStoreTable;
+    const VTAB_KIND: VTabKind = VTabKind::VirtualTable;
+    const NAME: &'static str = "c_dup_mod";
+
+    fn create(
+        _args: &[turso_ext::Value],
+    ) -> std::result::Result<(String, Self::Table), ResultCode> {
+        Ok((
+            "CREATE TABLE x(value INTEGER)".into(),
+            CStoreTable {
+                rows: vec![1],
+                before: None,
+            },
+        ))
+    }
+}
+
+#[derive(turso_ext::VTabModuleDerive)]
+struct CDupModUpper;
+
+impl VTabModule for CDupModUpper {
+    type Table = CStoreTable;
+    const VTAB_KIND: VTabKind = VTabKind::VirtualTable;
+    const NAME: &'static str = "C_DUP_MOD";
+
+    fn create(
+        _args: &[turso_ext::Value],
+    ) -> std::result::Result<(String, Self::Table), ResultCode> {
+        Ok((
+            "CREATE TABLE x(value INTEGER)".into(),
+            CStoreTable {
+                rows: vec![99],
+                before: None,
+            },
+        ))
     }
 }

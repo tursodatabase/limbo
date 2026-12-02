@@ -1887,7 +1887,9 @@ pub fn translate_create_virtual_table(
         bail_parse_error!("no such module: {}", module_name_str);
     };
     if !vtab_module.module_kind.eq(&VTabKind::VirtualTable) {
-        bail_parse_error!("module {} is not a virtual table", module_name_str);
+        // Like SQLite (vtab.c), a module without xCreate (e.g. a table-valued
+        // function) reports "no such module" in CREATE VIRTUAL TABLE.
+        bail_parse_error!("no such module: {}", module_name_str);
     };
     if resolver
         .schema()
