@@ -1106,7 +1106,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
         &self,
         versions: &[RowVersion],
         table_id: MVTableId,
-    ) -> Result<(smallvec::SmallVec<[RowVersion; 1]>, bool)> {
+    ) -> Result<(smallvec::SmallVec<[RowVersion; 1]>, RowLocation)> {
         checkpointable_versions(
             versions,
             table_id,
@@ -1297,15 +1297,15 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
         // deletes of different objects. Only the row that is in the database file must be
         // deleted, and only once. Thus this tracks whether the rowid has a row in the database
         // file while the versions are added to the write set.
-        let (versions_to_checkpoint, mut row_in_db_file) =
+        let (versions_to_checkpoint, mut row_location) =
             self.maybe_get_checkpointable_versions(row_versions, key.table_id)?;
         for version in versions_to_checkpoint {
             let is_delete = version.end().is_some();
 
             let mut special_write = None;
-            // Set to true for deletes that have no row to remove from the B-tree, e.g. a schema
+            // Set to false for deletes that have no row to remove from the B-tree, e.g. a schema
             // delete of a rowid that has no row in the database file.
-            let mut skip_write = false;
+            let mut should_write_to_btree = true;
 
             if let Some(schema_identity) = sqlite_schema_btree_identity(key.table_id, &version)? {
                 let root_page = schema_identity.root_page;
@@ -1323,7 +1323,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                                     .push(RootMapOp::Remove { id: index_id });
                                 // The index row is not in the database file, but the row of an
                                 // older object with the same rowid can be.
-                                skip_write = !row_in_db_file;
+                                should_write_to_btree = row_location == RowLocation::InBtree;
                             } else if let Some(index_id) =
                                 self.resolve_dropped_binding(root_page as u64, &version)
                             {
@@ -1349,7 +1349,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                                 // No binding owned this root at the drop ts: the index was
                                 // already destroyed by an earlier checkpoint and this
                                 // schema-delete lingered in the store. Nothing to destroy.
-                                skip_write = true;
+                                should_write_to_btree = false;
                             }
                         } else if root_page < 0 {
                             // CREATE INDEX (root page is negative so the index has not been checkpointed yet).
@@ -1380,7 +1380,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                                     .push(RootMapOp::Remove { id: table_id });
                                 // The table row is not in the database file, but the row of an
                                 // older object with the same rowid can be.
-                                skip_write = !row_in_db_file;
+                                should_write_to_btree = row_location == RowLocation::InBtree;
                             } else if let Some(table_id) =
                                 self.resolve_dropped_binding(root_page as u64, &version)
                             {
@@ -1408,23 +1408,21 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                         }
                     }
                 }
-            } else if is_delete && key.table_id == SQLITE_SCHEMA_MVCC_TABLE_ID {
-                // Schema row without a B-tree identity (e.g. sequence, trigger, view). The
-                // begin timestamp of this version does not tell if the rowid has a row in the
-                // database file: an older version of the same object, or an older object with
-                // the same rowid, can be there.
-                skip_write = !row_in_db_file;
-            } else if key.table_id != SQLITE_SCHEMA_MVCC_TABLE_ID
-                && is_delete
-                && !self.table_exists_for_snapshot(key.table_id)
-            {
-                // B-tree was destroyed in a prior checkpoint; late tombstones are logical-only.
-                skip_write = true;
+            } else if is_delete {
+                // this is a delete without a schema b-tree identity (sequence, trigger, view...)
+                should_write_to_btree = row_location == RowLocation::InBtree
+                    && self.table_exists_for_snapshot(key.table_id);
             }
-            if key.table_id == SQLITE_SCHEMA_MVCC_TABLE_ID && !skip_write {
-                row_in_db_file = !is_delete;
+            if should_write_to_btree && key.table_id == SQLITE_SCHEMA_MVCC_TABLE_ID {
+                // record the effect of this iteration for the next iterations (later versions of
+                // the same rowid)
+                row_location = if is_delete {
+                    RowLocation::NotInBtree
+                } else {
+                    RowLocation::InBtree
+                };
             }
-            if !skip_write {
+            if should_write_to_btree {
                 tracing::trace!("adding to write_set {:?}", (key, &version, &special_write));
                 with_mvcc_checkpoint_allocation_site!(CheckpointWriteSet, {
                     self.write_set
@@ -3500,6 +3498,13 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
     }
 }
 
+/// Tells whether a row is in the B-tree of the database file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowLocation {
+    InBtree,
+    NotInBtree,
+}
+
 /// Returns the versions of one row that a checkpoint has to write to the database file, and
 /// whether the row is in the database file before this checkpoint writes anything.
 ///
@@ -3513,10 +3518,10 @@ fn checkpointable_versions(
     durable_txid_max_old: Option<NonZeroU64>,
     snapshot_ts: u64,
     committed_ts: impl Fn(Option<TxTimestampOrID>) -> Option<u64>,
-) -> Result<(smallvec::SmallVec<[RowVersion; 1]>, bool)> {
+) -> Result<(smallvec::SmallVec<[RowVersion; 1]>, RowLocation)> {
     let mut versions_to_checkpoint: smallvec::SmallVec<[_; 1]> =
         smallvec::SmallVec::with_capacity(1);
-    let mut exists_in_db_file = false;
+    let mut row_location = RowLocation::NotInBtree;
     // Iterate versions from oldest-to-newest to determine if the row exists in the database file and whether the newest version should be checkpointed.
     for version in versions.iter() {
         // A row is in the database file if:
@@ -3547,21 +3552,21 @@ fn checkpointable_versions(
         // Rows marked btree_resident existed in the DB file before MVCC tracked them.
         // This also applies to synthetic tombstones that use begin=None.
         if version.btree_resident {
-            exists_in_db_file = true;
+            row_location = RowLocation::InBtree;
         }
         // A row exists in the DB file if it was checkpointed in a previous checkpoint.
-        // For btree_resident rows we seed exists_in_db_file above, regardless of begin encoding.
+        // For btree_resident rows we seed row_location above, regardless of begin encoding.
         // These timestamp-derived transitions must run after the btree_resident seed so a
         // checkpointed tombstone can clear DB-file existence on a retry checkpoint.
         if durable_txid_max_old
             .is_some_and(|txid_max_old| begin_ts.is_some_and(|b| b <= u64::from(txid_max_old)))
         {
-            exists_in_db_file = true;
+            row_location = RowLocation::InBtree;
         }
         if durable_txid_max_old
             .is_some_and(|txid_max_old| end_ts.is_some_and(|e| e <= u64::from(txid_max_old)))
         {
-            exists_in_db_file = false;
+            row_location = RowLocation::NotInBtree;
         }
         // Should checkpoint the newest version if:
         // - It is not a delete and it hasn't been checkpointed yet OR (begin_ts > max_old)
@@ -3571,7 +3576,8 @@ fn checkpointable_versions(
             && durable_txid_max_old
                 .is_none_or(|txid_max_old| begin_ts.is_some_and(|b| b > u64::from(txid_max_old)));
         // - It is a delete, AND some version of the row exists in the database file.
-        let is_delete_and_exists_in_db_file = end_ts.is_some() && exists_in_db_file;
+        let is_delete_and_exists_in_db_file =
+            end_ts.is_some() && row_location == RowLocation::InBtree;
         // - It is a delete of an uncheckpointed sqlite_schema row for a
         //   table or index. The schema row itself is not in the DB file, but
         //   checkpoint still needs it so it can remember that the table or
@@ -3580,7 +3586,7 @@ fn checkpointable_versions(
         //   deletes can be ignored here: there is no B-tree to destroy, and
         //   deleting a missing sqlite_schema row would be wrong.
         let is_schema_delete = table_id == SQLITE_SCHEMA_MVCC_TABLE_ID
-            && !exists_in_db_file
+            && row_location == RowLocation::NotInBtree
             && sqlite_schema_btree_identity(table_id, version)?.is_some()
             && durable_txid_max_old
                 .is_none_or(|txid_max_old| end_ts.is_some_and(|e| e > u64::from(txid_max_old)));
@@ -3621,9 +3627,9 @@ fn checkpointable_versions(
     }
 
     // A version that begins after `durable_txid_max_old` also ends after it, so it does not
-    // change `exists_in_db_file`. Thus, after the walk, the value tells whether the row is in
+    // change `row_location`. Thus, after the walk, the value tells whether the row is in
     // the database file as of the previous checkpoint.
-    Ok((versions_to_checkpoint, exists_in_db_file))
+    Ok((versions_to_checkpoint, row_location))
 }
 
 struct CollectEntry<'a, 'g, K, V, C, A: SkiplistAllocator> {
