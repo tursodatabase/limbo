@@ -8,6 +8,7 @@ use rustix::{
     fd::{AsFd, AsRawFd},
     fs::{self, FlockOperation},
 };
+use smallvec::SmallVec;
 use std::os::fd::RawFd;
 use std::ptr::NonNull;
 
@@ -21,6 +22,7 @@ use tracing::{instrument, trace, Level};
 const MAX_PWRITE_LEN: usize = i32::MAX as usize;
 
 const MAX_IOV: usize = 1024;
+const STACK_IOV: usize = 64;
 
 pub struct UnixIO {}
 
@@ -395,7 +397,12 @@ impl File for UnixFile {
         }
 
         let total_size: usize = buffers.iter().map(|b| b.as_slice().len()).sum();
-        let mut iov: Vec<libc::iovec> = Vec::with_capacity(MAX_IOV);
+        let mut iov: SmallVec<[libc::iovec; STACK_IOV]> =
+            if buffers.len() > STACK_IOV {
+                SmallVec::with_capacity(buffers.len().min(MAX_IOV))
+            } else {
+                SmallVec::new()
+            };
         let mut buf_idx = 0;
         let mut buf_offset = 0;
         let mut total_written = 0usize;
@@ -546,7 +553,11 @@ impl File for UnixFile {
 /// Append iovec entries for `buf` to `iovecs`, splitting `buf` into chunks of
 /// at most `MAX_PWRITE_LEN` bytes. Stops once `iovecs.len()` reaches `max_iovecs`.
 /// Returns the number of bytes consumed from `buf`.
-fn buf_to_iovecs(buf: &[u8], iovecs: &mut Vec<libc::iovec>, max_iovecs: usize) -> usize {
+fn buf_to_iovecs(
+    buf: &[u8],
+    iovecs: &mut SmallVec<[libc::iovec; STACK_IOV]>,
+    max_iovecs: usize,
+) -> usize {
     let mut slice = buf;
     while !slice.is_empty() && iovecs.len() < max_iovecs {
         let chunk_len = slice.len().min(MAX_PWRITE_LEN);
@@ -561,7 +572,7 @@ fn buf_to_iovecs(buf: &[u8], iovecs: &mut Vec<libc::iovec>, max_iovecs: usize) -
 
 /// Drop the first `n` bytes from the front of `iov`, advancing the leading
 /// entry's pointer if a partial iovec was consumed.
-fn trim_iovecs(iov: &mut Vec<libc::iovec>, mut n: usize) {
+fn trim_iovecs(iov: &mut SmallVec<[libc::iovec; STACK_IOV]>, mut n: usize) {
     let mut idx = 0;
     while idx < iov.len() {
         if iov[idx].iov_len > n {
@@ -570,7 +581,14 @@ fn trim_iovecs(iov: &mut Vec<libc::iovec>, mut n: usize) {
         n -= iov[idx].iov_len;
         idx += 1;
     }
-    iov.drain(..idx);
+    if idx >= iov.len() {
+        iov.clear();
+        return;
+    }
+    if idx > 0 {
+        iov.copy_within(idx.., 0);
+        iov.truncate(iov.len() - idx);
+    }
     if n > 0 {
         assert!(!iov.is_empty());
         let front = &mut iov[0];
@@ -620,5 +638,31 @@ mod tests {
         let slice = unsafe { std::slice::from_raw_parts(mapped.ptr().as_ptr(), mapped.len()) };
         assert_eq!(&slice[..128], &bytes[4096..4096 + 128]);
         assert_eq!(&slice[mapped.len() - 128..], &bytes[4096 + 81920 - 128..4096 + 81920]);
+    }
+
+    #[test]
+    fn test_pwritev_small_and_spilled_batches() {
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let io = UnixIO::new().unwrap();
+        let file = io
+            .open_file(temp.path().to_str().unwrap(), OpenFlags::None, false)
+            .unwrap();
+
+        for count in [4usize, STACK_IOV + 16] {
+            let mut expected = Vec::with_capacity(count * 32);
+            let mut buffers = Vec::with_capacity(count);
+            for i in 0..count {
+                let buf = crate::Buffer::new_temporary(32);
+                buf.as_mut_slice().fill((i % 251) as u8);
+                expected.extend_from_slice(buf.as_slice());
+                buffers.push(Arc::new(buf));
+            }
+            let c = Completion::new_write(|_| {});
+            let c = file.pwritev(0, buffers, c).unwrap();
+            assert!(c.succeeded());
+
+            let actual = std::fs::read(temp.path()).unwrap();
+            assert_eq!(&actual[..expected.len()], expected.as_slice());
+        }
     }
 }
