@@ -1,4 +1,6 @@
-use crate::{alloc::TryReserveError, turso_assert_eq, turso_assert_greater_than};
+use crate::{
+    alloc::TryReserveError, turso_assert_eq, turso_assert_greater_than, turso_debug_assert,
+};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use smallvec::SmallVec;
@@ -550,10 +552,25 @@ struct JoinSearch<'a, 'p, 'w> {
     schema: &'a Schema,
 }
 
+/// The inputs of a join of the tables of `lhs_mask` with a right table that do
+/// not depend on the plan of these tables.
+#[derive(Clone, Copy)]
+struct JoinStep<'a> {
+    /// The tables of the LHS.
+    lhs_mask: &'a TableMask,
+    /// The terms that [ready_where_work] gives for these tables and the right
+    /// table.
+    ready_where: &'a [(usize, usize)],
+}
+
 /// Join n-1 tables with the n'th table, which is the last table of `join_order`.
 /// Returns None if the plan is worse than the provided cost upper bound or if no valid access method is found.
 /// Also returns None for a plan below the upper bound that does not cost less than
 /// `replace_cost`: the caller drops such a plan, so it is not made.
+///
+/// `step` holds the inputs that do not depend on the plan of the LHS. They are
+/// the same for each plan of the same tables, so the callers make them once for
+/// all these plans.
 ///
 /// Hash-joins:
 /// - We only consider hash join once there is a non-empty LHS.
@@ -565,6 +582,7 @@ struct JoinSearch<'a, 'p, 'w> {
 fn join_lhs_and_rhs(
     search: &JoinSearch,
     lhs: Option<&JoinN>,
+    step: JoinStep,
     join_order: &[JoinOrderMember],
     access_methods_arena: &mut Vec<AccessMethod>,
     cost_upper_bound: Cost,
@@ -587,6 +605,10 @@ fn join_lhs_and_rhs(
         table_references,
         schema,
     } = *search;
+    let JoinStep {
+        lhs_mask,
+        ready_where,
+    } = step;
     // The input cardinality for this join is the output cardinality of the previous join.
     // For example, in a 2-way join, if the left table has 1000 rows, and the right table will return 2 rows for each of the left table's rows,
     // then the output cardinality of the join will be 2000.
@@ -599,18 +621,10 @@ fn join_lhs_and_rhs(
         .get(rhs_table_number)
         .copied()
         .unwrap_or_else(|| RowCountEstimate::hardcoded_fallback(params));
-    let lhs_mask = match lhs {
-        Some(lhs) => lhs.table_numbers().try_collect()?,
-        None => TableMask::default(),
-    };
-    let mut joined_mask = lhs_mask.try_clone()?;
-    joined_mask.set(rhs_table_number)?;
-    let ready_where = ready_where_work(
-        where_terms,
-        &joined_mask,
-        rhs_table_number,
-        rhs_table_reference.internal_id,
-    );
+    turso_debug_assert!(lhs.map_or(lhs_mask.is_empty(), |lhs| {
+        lhs.data.len() == lhs_mask.count()
+            && lhs.table_numbers().all(|table_no| lhs_mask.get(table_no))
+    }));
 
     turso_assert_eq!(
         join_order.last().unwrap().table_id,
@@ -619,11 +633,11 @@ fn join_lhs_and_rhs(
     let Some(method) = find_best_access_method_for_join_order(
         rhs_table_reference,
         rhs_constraints,
-        &lhs_mask,
+        lhs_mask,
         join_order,
         planning_context,
         where_clause,
-        &ready_where,
+        ready_where,
         available_indexes,
         table_references,
         subqueries,
@@ -643,7 +657,7 @@ fn join_lhs_and_rhs(
     let mut best_access_method = method;
     add_where_cost(
         &mut best_access_method,
-        &ready_where,
+        ready_where,
         input_cardinality,
         params,
     );
@@ -658,7 +672,7 @@ fn join_lhs_and_rhs(
     };
 
     let has_join_constraint = lhs.is_some()
-        && tables_are_connected(&lhs_mask, rhs_table_number, &where_terms.table_connections);
+        && tables_are_connected(lhs_mask, rhs_table_number, &where_terms.table_connections);
     if lhs.is_some() && !has_join_constraint {
         let rhs_self_constraint_selectivity =
             build_self_constraint_selectivity(rhs_constraints, rhs_table_number);
@@ -726,7 +740,7 @@ fn join_lhs_and_rhs(
         // values to the debug log.
         let hash_join_is_possible = !rhs_has_selective_seek && !probe_table_is_prior_build;
 
-        for build_table_idx in &lhs_mask {
+        for build_table_idx in lhs_mask {
             if !hash_join_is_possible && !log_hash_join_checks {
                 break;
             }
@@ -958,7 +972,7 @@ fn join_lhs_and_rhs(
                     rhs_table_idx,
                     lhs_constraints,
                     rhs_constraints,
-                    &lhs_mask,
+                    lhs_mask,
                     where_clause,
                     where_terms
                         .terms
@@ -1016,7 +1030,7 @@ fn join_lhs_and_rhs(
                                 where_terms,
                                 table_references,
                                 subqueries,
-                                &lhs_mask,
+                                lhs_mask,
                             )?;
 
                         hash_join_allowed = build_is_eligible
@@ -1112,7 +1126,7 @@ fn join_lhs_and_rhs(
                     }
                     add_where_cost(
                         &mut hash_join_method,
-                        &ready_where,
+                        ready_where,
                         input_cardinality,
                         params,
                     );
@@ -1155,7 +1169,7 @@ fn join_lhs_and_rhs(
                     where_covered: candidate.where_covered,
                 },
             };
-            add_where_cost(&mut index_method, &ready_where, input_cardinality, params);
+            add_where_cost(&mut index_method, ready_where, input_cardinality, params);
             if index_method.cost < best_access_method.cost {
                 best_access_method = index_method;
             }
@@ -1194,7 +1208,7 @@ fn join_lhs_and_rhs(
         input_cardinality,
         &best_access_method,
         rhs_constraints,
-        &lhs_mask,
+        lhs_mask,
         rhs_self_mask,
         &joined_tables[rhs_table_number],
         where_clause,
@@ -1570,9 +1584,14 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
             is_outer: false,
         };
         turso_assert_eq!(join_order.len(), 1);
+        let ready_where = ready_where_work(&where_terms, &mask, i, table_ref.internal_id);
         let rel = join_lhs_and_rhs(
             &search,
             None,
+            JoinStep {
+                lhs_mask: &TableMask::default(),
+                ready_where: &ready_where,
+            },
             &join_order,
             access_methods_arena,
             cost_upper_bound,
@@ -1674,6 +1693,18 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
                 let Some(lhs_variants) = best_plan_memo.get(&lhs_mask) else {
                     continue;
                 };
+                // The terms that become ready are the same for each plan of the
+                // LHS, so they are found once for all these plans.
+                let ready_where = ready_where_work(
+                    &where_terms,
+                    &mask,
+                    rhs_idx,
+                    joined_tables[rhs_idx].internal_id,
+                );
+                let step = JoinStep {
+                    lhs_mask: &lhs_mask,
+                    ready_where: &ready_where,
+                };
 
                 // Stable iteration keeps tie-breaks consistent across runs.
                 let lhs_keys: TableMask = lhs_variants.keys().copied().try_collect()?;
@@ -1694,6 +1725,7 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
                     let rel = join_lhs_and_rhs(
                         &search,
                         Some(lhs),
+                        step,
                         &join_order,
                         access_methods_arena,
                         cost_upper_bound,
@@ -1904,9 +1936,19 @@ fn compute_greedy_join_order(
     });
     remaining.clear(first_idx);
 
+    let no_tables = TableMask::default();
     let mut current_plan: Option<JoinN> = join_lhs_and_rhs(
         search,
         None,
+        JoinStep {
+            lhs_mask: &no_tables,
+            ready_where: &ready_where_after_join(
+                where_terms,
+                &no_tables,
+                first_idx,
+                first_table.internal_id,
+            )?,
+        },
         &join_order,
         access_methods_arena,
         Cost(f64::MAX),
@@ -1953,6 +1995,15 @@ fn compute_greedy_join_order(
             if let Some(plan) = join_lhs_and_rhs(
                 search,
                 current_plan.as_ref(),
+                JoinStep {
+                    lhs_mask: &current_mask,
+                    ready_where: &ready_where_after_join(
+                        where_terms,
+                        &current_mask,
+                        idx,
+                        table.internal_id,
+                    )?,
+                },
                 &join_order,
                 access_methods_arena,
                 Cost(f64::MAX),
@@ -2303,9 +2354,19 @@ fn compute_naive_left_deep_plan(
     turso_assert_greater_than!(n, 0);
 
     // Start with first table
+    let mut lhs_mask = TableMask::default();
     let mut best_plan = join_lhs_and_rhs(
         search,
         None,
+        JoinStep {
+            lhs_mask: &lhs_mask,
+            ready_where: &ready_where_after_join(
+                search.where_terms,
+                &lhs_mask,
+                0,
+                joined_tables[0].internal_id,
+            )?,
+        },
         &join_order[..1],
         access_methods_arena,
         Cost(f64::MAX),
@@ -2317,9 +2378,19 @@ fn compute_naive_left_deep_plan(
 
     // Add remaining tables one at a time from left to right
     for i in 1..n {
+        lhs_mask.set(i - 1)?;
         best_plan = join_lhs_and_rhs(
             search,
             best_plan.as_ref(),
+            JoinStep {
+                lhs_mask: &lhs_mask,
+                ready_where: &ready_where_after_join(
+                    search.where_terms,
+                    &lhs_mask,
+                    i,
+                    joined_tables[i].internal_id,
+                )?,
+            },
             &join_order[..=i],
             access_methods_arena,
             Cost(f64::MAX),
@@ -2396,6 +2467,24 @@ fn build_where_term_info(
             })
         })
         .collect()
+}
+
+/// The terms that [ready_where_work] gives when the table `rhs_table_number`
+/// joins the tables of `lhs_mask`.
+fn ready_where_after_join(
+    where_terms: &WhereTermsInfo,
+    lhs_mask: &TableMask,
+    rhs_table_number: usize,
+    rhs_table_id: TableInternalId,
+) -> Result<SmallVec<[(usize, usize); 4]>> {
+    let mut joined_mask = lhs_mask.try_clone()?;
+    joined_mask.set(rhs_table_number)?;
+    Ok(ready_where_work(
+        where_terms,
+        &joined_mask,
+        rhs_table_number,
+        rhs_table_id,
+    ))
 }
 
 /// Return the extra `WHERE` work that can run after this table.
