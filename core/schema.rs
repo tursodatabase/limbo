@@ -4014,7 +4014,7 @@ impl Schema {
                 _ => {
                     return Err(LimboError::Corrupt(format!(
                         "view {view_key} has a non-view schema definition"
-                    )));
+                    )))
                 }
             };
             for (table_namespace, table_name) in
@@ -5279,7 +5279,7 @@ impl Schema {
                     return Err(fk_mismatch_err(
                         &child.name.to_ascii_lowercase(),
                         &parent_tbl.name.to_ascii_lowercase(),
-                    ));
+                    ))
                 }
             };
             key_affinities
@@ -7112,9 +7112,7 @@ impl BTreeTable {
                     // refuses. SQLite refuses such a schema when it loads it.
                     // A call with a wrong argument count fails only when it
                     // runs, so that older databases with one still open.
-                    let mut qualified = false;
                     walk_expr(&expr, &mut |e| {
-                        qualified |= matches!(e, Expr::Qualified(..) | Expr::DoublyQualified(..));
                         crate::translate::expr::not_valid_in_schema(
                             e,
                             crate::translate::expr::SelfReference::GeneratedColumn,
@@ -7122,13 +7120,7 @@ impl BTreeTable {
                         )?;
                         Ok(WalkControl::Continue)
                     })?;
-                    resolve_gencol_expr_columns(&mut expr, Some(&table_name), &guard)?;
-                    // As in SQLite's resolveExprStep, a qualifier that names
-                    // this table is refused only after the names resolve, so
-                    // that "no such column" wins for any other qualifier.
-                    if qualified {
-                        bail_parse_error!("the \".\" operator prohibited in generated columns");
-                    }
+                    resolve_gencol_expr_columns(&mut expr, &table_name, &guard)?;
                     *guard[i].generated_expr_mut().unwrap() = expr;
                 }
             }
@@ -7639,54 +7631,38 @@ fn find_column_index_by_name(columns: &[Column], col_name: &str) -> Option<usize
     })
 }
 
-/// Resolve [Expr::Id] / [Expr::Qualified] / [Expr::DoublyQualified] in a generated column
-/// or partial-index expression to `Expr::Column { table: SELF_TABLE, column: idx }`.
-/// With `table_name`, a qualifier must name that table, and a schema qualifier
-/// must be `main`. Without it, the qualifier is not checked.
+/// Resolves each [Expr::Id] in a generated column or an index expression of
+/// the table `table_name` to `Expr::Column { table: SELF_TABLE, column: idx }`.
+/// A qualified name stays as it is written, but its table and column must
+/// exist. The table does not know the name of its database, so
+/// [crate::translate::expr::bind_self_reference] checks the database name and
+/// refuses a qualified name in a generated column, as SQLite's
+/// sqlite3ResolveSelfReference does: when CREATE TABLE or ALTER TABLE binds
+/// the column, and when [Schema::bind_schema_expressions] binds the stored
+/// schema.
 pub fn resolve_gencol_expr_columns(
     gencol_expr: &mut Expr,
-    table_name: Option<&str>,
+    table_name: &str,
     columns: &[Column],
 ) -> Result<()> {
+    let has_column = |name: &str| {
+        let name = normalize_ident(name);
+        columns.iter().enumerate().find(|(_, c)| {
+            c.name
+                .as_ref()
+                .is_some_and(|n| n.eq_ignore_ascii_case(&name))
+        })
+    };
     walk_expr_mut(gencol_expr, &mut |e| match e {
-        Expr::Id(name) | Expr::Qualified(_, name) | Expr::DoublyQualified(_, _, name) => {
-            let col_name = normalize_ident(name.as_str());
-            // FIXME: the table does not know its database, so a table in the
-            // temp or an attached database refuses its own schema qualifier
-            // with "no such column" where SQLite refuses the "." operator.
-            let names_table = match (&*e, table_name) {
-                (Expr::Qualified(tbl, _), Some(table_name)) => {
-                    normalize_ident(tbl.as_str()).eq_ignore_ascii_case(table_name)
-                }
-                (Expr::DoublyQualified(db, tbl, _), Some(table_name)) => {
-                    normalize_ident(db.as_str()).eq_ignore_ascii_case("main")
-                        && normalize_ident(tbl.as_str()).eq_ignore_ascii_case(table_name)
-                }
-                _ => true,
-            };
-            let Some((idx, col)) = columns.iter().enumerate().find(|(_, c)| {
-                names_table
-                    && c.name
-                        .as_ref()
-                        .is_some_and(|n| n.eq_ignore_ascii_case(&col_name))
-            }) else {
+        Expr::Id(name) => {
+            let Some((idx, col)) = has_column(name.as_str()) else {
                 // As in bind_names, a double-quoted name that matches no column
                 // is a string in a schema expression.
-                if let Expr::Id(name) = e {
-                    if name.quoted_with('"') {
-                        *e = Expr::Literal(ast::Literal::String(name.as_literal()));
-                        return Ok(WalkControl::Continue);
-                    }
+                if name.quoted_with('"') {
+                    *e = Expr::Literal(ast::Literal::String(name.as_literal()));
+                    return Ok(WalkControl::Continue);
                 }
-                // The message names the column as written, as SQLite's does.
-                let written = match &*e {
-                    Expr::Qualified(tbl, name) => format!("{}.{}", tbl.as_str(), name.as_str()),
-                    Expr::DoublyQualified(db, tbl, name) => {
-                        format!("{}.{}.{}", db.as_str(), tbl.as_str(), name.as_str())
-                    }
-                    _ => e.to_string(),
-                };
-                return Err(LimboError::ParseError(format!("no such column: {written}")));
+                return Err(LimboError::ParseError(format!("no such column: {e}")));
             };
             *e = Expr::Column {
                 database: None,
@@ -7696,6 +7672,24 @@ pub fn resolve_gencol_expr_columns(
             };
             Ok(WalkControl::Continue)
         }
+        Expr::Qualified(tbl, name) | Expr::DoublyQualified(_, tbl, name)
+            if normalize_ident(tbl.as_str()).eq_ignore_ascii_case(table_name)
+                && has_column(name.as_str()).is_some() =>
+        {
+            Ok(WalkControl::Continue)
+        }
+        // The message names the column as written, as SQLite's does.
+        Expr::Qualified(tbl, name) => Err(LimboError::ParseError(format!(
+            "no such column: {}.{}",
+            tbl.as_str(),
+            name.as_str()
+        ))),
+        Expr::DoublyQualified(db, tbl, name) => Err(LimboError::ParseError(format!(
+            "no such column: {}.{}.{}",
+            db.as_str(),
+            tbl.as_str(),
+            name.as_str()
+        ))),
         _ => Ok(WalkControl::Continue),
     })?;
     Ok(())
