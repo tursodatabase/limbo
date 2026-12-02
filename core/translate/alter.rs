@@ -739,7 +739,7 @@ pub fn translate_alter_table(
             // The column is referenced in an expression index.
             // The column is named in the WHERE clause of a partial index.
             // The column is named in a table or column CHECK constraint not associated with the column being dropped.
-            // The column is used in a foreign key constraint.
+            // The column is named in a table-level foreign key constraint.
             // The column is used in the expression of a generated column.
             // The column appears in a trigger or view.
 
@@ -849,16 +849,24 @@ pub fn translate_alter_table(
             // replaces the earlier ones. Thus "must have at least one non-generated
             // column" replaces the errors for CHECK constraints and generated columns.
 
-            // Check if column is used in a foreign key constraint (child side)
-            // SQLite does not allow dropping a column that is part of a FK constraint
-            let column_name_norm = normalize_ident(column_name);
-            for fk in &btree.foreign_keys {
-                if fk.child_columns.contains(&column_name_norm) {
-                    return Err(LimboError::ParseError(format!(
-                        "error in table {table_name} after drop column: unknown column \"{column_name}\" in foreign key definition"
-                    )));
-                }
+            // As in SQLite, a REFERENCES clause of the dropped column goes away
+            // with the column, but a FOREIGN KEY table constraint on it refuses
+            // the drop.
+            if let Some(child) = btree
+                .foreign_keys
+                .iter()
+                .filter(|fk| fk.placement == ConstraintPlacement::Table)
+                .find_map(|fk| {
+                    fk.child_columns
+                        .iter()
+                        .find(|c| c.eq_ignore_ascii_case(column_name))
+                })
+            {
+                return Err(LimboError::UndefinedColumn(format!(
+                    "error in table {table_name} after drop column: unknown column \"{child}\" in foreign key definition"
+                )));
             }
+            btree.drop_foreign_keys_of_column(column_name);
 
             // Must have at least one non-generated column after the drop
             {
@@ -1003,7 +1011,7 @@ pub fn translate_alter_table(
                     resolver.schema(),
                     namespace.id,
                     &table_name_norm,
-                    Some(&column_name_norm),
+                    Some(&col_normalized),
                 )
             } else {
                 Vec::new()
@@ -1015,12 +1023,12 @@ pub fn translate_alter_table(
                 &owned_sequences,
                 schema::DroppedWithSequences::Column {
                     table: &table_name_norm,
-                    column: &column_name_norm,
+                    column: &col_normalized,
                 },
             )? {
                 return Err(LimboError::dependent_objects(
                     format!(
-                        "column {column_name_norm} of table {}",
+                        "column {col_normalized} of table {}",
                         resolver.with_schema(database_id, |schema| {
                             connection.dialect().relation_name_in_messages(
                                 connection,

@@ -6469,6 +6469,7 @@ impl BTreeTable {
             && self
                 .primary_key_constraint_collation(&self.primary_key_columns[0].0)
                 .is_none();
+        let mut rendered_column_fks = 0;
         // Add columns
         for (i, column) in self.columns.iter().enumerate() {
             if i > 0 {
@@ -6542,6 +6543,20 @@ impl BTreeTable {
                         sql.push(' ');
                     }
                     sql.push_str(&check_constraint.sql());
+                }
+            }
+
+            for fk in &self.foreign_keys {
+                if fk.placement == ConstraintPlacement::Column
+                    && fk.child_columns[0].eq_ignore_ascii_case(column_name)
+                {
+                    if let Some(name) = &fk.constraint_name {
+                        sql.push_str(" CONSTRAINT ");
+                        sql.push_str(&quote_ident(name));
+                    }
+                    sql.push_str(" REFERENCES ");
+                    push_foreign_key_clause(&mut sql, fk);
+                    rendered_column_fks += 1;
                 }
             }
         }
@@ -6621,7 +6636,19 @@ impl BTreeTable {
             push_table_pk(&mut sql);
         }
 
+        turso_assert!(
+            rendered_column_fks
+                == self
+                    .foreign_keys
+                    .iter()
+                    .filter(|fk| fk.placement == ConstraintPlacement::Column)
+                    .count(),
+            "every column-level foreign key names a column of its table"
+        );
         for fk in &self.foreign_keys {
+            if fk.placement == ConstraintPlacement::Column {
+                continue;
+            }
             sql.push_str(", ");
             if let Some(name) = &fk.constraint_name {
                 sql.push_str("CONSTRAINT ");
@@ -6636,42 +6663,7 @@ impl BTreeTable {
                 sql.push_str(&quote_ident(col));
             }
             sql.push_str(") REFERENCES ");
-            sql.push_str(&quote_ident(fk.parent_table.as_str()));
-            if !fk.parent_columns.is_empty() {
-                sql.push('(');
-                for (i, col) in fk.parent_columns.iter().enumerate() {
-                    if i > 0 {
-                        sql.push_str(", ");
-                    }
-                    sql.push_str(&quote_ident(col));
-                }
-                sql.push(')');
-            }
-
-            // Add ON DELETE/UPDATE actions, NoAction is default so just make empty in that case
-            if fk.on_delete != RefAct::NoAction {
-                sql.push_str(" ON DELETE ");
-                sql.push_str(match fk.on_delete {
-                    RefAct::SetNull => "SET NULL",
-                    RefAct::SetDefault => "SET DEFAULT",
-                    RefAct::Cascade => "CASCADE",
-                    RefAct::Restrict => "RESTRICT",
-                    _ => "",
-                });
-            }
-            if fk.on_update != RefAct::NoAction {
-                sql.push_str(" ON UPDATE ");
-                sql.push_str(match fk.on_update {
-                    RefAct::SetNull => "SET NULL",
-                    RefAct::SetDefault => "SET DEFAULT",
-                    RefAct::Cascade => "CASCADE",
-                    RefAct::Restrict => "RESTRICT",
-                    _ => "",
-                });
-            }
-            if fk.deferred {
-                sql.push_str(" DEFERRABLE INITIALLY DEFERRED");
-            }
+            push_foreign_key_clause(&mut sql, fk);
         }
 
         // Add table-level CHECK constraints (column-level ones were emitted inline above)
@@ -6843,6 +6835,17 @@ impl BTreeTable {
         Ok(())
     }
 
+    /// Removes each foreign key that has the column `column_name` among its
+    /// child columns, for ALTER TABLE DROP COLUMN. Translation of the
+    /// statement refuses the drop when such a foreign key must stay.
+    pub fn drop_foreign_keys_of_column(&mut self, column_name: &str) {
+        self.foreign_keys.retain(|fk| {
+            !fk.child_columns
+                .iter()
+                .any(|child| child.eq_ignore_ascii_case(column_name))
+        });
+    }
+
     pub fn shift_generated_column_indices_after_drop(
         &mut self,
         dropped_index: usize,
@@ -6957,6 +6960,47 @@ impl BTreeTable {
             columns.union_with(&graph.dependencies[j])?;
         }
         Ok(columns)
+    }
+}
+
+/// Appends `parent(cols) [actions]`: the part after `REFERENCES` that a
+/// column constraint and a table constraint of a foreign key share.
+fn push_foreign_key_clause(sql: &mut String, fk: &ForeignKey) {
+    sql.push_str(&quote_ident(fk.parent_table.as_str()));
+    if !fk.parent_columns.is_empty() {
+        sql.push('(');
+        for (i, col) in fk.parent_columns.iter().enumerate() {
+            if i > 0 {
+                sql.push_str(", ");
+            }
+            sql.push_str(&quote_ident(col));
+        }
+        sql.push(')');
+    }
+
+    // Add ON DELETE/UPDATE actions, NoAction is default so just make empty in that case
+    if fk.on_delete != RefAct::NoAction {
+        sql.push_str(" ON DELETE ");
+        sql.push_str(match fk.on_delete {
+            RefAct::SetNull => "SET NULL",
+            RefAct::SetDefault => "SET DEFAULT",
+            RefAct::Cascade => "CASCADE",
+            RefAct::Restrict => "RESTRICT",
+            _ => "",
+        });
+    }
+    if fk.on_update != RefAct::NoAction {
+        sql.push_str(" ON UPDATE ");
+        sql.push_str(match fk.on_update {
+            RefAct::SetNull => "SET NULL",
+            RefAct::SetDefault => "SET DEFAULT",
+            RefAct::Cascade => "CASCADE",
+            RefAct::Restrict => "RESTRICT",
+            _ => "",
+        });
+    }
+    if fk.deferred {
+        sql.push_str(" DEFERRABLE INITIALLY DEFERRED");
     }
 }
 
@@ -7760,6 +7804,7 @@ pub fn create_table(
                             .unwrap_or(RefAct::NoAction),
                         deferred,
                         decl_order: table_fk_order,
+                        placement: ConstraintPlacement::Table,
                     };
                     foreign_keys.try_push(Arc::new(fk))?;
                     table_fk_order += 1;
@@ -8242,6 +8287,10 @@ pub struct ForeignKey {
     ///
     /// SQLite reports PRAGMA foreign_key_list rows in reverse declaration order.
     pub decl_order: usize,
+    /// Whether the key is a `REFERENCES` clause in the definition of its one
+    /// child column, or a `FOREIGN KEY (...)` table constraint. DROP COLUMN
+    /// drops a column constraint together with its column.
+    pub placement: ConstraintPlacement,
 }
 #[inline]
 fn fk_mismatch_err(child: &str, parent: &str) -> crate::LimboError {
@@ -8309,6 +8358,7 @@ impl ForeignKey {
                 d.deferrable && matches!(d.init_deferred, Some(InitDeferredPred::InitiallyDeferred))
             }),
             decl_order,
+            placement: ConstraintPlacement::Column,
         })
     }
 
