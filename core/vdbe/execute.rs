@@ -14209,7 +14209,9 @@ pub fn op_destroy(
     check_db_write_allowed(program, state, None)?;
     let mv_store = connection.mv_store_for_db(*db);
     if mv_store.is_some() {
-        // MVCC only does pager operations in checkpoint
+        // MVCC only does pager operations in checkpoint. No root page moves,
+        // so store 0 as the former root: DROP TABLE reads this register.
+        state.registers.set_int(*former_root_reg, 0);
         state.pc += 1;
         return Ok(InsnFunctionStepResult::Step);
     }

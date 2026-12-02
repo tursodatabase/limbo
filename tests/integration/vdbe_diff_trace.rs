@@ -59,3 +59,58 @@ fn write_trace_child() {
     let rows = limbo_exec_rows(&conn, "SELECT a+1 FROM t WHERE a>1");
     assert_eq!(rows.len(), 2);
 }
+
+const MVCC_CHILD: &str = "vdbe_diff_trace::mvcc_drop_table_child";
+
+/// `DROP TABLE` reads `former_root_reg` of `Destroy` in `IfNot`. With MVCC,
+/// `Destroy` must also write the register (0: no root page moved).
+#[test]
+fn mvcc_destroy_writes_former_root_reg() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("trace.jsonl");
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([MVCC_CHILD, "--exact", "--test-threads=1"])
+        .env("TURSO_VDBE_DIFF_TRACE", &path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let trace = std::fs::read_to_string(&path).unwrap();
+    let lines: Vec<&str> = trace.lines().collect();
+    let prog = lines
+        .iter()
+        .find(|l| l.starts_with("{\"prog\"") && l.contains("\"sql\":\"DROP TABLE t\""))
+        .expect("program line of the DROP TABLE");
+    let id = &prog[9..25];
+    let (destroy_pc, d) = prog
+        .split("{\"d\":")
+        .skip(1)
+        .enumerate()
+        .find(|(_, d)| d.starts_with("\"Destroy {"))
+        .expect("Destroy in the program");
+    let reg: usize = d
+        .split("former_root_reg: ")
+        .nth(1)
+        .and_then(|s| s.split(',').next())
+        .and_then(|s| s.parse().ok())
+        .expect("former_root_reg of Destroy");
+    let run = lines
+        .iter()
+        .find(|l| l.starts_with(&format!("{{\"run\":\"{id}\"")))
+        .expect("run line of the DROP TABLE");
+    assert!(
+        run.contains(&format!("[{destroy_pc},[[{reg},0]]]")),
+        "Destroy at pc {destroy_pc} does not write 0 to r{reg}: {run}"
+    );
+}
+
+#[test]
+fn mvcc_drop_table_child() {
+    if std::env::var_os("TURSO_VDBE_DIFF_TRACE").is_none() {
+        return;
+    }
+    let db = TempDatabase::builder().with_mvcc(true).build();
+    let conn = db.connect_limbo();
+    limbo_exec_rows(&conn, "CREATE TABLE t(a)");
+    limbo_exec_rows(&conn, "INSERT INTO t VALUES (1)");
+    limbo_exec_rows(&conn, "DROP TABLE t");
+}
