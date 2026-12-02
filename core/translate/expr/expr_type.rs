@@ -746,26 +746,27 @@ fn field_type(
     let ExprType::Custom { type_def, .. } = base else {
         return ExprType::Unknown;
     };
-    let type_name = match resolution {
+    let declared = match resolution {
         ast::FieldAccessResolution::StructField { field_index } => type_def
             .struct_def()
             .and_then(|def| def.fields.get(*field_index))
-            .map(|field| &field.type_name),
+            .map(|field| (&field.type_name, field.array_dimensions)),
         ast::FieldAccessResolution::UnionVariant { tag_index } => type_def
             .union_def()
             .and_then(|def| def.variants.iter().find(|v| v.tag_index == *tag_index))
-            .map(|variant| &variant.type_name),
+            .map(|variant| (&variant.type_name, variant.array_dimensions)),
     };
-    match type_name {
-        Some(name) => match schema.get_type_def(name, true) {
-            Some(type_def) => ExprType::Custom {
-                type_def: Arc::clone(type_def),
-                params: Vec::new(),
-            },
-            None => ExprType::Builtin(builtin_type_of_affinity(Affinity::affinity(name))),
+    let Some((name, array_dimensions)) = declared else {
+        return ExprType::Unknown;
+    };
+    let scalar = match schema.get_type_def(name, true) {
+        Some(type_def) => ExprType::Custom {
+            type_def: Arc::clone(type_def),
+            params: Vec::new(),
         },
-        None => ExprType::Unknown,
-    }
+        None => ExprType::Builtin(builtin_type_of_affinity(Affinity::affinity(name))),
+    };
+    ExprType::array(scalar, array_dimensions)
 }
 
 /// The order values of this type compare in, if the type has its own: an

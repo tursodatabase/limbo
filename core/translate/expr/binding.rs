@@ -1241,11 +1241,14 @@ pub(super) fn try_resolve_nested_field_access<'a>(
     // Case B: STRUCT column — mid_name is a struct field
     let inner_type_name = td
         .find_union_variant(mid_name)
-        .map(|(_, v)| v.type_name.as_str())
+        .map(|(_, v)| (v.type_name.as_str(), v.array_dimensions))
         .or_else(|| {
             td.find_struct_field(mid_name)
-                .map(|(_, f)| f.type_name.as_str())
-        });
+                .map(|(_, f)| (f.type_name.as_str(), f.array_dimensions))
+        })
+        // An array of structs has no fields of its own.
+        .filter(|(_, array_dimensions)| *array_dimensions == 0)
+        .map(|(name, _)| name);
 
     let inner_td = inner_type_name.and_then(|tn| resolver.schema().get_type_def_unchecked(tn));
     let Some((mid_resolution, leaf_resolution)) = inner_td.and_then(|inner_td| {

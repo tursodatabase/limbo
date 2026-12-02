@@ -510,6 +510,23 @@ SELECT id, val.i, val.f FROM values_t ORDER BY id;
 -- 3||
 ```
 
+### Array fields and variants
+
+A STRUCT field or a UNION variant can have an [array type](#array-types). Reading it gives the same result as reading an array column:
+
+```sql
+CREATE TYPE tagged AS STRUCT(name TEXT, ids INTEGER[]);
+CREATE TABLE items(id INTEGER PRIMARY KEY, t tagged) STRICT;
+INSERT INTO items VALUES (1, struct_pack('a', ARRAY[1, 2]));
+
+SELECT t.ids, t.ids[2], struct_extract(t, 'ids') FROM items;
+-- {1,2}|2|{1,2}
+```
+
+An array of STRUCT values has no fields of its own, so for a field `pts point[]`, `t.pts.x` fails.
+
+`struct_pack()` and `union_value()` store each value as it is given. They do not convert it to the type of its field or variant and do not run that type's ENCODE, for array fields and for all other fields. For example, `struct_pack(ARRAY['1', '2'])` stores the text elements `'1'` and `'2'` in an `INTEGER[]` field, where an `INTEGER[]` column stores the integers `1` and `2`. Reading an array field that holds a text or number value gives that value unchanged. Reading an array field that holds a blob that is not an array fails with an error.
+
 ### Dot notation precedence
 
 When a dot expression `a.b` is ambiguous (e.g., `a` could be a table name or a column name), table references always take priority over struct field access. This follows DuckDB's resolution rules.

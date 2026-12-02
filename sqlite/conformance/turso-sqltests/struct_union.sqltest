@@ -1381,6 +1381,36 @@ expect {
 # Array fields and variants
 # ============================================================================
 
+test struct-array-field-displays-as-array {
+    CREATE TYPE s9 AS STRUCT(u integer[]);
+    CREATE TABLE t(id INTEGER PRIMARY KEY, s s9) STRICT;
+    INSERT INTO t VALUES (1, struct_pack(ARRAY[1,2]));
+    SELECT s.u, s.u[1], struct_extract(s, 'u') FROM t;
+}
+expect {
+    {1,2}|1|{1,2}
+}
+
+test struct-uuid-array-field-displays-as-array {
+    CREATE TYPE s8 AS STRUCT(u uuid[]);
+    CREATE TABLE t(id INTEGER PRIMARY KEY, s s8) STRICT;
+    INSERT INTO t VALUES (1, struct_pack(ARRAY['a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11']));
+    SELECT s.u, s.u[1], struct_extract(s, 'u') FROM t;
+}
+expect {
+    {a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}|a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11|{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}
+}
+
+test union-array-variant-displays-as-array {
+    CREATE TYPE u1 AS UNION(a integer[], b text);
+    CREATE TABLE t(id INTEGER PRIMARY KEY, s u1) STRICT;
+    INSERT INTO t VALUES (1, union_value('a', ARRAY[1,2]));
+    SELECT s.a, s.a[2], union_extract(s, 'a') FROM t;
+}
+expect {
+    {1,2}|2|{1,2}
+}
+
 # The schema is loaded again from this text, so it must keep the whole type.
 test struct-union-array-types-are-stored {
     CREATE TYPE s7 AS STRUCT(a integer[], b text[][], e numeric(10,2));
@@ -1390,6 +1420,29 @@ test struct-union-array-types-are-stored {
 expect {
     CREATE TYPE s7 AS STRUCT(a integer[], b text[][], e numeric (10, 2))
     CREATE TYPE u7 AS UNION(c real[], d varchar (5))
+}
+
+# An array of structs has no fields: `s.a.x` must not read the array as a struct.
+test struct-array-of-struct-field-has-no-fields {
+    CREATE TYPE p AS STRUCT(x integer);
+    CREATE TYPE s6 AS STRUCT(a p[]);
+    CREATE TABLE t(id INTEGER PRIMARY KEY, s s6) STRICT;
+    INSERT INTO t VALUES (1, struct_pack(ARRAY[struct_pack(5)]));
+    SELECT s.a.x FROM t;
+}
+expect error {
+    no such column: s.a.x
+}
+
+test struct-extract-from-array-of-struct-field-fails {
+    CREATE TYPE p AS STRUCT(x integer);
+    CREATE TYPE s6 AS STRUCT(a p[]);
+    CREATE TABLE t(id INTEGER PRIMARY KEY, s s6) STRICT;
+    INSERT INTO t VALUES (1, struct_pack(ARRAY[struct_pack(5)]));
+    SELECT struct_extract(struct_extract(s, 'a'), 'x') FROM t;
+}
+expect error {
+    cannot resolve struct field 'x' for struct_extract
 }
 
 # union_tag() and union_extract() find the union type of a variant, not only of a column.
