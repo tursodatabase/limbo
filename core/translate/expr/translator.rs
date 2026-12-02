@@ -2052,7 +2052,7 @@ fn translate_function_call_expr(
                             referenced_tables,
                             &args[0],
                             &args[1],
-                            form,
+                            ComparedForms::All(form),
                             first_reg,
                             second_reg,
                             resolver,

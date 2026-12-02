@@ -67,6 +67,24 @@ pub(crate) enum ComparedForm {
     Decoded,
 }
 
+/// The form of each component of a row value that is compared.
+#[derive(Clone, Copy)]
+pub(crate) enum ComparedForms<'a> {
+    /// Every component.
+    All(ComparedForm),
+    /// One form for each component.
+    Each(&'a [ComparedForm]),
+}
+
+impl ComparedForms<'_> {
+    fn of(&self, component: usize) -> ComparedForm {
+        match self {
+            ComparedForms::All(form) => *form,
+            ComparedForms::Each(forms) => forms[component],
+        }
+    }
+}
+
 /// Translates `operand`, which is compared with `other`, into `reg`. A string
 /// literal or parameter compared with a value of a custom type is read as a
 /// value of the type, as PostgreSQL reads it: it is stored as a column of the
@@ -79,7 +97,7 @@ pub(crate) fn translate_compared_operand(
     referenced_tables: Option<&TableReferences>,
     operand: &ast::Expr,
     other: &ast::Expr,
-    form: ComparedForm,
+    forms: ComparedForms,
     reg: usize,
     resolver: &Resolver,
 ) -> Result<usize> {
@@ -90,7 +108,7 @@ pub(crate) fn translate_compared_operand(
             referenced_tables,
             operand,
             other,
-            form,
+            forms.of(0),
             reg,
             resolver,
         );
@@ -105,7 +123,7 @@ pub(crate) fn translate_compared_operand(
             referenced_tables,
             &component,
             &other_component,
-            form,
+            forms.of(i),
             reg + i,
             resolver,
         )?;
@@ -329,7 +347,7 @@ pub(crate) fn translate_compared_pair(
     referenced_tables: Option<&TableReferences>,
     lhs: &ast::Expr,
     rhs: &ast::Expr,
-    form: ComparedForm,
+    forms: ComparedForms,
     lhs_reg: usize,
     rhs_reg: usize,
     resolver: &Resolver,
@@ -339,7 +357,7 @@ pub(crate) fn translate_compared_pair(
         referenced_tables,
         lhs,
         rhs,
-        form,
+        forms,
         lhs_reg,
         resolver,
     )?;
@@ -348,7 +366,7 @@ pub(crate) fn translate_compared_pair(
         referenced_tables,
         rhs,
         lhs,
-        form,
+        forms,
         rhs_reg,
         resolver,
     )?;
@@ -396,7 +414,7 @@ pub(crate) fn translate_in_lhs_for_element(
     lhs_reg: usize,
     lhs_arity: usize,
     element: &ast::Expr,
-    form: ComparedForm,
+    forms: ComparedForms,
     resolver: &Resolver,
 ) -> Result<usize> {
     if resolver.schema().type_registry.is_empty() {
@@ -407,16 +425,20 @@ pub(crate) fn translate_in_lhs_for_element(
         ast::Expr::Parenthesized(components) if components.len() > 1 => {
             for (i, component) in components.iter().enumerate() {
                 let other = row_value_component_expr(element, i)?;
-                if let Some(read_as) =
-                    untyped_component_read_as(component, &other, form, referenced_tables, resolver)?
-                {
+                if let Some(read_as) = untyped_component_read_as(
+                    component,
+                    &other,
+                    forms.of(i),
+                    referenced_tables,
+                    resolver,
+                )? {
                     converted.push((i, component.as_ref(), read_as));
                 }
             }
         }
         _ => {
             if let Some(read_as) =
-                untyped_component_read_as(lhs, element, form, referenced_tables, resolver)?
+                untyped_component_read_as(lhs, element, forms.of(0), referenced_tables, resolver)?
             {
                 converted.push((0, lhs, read_as));
             }
@@ -463,33 +485,61 @@ pub(crate) fn translate_in_lhs_for_element(
     Ok(reg)
 }
 
-/// The form in which the left side of the IN list `lhs IN (elements)` and the
-/// elements are compared, and the type that `lhs` is stored as when it is
-/// compared stored. A row value is compared as DECODE returns it.
-pub(crate) fn in_list_form(
+/// How the components of the left side of an IN list `lhs IN (elements)` and
+/// the components of the elements are compared.
+pub(crate) struct InListForms {
+    /// The form of each component.
+    pub forms: Vec<ComparedForm>,
+    /// For each component, the type that the left side is stored as when it
+    /// is compared stored.
+    pub lhs_types: Vec<Option<ResolvedType>>,
+}
+
+/// The forms of an IN list. A component of the left side that is a value of a
+/// type is compared stored when it is compared with a string literal, a
+/// parameter or a value of its type in every element, because one register
+/// holds it for all of them. A string literal on the left is read for each
+/// element, so each element decides alone.
+pub(crate) fn in_list_forms(
     lhs: &ast::Expr,
     elements: &[Box<ast::Expr>],
     referenced_tables: Option<&TableReferences>,
     resolver: &Resolver,
-) -> Result<(ComparedForm, Option<ResolvedType>)> {
-    if row_value_len(lhs)? > 1 || resolver.schema().type_registry.is_empty() {
-        return Ok((ComparedForm::Decoded, None));
+) -> Result<InListForms> {
+    let arity = row_value_len(lhs)?;
+    let mut forms = Vec::with_capacity(arity);
+    let mut lhs_types = Vec::with_capacity(arity);
+    if resolver.schema().type_registry.is_empty() {
+        return Ok(InListForms {
+            forms: vec![ComparedForm::Decoded; arity],
+            lhs_types: vec![None; arity],
+        });
     }
     let env = TypeEnv::new(referenced_tables, resolver);
-    if !matches!(type_of(lhs, &env), ExprType::Custom { .. }) {
-        return Ok((ComparedForm::Stored, None));
+    for i in 0..arity {
+        let component = row_value_component_expr(lhs, i)?;
+        if !matches!(type_of(&component, &env), ExprType::Custom { .. }) {
+            forms.push(ComparedForm::Stored);
+            lhs_types.push(None);
+            continue;
+        }
+        let element_components = elements
+            .iter()
+            .map(|element| row_value_component_expr(element, i))
+            .collect::<Result<Vec<_>>>()?;
+        let common = stored_common_type(
+            &component,
+            element_components.iter().map(|element| element.as_ref()),
+            referenced_tables,
+            resolver,
+        )?;
+        forms.push(match common {
+            Some(_) => ComparedForm::Stored,
+            None => ComparedForm::Decoded,
+        });
+        lhs_types.push(common);
     }
-    let common = stored_common_type(
-        lhs,
-        elements.iter().map(|element| element.as_ref()),
-        referenced_tables,
-        resolver,
-    )?;
-    let form = match common {
-        Some(_) => ComparedForm::Stored,
-        None => ComparedForm::Decoded,
-    };
-    Ok((form, common))
+    Ok(InListForms { forms, lhs_types })
 }
 
 /// The type that `value`, a value of a custom type, and each of `others` are

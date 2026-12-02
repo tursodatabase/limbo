@@ -2296,3 +2296,22 @@ expect {
     2|a
     3|b
 }
+
+@requires strict "uses STRICT tables"
+test cmp-in-list-of-row-values-compares-stored-values {
+    CREATE TYPE lossy_ci(value text) BASE text ENCODE value DECODE lower(value);
+    CREATE TABLE t(id INTEGER PRIMARY KEY, c lossy_ci) STRICT;
+    INSERT INTO t VALUES (1, 'A'), (2, 'a'), (3, 'b');
+    SELECT id FROM t WHERE (c, 1) IN (('a', 1));
+    SELECT id FROM t WHERE (c, id) IN (('a', 2), ('b', 3)) ORDER BY id;
+    SELECT id FROM t WHERE ('a', id) IN ((c, 2), (c, 1));
+    SELECT id FROM t WHERE (c, id) NOT IN (('a', 2)) ORDER BY id;
+}
+expect {
+    2
+    2
+    3
+    2
+    1
+    3
+}

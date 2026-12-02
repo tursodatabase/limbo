@@ -115,9 +115,9 @@ pub(crate) use custom_types::{
     translate_stored_column,
 };
 pub(crate) use custom_types::{
-    in_list_form, is_stored_table_column, runs_custom_type_function, stored_common_type,
+    in_list_forms, is_stored_table_column, runs_custom_type_function, stored_common_type,
     stored_comparison_type, stored_values_type, takes_input_of_type, translate_compared_stored,
-    ComparedForm,
+    ComparedForm, ComparedForms,
 };
 pub use emission::{
     emit_function_call, emit_literal, process_returning_clause, ReturningBufferCtx,
