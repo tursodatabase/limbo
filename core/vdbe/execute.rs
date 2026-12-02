@@ -56,7 +56,7 @@ use crate::vdbe::hash_table::{
     HashEntry, HashInsertResult, HashTable, HashTableConfig, PendingHashInsert, DEFAULT_MEM_BUDGET,
 };
 use crate::vdbe::insn::{AlterColumnData, ConstraintInfo, InsertFlags};
-use crate::vdbe::metrics::{HashJoinMetrics, StatementMetrics};
+use crate::vdbe::metrics::HashJoinMetrics;
 use crate::vdbe::vacuum::VacuumInPlaceOpContext;
 use crate::vdbe::value::ComparisonOp;
 use crate::vdbe::{
@@ -4008,19 +4008,20 @@ pub fn halt(
         can_autocommit_now
     );
 
-    // Check for immediate foreign key violations.
-    // Any immediate violation causes the statement subtransaction to roll back.
-    if connection.foreign_keys_enabled() && state.get_fk_immediate_violations_during_stmt() > 0 {
-        return Err(state.immediate_foreign_key_error().into());
-    }
-
     if program.is_trigger_subprogram() {
         // Trigger statements are cached and reset before the next firing.
         // Stage their index-method writes now so reset cannot drop pending
         // work from an earlier row in the parent statement. The parent still
-        // owns the statement savepoint and the final transaction outcome.
+        // owns the statement savepoint, the immediate FK counter check, and
+        // the final transaction outcome.
         return_if_io!(state, index_method_stage_statement_all(state));
         return Ok(InsnFunctionStepResult::Done);
+    }
+
+    // Check for immediate foreign key violations.
+    // Any immediate violation causes the statement subtransaction to roll back.
+    if connection.foreign_keys_enabled() && state.get_fk_immediate_violations_during_stmt() > 0 {
+        return Err(state.immediate_foreign_key_error().into());
     }
 
     // Maintain materialized views before releasing this write statement's
@@ -6167,16 +6168,21 @@ impl Default for OpProgramState {
 
 fn finish_subprogram(
     connection: &Arc<Connection>,
-    parent_metrics: &mut StatementMetrics,
+    parent_state: &mut ProgramState,
     statement: &mut Statement,
     is_trigger: bool,
     subprogram_aborted: bool,
     saved_last_insert_rowid: Option<i64>,
     saved_changes_value: Option<i64>,
 ) {
+    // Move the shared statement-level immediate FK counter back to the parent
+    // before the subprogram is cached or dropped.
+    let (fk_count, fk_violation) = statement.take_fk_immediate_violations();
+    parent_state.set_fk_immediate_violations(fk_count, fk_violation);
+
     // Add the subprogram's counters to the parent's now, because the parent
     // drops its cached subprogram statements when it is reset.
-    parent_metrics.merge(&statement.metrics());
+    parent_state.metrics.merge(&statement.metrics());
     statement.reset_metrics();
 
     let pending_changes = statement.n_total_change();
@@ -6299,6 +6305,12 @@ pub fn op_program(
                     statement.bind_at(param_index, value)?;
                 }
 
+                // Move the parent statement's immediate FK violation counter
+                // into the subprogram so FK actions and triggers decrement and
+                // increment the same statement counter as SQLite's Vdbe.
+                let (fk_count, fk_violation) = state.take_fk_immediate_violations();
+                statement.set_fk_immediate_violations(fk_count, fk_violation);
+
                 *state.active_op_state.program() = OpProgramState::Step {
                     is_trigger,
                     statement,
@@ -6348,7 +6360,7 @@ pub fn op_program(
                                 // The subprogram already aborted itself when it stopped.
                                 finish_subprogram(
                                     connection,
-                                    &mut state.metrics,
+                                    state,
                                     &mut statement,
                                     is_trigger,
                                     true,
@@ -6375,7 +6387,7 @@ pub fn op_program(
                                 subprogram_aborted = true;
                                 finish_subprogram(
                                     connection,
-                                    &mut state.metrics,
+                                    state,
                                     &mut statement,
                                     is_trigger,
                                     subprogram_aborted,
@@ -6396,7 +6408,7 @@ pub fn op_program(
                             subprogram_aborted = true;
                             finish_subprogram(
                                 connection,
-                                &mut state.metrics,
+                                state,
                                 &mut statement,
                                 is_trigger,
                                 subprogram_aborted,
@@ -6409,7 +6421,7 @@ pub fn op_program(
                 }
                 finish_subprogram(
                     connection,
-                    &mut state.metrics,
+                    state,
                     &mut statement,
                     is_trigger,
                     subprogram_aborted,
@@ -6486,7 +6498,7 @@ pub(super) fn abort_active_subprogram(
         let result = statement.abort_subprogram(err);
         finish_subprogram(
             connection,
-            &mut state.metrics,
+            state,
             &mut statement,
             is_trigger,
             true,

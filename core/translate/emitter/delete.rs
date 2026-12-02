@@ -369,9 +369,6 @@ pub fn emit_fk_child_decrement_on_delete(
     for fk_ref in resolver.with_schema(database_id, |s| {
         s.resolved_fks_for_child(namespace.id, child_table_name, None)
     })? {
-        if !resolver.fk_is_deferred(&fk_ref.fk) {
-            continue;
-        }
         emit_fk_child_decrement_for_key(
             program,
             child_tbl,
@@ -386,9 +383,10 @@ pub fn emit_fk_child_decrement_on_delete(
     Ok(())
 }
 
-/// Subtracts one from the deferred counter when the key of `fk` in the
-/// current child row is not NULL and no parent row matches it. `fk_ref` is
-/// `None` when the parent table does not exist, so no parent row can match.
+/// Subtracts one from the immediate or deferred FK counter when the key of
+/// `fk` in the current child row is not NULL and no parent row matches it.
+/// `fk_ref` is `None` when the parent table does not exist, so no parent row
+/// can match.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_fk_child_decrement_for_key(
     program: &mut ProgramBuilder,
@@ -400,6 +398,14 @@ pub fn emit_fk_child_decrement_for_key(
     database_id: usize,
     resolver: &Resolver,
 ) -> crate::Result<()> {
+    let is_deferred = resolver.fk_is_deferred(fk);
+    let skip_decrement = program.allocate_label();
+    // Skip column reads and parent probes when the counter is already zero.
+    program.emit_insn(Insn::FkIfZero {
+        deferred: is_deferred,
+        target_pc: skip_decrement,
+    });
+
     let child_positions: Vec<usize> = fk
         .child_columns
         .iter()
@@ -415,17 +421,16 @@ pub fn emit_fk_child_decrement_for_key(
     )?;
 
     // Fast path: if any FK column is NULL can't be a violation
-    let null_skip = program.allocate_label();
     for &pos in &child_positions {
         program.emit_insn(Insn::IsNull {
             reg: child_key.to_column_reg(pos),
-            target_pc: null_skip,
+            target_pc: skip_decrement,
         });
     }
 
     let Some(fk_ref) = fk_ref else {
-        emit_guarded_fk_decrement(program, null_skip, true);
-        program.preassign_label_to_next_insn(null_skip);
+        emit_guarded_fk_decrement(program, skip_decrement, is_deferred);
+        program.preassign_label_to_next_insn(skip_decrement);
         return Ok(());
     };
     if fk_ref.parent_uses_rowid {
@@ -465,7 +470,7 @@ pub fn emit_fk_child_decrement_for_key(
         // Parent MISSING, decrement is guarded by FkIfZero to avoid underflow
         program.preassign_label_to_next_insn(missing);
         program.emit_insn(Insn::Close { cursor_id: pcur });
-        emit_guarded_fk_decrement(program, done, true);
+        emit_guarded_fk_decrement(program, done, is_deferred);
         program.preassign_label_to_next_insn(done);
     } else {
         // Probe parent unique index
@@ -501,11 +506,11 @@ pub fn emit_fk_child_decrement_for_key(
             num_regs: n,
         });
         program.emit_insn(Insn::Close { cursor_id: icur });
-        emit_guarded_fk_decrement(program, ok, true);
+        emit_guarded_fk_decrement(program, ok, is_deferred);
         program.preassign_label_to_next_insn(ok);
         program.emit_insn(Insn::Close { cursor_id: icur });
     }
-    program.preassign_label_to_next_insn(null_skip);
+    program.preassign_label_to_next_insn(skip_decrement);
     Ok(())
 }
 
