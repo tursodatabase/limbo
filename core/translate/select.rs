@@ -91,7 +91,7 @@ fn translate_select_with_source(
     connection: &Arc<crate::Connection>,
     insert_value_columns: Option<&[Option<&Column>]>,
 ) -> Result<(usize, Vec<crate::dialect::CastSource>)> {
-    let mut plan = prepare_select_plan_from_arms(
+    let mut plan = bind_select_plan_from_arms(
         select.body.select,
         select.body.compounds,
         select.with,
@@ -105,6 +105,7 @@ fn translate_select_with_source(
         connection,
         insert_value_columns.is_some(),
     )?;
+    plan_subqueries_of_query(program, &mut plan, resolver)?;
     if program.trigger.is_some() {
         if let Some(virtual_table) = plan_first_virtual_table_name(&plan) {
             crate::bail_parse_error!("unsafe use of virtual table \"{}\"", virtual_table);
@@ -271,10 +272,34 @@ fn select_plan_first_virtual_table_name(select_plan: &SelectPlan) -> Option<Stri
     None
 }
 
-/// Plans `select`. `enclosing` is the scope of the clause that contains
-/// `select`, or `None` for a statement or a view, which cannot name anything
-/// outside itself.
+/// Plans `select` and the subqueries in it, for a query that no other query
+/// contains.
 pub fn prepare_select_plan(
+    select: ast::Select,
+    resolver: &Resolver,
+    program: &mut ProgramBuilder,
+    query_destination: QueryDestination,
+    connection: &Arc<crate::Connection>,
+) -> Result<Plan> {
+    let mut plan = bind_select_plan(
+        select,
+        resolver,
+        program,
+        &[],
+        None,
+        query_destination,
+        connection,
+    )?;
+    plan_subqueries_of_query(program, &mut plan, resolver)?;
+    Ok(plan)
+}
+
+/// Binds `select`, which is in a query that plans it. `enclosing` is the
+/// scope of the clause that contains `select`, or `None` for a view, which
+/// cannot name anything outside itself. The subqueries in `select` are planned
+/// when the query that contains it is planned, so that a subquery in a clause
+/// that the planner drops is not planned.
+pub(crate) fn bind_select_plan(
     select: ast::Select,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
@@ -283,7 +308,7 @@ pub fn prepare_select_plan(
     query_destination: QueryDestination,
     connection: &Arc<crate::Connection>,
 ) -> Result<Plan> {
-    prepare_select_plan_from_arms(
+    bind_select_plan_from_arms(
         select.body.select,
         select.body.compounds,
         select.with,
@@ -299,47 +324,11 @@ pub fn prepare_select_plan(
     )
 }
 
-/// Binds a first SELECT arm followed by zero or more compound arms, and then
-/// plans the subqueries in them.
+/// Binds a first SELECT arm followed by zero or more compound arms, as
+/// [bind_select_plan] does.
 ///
 /// Accepting the arms directly lets recursive CTE planning divide a stored
 /// SELECT without allocating temporary compound-arm vectors.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn prepare_select_plan_from_arms(
-    first_arm: ast::OneSelect,
-    compound_arms: impl IntoIterator<Item = CompoundSelect, IntoIter: ExactSizeIterator>,
-    with: Option<ast::With>,
-    order_by: Vec<ast::SortedColumn>,
-    limit: Option<ast::Limit>,
-    resolver: &Resolver,
-    program: &mut ProgramBuilder,
-    outer_query_refs: &[OuterQueryReference],
-    enclosing: Option<&BindScope>,
-    query_destination: QueryDestination,
-    connection: &Arc<crate::Connection>,
-    is_insert_source: bool,
-) -> Result<Plan> {
-    let mut plan = bind_select_plan_from_arms(
-        first_arm,
-        compound_arms,
-        with,
-        order_by,
-        limit,
-        resolver,
-        program,
-        outer_query_refs,
-        enclosing,
-        query_destination,
-        connection,
-        is_insert_source,
-    )?;
-    plan_subqueries_of_query(program, &mut plan, resolver)?;
-    Ok(plan)
-}
-
-/// Binds a first SELECT arm followed by zero or more compound arms. The
-/// subqueries in them are only bound. A subquery of an expression is bound
-/// this way, and its subqueries are planned when its query plans it.
 #[allow(clippy::too_many_arguments)]
 #[turso_macros::trace_stack]
 pub(crate) fn bind_select_plan_from_arms(

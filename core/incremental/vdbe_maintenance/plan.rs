@@ -1000,8 +1000,6 @@ pub(crate) fn plan_view(
         select.clone(),
         resolver,
         &mut planner_program,
-        &[],
-        None,
         QueryDestination::ResultRows,
         connection,
     )?;

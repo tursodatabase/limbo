@@ -229,7 +229,8 @@ pub(crate) fn mark_shared_cte_materialization_requirements(
     }
 }
 
-/// Plans the subqueries that the clauses of `plan` bound, in the order of the
+/// Plans the subqueries in the FROM subqueries of `plan`, and then the
+/// subqueries that the clauses of `plan` bound, in the order of the
 /// clauses: WHERE, GROUP BY, HAVING, the result columns, ORDER BY, LIMIT,
 /// OFFSET and the rows of VALUES. Each [ast::Expr::SubqueryResult] gets the registers or the cursor of
 /// its subquery. A correlated subquery is evaluated after the tables of the
@@ -242,6 +243,7 @@ pub fn plan_subqueries_from_select_plan(
     plan: &mut SelectPlan,
     resolver: &Resolver,
 ) -> Result<()> {
+    plan_from_clause_subqueries(program, &mut plan.table_references, resolver)?;
     let mut bound = std::mem::take(&mut plan.non_from_clause_subqueries);
     let SelectPlan {
         table_references,
@@ -468,10 +470,16 @@ pub(crate) fn plan_subqueries_of_query(
         ..
     } = plan
     else {
-        let Plan::Select(plan) = plan else {
-            unreachable!("only a SELECT or a compound SELECT is bound with its subqueries");
+        return match plan {
+            Plan::Select(plan) => plan_subqueries_from_select_plan(program, plan, resolver),
+            Plan::RecursiveCte(cte) => {
+                plan_subqueries_of_query(program, &mut cte.initial_query, resolver)?;
+                plan_subqueries_of_query(program, &mut cte.recursive_query, resolver)
+            }
+            Plan::CompoundSelect { .. } | Plan::Delete(_) | Plan::Update(_) => {
+                unreachable!("only a SELECT, a compound SELECT or a recursive CTE is bound")
+            }
         };
-        return plan_subqueries_of_select(program, plan, resolver);
     };
     // The rightmost arm holds the subqueries of the LIMIT and OFFSET of the
     // compound, which its own clauses do not read.
@@ -489,9 +497,9 @@ pub(crate) fn plan_subqueries_of_query(
         .partition(|s| ids.contains(&s.internal_id));
     right_most.non_from_clause_subqueries = arm_subqueries;
     for (arm, _) in left.iter_mut() {
-        plan_subqueries_of_select(program, arm, resolver)?;
+        plan_subqueries_from_select_plan(program, arm, resolver)?;
     }
-    plan_subqueries_of_select(program, right_most, resolver)?;
+    plan_subqueries_from_select_plan(program, right_most, resolver)?;
     plan_bound_subqueries(
         program,
         limit.iter_mut().chain(offset.iter_mut()).map(|e| &mut **e),
@@ -502,36 +510,29 @@ pub(crate) fn plan_subqueries_of_query(
     )
 }
 
-/// Plans the subqueries of one SELECT. When the SELECT has windows, the
-/// innermost layer of its windows holds the FROM, WHERE and GROUP BY clauses
-/// and the subqueries that they read (see [crate::translate::window::plan_windows]), so that layer is
-/// planned first.
-fn plan_subqueries_of_select(
+/// Plans the subqueries in the FROM subqueries, CTEs and views of
+/// `table_references`, which are only bound. The innermost layer of the
+/// windows of a SELECT is one of these (see
+/// [crate::translate::window::plan_windows]), so it is planned before the
+/// query that reads it.
+pub(crate) fn plan_from_clause_subqueries(
     program: &mut ProgramBuilder,
-    plan: &mut SelectPlan,
+    table_references: &mut TableReferences,
     resolver: &Resolver,
 ) -> Result<()> {
-    if plan.window.is_some() {
-        let mut layer = &mut *plan;
-        while layer.window.is_some() {
-            let Table::FromClauseSubquery(subquery) =
-                &mut layer.table_references.joined_tables_mut()[0].table
-            else {
-                unreachable!("a window layer reads the subquery of the layer below it");
-            };
-            // A copy of an alias value shares the layers with the original.
-            if crate::sync::Arc::get_mut(subquery).is_none() {
-                *subquery = crate::sync::Arc::new(subquery.as_ref().try_clone()?);
-            }
-            let subquery = crate::sync::Arc::get_mut(subquery).expect("the layer is not shared");
-            let Plan::Select(inner) = &mut *subquery.plan else {
-                unreachable!("the layer below a window layer is a SELECT");
-            };
-            layer = inner;
+    for table in table_references.joined_tables_mut() {
+        let Table::FromClauseSubquery(subquery) = &mut table.table else {
+            continue;
+        };
+        // A copy of an alias value shares its FROM subqueries with the
+        // original. Each copy plans its own subqueries.
+        if crate::sync::Arc::get_mut(subquery).is_none() {
+            *subquery = crate::sync::Arc::new(subquery.as_ref().try_clone()?);
         }
-        plan_subqueries_from_select_plan(program, layer, resolver)?;
+        let subquery = crate::sync::Arc::get_mut(subquery).expect("the subquery is not shared");
+        plan_subqueries_of_query(program, &mut subquery.plan, resolver)?;
     }
-    plan_subqueries_from_select_plan(program, plan, resolver)
+    Ok(())
 }
 
 /// Gives a planned scalar or row-value subquery the registers of its result

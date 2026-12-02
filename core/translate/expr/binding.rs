@@ -2164,7 +2164,7 @@ fn add_read_to_aggregate_calls(scope: &BindScope<'_>, depth: usize) {
 /// Calls `f` with each table of the enclosing queries that `plan` and the
 /// subqueries in it read. The subqueries of a bound subquery are not planned
 /// yet, so their reads are not in the outer tables of `plan`.
-fn for_each_outer_read(
+pub(crate) fn for_each_outer_read(
     plan: &crate::translate::plan::Plan,
     f: &mut dyn FnMut(&OuterQueryReference) -> Result<()>,
 ) -> Result<()> {

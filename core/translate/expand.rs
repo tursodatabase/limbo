@@ -16,7 +16,7 @@ use crate::sync::{Arc, Mutex};
 use crate::turso_assert;
 
 use super::{
-    expr::{find_unqualified_column, walk_expr, BindScope, WalkControl},
+    expr::{find_unqualified_column, for_each_outer_read, walk_expr, BindScope, WalkControl},
     plan::{
         alias_or_stored_name, left_using_column_sources, merge_columns, query_output_columns,
         resolve_unqualified_column, ColumnUsedMask, IterationDirection, JoinInfo, JoinOrigin,
@@ -25,7 +25,7 @@ use super::{
         WhereTermOrigin,
     },
     planner::{break_predicate_at_and_boundaries, parse_limit},
-    select::{prepare_select_plan, prepare_select_plan_from_arms},
+    select::{bind_select_plan, bind_select_plan_from_arms},
 };
 use crate::ast::{
     self, As, Expr, FromClause, JoinType, Materialized, QualifiedName, ResultColumn, Select,
@@ -627,7 +627,7 @@ fn plan_cte(
             connection,
         )
     } else {
-        prepare_select_plan(
+        bind_select_plan(
             cte_definition.select.clone(),
             resolver,
             program,
@@ -721,7 +721,7 @@ fn prepare_recursive_cte_plan(
         ..*body_scope
     };
 
-    let initial_query = prepare_select_plan_from_arms(
+    let initial_query = bind_select_plan_from_arms(
         select.body.select.clone(),
         select.body.compounds[..first_recursive_query_index - 1]
             .iter()
@@ -740,7 +740,7 @@ fn prepare_recursive_cte_plan(
 
     let input_table_id =
         set_recursive_input_table(cte_definition, &initial_query, resolver, program)?;
-    let recursive_query = prepare_select_plan_from_arms(
+    let recursive_query = bind_select_plan_from_arms(
         select.body.compounds[first_recursive_query_index - 1]
             .select
             .clone(),
@@ -1192,7 +1192,7 @@ fn prepare_subquery_plan(
             connection,
         )
     } else {
-        prepare_select_plan(
+        bind_select_plan(
             subselect,
             resolver,
             program,
@@ -1204,7 +1204,7 @@ fn prepare_subquery_plan(
     }
 }
 
-/// Plans a LATERAL subquery of a FROM clause. The subquery can name the
+/// Binds a LATERAL subquery of a FROM clause. The subquery can name the
 /// tables on its left, which are a scope without aliases between the subquery
 /// and `from_scope`. This function is not inlined, so that its values are not
 /// in the frame of [parse_subquery_table] while a subquery that is not LATERAL
@@ -1229,7 +1229,7 @@ fn prepare_lateral_subquery_plan(
         ..BindScope::default()
     };
     let outer_query_refs = lateral_scope.flatten(table_references)?;
-    let plan = prepare_select_plan(
+    let plan = bind_select_plan(
         select,
         resolver,
         program,
@@ -1324,7 +1324,7 @@ fn parse_join_group_table(
         order_by: Vec::new(),
         limit: None,
     };
-    let subplan = prepare_select_plan(
+    let subplan = bind_select_plan(
         join_select,
         resolver,
         program,
@@ -1923,7 +1923,7 @@ fn parse_view_table(
     // like an ordinary top-level query.
     let view_plan = resolver.with_view_scope(namespace, view.name.clone(), || {
         program.with_view_expansion(namespace.database_id, &view.name, |program| {
-            prepare_select_plan(
+            bind_select_plan(
                 view.select_stmt.clone(),
                 resolver,
                 program,
@@ -2173,7 +2173,8 @@ fn plan_join_constraint(
     has_right_or_full_join: bool,
     from_item_start: usize,
 ) -> Result<()> {
-    let lateral_reference = left_table_read_by_rightmost_table(table_references).map(str::to_owned);
+    let lateral_reference =
+        left_table_read_by_rightmost_table(table_references)?.map(str::to_owned);
 
     let is_cross = matches!(join_operator, ast::JoinOperator::TypedJoin(Some(jt)) if jt.contains(JoinType::CROSS));
 
@@ -2408,19 +2409,25 @@ fn find_left_using_column(
     ))))
 }
 
-fn left_table_read_by_rightmost_table(table_references: &TableReferences) -> Option<&str> {
+fn left_table_read_by_rightmost_table(table_references: &TableReferences) -> Result<Option<&str>> {
     let (last_table, tables_on_its_left) = table_references
         .joined_tables()
         .split_last()
         .expect("the joined table was just added");
     let Table::FromClauseSubquery(subquery) = &last_table.table else {
-        return None;
+        return Ok(None);
     };
-    let read_table_ids = subquery.plan.used_outer_query_ref_ids();
-    tables_on_its_left
+    // The subquery is only bound, so the reads of the subqueries in it are not
+    // in its own outer tables yet.
+    let mut read_table_ids = Vec::new();
+    for_each_outer_read(&subquery.plan, &mut |read| {
+        read_table_ids.push(read.internal_id);
+        Ok(())
+    })?;
+    Ok(tables_on_its_left
         .iter()
         .find(|table| read_table_ids.contains(&table.internal_id))
-        .map(|table| table.identifier.as_str())
+        .map(|table| table.identifier.as_str()))
 }
 
 /// Replaces each `*` and `table.*` in the result columns with one result
