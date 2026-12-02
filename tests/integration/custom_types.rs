@@ -388,6 +388,120 @@ mod tests {
         }
     }
 
+    /// The types table declares `name TEXT PRIMARY KEY`, so SQLite expects
+    /// its automatic index in `sqlite_schema` with one entry per type, after
+    /// each CREATE and DROP of a type or domain.
+    #[test]
+    fn test_types_table_has_its_primary_key_index() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("types_table_index.db");
+        {
+            let db = TempDatabase::new_with_existent_with_opts(
+                &path,
+                turso_core::DatabaseOpts::new().with_custom_types(true),
+            );
+            let conn = db.connect_limbo();
+            for sql in [
+                "CREATE DOMAIN pos AS integer CHECK (value > 0)",
+                "CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100",
+                "CREATE DOMAIN short AS text",
+                "DROP DOMAIN pos",
+                "DROP TYPE cents",
+                "CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100",
+            ] {
+                conn.execute(sql).unwrap();
+            }
+            conn.close().unwrap();
+        }
+        let sqlite = rusqlite::Connection::open(&path).unwrap();
+        let index_names: Vec<String> = sqlite
+            .prepare("SELECT name FROM sqlite_schema WHERE type = 'index'")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            index_names,
+            vec!["sqlite_autoindex___turso_internal_types_1"]
+        );
+        let integrity: String = sqlite
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        for (name, count) in [("pos", 0), ("cents", 1), ("short", 1)] {
+            let found: i64 = sqlite
+                .query_row(
+                    "SELECT count(*) FROM __turso_internal_types WHERE name = ?1",
+                    [name],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(found, count, "{name}");
+        }
+    }
+
+    /// The index of the types table keeps names unique even for a row that
+    /// the schema of the connection does not know.
+    #[test]
+    fn test_create_type_fails_when_types_table_has_its_name() {
+        let db = TempDatabase::builder()
+            .with_opts(turso_core::DatabaseOpts::new().with_custom_types(true))
+            .build();
+        let conn = db.connect_limbo();
+        conn.execute("CREATE DOMAIN a AS integer").unwrap();
+        conn.start_nested();
+        let stmt = conn.prepare("UPDATE __turso_internal_types SET name = 'b'");
+        conn.end_nested();
+        stmt.unwrap().run_ignore_rows().unwrap();
+
+        let err = conn.execute("CREATE DOMAIN b AS text").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("UNIQUE constraint failed: __turso_internal_types.name"),
+            "{err}"
+        );
+        let rows: Vec<(String,)> = conn.exec_rows("SELECT name FROM __turso_internal_types");
+        assert_eq!(rows, vec![("b".to_string(),)]);
+        let integrity: Vec<(String,)> = conn.exec_rows("PRAGMA integrity_check");
+        assert_eq!(integrity, vec![("ok".to_string(),)]);
+    }
+
+    /// A types table that an older version created has no index. Types are
+    /// still created and dropped in it, and the file stays as it was.
+    #[test]
+    fn test_types_table_without_index_from_older_version() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("types_table_without_index.db");
+        // Write the file with SQLite and not with Turso: SQLite cannot update
+        // the page checksums that Turso writes with the `checksum` feature.
+        // SQLite makes the index of a PRIMARY KEY, so create the table without
+        // it and then change its SQL to what older versions wrote.
+        {
+            let sqlite = rusqlite::Connection::open(&path).unwrap();
+            sqlite
+                .execute_batch(
+                    "CREATE TABLE __turso_internal_types(name TEXT, sql TEXT);
+                     INSERT INTO __turso_internal_types
+                      VALUES ('pos', 'CREATE DOMAIN pos AS integer');
+                     PRAGMA writable_schema = ON;
+                     UPDATE sqlite_schema
+                      SET sql = 'CREATE TABLE __turso_internal_types(name TEXT PRIMARY KEY, sql TEXT)'
+                      WHERE name = '__turso_internal_types';",
+                )
+                .unwrap();
+        }
+        let db = TempDatabase::new_with_existent_with_opts(
+            &path,
+            turso_core::DatabaseOpts::new().with_custom_types(true),
+        );
+        let conn = db.connect_limbo();
+        conn.execute("CREATE DOMAIN neg AS integer").unwrap();
+        conn.execute("DROP DOMAIN pos").unwrap();
+        let rows: Vec<(String,)> = conn.exec_rows("SELECT name FROM __turso_internal_types");
+        assert_eq!(rows, vec![("neg".to_string(),)]);
+    }
+
     /// Indexes on custom-type columns must keep their order after reopening:
     /// the stored-value order of a user type, and numeric's own order, both for
     /// column indexes and for expression indexes.
