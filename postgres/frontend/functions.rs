@@ -1991,6 +1991,13 @@ fn write_json_element(
         }
         (JsonElement::Boolean, Value::Numeric(Numeric::Integer(0))) => json.push_str("false"),
         (JsonElement::Boolean, Value::Numeric(_)) => json.push_str("true"),
+        // An array that a subquery gives has its elements in their text form,
+        // and the text of a boolean is `t` or `f`.
+        (JsonElement::Boolean, Value::Text(text)) => match parse_pg_bool(text.as_str()) {
+            Some(true) => json.push_str("true"),
+            Some(false) => json.push_str("false"),
+            None => write_json_string(text.as_str(), json),
+        },
         (JsonElement::Json, Value::Text(text)) => json.push_str(text.as_str()),
         // A jsonb value that a column stores is in the form jsonb_out writes
         // it. The value is read and written again all the same, so that a

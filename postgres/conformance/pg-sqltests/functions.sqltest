@@ -2692,6 +2692,17 @@ expect {
     [true,false,null]|[[true],[false]]
 }
 
+test array-to-json-writes-booleans-of-a-subquery-as-true-and-false {
+    SELECT array_to_json(x), to_json(x), to_jsonb(x) FROM (SELECT ARRAY[true, NULL, false] AS x) s;
+    WITH c AS (SELECT ARRAY[false] AS x) SELECT to_json(x) FROM c;
+    SELECT to_json(ARRAY(SELECT true)), to_json((SELECT ARRAY[false]));
+}
+expect {
+    [true,null,false]|[true,null,false]|[true, null, false]
+    [false]
+    [true]|[false]
+}
+
 test array-to-json-writes-floats-like-float8-output {
     SELECT array_to_json(ARRAY[1.0::float8, 1e20::float8, 0.1::float8 + 0.2::float8,
                                1.5e-5::float8]);
