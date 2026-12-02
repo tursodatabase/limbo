@@ -5230,7 +5230,7 @@ impl TryClone for UniqueSet {
         Ok(Self {
             columns: self.columns.try_clone()?,
             is_primary_key: self.is_primary_key,
-            is_inline: self.is_inline,
+            placement: self.placement,
             conflict_clause: self.conflict_clause,
             constraint_name: self.constraint_name.clone(),
         })
@@ -5763,13 +5763,23 @@ impl PartialEq for Table {
     }
 }
 
+/// Where a constraint of a table is declared. SQL has two places for one: in
+/// a column definition, as in `a INT UNIQUE`, or after the column definitions,
+/// as in `UNIQUE (a, b)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ConstraintPlacement {
+    /// A column constraint, in the definition of its column.
+    Column,
+    /// A table constraint, after the column definitions.
+    Table,
+}
+
 /// UniqueSet describes a column or set of columns for which rows are unique (PRIMARY KEY, UNIQUE)
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct UniqueSet {
     pub columns: Vec<UniqueSetColumn>,
     pub is_primary_key: bool,
-    /// True if declared as an inline column constraint rather than a table-level constraint.
-    pub is_inline: bool,
+    pub placement: ConstraintPlacement,
     pub conflict_clause: Option<ResolveType>,
     /// Explicit constraint name from `CONSTRAINT name UNIQUE/PRIMARY KEY`, if given.
     pub constraint_name: Option<String>,
@@ -6029,7 +6039,7 @@ impl BTreeTable {
             .find(|set| set.is_primary_key)
             .map_or_else(
                 || primary_key_columns.len() == 1 && columns.iter().any(|c| c.primary_key()),
-                |set| set.is_inline,
+                |set| set.placement == ConstraintPlacement::Column,
             );
         Self {
             root_page,
@@ -6559,10 +6569,10 @@ impl BTreeTable {
                 }
                 continue;
             }
-            // Skip inline unique constraints only when their column still carries `UNIQUE`
+            // Skip a UNIQUE column constraint only when its column still carries `UNIQUE`
             // (if an earlier `ALTER COLUMN` cleared `column.unique()` while keeping the
             // `UniqueSet` and its autoindex, emit `UNIQUE (...)` so reopen consumes it).
-            if unique_set.is_inline
+            if unique_set.placement == ConstraintPlacement::Column
                 && unique_set.columns.len() == 1
                 && self
                     .get_column(&unique_set.columns[0].name)
@@ -7620,7 +7630,7 @@ pub fn create_table(
                     unique_sets_constraints.try_push(UniqueSet {
                         columns: pk_unique_set_columns,
                         is_primary_key: true,
-                        is_inline: false,
+                        placement: ConstraintPlacement::Table,
                         conflict_clause: *conflict_clause,
                         constraint_name: c.name.as_ref().map(|n| n.as_str().to_owned()),
                     })?;
@@ -7653,7 +7663,7 @@ pub fn create_table(
                     let unique_set = UniqueSet {
                         columns: unique_columns,
                         is_primary_key: false,
-                        is_inline: false,
+                        placement: ConstraintPlacement::Table,
                         conflict_clause: *conflict_clause,
                         constraint_name: c.name.as_ref().map(|n| n.as_str().to_owned()),
                     };
@@ -7851,7 +7861,7 @@ pub fn create_table(
                                     nulls_order: None,
                                 }]?,
                                 is_primary_key: true,
-                                is_inline: true,
+                                placement: ConstraintPlacement::Column,
                                 conflict_clause: *conflict_clause,
                                 constraint_name: c_def.name.as_ref().map(|n| n.as_str().to_owned()),
                             })?;
@@ -7881,7 +7891,7 @@ pub fn create_table(
                                     nulls_order: None,
                                 }]?,
                                 is_primary_key: false,
-                                is_inline: true,
+                                placement: ConstraintPlacement::Column,
                                 conflict_clause: *conflict,
                                 constraint_name: c_def.name.as_ref().map(|n| n.as_str().to_owned()),
                             })?;
