@@ -7895,6 +7895,80 @@ fn test_vacuum_into_encrypted_destination_rejects_wrong_key(
     Ok(())
 }
 
+/// VACUUM INTO writes an encrypted copy of an encrypted database with the cipher and key of the
+/// source, with another key, and with another cipher. Each copy opens with its own key, has the
+/// reserved bytes of its cipher, and does not hold a row as plaintext. A copy with another key
+/// or cipher does not open with the cipher and key of the source.
+#[test]
+fn test_vacuum_into_encrypts_copy_of_encrypted_source() -> anyhow::Result<()> {
+    let new_key = "2d7a30108d3eb3e45c90a732041fe54778bdcf707c76749fab7da335d1b39c1d";
+    let key_128 = "00112233445566778899aabbccddeeff";
+    let sentinel = "ENCRYPTED_SOURCE_SENTINEL";
+    for mvcc in [false, true] {
+        let tmp_db = TempDatabase::builder()
+            .with_encryption(VACUUM_ENC_CIPHER, VACUUM_ENC_HEXKEY)
+            .with_mvcc(mvcc)
+            .build();
+        let conn = tmp_db.connect_limbo();
+        conn.execute("CREATE TABLE secrets(id INTEGER PRIMARY KEY, value TEXT)")?;
+        conn.execute("CREATE INDEX secrets_value ON secrets(value)")?;
+        conn.execute(format!(
+            "INSERT INTO secrets SELECT value, '{sentinel}' || value FROM generate_series(1, 200)"
+        ))?;
+
+        let dir = TempDir::new()?;
+        // AEGIS-256 reserves 48 bytes on each page, AES-128-GCM 28.
+        for (name, cipher, hexkey, expected_reserved) in [
+            ("same-key", VACUUM_ENC_CIPHER, VACUUM_ENC_HEXKEY, 48),
+            ("new-key", VACUUM_ENC_CIPHER, new_key, 48),
+            ("new-cipher", "aes128gcm", key_128, 28),
+        ] {
+            let case = format!("mvcc {mvcc}, {name}");
+            let dest_path = dir.path().join(format!("{name}.db"));
+            let uri = |cipher: &str, hexkey: &str| {
+                format!(
+                    "file:{}?cipher={cipher}&hexkey={hexkey}",
+                    dest_path.display()
+                )
+            };
+            conn.execute(format!("VACUUM INTO '{}'", uri(cipher, hexkey)))?;
+            assert!(!file_contains(&dest_path, sentinel), "{case}");
+
+            let (_io, dest_conn) = Connection::from_uri(
+                &uri(cipher, hexkey),
+                DatabaseOpts::new().with_encryption(true),
+                Arc::new(SqliteDialect),
+            )?;
+            assert_eq!(
+                dest_conn.get_reserved_bytes(),
+                Some(expected_reserved),
+                "{case}"
+            );
+            assert_eq!(
+                scalar_i64(&dest_conn, "SELECT count(*) FROM secrets"),
+                200,
+                "{case}"
+            );
+            let indexed: Vec<(i64,)> = dest_conn.exec_rows(&format!(
+                "SELECT id FROM secrets INDEXED BY secrets_value WHERE value = '{sentinel}7'"
+            ));
+            assert_eq!(indexed, vec![(7,)], "{case}");
+            assert_eq!(run_integrity_check(&dest_conn), "ok", "{case}");
+            drop(dest_conn);
+
+            if hexkey != VACUUM_ENC_HEXKEY {
+                let source_credentials = Connection::from_uri(
+                    &uri(VACUUM_ENC_CIPHER, VACUUM_ENC_HEXKEY),
+                    DatabaseOpts::new().with_encryption(true),
+                    Arc::new(SqliteDialect),
+                );
+                assert!(source_credentials.is_err(), "{case}");
+            }
+        }
+    }
+    Ok(())
+}
+
 #[turso_macros::test]
 fn test_vacuum_into_uri_only_cipher_errors(tmp_db: TempDatabase) -> anyhow::Result<()> {
     let conn = tmp_db.connect_limbo();
