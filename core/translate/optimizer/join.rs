@@ -1689,22 +1689,23 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
                         continue;
                     };
 
-                    let satisfies_order_target =
-                        if let Some(order_target) = planning_context.maybe_order_target {
-                            plan_satisfies_order_target(
-                                &rel,
-                                access_methods_arena,
-                                joined_tables,
-                                constraints,
-                                order_target,
-                                schema,
-                            )
-                        } else {
-                            false
-                        };
-
                     // If this plan is worse than our overall best, it might still be the best ordered plan.
                     if rel.cost >= cost_upper_bound {
+                        // Only this branch reads the order check, so it is
+                        // not done for the plans below the bound.
+                        let satisfies_order_target =
+                            if let Some(order_target) = planning_context.maybe_order_target {
+                                plan_satisfies_order_target(
+                                    &rel,
+                                    access_methods_arena,
+                                    joined_tables,
+                                    constraints,
+                                    order_target,
+                                    schema,
+                                )
+                            } else {
+                                false
+                            };
                         // But if it isn't, skip.
                         if !satisfies_order_target {
                             access_methods_arena.truncate(arena_len);
