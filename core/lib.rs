@@ -84,7 +84,6 @@ mod series;
 mod stack;
 mod statement;
 mod stats;
-#[allow(dead_code)]
 #[cfg(feature = "time")]
 mod time;
 mod translate;
