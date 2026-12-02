@@ -1664,11 +1664,17 @@ fn null_test(expr: &ast::Expr) -> Option<(&ast::Expr, bool)> {
 /// Port of SQLite's `sqlite3ExprIsIIF` (expr.c).
 fn iif_condition(expr: &ast::Expr) -> Option<&ast::Expr> {
     let (condition, otherwise) = match unwrap_parens(expr).unwrap_or(expr) {
-        ast::Expr::FunctionCall { name, args, .. }
-            if matches!(
-                Func::resolve_function(name.as_str(), args.len()),
-                Ok(Some(Func::Scalar(ScalarFunc::Iif)))
-            ) =>
+        ast::Expr::FunctionCall {
+            name,
+            args,
+            distinctness: _distinctness,
+            order_by: _order_by,
+            within_group: _within_group,
+            filter_over: _filter_over,
+        } if matches!(
+            Func::resolve_function(name.as_str(), args.len()),
+            Ok(Some(Func::Scalar(ScalarFunc::Iif)))
+        ) =>
         {
             match args.as_slice() {
                 [condition, _] => (condition, None),
@@ -1729,7 +1735,11 @@ fn expr_implies_not_null(expr: &ast::Expr, operand: &ast::Expr, when_not_null: b
     match expr {
         // `x IN (...)` and `x NOT IN (...)` are NULL for a NULL x, unless the
         // list is empty.
-        ast::Expr::InList { lhs, rhs, .. } => !rhs.is_empty() && implies(lhs, true),
+        ast::Expr::InList {
+            lhs,
+            rhs,
+            not: _not,
+        } => !rhs.is_empty() && implies(lhs, true),
 
         // A subquery can return no rows. `x IN (...)` is then FALSE for a
         // NULL x, and `x NOT IN (...)` is TRUE.
@@ -1737,7 +1747,7 @@ fn expr_implies_not_null(expr: &ast::Expr, operand: &ast::Expr, when_not_null: b
             lhs: Some(lhs),
             not_in: false,
             query_type: ast::SubqueryType::In { .. },
-            ..
+            subquery_id: _subquery_id,
         } => !when_not_null && implies(lhs, true),
 
         // `x BETWEEN y AND z` can be FALSE when one of its inputs is NULL.
