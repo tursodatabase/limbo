@@ -808,9 +808,19 @@ pub fn translate_insert(
             table_reference: Arc::clone(type_check_table),
         });
     }
-    emit_notnulls(program, &ctx, &insertion, resolver, true, |column| {
-        !column.is_generated() && (types_checked_first || has_custom_type(column))
-    })?;
+    // When the dialect computes the generated columns first, one check of all
+    // columns runs after them, in column order. Then the error shows the
+    // generated values, and no check reads a generated column register before
+    // it is computed.
+    let not_null_after_generated = resolver
+        .catalog
+        .dialect
+        .computes_generated_columns_before_not_null();
+    if !not_null_after_generated {
+        emit_notnulls(program, &ctx, &insertion, resolver, true, |column| {
+            !column.is_generated() && (types_checked_first || has_custom_type(column))
+        })?;
+    }
 
     if insertion.has_generated_columns() {
         compute_generated_columns(
@@ -832,14 +842,19 @@ pub fn translate_insert(
             });
         }
 
-        emit_notnulls(
-            program,
-            &ctx,
-            &insertion,
-            resolver,
-            true,
-            Column::is_generated,
-        )?;
+        if !not_null_after_generated {
+            emit_notnulls(
+                program,
+                &ctx,
+                &insertion,
+                resolver,
+                true,
+                Column::is_generated,
+            )?;
+        }
+    }
+    if not_null_after_generated {
+        emit_notnulls(program, &ctx, &insertion, resolver, true, |_| true)?;
     }
 
     // Rows that row-level security does not let the role write fail before

@@ -2175,3 +2175,41 @@ fn command_result_kind_preserves_effects_errors_and_completion() {
     assert_eq!(schema.result_kind(), Command);
     assert!(schema.run_ignore_rows().is_err());
 }
+
+/// PostgreSQL computes the stored generated columns before it checks NOT NULL,
+/// so the DETAIL of a NOT NULL error shows their values. Before the fix, the
+/// DETAIL showed NULL or the generated value of the previous row.
+#[test]
+fn not_null_details_show_stored_generated_values() {
+    let (_io, conn) = pg_connection();
+    for sql in [
+        "CREATE TABLE t (id int PRIMARY KEY, a numeric(10,2), \
+         g numeric(10,2) GENERATED ALWAYS AS (a * 2) STORED)",
+        "CREATE TABLE b (id int PRIMARY KEY, x int, \
+         g boolean GENERATED ALWAYS AS (x > 0) STORED, n int NOT NULL)",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    // The details are the ones that PostgreSQL 18 gives.
+    for (sql, detail) in [
+        (
+            "INSERT INTO t (id, a) VALUES (NULL, 7.5)",
+            "Failing row contains (null, 7.50, 15.00).",
+        ),
+        (
+            "INSERT INTO t (id, a) VALUES (1, 1.5), (NULL, 7.5)",
+            "Failing row contains (null, 7.50, 15.00).",
+        ),
+        (
+            "INSERT INTO b (id, x, n) VALUES (1, 5, NULL)",
+            "Failing row contains (1, 5, t, null).",
+        ),
+    ] {
+        let e = exec_err(&conn, sql);
+        assert_eq!(
+            constraint_violation(&e).detail.as_deref(),
+            Some(detail),
+            "{sql}"
+        );
+    }
+}
