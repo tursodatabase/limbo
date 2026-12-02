@@ -32,7 +32,9 @@ DROP TABLE [IF EXISTS] [schema-name.]table-name;
 - All indexes built on the table are removed.
 - All triggers associated with the table are removed.
 - The table entry is removed from the `sqlite_schema` system table.
-- If foreign key constraints reference the dropped table, those references become invalid. Turso does not prevent dropping a table that is referenced by foreign keys in other tables.
+- With `PRAGMA foreign_keys = OFF` (the default), foreign keys that reference the dropped table are not checked, and those references become invalid.
+- With `PRAGMA foreign_keys = ON`, `DROP TABLE` applies the foreign keys of other tables that reference the table to each row, as `DELETE` does. For each row it first fails with `FOREIGN KEY constraint failed` if another row references it through an `ON DELETE RESTRICT` key. It then runs the `ON DELETE CASCADE`, `SET NULL` and `SET DEFAULT` actions. The statement fails with the same error if a row still references a dropped row through an immediate `NO ACTION` key. A reference that a deferred `NO ACTION` key leaves is checked at `COMMIT`.
+- `ON DELETE RESTRICT` is checked before the actions in every order of declaration. SQLite runs the foreign keys in reverse order of declaration, so an `ON DELETE CASCADE` key that is declared after an `ON DELETE RESTRICT` key can delete the referencing row first, and SQLite then drops the table.
 - `DROP TABLE` fails with `database table is locked` while any other statement on the same connection that reads the database is running, even one that reads a different table. Finish or reset that statement first. While `DROP TABLE` waits for I/O, a statement that starts reading the database on the same connection fails with the same error.
 
 ## Examples

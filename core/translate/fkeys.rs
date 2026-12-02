@@ -2652,16 +2652,20 @@ fn child_key_takes_parent_stored_key(
 
 /// Emit pre-DROP FK checks and actions for a table.
 ///
-/// SQLite's algorithm:
-/// 1. Collect all parent rowids into a RowSet for iteration
-/// 2. For each parent rowid:
-///    - Seek to parent row and extract parent key column values
-///    - Based on the ON DELETE action:
-///      - RESTRICT/NO ACTION: Scan child table for matching FK values and count violations
-///      - CASCADE/SET NULL/SET DEFAULT: Take appropriate action for child rows that reference the parent
+/// Collects the rowids of the table, then for each row, in rowid order:
+/// 1. Fails at once if a child row references the row through an ON DELETE
+///    RESTRICT key.
+/// 2. Runs the ON DELETE CASCADE, SET NULL and SET DEFAULT actions.
+/// 3. Counts the child rows that still reference the row through a NO ACTION
+///    key. The actions of step 2 can remove such a reference.
 ///
-/// Only fails if a child row actually references an existing parent row being deleted
-/// and the action is RESTRICT/NO ACTION. Correctly handles orphaned FK values.
+/// After the last row, fails if step 3 counted an immediate violation. A child
+/// row whose key has no parent row is not a reference and does not count.
+///
+/// SQLite runs the keys of a row in reverse order of declaration, so a
+/// CASCADE key that is declared after a RESTRICT key runs first and can
+/// delete the row that RESTRICT would fail on. Like DELETE in Turso, this
+/// function checks RESTRICT first in every order.
 pub fn emit_fk_drop_table_check(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
@@ -2704,9 +2708,11 @@ pub fn emit_fk_drop_table_check(
         return Ok(());
     }
 
-    // Separate FK refs by action type:
-    // - action_fk_refs: CASCADE, SET NULL, SET DEFAULT - need to fire action subprograms
-    // - check_fk_refs: RESTRICT, NO ACTION - need violation counting
+    // Separate FK refs by how the loop below handles them:
+    // - restrict_fk_refs: RESTRICT fails at once
+    // - action_fk_refs: CASCADE, SET NULL, SET DEFAULT fire action subprograms
+    // - counted_fk_refs: NO ACTION counts violations, and so does RESTRICT
+    //   with PRAGMA defer_foreign_keys, which defers it
     let action_fk_refs: Vec<_> = fk_refs
         .iter()
         .filter(|fk| {
@@ -2716,10 +2722,10 @@ pub fn emit_fk_drop_table_check(
             )
         })
         .collect();
-    let check_fk_refs: Vec<_> = fk_refs
+    let (restrict_fk_refs, counted_fk_refs): (Vec<_>, Vec<_>) = fk_refs
         .iter()
         .filter(|fk| matches!(fk.fk.on_delete, RefAct::Restrict | RefAct::NoAction))
-        .collect();
+        .partition(|fk| resolver.fk_action_is_restrict(fk.fk.on_delete));
 
     // Collect all parent rowids into a RowSet
     // r[rowset_reg] = NULL (initializes RowSet)
@@ -2787,6 +2793,23 @@ pub fn emit_fk_drop_table_check(
         target_pc: skip_row,
     });
 
+    // Check RESTRICT before the actions run, so that a CASCADE through another
+    // key cannot delete the child row that RESTRICT fails on. A RESTRICT key
+    // fails the DROP even when it is deferred, as it does for DELETE.
+    for fk_ref in &restrict_fk_refs {
+        emit_fk_drop_table_child_scan(
+            program,
+            resolver,
+            fk_ref,
+            &parent_tbl,
+            parent_write_cur,
+            current_rowid_reg,
+            is_self_ref(fk_ref),
+            database_id,
+            |p| emit_fk_restrict_halt(p, None),
+        )?;
+    }
+
     // Fire FK actions for CASCADE, SET NULL, SET DEFAULT
     for fk_ref in &action_fk_refs {
         let parent_cols: &[String] = &fk_ref.parent_cols;
@@ -2820,13 +2843,13 @@ pub fn emit_fk_drop_table_check(
                 fire_fk_set_default(program, resolver, fk_ref, connection, &ctx, database_id)?;
             }
             RefAct::NoAction | RefAct::Restrict => {
-                // These are handled below in the check_fk_refs loop
+                // These are not in action_fk_refs.
             }
         }
     }
 
-    // For RESTRICT/NO ACTION FKs, scan child table for matching rows and count violations
-    for fk_ref in &check_fk_refs {
+    // Count the child rows that still reference the row after the actions.
+    for fk_ref in &counted_fk_refs {
         emit_fk_drop_table_child_scan(
             program,
             resolver,
@@ -2837,13 +2860,10 @@ pub fn emit_fk_drop_table_check(
             is_self_ref(fk_ref),
             database_id,
             |p| {
-                // A RESTRICT key fails the DROP even when it is deferred,
-                // as it does for DELETE.
                 p.emit_insn(Insn::FkCounter {
                     constraint_info: None,
                     increment_value: 1,
-                    deferred: resolver.fk_is_deferred(&fk_ref.fk)
-                        && !resolver.fk_action_is_restrict(fk_ref.fk.on_delete),
+                    deferred: resolver.fk_is_deferred(&fk_ref.fk),
                 });
                 Ok(())
             },
@@ -2863,9 +2883,9 @@ pub fn emit_fk_drop_table_check(
         cursor_id: parent_write_cur,
     });
 
-    // Only check for violations if there are RESTRICT/NO ACTION FKs. With
-    // PRAGMA defer_foreign_keys they were counted for COMMIT to check instead.
-    if !check_fk_refs.is_empty() && !resolver.defer_foreign_keys {
+    // Only check for violations if a key counted them. With PRAGMA
+    // defer_foreign_keys they were counted for COMMIT to check instead.
+    if !counted_fk_refs.is_empty() && !resolver.defer_foreign_keys {
         // FkIfZero: if counter == 0, skip the halt
         let no_violations = program.allocate_label();
         program.emit_insn(Insn::FkIfZero {
