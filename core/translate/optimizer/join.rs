@@ -684,27 +684,31 @@ fn join_lhs_and_rhs(
                 ..
             }
         );
+        let log_hash_join_checks = tracing::enabled!(tracing::Level::DEBUG);
         // The probe table must NOT be the build table of any earlier hash join,
         // otherwise we would need to re-probe a table that is already being
         // produced by a hash build.
+        // With a selective seek, no hash join is possible, and only the debug
+        // log reads this value. Thus the access methods of the LHS are read
+        // only when a hash join is possible or the log is on.
         let arena = &access_methods_arena;
-        let probe_table_is_prior_build = lhs.data.iter().any(|(_, am_idx)| {
-            arena.get(*am_idx).is_some_and(|am| {
-                if let AccessMethodParams::HashJoin {
-                    build_table_idx, ..
-                } = &am.params
-                {
-                    *build_table_idx == rhs_table_idx
-                } else {
-                    false
-                }
-            })
-        });
+        let probe_table_is_prior_build = (!rhs_has_selective_seek || log_hash_join_checks)
+            && lhs.data.iter().any(|(_, am_idx)| {
+                arena.get(*am_idx).is_some_and(|am| {
+                    if let AccessMethodParams::HashJoin {
+                        build_table_idx, ..
+                    } = &am.params
+                    {
+                        *build_table_idx == rhs_table_idx
+                    } else {
+                        false
+                    }
+                })
+            });
         // Without these two conditions, allow_hash_join below is false for
         // every build table, and the checks of the build table only give
         // values to the debug log.
         let hash_join_is_possible = !rhs_has_selective_seek && !probe_table_is_prior_build;
-        let log_hash_join_checks = tracing::enabled!(tracing::Level::DEBUG);
 
         for build_table_idx in &lhs_mask {
             if !hash_join_is_possible && !log_hash_join_checks {
