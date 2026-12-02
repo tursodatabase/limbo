@@ -6157,10 +6157,10 @@ impl PostgreSQLTranslator {
                 "a non-binary COLLATE in CREATE DOMAIN",
             ));
         }
-        let base_type = match map_pg_type(&pg_type, &[]) {
-            Some(mapping) => mapping.type_name,
-            None => pg_type, // custom type or domain — pass through
-        };
+        // Core stores the base type in SQL text that it parses again, so a
+        // custom type or domain named, for example, "order" keeps its quotes.
+        let base_type =
+            exact_name(map_pg_type(&pg_type, &[]).map_or(pg_type, |m| m.type_name)).as_ident();
 
         // Process constraints
         let mut default = None;
