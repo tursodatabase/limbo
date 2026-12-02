@@ -5,7 +5,7 @@
 
 // Expect no error: the design. Every special case of the code is on, and every
 // Fix* constant applies the fix for one open issue.
-// Invariants: TypeOK ReadsCorrect OpenCorrect NoSharedOwner RecoveryCorrect PagesAccounted CookieNotBehind KindsMatch NoLiveDestroy SchemaRowCurrent
+// Invariants: TypeOK ReadsCorrect OpenCorrect NoSharedOwner RecoveryCorrect PagesAccounted CookieNotBehind KindsMatch NoLiveDestroy SchemaRowCurrent StampsAtOrAfterBinding GcNeverRunsUnderNewerBinding
 module main {
   import MvccPassiveSchema(
     Objs = Set("t1", "t2"),
@@ -42,7 +42,7 @@ module main {
 }
 
 // Expect no error: the design with ALTER TABLE ADD COLUMN.
-// Invariants: TypeOK ReadsCorrect OpenCorrect NoSharedOwner RecoveryCorrect PagesAccounted CookieNotBehind KindsMatch NoLiveDestroy SchemaRowCurrent
+// Invariants: TypeOK ReadsCorrect OpenCorrect NoSharedOwner RecoveryCorrect PagesAccounted CookieNotBehind KindsMatch NoLiveDestroy SchemaRowCurrent StampsAtOrAfterBinding GcNeverRunsUnderNewerBinding
 module alter {
   import MvccPassiveSchema(
     Objs = Set("t1", "t2"),
@@ -117,7 +117,7 @@ module codeToday {
 }
 
 // Expect no error: the design with one table and one index on it.
-// Invariants: TypeOK ReadsCorrect OpenCorrect NoSharedOwner RecoveryCorrect PagesAccounted CookieNotBehind KindsMatch NoLiveDestroy SchemaRowCurrent
+// Invariants: TypeOK ReadsCorrect OpenCorrect NoSharedOwner RecoveryCorrect PagesAccounted CookieNotBehind KindsMatch NoLiveDestroy SchemaRowCurrent StampsAtOrAfterBinding GcNeverRunsUnderNewerBinding
 module indexes {
   import MvccPassiveSchema(
     Objs = Set("t1", "i1"),
@@ -1299,6 +1299,44 @@ module reachSchemaUpdatedCookie {
 // generation gate.
 // Invariants: NeverSchemaUpdatedGen
 module reachSchemaUpdatedGen {
+  import MvccPassiveSchema(
+    Objs = Set("t1", "t2"),
+    Pages = Set(2, 3),
+    Readers = Set("r1"),
+    MaxTs = 4,
+    MaxCheckpoints = 2,
+    Indexes = Set(),
+    IdxTable = "t1",
+    Alters = false,
+    GuardMatCheck = true,
+    GuardCoversBegin = true,
+    GuardCoversEnd = true,
+    GuardRetireOnDestroy = true,
+    GuardBindingGcLwm = true,
+    GuardAllocRetiresStale = true,
+    GuardOpenFallback = true,
+    GuardBusyOnUnpublished = true,
+    GuardGenerationGate = true,
+    GuardCookieCheck = true,
+    GuardPatchKeepsEnd = true,
+    GuardEndedCreated = true,
+    GuardFreedOnly = true,
+    GuardRefreshRoot = true,
+    GuardFrozenMark = true,
+    FixDisjointIds = true,
+    FixPersistIds = true,
+    FixHeaderCookieMax = true,
+    FixInnerTxChecks = true,
+    FixDdlRebases = true,
+    FixAlterPatch = true,
+    FixAlterRecovery = true
+  ).* from "./MvccPassiveSchema"
+}
+
+// Expect NeverRootGuardFires to fail: an object with versions has a binding
+// above the GC floor.
+// Invariants: NeverRootGuardFires
+module reachRootGuardFires {
   import MvccPassiveSchema(
     Objs = Set("t1", "t2"),
     Pages = Set(2, 3),
