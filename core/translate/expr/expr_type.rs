@@ -1628,14 +1628,22 @@ fn is_domain(ty: &ExprType) -> bool {
 }
 
 /// The type's name with each domain replaced by its base type: `boolean[]`
-/// for an array of a domain over boolean.
+/// for an array of a domain over boolean. A condition, such as `1 = 1`, has
+/// the name of the schema's type of conditions when the schema has one.
 pub(crate) fn name_without_domains(ty: ExprType, schema: &Schema) -> String {
+    let scalar = |ty: ExprType| match (without_domain(ty, schema), schema.type_of_conditions()) {
+        (ExprType::Builtin(BuiltinType::Boolean), Some(type_def)) => ExprType::Custom {
+            type_def: Arc::clone(type_def),
+            params: Vec::new(),
+        },
+        (ty, _) => ty,
+    };
     match ty {
         ExprType::Array {
             element,
             dimensions,
-        } => ExprType::array(without_domain(*element, schema), dimensions).to_string(),
-        scalar => without_domain(scalar, schema).to_string(),
+        } => ExprType::array(scalar(*element), dimensions).to_string(),
+        ty => scalar(ty).to_string(),
     }
 }
 

@@ -296,6 +296,8 @@ Through the PostgreSQL frontend, `?`, `?|` and `?&` test the keys at the top lev
 
 `?|` is true when the value has one of the keys of a text array, and `?&` is true when the value has all of them. Thus `'{"a":1}'::jsonb ?| '{a,b}'` is true, and `'{"a":1}'::jsonb ?& '{a,b}'` is false. A NULL element of the array does not count. The functions `jsonb_exists`, `jsonb_exists_any` and `jsonb_exists_all` do the same tests. A `CREATE INDEX` or a stored generated column that uses `#>`, `#>>`, `?`, `?|` or `?&` fails with SQLSTATE 0A000.
 
+Through the PostgreSQL frontend, `to_json(value)` and `to_jsonb(value)` give a value as JSON, as in PostgreSQL. The type of the value decides the JSON: a number is a JSON number, a boolean is `true` or `false`, an array is a JSON array, a json or jsonb value is the value itself, and a value of another type is a JSON string of its text. Thus `to_json(ARRAY[1,2])` is `[1,2]` and `to_json('a'::text)` is `"a"`. `to_jsonb` gives a jsonb value. A string literal without a type, as in `to_json('a')`, fails with SQLSTATE 42804.
+
 ### json_type
 
 Returns the type of a JSON value as a string: `"null"`, `"true"`, `"false"`, `"integer"`, `"real"`, `"text"`, `"array"`, or `"object"`.
