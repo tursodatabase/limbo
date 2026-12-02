@@ -175,12 +175,11 @@ use crate::vdbe::vacuum::{
 use crate::{
     function::JsonFunc, json, json::append_dbtype_as_jsonb, json::ensure_blob_arg_is_jsonb,
     json::get_json, json::is_json_valid, json::json_array, json::json_array_length,
-    json::json_arrow_extract, json::json_arrow_shift_extract, json::json_error_position,
-    json::json_extract, json::json_from_raw_bytes_agg, json::json_insert, json::json_object,
-    json::json_patch, json::json_quote, json::json_remove, json::json_replace, json::json_set,
-    json::json_type, json::jsonb, json::jsonb_array, json::jsonb_extract, json::jsonb_insert,
-    json::jsonb_object, json::jsonb_patch, json::jsonb_remove, json::jsonb_replace,
-    json::jsonb_set, json::raw_jsonb_element_len, json::Conv, vdbe::value::sqlite_text_prefix,
+    json::json_arrow_extract, json::json_arrow_shift_extract, json::json_edit,
+    json::json_error_position, json::json_extract, json::json_from_raw_bytes_agg,
+    json::json_object, json::json_patch, json::json_quote, json::json_remove, json::json_type,
+    json::jsonb, json::raw_jsonb_element_len, json::Conv, json::OutputVariant,
+    json::PathOperationMode, vdbe::value::sqlite_text_prefix,
 };
 
 use super::{Program, ProgramState, Register};
@@ -10761,39 +10760,24 @@ pub fn op_function(
                 let reg_values =
                     registers_to_ref_values(&state.registers[*start_reg..*start_reg + arg_count]);
 
-                let json_func = match json_func {
-                    JsonFunc::JsonArray => json_array,
-                    JsonFunc::JsonObject => json_object,
-                    JsonFunc::JsonbArray => jsonb_array,
-                    JsonFunc::JsonbObject => jsonb_object,
+                let json_result = match json_func {
+                    JsonFunc::JsonArray => json_array(reg_values, OutputVariant::ElementType),
+                    JsonFunc::JsonObject => json_object(reg_values, OutputVariant::String),
+                    JsonFunc::JsonbArray => json_array(reg_values, OutputVariant::Binary),
+                    JsonFunc::JsonbObject => json_object(reg_values, OutputVariant::Binary),
                     _ => unreachable!(),
                 };
-                let json_result = json_func(reg_values);
 
                 match json_result {
                     Ok(json) => state.registers.set_value(*dest, json),
                     Err(e) => return Err(e.into()),
                 }
             }
-            JsonFunc::JsonExtract => {
-                let result = match arg_count {
-                    0 => Ok(Value::Null),
-                    _ => {
-                        let val = &state.registers[*start_reg];
-                        let reg_values = registers_to_ref_values(
-                            &state.registers[*start_reg + 1..*start_reg + arg_count],
-                        );
-
-                        json_extract(val.get_value(), reg_values, &state.json_cache)
-                    }
+            JsonFunc::JsonExtract | JsonFunc::JsonbExtract => {
+                let container_output = match json_func {
+                    JsonFunc::JsonbExtract => OutputVariant::Binary,
+                    _ => OutputVariant::ElementType,
                 };
-
-                match result {
-                    Ok(json) => state.registers.set_value(*dest, json),
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            JsonFunc::JsonbExtract => {
                 let result = match arg_count {
                     0 => Ok(Value::Null),
                     _ => {
@@ -10802,7 +10786,12 @@ pub fn op_function(
                             &state.registers[*start_reg + 1..*start_reg + arg_count],
                         );
 
-                        jsonb_extract(val.get_value(), reg_values, &state.json_cache)
+                        json_extract(
+                            val.get_value(),
+                            reg_values,
+                            &state.json_cache,
+                            container_output,
+                        )
                     }
                 };
 
@@ -10873,89 +10862,65 @@ pub fn op_function(
                     .registers
                     .set_value(*dest, is_json_valid(json_value.get_value(), flags_value)?);
             }
-            JsonFunc::JsonPatch => {
+            JsonFunc::JsonPatch | JsonFunc::JsonbPatch => {
                 assert_eq!(arg_count, 2);
                 assert!(*start_reg + 1 < state.registers.len());
+                let output = match json_func {
+                    JsonFunc::JsonbPatch => OutputVariant::Binary,
+                    _ => OutputVariant::String,
+                };
                 let target = &state.registers[*start_reg];
                 let patch = &state.registers[*start_reg + 1];
                 state.registers.set_value(
                     *dest,
-                    json_patch(target.get_value(), patch.get_value(), &state.json_cache)?,
+                    json_patch(
+                        target.get_value(),
+                        patch.get_value(),
+                        &state.json_cache,
+                        output,
+                    )?,
                 );
             }
-            JsonFunc::JsonbPatch => {
-                assert_eq!(arg_count, 2);
-                assert!(*start_reg + 1 < state.registers.len());
-                let target = &state.registers[*start_reg];
-                let patch = &state.registers[*start_reg + 1];
-                state.registers.set_value(
-                    *dest,
-                    jsonb_patch(target.get_value(), patch.get_value(), &state.json_cache)?,
-                );
-            }
-            JsonFunc::JsonRemove => {
+            JsonFunc::JsonRemove | JsonFunc::JsonbRemove => {
+                let output = match json_func {
+                    JsonFunc::JsonbRemove => OutputVariant::Binary,
+                    _ => OutputVariant::String,
+                };
                 let json = json_remove(
                     registers_to_ref_values(&state.registers[*start_reg..*start_reg + arg_count]),
                     &state.json_cache,
+                    output,
                 )?;
                 state.registers.set_value(*dest, json);
             }
-            JsonFunc::JsonbRemove => {
-                let json = jsonb_remove(
-                    registers_to_ref_values(&state.registers[*start_reg..*start_reg + arg_count]),
-                    &state.json_cache,
-                )?;
-                state.registers.set_value(*dest, json);
-            }
-            JsonFunc::JsonReplace => {
+            JsonFunc::JsonSet
+            | JsonFunc::JsonbSet
+            | JsonFunc::JsonReplace
+            | JsonFunc::JsonbReplace
+            | JsonFunc::JsonInsert
+            | JsonFunc::JsonbInsert => {
+                use OutputVariant::{Binary, String};
+                use PathOperationMode::{InsertNew, ReplaceExisting, Upsert};
+                let (name, mode, output) = match json_func {
+                    JsonFunc::JsonSet => ("json_set", Upsert, String),
+                    JsonFunc::JsonbSet => ("json_set", Upsert, Binary),
+                    JsonFunc::JsonReplace => ("json_replace", ReplaceExisting, String),
+                    JsonFunc::JsonbReplace => ("json_replace", ReplaceExisting, Binary),
+                    JsonFunc::JsonInsert => ("json_insert", InsertNew, String),
+                    JsonFunc::JsonbInsert => ("json_insert", InsertNew, Binary),
+                    _ => unreachable!(),
+                };
                 if arg_count % 2 == 0 {
-                    return Err(LimboError::SqlError(
-                        "json_replace() needs an odd number of arguments".to_string(),
-                    )
+                    return Err(LimboError::SqlError(format!(
+                        "{name}() needs an odd number of arguments"
+                    ))
                     .into());
                 }
-                let json = json_replace(
+                let json = json_edit(
                     registers_to_ref_values(&state.registers[*start_reg..*start_reg + arg_count]),
                     &state.json_cache,
-                )?;
-                state.registers.set_value(*dest, json);
-            }
-            JsonFunc::JsonbReplace => {
-                if arg_count % 2 == 0 {
-                    return Err(LimboError::SqlError(
-                        "json_replace() needs an odd number of arguments".to_string(),
-                    )
-                    .into());
-                }
-                let json = jsonb_replace(
-                    registers_to_ref_values(&state.registers[*start_reg..*start_reg + arg_count]),
-                    &state.json_cache,
-                )?;
-                state.registers.set_value(*dest, json);
-            }
-            JsonFunc::JsonInsert => {
-                if arg_count % 2 == 0 {
-                    return Err(LimboError::SqlError(
-                        "json_insert() needs an odd number of arguments".to_string(),
-                    )
-                    .into());
-                }
-                let json = json_insert(
-                    registers_to_ref_values(&state.registers[*start_reg..*start_reg + arg_count]),
-                    &state.json_cache,
-                )?;
-                state.registers.set_value(*dest, json);
-            }
-            JsonFunc::JsonbInsert => {
-                if arg_count % 2 == 0 {
-                    return Err(LimboError::SqlError(
-                        "json_insert() needs an odd number of arguments".to_string(),
-                    )
-                    .into());
-                }
-                let json = jsonb_insert(
-                    registers_to_ref_values(&state.registers[*start_reg..*start_reg + arg_count]),
-                    &state.json_cache,
+                    mode,
+                    output,
                 )?;
                 state.registers.set_value(*dest, json);
             }
@@ -10985,40 +10950,6 @@ pub fn op_function(
 
                 let json_str = get_json(json_value.get_value(), Some(indent))?;
                 state.registers.set_value(*dest, json_str);
-            }
-            JsonFunc::JsonSet => {
-                if arg_count % 2 == 0 {
-                    return Err(LimboError::SqlError(
-                        "json_set() needs an odd number of arguments".to_string(),
-                    )
-                    .into());
-                }
-                let reg_values =
-                    registers_to_ref_values(&state.registers[*start_reg..*start_reg + arg_count]);
-
-                let json_result = json_set(reg_values, &state.json_cache);
-
-                match json_result {
-                    Ok(json) => state.registers.set_value(*dest, json),
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            JsonFunc::JsonbSet => {
-                if arg_count % 2 == 0 {
-                    return Err(LimboError::SqlError(
-                        "json_set() needs an odd number of arguments".to_string(),
-                    )
-                    .into());
-                }
-                let reg_values =
-                    registers_to_ref_values(&state.registers[*start_reg..*start_reg + arg_count]);
-
-                let json_result = jsonb_set(reg_values, &state.json_cache);
-
-                match json_result {
-                    Ok(json) => state.registers.set_value(*dest, json),
-                    Err(e) => return Err(e.into()),
-                }
             }
             JsonFunc::JsonQuote => {
                 let json_value = &state.registers[*start_reg];
