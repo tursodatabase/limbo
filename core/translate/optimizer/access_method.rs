@@ -274,7 +274,11 @@ pub(super) fn choose_best_btree_candidate(
         base_row_count,
         cost: best_cost,
     };
-    let mut best_adjusted_output = f64::MAX;
+    // The residual selectivity of the best candidate. Only a tie of costs
+    // reads it, so it is computed when a later candidate has the same cost,
+    // and not when a candidate becomes the best one. `None` means that it is
+    // not computed yet.
+    let mut best_adjusted_output = Some(f64::MAX);
     let mut best_is_ordered = false;
 
     // Build a mask for the rhs table itself.
@@ -436,27 +440,41 @@ pub(super) fn choose_best_btree_candidate(
         let adjusted_best = best_cost + effective_bonus;
         let is_cheaper = cost < adjusted_best;
         let costs_equal = (cost.0 - adjusted_best.0).abs() < 1e-9;
-        // The adjusted output only breaks a tie of costs, or becomes the value
-        // that a later tie compares with. Most candidates cost more than the
-        // best one, and they do not need it.
+        // The adjusted output only breaks a tie of costs. Most candidates cost
+        // more than the best one, and they do not need it.
         if !is_cheaper && !costs_equal {
             continue;
         }
-        // Adjusted output: lower means the loop delivers fewer rows downstream.
-        let adjusted_output =
-            residual_selectivity(rhs_constraints, &usable_constraint_refs, &rhs_table_mask)?;
-        if is_cheaper || adjusted_output < best_adjusted_output - 1e-12 {
-            best_cost = cost;
-            best_adjusted_output = adjusted_output;
-            best_is_ordered = is_index_ordered;
-            best_choice = ChosenBtreeCandidate {
-                iter_dir,
-                index: candidate.index.clone(),
-                constraint_refs: usable_constraint_refs,
-                base_row_count: candidate_base_row_count,
-                cost,
+        best_adjusted_output = if is_cheaper {
+            None
+        } else {
+            // Adjusted output: lower means the loop delivers fewer rows downstream.
+            let adjusted_output =
+                residual_selectivity(rhs_constraints, &usable_constraint_refs, &rhs_table_mask)?;
+            let best_output = match best_adjusted_output {
+                Some(best_output) => best_output,
+                None => residual_selectivity(
+                    rhs_constraints,
+                    &best_choice.constraint_refs,
+                    &rhs_table_mask,
+                )?,
             };
-        }
+            if adjusted_output < best_output - 1e-12 {
+                Some(adjusted_output)
+            } else {
+                best_adjusted_output = Some(best_output);
+                continue;
+            }
+        };
+        best_cost = cost;
+        best_is_ordered = is_index_ordered;
+        best_choice = ChosenBtreeCandidate {
+            iter_dir,
+            index: candidate.index.clone(),
+            constraint_refs: usable_constraint_refs,
+            base_row_count: candidate_base_row_count,
+            cost,
+        };
     }
 
     // `best_choice` starts as a table scan even when INDEXED BY removed that choice.
