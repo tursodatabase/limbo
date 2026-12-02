@@ -485,11 +485,23 @@ impl JsonFunc {
         match self {
             Self::Json | Self::Jsonb | Self::JsonQuote | Self::JsonErrorPosition => &[1],
             Self::JsonPatch | Self::JsonbPatch => &[2],
-            Self::JsonArrayLength | Self::JsonType | Self::JsonValid => &[1, 2],
+            Self::JsonArrayLength | Self::JsonType | Self::JsonValid | Self::JsonPretty => &[1, 2],
             // Operators — filtered out, arity doesn't matter
             Self::JsonArrowExtract | Self::JsonArrowShiftExtract => &[2],
-            // Variable-arg
-            _ => &[-1],
+            Self::JsonArray
+            | Self::JsonbArray
+            | Self::JsonExtract
+            | Self::JsonbExtract
+            | Self::JsonObject
+            | Self::JsonbObject
+            | Self::JsonRemove
+            | Self::JsonbRemove
+            | Self::JsonReplace
+            | Self::JsonbReplace
+            | Self::JsonInsert
+            | Self::JsonbInsert
+            | Self::JsonSet
+            | Self::JsonbSet => &[-1],
         }
     }
 }
@@ -571,9 +583,9 @@ impl VectorFunc {
             Self::VectorDistanceCos
             | Self::VectorDistanceL2
             | Self::VectorDistanceJaccard
-            | Self::VectorDistanceDot => &[2],
+            | Self::VectorDistanceDot
+            | Self::VectorConcat => &[2],
             Self::VectorSlice => &[3],
-            Self::VectorConcat => &[-1],
         }
     }
 }
