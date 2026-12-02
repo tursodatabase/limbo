@@ -3323,6 +3323,7 @@ pub(crate) fn type_def_uses_type(type_def: &TypeDef, registry_key: &str) -> Resu
             coerce,
             decode,
             cast,
+            older_stored_form,
             default,
             // These name functions and comparison rules, never a type.
             ordering: _,
@@ -3337,7 +3338,7 @@ pub(crate) fn type_def_uses_type(type_def: &TypeDef, registry_key: &str) -> Resu
                 .chain(params.iter().filter_map(|param| param.ty.as_deref()))
                 .collect(),
             // A conversion written in Rust names no type.
-            [encode, coerce, decode, cast]
+            [encode, coerce, decode, cast, older_stored_form]
                 .into_iter()
                 .flatten()
                 .filter_map(Conversion::expr)

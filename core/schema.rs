@@ -272,6 +272,9 @@ pub enum TypeDefKind {
         /// What a CAST to the type does to its value before the type stores
         /// it (see `Type::cast`).
         cast: Option<Conversion>,
+        /// What an older version of the type stored for a row written before
+        /// ADD COLUMN (see `Type::older_stored_form`).
+        older_stored_form: Option<Conversion>,
         /// How values of the type compare, for built-in types that have their
         /// own order, such as numeric. `None` compares the stored values as
         /// SQLite does.
@@ -586,6 +589,17 @@ impl TypeDef {
     pub fn cast(&self) -> Option<&Conversion> {
         match &self.kind {
             TypeDefKind::Custom { cast, .. } => cast.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// What an older version of the type stored for a row written before
+    /// ADD COLUMN (see `Type::older_stored_form`).
+    pub fn older_stored_form(&self) -> Option<&Conversion> {
+        match &self.kind {
+            TypeDefKind::Custom {
+                older_stored_form, ..
+            } => older_stored_form.as_ref(),
             _ => None,
         }
     }
@@ -940,6 +954,7 @@ impl TypeDef {
                 coerce: ty.coerce(),
                 decode: ty.decode(),
                 cast: ty.cast(),
+                older_stored_form: ty.older_stored_form(),
                 ordering: ty.ordering(),
                 kinds,
                 operators: ty.operators(),
@@ -982,6 +997,8 @@ impl TypeDef {
                 decode: None,
                 // A CAST to a domain converts as the type it is based on.
                 cast: None,
+                // The type it is based on reads its older form.
+                older_stored_form: None,
                 // A domain has the order and arithmetic of the type it is based on.
                 ordering: None,
                 kinds: None,

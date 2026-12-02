@@ -17,6 +17,7 @@ path = "lib.rs"
 [dependencies]
 pg_query = { workspace = true }
 phf = { workspace = true }
+serde_json = { workspace = true }
 miette = { workspace = true }
 thiserror = { workspace = true }
 turso_ast = { workspace = true }

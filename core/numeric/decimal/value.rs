@@ -9,7 +9,9 @@ use crate::{LimboError, Numeric, Value, ValueBlob};
 
 pub(super) const NBASE: i32 = 10_000;
 pub(super) const DEC_DIGITS: i32 = 4;
-pub(super) const DSCALE_MAX: i32 = 16_383;
+/// The most digits that a numeric has after the point (`NUMERIC_DSCALE_MAX`
+/// of PostgreSQL).
+pub const DSCALE_MAX: i32 = 16_383;
 const WEIGHT_MAX: i32 = i16::MAX as i32;
 const WEIGHT_MIN: i32 = i16::MIN as i32;
 

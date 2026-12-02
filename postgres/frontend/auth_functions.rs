@@ -58,9 +58,9 @@ fn setting(conn: &Connection, name: &str) -> Option<String> {
 }
 
 fn parse_claims(claims: &str) -> Result<serde_json::Value> {
-    let parsed_claims = serde_json::from_str(claims).map_err(|_| invalid_json())?;
+    let parsed_claims = serde_json::from_str(claims).map_err(|_| invalid_json(None))?;
     if has_nul_escape(claims) {
-        return Err(unsupported_unicode_escape());
+        return Err(unsupported_unicode_escape(None));
     }
     Ok(parsed_claims)
 }

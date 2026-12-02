@@ -149,6 +149,20 @@ pub trait Type: Debug + Send + Sync {
         None
     }
 
+    /// Turns what ENCODE stores into what an older version of the type
+    /// stored, when that version stored another form. A row written before
+    /// ADD COLUMN does not store the added column, so each read encodes the
+    /// DEFAULT of the column again, but an index on the column keeps the form
+    /// that was stored when the index was written. Such a row reads its
+    /// DEFAULT with ENCODE and then this conversion, so that it reads the
+    /// value that it had in the older version. ADD COLUMN writes the DEFAULT
+    /// of a column of such a type into the rows that exist when the dialect
+    /// can (see `Dialect::add_column_computes_default_for_existing_rows`), so
+    /// only rows of an older version read this form.
+    fn older_stored_form(&self) -> Option<Conversion> {
+        None
+    }
+
     /// Whether a comparison and the other conditions (`NOT`, `AND`, `OR`,
     /// `IN`, `BETWEEN`, `IS NULL`, `LIKE`, `EXISTS`) give a value of this
     /// type. Their value is the integer 1 or 0 or NULL, so the type must
@@ -183,7 +197,7 @@ pub trait Type: Debug + Send + Sync {
         false
     }
 
-    /// FIXME(pg-catalog): This hand-codes the pg_cast entries from jsonb to boolean, smallint, integer, bigint, real, double precision and numeric. A lookup in a pg_cast table replaces this.
+    /// FIXME(pg-catalog): This hand-codes the pg_cast entries from jsonb to boolean, smallint, integer, bigint, real, double precision and numeric for the casts that a dialect leaves to the engine. The PostgreSQL frontend decides the casts of a jsonb value in its cast table, and leaves to the engine only the casts of a domain over jsonb, for which this skips the check of every target. A lookup in a pg_cast table for every cast replaces this.
     /// Whether values of the type may be cast to number and boolean types, as
     /// PostgreSQL casts jsonb to the integer types, real, double precision,
     /// numeric and boolean.
