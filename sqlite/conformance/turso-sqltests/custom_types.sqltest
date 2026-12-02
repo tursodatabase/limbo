@@ -1289,8 +1289,8 @@ expect {
     a|109.0
 }
 
-# GROUP BY decodes values for grouping, so ORDER BY in this context
-# sorts on decoded values: apple < banana < cherry.
+# GROUP BY groups stored values and ORDER BY sorts them, as it does without a
+# GROUP BY: the stored 'ananab' < 'elppa' < 'yrrehc' gives banana, apple, cherry.
 @requires strict "uses STRICT tables"
 test order-by-group-by-custom-type {
     CREATE TYPE test_reverse BASE text ENCODE string_reverse(value) DECODE string_reverse(value);
@@ -1302,8 +1302,8 @@ test order-by-group-by-custom-type {
     SELECT val, SUM(n) FROM t1 GROUP BY val ORDER BY val;
 }
 expect {
-    apple|3
     banana|3
+    apple|3
     cherry|4
 }
 

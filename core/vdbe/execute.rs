@@ -44,8 +44,8 @@ use crate::storage::sqlite3_ondisk::{DatabaseHeader, PageSize, RawVersion};
 use crate::translate::collate::CollationSeq;
 use crate::types::IOResultOr;
 use crate::types::{
-    compare_immutable, compare_record, AsValueRef, Extendable, IOCompletions, IOResult,
-    ImmutableRecord, IndexInfo, SeekResult, Text,
+    compare_immutable, compare_immutable_iter, compare_record, AsValueRef, Extendable,
+    IOCompletions, IOResult, ImmutableRecord, IndexInfo, SeekResult, Text,
 };
 use crate::types::{StorageClass, StrictType};
 use crate::util::{escape_sql_string_literal, normalize_ident, trim_ascii_whitespace};
@@ -864,11 +864,11 @@ pub fn op_compare(
     ) -> InsnResult {
         // (https://github.com/tursodatabase/turso/issues/2304): reusing logic from compare_immutable().
         // TODO: There are tons of cases like this where we could reuse this in a similar vein
-        let a_range =
-            (start_reg_a..start_reg_a + count + 1).map(|idx| state.registers[idx].get_value());
-        let b_range =
-            (start_reg_b..start_reg_b + count + 1).map(|idx| state.registers[idx].get_value());
-        let cmp = compare_immutable(a_range, b_range, key_info);
+        let a_range = (start_reg_a..start_reg_a + count + 1)
+            .map(|idx| Ok::<_, LimboError>(state.registers[idx].get_value()));
+        let b_range = (start_reg_b..start_reg_b + count + 1)
+            .map(|idx| Ok::<_, LimboError>(state.registers[idx].get_value()));
+        let cmp = compare_immutable_iter(a_range, b_range, key_info)?;
 
         state.last_compare = Some(cmp);
         state.pc += 1;

@@ -2356,3 +2356,41 @@ expect {
     2
     3
 }
+
+@requires strict "uses STRICT tables"
+test cmp-group-by-groups-stored-values-and-returns-decoded {
+    CREATE TYPE lossy_ci(value text) BASE text ENCODE value DECODE lower(value);
+    CREATE TABLE t(id INTEGER PRIMARY KEY, c lossy_ci) STRICT;
+    INSERT INTO t VALUES (1, 'A'), (2, 'a'), (3, 'b'), (4, 'a');
+    SELECT c, count(*) FROM t GROUP BY c ORDER BY min(id);
+    SELECT upper(c), count(*) FROM t GROUP BY c ORDER BY min(id);
+    SELECT c, count(*) FROM t GROUP BY c HAVING c = 'a';
+    SELECT count(*) FROM (SELECT c FROM t GROUP BY c);
+}
+expect {
+    a|1
+    a|2
+    b|1
+    A|1
+    A|2
+    B|1
+    a|2
+    3
+}
+
+@requires strict "uses STRICT tables"
+test cmp-group-by-numeric-with-and-without-index {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, n numeric(10,2)) STRICT;
+    INSERT INTO t VALUES (1, 1.5), (2, 1.50), (3, 2), (4, 2.00), (5, NULL), (6, NULL);
+    SELECT n, count(*) FROM t GROUP BY n ORDER BY n;
+    CREATE INDEX ti ON t(n);
+    SELECT n, count(*) FROM t GROUP BY n ORDER BY n;
+}
+expect {
+    |2
+    1.50|2
+    2.00|2
+    |2
+    1.50|2
+    2.00|2
+}

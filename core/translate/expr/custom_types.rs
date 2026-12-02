@@ -582,6 +582,34 @@ pub(crate) fn in_subquery_column_is_stored(
     }
 }
 
+/// The type of `expr` when it is a column of a table, with or without parentheses
+/// or a unary plus, whose type has a DECODE: reading it as stored gives a value
+/// that a register cache can decode when it is read.
+pub(crate) fn stored_column_type(
+    expr: &ast::Expr,
+    referenced_tables: Option<&TableReferences>,
+    resolver: &Resolver,
+) -> Result<Option<ResolvedType>> {
+    if resolver.schema().type_registry.is_empty()
+        || !matches!(unwrap_parens_and_plus(expr)?, ast::Expr::Column { .. })
+        || !is_stored_table_column(expr, referenced_tables, resolver)
+    {
+        return Ok(None);
+    }
+    let ExprType::Custom { type_def, .. } =
+        type_of(expr, &TypeEnv::new(referenced_tables, resolver))
+    else {
+        return Ok(None);
+    };
+    let resolved = resolver
+        .schema()
+        .resolve_type_unchecked(&type_def.name)?
+        .ok_or_else(|| {
+            LimboError::InternalError(format!("type {} does not resolve", type_def.name))
+        })?;
+    Ok(resolved.has_decode().then_some(resolved))
+}
+
 /// The type that `value`, a value of a custom type, and each of `others` are
 /// compared as stored, one register holding `value` for all of them. None when
 /// one of the comparisons is not of stored values, or when they differ in type.

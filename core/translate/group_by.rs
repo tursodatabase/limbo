@@ -4,7 +4,7 @@ use crate::translate::expr_context::ExprContext;
 
 use super::{
     emitter::TranslateCtx,
-    expr::{translate_condition_expr, translate_expr, ConditionMetadata},
+    expr::{stored_column_type, translate_condition_expr, translate_expr, ConditionMetadata},
     plan::{Distinctness, GroupBy, SelectPlan, SubqueryEvalPhase, SubqueryOrigin},
     result_row::emit_select_result,
 };
@@ -949,10 +949,13 @@ pub fn group_by_process_single_group(
             {
                 if *expr_appears_in_result_columns {
                     program.emit_column_or_rowid(*pseudo_cursor, sorter_column_index, next_reg);
+                    let holds_stored_value =
+                        stored_column_type(expr, Some(&plan.table_references), &t_ctx.resolver)?
+                            .is_some();
                     t_ctx.resolver.cache_expr_reg(
                         std::borrow::Cow::Borrowed(expr),
                         next_reg,
-                        false,
+                        holds_stored_value,
                     );
                     next_reg += 1;
                 }

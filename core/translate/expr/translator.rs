@@ -316,11 +316,11 @@ fn copy_cached_expr_reg(
     // Hash join payloads store raw encoded values; apply DECODE for custom
     // type columns so the result set contains human-readable text.
     if needs_decode && program.flags.decodes_custom_type_columns() {
-        if let ast::Expr::Column {
+        if let Ok(ast::Expr::Column {
             table: table_ref_id,
             column,
             ..
-        } = expr
+        }) = unwrap_parens_and_plus(expr)
         {
             if let Some(referenced_tables) = referenced_tables {
                 if let Some((_, table)) = referenced_tables.find_table_by_internal_id(*table_ref_id)

@@ -157,13 +157,25 @@ fn emit_loop_source<'a>(
             for (expr, _) in t_ctx.non_aggregate_expressions.iter() {
                 let key_reg = cur_reg;
                 cur_reg += 1;
-                translate_expr(
-                    program,
-                    Some(&plan.table_references),
-                    expr,
-                    key_reg,
-                    &t_ctx.resolver,
-                )?;
+                if stored_column_type(expr, Some(&plan.table_references), &t_ctx.resolver)?
+                    .is_some()
+                {
+                    translate_stored_column(
+                        program,
+                        Some(&plan.table_references),
+                        expr,
+                        key_reg,
+                        &t_ctx.resolver,
+                    )?;
+                } else {
+                    translate_expr(
+                        program,
+                        Some(&plan.table_references),
+                        expr,
+                        key_reg,
+                        &t_ctx.resolver,
+                    )?;
+                }
             }
 
             match row_source {
