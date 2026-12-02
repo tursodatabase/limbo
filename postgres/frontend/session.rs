@@ -25,7 +25,9 @@ use turso_core::{
     Connection, IOResult, LimboError, Qualifier, Result, Statement, StepResult, Value,
 };
 use turso_core::{DependentObject, NamespaceId};
+use turso_pg_parser::cmdtag::CommandTag;
 use turso_pg_parser::foreign_key_tables;
+use turso_pg_parser::prepared::{PgExecuteStmt, PgPrepareStmt};
 use turso_pg_parser::sqlstate::{
     SQLSTATE_ACTIVE_SQL_TRANSACTION, SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST,
     SQLSTATE_DUPLICATE_SCHEMA, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE,
@@ -512,6 +514,14 @@ fn translate_statement<'a>(
         return Err(in_failed_sql_transaction_error());
     }
 
+    if let Some(execute) = turso_pg_parser::prepared::try_extract_execute(&parse_result)
+        .map_err(|e| translation_error(&pg_conn.conn, e))?
+    {
+        return Ok(Translation::Prepared(Box::new(execute_prepared(
+            pg_conn, &execute,
+        )?)));
+    }
+
     // The single definition of what counts as the transaction's first
     // query, for every kind of statement this function returns.
     let marks_query_start = execution_takes_snapshot(&parse_result);
@@ -626,6 +636,55 @@ fn translate_statement<'a>(
         marks_query_start,
         enum_labels: check_enum_labels(&parse_result),
     })))
+}
+
+/// The query that `PREPARE` kept, with the arguments of `execute` bound as
+/// the extended protocol binds the parameters of a Bind message.
+fn execute_prepared(
+    pg_conn: &Arc<PgConnectionInner>,
+    execute: &PgExecuteStmt,
+) -> Result<crate::Statement> {
+    let prepared = session_state(&pg_conn.conn)?
+        .prepared(&execute.name)
+        .map_err(|e| translation_error(&pg_conn.conn, e))?;
+    if execute.args.len() != prepared.parameter_count {
+        return Err(translation_error(
+            &pg_conn.conn,
+            turso_pg_parser::prepared::wrong_argument_count(&prepared.name),
+        ));
+    }
+    let values = execute
+        .args
+        .iter()
+        .map(|arg| match arg {
+            Some(text) => crate::pg_type::oid_input(text),
+            None => Ok(Value::Null),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let tag = CommandTag::of(
+        &turso_pg_parser::parse(&prepared.query).map_err(crate::error::sql_parse_error)?,
+    );
+    let mut stmt = prepare_statement_inner(pg_conn, &prepared.query)?;
+    for (i, value) in values.into_iter().enumerate() {
+        let index = stmt
+            .parameter_index(&format!("${}", i + 1))
+            .or_else(|| NonZero::new(i + 1));
+        if let Some(index) = index {
+            stmt.bind_at(index, value)
+                .map_err(crate::error::Error::into_core_error)?;
+        }
+    }
+    Ok(stmt.with_executed_tag(tag))
+}
+
+/// Prepares the query of a `PREPARE`, so that an error in it comes when
+/// PREPARE runs, as in PostgreSQL. A write in a read-only transaction fails
+/// when EXECUTE runs it.
+fn check_prepare(pg_conn: &Arc<PgConnectionInner>, stmt: &PgPrepareStmt) -> Result<()> {
+    match prepare_statement_inner(pg_conn, &stmt.query) {
+        Ok(_) | Err(LimboError::ReadOnly) => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 /// Connection and session state changes that must follow a statement's
@@ -1236,6 +1295,22 @@ impl DeferredOperation {
                     }
                     FrontendStmt::DiscardAll => {
                         discard_all(conn)?;
+                        return Ok(None);
+                    }
+                    FrontendStmt::Prepare(stmt) => {
+                        session_state(conn)?
+                            .prepare(stmt.clone())
+                            .map_err(|e| translation_error(conn, e))?;
+                        return Ok(None);
+                    }
+                    FrontendStmt::Deallocate(stmt) => {
+                        let state = session_state(conn)?;
+                        match &stmt.name {
+                            Some(name) => state
+                                .deallocate(name)
+                                .map_err(|e| translation_error(conn, e))?,
+                            None => state.deallocate_all(),
+                        }
                         return Ok(None);
                     }
                     FrontendStmt::CreateSchema(stmt) => {
@@ -1976,6 +2051,9 @@ fn try_prepare_special(
     else {
         return Ok(None);
     };
+    if let FrontendStmt::Prepare(prepare) = &stmt {
+        check_prepare(pg_conn, prepare)?;
+    }
     let stmt = match stmt {
         FrontendStmt::Set(set_stmt) => crate::Statement::new(handle_pg_set(pg_conn, &set_stmt)?),
         FrontendStmt::SetTransaction => prepare_set_transaction(pg_conn, parse_result)?,
@@ -1994,7 +2072,9 @@ fn try_prepare_special(
         | FrontendStmt::CopyFrom(_)
         | FrontendStmt::RefreshMatview(_)
         | FrontendStmt::CommentOn(_)
-        | FrontendStmt::Grant(_)) => crate::Statement::with_deferred(
+        | FrontendStmt::Grant(_)
+        | FrontendStmt::Prepare(_)
+        | FrontendStmt::Deallocate(_)) => crate::Statement::with_deferred(
             noop_statement(&pg_conn.conn)?,
             DeferredExecution::new(pg_conn, DeferredOperation::Frontend(stmt)),
         ),
@@ -2073,6 +2153,8 @@ fn check_frontend_privileges(conn: &Connection, stmt: &FrontendStmt) -> Result<(
         | FrontendStmt::Show(_)
         | FrontendStmt::ResetAll
         | FrontendStmt::DiscardAll
+        | FrontendStmt::Prepare(_)
+        | FrontendStmt::Deallocate(_)
         | FrontendStmt::CopyTo(_) => return Ok(()),
         // Who may grant or revoke on each table is decided from its stored
         // privileges when the engine's GRANT or REVOKE runs.
@@ -2304,6 +2386,7 @@ fn discard_all(conn: &Connection) -> Result<()> {
     reset_all_settings(conn)?;
     conn.clear_sequence_currvals();
     set_role(conn, None, SettingScope::Session)?;
+    session_state(conn)?.deallocate_all();
     Ok(())
 }
 

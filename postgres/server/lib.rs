@@ -923,7 +923,11 @@ fn execute_non_query(
     // cannot come from the statement text.
     let tag = match stmt.command_tag_override() {
         Some(tag) => Tag::new(tag),
-        None => wire_tag(CommandTag::of(parsed), affected),
+        None => wire_tag(
+            stmt.executed_command_tag()
+                .unwrap_or_else(|| CommandTag::of(parsed)),
+            affected,
+        ),
     };
     Ok(Response::Execution(tag))
 }
