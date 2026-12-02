@@ -175,6 +175,7 @@ pub fn emit_select_result(
             &plan.result_columns,
             &plan.table_references,
             start_reg,
+            &stored_columns,
             resolver,
         )?;
     }
@@ -666,6 +667,7 @@ pub(crate) fn emit_array_decode_for_results(
     result_columns: &[ResultSetColumn],
     table_references: &TableReferences,
     start_reg: usize,
+    keep_blob: &[bool],
     resolver: &Resolver,
 ) -> Result<()> {
     if program.flags.reads_stored_values() {
@@ -674,7 +676,7 @@ pub(crate) fn emit_array_decode_for_results(
     let env = TypeEnv::new(Some(table_references), resolver);
     for (i, rc) in result_columns.iter().enumerate() {
         let ty = type_of(&rc.expr, &env);
-        if ty.is_array() {
+        if ty.is_array() && !keep_blob.get(i).copied().unwrap_or(false) {
             program.emit_insn(Insn::ArrayDecode {
                 reg: start_reg + i,
                 element_output: ty.element_output(resolver.schema()),

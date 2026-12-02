@@ -161,14 +161,25 @@ expect error {
     UNIQUE constraint failed
 }
 
-# An array compares the values DECODE gives for its elements, so it cannot be a
-# key.
 @requires strict "uses STRICT tables"
-test array-of-lossy-type-cannot-be-a-key {
+test array-of-lossy-type-can-be-a-key {
     CREATE TYPE lossy_ci(value text) BASE text ENCODE value DECODE lower(value);
-    CREATE TABLE t(id INTEGER PRIMARY KEY, c lossy_ci[]) STRICT;
-    CREATE INDEX i ON t(c);
+    CREATE TABLE t(id INTEGER PRIMARY KEY, c lossy_ci[] UNIQUE) STRICT;
+    INSERT INTO t VALUES (1, '{A}'), (2, '{a}'), (3, '{b}');
+    CREATE TABLE n(id INTEGER PRIMARY KEY, c lossy_ci[]) STRICT;
+    INSERT INTO n VALUES (1, '{A}'), (2, '{a}'), (3, '{b}');
+    CREATE INDEX ni ON n(c);
+    SELECT id FROM t WHERE c = '{A}';
+    SELECT id FROM n WHERE c = '{a}';
+    SELECT id FROM n WHERE c > '{A}' ORDER BY c, id;
+    SELECT id FROM n ORDER BY c DESC;
 }
-expect error {
-    cannot be a key: an array compares the values that DECODE gives for its elements
+expect {
+    1
+    2
+    2
+    3
+    3
+    2
+    1
 }

@@ -52,21 +52,27 @@ fn result_column_custom_type_info<'a>(
     }
 }
 
-/// For a sort key that is a column of a custom type with a DECODE, returns
-/// the type: the sort key holds the column's stored form, so that the sorter
-/// compares stored values. An array of the type holds the values of its
-/// elements instead, as it does everywhere outside its column.
+/// For a sort key that is a column of a custom type with a DECODE, or an array
+/// of one, returns the type: the sort key holds the column's stored form, so
+/// that the sorter compares stored values.
 pub(crate) fn sort_key_stored_form_type(
     expr: &ast::Expr,
     referenced_tables: &TableReferences,
     schema: &Schema,
-) -> Option<std::sync::Arc<crate::schema::TypeDef>> {
+) -> Option<crate::schema::ResolvedType> {
     let (column, type_def) = result_column_custom_type_info(expr, referenced_tables, schema)?;
     let ast::Expr::Column { table, .. } = expr else {
         return None;
     };
     let (_, table) = referenced_tables.find_table_by_internal_id(*table)?;
-    (!column.is_array() && schema.column_has_decode(column, table.is_strict())).then_some(type_def)
+    if !schema.column_has_decode(column, table.is_strict()) {
+        return None;
+    }
+    schema
+        .resolve_type_unchecked(&type_def.name)
+        .ok()
+        .flatten()
+        .map(|resolved| resolved.in_array(column.array_dimensions()))
 }
 
 // Metadata for handling ORDER BY operations
@@ -351,18 +357,12 @@ impl EmitOrderBy {
             // (on-disk) value (decode was suppressed during sorter insert). Apply
             // DECODE now so the result set contains human-readable values.
             if remapping.deduplicated && !rc.holds_stored_value {
-                if let Some(type_def) = sort_key_stored_form_type(
+                if let Some(resolved) = sort_key_stored_form_type(
                     &rc.expr,
                     &plan.table_references,
                     t_ctx.resolver.schema(),
                 ) {
-                    if let Some(resolved) = t_ctx
-                        .resolver
-                        .schema()
-                        .resolve_type_unchecked(&type_def.name)?
-                    {
-                        super::expr::emit_decode(program, &resolved, reg, &t_ctx.resolver)?;
-                    }
+                    super::expr::emit_decode(program, &resolved, reg, &t_ctx.resolver)?;
                 }
             }
         }
@@ -373,6 +373,7 @@ impl EmitOrderBy {
             result_columns,
             &plan.table_references,
             start_reg,
+            &[],
             &t_ctx.resolver,
         )?;
 

@@ -346,6 +346,7 @@ pub(crate) fn emit_returning_results<'a>(
             result_columns,
             table_references,
             result_start_reg,
+            &[],
             resolver,
         )?;
 

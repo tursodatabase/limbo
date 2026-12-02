@@ -260,9 +260,6 @@ pub fn translate_create_index(
                         );
                     }
                 }
-                resolver
-                    .schema()
-                    .check_column_can_be_key(column, tbl.is_strict)?;
             }
         }
     }

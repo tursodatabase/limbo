@@ -154,9 +154,13 @@ fn keys_that_are_stored_columns<'e>(
                 return Ok(false);
             }
             let column_type = index_column_value_type(table, idx_col, resolver)?;
-            match (type_of(key, &env), column_type) {
-                (ExprType::Custom { type_def: a, .. }, ExprType::Custom { type_def: b, .. })
-                    if same_type_def(&a, &b) =>
+            let key_type = type_of(key, &env);
+            match (
+                crate::translate::expr::stored_form_of(&key_type),
+                crate::translate::expr::stored_form_of(&column_type),
+            ) {
+                (Some((a, a_dimensions)), Some((b, b_dimensions)))
+                    if a_dimensions == b_dimensions && same_type_def(a, b) =>
                 {
                     Ok(resolver
                         .schema()

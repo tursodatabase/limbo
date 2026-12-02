@@ -392,7 +392,7 @@ fn translate_in_subquery_lhs_stored(
                 "IN subquery {subquery_id} has no result column {column}"
             ))
         })?;
-    let ExprType::Custom { type_def, .. } = column_type else {
+    let Some((type_def, dimensions)) = stored_form_of(&column_type) else {
         return Err(LimboError::InternalError(format!(
             "result column {column} of IN subquery {subquery_id} is stored but has no custom type"
         )));
@@ -402,7 +402,8 @@ fn translate_in_subquery_lhs_stored(
         .resolve_type_unchecked(&type_def.name)?
         .ok_or_else(|| {
             LimboError::InternalError(format!("type {} does not resolve", type_def.name))
-        })?;
+        })?
+        .in_array(dimensions);
     if is_stored_operand(lhs_column, referenced_tables, resolver)?
         || is_untyped_operand(lhs_column)?
     {

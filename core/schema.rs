@@ -360,9 +360,26 @@ pub struct ResolvedType {
     pub primitive: String,
     /// TypeDefs from child (the named type) to ancestor (closest to primitive).
     pub chain: Vec<Arc<TypeDef>>,
+    /// The dimensions of an array of the type, or 0 for the type itself.
+    pub array_dimensions: u32,
 }
 
 impl ResolvedType {
+    /// The type of an array of `dimensions` dimensions whose elements are of
+    /// this type.
+    pub fn in_array(mut self, dimensions: u32) -> Self {
+        self.array_dimensions = dimensions;
+        self
+    }
+
+    /// The type of the elements of an array of this type.
+    pub fn element(&self) -> Self {
+        Self {
+            array_dimensions: 0,
+            ..self.clone()
+        }
+    }
+
     /// The leaf (directly named) type definition.
     pub fn leaf(&self) -> &TypeDef {
         &self.chain[0]
@@ -410,6 +427,9 @@ impl ResolvedType {
     /// The storage class of the values the type stores: that of its BASE, or
     /// of the plain type a domain is based on.
     pub fn storage_class(&self) -> crate::Result<crate::types::StorageClass> {
+        if self.array_dimensions > 0 {
+            return Ok(crate::types::StorageClass::Blob);
+        }
         match StrictType::named(&self.primitive) {
             Some(StrictType::Stores(storage_class)) => Ok(storage_class),
             Some(StrictType::Any) | None => Err(crate::LimboError::InternalError(format!(
@@ -2272,22 +2292,6 @@ impl Schema {
             .is_some_and(|resolved| resolved.has_decode())
     }
 
-    /// Fails when `column` is an array whose element type is lossy, so it cannot be an
-    /// index, UNIQUE, PRIMARY KEY or FOREIGN KEY column. A comparison of two
-    /// such arrays compares the values DECODE gives for their elements, and a key
-    /// holds the stored elements. See [Self::column_is_lossy].
-    pub fn check_column_can_be_key(&self, column: &Column, is_strict: bool) -> crate::Result<()> {
-        if !column.is_array() || !self.column_is_lossy(column, is_strict) {
-            return Ok(());
-        }
-        let brackets = "[]".repeat(column.array_dimensions() as usize);
-        let name = column.name.as_deref().unwrap_or_default();
-        crate::bail_parse_error!(
-            "column '{name}' of type '{}{brackets}' cannot be a key: an array compares the values that DECODE gives for its elements, which might read different stored values back as the same value",
-            column.ty_str
-        );
-    }
-
     /// Whether different stored values of the column might read back as the same
     /// value, so a comparison of the values DECODE returns would treat as equal
     /// what an index tells apart. The column's type decides: built-in types, types
@@ -2356,7 +2360,11 @@ impl Schema {
             return Ok(None);
         }
         let (primitive, chain) = self.resolve_base_type_chain(type_name)?;
-        Ok(Some(ResolvedType { primitive, chain }))
+        Ok(Some(ResolvedType {
+            primitive,
+            chain,
+            array_dimensions: 0,
+        }))
     }
 
     /// The plain SQL type the type takes as input: its input type, followed
@@ -6097,36 +6105,6 @@ impl BTreeTable {
             if let Some((_, column)) = self.get_column(&key.name) {
                 let ty = column_type(column, self.is_strict, schema);
                 key_collation(key.collation, &ty, schema)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Whether `column` is part of a UNIQUE, PRIMARY KEY or FOREIGN KEY of the
-    /// table.
-    pub(crate) fn is_key_column(&self, column: &Column) -> bool {
-        let Some(name) = column.name.as_deref() else {
-            return false;
-        };
-        let unique_columns = self
-            .unique_sets
-            .iter()
-            .flat_map(|set| set.columns.iter().map(|key| key.name.as_str()));
-        let foreign_columns = self
-            .foreign_keys
-            .iter()
-            .flat_map(|fk| fk.child_columns.iter().map(String::as_str));
-        unique_columns
-            .chain(foreign_columns)
-            .any(|key| key.eq_ignore_ascii_case(name))
-    }
-
-    /// Fails when a column of a UNIQUE, PRIMARY KEY or FOREIGN KEY of the
-    /// table is an array of a lossy type. See [Schema::check_column_can_be_key].
-    pub(crate) fn check_keys_are_not_lossy(&self, schema: &Schema) -> Result<()> {
-        for column in &self.columns {
-            if self.is_key_column(column) {
-                schema.check_column_can_be_key(column, self.is_strict)?;
             }
         }
         Ok(())

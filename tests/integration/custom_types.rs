@@ -3031,20 +3031,13 @@ mod tests {
             run("UPDATE t SET v = v");
             all_true("SELECT a = ARRAY[w] FROM log", 1);
 
-            // Any element type can be a key. A key on an array is refused when
-            // the element type's DECODE can read different stored values back
-            // as the same value, because an array compares the values that
-            // DECODE gives for its elements.
+            // Any element type can be a key, also in an array.
             let element_index = conn.execute("CREATE INDEX tw ON t(w)");
             let array_index = conn.execute("CREATE INDEX ta ON t(a)");
-            let refused_with = |result: &turso_core::Result<()>, message: &str| matches!(result, Err(e) if e.to_string().contains(message));
             let indexes =
                 format!("{ty}: index on {ty}: {element_index:?}, on {ty}[]: {array_index:?}");
             assert!(element_index.is_ok(), "{indexes}");
-            assert!(
-                array_index.is_ok() || refused_with(&array_index, "cannot be a key"),
-                "{indexes}"
-            );
+            assert!(array_index.is_ok(), "{indexes}");
             if element_index.is_ok() {
                 all_true("SELECT count(*) FROM t WHERE w = (SELECT w FROM t)", 1);
             }

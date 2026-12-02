@@ -4,12 +4,10 @@
 //! An index holds a custom type's stored form, and so does a comparison of a
 //! column. For a type with `DECODE lower(value)`, 'A' and 'a' are two index
 //! entries and two values, though DECODE gives 'a' for both. A key on such a
-//! column is allowed, and a query must give the same rows with the key as
-//! without it. A term that compares the values DECODE returns, such as one with
-//! the result of coalesce(), does not use the index. The one case that is still
-//! refused is an array of such a type, because comparing arrays compares the
-//! values DECODE gives for their elements. This file checks all of it over a
-//! generated matrix.
+//! column, or on an array of it, is allowed, and a query must give the same
+//! rows with the key as without it. A term that compares the values DECODE
+//! returns, such as one with the result of a function, does not use the index.
+//! This file checks all of it over a generated matrix.
 //!
 //! Rules checked (one finding per broken rule):
 //!   1. Each declaration form on each type is exactly one of: allowed, or
@@ -27,9 +25,7 @@
 //!   - type (see `types`): lossy DECODE shapes (lower(), round(), a CASE that
 //!     merges values, abs(), -value, no OPERATOR '<'), domains over those,
 //!     built-in types, types with no DECODE, DECODE exactly `value`, domains over
-//!     those, and arrays. A key on an array is allowed exactly when the element
-//!     type is not lossy. Queries on arrays of a lossy type are not compared
-//!     (see `TypeSpec::expressions_decode`).
+//!     those, and arrays.
 //!   - declaration form (see `Form`)
 //!   - index before data or data before index (CREATE INDEX forms)
 //!   - plain or virtual generated column `c <type> AS (w)` (see `Generated`).
@@ -101,9 +97,9 @@ use turso_sqlite::SqliteDialect;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
-    /// Index order can differ from value order. Every key on it must be refused.
+    /// DECODE can read different stored values back as the same value.
     Lossy,
-    /// Index order is value order. Every key on it must work.
+    /// DECODE keeps values apart.
     Allowed,
 }
 
@@ -125,22 +121,6 @@ struct TypeSpec {
     pool: &'static [&'static str],
     /// At least three SQL literals used as comparison values.
     probes: &'static [&'static str],
-}
-
-impl TypeSpec {
-    /// False for an array of a lossy type. On main only a bare `c` is decoded;
-    /// `+c`, `coalesce(c, c)` and `c = ...` see the stored form (`SELECT c` shows
-    /// '{a}' where `SELECT +c` shows '{A}'). So the `+c` baseline does not answer
-    /// the way `c` does, and comparing queries would only report that.
-    /// An array of a lossy type compares the values DECODE gives for its
-    /// elements, so it cannot be a key.
-    fn is_array_of_lossy_type(&self) -> bool {
-        self.kind == Kind::Lossy && self.name.ends_with("[]")
-    }
-
-    fn expressions_decode(&self) -> bool {
-        !self.is_array_of_lossy_type()
-    }
 }
 
 const CI: &str =
@@ -726,11 +706,7 @@ fn script(form: Form, ty: &TypeSpec, generated: Generated) -> Script {
             s.data_phase = false;
         }
         Form::UpsertTarget => {
-            let unique = if ty.is_array_of_lossy_type() {
-                ""
-            } else {
-                "UNIQUE"
-            };
+            let unique = "UNIQUE";
             s.pre.push(base_table(&c_ty, &w, unique, ""));
             // A generated `c` takes its value from `w`.
             let value_column = match generated {
@@ -771,10 +747,6 @@ fn expectation(form: Form, ty: &TypeSpec, generated: Generated) -> Expect {
                 "generated column \"c\" cannot be part of the PRIMARY KEY".into(),
             )
         }
-        // `+c` is the column `c` for the index, so the same rule decides.
-        Form::IndexExprPlus if ty.is_array_of_lossy_type() => {
-            Expect::RefuseExisting("cannot be a key".into())
-        }
         // No key on `c`, or a key on an expression whose value is what the
         // query sees (explicit conversions stay allowed on every type). A
         // partial index keys on `k`; `c` only appears in its WHERE.
@@ -795,15 +767,11 @@ fn expectation(form: Form, ty: &TypeSpec, generated: Generated) -> Expect {
         Form::FkParent => {
             Expect::RefuseExisting("foreign key mismatch - \"t\" referencing \"p\"".into())
         }
-        Form::UpsertTarget if ty.is_array_of_lossy_type() => Expect::RefuseExisting(
-            "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint".into(),
-        ),
         Form::UpsertTarget => Expect::Allow,
         // This is checked before any key rule.
         Form::IndexCollate | Form::ColUniqueCollate if ty.collation_error.is_some() => {
             Expect::RefuseExisting(ty.collation_error.unwrap().into())
         }
-        _ if ty.is_array_of_lossy_type() => Expect::RefuseExisting("cannot be a key".into()),
         _ => Expect::Allow,
     }
 }
@@ -969,9 +937,6 @@ fn alter_expectation(form: Form, from: &TypeSpec, to: &TypeSpec) -> Expect {
         {
             primary_key_cannot_be_altered()
         }
-        Form::IndexExprPlus if to.is_array_of_lossy_type() => {
-            Expect::RefuseExisting("cannot be a key".into())
-        }
         // No key on `c`, or a key on an expression whose value is what the
         // query sees.
         Form::None
@@ -979,7 +944,6 @@ fn alter_expectation(form: Form, from: &TypeSpec, to: &TypeSpec) -> Expect {
         | Form::IndexExprPlus
         | Form::IndexExprCastOwn
         | Form::IndexExprCastBase => Expect::Allow,
-        _ if to.is_array_of_lossy_type() => Expect::RefuseExisting("cannot be a key".into()),
         _ => Expect::Allow,
     }
 }
@@ -1416,7 +1380,6 @@ struct Stats {
     expect_refuse_existing_rule: usize,
     comparisons: usize,
     skipped_baseline_error: usize,
-    skipped_no_baseline: usize,
     alter_skipped: usize,
     dml_comparisons: usize,
     unique_checks: usize,
@@ -1892,10 +1855,6 @@ fn compare_queries(case: &Case, built: &Built, stats: &mut Stats, scale: &Scale)
     let ty = case.ty;
     let sc = script(case.form, case.declared_ty(), case.generated);
     let mut out = Vec::new();
-    if !ty.expressions_decode() {
-        stats.skipped_no_baseline += 1;
-        return out;
-    }
     let mut checks: Vec<(String, Check)> = Vec::new();
     for q in queries(ty, sc.wrap, scale) {
         checks.push((
@@ -2194,11 +2153,6 @@ fn report(stats: &Stats, findings: &[Finding]) -> String {
         stats.comparisons - stats.dml_comparisons,
         stats.dml_comparisons,
         stats.skipped_baseline_error
-    );
-    let _ = writeln!(
-        out,
-        "  cases with no query comparison (array of a lossy type, no sound baseline): {}",
-        stats.skipped_no_baseline
     );
     let _ = writeln!(
         out,

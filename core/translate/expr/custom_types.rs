@@ -225,22 +225,18 @@ pub(crate) fn stored_comparison_type(
     let operand_type = type_of(operand, &env);
     let other_type = type_of(other, &env);
     let is_stored = |expr: &ast::Expr| is_stored_operand(expr, referenced_tables, resolver);
-    let type_def = match (&operand_type, &other_type) {
-        (ExprType::Custom { type_def: a, .. }, ExprType::Custom { type_def: b, .. })
-            if same_type_def(a, b) && is_stored(operand)? && is_stored(other)? =>
+    let (type_def, dimensions) = match (stored_form_of(&operand_type), stored_form_of(&other_type))
+    {
+        (Some((a, a_dimensions)), Some((b, b_dimensions)))
+            if a_dimensions == b_dimensions
+                && same_type_def(a, b)
+                && is_stored(operand)?
+                && is_stored(other)? =>
         {
-            a
+            (a, a_dimensions)
         }
-        (ExprType::Custom { type_def, .. }, _)
-            if is_untyped_operand(other)? && is_stored(operand)? =>
-        {
-            type_def
-        }
-        (_, ExprType::Custom { type_def, .. })
-            if is_untyped_operand(operand)? && is_stored(other)? =>
-        {
-            type_def
-        }
+        (Some(form), None) if is_untyped_operand(other)? && is_stored(operand)? => form,
+        (None, Some(form)) if is_untyped_operand(operand)? && is_stored(other)? => form,
         _ => return Ok(None),
     };
     let resolved = resolver
@@ -248,8 +244,25 @@ pub(crate) fn stored_comparison_type(
         .resolve_type_unchecked(&type_def.name)?
         .ok_or_else(|| {
             LimboError::InternalError(format!("type {} does not resolve", type_def.name))
-        })?;
+        })?
+        .in_array(dimensions);
     Ok(resolved.has_decode().then_some(resolved))
+}
+
+/// The custom type of the values that `ty` holds, with the dimensions of the
+/// array they are in, or 0 when `ty` is the type itself.
+pub(crate) fn stored_form_of(ty: &ExprType) -> Option<(&Arc<TypeDef>, u32)> {
+    match ty {
+        ExprType::Custom { type_def, .. } => Some((type_def, 0)),
+        ExprType::Array {
+            element,
+            dimensions,
+        } => match element.as_ref() {
+            ExprType::Custom { type_def, .. } => Some((type_def, *dimensions)),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Translates `operand`, which is compared with a value of `resolved`, into
@@ -395,9 +408,8 @@ pub(crate) fn stored_type_of_operand(
     {
         return Ok(None);
     }
-    let ExprType::Custom { type_def, .. } =
-        type_of(expr, &TypeEnv::new(referenced_tables, resolver))
-    else {
+    let ty = type_of(expr, &TypeEnv::new(referenced_tables, resolver));
+    let Some((type_def, dimensions)) = stored_form_of(&ty) else {
         return Ok(None);
     };
     let resolved = resolver
@@ -405,7 +417,8 @@ pub(crate) fn stored_type_of_operand(
         .resolve_type_unchecked(&type_def.name)?
         .ok_or_else(|| {
             LimboError::InternalError(format!("type {} does not resolve", type_def.name))
-        })?;
+        })?
+        .in_array(dimensions);
     Ok(resolved.has_decode().then_some(resolved))
 }
 
@@ -587,7 +600,7 @@ pub(crate) fn is_stored_table_column(
     btree
         .columns()
         .get(*column)
-        .is_some_and(|column| !column.is_virtual_generated() && !column.is_array())
+        .is_some_and(|column| !column.is_virtual_generated())
 }
 
 /// Translates the two operands of a comparison into `lhs_reg` and `rhs_reg`.
@@ -769,7 +782,7 @@ pub(crate) fn in_list_forms(
     let env = TypeEnv::new(referenced_tables, resolver);
     for i in 0..arity {
         let component = row_value_component_expr(lhs, i)?;
-        if !matches!(type_of(&component, &env), ExprType::Custom { .. }) {
+        if stored_form_of(&type_of(&component, &env)).is_none() {
             forms.push(ComparedForm::Stored);
             lhs_types.push(None);
             continue;
@@ -810,28 +823,24 @@ pub(crate) fn in_subquery_column_is_stored(
         return Ok(false);
     }
     let result_type = type_of(result, &TypeEnv::new(Some(subquery_tables), resolver));
-    let ExprType::Custom {
-        type_def: result_type,
-        ..
-    } = result_type
-    else {
+    let Some((result_def, dimensions)) = stored_form_of(&result_type) else {
         return Ok(false);
     };
     let resolved = resolver
         .schema()
-        .resolve_type_unchecked(&result_type.name)?
+        .resolve_type_unchecked(&result_def.name)?
         .ok_or_else(|| {
-            LimboError::InternalError(format!("type {} does not resolve", result_type.name))
+            LimboError::InternalError(format!("type {} does not resolve", result_def.name))
         })?;
     if !resolved.has_decode() {
         return Ok(false);
     }
-    match type_of(lhs, &TypeEnv::new(lhs_tables, resolver)) {
-        ExprType::Custom { type_def, .. } => {
-            Ok(same_type_def(&type_def, &result_type)
-                && is_stored_operand(lhs, lhs_tables, resolver)?)
-        }
-        _ => is_untyped_operand(lhs),
+    let lhs_type = type_of(lhs, &TypeEnv::new(lhs_tables, resolver));
+    match stored_form_of(&lhs_type) {
+        Some((type_def, lhs_dimensions)) => Ok(lhs_dimensions == dimensions
+            && same_type_def(type_def, result_def)
+            && is_stored_operand(lhs, lhs_tables, resolver)?),
+        None => is_untyped_operand(lhs),
     }
 }
 
@@ -849,9 +858,8 @@ pub(crate) fn stored_column_type(
     {
         return Ok(None);
     }
-    let ExprType::Custom { type_def, .. } =
-        type_of(expr, &TypeEnv::new(referenced_tables, resolver))
-    else {
+    let ty = type_of(expr, &TypeEnv::new(referenced_tables, resolver));
+    let Some((type_def, dimensions)) = stored_form_of(&ty) else {
         return Ok(None);
     };
     let resolved = resolver
@@ -859,7 +867,8 @@ pub(crate) fn stored_column_type(
         .resolve_type_unchecked(&type_def.name)?
         .ok_or_else(|| {
             LimboError::InternalError(format!("type {} does not resolve", type_def.name))
-        })?;
+        })?
+        .in_array(dimensions);
     Ok(resolved.has_decode().then_some(resolved))
 }
 
@@ -890,7 +899,7 @@ pub(crate) fn aggregate_stored_type(
     if !btree
         .columns()
         .get(*column)
-        .is_some_and(|column| !column.is_virtual_generated() && !column.is_array())
+        .is_some_and(|column| !column.is_virtual_generated())
     {
         return Ok(None);
     }
@@ -972,7 +981,7 @@ pub(crate) fn stored_values_type(
     let env = TypeEnv::new(referenced_tables, resolver);
     let Some(position) = values
         .iter()
-        .position(|value| matches!(type_of(value, &env), ExprType::Custom { .. }))
+        .position(|value| stored_form_of(&type_of(value, &env)).is_some())
     else {
         return Ok(None);
     };
@@ -1335,6 +1344,9 @@ pub(crate) fn is_untyped_operand(expr: &ast::Expr) -> Result<bool> {
 /// converts the other operand when it compares instead, and a type without
 /// ENCODE or DECODE reads a value as it is written.
 fn converts_untyped_operands(resolved: &ResolvedType) -> bool {
+    if resolved.array_dimensions > 0 {
+        return converts_untyped_operands(&resolved.element());
+    }
     resolved
         .ordering()
         .is_none_or(|ordering| !ordering.reads_text_operands())
@@ -1355,6 +1367,16 @@ pub(crate) fn emit_untyped_operand_store(
     reg: usize,
     resolver: &Resolver,
 ) -> Result<()> {
+    if resolved.array_dimensions > 0 {
+        let element = resolved.element();
+        return emit_array_leaf_loop(
+            program,
+            reg,
+            resolved.array_dimensions,
+            ArrayInput::TextIfArray,
+            |program, leaf_reg| emit_untyped_operand_store(program, &element, leaf_reg, resolver),
+        );
+    }
     emit_store_value(program, resolved, reg, Coerce::Skip, resolver)
 }
 
@@ -1432,6 +1454,16 @@ pub(crate) fn emit_decode(
 ) -> Result<()> {
     if !resolved.has_decode() {
         return Ok(());
+    }
+    if resolved.array_dimensions > 0 {
+        let element = resolved.element();
+        return emit_array_leaf_loop(
+            program,
+            reg,
+            resolved.array_dimensions,
+            ArrayInput::Blob,
+            |program, leaf_reg| emit_decode(program, &element, leaf_reg, resolver),
+        );
     }
     let skip_label = program.allocate_label();
     program.emit_insn(Insn::IsNull {
@@ -1693,7 +1725,7 @@ pub(crate) fn translate_expr_stored(
 ) -> Result<()> {
     let is_stored_column = referenced_tables
         .and_then(|tables| sort_key_stored_form_type(expr, tables, resolver.schema()))
-        .is_some_and(|ty| same_type_def(&ty, to));
+        .is_some_and(|ty| ty.array_dimensions == 0 && same_type_def(ty.leaf(), to));
     if is_stored_column {
         return translate_stored_column(program, referenced_tables, expr, reg, resolver);
     }

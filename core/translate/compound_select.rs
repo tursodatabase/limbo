@@ -922,6 +922,14 @@ fn decode_stored_columns(
     for (i, resolved) in stored_columns.iter().enumerate() {
         if let Some(resolved) = resolved {
             emit_decode(program, resolved, start_reg + i, resolver)?;
+            if resolved.array_dimensions > 0 {
+                program.emit_insn(Insn::ArrayDecode {
+                    reg: start_reg + i,
+                    element_output: (resolved.array_dimensions == 1)
+                        .then(|| resolver.schema().type_output(&resolved.leaf().name, true))
+                        .flatten(),
+                });
+            }
         }
     }
     Ok(())
