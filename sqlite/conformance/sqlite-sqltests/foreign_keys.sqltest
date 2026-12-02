@@ -6129,6 +6129,93 @@ expect {
     0
 }
 
+# DROP TABLE still runs the ON DELETE action of a key of the table on itself,
+# and the action fires the table's triggers.
+test fk-drop-self-referencing-table-set-null-fires-update-triggers {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE log(op, id);
+    CREATE TABLE u(id INTEGER PRIMARY KEY, parent REFERENCES u(id) ON DELETE SET NULL);
+    CREATE TRIGGER u_update AFTER UPDATE ON u BEGIN INSERT INTO log VALUES ('update', new.id); END;
+    INSERT INTO u VALUES (1, NULL), (2, 1), (3, 2);
+    DROP TABLE u;
+    SELECT op, id FROM log ORDER BY rowid;
+}
+expect {
+    update|2
+    update|3
+}
+
+test fk-drop-self-referencing-table-set-default-fires-update-triggers {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE log(op, id);
+    CREATE TABLE u(id INTEGER PRIMARY KEY, parent REFERENCES u(id) ON DELETE SET DEFAULT);
+    CREATE TRIGGER u_update AFTER UPDATE ON u BEGIN INSERT INTO log VALUES ('update', new.id); END;
+    INSERT INTO u VALUES (1, NULL), (2, 1), (3, 2);
+    DROP TABLE u;
+    SELECT op, id FROM log ORDER BY rowid;
+}
+expect {
+    update|2
+    update|3
+}
+
+test fk-drop-self-referencing-table-cascade-fires-delete-triggers {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE log(op, id);
+    CREATE TABLE u(id INTEGER PRIMARY KEY, parent REFERENCES u(id) ON DELETE CASCADE);
+    CREATE TRIGGER u_delete AFTER DELETE ON u BEGIN INSERT INTO log VALUES ('delete', old.id); END;
+    INSERT INTO u VALUES (1, NULL), (2, 1), (3, 2);
+    DROP TABLE u;
+    SELECT op, id FROM log ORDER BY rowid;
+}
+expect {
+    delete|3
+    delete|2
+}
+
+# SQLite deletes the rows in rowid order, so the action of a deleted row does
+# not reach a row before it: row 1 references row 3, which is deleted later.
+test fk-drop-self-referencing-table-action-skips-earlier-rows {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE log(op, id);
+    CREATE TABLE u(id INTEGER PRIMARY KEY, parent REFERENCES u(id) ON DELETE SET NULL);
+    CREATE TRIGGER u_update AFTER UPDATE ON u BEGIN INSERT INTO log VALUES ('update', new.id); END;
+    INSERT INTO u VALUES (1, 3), (2, 1), (3, NULL);
+    DROP TABLE u;
+    SELECT op, id FROM log ORDER BY rowid;
+}
+expect {
+    update|2
+}
+
+test fk-drop-self-referencing-table-action-skips-the-deleted-row {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE log(op, id);
+    CREATE TABLE u(id INTEGER PRIMARY KEY, parent REFERENCES u(id) ON DELETE CASCADE);
+    CREATE TRIGGER u_delete AFTER DELETE ON u BEGIN INSERT INTO log VALUES ('delete', old.id); END;
+    INSERT INTO u VALUES (1, 1), (2, 1);
+    DROP TABLE u;
+    SELECT op, id FROM log ORDER BY rowid;
+}
+expect {
+    delete|2
+}
+
+# A column named rowid hides that name of the rowid.
+test fk-drop-self-referencing-table-with-a-column-named-rowid {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE log(op, id);
+    CREATE TABLE u(id INTEGER PRIMARY KEY, rowid INT, parent REFERENCES u(id) ON DELETE SET NULL);
+    CREATE TRIGGER u_update AFTER UPDATE ON u BEGIN INSERT INTO log VALUES ('update', new.id); END;
+    INSERT INTO u VALUES (1, 10, NULL), (2, 20, 1), (3, 5, 2);
+    DROP TABLE u;
+    SELECT op, id FROM log ORDER BY rowid;
+}
+expect {
+    update|2
+    update|3
+}
+
 # The violations counted for the rows of another child table remain.
 test fk-deferred-drop-child-table-keeps-other-violations {
     PRAGMA foreign_keys=ON;
