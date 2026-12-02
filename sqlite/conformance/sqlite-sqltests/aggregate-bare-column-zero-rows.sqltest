@@ -200,3 +200,29 @@ expect {
     1|0n
     2|0n
 }
+
+# A hash join reads the columns of the build table from payload registers, not
+# from the cursor. A probe hit writes them, so a WHERE term that rejects the
+# joined row must not leak them into the bare columns.
+setup hash-join {
+    CREATE TABLE hj1(a, payload);
+    CREATE TABLE hj2(b, data);
+}
+
+@setup hash-join
+test hash-join-zero-rows-bare-cols-empty-tables {
+    SELECT count(*), length(hj1.payload), length(hj2.data) FROM hj1 JOIN hj2 ON hj1.a = hj2.b WHERE hj1.a = 1;
+}
+expect {
+    0||
+}
+
+@setup hash-join
+test hash-join-zero-rows-bare-cols-after-probe-hit {
+    INSERT INTO hj1 VALUES(1, 'x'), (2, 'y');
+    INSERT INTO hj2 VALUES(1, 'yy'), (2, 'zzz');
+    SELECT count(*), length(hj1.payload), length(hj2.data) FROM hj1 JOIN hj2 ON hj1.a = hj2.b WHERE hj1.payload || hj2.data = 'nope';
+}
+expect {
+    0||
+}

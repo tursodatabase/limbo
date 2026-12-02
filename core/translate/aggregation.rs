@@ -135,11 +135,23 @@ pub fn emit_ungrouped_aggregation<'a>(
         // Set all table cursors to NullRow so that Column instructions return NULL
         // instead of leaking stale values from the last scanned (but non-matching) row.
         // Also null out coroutine output registers for CTEs/subqueries.
-        for table_ref in plan.table_references.joined_tables() {
+        for (table_idx, table_ref) in plan.table_references.joined_tables().iter().enumerate() {
             let (table_cursor_id, index_cursor_id) =
                 table_ref.resolve_cursors(program, OperationMode::SELECT)?;
             for cursor_id in [table_cursor_id, index_cursor_id].into_iter().flatten() {
                 program.emit_insn(Insn::NullRow { cursor_id });
+            }
+            // Columns of a hash join build table are read from the payload
+            // registers, not from the cursor. Only a hash probe hit writes
+            // them, so set them to NULL here.
+            if let Some(hash_ctx) = t_ctx.hash_table_contexts.get(&table_idx) {
+                let num_payload = hash_ctx.payload_columns.len();
+                if let Some(payload_reg) = hash_ctx.payload_start_reg.filter(|_| num_payload > 0) {
+                    program.emit_insn(Insn::Null {
+                        dest: payload_reg,
+                        dest_end: Some(payload_reg + num_payload - 1),
+                    });
+                }
             }
             if let Table::FromClauseSubquery(subquery) = &table_ref.table {
                 if let Some(start_reg) = subquery.result_columns_start_reg {
