@@ -1711,6 +1711,12 @@ impl ScalarFunc {
     /// Returns the valid arities for this function.
     /// Each value becomes a separate row in PRAGMA function_list.
     /// -1 means truly variable arguments (e.g. coalesce, printf).
+    /// Whether a call with `arg_count` arguments is in [Self::arities].
+    pub fn takes(&self, arg_count: usize) -> bool {
+        let arities = self.arities();
+        arities.contains(&-1) || arities.contains(&(arg_count as i32))
+    }
+
     pub fn arities(&self) -> &'static [i32] {
         match self {
             // 0-arg

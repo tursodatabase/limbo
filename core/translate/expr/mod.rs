@@ -44,8 +44,7 @@ mod binary;
 mod binding;
 pub(crate) use binding::validate_function_tail;
 pub(crate) use binding::{
-    bind_self_reference, bind_stored_self_reference, bound_to_table, not_valid_in_schema,
-    SelfReference,
+    bind_self_reference, bind_stored_self_reference, bound_to_table, SelfReference,
 };
 mod columns;
 mod condition;

@@ -1196,31 +1196,42 @@ fn check_schema_expr_node(
     }
     let expr: &Expr = expr;
     not_valid_in_schema(expr, kind, &|name, argc| {
-        match resolver.catalog.resolve_function(name, argc) {
-            Ok(Some(func)) => Ok(Some(func)),
-            Ok(None) if stored_schema => {
-                refuse_clauses_of_unknown_function(expr)?;
-                Ok(None)
-            }
-            Ok(None) => crate::bail_parse_error!("no such function: {name}"),
-            // Older Turso versions stored generated columns that call a
-            // built-in function with an argument count that it does not
-            // take. A generated column that does not bind stops the schema
-            // load, so this error is left to the statement that runs the
-            // call, and such a database still opens.
-            Err(_) if stored_schema && kind == SelfReference::GeneratedColumn => Ok(None),
-            Err(err) => Err(err),
+        let func = match resolver.catalog.resolve_function(name, argc) {
+            // SQLite refuses a stored schema with a wrong argument count. But
+            // Turso wrote such schemas with a scalar function until 256dc14014
+            // refused them in CREATE and ALTER, and those databases must
+            // still open. So the call fails only when a statement translates
+            // it. Like SQLite's sqlite3FindFunction with nArg -2, the lookup
+            // without the argument count finds the function.
+            Err(err) if stored_schema => match Func::resolve_function(name, argc) {
+                Ok(Some(func)) if matches!(&func, Func::Scalar(f) if !f.takes(argc)) => {
+                    refuse_clauses_of_non_aggregate(expr, Some(&func), true)?;
+                    return Ok(None);
+                }
+                _ => return Err(err),
+            },
+            result => result?,
+        };
+        if stored_schema {
+            refuse_clauses_of_non_aggregate(expr, func.as_ref(), false)?;
+        } else if func.is_none() {
+            crate::bail_parse_error!("no such function: {name}");
         }
+        Ok(func)
     })
 }
 
-/// Refuses FILTER, OVER and ORDER BY on `expr`, a call of a function that the
-/// connection does not have, in the stored schema. SQLite's resolveExprStep
-/// skips "no such function" while init.busy is set, but it still refuses
-/// these clauses on a function that is not an aggregate, and then the schema
-/// does not load. The error is [LimboError::Corrupt], which makes the schema
-/// load fail.
-fn refuse_clauses_of_unknown_function(expr: &Expr) -> Result<()> {
+/// Refuses FILTER, OVER and ORDER BY on `expr`, a call of `func` in the stored
+/// schema, when `func` is not an aggregate or a window function, or the
+/// connection does not have it. `wrong_argument_count` tells that `func` does
+/// not take the arguments of the call. SQLite's resolveExprStep refuses these
+/// clauses while init.busy is set, and then the schema does not load. The
+/// error is [LimboError::Corrupt], which makes the schema load fail.
+fn refuse_clauses_of_non_aggregate(
+    expr: &Expr,
+    func: Option<&Func>,
+    wrong_argument_count: bool,
+) -> Result<()> {
     let (name, filter_over, has_order_by) = match expr {
         Expr::FunctionCall {
             name,
@@ -1233,25 +1244,33 @@ fn refuse_clauses_of_unknown_function(expr: &Expr) -> Result<()> {
         Expr::FunctionCallStar { name, filter_over } => (name, filter_over, false),
         _ => return Ok(()),
     };
-    // SQLite marks a call with FILTER or OVER as EP_WinFunc, and reports both
-    // with this message, before it checks ORDER BY.
-    if filter_over.filter_clause.is_some() || filter_over.over_clause.is_some() {
-        return Err(LimboError::Corrupt(format!(
-            "FILTER may not be used with non-aggregate {name}()"
-        )));
+    if func.is_some_and(|func| func.is_aggregate() || matches!(func, Func::Window(_))) {
+        return Ok(());
     }
-    if has_order_by {
-        return Err(LimboError::Corrupt(format!(
-            "ORDER BY may not be used with non-aggregate {name}()"
-        )));
-    }
-    Ok(())
+    // SQLite checks the clauses in this order. A call with FILTER or OVER is
+    // EP_WinFunc, and a function that SQLite does not find has no window
+    // form to check. SQLite reports a wrong argument count before FILTER and
+    // ORDER BY. Turso does not refuse a wrong argument count alone.
+    let has_clause =
+        filter_over.filter_clause.is_some() || filter_over.over_clause.is_some() || has_order_by;
+    let error = if func.is_some() && filter_over.over_clause.is_some() {
+        format!("{name}() may not be used as a window function")
+    } else if wrong_argument_count && has_clause {
+        format!("wrong number of arguments to function {name}()")
+    } else if filter_over.filter_clause.is_some() || filter_over.over_clause.is_some() {
+        format!("FILTER may not be used with non-aggregate {name}()")
+    } else if has_order_by {
+        format!("ORDER BY may not be used with non-aggregate {name}()")
+    } else {
+        return Ok(());
+    };
+    Err(LimboError::Corrupt(error))
 }
 
 /// Refuses `expr`, one node of a schema expression of `kind`, as SQLite's
 /// notValidImpl does. `resolve_function` finds a called function; a function
 /// that it does not find is not refused here.
-pub(crate) fn not_valid_in_schema(
+fn not_valid_in_schema(
     expr: &Expr,
     kind: SelfReference,
     resolve_function: &dyn Fn(&str, usize) -> Result<Option<Func>>,

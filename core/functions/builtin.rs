@@ -60,10 +60,8 @@ use crate::function::{AggFunc, Func, MathFunc, ScalarFunc, VectorFunc, WindowFun
 /// surface regardless of the frontend dialect.
 pub fn resolve_builtin_function(name: &str, arg_count: usize) -> crate::Result<Option<Func>> {
     let func = resolve_builtin_function_name(name, arg_count)?;
-    // Reject scalar calls whose argument count is not in `arities()`.
     if let Some(Func::Scalar(srf)) = &func {
-        let arities = srf.arities();
-        if !arities.contains(&-1) && !arities.contains(&(arg_count as i32)) {
+        if !srf.takes(arg_count) {
             crate::bail_parse_error!("wrong number of arguments to function {}()", name)
         }
     }

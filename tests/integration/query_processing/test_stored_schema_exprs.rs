@@ -349,12 +349,14 @@ fn test_stored_generated_column_with_qualified_name() {
 }
 
 /// While SQLite reads the stored schema, a call of an unknown function is not
-/// an error, but FILTER, OVER and ORDER BY on it are. Then SQLite does not
-/// load the schema, and each statement fails with "malformed database
-/// schema". Turso loads the schema when it opens the file, so the open fails
-/// with the same message.
+/// an error, but FILTER, OVER and ORDER BY on it are, and on a known function
+/// that is not an aggregate. Then SQLite does not load the schema, and each
+/// statement fails with "malformed database schema". Turso loads the schema
+/// when it opens the file, so the open fails with the same message. A wrong
+/// argument count fails too, except on a scalar function without these
+/// clauses, which older Turso versions wrote.
 #[test]
-fn test_unknown_function_with_filter_over_or_order_by_in_schema() {
+fn test_non_aggregate_function_with_filter_over_or_order_by_in_schema() {
     let check = "CREATE TABLE t(a, b, CHECK(abs(a) > 0));";
     let index = "CREATE TABLE t(a, b); CREATE INDEX i ON t(abs(a));";
     let partial = "CREATE TABLE t(a, b); CREATE INDEX i ON t(b) WHERE abs(a) > 0;";
@@ -371,6 +373,18 @@ fn test_unknown_function_with_filter_over_or_order_by_in_schema() {
         (index, "i", "nosuchfn(a) OVER ()"),
         (partial, "i", "nosuchfn(a) FILTER (WHERE b > 0)"),
         (partial, "i", "nosuchfn(a ORDER BY b)"),
+        (generated, "t", "abs(a) OVER ()"),
+        (check, "t", "abs(a ORDER BY b)"),
+        (check, "t", "abs(a) FILTER (WHERE b > 0)"),
+        (check, "t", "abs(a) FILTER (WHERE b > 0) OVER ()"),
+        (check, "t", "coalesce(a, 1 ORDER BY b)"),
+        (check, "t", "max(a, b) FILTER (WHERE b > 0)"),
+        (index, "i", "lower(a ORDER BY b)"),
+        (partial, "i", "abs(a) FILTER (WHERE b > 0)"),
+        (generated, "t", "abs(a, b) OVER ()"),
+        (check, "t", "abs(a, b) FILTER (WHERE b > 0)"),
+        (index, "i", "abs(a, b ORDER BY b)"),
+        (generated, "t", "count(a, b)"),
     ];
     for (create, name, bad) in cases {
         let (sqlite_err, turso_err) = malformed_schema_errors(create, name, bad);
