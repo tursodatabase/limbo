@@ -14,7 +14,7 @@ use crate::translate::emitter::Resolver;
 use crate::translate::expr::expr_references_any_subquery;
 use crate::translate::optimizer::access_method::{
     choose_best_btree_candidate, choose_best_in_seek_candidate, has_in_seek_constraint,
-    AccessMethod, AccessMethodParams, BranchReadMode, ChosenInSeekCandidate,
+    AccessMethod, AccessMethodParams, BranchReadMode, ChosenBtreeCandidate, ChosenInSeekCandidate,
 };
 use crate::translate::optimizer::constraints::{
     analyze_binary_term_for_index, can_use_partial_index, partial_index_predicate_terms,
@@ -412,6 +412,7 @@ impl<'w> MultiIndexSearch<'_, 'w> {
         } = *self;
         let analyze_stats = self.analyze_stats;
         turso_debug_assert!(branch_can_seek(table_constraints));
+        let mut chosen = ChosenBtreeCandidate::table_scan(base_row_count);
         let chosen_seek = choose_best_btree_candidate(
             rhs_table,
             table_constraints,
@@ -424,10 +425,11 @@ impl<'w> MultiIndexSearch<'_, 'w> {
             1.0,
             base_row_count,
             params,
-        )?;
+            &mut chosen,
+        )?
+        .then_some(&chosen);
 
         let mut best_branch = chosen_seek
-            .as_ref()
             .filter(|chosen| !chosen.constraint_refs.is_empty())
             .map(|chosen| {
                 let index_info = index_info_for_branch(

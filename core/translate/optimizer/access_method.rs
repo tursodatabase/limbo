@@ -177,6 +177,19 @@ pub(super) struct ChosenBtreeCandidate {
     pub(super) cost: Cost,
 }
 
+impl ChosenBtreeCandidate {
+    /// A forward table scan of `base_row_count` rows that costs nothing.
+    pub(super) fn table_scan(base_row_count: RowCountEstimate) -> Self {
+        Self {
+            iter_dir: IterationDirection::Forwards,
+            index: None,
+            constraint_refs: SmallVec::new(),
+            base_row_count,
+            cost: Cost(0.0),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct ChosenInSeekCandidate {
     pub(super) index: Option<Arc<Index>>,
@@ -230,7 +243,12 @@ fn unique_key_order_needs_no_lookup(
 /// Choose the best ordinary btree lookup candidate for one table under the
 /// current join-order prefix.
 ///
-/// This returns `None` if every forced candidate is unsafe for unmatched-right-row output.
+/// The function writes the best candidate into `best_choice` and does not read
+/// the value that it held. A returned candidate is large, and the compiler copies
+/// it several times on its way to the caller. The join order search calls this
+/// function for each table that it tries.
+///
+/// This returns `false` if every forced candidate is unsafe for unmatched-right-row output.
 pub(super) fn choose_best_btree_candidate(
     rhs_table: &JoinedTable,
     rhs_constraints: &TableConstraints,
@@ -243,7 +261,8 @@ pub(super) fn choose_best_btree_candidate(
     input_cardinality: f64,
     base_row_count: RowCountEstimate,
     params: &CostModelParams,
-) -> Result<Option<ChosenBtreeCandidate>> {
+    best_choice: &mut ChosenBtreeCandidate,
+) -> Result<bool> {
     let keeps_right_rows = rhs_table
         .join_info
         .as_ref()
@@ -267,12 +286,9 @@ pub(super) fn choose_best_btree_candidate(
     } else {
         Cost(f64::MAX)
     };
-    let mut best_choice = ChosenBtreeCandidate {
-        iter_dir: IterationDirection::Forwards,
-        index: None,
-        constraint_refs: SmallVec::new(),
-        base_row_count,
+    *best_choice = ChosenBtreeCandidate {
         cost: best_cost,
+        ..ChosenBtreeCandidate::table_scan(base_row_count)
     };
     // The residual selectivity of the best candidate. Only a tie of costs
     // reads it, so it is computed when a later candidate has the same cost,
@@ -468,7 +484,7 @@ pub(super) fn choose_best_btree_candidate(
         };
         best_cost = cost;
         best_is_ordered = is_index_ordered;
-        best_choice = ChosenBtreeCandidate {
+        *best_choice = ChosenBtreeCandidate {
             iter_dir,
             index: candidate.index.clone(),
             constraint_refs: usable_constraint_refs,
@@ -478,14 +494,8 @@ pub(super) fn choose_best_btree_candidate(
     }
 
     // `best_choice` starts as a table scan even when INDEXED BY removed that choice.
-    // Do not return that placeholder if all forced candidates were rejected.
-    // Not `has_valid_candidate.then_some(best_choice)`: for it, the compiler
-    // copies the candidate three times, and for `Ok(Some(best_choice))` once.
-    // The join order search calls this function for each table that it tries.
-    if !has_valid_candidate {
-        return Ok(None);
-    }
-    Ok(Some(best_choice))
+    // Do not use that placeholder if all forced candidates were rejected.
+    Ok(has_valid_candidate)
 }
 
 /// Residual filter output adjustment (mirrors SQLite's whereLoopOutputAdjust).
@@ -942,7 +952,8 @@ fn find_best_access_method_for_btree<'a>(
     multi_index_work: Option<&MultiIndexTableWork<'a>>,
 ) -> Result<Option<AccessMethod>> {
     let rhs_table_idx = join_order.last().unwrap().original_idx;
-    let Some(best) = choose_best_btree_candidate(
+    let mut best = ChosenBtreeCandidate::table_scan(base_row_count);
+    if !choose_best_btree_candidate(
         rhs_table,
         rhs_constraints,
         lhs_mask,
@@ -954,10 +965,10 @@ fn find_best_access_method_for_btree<'a>(
         input_cardinality,
         base_row_count,
         params,
-    )?
-    else {
+        &mut best,
+    )? {
         return Ok(None);
-    };
+    }
 
     let access_base_row_count = best.base_row_count;
     let estimated_rows_per_outer_row = if best.constraint_refs.is_empty() {
