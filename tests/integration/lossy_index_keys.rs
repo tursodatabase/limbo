@@ -1,17 +1,20 @@
-//! Keys on custom types whose index order can differ from their value order.
+//! Keys on custom types whose DECODE can read different stored values back as
+//! the same value.
 //!
-//! An index stores a custom type's stored form, but queries compare the decoded
-//! form. For a type with `DECODE lower(value)`, 'A' and 'a' are two index
-//! entries but one value, so an index plan returns different rows than a scan.
-//! The rule: such a key is refused with an error that names the type and
-//! suggests `CAST(c AS <base>)`, and the planner never builds an automatic
-//! index on such a column. This file checks the rule over a generated matrix.
+//! An index holds a custom type's stored form, and so does a comparison of a
+//! column. For a type with `DECODE lower(value)`, 'A' and 'a' are two index
+//! entries and two values, though DECODE gives 'a' for both. A key on such a
+//! column is allowed, and a query must give the same rows with the key as
+//! without it. A term that compares the values DECODE returns, such as one with
+//! the result of coalesce(), does not use the index. The one case that is still
+//! refused is an array of such a type, because comparing arrays compares the
+//! values DECODE gives for their elements. This file checks all of it over a
+//! generated matrix.
 //!
 //! Rules checked (one finding per broken rule):
-//!   1. Each declaration form on each type is exactly one of: allowed; refused
-//!      by the new rule (the message names the type and `CAST(c AS <base>)`); or
-//!      refused by a rule that already existed (the message contains that exact
-//!      text). See `expectation` and `alter_expectation`.
+//!   1. Each declaration form on each type is exactly one of: allowed, or
+//!      refused by a rule with that exact message. See `expectation` and
+//!      `alter_expectation`.
 //!   2. Every SELECT on a table gives the same rows as the same SELECT on a twin
 //!      table that has no keys, with every key column wrapped in `+` so no
 //!      index (declared or automatic) can be used. Rows are compared as sorted
@@ -24,8 +27,8 @@
 //!   - type (see `types`): lossy DECODE shapes (lower(), round(), a CASE that
 //!     merges values, abs(), -value, no OPERATOR '<'), domains over those,
 //!     built-in types, types with no DECODE, DECODE exactly `value`, domains over
-//!     those, and arrays. A key on an array is allowed exactly when the key on
-//!     its element type is. Queries on arrays of a lossy type are not compared
+//!     those, and arrays. A key on an array is allowed exactly when the element
+//!     type is not lossy. Queries on arrays of a lossy type are not compared
 //!     (see `TypeSpec::expressions_decode`).
 //!   - declaration form (see `Form`)
 //!   - index before data or data before index (CREATE INDEX forms)
@@ -109,10 +112,8 @@ struct TypeSpec {
     name: &'static str,
     /// Statements that create the type (and domains over it).
     setup: &'static [&'static str],
-    /// Type named in the hint `CAST(c AS <base>)`.
+    /// The type that `CAST(c AS <base>)` casts to in the expression index forms.
     base: &'static str,
-    /// Names the refusal message may use for this type.
-    names: &'static [&'static str],
     kind: Kind,
     /// COLLATE on the type is refused with this message. Built-in types take a
     /// COLLATE as in SQLite; a custom type takes one only if it is stored as
@@ -131,8 +132,14 @@ impl TypeSpec {
     /// `+c`, `coalesce(c, c)` and `c = ...` see the stored form (`SELECT c` shows
     /// '{a}' where `SELECT +c` shows '{A}'). So the `+c` baseline does not answer
     /// the way `c` does, and comparing queries would only report that.
+    /// An array of a lossy type compares the values DECODE gives for its
+    /// elements, so it cannot be a key.
+    fn is_array_of_lossy_type(&self) -> bool {
+        self.kind == Kind::Lossy && self.name.ends_with("[]")
+    }
+
     fn expressions_decode(&self) -> bool {
-        !(self.kind == Kind::Lossy && self.name.ends_with("[]"))
+        !self.is_array_of_lossy_type()
     }
 }
 
@@ -173,7 +180,6 @@ fn types() -> Vec<TypeSpec> {
             name: "ci",
             setup: &[CI],
             base: "text",
-            names: &["ci"],
             kind: Kind::Lossy,
             collation_error: None,
             is_domain: false,
@@ -184,7 +190,6 @@ fn types() -> Vec<TypeSpec> {
             name: "ci_plain",
             setup: &[CI_PLAIN],
             base: "text",
-            names: &["ci_plain"],
             kind: Kind::Lossy,
             collation_error: None,
             is_domain: false,
@@ -195,7 +200,6 @@ fn types() -> Vec<TypeSpec> {
             name: "round_t",
             setup: &[ROUND],
             base: "real",
-            names: &["round_t"],
             kind: Kind::Lossy,
             collation_error: Some("collations are not supported by type round_t"),
             is_domain: false,
@@ -206,7 +210,6 @@ fn types() -> Vec<TypeSpec> {
             name: "case_t",
             setup: &[CASE_T],
             base: "integer",
-            names: &["case_t"],
             kind: Kind::Lossy,
             collation_error: Some("collations are not supported by type case_t"),
             is_domain: false,
@@ -217,7 +220,6 @@ fn types() -> Vec<TypeSpec> {
             name: "abs_t",
             setup: &[ABS_T],
             base: "integer",
-            names: &["abs_t"],
             kind: Kind::Lossy,
             collation_error: Some("collations are not supported by type abs_t"),
             is_domain: false,
@@ -230,7 +232,6 @@ fn types() -> Vec<TypeSpec> {
             name: "neg_t",
             setup: &[NEG_T],
             base: "integer",
-            names: &["neg_t"],
             kind: Kind::Lossy,
             collation_error: Some("collations are not supported by type neg_t"),
             is_domain: false,
@@ -241,7 +242,6 @@ fn types() -> Vec<TypeSpec> {
             name: "dom_ci",
             setup: &[CI, "CREATE DOMAIN dom_ci AS ci"],
             base: "text",
-            names: &["dom_ci", "ci"],
             kind: Kind::Lossy,
             collation_error: None,
             is_domain: true,
@@ -256,7 +256,6 @@ fn types() -> Vec<TypeSpec> {
                 "CREATE DOMAIN dom_dom_ci AS dom_ci",
             ],
             base: "text",
-            names: &["dom_dom_ci", "dom_ci", "ci"],
             kind: Kind::Lossy,
             collation_error: None,
             is_domain: true,
@@ -268,7 +267,6 @@ fn types() -> Vec<TypeSpec> {
             name: "text",
             setup: &[],
             base: "text",
-            names: &[],
             kind: Kind::Allowed,
             collation_error: None,
             is_domain: false,
@@ -279,7 +277,6 @@ fn types() -> Vec<TypeSpec> {
             name: "integer",
             setup: &[],
             base: "integer",
-            names: &[],
             kind: Kind::Allowed,
             collation_error: None,
             is_domain: false,
@@ -290,7 +287,6 @@ fn types() -> Vec<TypeSpec> {
             name: "uuid",
             setup: &[],
             base: "uuid",
-            names: &[],
             kind: Kind::Allowed,
             collation_error: Some("collations are not supported by type uuid"),
             is_domain: false,
@@ -302,7 +298,6 @@ fn types() -> Vec<TypeSpec> {
             name: "upper_lt",
             setup: &[UPPER_LT],
             base: "text",
-            names: &[],
             kind: Kind::Allowed,
             collation_error: None,
             is_domain: false,
@@ -313,7 +308,6 @@ fn types() -> Vec<TypeSpec> {
             name: "upper_plain",
             setup: &[UPPER_PLAIN],
             base: "text",
-            names: &[],
             kind: Kind::Allowed,
             collation_error: None,
             is_domain: false,
@@ -324,7 +318,6 @@ fn types() -> Vec<TypeSpec> {
             name: "decode_value_lt",
             setup: &[DECODE_VALUE_LT],
             base: "text",
-            names: &[],
             kind: Kind::Allowed,
             collation_error: None,
             is_domain: false,
@@ -335,7 +328,6 @@ fn types() -> Vec<TypeSpec> {
             name: "decode_value",
             setup: &[DECODE_VALUE],
             base: "text",
-            names: &[],
             kind: Kind::Allowed,
             collation_error: None,
             is_domain: false,
@@ -346,7 +338,6 @@ fn types() -> Vec<TypeSpec> {
             name: "dom_upper_lt",
             setup: &[UPPER_LT, "CREATE DOMAIN dom_upper_lt AS upper_lt"],
             base: "text",
-            names: &[],
             kind: Kind::Allowed,
             collation_error: None,
             is_domain: true,
@@ -357,7 +348,6 @@ fn types() -> Vec<TypeSpec> {
             name: "dom_positive",
             setup: &["CREATE DOMAIN dom_positive AS integer CHECK (value > 0)"],
             base: "integer",
-            names: &[],
             kind: Kind::Allowed,
             collation_error: Some("collations are not supported by type dom_positive"),
             is_domain: true,
@@ -368,7 +358,6 @@ fn types() -> Vec<TypeSpec> {
             name: "dom_uuid",
             setup: &["CREATE DOMAIN dom_uuid AS uuid"],
             base: "uuid",
-            names: &[],
             kind: Kind::Allowed,
             collation_error: Some("collations are not supported by type dom_uuid"),
             is_domain: true,
@@ -380,7 +369,6 @@ fn types() -> Vec<TypeSpec> {
             name: "integer[]",
             setup: &[],
             base: "integer[]",
-            names: &[],
             kind: Kind::Allowed,
             collation_error: Some("collations are not supported by type integer[]"),
             is_domain: false,
@@ -391,7 +379,6 @@ fn types() -> Vec<TypeSpec> {
             name: "ci[]",
             setup: &[CI],
             base: "text[]",
-            names: &["ci[]", "ci"],
             kind: Kind::Lossy,
             collation_error: Some("collations are not supported by type ci[]"),
             is_domain: false,
@@ -404,7 +391,6 @@ fn types() -> Vec<TypeSpec> {
             name: "dom_ci[]",
             setup: &[CI, "CREATE DOMAIN dom_ci AS ci"],
             base: "text[]",
-            names: &["dom_ci[]", "dom_ci", "ci"],
             kind: Kind::Lossy,
             collation_error: Some("collations are not supported by type dom_ci[]"),
             is_domain: true,
@@ -493,9 +479,6 @@ const FORMS: &[Form] = &[
 enum Expect {
     /// The declaration succeeds.
     Allow,
-    /// The new rule: refused with a message that names the type and suggests
-    /// `CAST(c AS <base>)`.
-    RefuseLossyKey,
     /// Refused by a rule that exists today. The message must contain this text.
     RefuseExisting(String),
 }
@@ -743,10 +726,10 @@ fn script(form: Form, ty: &TypeSpec, generated: Generated) -> Script {
             s.data_phase = false;
         }
         Form::UpsertTarget => {
-            let unique = if ty.kind == Kind::Allowed {
-                "UNIQUE"
-            } else {
+            let unique = if ty.is_array_of_lossy_type() {
                 ""
+            } else {
+                "UNIQUE"
             };
             s.pre.push(base_table(&c_ty, &w, unique, ""));
             // A generated `c` takes its value from `w`.
@@ -778,7 +761,6 @@ fn form_has_generated_variant(form: Form) -> bool {
 /// Every (form, type, generated) case is exactly "allowed" or "refused with
 /// this message".
 fn expectation(form: Form, ty: &TypeSpec, generated: Generated) -> Expect {
-    let lossy = ty.kind == Kind::Lossy;
     match form {
         // A generated column cannot be part of a PRIMARY KEY, for every type.
         // ADD COLUMN and ALTER COLUMN refuse any PRIMARY KEY first (below).
@@ -789,8 +771,10 @@ fn expectation(form: Form, ty: &TypeSpec, generated: Generated) -> Expect {
                 "generated column \"c\" cannot be part of the PRIMARY KEY".into(),
             )
         }
-        // `+c` compares as `c` does, so a key on it is a key on `c`.
-        Form::IndexExprPlus if lossy => Expect::RefuseLossyKey,
+        // `+c` is the column `c` for the index, so the same rule decides.
+        Form::IndexExprPlus if ty.is_array_of_lossy_type() => {
+            Expect::RefuseExisting("cannot be a key".into())
+        }
         // No key on `c`, or a key on an expression whose value is what the
         // query sees (explicit conversions stay allowed on every type). A
         // partial index keys on `k`; `c` only appears in its WHERE.
@@ -811,9 +795,7 @@ fn expectation(form: Form, ty: &TypeSpec, generated: Generated) -> Expect {
         Form::FkParent => {
             Expect::RefuseExisting("foreign key mismatch - \"t\" referencing \"p\"".into())
         }
-        // The lossy table has no unique key (the new rule refuses it), so the
-        // conflict target matches nothing.
-        Form::UpsertTarget if lossy => Expect::RefuseExisting(
+        Form::UpsertTarget if ty.is_array_of_lossy_type() => Expect::RefuseExisting(
             "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint".into(),
         ),
         Form::UpsertTarget => Expect::Allow,
@@ -821,7 +803,7 @@ fn expectation(form: Form, ty: &TypeSpec, generated: Generated) -> Expect {
         Form::IndexCollate | Form::ColUniqueCollate if ty.collation_error.is_some() => {
             Expect::RefuseExisting(ty.collation_error.unwrap().into())
         }
-        _ if lossy => Expect::RefuseLossyKey,
+        _ if ty.is_array_of_lossy_type() => Expect::RefuseExisting("cannot be a key".into()),
         _ => Expect::Allow,
     }
 }
@@ -928,7 +910,6 @@ fn source_only_types() -> Vec<TypeSpec> {
             name: "real",
             setup: &[],
             base: "real",
-            names: &[],
             kind: Kind::Allowed,
             collation_error: None,
             is_domain: false,
@@ -939,7 +920,6 @@ fn source_only_types() -> Vec<TypeSpec> {
             name: "text[]",
             setup: &[],
             base: "text[]",
-            names: &[],
             kind: Kind::Allowed,
             collation_error: Some("collations are not supported by type text[]"),
             is_domain: false,
@@ -972,7 +952,6 @@ fn alter_rows(from: &TypeSpec, to: &TypeSpec, rows: usize, seed: u64) -> Vec<Dat
 /// What ALTER COLUMN must do to a column that has the key `form` on type `from`.
 /// Every case is one of the three outcomes, as in `expectation`.
 fn alter_expectation(form: Form, from: &TypeSpec, to: &TypeSpec) -> Expect {
-    let lossy = to.kind == Kind::Lossy;
     let primary_key_cannot_be_altered =
         || Expect::RefuseExisting("PRIMARY KEY constraint cannot be altered".into());
     match form {
@@ -990,6 +969,9 @@ fn alter_expectation(form: Form, from: &TypeSpec, to: &TypeSpec) -> Expect {
         {
             primary_key_cannot_be_altered()
         }
+        Form::IndexExprPlus if to.is_array_of_lossy_type() => {
+            Expect::RefuseExisting("cannot be a key".into())
+        }
         // No key on `c`, or a key on an expression whose value is what the
         // query sees.
         Form::None
@@ -997,7 +979,7 @@ fn alter_expectation(form: Form, from: &TypeSpec, to: &TypeSpec) -> Expect {
         | Form::IndexExprPlus
         | Form::IndexExprCastOwn
         | Form::IndexExprCastBase => Expect::Allow,
-        _ if lossy => Expect::RefuseLossyKey,
+        _ if to.is_array_of_lossy_type() => Expect::RefuseExisting("cannot be a key".into()),
         _ => Expect::Allow,
     }
 }
@@ -1431,7 +1413,6 @@ struct Stats {
     by_form: BTreeMap<String, usize>,
     declaration_checks: usize,
     expect_allow: usize,
-    expect_refuse_new_rule: usize,
     expect_refuse_existing_rule: usize,
     comparisons: usize,
     skipped_baseline_error: usize,
@@ -1794,38 +1775,14 @@ fn load_rows(
 }
 
 fn check_declaration(case: &Case, built: &Built, stats: &mut Stats) -> Vec<Finding> {
-    let ty = case.ty;
     let expect = case.expectation();
     stats.declaration_checks += 1;
     match expect {
         Expect::Allow => stats.expect_allow += 1,
-        Expect::RefuseLossyKey => stats.expect_refuse_new_rule += 1,
         Expect::RefuseExisting(_) => stats.expect_refuse_existing_rule += 1,
     }
     let mut out = Vec::new();
     match (&expect, &built.decl_error) {
-        (Expect::RefuseLossyKey, None) => out.push(case.finding(
-            "accepted but should refuse",
-            "declaration",
-            "no error".to_string(),
-            built,
-        )),
-        (Expect::RefuseLossyKey, Some(msg)) => {
-            // After an ALTER COLUMN the key column is `d` while the statement
-            // runs, and the message may call it either `c` or `d`.
-            let hint_ok = ["c", "d"]
-                .iter()
-                .any(|col| msg.contains(&format!("CAST({col} AS {})", ty.base)));
-            let names_type = ty.names.iter().any(|n| msg.contains(n));
-            if !hint_ok || !names_type {
-                out.push(case.finding(
-                    "refused without the type name and CAST hint",
-                    "declaration",
-                    msg.clone(),
-                    built,
-                ));
-            }
-        }
         (Expect::RefuseExisting(want), None) => out.push(case.finding(
             "accepted but an existing rule refuses it",
             "declaration",
@@ -2228,11 +2185,8 @@ fn report(stats: &Stats, findings: &[Finding]) -> String {
     let _ = writeln!(out, "  forms: {}", forms.join(", "));
     let _ = writeln!(
         out,
-        "  declaration checks: {} (allow {}, refuse by the new rule {}, refuse by an existing rule {})",
-        stats.declaration_checks,
-        stats.expect_allow,
-        stats.expect_refuse_new_rule,
-        stats.expect_refuse_existing_rule
+        "  declaration checks: {} (allow {}, refuse by an existing rule {})",
+        stats.declaration_checks, stats.expect_allow, stats.expect_refuse_existing_rule
     );
     let _ = writeln!(
         out,

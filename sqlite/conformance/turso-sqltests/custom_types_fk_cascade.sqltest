@@ -297,17 +297,19 @@ expect {
     0
 }
 
-# A DECODE that changes values reads 'A' and 'a' back as 'a', so a cascade
-# that finds children by that value would also find the child of 'a'. Such a
-# type can't be a key.
+# A DECODE that changes values reads 'A' and 'a' back as 'a'. The key holds the
+# stored values, so 'A' and 'a' are two keys, and a cascade finds the children
+# of one.
 @requires strict "uses STRICT tables"
 @requires custom_types "uses custom types"
-test key-whose-decode-changes-values-is-refused {
+test key-whose-decode-changes-values-is-allowed {
     CREATE TYPE ci BASE text ENCODE value DECODE lower(value);
     CREATE TABLE parent(id ci PRIMARY KEY) STRICT;
+    INSERT INTO parent VALUES ('A'), ('a');
+    SELECT count(*) FROM parent;
 }
-expect error {
-    column 'id' of type 'ci' cannot be a key
+expect {
+    2
 }
 
 # A SET DEFAULT action writes the column's DEFAULT, which is a user value, so

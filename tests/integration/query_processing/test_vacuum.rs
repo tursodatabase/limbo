@@ -4454,10 +4454,11 @@ fn test_vacuum_keeps_a_table_with_collate_on_numeric_column() -> anyhow::Result<
     Ok(())
 }
 
-/// VACUUM replays the stored CREATE INDEX and CREATE TABLE, so a key on a lossy
-/// custom type column fails with the same error as the statement that made it.
+/// VACUUM replays the stored CREATE INDEX and CREATE TABLE, and a key on a column
+/// of a type whose DECODE can read different stored values back as the same
+/// value is allowed, so it keeps the key and the rows.
 #[test]
-fn test_vacuum_refuses_a_key_on_a_lossy_custom_type_column() -> anyhow::Result<()> {
+fn test_vacuum_keeps_a_key_on_a_lossy_custom_type_column() -> anyhow::Result<()> {
     let opts = DatabaseOpts::new().with_custom_types(true);
     // (the table and key SQLite creates, the table SQL stored in its place)
     let cases = [
@@ -4484,12 +4485,14 @@ fn test_vacuum_refuses_a_key_on_a_lossy_custom_type_column() -> anyhow::Result<(
         let tmp_db = TempDatabase::new_with_existent_with_opts(&db_path, opts);
         let conn = tmp_db.connect_limbo();
         conn.execute("CREATE TYPE ci BASE text ENCODE value DECODE lower(value) OPERATOR '<'")?;
+        conn.execute("INSERT INTO t VALUES (1, 'A'), (2, 'a')")?;
 
-        let err = conn.execute("VACUUM").unwrap_err().to_string();
-        assert!(
-            err.contains("column 'c' of type 'ci' cannot be a key"),
-            "{stored_sql}: unexpected error: {err}"
-        );
+        conn.execute("VACUUM")?;
+
+        let rows: Vec<(i64,)> = conn.exec_rows("SELECT id FROM t WHERE c = 'a'");
+        assert_eq!(rows, vec![(2,)], "{stored_sql}");
+        let rows: Vec<(i64,)> = conn.exec_rows("SELECT id FROM t ORDER BY c, id");
+        assert_eq!(rows, vec![(1,), (2,)], "{stored_sql}");
     }
     Ok(())
 }

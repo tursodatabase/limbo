@@ -2272,29 +2272,25 @@ impl Schema {
             .is_some_and(|resolved| resolved.has_decode())
     }
 
-    /// Fails when `column` is lossy, so it cannot be an index, UNIQUE, PRIMARY KEY
-    /// or FOREIGN KEY column. See [Self::column_is_lossy].
+    /// Fails when `column` is an array whose element type is lossy, so it cannot be an
+    /// index, UNIQUE, PRIMARY KEY or FOREIGN KEY column. A comparison of two
+    /// such arrays compares the values DECODE gives for their elements, and a key
+    /// holds the stored elements. See [Self::column_is_lossy].
     pub fn check_column_can_be_key(&self, column: &Column, is_strict: bool) -> crate::Result<()> {
-        if !self.column_is_lossy(column, is_strict) {
+        if !column.is_array() || !self.column_is_lossy(column, is_strict) {
             return Ok(());
         }
         let brackets = "[]".repeat(column.array_dimensions() as usize);
         let name = column.name.as_deref().unwrap_or_default();
-        // A type that cannot be resolved counts as lossy and has no primitive,
-        // so the hint falls back to the type's name.
-        let primitive = match self.resolve_type_unchecked(&column.ty_str) {
-            Ok(Some(resolved)) => resolved.primitive,
-            _ => column.ty_str.clone(),
-        };
         crate::bail_parse_error!(
-            "column '{name}' of type '{}{brackets}' cannot be a key: its type has a DECODE other than value, which might read different stored values back as the same value. Index CAST({name} AS {primitive}{brackets}) instead",
+            "column '{name}' of type '{}{brackets}' cannot be a key: an array compares the values that DECODE gives for its elements, which might read different stored values back as the same value",
             column.ty_str
         );
     }
 
     /// Whether different stored values of the column might read back as the same
-    /// value, so a key on the column would tell apart values that queries
-    /// treat as equal. The column's type decides: built-in types, types
+    /// value, so a comparison of the values DECODE returns would treat as equal
+    /// what an index tells apart. The column's type decides: built-in types, types
     /// without a DECODE and types whose DECODE is `value` are not lossy, and a
     /// domain or array follows the type it is based on. Everything else is
     /// lossy, including a type that cannot be resolved.
@@ -6106,8 +6102,27 @@ impl BTreeTable {
         Ok(())
     }
 
+    /// Whether `column` is part of a UNIQUE, PRIMARY KEY or FOREIGN KEY of the
+    /// table.
+    pub(crate) fn is_key_column(&self, column: &Column) -> bool {
+        let Some(name) = column.name.as_deref() else {
+            return false;
+        };
+        let unique_columns = self
+            .unique_sets
+            .iter()
+            .flat_map(|set| set.columns.iter().map(|key| key.name.as_str()));
+        let foreign_columns = self
+            .foreign_keys
+            .iter()
+            .flat_map(|fk| fk.child_columns.iter().map(String::as_str));
+        unique_columns
+            .chain(foreign_columns)
+            .any(|key| key.eq_ignore_ascii_case(name))
+    }
+
     /// Fails when a column of a UNIQUE, PRIMARY KEY or FOREIGN KEY of the
-    /// table is lossy. See [Schema::check_column_can_be_key].
+    /// table is an array of a lossy type. See [Schema::check_column_can_be_key].
     pub(crate) fn check_keys_are_not_lossy(&self, schema: &Schema) -> Result<()> {
         for column in &self.columns {
             if self.is_key_column(column) {
@@ -6138,25 +6153,6 @@ impl BTreeTable {
             }
         }
         Ok(())
-    }
-
-    /// Whether `column` is part of a UNIQUE, PRIMARY KEY or FOREIGN KEY of the
-    /// table.
-    pub(crate) fn is_key_column(&self, column: &Column) -> bool {
-        let Some(name) = column.name.as_deref() else {
-            return false;
-        };
-        let unique_columns = self
-            .unique_sets
-            .iter()
-            .flat_map(|set| set.columns.iter().map(|key| key.name.as_str()));
-        let foreign_columns = self
-            .foreign_keys
-            .iter()
-            .flat_map(|fk| fk.child_columns.iter().map(String::as_str));
-        unique_columns
-            .chain(foreign_columns)
-            .any(|key| key.eq_ignore_ascii_case(name))
     }
 
     /// Renames a column inside the UNIQUE, PRIMARY KEY and FOREIGN KEY lists.

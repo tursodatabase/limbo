@@ -243,21 +243,8 @@ pub fn translate_create_index(
         )?;
     }
 
-    // Block CREATE INDEX on STRUCT/UNION columns, on types that can't be sorted
-    // and on lossy types
+    // Block CREATE INDEX on STRUCT/UNION columns
     for col in &columns {
-        // An expression that is a column with parentheses or a unary plus around
-        // it compares as the column does, so it is a key on the column.
-        if let Some(expr) = col.expression() {
-            if let Some((_, _, column)) = unwrap_parens_and_plus(expr)
-                .ok()
-                .and_then(|expr| resolve_index_column(expr, &tbl))
-            {
-                resolver
-                    .schema()
-                    .check_column_can_be_key(column, tbl.is_strict)?;
-            }
-        }
         // A table column, including a virtual generated column. `col.expr` also
         // holds a virtual generated column's expression, so it cannot tell.
         if col.expression().is_none() {
@@ -1100,9 +1087,14 @@ fn resolve_sorted_columns_with_catalog(
         let (explicit_collation, base_expr) = extract_collation(sc.expr.as_ref(), resolver)?;
         // Unwrap parentheses for column resolution (SQLite treats (('col')) same as 'col')
         let unwrapped_expr = unwrap_parens(base_expr)?;
+        // A column of a type with a DECODE with a unary plus around it is the
+        // column: a comparison with it compares the stored values, as the index
+        // holds them, and an index on the expression would hold DECODE's values.
         let index_column = if let Some((pos, column_name, column)) =
-            resolve_index_column(unwrapped_expr, table)
-        {
+            resolve_index_column(unwrapped_expr, table).or_else(|| {
+                resolve_index_column(unwrap_parens_and_plus(base_expr).ok()?, table)
+                    .filter(|(_, _, column)| schema.column_has_decode(column, table.is_strict))
+            }) {
             let ty = column_type(column, table.is_strict, schema);
             let collation = key_collation(explicit_collation, &ty, schema)?
                 .unwrap_or_else(|| column.collation());

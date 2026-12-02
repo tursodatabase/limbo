@@ -56,7 +56,7 @@ expect {
     join|2|1
     join|2|3
     join|2|5
-    minmax|9.5|100.0
+    minmax|10.0|9.5
 }
 
 @requires strict "uses STRICT tables"

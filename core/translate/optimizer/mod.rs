@@ -1527,7 +1527,6 @@ fn mark_distinct_ordered(
         &exprs,
         &plan.table_references,
         resolver,
-        resolver.schema(),
     )?;
     distinctness.set_ordered(ordered);
     Ok(())
@@ -3060,7 +3059,6 @@ fn find_table_access_plan(
             table_references.joined_tables(),
             &constraints_per_table,
             order_target,
-            schema,
         )
     });
     let subquery_calls = count_subquery_calls_for_plan(

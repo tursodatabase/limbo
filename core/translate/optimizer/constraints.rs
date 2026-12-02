@@ -325,18 +325,9 @@ pub struct TableConstraints {
 pub(super) fn automatic_index_terms(
     table: &JoinedTable,
     constraints: &TableConstraints,
-    schema: &Schema,
 ) -> SmallVec<[ConstraintRef; 4]> {
     let columns = table.columns();
-    let can_use_term = |term: &Constraint| {
-        if !term.can_drive_index_seek(columns) {
-            return false;
-        }
-        let column = &columns[term
-            .table_col_pos
-            .expect("a term that can drive an index seek has a column")];
-        !schema.column_is_lossy(column, table.table.is_strict())
-    };
+    let can_use_term = |term: &Constraint| term.can_drive_index_seek(columns);
     let usable_constraints: SmallVec<[&Constraint; 4]> = constraints
         .constraints
         .iter()
@@ -946,6 +937,17 @@ pub fn table_constraints_from_where_clause(
                     }
                     _ => continue,
                 };
+                if term_compares_decoded_values_of_lossy_column(
+                    table_reference,
+                    table_col_pos,
+                    lhs,
+                    rhs,
+                    operator,
+                    table_references,
+                    resolver,
+                ) {
+                    continue;
+                }
                 let lhs_mask = table_mask_from_expr(constraining, table_references, subqueries)?;
                 let selectivity = estimate_constraint_selectivity(
                     schema,
@@ -1034,7 +1036,18 @@ pub fn table_constraints_from_where_clause(
             })?);
 
             if let Some((table_col_pos, is_rowid)) =
-                in_operand_column(lhs, table_reference.internal_id, rowid_alias_column)
+                in_operand_column(lhs, table_reference.internal_id, rowid_alias_column).filter(
+                    |(table_col_pos, _)| {
+                        !in_list_compares_decoded_values_of_lossy_column(
+                            table_reference,
+                            *table_col_pos,
+                            lhs,
+                            rhs,
+                            table_references,
+                            resolver,
+                        )
+                    },
+                )
             {
                 cs.constraints.push(Constraint {
                     where_clause_pos: (i, BinaryExprSide::Rhs),
@@ -1114,6 +1127,16 @@ pub fn table_constraints_from_where_clause(
 
                 if let Some((table_col_pos, is_rowid)) =
                     in_operand_column(lhs_expr, table_reference.internal_id, rowid_alias_column)
+                        .filter(|(table_col_pos, _)| {
+                            !in_subquery_compares_decoded_values_of_lossy_column(
+                                table_reference,
+                                *table_col_pos,
+                                lhs_expr,
+                                subquery,
+                                table_references,
+                                resolver,
+                            )
+                        })
                 {
                     cs.constraints.push(Constraint {
                         where_clause_pos: (i, BinaryExprSide::Rhs),
@@ -1242,7 +1265,7 @@ pub fn table_constraints_from_where_clause(
         }
         true
     });
-    cs.temporary_index_terms = automatic_index_terms(table_reference, &cs, schema);
+    cs.temporary_index_terms = automatic_index_terms(table_reference, &cs);
     Ok(cs)
 }
 
@@ -2088,6 +2111,118 @@ fn analyze_binary_term_index_info<'a>(
     })
 }
 
+/// Whether the binary term `lhs operator rhs` must not drive an index: it
+/// constrains a column of a type whose DECODE can read different stored values
+/// back as the same value, and the term compares the values DECODE returns,
+/// while an index holds the stored values. A comparison with NULL compares
+/// nothing.
+#[allow(clippy::too_many_arguments)]
+fn term_compares_decoded_values_of_lossy_column(
+    table_reference: &JoinedTable,
+    table_col_pos: Option<usize>,
+    lhs: &ast::Expr,
+    rhs: &ast::Expr,
+    operator: ConstraintOperator,
+    table_references: &TableReferences,
+    resolver: &Resolver,
+) -> bool {
+    let Some(column) = table_col_pos.and_then(|pos| table_reference.table.columns().get(pos))
+    else {
+        return false;
+    };
+    if !resolver
+        .schema()
+        .column_is_lossy(column, table_reference.table.is_strict())
+        || !operator
+            .as_ast_operator()
+            .is_some_and(|operator| operator.is_comparison())
+    {
+        return false;
+    }
+    let is_null = |expr: &ast::Expr| matches!(expr, ast::Expr::Literal(ast::Literal::Null));
+    if is_null(lhs) || is_null(rhs) {
+        return false;
+    }
+    crate::translate::expr::stored_comparison_type(lhs, rhs, Some(table_references), resolver)
+        .ok()
+        .flatten()
+        .is_none()
+}
+
+/// Whether the IN list `lhs IN (elements)` must not drive an index: see
+/// [term_compares_decoded_values_of_lossy_column].
+fn in_list_compares_decoded_values_of_lossy_column(
+    table_reference: &JoinedTable,
+    table_col_pos: Option<usize>,
+    lhs: &ast::Expr,
+    elements: &[Box<ast::Expr>],
+    table_references: &TableReferences,
+    resolver: &Resolver,
+) -> bool {
+    let Some(column) = table_col_pos.and_then(|pos| table_reference.table.columns().get(pos))
+    else {
+        return false;
+    };
+    if !resolver
+        .schema()
+        .column_is_lossy(column, table_reference.table.is_strict())
+    {
+        return false;
+    }
+    crate::translate::expr::in_list_forms(lhs, elements, Some(table_references), resolver)
+        .map(|forms| {
+            forms
+                .lhs_types
+                .first()
+                .is_none_or(|stored| stored.is_none())
+        })
+        .unwrap_or(true)
+}
+
+/// Whether `lhs IN (SELECT ...)` must not drive an index: see
+/// [term_compares_decoded_values_of_lossy_column]. The subquery keeps the
+/// stored values of its result column only when it just reads columns.
+fn in_subquery_compares_decoded_values_of_lossy_column(
+    table_reference: &JoinedTable,
+    table_col_pos: Option<usize>,
+    lhs: &ast::Expr,
+    subquery: &NonFromClauseSubquery,
+    table_references: &TableReferences,
+    resolver: &Resolver,
+) -> bool {
+    let Some(column) = table_col_pos.and_then(|pos| table_reference.table.columns().get(pos))
+    else {
+        return false;
+    };
+    if !resolver
+        .schema()
+        .column_is_lossy(column, table_reference.table.is_strict())
+    {
+        return false;
+    }
+    let SubqueryState::Unevaluated {
+        plan: Some(inner_plan),
+    } = &subquery.state
+    else {
+        return true;
+    };
+    let Plan::Select(plan) = inner_plan.as_ref() else {
+        return true;
+    };
+    let Some(result) = plan.result_columns.first() else {
+        return true;
+    };
+    !(plan.reads_columns_only()
+        && crate::translate::expr::in_subquery_column_is_stored(
+            lhs,
+            Some(table_references),
+            &result.expr,
+            &plan.table_references,
+            resolver,
+        )
+        .unwrap_or(false))
+}
+
 /// Summarize a binary term that constrains `table_id` with a value that does
 /// not depend on another table of the query, such as `t.a = 5`. Return `None`
 /// for other terms, such as the join term `t.a = u.b`.
@@ -2115,6 +2250,17 @@ pub(crate) fn summarize_binary_term_for_index(
     let lhs_mask = table_mask_from_expr(constraining_expr, table_references, subqueries)
         .unwrap_or_else(|_| TableMask::default());
     if !lhs_mask.is_empty() {
+        return None;
+    }
+    if term_compares_decoded_values_of_lossy_column(
+        table_reference,
+        table_col_pos,
+        lhs,
+        rhs,
+        operator,
+        table_references,
+        resolver,
+    ) {
         return None;
     }
     let comparison_collation = comparison_collation(
@@ -2181,6 +2327,17 @@ pub(crate) fn analyze_binary_term_for_index(
         side,
         is_rowid,
     } = analyze_binary_term_index_info(expr, table_id, rowid_alias_column)?;
+    if term_compares_decoded_values_of_lossy_column(
+        table_reference,
+        table_col_pos,
+        lhs,
+        rhs,
+        operator,
+        table_references,
+        resolver,
+    ) {
+        return None;
+    }
     let comparison_collation = comparison_collation(
         lhs,
         rhs,

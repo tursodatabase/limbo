@@ -1,174 +1,143 @@
 @database :memory:
 @requires-file custom_types "uses custom types"
 
-# A key (index, UNIQUE, PRIMARY KEY, FOREIGN KEY, automatic index) on a custom
-# type must not exist when the index order can differ from the order of the
-# decoded values.
+# A key (index, UNIQUE, PRIMARY KEY, FOREIGN KEY, automatic index) on a column
+# of a custom type holds the stored values, and so does a comparison of the
+# column. A query gives the same rows with the key and without it, as in
+# PostgreSQL, where any type with an order can be a key.
 #
-# The index stores the stored form of a value, but queries compare the decoded
-# form. For a type that decodes with lower(), 'A' and 'a' are two index entries
-# but one value. An index lookup then finds one row where a scan finds two.
+# lossy_ci is DECODE lower(value). DECODE gives 'a' for the stored 'A' and for
+# the stored 'a', but they are two values, because comparisons and keys read
+# the stored ones.
 #
-# Allowed: built-in types, types with no DECODE, types whose DECODE is exactly
-# `value`, and a domain follows its base type. An array is allowed exactly when
-# its element type is. Explicit conversions such as CAST(c AS lossy_ci) stay
-# allowed.
-# Refused: everything else, with an error that names the type and suggests
-# CAST(c AS <base>).
-#
-# These cases show one refusal for each way to declare a key. The generated
-# version (every type kind against every declaration form, ALTER COLUMN on
-# every key form, and a comparison of every query with the same query on a
-# table without keys) is tests/integration/lossy_index_keys.rs.
-#
-# lossy_ci is DECODE lower(value), which merges 'A' and 'a'.
+# The generated version (every type kind against every declaration form,
+# ALTER COLUMN on every key form, and a comparison of every query with the
+# same query on a table without keys) is tests/integration/lossy_index_keys.rs.
 
 @requires strict "uses STRICT tables"
-test lossy-create-index {
-    CREATE TYPE lossy_ci(value text) BASE text ENCODE value DECODE lower(value) OPERATOR '<';
-    CREATE TABLE t(id INTEGER PRIMARY KEY, c lossy_ci, k INTEGER) STRICT;
+test lossy-index-gives-the-rows-of-a-scan {
+    CREATE TYPE lossy_ci(value text) BASE text ENCODE value DECODE lower(value);
+    CREATE TABLE t(id INTEGER PRIMARY KEY, c lossy_ci) STRICT;
+    INSERT INTO t VALUES (1, 'A'), (2, 'a'), (3, 'b'), (4, 'B');
+    SELECT id FROM t WHERE c = 'a' ORDER BY id;
+    SELECT id FROM t WHERE c < 'b' ORDER BY id;
+    SELECT id FROM t WHERE c IN ('a', 'B') ORDER BY id;
+    SELECT id FROM t ORDER BY c, id;
     CREATE INDEX i ON t(c);
-}
-expect error {
-    column 'c' of type 'lossy_ci' cannot be a key: its type has a DECODE other than value, which might read different stored values back as the same value\. Index CAST\(c AS text\) instead
-}
-
-@requires strict "uses STRICT tables"
-test lossy-unique-column {
-    CREATE TYPE lossy_ci(value text) BASE text ENCODE value DECODE lower(value) OPERATOR '<';
-    CREATE TABLE t(id INTEGER PRIMARY KEY, c lossy_ci UNIQUE) STRICT;
-}
-expect error {
-    column 'c' of type 'lossy_ci' cannot be a key: its type has a DECODE other than value, which might read different stored values back as the same value\. Index CAST\(c AS text\) instead
-}
-
-@requires strict "uses STRICT tables"
-test lossy-primary-key {
-    CREATE TYPE lossy_ci(value text) BASE text ENCODE value DECODE lower(value) OPERATOR '<';
-    CREATE TABLE t(id INTEGER, c lossy_ci, PRIMARY KEY(c)) STRICT;
-}
-expect error {
-    column 'c' of type 'lossy_ci' cannot be a key: its type has a DECODE other than value, which might read different stored values back as the same value\. Index CAST\(c AS text\) instead
-}
-
-@requires strict "uses STRICT tables"
-test lossy-foreign-key-child-column {
-    CREATE TYPE lossy_ci(value text) BASE text ENCODE value DECODE lower(value) OPERATOR '<';
-    CREATE TABLE parent(c text PRIMARY KEY) STRICT;
-    CREATE TABLE child(id INTEGER PRIMARY KEY, c lossy_ci REFERENCES parent(c)) STRICT;
-}
-expect error {
-    column 'c' of type 'lossy_ci' cannot be a key: its type has a DECODE other than value, which might read different stored values back as the same value\. Index CAST\(c AS text\) instead
-}
-
-@requires strict "uses STRICT tables"
-test lossy-alter-add-column-references {
-    CREATE TYPE lossy_ci(value text) BASE text ENCODE value DECODE lower(value) OPERATOR '<';
-    CREATE TABLE parent(c text PRIMARY KEY) STRICT;
-    CREATE TABLE t(id INTEGER PRIMARY KEY) STRICT;
-    ALTER TABLE t ADD COLUMN c lossy_ci REFERENCES parent(c);
-}
-expect error {
-    column 'c' of type 'lossy_ci' cannot be a key: its type has a DECODE other than value, which might read different stored values back as the same value\. Index CAST\(c AS text\) instead
-}
-
-# ALTER COLUMN that gives a column with no key a REFERENCES.
-@requires strict "uses STRICT tables"
-test lossy-alter-column-adds-references {
-    CREATE TYPE lossy_ci(value text) BASE text ENCODE value DECODE lower(value) OPERATOR '<';
-    CREATE TABLE parent(c text PRIMARY KEY) STRICT;
-    CREATE TABLE t(id INTEGER PRIMARY KEY, x text) STRICT;
-    ALTER TABLE t ALTER COLUMN x TO c lossy_ci REFERENCES parent(c);
-}
-expect error {
-    column 'c' of type 'lossy_ci' cannot be a key: its type has a DECODE other than value, which might read different stored values back as the same value\. Index CAST\(c AS text\) instead
-}
-
-# An index on a generated column of a lossy type.
-@requires strict "uses STRICT tables"
-test lossy-generated-column-unique-index {
-    CREATE TYPE lossy_ci(value text) BASE text ENCODE value DECODE lower(value) OPERATOR '<';
-    CREATE TABLE t(id INTEGER PRIMARY KEY, w text, c lossy_ci AS (w)) STRICT;
-    CREATE UNIQUE INDEX ui ON t(c);
-}
-expect error {
-    column 'c' of type 'lossy_ci' cannot be a key: its type has a DECODE other than value, which might read different stored values back as the same value\. Index CAST\(c AS text\) instead
-}
-
-# Changing the type of a column that is already a key must be refused too.
-@requires strict "uses STRICT tables"
-test lossy-alter-column-type-of-a-key {
-    CREATE TYPE lossy_ci(value text) BASE text ENCODE value DECODE lower(value) OPERATOR '<';
-    CREATE TABLE t(id INTEGER PRIMARY KEY, c text, UNIQUE(c)) STRICT;
-    INSERT INTO t VALUES (1, 'A');
-    ALTER TABLE t ALTER COLUMN c TO d lossy_ci;
-}
-expect error {
-    of type 'lossy_ci' cannot be a key: its type has a DECODE other than value, which might read different stored values back as the same value\. Index CAST\([cd] AS text\) instead
-}
-
-# A TEMP table finds its column types in the main database, like any other
-# table, so the same rule applies to it.
-@requires strict "uses STRICT tables"
-test lossy-create-index-on-temp-table {
-    CREATE TYPE lossy_ci(value text) BASE text ENCODE value DECODE lower(value) OPERATOR '<';
-    CREATE TEMP TABLE t(id INTEGER PRIMARY KEY, c lossy_ci) STRICT;
-    CREATE INDEX temp.i ON t(c);
-}
-expect error {
-    column 'c' of type 'lossy_ci' cannot be a key: its type has a DECODE other than value, which might read different stored values back as the same value\. Index CAST\(c AS text\) instead
-}
-
-@requires strict "uses STRICT tables"
-test lossy-alter-column-type-of-a-temp-table-key {
-    CREATE TYPE lossy_ci(value text) BASE text ENCODE value DECODE lower(value) OPERATOR '<';
-    CREATE TEMP TABLE t(id INTEGER PRIMARY KEY, c text, UNIQUE(c)) STRICT;
-    ALTER TABLE temp.t ALTER COLUMN c TO d lossy_ci;
-}
-expect error {
-    column 'd' of type 'lossy_ci' cannot be a key: its type has a DECODE other than value, which might read different stored values back as the same value\. Index CAST\(d AS text\) instead
-}
-
-@requires strict "uses STRICT tables"
-test array-of-lossy-type-index {
-    CREATE TYPE lossy_ci(value text) BASE text ENCODE value DECODE lower(value) OPERATOR '<';
-    CREATE TABLE t(id INTEGER PRIMARY KEY, c lossy_ci[]) STRICT;
-    CREATE INDEX i ON t(c);
-}
-expect error {
-    column 'c' of type 'lossy_ci\[\]' cannot be a key: its type has a DECODE other than value, which might read different stored values back as the same value\. Index CAST\(c AS text\[\]\) instead
-}
-
-# An index on an explicit conversion is allowed, and gives the same rows as a scan.
-@requires strict "uses STRICT tables"
-test lossy-index-on-cast-is-allowed {
-    CREATE TYPE lossy_ci(value text) BASE text ENCODE value DECODE lower(value) OPERATOR '<';
-    CREATE TABLE t(id INTEGER PRIMARY KEY, c lossy_ci, k INTEGER) STRICT;
-    INSERT INTO t VALUES (1, 'A', 0), (2, 'a', 0), (3, 'b', 0);
-    CREATE INDEX i ON t(CAST(c AS lossy_ci));
-    SELECT id FROM t WHERE CAST(c AS lossy_ci) = 'a' ORDER BY id;
+    SELECT id FROM t WHERE c = 'a' ORDER BY id;
+    SELECT id FROM t WHERE c < 'b' ORDER BY id;
+    SELECT id FROM t WHERE c IN ('a', 'B') ORDER BY id;
+    SELECT id FROM t ORDER BY c, id;
+    EXPLAIN QUERY PLAN SELECT id FROM t WHERE c = 'a';
 }
 expect {
+    2
     1
     2
+    4
+    2
+    4
+    1
+    4
+    2
+    3
+    2
+    1
+    2
+    4
+    2
+    4
+    1
+    4
+    2
+    3
+    1|0|0|SEARCH t USING COVERING INDEX i (c=?)
 }
 
-# A type whose DECODE is exactly `value` can be a key.
 @requires strict "uses STRICT tables"
-test unique-type-with-decode-value-is-allowed {
-    CREATE TYPE decode_value(value text) BASE text ENCODE upper(value) DECODE value;
-    CREATE TABLE t(id INTEGER PRIMARY KEY, c decode_value UNIQUE) STRICT;
-    INSERT INTO t VALUES (1, 'a'), (2, 'b');
-    INSERT INTO t VALUES (3, 'A');
+test lossy-unique-column-tells-the-stored-values-apart {
+    CREATE TYPE lossy_ci(value text) BASE text ENCODE value DECODE lower(value);
+    CREATE TABLE t(id INTEGER PRIMARY KEY, c lossy_ci UNIQUE) STRICT;
+    INSERT INTO t VALUES (1, 'A');
+    INSERT INTO t VALUES (2, 'a');
+    SELECT id, c FROM t ORDER BY id;
+    INSERT INTO t VALUES (3, 'a');
 }
 expect error {
     UNIQUE constraint failed
 }
 
-# A comparison reads the stored values, so 'A' and 'a' differ although DECODE
-# gives the same value for both.
 @requires strict "uses STRICT tables"
-test lossy-join-compares-stored-values {
+test lossy-primary-key-tells-the-stored-values-apart {
+    CREATE TYPE lossy_ci(value text) BASE text ENCODE value DECODE lower(value);
+    CREATE TABLE t(c lossy_ci PRIMARY KEY, n INTEGER) STRICT;
+    INSERT INTO t VALUES ('A', 1), ('a', 2);
+    SELECT c, n FROM t ORDER BY n;
+}
+expect {
+    a|1
+    a|2
+}
+
+@requires strict "uses STRICT tables"
+test lossy-foreign-key-matches-the-stored-values {
+    PRAGMA foreign_keys = ON;
+    CREATE TYPE lossy_ci(value text) BASE text ENCODE value DECODE lower(value);
+    CREATE TABLE parent(c lossy_ci PRIMARY KEY) STRICT;
+    CREATE TABLE child(id INTEGER PRIMARY KEY, p lossy_ci REFERENCES parent(c)) STRICT;
+    INSERT INTO parent VALUES ('A');
+    INSERT INTO child VALUES (1, 'A');
+    INSERT INTO child VALUES (2, 'a');
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+@requires strict "uses STRICT tables"
+test lossy-alter-table-can-add-a-key {
+    CREATE TYPE lossy_ci(value text) BASE text ENCODE value DECODE lower(value);
+    CREATE TABLE parent(c lossy_ci PRIMARY KEY) STRICT;
+    CREATE TABLE child(id INTEGER PRIMARY KEY) STRICT;
+    ALTER TABLE child ADD COLUMN p lossy_ci REFERENCES parent(c);
+    CREATE TABLE u(id INTEGER PRIMARY KEY, c lossy_ci) STRICT;
+    CREATE UNIQUE INDEX ui ON u(c);
+    INSERT INTO u VALUES (1, 'A'), (2, 'a');
+    SELECT count(*) FROM u;
+}
+expect {
+    2
+}
+
+@requires strict "uses STRICT tables"
+test lossy-generated-column-can-be-indexed {
+    CREATE TYPE lossy_ci(value text) BASE text ENCODE value DECODE lower(value);
+    CREATE TABLE t(id INTEGER PRIMARY KEY, w text, c lossy_ci AS (w) VIRTUAL) STRICT;
+    CREATE INDEX i ON t(c);
+    INSERT INTO t(id, w) VALUES (1, 'a'), (2, 'b');
+    SELECT id FROM t WHERE c = 'a';
+}
+expect {
+    1
+}
+
+# A term that compares the values DECODE returns, such as one with the result
+# of coalesce(), does not use the index, so it gives the rows of a scan.
+@requires strict "uses STRICT tables"
+test lossy-index-is-not-used-for-a-term-that-compares-decoded-values {
+    CREATE TYPE lossy_ci(value text) BASE text ENCODE value DECODE lower(value);
+    CREATE TABLE t(id INTEGER PRIMARY KEY, c lossy_ci, d lossy_ci) STRICT;
+    INSERT INTO t VALUES (1, 'a', 'a'), (2, 'b', 'a');
+    CREATE INDEX i ON t(c);
+    SELECT id FROM t WHERE c = coalesce(d, 'z') ORDER BY id;
+    EXPLAIN QUERY PLAN SELECT id FROM t WHERE c = coalesce(d, 'z');
+}
+expect {
+    1
+    1|0|0|SCAN t
+}
+
+@requires strict "uses STRICT tables"
+test lossy-join-uses-an-automatic-index-on-stored-values {
     CREATE TYPE lossy_ci(value text) BASE text ENCODE value DECODE lower(value);
     CREATE TABLE t(id INTEGER PRIMARY KEY, c lossy_ci) STRICT;
     INSERT INTO t VALUES (1, 'A'), (2, 'a'), (3, 'b');
@@ -180,15 +149,26 @@ expect {
     3|3
 }
 
-# The same join on a type whose DECODE is exactly `value` still gets the
-# automatic index.
+# A type whose DECODE is exactly `value` can be a key too.
 @requires strict "uses STRICT tables"
-test join-on-type-with-decode-value-uses-an-automatic-index {
+test unique-type-with-decode-value-is-allowed {
     CREATE TYPE decode_value(value text) BASE text ENCODE upper(value) DECODE value;
-    CREATE TABLE t(id INTEGER PRIMARY KEY, c decode_value) STRICT;
-    INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'a');
-    EXPLAIN QUERY PLAN SELECT a.id, b.id FROM t a JOIN t b ON a.c = b.c;
+    CREATE TABLE t(id INTEGER PRIMARY KEY, c decode_value UNIQUE) STRICT;
+    INSERT INTO t VALUES (1, 'a'), (2, 'b');
+    INSERT INTO t VALUES (3, 'A');
 }
-expect pattern {
-    1\|0\|0\|SCAN t AS a\n2\|0\|0\|SEARCH b USING COVERING INDEX ephemeral_\w+ \(c=\?\)
+expect error {
+    UNIQUE constraint failed
+}
+
+# An array compares the values DECODE gives for its elements, so it cannot be a
+# key.
+@requires strict "uses STRICT tables"
+test array-of-lossy-type-cannot-be-a-key {
+    CREATE TYPE lossy_ci(value text) BASE text ENCODE value DECODE lower(value);
+    CREATE TABLE t(id INTEGER PRIMARY KEY, c lossy_ci[]) STRICT;
+    CREATE INDEX i ON t(c);
+}
+expect error {
+    cannot be a key: an array compares the values that DECODE gives for its elements
 }
