@@ -2754,3 +2754,16 @@ expect {
     2
     1
 }
+
+@requires strict "uses STRICT tables"
+test cmp-correlated-subquery-on-stored-values-is-not-grouped-by-decoded-values {
+    CREATE TYPE lossy_ci(value text) BASE text ENCODE value DECODE lower(value);
+    CREATE TABLE t(id INTEGER PRIMARY KEY, c lossy_ci) STRICT;
+    INSERT INTO t VALUES (1, 'A'), (2, 'a'), (3, 'b');
+    SELECT id, (SELECT count(*) FROM t b WHERE b.c = a.c) FROM t a ORDER BY id;
+}
+expect {
+    1|1
+    2|1
+    3|1
+}

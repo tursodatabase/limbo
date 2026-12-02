@@ -1132,7 +1132,8 @@ fn read_column_pair(
 /// number `1` and the text `'1'` in two groups, while a numeric outer key joins
 /// to both. Either case would return the outer row twice. Use the grouped form
 /// only when both columns use the same number/text conversion rule and the same
-/// text order.
+/// text order. A pair of columns that compare stored values of a type with a
+/// DECODE is grouped by the value DECODE returns, so it is left to the loop.
 fn column_pair_compares_the_same(
     pair: &ColumnPair,
     tables: &TableReferences,
@@ -1141,6 +1142,17 @@ fn column_pair_compares_the_same(
     let affinity_metadata = TableMetadata::new(Some(tables));
     if get_expr_affinity(&pair.inner, &affinity_metadata)
         != get_expr_affinity(&pair.outer, &affinity_metadata)
+    {
+        return Ok(false);
+    }
+
+    if crate::translate::expr::stored_comparison_type(
+        &pair.inner,
+        &pair.outer,
+        Some(tables),
+        resolver,
+    )?
+    .is_some()
     {
         return Ok(false);
     }
