@@ -1099,19 +1099,20 @@ fn renamed_and_dropped_columns<'a>(
             dropped.push(local_name);
         } else if !is_generated(remote_column)
             && !dropped_regular_column
-            && local_columns[index..].iter().all(is_generated)
+            && is_generated(local_column)
         {
-            // The remote added the regular column `remote_name` where the local
-            // table has only generated columns left, for example after the
-            // remote dropped a generated column and added it again after the
-            // new column. A rename would make the generated column take the
-            // name of the regular column, so the replica would leave that
-            // column out of its row writes. The local columns from here on keep
-            // no values, so they are dropped and added again from the remote
-            // table, in its order. When a regular local column was dropped, the
-            // match before this column can be off, for example after the remote
-            // renamed columns in a chain. Then the column goes to the rename, as
-            // before, and the checks of the drop report the wrong match.
+            // The remote has the regular column `remote_name` where the local
+            // table has a generated column. A rename can't make a generated
+            // column regular, so the remote dropped this column, for example to
+            // add it again after a new column. A rename would make the generated
+            // column take the name of the regular column, so the replica would
+            // leave that column out of its row writes. A generated column keeps
+            // no values, so it is dropped, and the refresh adds it again when
+            // the remote table still has it. When a regular local column was
+            // dropped, the match before this column can be off, for example
+            // after the remote renamed columns in a chain. Then the column goes
+            // to the rename, as before, and the checks of the drop report the
+            // wrong match.
             dropped.push(local_name);
         } else {
             renamed.push((local_name, remote_name));
