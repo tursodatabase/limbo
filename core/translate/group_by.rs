@@ -800,10 +800,13 @@ pub fn group_by_process_single_group(
             let cache_len = t_ctx.resolver.expr_to_reg_cache.len();
             let cache_was_enabled = t_ctx.resolver.expr_to_reg_cache_enabled;
             for (i, leaf_expr) in t_ctx.agg_leaf_columns.drain(..).enumerate() {
+                let holds_stored_value =
+                    stored_column_type(&leaf_expr, Some(&plan.table_references), &t_ctx.resolver)?
+                        .is_some();
                 t_ctx.resolver.cache_expr_reg(
                     std::borrow::Cow::Owned(leaf_expr),
                     leaf_regs + i,
-                    false,
+                    holds_stored_value,
                 );
             }
             t_ctx.resolver.enable_expr_to_reg_cache();
@@ -836,8 +839,7 @@ pub fn group_by_process_single_group(
                     None
                 };
 
-                let agg_arg_source =
-                    AggArgumentSource::new_from_expression(&agg.func, &agg.args, &agg.distinctness);
+                let agg_arg_source = AggArgumentSource::new_from_aggregate(agg);
                 emit_aggregate_step(
                     program,
                     &plan.table_references,
@@ -896,7 +898,7 @@ pub fn group_by_process_single_group(
                 let agg_arg_source = if agg.order_by().is_empty() {
                     AggArgumentSource::new_from_registers(start_reg_aggs + offset, agg)
                 } else {
-                    AggArgumentSource::new_from_expression(&agg.func, &agg.args, &agg.distinctness)
+                    AggArgumentSource::new_from_aggregate(agg)
                 };
                 emit_aggregate_step(
                     program,

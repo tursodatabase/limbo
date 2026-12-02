@@ -190,13 +190,29 @@ fn emit_loop_source<'a>(
                     for leaf_expr in t_ctx.agg_leaf_columns.iter() {
                         let reg = cur_reg;
                         cur_reg += 1;
-                        translate_expr(
-                            program,
-                            Some(&plan.table_references),
+                        if stored_column_type(
                             leaf_expr,
-                            reg,
+                            Some(&plan.table_references),
                             &t_ctx.resolver,
-                        )?;
+                        )?
+                        .is_some()
+                        {
+                            translate_stored_column(
+                                program,
+                                Some(&plan.table_references),
+                                leaf_expr,
+                                reg,
+                                &t_ctx.resolver,
+                            )?;
+                        } else {
+                            translate_expr(
+                                program,
+                                Some(&plan.table_references),
+                                leaf_expr,
+                                reg,
+                                &t_ctx.resolver,
+                            )?;
+                        }
                     }
                     sorter_insert(
                         program,
@@ -214,13 +230,30 @@ fn emit_loop_source<'a>(
                             if !agg.order_by().is_empty() {
                                 continue;
                             }
-                            translate_expr(
-                                program,
-                                Some(&plan.table_references),
-                                expr,
-                                agg_reg,
+                            match aggregate_stored_type(
+                                &agg.func,
+                                &agg.args,
+                                &plan.table_references,
                                 &t_ctx.resolver,
-                            )?;
+                            )? {
+                                Some(resolved) => translate_aggregate_argument_stored(
+                                    program,
+                                    &plan.table_references,
+                                    expr,
+                                    &resolved,
+                                    agg_reg,
+                                    &t_ctx.resolver,
+                                )?,
+                                None => {
+                                    translate_expr(
+                                        program,
+                                        Some(&plan.table_references),
+                                        expr,
+                                        agg_reg,
+                                        &t_ctx.resolver,
+                                    )?;
+                                }
+                            }
                         }
                     }
                     group_by_agg_phase(program, t_ctx, plan)?;
@@ -245,13 +278,30 @@ fn emit_loop_source<'a>(
                 .expect("aggregate registers must be initialized");
             if let Some(SimpleAggregate::MinMax(min_max)) = &plan.simple_aggregate {
                 let expr_reg = program.alloc_register();
-                translate_expr(
-                    program,
-                    Some(&plan.table_references),
-                    &min_max.argument,
-                    expr_reg,
+                match aggregate_stored_type(
+                    &min_max.func,
+                    std::slice::from_ref(&min_max.argument),
+                    &plan.table_references,
                     &t_ctx.resolver,
-                )?;
+                )? {
+                    Some(resolved) => translate_aggregate_argument_stored(
+                        program,
+                        &plan.table_references,
+                        &min_max.argument,
+                        &resolved,
+                        expr_reg,
+                        &t_ctx.resolver,
+                    )?,
+                    None => {
+                        translate_expr(
+                            program,
+                            Some(&plan.table_references),
+                            &min_max.argument,
+                            expr_reg,
+                            &t_ctx.resolver,
+                        )?;
+                    }
+                }
                 let loop_end = t_ctx
                     .label_main_loop_end
                     .expect("simple min/max requires the main-loop end label");
@@ -326,7 +376,7 @@ fn emit_loop_source<'a>(
                     program,
                     &plan.table_references,
                     agg,
-                    AggArgumentSource::new_from_expression(&agg.func, &agg.args, &agg.distinctness),
+                    AggArgumentSource::new_from_aggregate(agg),
                     reg,
                     &t_ctx.resolver,
                     minmax_keeps_best_reg,

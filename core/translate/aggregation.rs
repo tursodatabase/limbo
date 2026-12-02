@@ -18,8 +18,9 @@ use crate::{
 use super::{
     emitter::{OperationMode, Resolver, TranslateCtx},
     expr::{
-        resolve_expr, translate_condition_expr, translate_expr, translate_expr_no_constant_opt,
-        walk_expr, ConditionMetadata, NoConstantOptReason, WalkControl,
+        aggregate_stored_type, emit_decode, resolve_expr, translate_aggregate_argument_stored,
+        translate_condition_expr, translate_expr, translate_expr_no_constant_opt, walk_expr,
+        ConditionMetadata, NoConstantOptReason, WalkControl,
     },
     expression_index::selected_expression_index,
     plan::{
@@ -373,6 +374,9 @@ pub enum AggArgumentSource<'a> {
         func: &'a AggFunc,
         args: &'a Vec<ast::Expr>,
         distinctness: &'a Distinctness,
+        /// Whether a min or max of a column of a type with a DECODE steps on the
+        /// stored values (see [aggregate_stored_type]). A window function does not.
+        stored: bool,
     },
 }
 
@@ -393,6 +397,19 @@ impl<'a> AggArgumentSource<'a> {
             func,
             args,
             distinctness,
+            stored: false,
+        }
+    }
+
+    /// Like [Self::new_from_expression], for an aggregate that is not a window
+    /// function: a min or max of a column of a type with a DECODE steps on the
+    /// stored values.
+    pub fn new_from_aggregate(aggregate: &'a Aggregate) -> Self {
+        Self::Expression {
+            func: &aggregate.func,
+            args: &aggregate.args,
+            distinctness: &aggregate.distinctness,
+            stored: true,
         }
     }
 
@@ -437,6 +454,25 @@ impl<'a> AggArgumentSource<'a> {
                 src_reg_start: start_reg,
                 ..
             } => Ok(*start_reg + arg_idx),
+            AggArgumentSource::Expression {
+                func,
+                args,
+                stored: true,
+                ..
+            } if aggregate_stored_type(func, args, referenced_tables, resolver)?.is_some() => {
+                let resolved = aggregate_stored_type(func, args, referenced_tables, resolver)?
+                    .expect("checked by the guard");
+                let reg = program.alloc_register();
+                translate_aggregate_argument_stored(
+                    program,
+                    referenced_tables,
+                    &args[arg_idx],
+                    &resolved,
+                    reg,
+                    resolver,
+                )?;
+                Ok(reg)
+            }
             AggArgumentSource::Expression { args, .. } => {
                 resolve_expr(program, Some(referenced_tables), &args[arg_idx], resolver)
             }
@@ -595,6 +631,11 @@ pub fn emit_aggregate_final(
         func: AccumulatorFunc::Agg(aggregate.func.clone()),
         collation,
     });
+    if let Some(resolved) =
+        aggregate_stored_type(&aggregate.func, &aggregate.args, tables, resolver)?
+    {
+        emit_decode(program, &resolved, target_register, resolver)?;
+    }
     Ok(())
 }
 

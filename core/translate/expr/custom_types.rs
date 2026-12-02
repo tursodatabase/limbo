@@ -610,6 +610,74 @@ pub(crate) fn stored_column_type(
     Ok(resolved.has_decode().then_some(resolved))
 }
 
+/// The type that the aggregate `func(args)` compares as stored, and returns as
+/// stored until its result is read: min or max of one column of a table, with or
+/// without parentheses or a unary plus, whose type has a DECODE. It depends only
+/// on the schema, so the step and the end of the aggregate agree.
+pub(crate) fn aggregate_stored_type(
+    func: &crate::function::AggFunc,
+    args: &[ast::Expr],
+    referenced_tables: &TableReferences,
+    resolver: &Resolver,
+) -> Result<Option<ResolvedType>> {
+    use crate::function::AggFunc;
+    if !matches!(func, AggFunc::Min | AggFunc::Max)
+        || args.len() != 1
+        || resolver.schema().type_registry.is_empty()
+    {
+        return Ok(None);
+    }
+    let arg = &args[0];
+    let ast::Expr::Column { table, column, .. } = unwrap_parens_and_plus(arg)? else {
+        return Ok(None);
+    };
+    let Some((_, Table::BTree(btree))) = referenced_tables.find_table_by_internal_id(*table) else {
+        return Ok(None);
+    };
+    if !btree
+        .columns()
+        .get(*column)
+        .is_some_and(|column| !column.is_virtual_generated() && !column.is_array())
+    {
+        return Ok(None);
+    }
+    let ExprType::Custom { type_def, .. } =
+        type_of(arg, &TypeEnv::new(Some(referenced_tables), resolver))
+    else {
+        return Ok(None);
+    };
+    let resolved = resolver
+        .schema()
+        .resolve_type_unchecked(&type_def.name)?
+        .ok_or_else(|| {
+            LimboError::InternalError(format!("type {} does not resolve", type_def.name))
+        })?;
+    Ok(resolved.has_decode().then_some(resolved))
+}
+
+/// Translates the argument `arg` of an aggregate that compares stored values
+/// into `reg` as the type stores it.
+pub(crate) fn translate_aggregate_argument_stored(
+    program: &mut ProgramBuilder,
+    referenced_tables: &TableReferences,
+    arg: &ast::Expr,
+    resolved: &ResolvedType,
+    reg: usize,
+    resolver: &Resolver,
+) -> Result<()> {
+    if is_stored_table_column(arg, Some(referenced_tables), resolver) {
+        return translate_stored_column(program, Some(referenced_tables), arg, reg, resolver);
+    }
+    translate_expr(program, Some(referenced_tables), arg, reg, resolver)?;
+    emit_encode_for_comparison(
+        program,
+        &resolved.chain,
+        resolved.storage_class()?,
+        reg,
+        resolver,
+    )
+}
+
 /// The type that `value`, a value of a custom type, and each of `others` are
 /// compared as stored, one register holding `value` for all of them. None when
 /// one of the comparisons is not of stored values, or when they differ in type.

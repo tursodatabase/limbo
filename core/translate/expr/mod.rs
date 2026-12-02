@@ -109,16 +109,16 @@ pub(crate) use custom_type_operators::{
 };
 pub(crate) use custom_types::read_untyped_operand_as;
 pub(crate) use custom_types::{
+    aggregate_stored_type, in_list_forms, in_subquery_column_is_stored, is_stored_table_column,
+    is_untyped_operand, runs_custom_type_function, stored_column_type, stored_common_type,
+    stored_comparison_type, stored_values_type, takes_input_of_type,
+    translate_aggregate_argument_stored, translate_compared_stored, ComparedForm, ComparedForms,
+};
+pub(crate) use custom_types::{
     emit_coerce_rowid, emit_constraint_values_decode, emit_conversion, emit_decode,
     emit_dml_expr_index_value, emit_encode_for_comparison, emit_store_value,
     emit_trigger_decode_registers, emit_untyped_operand_store, emit_user_facing_column_value,
     translate_stored_column,
-};
-pub(crate) use custom_types::{
-    in_list_forms, in_subquery_column_is_stored, is_stored_table_column, is_untyped_operand,
-    runs_custom_type_function, stored_column_type, stored_common_type, stored_comparison_type,
-    stored_values_type, takes_input_of_type, translate_compared_stored, ComparedForm,
-    ComparedForms,
 };
 pub use emission::{
     emit_function_call, emit_literal, process_returning_clause, ReturningBufferCtx,

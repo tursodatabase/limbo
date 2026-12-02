@@ -2394,3 +2394,45 @@ expect {
     1.50|2
     2.00|2
 }
+
+@requires strict "uses STRICT tables"
+test cmp-min-max-aggregates-compare-stored-values-and-return-decoded {
+    CREATE TYPE lossy_ci(value text) BASE text ENCODE value DECODE lower(value);
+    CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, c lossy_ci) STRICT;
+    INSERT INTO t VALUES (1, 1, 'B'), (2, 1, 'a'), (3, 2, 'a'), (4, 2, 'b');
+    SELECT min(c), max(c) FROM t;
+    SELECT k, min(c), max(c) FROM t GROUP BY k ORDER BY k;
+    SELECT upper(min(c)) FROM t;
+    SELECT min(c) FROM t WHERE id > 100;
+    SELECT k, min(DISTINCT c) FROM t GROUP BY k ORDER BY k;
+}
+expect {
+    b|b
+    1|b|a
+    2|a|b
+    B
+    
+    1|b
+    2|a
+}
+
+@requires strict "uses STRICT tables"
+test cmp-min-max-aggregates-of-numeric-with-and-without-index {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, n numeric(10,2)) STRICT;
+    INSERT INTO t VALUES (1, 1, 9), (2, 1, 10.5), (3, 2, 2), (4, 2, NULL), (5, 3, NULL);
+    SELECT min(n), max(n) FROM t;
+    SELECT k, min(n), max(n) FROM t GROUP BY k ORDER BY k;
+    CREATE INDEX ti ON t(n);
+    SELECT min(n), max(n) FROM t;
+    SELECT k, min(n), max(n) FROM t GROUP BY k ORDER BY k;
+}
+expect {
+    2.00|10.50
+    1|9.00|10.50
+    2|2.00|2.00
+    3||
+    2.00|10.50
+    1|9.00|10.50
+    2|2.00|2.00
+    3||
+}
