@@ -16,11 +16,17 @@
 //! remove `tursopg_returns_wrong_result` from the name. See
 //! postgres/CONTRIBUTING.md.
 //!
+//! For some foreign key errors, tursopg gives the PostgreSQL SQLSTATE with
+//! the message of SQLite. `child_writes.rs` and `parent_writes.rs` have the
+//! gap tests of those messages. The other tests assert only the SQLSTATE of
+//! such an error.
+//!
 //! Run the tests with
 //! `cargo test -p turso_pg_tests --test integration_tests cross_schema_foreign_keys::`.
 
 mod child_writes;
 mod declarations;
+mod parent_writes;
 
 use crate::common::TempDatabase;
 use turso_core::Value;
