@@ -1376,3 +1376,19 @@ test nested-union-update {
 expect {
     1|x
 }
+
+# ============================================================================
+# Array fields and variants
+# ============================================================================
+
+# The schema is loaded again from this text, so it must keep the whole type.
+test struct-union-array-types-are-stored {
+    CREATE TYPE s7 AS STRUCT(a integer[], b text[][], e numeric(10,2));
+    CREATE TYPE u7 AS UNION(c real[], d varchar(5));
+    SELECT sql FROM __turso_internal_types WHERE name IN ('s7', 'u7') ORDER BY name;
+}
+expect {
+    CREATE TYPE s7 AS STRUCT(a integer[], b text[][], e numeric (10, 2))
+    CREATE TYPE u7 AS UNION(c real[], d varchar (5))
+}
+
