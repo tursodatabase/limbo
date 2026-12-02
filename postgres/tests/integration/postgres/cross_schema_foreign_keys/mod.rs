@@ -31,6 +31,7 @@ mod parent_writes;
 mod referential_actions;
 mod roles_and_row_security;
 mod schema_changes;
+mod self_references;
 mod transactions;
 
 use crate::common::TempDatabase;
