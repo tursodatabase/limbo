@@ -255,7 +255,7 @@ pub(super) fn try_emit_expression_index_value(
         return Ok(false);
     };
     let Some((table, index, expression_position)) =
-        selected_expression_index(expr, referenced_tables, resolver)
+        selected_expression_index(expr, referenced_tables)
     else {
         return Ok(false);
     };

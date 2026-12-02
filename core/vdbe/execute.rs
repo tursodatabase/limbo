@@ -15519,7 +15519,7 @@ fn op_parse_schema_step(state: &mut ProgramState, conn: &Arc<Connection>) -> Ins
                     }
                     // The schema already holds every stored type.
                     schema.populate_types_views_then_indices(
-                        dialect.as_ref(),
+                        &dialect,
                         &syms,
                         &[],
                         unbuilt,
@@ -17589,6 +17589,15 @@ pub fn op_drop_column(
         }
         Ok(())
     })??;
+    let dialect = conn.dialect();
+    conn.with_database_schema_mut(*db, |schema| {
+        schema.rebind_table_expressions(
+            *namespace,
+            &normalized_table_name,
+            &dialect,
+            &conn.syms.read(),
+        )
+    })??;
 
     conn.with_schema(*db, |schema| -> crate::Result<()> {
         let dropped = format!(
@@ -17727,6 +17736,15 @@ pub fn op_add_column(
         // Resolve generated column expressions and update virtual column metadata
         btree.prepare_generated_columns()?;
         Ok(())
+    })??;
+    let dialect = conn.dialect();
+    conn.with_database_schema_mut(data.db, |schema| {
+        schema.rebind_table_expressions(
+            data.namespace,
+            &normalized_table_name,
+            &dialect,
+            &conn.syms.read(),
+        )
     })??;
 
     state.pc += 1;
@@ -18012,6 +18030,15 @@ pub fn op_alter_column(
             }
         }
         Ok(())
+    })??;
+    let dialect = conn.dialect();
+    conn.with_database_schema_mut(*db, |schema| {
+        schema.rebind_table_expressions(
+            *namespace,
+            &normalized_table_name,
+            &dialect,
+            &conn.syms.read(),
+        )
     })??;
 
     if *rename {

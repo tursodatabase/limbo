@@ -16,9 +16,9 @@ use crate::translate::{
     emitter::Resolver,
     expr::expr_type::{column_type, type_of, type_ordering, ExprType, TypeEnv},
     expr::{
-        bind_self_reference, emit_stored_column, emit_table_column, translate_condition_expr,
-        translate_expr, unwrap_parens, walk_expr_mut, ConditionMetadata, SelfReference,
-        WalkControl,
+        bind_self_reference, bound_to_table, emit_stored_column, emit_table_column,
+        translate_condition_expr, translate_expr, unwrap_parens, walk_expr_mut, ConditionMetadata,
+        SelfReference, WalkControl,
     },
     insert::format_unique_violation_desc,
     plan::{ColumnUsedMask, IterationDirection, JoinedTable, Operation, Scan, TableReferences},
@@ -29,7 +29,9 @@ use crate::vdbe::builder::{CursorKey, ProgramBuilderOpts, SelfTableContext};
 use crate::vdbe::insn::{to_u32, ClearBtreeCount, Cookie};
 use crate::{bail_parse_error, LimboError, SymbolTable, MAIN_DB_ID, TEMP_DB_ID};
 use crate::{
-    schema::{BTreeTable, Index, IndexColumn, PseudoCursorType, SchemaObjectType},
+    schema::{
+        BTreeTable, BoundIndexExpressions, Index, IndexColumn, PseudoCursorType, SchemaObjectType,
+    },
     storage::pager::CreateBTreeFlags,
     util::{normalize_ident, PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX},
     vdbe::{
@@ -200,16 +202,22 @@ pub fn translate_create_index(
     // indexed terms. The terms are not checked when a nested statement such as
     // VACUUM replays the stored schema, so databases where older Turso versions
     // stored an index with a qualified column keep working.
-    if let Some(where_clause) = &where_clause {
+    let bind = |expr: &Expr, kind: SelfReference| {
+        let mut expr = expr.clone();
         bind_self_reference(
-            &mut where_clause.as_ref().clone(),
+            &mut expr,
             &table,
             TableInternalId::SELF_TABLE,
             namespace,
-            SelfReference::PartialIndexWhere,
+            kind,
             resolver,
-        )?;
-    }
+        )
+        .map(|()| expr)
+    };
+    let bound_where_clause = where_clause
+        .as_deref()
+        .map(|expr| bind(expr, SelfReference::PartialIndexWhere))
+        .transpose()?;
     for term in columns.iter().filter(|_| !connection.is_nested_stmt()) {
         let (_, base_expr) = extract_collation(&term.expr, Some(&resolver.catalog))?;
         // SQLite's sqlite3StringToId: a string alone names a column.
@@ -317,6 +325,15 @@ pub fn translate_create_index(
             )?);
         }
     }
+    // The terms were checked above. A refill of the index returns an error
+    // that the check skipped.
+    let bound = BoundIndexExpressions {
+        keys: columns
+            .iter()
+            .map(|c| Some(bind(c.expression()?, SelfReference::IndexExpression)))
+            .collect(),
+        where_clause: bound_where_clause.map(Ok),
+    };
     let idx = Arc::new(Index {
         // The name as the statement wrote it, as in SQLite.
         name: Ident::new(original_idx_name.name.as_str().to_string()),
@@ -333,6 +350,7 @@ pub fn translate_create_index(
         index_method: index_method.clone(),
         on_conflict: None,
         constraint_name: None,
+        bound: Some(bound),
     });
 
     let cmd_context = CmdContext::new(connection, resolver, database_id);
@@ -486,21 +504,9 @@ pub(crate) fn emit_refill_index(
         }],
         vec![],
     );
-    let where_clause = match &idx.where_clause {
-        Some(where_clause) => {
-            let mut where_clause = where_clause.as_ref().clone();
-            bind_self_reference(
-                &mut where_clause,
-                &Table::BTree(tbl.clone()),
-                table_ref,
-                namespace,
-                SelfReference::PartialIndexWhere,
-                resolver,
-            )?;
-            Some(where_clause)
-        }
-        None => None,
-    };
+    let where_clause = idx
+        .bound_where_clause()?
+        .map(|where_clause| bound_to_table(where_clause, table_ref));
 
     if idx
         .index_method
@@ -548,14 +554,15 @@ pub(crate) fn emit_refill_index(
         }
 
         let start_reg = program.alloc_registers(columns.len() + 1);
-        for (i, col) in columns.iter().enumerate() {
+        for i in 0..columns.len() {
             emit_index_column_value_from_cursor(
                 program,
                 resolver,
                 &mut table_references,
                 table_cursor_id,
                 tbl,
-                col,
+                idx,
+                i,
                 start_reg + i,
             )?;
         }
@@ -648,14 +655,15 @@ pub(crate) fn emit_refill_index(
         }
 
         let start_reg = program.alloc_registers(columns.len() + 1);
-        for (i, col) in columns.iter().enumerate() {
+        for i in 0..columns.len() {
             emit_index_column_value_from_cursor(
                 program,
                 resolver,
                 &mut table_references,
                 table_cursor_id,
                 tbl,
-                col,
+                idx,
+                i,
                 start_reg + i,
             )?;
         }
@@ -1240,30 +1248,25 @@ fn resolve_index_column<'a>(
     Some((pos, column_name, column))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_index_column_value_from_cursor(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     table_references: &mut TableReferences,
     table_cursor_id: usize,
     table: &BTreeTable,
-    idx_col: &IndexColumn,
+    index: &Index,
+    pos: usize,
     dest_reg: usize,
 ) -> crate::Result<()> {
-    let target = table_references
+    let table_ref_id = table_references
         .joined_tables()
         .first()
-        .expect("CREATE INDEX reads one table");
-    let table_ref_id = target.internal_id;
-    if let Some(expr) = idx_col.expression() {
-        let mut expr = expr.clone();
-        bind_self_reference(
-            &mut expr,
-            &target.table,
-            table_ref_id,
-            target.namespace,
-            SelfReference::IndexExpression,
-            resolver,
-        )?;
+        .expect("CREATE INDEX reads one table")
+        .internal_id;
+    let idx_col = &index.columns[pos];
+    if let Some(expr) = index.bound_key_expr(pos)? {
+        let expr = bound_to_table(expr, table_ref_id);
         let self_table_context = SelfTableContext::ForSelect {
             table_ref_id,
             referenced_tables: table_references.clone(),

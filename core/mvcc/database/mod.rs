@@ -10382,7 +10382,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             )?;
         }
         fresh.populate_types_views_then_indices(
-            connection.dialect().as_ref(),
+            &connection.dialect(),
             &syms,
             type_sqls,
             unbuilt,

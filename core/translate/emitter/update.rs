@@ -27,11 +27,10 @@ use crate::{
         },
         eqp::eqp_detail_for_table_op,
         expr::{
-            bind_self_reference, emit_constraint_values_decode, emit_dml_expr_index_value,
-            emit_returning_results, emit_returning_scan_back, emit_table_column,
-            restore_returning_row_image_in_cache, seed_returning_row_image_in_cache,
-            translate_expr, translate_expr_no_constant_opt, walk_expr, NoConstantOptReason,
-            ReturningBufferCtx, SelfReference, WalkControl,
+            emit_constraint_values_decode, emit_dml_expr_index_value, emit_returning_results,
+            emit_returning_scan_back, emit_table_column, restore_returning_row_image_in_cache,
+            seed_returning_row_image_in_cache, translate_expr, translate_expr_no_constant_opt,
+            walk_expr, NoConstantOptReason, ReturningBufferCtx, WalkControl,
         },
         fkeys::{
             affected_parent_fks_for_update, emit_fk_child_update_counters,
@@ -859,14 +858,15 @@ fn emit_replace_delete<'a>(
         let other_num_regs = other_index.columns.len() + 1;
         let other_start_reg = program.alloc_registers(other_num_regs);
 
-        for (reg_offset, column_index) in other_index.columns.iter().enumerate() {
+        for reg_offset in 0..other_index.columns.len() {
             emit_index_column_value_old_image(
                 program,
                 &t_ctx.resolver,
                 table_references,
                 target_table_cursor_id,
                 internal_id,
-                column_index,
+                other_index,
+                reg_offset,
                 other_start_reg + reg_offset,
             )?;
         }
@@ -2017,28 +2017,28 @@ fn emit_update_insns<'a>(
             // changes the rowid.
             let mut relevant_checks: Vec<CheckConstraint> = Vec::new();
             for check in &btree_table.check_constraints {
-                let mut expr = check.expr.clone();
-                bind_self_reference(
-                    &mut expr,
-                    &target_table.table,
-                    target_table.internal_id,
-                    target_table.namespace,
-                    SelfReference::Check,
-                    &t_ctx.resolver,
-                )?;
                 let mut reads_changed = false;
-                walk_expr(&expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
-                    reads_changed |= match e {
-                        ast::Expr::Column {
-                            column,
-                            is_rowid_alias,
-                            ..
-                        } => affected_columns.get(*column) || (*is_rowid_alias && updates_rowid),
-                        ast::Expr::RowId { .. } => updates_rowid,
-                        _ => false,
-                    };
-                    Ok(WalkControl::Continue)
-                })?;
+                walk_expr(
+                    check.bound_expr()?,
+                    &mut |e: &ast::Expr| -> Result<WalkControl> {
+                        reads_changed |= match e {
+                            ast::Expr::Column {
+                                column,
+                                is_rowid_alias,
+                                table: _table,
+                                database: _database,
+                            } => {
+                                affected_columns.get(*column) || (*is_rowid_alias && updates_rowid)
+                            }
+                            ast::Expr::RowId {
+                                table: _table,
+                                database: _database,
+                            } => updates_rowid,
+                            _ => false,
+                        };
+                        Ok(WalkControl::Continue)
+                    },
+                )?;
                 if reads_changed {
                     relevant_checks.push(check.clone());
                 }
@@ -2609,11 +2609,8 @@ fn emit_update_index_and_fk_checks(
             // allowing resolve_union_from_column to find type definitions for custom type
             // functions like union_tag() in the WHERE clause.
             let new_where_expr = index
-                .where_clause
-                .as_ref()
-                .expect("checked where clause to exist")
-                .as_ref()
-                .clone();
+                .bound_where_clause()?
+                .expect("checked where clause to exist");
             let columns = target_table.table.columns();
             let column_regs: Vec<usize> = columns
                 .iter()
@@ -2632,7 +2629,6 @@ fn emit_update_index_and_fk_checks(
                 program,
                 &t_ctx.resolver,
                 new_where_expr,
-                crate::translate::expr::SelfReference::PartialIndexWhere,
                 columns,
                 &column_regs,
                 effective_rowid_reg,
@@ -2653,14 +2649,15 @@ fn emit_update_index_and_fk_checks(
         let idx_start_reg = program.alloc_registers(num_cols + 1);
         let rowid_reg = effective_rowid_reg;
 
-        for (i, col) in index.columns.iter().enumerate() {
+        for i in 0..index.columns.len() {
             emit_index_column_value_new_image(
                 program,
                 &t_ctx.resolver,
                 target_table.table.columns(),
                 start,
                 rowid_reg,
-                col,
+                index,
+                i,
                 idx_start_reg + i,
                 layout,
                 &target_table
@@ -3035,14 +3032,15 @@ fn emit_update_index_and_fk_checks(
 
         let num_regs = index.columns.len() + 1;
         let delete_start_reg = program.alloc_registers(num_regs);
-        for (reg_offset, column_index) in index.columns.iter().enumerate() {
+        for reg_offset in 0..index.columns.len() {
             emit_index_column_value_old_image(
                 program,
                 &t_ctx.resolver,
                 table_references,
                 target_table_cursor_id,
                 internal_id,
-                column_index,
+                index,
+                reg_offset,
                 delete_start_reg + reg_offset,
             )?;
         }

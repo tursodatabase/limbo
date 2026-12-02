@@ -169,7 +169,7 @@ fn emit_query_loops<'a>(
         .is_some_and(|gb| !gb.exprs.is_empty());
     let is_ungrouped_aggregation = !plan.aggregates.is_empty() && !has_group_by_exprs;
     if is_ungrouped_aggregation {
-        let columns = columns_read_after_ungrouped_aggregation(plan, &t_ctx.resolver)?;
+        let columns = columns_read_after_ungrouped_aggregation(plan)?;
         if !columns.is_empty() {
             // NULL at the start of each run, so that a run where no row
             // reaches the aggregates does not read an earlier run's values.
@@ -589,7 +589,6 @@ pub(crate) fn emit_materialized_build_inputs(
             &spec.key_exprs,
             &spec.payload_columns,
             &build_inputs,
-            resolver,
         )?;
 
         // Make the materialization plan show up as a subtree in EXPLAIN QUERY PLAN output.
@@ -942,7 +941,6 @@ fn build_materialized_build_input_plan(
     key_exprs: &[Expr],
     payload_columns: &[MaterializedColumnRef],
     materialized_build_inputs: &HashMap<usize, MaterializedBuildInput>,
-    resolver: &Resolver,
 ) -> Result<SelectPlan> {
     // Build a materialization subplan that only includes the join prefix
     // (all tables prior to the probe + the build table). The resulting plan
@@ -1105,7 +1103,6 @@ fn build_materialized_build_input_plan(
                 joined_table,
                 &mut where_clause,
                 is_outer_join,
-                resolver,
             );
         }
     }

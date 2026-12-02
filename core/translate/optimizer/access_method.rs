@@ -307,6 +307,28 @@ pub(super) fn choose_best_btree_candidate(
         {
             continue;
         }
+        // A partial index whose WHERE clause does not bind is not usable.
+        let partial_selectivity = match candidate
+            .index
+            .as_ref()
+            .filter(|index| index.where_clause.is_some())
+        {
+            Some(index) => {
+                let Some(selectivity) =
+                    super::constraints::estimate_partial_index_where_selectivity(
+                        index,
+                        rhs_table,
+                        schema,
+                        available_indexes,
+                        params,
+                    )
+                else {
+                    continue;
+                };
+                Some(selectivity)
+            }
+            None => None,
+        };
         has_valid_candidate = true;
 
         let index_info = match candidate.index.as_ref() {
@@ -400,21 +422,9 @@ pub(super) fn choose_best_btree_candidate(
         // values pass the index's WHERE clause. Discount the row count estimate
         // accordingly so the cost model recognizes the partial index as cheaper
         // than a full table scan.
-        let candidate_base_row_count = match candidate
-            .index
-            .as_ref()
-            .and_then(|idx| idx.where_clause.as_ref())
-        {
-            Some(where_expr) => {
-                let selectivity = super::constraints::estimate_partial_index_where_selectivity(
-                    where_expr.as_ref(),
-                    rhs_table,
-                    schema,
-                    available_indexes,
-                    params,
-                    resolver,
-                )
-                .clamp(1e-6, 1.0);
+        let candidate_base_row_count = match partial_selectivity {
+            Some(selectivity) => {
+                let selectivity = selectivity.clamp(1e-6, 1.0);
                 RowCountEstimate::AnalyzeStats((*base_row_count * selectivity).max(1.0))
             }
             None => base_row_count,
@@ -562,9 +572,8 @@ fn consume_partial_index_predicate_terms(
     index: &Index,
     rhs_table: &JoinedTable,
     where_clause: &[WhereTerm],
-    resolver: &Resolver,
 ) -> Result<()> {
-    let predicate_terms = partial_index_predicate_terms(index, rhs_table, where_clause, resolver)
+    let predicate_terms = partial_index_predicate_terms(index, rhs_table, where_clause)
         .expect("selected partial index predicate must be implied by query");
     for term_idx in predicate_terms {
         consumed.set(term_idx)?;
@@ -988,7 +997,6 @@ fn find_best_access_method_for_btree<'a>(
             index,
             rhs_table,
             where_clause,
-            resolver,
         )?;
     }
     let mut best_access_method = AccessMethod {
@@ -1128,7 +1136,6 @@ fn find_best_access_method_for_btree<'a>(
                         index,
                         rhs_table,
                         where_clause,
-                        resolver,
                     )?;
                 }
             }
@@ -2298,6 +2305,7 @@ fn materialized_subquery_ephemeral_index(
         index_method: None,
         on_conflict: None,
         constraint_name: None,
+        bound: None,
     }))
 }
 

@@ -5,7 +5,7 @@
 //! schema with `PRAGMA writable_schema`, and an extension can add functions
 //! that a later connection does not have.
 
-use crate::common::{ExecRows, TempDatabase};
+use crate::common::{limbo_exec_rows, sqlite_exec_rows, ExecRows, TempDatabase};
 use tempfile::TempDir;
 
 /// Makes a database with SQLite: runs `create`, then replaces `from` with `to`
@@ -25,8 +25,9 @@ fn sqlite_database(dir: &TempDir, create: &str, name: &str, from: &str, to: &str
 }
 
 /// As in SQLite, ALTER TABLE DROP COLUMN works on a table whose index
-/// expression or CHECK constraint calls a function that the connection does
-/// not have, when the dropped column is not in the expression.
+/// expression, partial index WHERE clause or CHECK constraint calls a function
+/// that the connection does not have, when the dropped column is not in the
+/// expression. DROP COLUMN of a column in the expression fails.
 #[test]
 fn test_drop_column_with_unknown_function_in_schema() {
     let cases = [
@@ -47,7 +48,19 @@ fn test_drop_column_with_unknown_function_in_schema() {
     for (create, name) in cases {
         let dir = TempDir::new().unwrap();
         let db = sqlite_database(&dir, create, name, "abs(a)", "nofunc(a)");
+
+        // SQLite, which does not have the function either, makes the same
+        // decisions.
+        let copy = dir.path().join("sqlite_copy.db");
+        std::fs::copy(dir.path().join("stored_schema_exprs.db"), &copy).unwrap();
+        let sqlite = rusqlite::Connection::open(&copy).unwrap();
+        assert!(sqlite.execute_batch("ALTER TABLE t DROP COLUMN a").is_err());
+        sqlite.execute_batch("ALTER TABLE t DROP COLUMN c").unwrap();
+        drop(sqlite);
+
         let conn = db.connect_limbo();
+        let err = conn.execute("ALTER TABLE t DROP COLUMN a").unwrap_err();
+        assert!(err.to_string().contains("drop column"), "{create}: {err}");
 
         let rows: Vec<(i64, i64, i64)> = conn.exec_rows("SELECT a, b, c FROM t");
         assert_eq!(rows, vec![(1, 2, 3)], "{create}");
@@ -97,4 +110,190 @@ fn test_check_and_partial_index_with_missing_column_open() {
             "{create}: {err}"
         );
     }
+}
+
+/// As in SQLite, a statement that does not evaluate a CHECK constraint, an
+/// index expression or a partial index WHERE clause works when that
+/// expression calls a function that the connection does not have: an UPDATE
+/// of another column, and ADD COLUMN and DROP COLUMN of another column.
+#[test]
+fn test_unknown_function_in_schema_not_evaluated() {
+    let cases = [
+        (
+            "CREATE TABLE t(a, b, CHECK(abs(a) > 0)); INSERT INTO t VALUES (1, 2);",
+            "t",
+            "UPDATE t SET b = 3",
+        ),
+        (
+            "CREATE TABLE t(a, b); CREATE INDEX ip ON t(a) WHERE abs(a) > 0;
+             INSERT INTO t VALUES (1, 2);",
+            "ip",
+            "UPDATE t SET b = 3",
+        ),
+        (
+            "CREATE TABLE t(a, b); CREATE INDEX ie ON t(abs(b)); INSERT INTO t VALUES (1, 2);",
+            "ie",
+            "UPDATE t SET a = 1",
+        ),
+    ];
+    for (create, name, update) in cases {
+        let dir = TempDir::new().unwrap();
+        let db = sqlite_database(&dir, create, name, "abs(", "nofunc(");
+        let conn = db.connect_limbo();
+
+        conn.execute(update)
+            .unwrap_or_else(|err| panic!("{create}: {err}"));
+        conn.execute("ALTER TABLE t ADD COLUMN u")
+            .unwrap_or_else(|err| panic!("{create}: {err}"));
+        conn.execute("ALTER TABLE t DROP COLUMN u")
+            .unwrap_or_else(|err| panic!("{create}: {err}"));
+        let rows: Vec<(i64, i64)> = conn.exec_rows("SELECT a, b FROM t");
+        let expected = if update.contains("SET b") { 3 } else { 2 };
+        assert_eq!(rows, vec![(1, expected)], "{create}");
+    }
+}
+
+/// In MVCC mode, a connection that loads the schema at open and a connection
+/// that sees a schema change from another connection both use the CHECK
+/// constraints and index expressions of the table.
+#[test]
+fn test_mvcc_schema_expressions_after_reopen_and_schema_change() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("mvcc_schema_exprs.db");
+    let open = || {
+        crate::common::TempDatabase::builder()
+            .with_db_path(&path)
+            .with_mvcc(true)
+            .build()
+    };
+    {
+        let db = open();
+        let conn = db.connect_limbo();
+        conn.execute("CREATE TABLE t(a, b, CHECK(a >= 0))").unwrap();
+        conn.execute("CREATE INDEX ie ON t(a + b)").unwrap();
+        conn.execute("INSERT INTO t VALUES (1, 2)").unwrap();
+        conn.close().unwrap();
+    }
+    let db = open();
+    let conn1 = db.connect_limbo();
+    let conn2 = db.connect_limbo();
+    conn2.execute("SELECT 1").unwrap();
+    conn1
+        .execute("CREATE INDEX ip ON t(b) WHERE a > 0")
+        .unwrap();
+    for conn in [&conn1, &conn2] {
+        let err = conn.execute("INSERT INTO t VALUES (-1, 5)").unwrap_err();
+        assert!(err.to_string().contains("CHECK constraint failed"), "{err}");
+        conn.execute("UPDATE t SET b = b + 1").unwrap();
+        let rows: Vec<(i64,)> = conn.exec_rows("SELECT a FROM t WHERE a + b = a + b");
+        assert_eq!(rows, vec![(1,)]);
+        let rows: Vec<(String,)> = conn.exec_rows("PRAGMA integrity_check");
+        assert_eq!(rows, vec![("ok".to_string(),)]);
+    }
+}
+
+/// SQLite accepts `CREATE INDEX i ON t(date('now'))`: only a statement that
+/// computes the key fails. The schema keeps the bind error of such a key or
+/// partial index WHERE clause. Each planner path must then not use that key
+/// or index, and queries return the rows that SQLite returns: ORDER BY,
+/// WHERE, GROUP BY, a covering index and a partial index. Before, ORDER BY
+/// read a key that did not bind as a table column and panicked.
+#[test]
+fn test_planner_skips_index_key_that_does_not_bind() {
+    // The table has rows. SQLite refuses to write a row to these indexes, so
+    // the indexes are made with abs() and the schema text is then changed.
+    let create = "CREATE TABLE t(a, b);
+        INSERT INTO t VALUES (3, 'x'), (1, 'y'), (2, 'x');
+        CREATE INDEX ie ON t(abs(b));
+        CREATE INDEX ic ON t(a, abs(a));
+        CREATE INDEX ip ON t(b) WHERE abs(a) > 0;
+        PRAGMA writable_schema = ON;
+        UPDATE sqlite_schema SET sql = replace(sql, 'abs(b)', 'date(''now'')') WHERE name = 'ie';
+        UPDATE sqlite_schema SET sql = replace(sql, 'abs(a))', 'date(''now''))') WHERE name = 'ic';
+        UPDATE sqlite_schema SET sql = replace(sql, 'abs(a) > 0', 'date(''now'') > ''2000''')
+            WHERE name = 'ip';";
+    let queries = [
+        // ORDER BY: ie has no key that binds; ic has one before the key that
+        // does not bind.
+        "SELECT a FROM t ORDER BY a",
+        "SELECT a FROM t ORDER BY a DESC",
+        "SELECT a, b FROM t ORDER BY a, b",
+        "SELECT a FROM t INDEXED BY ic ORDER BY a, b",
+        "SELECT a FROM t ORDER BY date('now'), a",
+        // WHERE on the column and on the expression.
+        "SELECT a FROM t WHERE a = 2",
+        "SELECT a FROM t WHERE a > 1 ORDER BY a",
+        "SELECT a FROM t WHERE date('now') > '2000' ORDER BY a",
+        "SELECT a FROM t INDEXED BY ic WHERE a = 1",
+        // GROUP BY.
+        "SELECT a, count(*) FROM t GROUP BY a",
+        "SELECT a, b, count(*) FROM t GROUP BY a, b",
+        "SELECT b, count(*) FROM t GROUP BY b",
+        "SELECT date('now') > '2000', count(*) FROM t GROUP BY date('now')",
+        // A covering index: ic holds a and the key of date('now').
+        "SELECT a, date('now') > '2000' FROM t WHERE a = 1",
+        "SELECT a, date('now') > '2000' FROM t ORDER BY a",
+        // A partial index whose WHERE clause does not bind.
+        "SELECT b FROM t WHERE b = 'x' AND date('now') > '2000' ORDER BY b",
+        "SELECT count(*) FROM t WHERE b = 'x'",
+        "SELECT DISTINCT a FROM t ORDER BY a",
+        "SELECT max(a), min(a), count(*) FROM t",
+    ];
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("unbound_keys.db");
+    let sqlite = rusqlite::Connection::open(&path).unwrap();
+    sqlite.execute_batch(create).unwrap();
+    drop(sqlite);
+    // SQLite reads a copy, so that both read the same file.
+    let copy = dir.path().join("sqlite_copy.db");
+    std::fs::copy(&path, &copy).unwrap();
+    let sqlite = rusqlite::Connection::open(&copy).unwrap();
+    let db = TempDatabase::new_with_existent(&path);
+    let conn = db.connect_limbo();
+
+    for query in queries {
+        let expected = sqlite_exec_rows(&sqlite, query);
+        let rows = limbo_exec_rows(&conn, query);
+        assert_eq!(rows, expected, "{query}");
+    }
+
+    // A forced partial index that the query cannot use.
+    let query = "SELECT b FROM t INDEXED BY ip WHERE date('now') > '2000'";
+    let sqlite_err = sqlite.prepare(query).unwrap_err();
+    assert!(sqlite_err.to_string().contains("no query solution"));
+    let err = conn.prepare(query).unwrap_err();
+    assert!(err.to_string().contains("no query solution"), "{err}");
+
+    // A statement that computes a key fails, as in SQLite.
+    for write in [
+        "INSERT INTO t VALUES (5, 'z')",
+        "UPDATE t SET b = b",
+        "DELETE FROM t WHERE a = 1",
+    ] {
+        assert!(sqlite.execute_batch(write).is_err(), "{write}");
+        let err = conn.execute(write).unwrap_err();
+        assert!(
+            err.to_string().contains("non-deterministic"),
+            "{write}: {err}"
+        );
+    }
+}
+
+/// The schema that SQLite makes with `CREATE INDEX i ON t(date('now'))` on an
+/// empty table. Before, `ORDER BY a` read the key of `i` as a table column
+/// and panicked.
+#[test]
+fn test_order_by_with_index_on_non_deterministic_function() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("date_now_index.db");
+    let sqlite = rusqlite::Connection::open(&path).unwrap();
+    sqlite
+        .execute_batch("CREATE TABLE t(a, b); CREATE INDEX i ON t(date('now'));")
+        .unwrap();
+    drop(sqlite);
+    let db = TempDatabase::new_with_existent(&path);
+    let conn = db.connect_limbo();
+    let rows: Vec<(i64,)> = conn.exec_rows("SELECT a FROM t ORDER BY a");
+    assert_eq!(rows, vec![]);
 }

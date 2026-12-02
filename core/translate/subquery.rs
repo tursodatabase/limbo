@@ -584,6 +584,7 @@ fn finish_in_subquery_plan(
         index_method: None,
         on_conflict: None,
         constraint_name: None,
+        bound: None,
     });
 
     let cursor_id = program.alloc_cursor_id(CursorType::BTreeIndex(ephemeral_index.clone()));

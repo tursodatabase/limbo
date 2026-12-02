@@ -514,7 +514,6 @@ fn partition_residual_multi_or_exprs(
     lhs_mask: &TableMask,
     table_references: &TableReferences,
     subqueries: &[NonFromClauseSubquery],
-    resolver: &Resolver,
 ) -> Result<Option<MultiOrResidualPrePostFilters>> {
     let mut consumed = vec![false; branch_terms.len()];
     match access {
@@ -540,7 +539,7 @@ fn partition_residual_multi_or_exprs(
     if let Some(index) = index {
         if index.where_clause.is_some() {
             let Some(predicate_terms) =
-                partial_index_predicate_terms(index, rhs_table, branch_terms, resolver)
+                partial_index_predicate_terms(index, rhs_table, branch_terms)
             else {
                 return Ok(None);
             };
@@ -941,8 +940,7 @@ fn analyze_and_terms_for_multi_index(
             // An unproven partial index cannot be the single-index alternative
             // that suppresses intersection planning.
             if index.where_clause.is_some()
-                && partial_index_predicate_terms(index, table_reference, where_clause, resolver)
-                    .is_none()
+                && partial_index_predicate_terms(index, table_reference, where_clause).is_none()
             {
                 continue;
             }
@@ -1119,7 +1117,6 @@ pub fn consider_multi_index_union<'a>(
                     lhs_mask,
                     table_references,
                     subqueries,
-                    resolver,
                 )?
                 else {
                     return Ok(None);
@@ -1567,6 +1564,7 @@ mod tests {
                 index_method: None,
                 on_conflict: None,
                 constraint_name: None,
+                bound: None,
             })]),
         );
 
@@ -1719,6 +1717,7 @@ mod tests {
                 index_method: None,
                 on_conflict: None,
                 constraint_name: None,
+                bound: None,
             })]),
         );
 
@@ -1832,6 +1831,7 @@ mod tests {
                 index_method: None,
                 on_conflict: None,
                 constraint_name: None,
+                bound: None,
             })]),
         );
 
@@ -2018,6 +2018,7 @@ mod tests {
                 index_method: None,
                 on_conflict: None,
                 constraint_name: None,
+                bound: None,
             })]),
         );
 

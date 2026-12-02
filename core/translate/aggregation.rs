@@ -228,10 +228,7 @@ pub fn emit_ungrouped_aggregation<'a>(
 /// Columns of an outer query are left out: the outer row does not change while
 /// this loop runs, so they are read directly, also when no row reaches the
 /// aggregates.
-pub fn columns_read_after_ungrouped_aggregation(
-    plan: &SelectPlan,
-    resolver: &Resolver,
-) -> Result<Vec<ast::Expr>> {
+pub fn columns_read_after_ungrouped_aggregation(plan: &SelectPlan) -> Result<Vec<ast::Expr>> {
     let mut columns: Vec<ast::Expr> = Vec::new();
     let mut add_column = |column: &ast::Expr| {
         if !columns.iter().any(|c| exprs_are_equivalent(c, column)) {
@@ -261,9 +258,7 @@ pub fn columns_read_after_ungrouped_aggregation(
                 // register, not from the index cursor, which no longer points
                 // at the row. Its columns may not be readable at all when the
                 // index covers the query and the table cursor is not open.
-                _ if selected_expression_index(expr, &plan.table_references, resolver)
-                    .is_some() =>
-                {
+                _ if selected_expression_index(expr, &plan.table_references).is_some() => {
                     add_column(expr);
                     Ok(WalkControl::SkipChildren)
                 }

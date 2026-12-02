@@ -14,12 +14,12 @@ use super::insert::column_default_expr;
 use crate::alloc::{TryClone, TursoIteratorExt};
 use crate::error::{SQLITE_CONSTRAINT_PRIMARYKEY, SQLITE_ERROR};
 use crate::namespace::{NamespaceId, NamespaceRef};
-use crate::schema::{BTreeTable, Column, ColumnLayout, IndexColumn, ROWID_SENTINEL};
+use crate::schema::{BTreeTable, Column, ColumnLayout, ROWID_SENTINEL};
 use crate::translate::emitter::{
     emit_check_constraints, emit_make_record, RegisterColumn, UpdateRowSource,
 };
 use crate::translate::expand::CteScope;
-use crate::translate::expr::{bind_self_reference, unwrap_parens, BindScope, SelfReference};
+use crate::translate::expr::{unwrap_parens, BindScope};
 use crate::translate::expression_index::expression_index_column_usage;
 use crate::translate::fkeys::{
     affected_parent_fks_for_update, emit_fk_child_update_counters, emit_fk_update_parent_actions,
@@ -123,7 +123,6 @@ fn upsert_index_is_affected(
     idx: &Index,
     directly_changed_cols: &ColumnMask,
     rowid_changed: bool,
-    resolver: &Resolver,
 ) -> crate::Result<bool> {
     if rowid_changed {
         return Ok(true);
@@ -134,19 +133,13 @@ fn upsert_index_is_affected(
         None => directly_changed_cols.try_clone()?,
     };
     let mut referenced_cols = ColumnUsedMask::default();
-    let schema_exprs = idx
-        .where_clause
-        .iter()
-        .map(|expr| (expr, SelfReference::PartialIndexWhere))
-        .chain(idx.columns.iter().filter_map(|ic| {
-            ic.expr
-                .as_ref()
-                .map(|expr| (expr, SelfReference::IndexExpression))
-        }));
-    for (expr, kind) in schema_exprs {
-        referenced_cols.union_with(&expression_index_column_usage(
-            expr, kind, target, resolver,
-        )?)?;
+    for pos in 0..idx.columns.len() {
+        if let Some(expr) = idx.index_column_expr(pos)? {
+            referenced_cols.union_with(&expression_index_column_usage(expr))?;
+        }
+    }
+    if let Some(expr) = idx.bound_where_clause()? {
+        referenced_cols.union_with(&expression_index_column_usage(expr))?;
     }
     for ic in idx.columns.iter().filter(|ic| ic.expr.is_none()) {
         referenced_cols.set(ic.pos_in_table)?;
@@ -232,18 +225,6 @@ pub fn resolve_upsert_target(
         bound.push(expr);
     }
     let target_where = target.where_clause.is_some().then(|| bound.pop()).flatten();
-    let bind_schema_expr = |expr: &ast::Expr, kind| -> crate::Result<ast::Expr> {
-        let mut expr = expr.clone();
-        bind_self_reference(
-            &mut expr,
-            table,
-            ast::TableInternalId::SELF_TABLE,
-            namespace,
-            kind,
-            resolver,
-        )?;
-        Ok(expr)
-    };
 
     // Each target without its parentheses, and the collation it names.
     let targets = bound
@@ -282,20 +263,16 @@ pub fn resolve_upsert_target(
         if !idx.unique || idx.columns.len() != targets.len() {
             continue;
         }
-        if let Some(index_where) = &idx.where_clause {
-            let index_where = bind_schema_expr(index_where, SelfReference::PartialIndexWhere)?;
+        if let Some(index_where) = idx.bound_where_clause()? {
             if !target_where
                 .as_ref()
-                .is_some_and(|target_where| exprs_are_equivalent(target_where, &index_where))
+                .is_some_and(|target_where| exprs_are_equivalent(target_where, index_where))
             {
                 continue;
             }
         }
-        for ic in &idx.columns {
-            let key = ic
-                .expression()
-                .map(|expr| bind_schema_expr(expr, SelfReference::IndexExpression))
-                .transpose()?;
+        for (pos, ic) in idx.columns.iter().enumerate() {
+            let key = idx.bound_key_expr(pos)?;
             let key_collation = ic.collation.to_string();
             let is_key = |(target, collation): &(&ast::Expr, Option<&str>)| {
                 collation.is_none_or(|c| c.eq_ignore_ascii_case(&key_collation))
@@ -1140,7 +1117,6 @@ pub fn emit_upsert(
                         idx,
                         &directly_changed_cols,
                         rowid_changed,
-                        resolver,
                     )
                     .map(|affected| affected.then_some(idx))
                     .transpose()
@@ -1239,7 +1215,6 @@ pub fn emit_upsert(
                 &idx_meta,
                 &directly_changed_cols,
                 rowid_changed,
-                resolver,
             )? {
                 continue; // skip untouched index completely
             }
@@ -1274,12 +1249,12 @@ pub fn emit_upsert(
             // NEW key (use NEW rowid if present)
             let ins = program.alloc_registers(k + 1);
             for (i, ic) in idx_meta.columns.iter().enumerate() {
-                if ic.expression().is_some() {
+                if let Some(expr) = idx_meta.bound_key_expr(i)? {
                     emit_upsert_expr_index_value(
                         program,
                         resolver,
                         table,
-                        ic,
+                        expr,
                         new_start,
                         new_rowid,
                         ins + i,
@@ -1402,12 +1377,12 @@ pub fn emit_upsert(
             // DELETE old key
             let del = program.alloc_registers(k + 1);
             for (i, ic) in pending.idx_meta.columns.iter().enumerate() {
-                if ic.expression().is_some() {
+                if let Some(expr) = pending.idx_meta.bound_key_expr(i)? {
                     emit_upsert_expr_index_value(
                         program,
                         resolver,
                         table,
-                        ic,
+                        expr,
                         before,
                         ctx.conflict_rowid_reg,
                         del + i,
@@ -1951,10 +1926,9 @@ fn eval_partial_pred_for_row_image(
     resolver: &Resolver,
     layout: &ColumnLayout,
 ) -> crate::Result<Option<usize>> {
-    let Some(where_expr) = &idx.where_clause else {
+    let Some(expr) = idx.bound_where_clause()? else {
         return Ok(None);
     };
-    let expr = where_expr.as_ref().clone();
     let columns = table.columns();
     let bt = table.require_btree()?;
 
@@ -1975,7 +1949,6 @@ fn eval_partial_pred_for_row_image(
         prg,
         resolver,
         expr,
-        crate::translate::expr::SelfReference::PartialIndexWhere,
         columns,
         &column_regs,
         rowid_reg,
@@ -1990,14 +1963,12 @@ fn emit_upsert_expr_index_value(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     table: &Table,
-    idx_col: &IndexColumn,
+    expr: &ast::Expr,
     row_start: usize,
     rowid_reg: usize,
     dest_reg: usize,
     layout: &ColumnLayout,
 ) -> crate::Result<()> {
-    let expr = idx_col.expression().expect("caller checked is_some");
-    let expr = expr.clone();
     let columns = table.columns();
     let bt = table.require_btree()?;
 
@@ -2016,7 +1987,6 @@ fn emit_upsert_expr_index_value(
         program,
         resolver,
         expr,
-        crate::translate::expr::SelfReference::IndexExpression,
         columns,
         &column_regs,
         rowid_reg,

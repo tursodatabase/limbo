@@ -17,8 +17,8 @@ use crate::turso_debug_assert;
 use crate::{
     error::{SQLITE_CONSTRAINT_NOTNULL, SQLITE_CONSTRAINT_PRIMARYKEY},
     schema::{
-        self, BTreeCharacteristics, BTreeTable, ColDef, ColDefFlags, Column, Index, IndexColumn,
-        ResolvedFkRef, Table, SQLITE_SEQUENCE_TABLE_NAME,
+        self, BTreeCharacteristics, BTreeTable, ColDef, ColDefFlags, Column, Index, ResolvedFkRef,
+        Table, SQLITE_SEQUENCE_TABLE_NAME,
     },
     sync::Arc,
     translate::{
@@ -1521,10 +1521,9 @@ fn emit_partial_index_check(
     insertion: &Insertion,
     table: &Arc<BTreeTable>,
 ) -> Result<Option<BranchOffset>> {
-    let Some(where_clause) = &index.where_clause else {
+    let Some(expr) = index.bound_where_clause()? else {
         return Ok(None);
     };
-    let expr = where_clause.as_ref().clone();
     let columns: Vec<Column> = insertion
         .col_mappings
         .iter()
@@ -1546,7 +1545,6 @@ fn emit_partial_index_check(
         program,
         resolver,
         expr,
-        crate::translate::expr::SelfReference::PartialIndexWhere,
         &columns,
         &column_regs,
         insertion.key_register(),
@@ -1593,13 +1591,14 @@ fn emit_commit_phase(
         let idx_start_reg = program.alloc_registers(num_cols + 1);
 
         // Build [key cols..., rowid] from insertion registers
-        for (i, idx_col) in index.columns.iter().enumerate() {
+        for i in 0..index.columns.len() {
             emit_index_column_value_for_insert(
                 program,
                 resolver,
                 insertion,
                 ctx.table,
-                idx_col,
+                index,
+                i,
                 idx_start_reg + i,
             )?;
         }
@@ -3353,13 +3352,14 @@ fn emit_index_uniqueness_check(
 
     // build unpacked key [idx_start_reg .. idx_start_reg+num_cols-1], and rowid in last reg,
     // copy each index column from the table's column registers into these scratch regs
-    for (i, idx_col) in index.columns.iter().enumerate() {
+    for i in 0..index.columns.len() {
         emit_index_column_value_for_insert(
             program,
             resolver,
             insertion,
             ctx.table,
-            idx_col,
+            index,
+            i,
             idx_start_reg + i,
         )?;
     }
@@ -4113,11 +4113,12 @@ fn emit_index_column_value_for_insert(
     resolver: &Resolver,
     insertion: &Insertion,
     table: &Arc<BTreeTable>,
-    idx_col: &IndexColumn,
+    index: &Index,
+    pos: usize,
     dest_reg: usize,
 ) -> Result<()> {
-    if let Some(expr) = idx_col.expression() {
-        let expr = expr.clone();
+    let idx_col = &index.columns[pos];
+    if let Some(expr) = index.bound_key_expr(pos)? {
         let columns: Vec<Column> = insertion
             .col_mappings
             .iter()
@@ -4138,7 +4139,6 @@ fn emit_index_column_value_for_insert(
             program,
             resolver,
             expr,
-            crate::translate::expr::SelfReference::IndexExpression,
             &columns,
             &column_regs,
             insertion.key_register(),
@@ -4452,14 +4452,15 @@ fn emit_replace_delete_conflicting_row(
         let num_regs = index.columns.len() + 1;
         let start_reg = program.alloc_registers(num_regs);
 
-        for (reg_offset, column_index) in index.columns.iter().enumerate() {
+        for reg_offset in 0..index.columns.len() {
             emit_index_column_value_old_image(
                 program,
                 resolver,
                 table_references,
                 main_cursor_id,
                 table_internal_id,
-                column_index,
+                &index,
+                reg_offset,
                 start_reg + reg_offset,
             )?;
         }

@@ -9,7 +9,6 @@ use crate::{
     translate::{
         collate::CollationSeq,
         emitter::Resolver,
-        expr::SelfReference,
         expression_index::schema_expr_is,
         optimizer::access_method::AccessMethodParams,
         optimizer::constraints::{
@@ -822,20 +821,15 @@ fn target_matches_order_column(
     target_col: &ColumnOrder,
     idx_col: IndexOrderColumn<'_>,
     table_ref: &JoinedTable,
-    resolver: &Resolver,
 ) -> bool {
     if target_col.table_id != table_ref.internal_id {
         return false;
     }
     match (&target_col.target, idx_col.expr) {
         (ColumnTarget::Column(col_no), _) => idx_col.pos_in_table == *col_no,
-        (ColumnTarget::Expr(expr), Some(idx_expr)) => schema_expr_is(
-            idx_expr,
-            SelfReference::IndexExpression,
-            unsafe { &**expr },
-            table_ref,
-            resolver,
-        ),
+        (ColumnTarget::Expr(expr), Some(idx_expr)) => {
+            schema_expr_is(Ok(Some(idx_expr)), unsafe { &**expr }, table_ref)
+        }
         _ => false,
     }
 }
@@ -950,12 +944,17 @@ pub(super) fn btree_access_order_consumed(
             order_target,
             target_columns,
             resolver,
-            index.columns.iter().map(|column| IndexOrderColumn {
-                pos_in_table: column.pos_in_table,
-                order: column.order,
-                nulls_order: column.nulls_order,
-                collation: column.collation,
-                expr: column.expr.as_deref(),
+            // A key expression that does not bind supplies no order. The
+            // columns stop before it, so neither it nor a later key can
+            // satisfy an order term, and the index is not a unique prefix.
+            index.columns.iter().enumerate().map_while(|(pos, column)| {
+                Some(IndexOrderColumn {
+                    pos_in_table: column.pos_in_table,
+                    order: column.order,
+                    nulls_order: column.nulls_order,
+                    collation: column.collation,
+                    expr: index.index_column_expr(pos).ok()?,
+                })
             }),
             index.columns.len(),
             index.has_rowid,
@@ -1085,7 +1084,7 @@ fn index_columns_order_consumed<'a>(
             }) {
                 key_is_unique = false;
             }
-            if target_matches_order_column(target_col, idx_col, table_ref, resolver) {
+            if target_matches_order_column(target_col, idx_col, table_ref) {
                 if target_col.collation != idx_col.collation {
                     break;
                 }
@@ -1095,7 +1094,7 @@ fn index_columns_order_consumed<'a>(
             continue;
         }
 
-        if !target_matches_order_column(target_col, idx_col, table_ref, resolver) {
+        if !target_matches_order_column(target_col, idx_col, table_ref) {
             // An index column that a WHERE equality outside the seek key fixes
             // holds one value in every row the scan returns, so the next index
             // column can supply the order of this order term. A unique key

@@ -556,25 +556,13 @@ pub(crate) fn emit_untyped_operand_store(
 pub(crate) fn emit_dml_expr_index_value(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
-    mut expr: ast::Expr,
-    kind: SelfReference,
+    expr: &ast::Expr,
     columns: &[Column],
     column_regs: &[usize],
     rowid_reg: usize,
     table: &Arc<BTreeTable>,
     dest_reg: usize,
 ) -> Result<()> {
-    // The stored expression names no database: the binder drops a database
-    // name in a WHERE clause, and CREATE INDEX stores an index expression
-    // without qualifiers. So the binder does not use this namespace.
-    bind_self_reference(
-        &mut expr,
-        &Table::BTree(Arc::clone(table)),
-        TableInternalId::SELF_TABLE,
-        crate::namespace::NamespaceRef::root_of(crate::MAIN_DB_ID),
-        kind,
-        resolver,
-    )?;
     let pairs = columns.iter().zip(column_regs.iter().copied());
     let ctx = SelfTableContext::ForDML {
         dml_ctx: DmlColumnContext::from_column_reg_mapping(
@@ -585,7 +573,7 @@ pub(crate) fn emit_dml_expr_index_value(
         table: Arc::clone(table),
     };
     resolver.with_self_table_context(program, Some(&ctx), |program, _| {
-        translate_expr(program, None, &expr, dest_reg, resolver)?;
+        translate_expr(program, None, expr, dest_reg, resolver)?;
         Ok(())
     })?;
     Ok(())

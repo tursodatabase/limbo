@@ -1,8 +1,8 @@
 use super::*;
 use crate::ast::{self, NullsOrder};
 use crate::schema::Column;
+use crate::translate::expr::bound_to_table;
 use crate::translate::expr::expr_type::{column_type, type_of, ExprType, TypeEnv};
-use crate::translate::expr::{bind_self_reference, SelfReference};
 use crate::translate::expr_context::TableMetadata;
 use crate::translate::plan::BitSet;
 use crate::vdbe::insn::NullMatchingMask;
@@ -69,7 +69,7 @@ pub(super) fn encode_seek_keys_for_custom_types<'e>(
         let read_as = match key {
             Some(key) => {
                 crate::translate::expr::read_untyped_operand_as(key, resolver.schema(), || {
-                    index_column_value_type(joined_table, tables, idx_col, resolver)
+                    index_column_value_type(joined_table, tables, seek_index, idx_col_pos, resolver)
                 })?
             }
             None => None,
@@ -134,24 +134,17 @@ pub(super) fn encode_seek_keys_for_custom_types<'e>(
 fn index_column_value_type(
     table: &JoinedTable,
     tables: &TableReferences,
-    idx_col: &IndexColumn,
+    index: &Index,
+    pos: usize,
     resolver: &Resolver<'_>,
 ) -> crate::Result<ExprType> {
-    match idx_col.expression() {
+    match index.bound_key_expr(pos)? {
         Some(expr) => {
-            let mut expr = expr.clone();
-            bind_self_reference(
-                &mut expr,
-                &table.table,
-                table.internal_id,
-                table.namespace,
-                SelfReference::IndexExpression,
-                resolver,
-            )?;
+            let expr = bound_to_table(expr, table.internal_id);
             Ok(type_of(&expr, &TypeEnv::new(Some(tables), resolver)))
         }
         None => Ok(column_type(
-            index_table_column(&table.table, idx_col)?,
+            index_table_column(&table.table, &index.columns[pos])?,
             table.table.is_strict(),
             resolver.schema(),
         )),

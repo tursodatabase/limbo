@@ -111,7 +111,6 @@ impl EmitGroupBy {
             plan,
             result_columns,
             order_by,
-            &t_ctx.resolver,
         )?;
 
         let label_subrtn_acc_output = program.allocate_label();
@@ -146,8 +145,7 @@ impl EmitGroupBy {
         let column_count = if !group_by.sort_elided {
             // Sorter path: store only unique leaf columns from aggregate args
             // instead of pre-computed expression results.
-            t_ctx.agg_leaf_columns =
-                collect_agg_leaf_columns(&plan.aggregates, plan, &t_ctx.resolver)?;
+            t_ctx.agg_leaf_columns = collect_agg_leaf_columns(&plan.aggregates, plan)?;
             t_ctx.non_aggregate_expressions.len() + t_ctx.agg_leaf_columns.len()
         } else {
             plan.agg_args_count() + t_ctx.non_aggregate_expressions.len()
@@ -348,14 +346,10 @@ pub fn compute_group_by_sort_order(
 ///
 /// An expression that the selected index stores is saved whole, as in SQLite,
 /// so the sorter row keeps the index value instead of recomputing it.
-fn collect_agg_leaf_columns(
-    aggregates: &[Aggregate],
-    plan: &SelectPlan,
-    resolver: &Resolver,
-) -> Result<Vec<ast::Expr>> {
+fn collect_agg_leaf_columns(aggregates: &[Aggregate], plan: &SelectPlan) -> Result<Vec<ast::Expr>> {
     let mut leaf_columns: Vec<ast::Expr> = Vec::new();
     let mut collect = |expr: &ast::Expr| -> Result<WalkControl> {
-        if selected_expression_index(expr, &plan.table_references, resolver).is_some() {
+        if selected_expression_index(expr, &plan.table_references).is_some() {
             if !leaf_columns.iter().any(|e| exprs_are_equivalent(e, expr)) {
                 leaf_columns.push(expr.clone());
             }
@@ -418,7 +412,6 @@ fn collect_non_aggregate_expressions<'a>(
         ast::SortOrder,
         Option<crate::ast::NullsOrder>,
     )],
-    resolver: &Resolver,
 ) -> Result<()> {
     let mut result_columns = Vec::new();
     for expr in root_result_columns
@@ -427,7 +420,7 @@ fn collect_non_aggregate_expressions<'a>(
         .chain(order_by.iter().map(|(e, _, _)| e.as_ref()))
         .chain(group_by.having.iter().flatten())
     {
-        collect_result_columns(expr, plan, &mut result_columns, resolver)?;
+        collect_result_columns(expr, plan, &mut result_columns)?;
     }
     result_columns.extend(&group_by.columns_read_by_group_subqueries);
 
@@ -476,7 +469,6 @@ fn collect_result_columns<'a>(
     root_expr: &'a ast::Expr,
     plan: &SelectPlan,
     result_columns: &mut Vec<&'a ast::Expr>,
-    resolver: &Resolver,
 ) -> Result<()> {
     fn is_deferred_grouped_output_subquery(
         plan: &SelectPlan,
@@ -494,7 +486,7 @@ fn collect_result_columns<'a>(
             // in `collect_agg_leaf_columns`. Its columns may not be readable
             // when the index covers the query and the table cursor is not open.
             _ if !plan.aggregates.iter().any(|a| a.original_expr == *expr)
-                && selected_expression_index(expr, &plan.table_references, resolver).is_some() =>
+                && selected_expression_index(expr, &plan.table_references).is_some() =>
             {
                 result_columns.push(expr);
                 return Ok(WalkControl::SkipChildren);

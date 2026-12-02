@@ -362,6 +362,23 @@ pub(crate) fn bind_stored_self_reference(
     )
 }
 
+/// A copy of `expr`, a schema expression that is bound to
+/// [TableInternalId::SELF_TABLE], with its columns bound to `internal_id`: the
+/// table of the statement that evaluates the expression.
+pub(crate) fn bound_to_table(expr: &ast::Expr, internal_id: TableInternalId) -> ast::Expr {
+    let mut expr = expr.clone();
+    walk_expr_mut(&mut expr, &mut |e: &mut Expr| -> Result<WalkControl> {
+        if let Expr::Column { table, .. } | Expr::RowId { table, .. } = e {
+            if table.is_self_table() {
+                *table = internal_id;
+            }
+        }
+        Ok(WalkControl::Continue)
+    })
+    .expect("the closure does not fail");
+    expr
+}
+
 fn bind_self_reference_of(
     expr: &mut ast::Expr,
     table: &Table,

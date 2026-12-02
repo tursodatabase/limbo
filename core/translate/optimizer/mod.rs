@@ -24,8 +24,8 @@ use crate::{
     index_method::{IndexMethodAttachment, IndexMethodCostContext, IndexMethodCostEstimate},
     numeric::Numeric,
     schema::{
-        BTreeCharacteristics, BTreeTable, ColDef, Column, Index, IndexColumn, Schema, Table, Type,
-        ROWID_SENTINEL,
+        BTreeCharacteristics, BTreeTable, BoundIndexExpressions, ColDef, Column, Index,
+        IndexColumn, Schema, Table, Type, ROWID_SENTINEL,
     },
     translate::{
         expr::{
@@ -2393,19 +2393,13 @@ fn register_index_expression_usages_for_plan(
     group_by: Option<&GroupBy>,
     where_clause: &mut [WhereTerm],
     available_indexes: &AvailableIndexes,
-    resolver: &Resolver,
 ) -> Result<()> {
     table_references.reset_expression_index_usages();
 
     let mut register = |expr: &ast::Expr, where_term: Option<&WhereTerm>| {
         walk_expr(expr, &mut |part| {
             let whole_term = where_term.filter(|_| std::ptr::eq(part, expr));
-            table_references.register_expression_index_usage(
-                part,
-                whole_term,
-                available_indexes,
-                resolver,
-            );
+            table_references.register_expression_index_usage(part, whole_term, available_indexes);
             Ok(WalkControl::Continue)
         })
     };
@@ -2719,7 +2713,6 @@ fn enforce_indexed_by_hints(
     where_clause: &[WhereTerm],
     simple_aggregate: Option<&SimpleAggregate>,
     constraints_per_table: &mut [TableConstraints],
-    resolver: &Resolver,
 ) -> Result<()> {
     for (i, table_ref) in table_references.joined_tables().iter().enumerate() {
         let Some(ref indexed) = table_ref.indexed else {
@@ -2754,7 +2747,6 @@ fn enforce_indexed_by_hints(
                             forced_index.as_ref(),
                             table_ref,
                             where_clause,
-                            resolver,
                         )
                         .is_none());
                 if forced_partial_index_unusable
@@ -2982,7 +2974,6 @@ fn find_table_access_plan(
             group_by.as_ref(),
             where_clause,
             available_indexes,
-            resolver,
         )?;
     }
 
@@ -3068,7 +3059,6 @@ fn find_table_access_plan(
         where_clause,
         simple_aggregate,
         &mut constraints_per_table,
-        resolver,
     )?;
 
     let planning_context = JoinPlanningContext {
@@ -3270,7 +3260,6 @@ fn plan_unmatched_right_rows(
                         index,
                         unmatched_table,
                         &where_clause_for_unmatched_rows,
-                        resolver,
                     )
                     .is_none()
                 });
@@ -3397,7 +3386,6 @@ fn operation_for_unmatched_right_rows(
                     unmatched_table,
                     where_clause_for_unmatched_rows,
                     false,
-                    resolver,
                 );
             }
             if constraint_refs.is_empty() {
@@ -3706,7 +3694,6 @@ fn apply_table_access_plan(
                             &table_references.joined_tables()[table_idx],
                             where_clause,
                             is_outer_join,
-                            resolver,
                         );
                     }
                     table_references.joined_tables_mut()[table_idx].op =
@@ -3727,7 +3714,6 @@ fn apply_table_access_plan(
                             &table_references.joined_tables()[table_idx],
                             where_clause,
                             is_outer_join,
-                            resolver,
                         );
                     }
                     mark_seek_constraints_consumed(
@@ -3885,7 +3871,6 @@ fn apply_table_access_plan(
                         &table_references.joined_tables()[table_idx],
                         where_clause,
                         is_outer_join,
-                        resolver,
                     );
                 }
                 where_clause[*where_term_idx].consumed = true;
@@ -4249,11 +4234,9 @@ pub(crate) fn mark_partial_index_predicate_terms_consumed(
     table_reference: &JoinedTable,
     where_clause: &mut [WhereTerm],
     is_outer_join: bool,
-    resolver: &Resolver,
 ) {
-    let predicate_terms =
-        partial_index_predicate_terms(index, table_reference, where_clause, resolver)
-            .expect("selected partial index predicate must be implied by query");
+    let predicate_terms = partial_index_predicate_terms(index, table_reference, where_clause)
+        .expect("selected partial index predicate must be implied by query");
     for term_idx in predicate_terms {
         let where_term = &mut where_clause[term_idx];
         if where_term.consumed {
@@ -4723,6 +4706,20 @@ fn ephemeral_index_build(
             }
         }
     }
+    let prefilter = autoindex_prefilter(
+        table_reference,
+        table_references,
+        constraints,
+        constraint_refs,
+        where_clause,
+        resolver,
+    );
+    // An automatic index has no key expression and no partial index WHERE
+    // clause. The prefilter is in Index::prefilter.
+    let bound = BoundIndexExpressions {
+        keys: ephemeral_columns.iter().map(|_| None).try_collect()?,
+        where_clause: None,
+    };
     let ephemeral_index = Index {
         name: Ident::new(format!(
             "ephemeral_{}_{}",
@@ -4735,15 +4732,7 @@ fn ephemeral_index_build(
         table_name: table_reference.table.legacy_name(),
         root_page: 0,
         where_clause: None,
-        prefilter: autoindex_prefilter(
-            table_reference,
-            table_references,
-            constraints,
-            constraint_refs,
-            where_clause,
-            resolver,
-        )
-        .map(Box::new),
+        prefilter: prefilter.map(Box::new),
         has_rowid: table_reference
             .table
             .btree()
@@ -4751,6 +4740,7 @@ fn ephemeral_index_build(
         index_method: None,
         on_conflict: None,
         constraint_name: None,
+        bound: Some(bound),
     };
 
     Ok(ephemeral_index)

@@ -15,7 +15,7 @@ use crate::{
         emitter::{Resolver, UpdateRowSource},
         expr::{
             as_binary_components, expr_data_type, get_expr_affinity, lookup_unqualified_column,
-            SelfReference, StorageClassMask,
+            StorageClassMask,
         },
         expr_context::{ExprContext, TableMetadata},
         expression_index::{index_expression_position, schema_expr_is, single_table_column_usage},
@@ -2113,7 +2113,6 @@ impl TableReferences {
         expr: &ast::Expr,
         where_term: Option<&WhereTerm>,
         available_indexes: &AvailableIndexes,
-        resolver: &Resolver,
     ) {
         let Some((table_id, columns_mask)) = single_table_column_usage(expr) else {
             return;
@@ -2149,23 +2148,12 @@ impl TableReferences {
         };
         let key_indexes = indexes()
             .filter(|index| {
-                !may_be_null_row
-                    && index_expression_position(index, expr, table_ref, resolver).is_some()
+                !may_be_null_row && index_expression_position(index, expr, table_ref).is_some()
             })
             .map(|index| index.name.as_str().to_string())
             .collect();
         let where_clause_indexes = indexes()
-            .filter(|index| {
-                index.where_clause.as_ref().is_some_and(|where_clause| {
-                    schema_expr_is(
-                        where_clause,
-                        SelfReference::PartialIndexWhere,
-                        expr,
-                        table_ref,
-                        resolver,
-                    )
-                })
-            })
+            .filter(|index| schema_expr_is(index.bound_where_clause(), expr, table_ref))
             .map(|index| index.name.as_str().to_string())
             .collect();
         if let Some(table_ref_mut) = self.find_joined_table_by_internal_id_mut(table_id) {
