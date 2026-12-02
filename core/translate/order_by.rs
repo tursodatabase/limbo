@@ -604,11 +604,14 @@ impl EmitOrderBy {
                     });
                 }
 
-                distinct_ctx.emit_deduplication_insns(
+                let key_start = super::result_row::distinct_key_registers(
                     program,
-                    result_columns.len(),
+                    result_columns,
+                    &plan.table_references,
                     reordered_start_reg,
-                );
+                    resolver,
+                )?;
+                distinct_ctx.emit_deduplication_insns(program, result_columns.len(), key_start);
             } else {
                 // Result columns are already in SELECT order, use them directly
                 let start_reg = sort_metadata
@@ -616,7 +619,14 @@ impl EmitOrderBy {
                     .first()
                     .map(|r| start_reg + r.orderby_sorter_idx)
                     .expect("remapping must exist for all result columns");
-                distinct_ctx.emit_deduplication_insns(program, result_columns.len(), start_reg);
+                let key_start = super::result_row::distinct_key_registers(
+                    program,
+                    result_columns,
+                    &plan.table_references,
+                    start_reg,
+                    resolver,
+                )?;
+                distinct_ctx.emit_deduplication_insns(program, result_columns.len(), key_start);
             }
         }
 

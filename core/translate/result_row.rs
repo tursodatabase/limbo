@@ -14,8 +14,8 @@ use super::{
     emitter::{LimitCtx, Resolver},
     expr::{
         expr_type::{type_of, TypeEnv},
-        translate_expr, translate_expr_no_constant_opt, translate_stored_column,
-        NoConstantOptReason,
+        stored_column_type, translate_expr, translate_expr_no_constant_opt,
+        translate_stored_column, NoConstantOptReason,
     },
     expr_context::ExprContext,
     plan::{
@@ -162,7 +162,14 @@ pub fn emit_select_result(
     if let Distinctness::Distinct { ctx, .. } = &plan.distinctness {
         let distinct_ctx = ctx.as_ref().expect("distinct context must exist");
         let num_regs = plan.result_columns.len();
-        distinct_ctx.emit_deduplication_insns(program, num_regs, start_reg);
+        let key_start = distinct_key_registers(
+            program,
+            &plan.result_columns,
+            &plan.table_references,
+            start_reg,
+            resolver,
+        )?;
+        distinct_ctx.emit_deduplication_insns(program, num_regs, key_start);
     }
 
     if has_distinct {
@@ -587,6 +594,47 @@ pub fn emit_offset(program: &mut ProgramBuilder, jump_to: BranchOffset, reg_offs
         target_pc: jump_to,
         decrement_by: 1,
     });
+}
+
+/// The registers that SELECT DISTINCT compares for the row whose result columns
+/// are in `values_start..`. A result column that is a column of a type with a
+/// DECODE is compared as stored, and read again from the row for that, so two
+/// rows are one when their stored values are equal and not when DECODE gives
+/// equal values. The other result columns are compared as they are. The result
+/// the user sees is not changed.
+pub(crate) fn distinct_key_registers(
+    program: &mut ProgramBuilder,
+    result_columns: &[ResultSetColumn],
+    table_references: &TableReferences,
+    values_start: usize,
+    resolver: &Resolver,
+) -> Result<usize> {
+    let mut stored = Vec::with_capacity(result_columns.len());
+    for rc in result_columns {
+        stored.push(stored_column_type(&rc.expr, Some(table_references), resolver)?.is_some());
+    }
+    if !stored.iter().any(|is_stored| *is_stored) {
+        return Ok(values_start);
+    }
+    let key_start = program.alloc_registers(result_columns.len());
+    for (i, rc) in result_columns.iter().enumerate() {
+        if stored[i] {
+            translate_stored_column(
+                program,
+                Some(table_references),
+                &rc.expr,
+                key_start + i,
+                resolver,
+            )?;
+        } else {
+            program.emit_insn(Insn::Copy {
+                src_reg: values_start + i,
+                dst_reg: key_start + i,
+                extra_amount: 0,
+            });
+        }
+    }
+    Ok(key_start)
 }
 
 /// Emit ArrayDecode for result columns that produce array record blobs.

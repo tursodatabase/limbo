@@ -2436,3 +2436,27 @@ expect {
     2|2.00|2.00
     3||
 }
+
+@requires strict "uses STRICT tables"
+test cmp-distinct-compares-stored-values-and-returns-decoded {
+    CREATE TYPE lossy_ci(value text) BASE text ENCODE value DECODE lower(value);
+    CREATE TABLE t(id INTEGER PRIMARY KEY, c lossy_ci) STRICT;
+    INSERT INTO t VALUES (1, 'A'), (2, 'a'), (3, 'b'), (4, 'a');
+    SELECT DISTINCT c FROM t ORDER BY id;
+    SELECT count(*) FROM (SELECT DISTINCT c FROM t);
+    SELECT DISTINCT c FROM t ORDER BY c;
+    SELECT count(*) FROM (SELECT DISTINCT c FROM t ORDER BY id DESC);
+    SELECT DISTINCT upper(c) FROM t ORDER BY 1;
+}
+expect {
+    a
+    a
+    b
+    3
+    a
+    a
+    b
+    3
+    A
+    B
+}
