@@ -19,11 +19,28 @@
 //! Run the tests with
 //! `cargo test -p turso_pg_tests --test integration_tests cross_schema_foreign_keys::`.
 
+mod child_writes;
 mod declarations;
 
 use crate::common::TempDatabase;
 use turso_core::Value;
 use turso_pg::Connection;
+
+/// A connection that checks foreign keys, to a database where
+/// `public.profiles (user_id)` references `auth.users (id)`. The database has
+/// users 1 and 2, and profile 10 of user 1.
+fn connect_to_users_and_profiles(db: &TempDatabase) -> Connection {
+    let conn = connect_with_foreign_keys(db);
+    conn.execute(
+        "CREATE SCHEMA auth;
+         CREATE TABLE auth.users (id int PRIMARY KEY, email text);
+         CREATE TABLE profiles (id int PRIMARY KEY, user_id int REFERENCES auth.users (id));
+         INSERT INTO auth.users VALUES (1, 'ada@example.com'), (2, 'bob@example.com');
+         INSERT INTO profiles VALUES (10, 1);",
+    )
+    .unwrap();
+    conn
+}
 
 /// A connection that checks foreign keys. Remove the call that turns the
 /// checks on when the PostgreSQL frontend checks foreign keys by default.
