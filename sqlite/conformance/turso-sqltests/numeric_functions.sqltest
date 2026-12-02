@@ -1,0 +1,107 @@
+@database :memory:
+@requires-file custom_types "uses custom types"
+
+# abs, round, trunc, ceil and floor of a numeric compute exactly, and give
+# what PostgreSQL gives, digit for digit.
+
+setup numbers {
+    CREATE TABLE t(a numeric(25,5)) STRICT;
+    INSERT INTO t VALUES ('12345678901234567890.5'), ('-2.05'), ('1.50'), ('-0.5'), ('0'), ('0.00049'), ('-1234.56789'), ('9999.99999');
+}
+
+@requires strict "uses STRICT tables"
+@setup numbers
+test numeric-functions-without-a-scale {
+    SELECT a, round(a), trunc(a), ceil(a), ceiling(a), floor(a), abs(a) FROM t ORDER BY a;
+}
+expect {
+    -1234.56789|-1235|-1234|-1234|-1234|-1235|1234.56789
+    -2.05000|-2|-2|-2|-2|-3|2.05000
+    -0.50000|-1|0|0|0|-1|0.50000
+    0.00000|0|0|0|0|0|0.00000
+    0.00049|0|0|1|1|0|0.00049
+    1.50000|2|1|2|2|1|1.50000
+    9999.99999|10000|9999|10000|10000|9999|9999.99999
+    12345678901234567890.50000|12345678901234567891|12345678901234567890|12345678901234567891|12345678901234567891|12345678901234567890|12345678901234567890.50000
+}
+
+# The scale can be negative, and the result never has a negative scale.
+@requires strict "uses STRICT tables"
+@setup numbers
+test numeric-round-and-trunc-with-a-scale {
+    SELECT a, round(a, 1), round(a, -2), trunc(a, 1), trunc(a, -2), round(a, 8) FROM t ORDER BY a;
+}
+expect {
+    -1234.56789|-1234.6|-1200|-1234.5|-1200|-1234.56789000
+    -2.05000|-2.1|0|-2.0|0|-2.05000000
+    -0.50000|-0.5|0|-0.5|0|-0.50000000
+    0.00000|0.0|0|0.0|0|0.00000000
+    0.00049|0.0|0|0.0|0|0.00049000
+    1.50000|1.5|0|1.5|0|1.50000000
+    9999.99999|10000.0|10000|9999.9|9900|9999.99999000
+    12345678901234567890.50000|12345678901234567890.5|12345678901234567900|12345678901234567890.5|12345678901234567800|12345678901234567890.50000000
+}
+
+# A scale past the limits of the stored form is clamped to them, as in
+# PostgreSQL.
+@requires strict "uses STRICT tables"
+@setup numbers
+test numeric-round-and-trunc-clamp-the-scale {
+    SELECT length(round(a, 20000)), length(trunc(a, 20000)), round(a, -2147483648), trunc(a, -2147483648) FROM t WHERE a = 1.5;
+}
+expect {
+    16385|16385|0|0
+}
+
+@requires strict "uses STRICT tables"
+@setup numbers
+test numeric-functions-of-null {
+    SELECT round(a, NULL) IS NULL, trunc(a, NULL) IS NULL FROM t WHERE a = 0;
+    INSERT INTO t VALUES (NULL);
+    SELECT round(a) IS NULL, trunc(a) IS NULL, ceil(a) IS NULL, floor(a) IS NULL, abs(a) IS NULL FROM t WHERE a IS NULL;
+}
+expect {
+    1|1
+    1|1|1|1|1
+}
+
+# The result is a numeric, so arithmetic on it stays exact.
+@requires strict "uses STRICT tables"
+@setup numbers
+test numeric-function-results-are-numeric {
+    SELECT round(a) + 0.5, -abs(a) FROM t WHERE a > 1e10;
+}
+expect {
+    12345678901234567891.5|-12345678901234567890.50000
+}
+
+# The exact result is what an UPDATE writes back.
+@requires strict "uses STRICT tables"
+@setup numbers
+test numeric-update-with-round-stores-the-exact-value {
+    UPDATE t SET a = round(a, 1);
+    SELECT a FROM t ORDER BY a;
+}
+expect {
+    -1234.60000
+    -2.10000
+    -0.50000
+    0.00000
+    0.00000
+    1.50000
+    10000.00000
+    12345678901234567890.50000
+}
+
+# A domain has the functions of the type it is based on.
+@requires strict "uses STRICT tables"
+test numeric-functions-of-a-domain {
+    CREATE DOMAIN money AS numeric;
+    CREATE TABLE d(m money) STRICT;
+    INSERT INTO d VALUES ('-2.05'), ('12345678901234567890.5');
+    SELECT round(m, 1), abs(m), floor(m) FROM d ORDER BY m;
+}
+expect {
+    -2.1|2.05|-3
+    12345678901234567890.5|12345678901234567890.5|12345678901234567890
+}

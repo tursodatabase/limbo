@@ -744,13 +744,13 @@ expect error {
 
 @requires strict "uses STRICT tables"
 test op-date-plus-abs-of-numeric-error {
-    -- abs of a numeric is SQLite's abs, the real 3.0, so it is not a number of days.
+    -- abs of a numeric is a numeric, and a date has no + with a numeric, as in PostgreSQL.
     CREATE TABLE t(d date, n numeric(10,2)) STRICT;
     INSERT INTO t VALUES ('2024-01-05', 3);
     SELECT d + abs(n) FROM t;
 }
 expect error {
-    a date can only be added to an integer number of days
+    operator does not exist: date \+ numeric
 }
 
 @requires strict "uses STRICT tables"
@@ -764,14 +764,15 @@ expect {
 }
 
 @requires strict "uses STRICT tables"
-test op-abs-of-numeric-is-real {
+test op-abs-of-numeric-is-numeric {
+    -- abs of a numeric keeps its scale, and reads as text as the column does.
     CREATE TABLE t(n numeric(10,2)) STRICT;
     INSERT INTO t VALUES (-1.5);
     INSERT INTO t VALUES (NULL);
     SELECT abs(n), typeof(abs(n)) FROM t ORDER BY rowid;
 }
 expect {
-    1.5|real
+    1.50|text
     |null
 }
 
@@ -1128,7 +1129,7 @@ test op-numeric-cast-operand {
     SELECT CAST(1.5 AS numeric(10,2)), -CAST(1.5 AS numeric(10,2)), CAST(1.5 AS numeric(10,2)) + 1, CAST(1.5 AS numeric(10,2)) * n, abs(CAST(-1.5 AS numeric(10,2))), abs(n) FROM t;
 }
 expect {
-    1.50|-1.50|2.50|-2.2500|1.5|1.5
+    1.50|-1.50|2.50|-2.2500|1.50|1.50
 }
 
 @requires strict "uses STRICT tables"

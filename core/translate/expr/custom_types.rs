@@ -56,6 +56,58 @@ pub(super) fn emit_custom_type_operator(
     Ok(Some(result_reg))
 }
 
+/// A function of a custom type that runs a call to a built-in function.
+pub(crate) struct CustomFunctionCall {
+    pub(crate) func: Func,
+    /// The type the function returns.
+    pub(crate) result: ast::Type,
+}
+
+/// The function that runs the call `name(args)` to the built-in function
+/// `func` when its first argument has a custom type that declares one, such as
+/// `numeric_round` for `round(n)`. `None` means `func` runs. Code generation
+/// calls it to emit the call and `type_of` calls it to know the type of the
+/// result, so the two always agree.
+pub(crate) fn custom_function_call(
+    name: &str,
+    func: &Func,
+    args: &[Box<ast::Expr>],
+    env: &TypeEnv,
+) -> Result<Option<CustomFunctionCall>> {
+    // A function of an extension or of the dialect keeps its own body.
+    if !matches!(func, Func::Scalar(_) | Func::Math(_)) || env.schema().type_registry.is_empty() {
+        return Ok(None);
+    }
+    let Some(first) = args.first() else {
+        return Ok(None);
+    };
+    let ExprType::Custom { type_def, .. } = type_of(first, env) else {
+        return Ok(None);
+    };
+    // A domain has the functions of the type it is based on.
+    let Some(type_def) = env.schema().without_domains(&type_def)? else {
+        return Ok(None);
+    };
+    // FIXME(pg-catalog): The function signatures of a type repeat rows of pg_proc, such as round(numeric, integer) with prosrc numeric_round and round(numeric), which is the SQL function round($1, 0). For the PostgreSQL frontend, the pg_proc row that the call resolves to decides which function runs, and this lookup is not asked.
+    let Some(signature) = type_def.function_signature(name, args.len()) else {
+        return Ok(None);
+    };
+    let Some(func) = env.resolve_function(signature.func, args.len())? else {
+        return Err(LimboError::InternalError(format!(
+            "function {} for {name}() on type {} does not exist",
+            signature.func, type_def.name
+        )));
+    };
+    Ok(Some(CustomFunctionCall {
+        func,
+        result: ast::Type {
+            name: signature.result.to_string(),
+            size: None,
+            array_dimensions: 0,
+        },
+    }))
+}
+
 /// Translates `operand`, which is compared with `other`, into `reg`. A string
 /// literal or parameter compared with a value of a custom type is read as a
 /// value of the type, as PostgreSQL reads it: it is stored as a column of the

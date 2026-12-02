@@ -8,6 +8,7 @@
 use crate::ast;
 
 use super::custom_type_operators::find_operator_call;
+use super::custom_types::custom_function_call;
 use super::get_expr_affinity;
 use crate::dialect::{CastSource, EngineType, OperandType, TypeIdentity, TypeRef};
 use crate::function::{AggFunc, Func, ResultType, ReturnType, ScalarFunc, WindowFunc};
@@ -1170,6 +1171,9 @@ fn function_type(name: &ast::Name, args: &[Box<ast::Expr>], env: &TypeEnv) -> Ex
     let Ok(Some(func)) = env.resolve_function(name.as_str(), args.len()) else {
         return ExprType::Builtin(BuiltinType::Any);
     };
+    if let Ok(Some(call)) = custom_function_call(name.as_str(), &func, args, env) {
+        return call_result_type(&call.result, env.schema());
+    }
     match func {
         Func::Scalar(ScalarFunc::Array) => {
             ExprType::array(common_type(args.iter().map(|arg| arg.as_ref()), env), 1)
