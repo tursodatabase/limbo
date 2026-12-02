@@ -114,3 +114,22 @@ fn mvcc_drop_table_child() {
     limbo_exec_rows(&conn, "INSERT INTO t VALUES (1)");
     limbo_exec_rows(&conn, "DROP TABLE t");
 }
+
+/// The trace puts a sentinel in each register that the program has not
+/// written. An INSERT into a virtual table without a rowid must write NULL
+/// to the rowid argument of `VUpdate`, so these tests pass with the trace.
+#[test]
+fn native_extension_tests_pass_with_trace() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("trace.jsonl");
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["native_extension::", "--test-threads=1"])
+        .env("TURSO_VDBE_DIFF_TRACE", &path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
