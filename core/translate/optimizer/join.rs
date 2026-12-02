@@ -1455,8 +1455,22 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
     // the search does not use is never written.
     access_methods_arena.reserve(4 << num_tables);
 
+    // The member of each table in a join order does not depend on where the
+    // table is in the order. The search builds many join orders, so it copies
+    // the members from here, and does not read them from the joined tables
+    // each time. In this order, they are also the naive left-to-right plan.
+    let members: Vec<JoinOrderMember> = joined_tables
+        .iter()
+        .enumerate()
+        .map(|(i, t)| JoinOrderMember {
+            table_id: t.internal_id,
+            original_idx: i,
+            is_outer: t.join_info.as_ref().is_some_and(|j| j.is_outer()),
+        })
+        .collect();
+
     // Compute naive left-to-right plan to use as pruning threshold
-    let naive_plan = compute_naive_left_deep_plan(&search, access_methods_arena)?;
+    let naive_plan = compute_naive_left_deep_plan(&search, &members, access_methods_arena)?;
 
     // Keep track of both 1. the best plan overall (not considering sorting), and 2. the best ordered plan (which might not be the same).
     // We assign Some Cost (tm) to any required sort operation, so the best ordered plan may end up being
@@ -1638,24 +1652,8 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
                 for lhs_key in &lhs_keys {
                     let lhs = &lhs_variants[&lhs_key];
                     // Build a JoinOrder out of the table bitmask under consideration.
-                    for table_no in lhs.table_numbers() {
-                        join_order.push(JoinOrderMember {
-                            table_id: joined_tables[table_no].internal_id,
-                            original_idx: table_no,
-                            is_outer: joined_tables[table_no]
-                                .join_info
-                                .as_ref()
-                                .is_some_and(|j| j.is_outer()),
-                        });
-                    }
-                    join_order.push(JoinOrderMember {
-                        table_id: joined_tables[rhs_idx].internal_id,
-                        original_idx: rhs_idx,
-                        is_outer: joined_tables[rhs_idx]
-                            .join_info
-                            .as_ref()
-                            .is_some_and(|j| j.is_outer()),
-                    });
+                    join_order.extend(lhs.table_numbers().map(|table_no| members[table_no]));
+                    join_order.push(members[rhs_idx]);
                     turso_assert_eq!(join_order.len(), subset_size);
 
                     // Calculate the best way to join LHS with RHS.
@@ -2256,21 +2254,12 @@ fn get_best_seek_score(
 /// permutations if they exceed this cost during enumeration.
 fn compute_naive_left_deep_plan(
     search: &JoinSearch,
+    join_order: &[JoinOrderMember],
     access_methods_arena: &mut Vec<AccessMethod>,
 ) -> Result<Option<JoinN>> {
     let joined_tables = search.joined_tables;
     let n = joined_tables.len();
     turso_assert_greater_than!(n, 0);
-
-    let join_order = joined_tables
-        .iter()
-        .enumerate()
-        .map(|(i, t)| JoinOrderMember {
-            table_id: t.internal_id,
-            original_idx: i,
-            is_outer: t.join_info.as_ref().is_some_and(|j| j.is_outer()),
-        })
-        .collect::<Vec<_>>();
 
     // Start with first table
     let mut best_plan = join_lhs_and_rhs(
