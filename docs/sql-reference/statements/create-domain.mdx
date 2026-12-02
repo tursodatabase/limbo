@@ -34,7 +34,7 @@ Domains work only with STRICT tables. Using a domain name in a non-STRICT table 
 
 `CREATE DOMAIN d` fails while a type, index, CHECK constraint, generated column, column default, view or trigger already uses `CAST(... AS d)`: that CAST converts to NUMERIC until `d` exists, and creating `d` would change what it gives. Create the domain first. A domain whose own CHECK or DEFAULT casts to it fails with `cannot create domain d: it casts to itself`.
 
-The domain name is an identifier. A quoted name, such as `"pos"`, `` `pos` `` or `[pos]`, is the same name as `pos`, and the case of letters does not count. An empty name (`""`) is an error (`domain name cannot be empty`). A quoted base type, such as `"integer"` or `[integer]`, is the same as the unquoted name. An earlier version kept the quotes of a quoted name in the stored domain name; such a domain loads with the quotes removed, but DROP DOMAIN does not remove its stored row, so recreate the database to remove it.
+The domain name is an identifier. A quoted name, such as `"pos"`, `` `pos` `` or `[pos]`, is the same name as `pos`, and the case of ASCII letters does not count (as in SQLite, `É` and `é` are different names). An empty name (`""`) is an error (`domain name cannot be empty`). A quoted base type, such as `"integer"` or `[integer]`, is the same as the unquoted name. An earlier version kept the quotes of a quoted name in the stored domain name; such a domain loads with the quotes removed, but DROP DOMAIN does not remove its stored row, so recreate the database to remove it.
 
 ## Clauses
 

@@ -5228,10 +5228,11 @@ where
     Ok((order.len() == nodes.len()).then_some(order))
 }
 
-/// Type and domain names are stored as written, so `"my domain"` keeps its
-/// quotes, while a column's declared type is dequoted like SQLite does.
+/// The key of a type name in the type registry. A column's declared type can
+/// keep its quotes, so the key removes them, and folds ASCII case only, as
+/// `normalize_ident` does for the names that CREATE and DROP store.
 pub(crate) fn type_registry_key(type_name: &str) -> String {
-    crate::util::dequote(type_name).to_lowercase()
+    normalize_ident(&crate::util::dequote(type_name))
 }
 
 impl TryClone for UniqueSet {

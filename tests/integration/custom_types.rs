@@ -663,6 +663,33 @@ mod tests {
         conn.execute("CREATE DOMAIN pos AS text").unwrap();
     }
 
+    /// Names fold ASCII case only, as in SQLite, so `É` and `é` are two
+    /// domains, and DROP removes the stored row of the one it names.
+    #[test]
+    fn test_non_ascii_domain_name_drop_persists_across_reopen() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("non_ascii_domain_drop.db");
+        let opts = turso_core::DatabaseOpts::new().with_custom_types(true);
+
+        {
+            let db = TempDatabase::new_with_existent_with_opts(&path, opts);
+            let conn = db.connect_limbo();
+            conn.execute("CREATE DOMAIN É AS integer CHECK (value > 0)")
+                .unwrap();
+            conn.execute("CREATE DOMAIN é AS text").unwrap();
+            conn.execute("DROP DOMAIN É").unwrap();
+            conn.close().unwrap();
+        }
+
+        let db = TempDatabase::new_with_existent_with_opts(&path, opts);
+        let conn = db.connect_limbo();
+        let names: Vec<(String,)> = conn.exec_rows("SELECT name FROM __turso_internal_types");
+        assert_eq!(names, vec![("é".to_string(),)]);
+        conn.execute("CREATE TABLE t(a É) STRICT").unwrap_err();
+        conn.execute("CREATE TABLE t(a é) STRICT").unwrap();
+        conn.execute("INSERT INTO t VALUES (-1)").unwrap();
+    }
+
     /// Indexes on custom-type columns must keep their order after reopening:
     /// the stored-value order of a user type, and numeric's own order, both for
     /// column indexes and for expression indexes.

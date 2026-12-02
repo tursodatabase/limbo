@@ -395,6 +395,20 @@ expect {
     0
 }
 
+# As in SQLite, only ASCII letters fold to one case in a name, so É and é
+# are two domains, and DROP finds the row of the one it names.
+@requires custom_types "uses CREATE DOMAIN"
+test domain-drop-non-ascii-name {
+    CREATE DOMAIN É AS integer CHECK (value > 0);
+    CREATE DOMAIN é AS text;
+    DROP DOMAIN é;
+    DROP DOMAIN É;
+    SELECT count(*) FROM __turso_internal_types;
+}
+expect {
+    0
+}
+
 @requires custom_types "uses CREATE DOMAIN"
 test domain-quoted-builtin-name {
     CREATE TABLE old(a INT) STRICT;
