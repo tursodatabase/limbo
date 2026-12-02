@@ -507,11 +507,11 @@ impl ExtendedQueryHandler for TursoPgHandler {
         }
 
         let mut stmt = conn.prepare(query).map_err(pg_error)?;
+        let parsed = parse_statement(query)?;
 
         // Bind parameters from the portal
-        bind_portal_parameters(&mut stmt, portal)?;
+        bind_portal_parameters(&mut stmt, portal, &parsed)?;
 
-        let parsed = parse_statement(query)?;
         if stmt.result_kind() != StatementResultKind::Rows {
             return execute_non_query(&mut stmt, &parsed)
                 .map(|response| with_transaction_state(conn, response));
@@ -986,6 +986,7 @@ fn wire_transaction_status(conn: &PgConnection) -> TransactionStatus {
 fn bind_portal_parameters(
     stmt: &mut turso_pg::Statement,
     portal: &Portal<String>,
+    parsed: &ParseResult,
 ) -> PgWireResult<()> {
     let binary = binary_formats(
         &portal.parameter_format,
@@ -993,16 +994,27 @@ fn bind_portal_parameters(
         "parameter",
     )?;
     let connection = stmt.connection().clone();
+    // The search of the parse tree takes time, so it runs only for a
+    // parameter that has no declared type.
+    let mut cast_types = None;
     for (i, (bytes, binary)) in portal.parameters.iter().zip(binary).enumerate() {
         let declared = portal.statement.parameter_types.get(i);
         let value = match bytes {
             None => Value::Null,
             Some(bytes) => {
-                let pg_type = declared.and_then(|t| t.as_ref()).unwrap_or(&Type::UNKNOWN);
+                let pg_type = declared
+                    .and_then(|t| t.clone())
+                    .filter(|t| *t != Type::UNKNOWN)
+                    .or_else(|| {
+                        let cast_types = cast_types
+                            .get_or_insert_with(|| turso_pg_parser::parameter_cast_types(parsed));
+                        json_cast_type(cast_types, i + 1)
+                    })
+                    .unwrap_or(Type::UNKNOWN);
                 if binary {
-                    binary_parameter_value(bytes, pg_type, i + 1, &connection)?
+                    binary_parameter_value(bytes, &pg_type, i + 1, &connection)?
                 } else {
-                    pg_bytes_to_value(bytes, pg_type, Some(&connection))?
+                    pg_bytes_to_value(bytes, &pg_type, Some(&connection))?
                 }
             }
         };
@@ -1018,6 +1030,28 @@ fn bind_portal_parameters(
         let _ = stmt.bind_at(idx, value);
     }
     Ok(())
+}
+
+/// FIXME(pg-catalog): PostgreSQL gives a parameter with no declared type the type that its context requires. This gives one only the type of a cast to json or jsonb that takes it, as in `$1::jsonb`. The guess for a parameter of unknown type reads `true` as the integer 1, which the cast then turns into the JSON number 1, where PostgreSQL reads the text as `jsonb_in` does and gives `true`. A typed expression tree that gives every parameter its type replaces this.
+/// json or jsonb, when a cast to that type takes the parameter `$number`.
+fn json_cast_type(
+    cast_types: &std::collections::HashMap<i32, turso_pg_parser::WrittenTypeName>,
+    number: usize,
+) -> Option<Type> {
+    let written = cast_types.get(&i32::try_from(number).ok()?)?;
+    if written.array_dimensions != 0
+        || written
+            .schema
+            .as_deref()
+            .is_some_and(|schema| schema != "pg_catalog")
+    {
+        return None;
+    }
+    match written.name.as_str() {
+        "json" => Some(Type::JSON),
+        "jsonb" => Some(Type::JSONB),
+        _ => None,
+    }
 }
 
 /// FIXME(pg-catalog): This refuses a binary parameter of unknown type because Turso cannot work out its type from the query. A typed expression tree replaces this refusal.
@@ -1868,7 +1902,11 @@ mod tests {
             portal.parameter_format = Format::UnifiedBinary;
             portal.parameters = vec![Some(bytes.to_vec().into())];
             let mut stmt = conn.prepare("SELECT $1").unwrap();
-            match (bind_portal_parameters(&mut stmt, &portal), expected) {
+            let parsed = parse_statement("SELECT $1").unwrap();
+            match (
+                bind_portal_parameters(&mut stmt, &portal, &parsed),
+                expected,
+            ) {
                 (Ok(()), Ok(value)) => assert_eq!(stmt.run_collect_rows().unwrap(), [[value]]),
                 (Err(error), Err(code)) => assert_eq!(sqlstate(error), code, "{bytes:?}"),
                 (result, expected) => panic!("{bytes:?}: {result:?}, expected {expected:?}"),
@@ -1881,7 +1919,7 @@ mod tests {
     #[test]
     fn untyped_parameters_are_text_input_for_time_and_json_types() {
         let conn = memory_connection();
-        conn.execute("CREATE TABLE w (j json, ts timestamp)")
+        conn.execute("CREATE TABLE w (j json, ts timestamp, b jsonb)")
             .unwrap();
         let bind = |sql: &str, text: &str| {
             let mut portal = Portal::<String>::default();
@@ -1892,7 +1930,7 @@ mod tests {
             ));
             portal.parameters = vec![Some(text.as_bytes().to_vec().into())];
             let mut stmt = conn.prepare(sql).unwrap();
-            bind_portal_parameters(&mut stmt, &portal).unwrap();
+            bind_portal_parameters(&mut stmt, &portal, &parse_statement(sql).unwrap()).unwrap();
             stmt.run_collect_rows().unwrap()
         };
         bind("INSERT INTO w (j) VALUES ($1)", "123");
@@ -1911,6 +1949,28 @@ mod tests {
                 Value::from_text("x")
             ]]
         );
+        // A cast to json or jsonb that takes the parameter gives it the type
+        // of the cast, as in PostgreSQL, so `true` is the JSON value true.
+        assert_eq!(
+            bind("SELECT $1::jsonb::boolean::text", "true"),
+            [[Value::from_text("true")]]
+        );
+        assert_eq!(
+            bind("SELECT CAST($1 AS jsonb)::text", "false"),
+            [[Value::from_text("false")]]
+        );
+        assert_eq!(
+            bind("SELECT $1::json::text", "1.50"),
+            [[Value::from_text("1.50")]]
+        );
+        bind("INSERT INTO w (b) VALUES ($1::jsonb)", "true");
+        assert_eq!(
+            bind(
+                "SELECT b::boolean::text FROM w WHERE b IS NOT NULL AND $1",
+                "true"
+            ),
+            [[Value::from_text("true")]]
+        );
     }
 
     /// Known gap: PostgreSQL stores the text 'true' of an untyped parameter in
@@ -1927,8 +1987,9 @@ mod tests {
             vec![None],
         ));
         portal.parameters = vec![Some(b"true".to_vec().into())];
-        let mut stmt = conn.prepare("INSERT INTO w VALUES ($1)").unwrap();
-        bind_portal_parameters(&mut stmt, &portal).unwrap();
+        let sql = "INSERT INTO w VALUES ($1)";
+        let mut stmt = conn.prepare(sql).unwrap();
+        bind_portal_parameters(&mut stmt, &portal, &parse_statement(sql).unwrap()).unwrap();
         stmt.run_collect_rows().unwrap();
         let mut stmt = conn.prepare("SELECT j::text FROM w").unwrap();
         let rows = stmt.run_collect_rows().unwrap();
@@ -1951,8 +2012,9 @@ mod tests {
             vec![None],
         ));
         portal.parameters = vec![Some(b"20240101".to_vec().into())];
-        let mut stmt = conn.prepare("SELECT count(*) FROM w WHERE d = $1").unwrap();
-        bind_portal_parameters(&mut stmt, &portal).unwrap();
+        let sql = "SELECT count(*) FROM w WHERE d = $1";
+        let mut stmt = conn.prepare(sql).unwrap();
+        bind_portal_parameters(&mut stmt, &portal, &parse_statement(sql).unwrap()).unwrap();
         // PostgreSQL 18 returns one row with count 1.
         let error = stmt.run_collect_rows().unwrap_err();
         assert_eq!(error.sqlstate, "22007");

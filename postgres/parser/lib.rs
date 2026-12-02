@@ -253,6 +253,55 @@ fn first_statement(parsed: &ParseResult) -> Option<&NodeEnum> {
     parsed.protobuf.stmts.first()?.stmt.as_ref()?.node.as_ref()
 }
 
+/// The type of each parameter of `parsed` that a cast takes as its operand,
+/// as `$1::jsonb` gives `$1` the type jsonb, by the number of the parameter.
+/// PostgreSQL gives a parameter of unknown type the type of such a cast. A
+/// parameter that casts to two different types take, which PostgreSQL
+/// refuses, is left out.
+pub fn parameter_cast_types(
+    parsed: &ParseResult,
+) -> std::collections::HashMap<i32, WrittenTypeName> {
+    // `nodes()` of pg_query visits only the parts of a statement that name
+    // relations and functions, and not the rows of VALUES. The serde form of
+    // the tree has every field.
+    let tree = serde_json::to_value(&parsed.protobuf).expect("a parse tree has a serde form");
+    let mut types = std::collections::HashMap::new();
+    let mut values = vec![&tree];
+    while let Some(value) = values.pop() {
+        match value {
+            serde_json::Value::Array(items) => values.extend(items),
+            serde_json::Value::Object(fields) => {
+                if let Some((number, written)) =
+                    fields.get("TypeCast").and_then(parameter_and_type_of_cast)
+                {
+                    types
+                        .entry(number)
+                        .and_modify(|seen: &mut Option<WrittenTypeName>| {
+                            if *seen != written {
+                                *seen = None;
+                            }
+                        })
+                        .or_insert(written);
+                }
+                values.extend(fields.values());
+            }
+            _ => {}
+        }
+    }
+    types
+        .into_iter()
+        .filter_map(|(number, written)| Some((number, written?)))
+        .collect()
+}
+
+/// The number of the parameter that `cast`, a TypeCast node in the serde form
+/// of a parse tree, takes as its operand, and the type that it casts to.
+fn parameter_and_type_of_cast(cast: &serde_json::Value) -> Option<(i32, Option<WrittenTypeName>)> {
+    let number = cast.pointer("/arg/node/ParamRef/number")?.as_i64()?;
+    let written = cast.get("type_name").and_then(type_name::written_type_name);
+    Some((i32::try_from(number).ok()?, written))
+}
+
 /// Split a multi-statement SQL string into individual statements.
 /// Returns the individual statement strings (without trailing semicolons).
 ///
@@ -839,6 +888,29 @@ fn keyword_requires_quoting(ident: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parameter_cast_types_gives_a_parameter_the_type_of_its_cast() {
+        let types = |sql: &str| {
+            let mut types: Vec<(i32, String)> = parameter_cast_types(&parse(sql).unwrap())
+                .into_iter()
+                .map(|(number, written)| (number, written.qualified_name()))
+                .collect();
+            types.sort();
+            types
+        };
+        let jsonb = |number: i32| (number, "jsonb".to_string());
+        assert_eq!(types("SELECT $1::jsonb, $2"), [jsonb(1)]);
+        assert_eq!(types("SELECT CAST($2 AS jsonb)"), [jsonb(2)]);
+        assert_eq!(types("INSERT INTO t VALUES (1, $1::jsonb)"), [jsonb(1)]);
+        assert_eq!(
+            types("UPDATE t SET j = $1::jsonb WHERE f($2::jsonb)"),
+            [jsonb(1), jsonb(2)]
+        );
+        assert_eq!(types("SELECT $1::jsonb, $1::jsonb"), [jsonb(1)]);
+        assert_eq!(types("SELECT $1::jsonb, $1::int"), []);
+        assert_eq!(types("SELECT ($1 + 1)::jsonb"), []);
+    }
 
     #[test]
     fn returns_rows_is_true_only_for_statements_that_send_rows() {
