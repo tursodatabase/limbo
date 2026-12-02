@@ -1966,6 +1966,7 @@ fn build_update_write_set_plan(
         implicit_column_name: None,
         contains_aggregates: false,
         values_condition_type: None,
+        holds_stored_value: false,
     });
 
     let join_order = default_join_order(&write_set_tables);
@@ -2070,6 +2071,7 @@ fn update_from_set_result_columns(set_clauses: &[UpdateSetClause]) -> Vec<Result
             implicit_column_name: None,
             contains_aggregates: false,
             values_condition_type: None,
+            holds_stored_value: false,
         })
         .collect()
 }

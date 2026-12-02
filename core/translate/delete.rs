@@ -537,6 +537,7 @@ fn ensure_delete_uses_rowset(program: &mut ProgramBuilder, plan: &mut DeletePlan
             implicit_column_name: None,
             contains_aggregates: false,
             values_condition_type: None,
+            holds_stored_value: false,
         }],
         where_clause: std::mem::take(&mut plan.where_clause),
         group_by: None,

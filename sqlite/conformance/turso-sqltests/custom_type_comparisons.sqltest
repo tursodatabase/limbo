@@ -2617,3 +2617,40 @@ expect {
     2
     a|a
 }
+
+@requires strict "uses STRICT tables"
+test cmp-window-keys-compare-stored-values {
+    CREATE TYPE lossy_ci(value text) BASE text ENCODE value DECODE lower(value);
+    CREATE TABLE t(id INTEGER PRIMARY KEY, c lossy_ci, n numeric(10,2)) STRICT;
+    INSERT INTO t VALUES (1, 'a', 1), (2, 'B', 1.0), (3, 'A', 2.50), (4, 'a', 2.5);
+    SELECT id, count(*) OVER (PARTITION BY c) FROM t ORDER BY id;
+    SELECT id, rank() OVER (ORDER BY c) FROM t ORDER BY id;
+    SELECT id, count(*) OVER (PARTITION BY n) FROM t ORDER BY id;
+}
+expect {
+    1|2
+    2|1
+    3|1
+    4|2
+    1|3
+    2|2
+    3|1
+    4|3
+    1|2
+    2|2
+    3|2
+    4|2
+}
+
+@requires strict "uses STRICT tables"
+test cmp-window-keys-compare-stored-values-without-an-index {
+    CREATE TYPE abs_t(value integer) BASE integer ENCODE value DECODE abs(value);
+    CREATE TABLE t(id INTEGER PRIMARY KEY, c abs_t) STRICT;
+    INSERT INTO t VALUES (1, -2), (2, 2), (3, 2);
+    SELECT id, count(*) OVER (PARTITION BY c) FROM t ORDER BY id;
+}
+expect {
+    1|1
+    2|2
+    3|2
+}

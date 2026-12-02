@@ -1644,6 +1644,7 @@ impl ProgramBuilder {
             implicit_column_name: None,
             contains_aggregates: false,
             values_condition_type: None,
+            holds_stored_value: false,
         });
     }
 

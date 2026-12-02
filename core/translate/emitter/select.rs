@@ -1118,6 +1118,7 @@ fn build_materialized_build_input_plan(
             implicit_column_name: None,
             contains_aggregates: false,
             values_condition_type: None,
+            holds_stored_value: false,
         }],
         MaterializedBuildInputMode::KeyPayload { num_keys, .. } => {
             turso_assert!(
@@ -1132,6 +1133,7 @@ fn build_materialized_build_input_plan(
                     implicit_column_name: None,
                     contains_aggregates: false,
                     values_condition_type: None,
+                    holds_stored_value: false,
                 });
             }
             for payload in payload_columns.iter() {
@@ -1157,6 +1159,7 @@ fn build_materialized_build_input_plan(
                     implicit_column_name: None,
                     contains_aggregates: false,
                     values_condition_type: None,
+                    holds_stored_value: false,
                 });
             }
             result_columns

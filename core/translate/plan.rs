@@ -135,6 +135,8 @@ pub struct ResultSetColumn {
     /// The type of this column of a VALUES list, when it is the schema's type
     /// for conditions. `expr` is only a placeholder in a VALUES list.
     pub(crate) values_condition_type: Option<ExprType>,
+    /// Whether the column holds the value as stored, without the DECODE of its type.
+    pub(crate) holds_stored_value: bool,
 }
 
 impl ResultSetColumn {
@@ -1691,6 +1693,7 @@ fn star_result_column(
         expr,
         contains_aggregates: false,
         values_condition_type: None,
+        holds_stored_value: false,
     }
 }
 
@@ -4508,6 +4511,16 @@ pub struct Window {
 
 impl Window {
     const DEFAULT_SORT_ORDER: SortOrder = SortOrder::Asc;
+
+    /// Whether the frame is in RANGE mode with an offset, which adds to or
+    /// subtracts from the value of the ORDER BY key.
+    pub fn frame_has_range_offset(&self) -> bool {
+        let is_offset = |bound: &FrameBound| {
+            matches!(bound, FrameBound::Preceding(_) | FrameBound::Following(_))
+        };
+        self.frame.mode == FrameMode::Range
+            && (is_offset(&self.frame.start) || is_offset(&self.frame.end))
+    }
 
     /// Build a `Window` from an inline `OVER (...)` AST node
     pub fn new_unnamed(ast: &ast::Window, frame: Frame) -> Result<Self> {

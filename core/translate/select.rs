@@ -886,6 +886,7 @@ fn finish_select_plan(
                         expr: *expr,
                         contains_aggregates,
                         values_condition_type: None,
+                        holds_stored_value: false,
                     });
                 }
             }
@@ -1244,6 +1245,7 @@ fn prepare_values_plan(
             implicit_column_name: None,
             contains_aggregates: false,
             values_condition_type: None,
+            holds_stored_value: false,
         });
     }
 

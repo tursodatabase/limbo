@@ -169,6 +169,7 @@ pub fn process_returning_clause(
                     implicit_column_name,
                     contains_aggregates: false,
                     values_condition_type: None,
+                    holds_stored_value: false,
                 });
             }
             ast::ResultColumn::Star => {
@@ -194,6 +195,7 @@ pub fn process_returning_clause(
                         implicit_column_name: None,
                         contains_aggregates: false,
                         values_condition_type: None,
+                        holds_stored_value: false,
                     });
                 }
             }

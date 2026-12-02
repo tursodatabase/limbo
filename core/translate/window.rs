@@ -1,6 +1,6 @@
 use crate::alloc::TursoSliceExt;
 use crate::ast::Name;
-use crate::ast::{Expr, FrameBound, Literal, Over, SortOrder, TableInternalId};
+use crate::ast::{Expr, FrameBound, Literal, Over, SortOrder, TableInternalId, UnaryOperator};
 use crate::function::{AccumulatorFunc, AggFunc, WindowFunc};
 use crate::namespace::NamespaceRef;
 use crate::schema::ident::Ident;
@@ -19,6 +19,7 @@ use crate::translate::expr::{
     walk_expr, walk_expr_mut, NoConstantOptReason, WalkControl,
 };
 use crate::translate::expr_context::ExprContext;
+use crate::translate::order_by::sort_key_stored_form_type;
 use crate::translate::order_by::EmitOrderBy;
 use crate::translate::plan::{
     Aggregate, Distinctness, JoinOrderMember, JoinedTable, QueryDestination, ResultSetColumn,
@@ -44,6 +45,7 @@ const SUBQUERY_NAMESPACE: NamespaceRef = NamespaceRef::root_of(SUBQUERY_DATABASE
 
 struct WindowSubqueryContext<'a> {
     resolver: &'a Resolver<'a>,
+    keys_are_stored: bool,
     subquery_order_by: &'a mut Vec<(Box<Expr>, SortOrder, Option<crate::ast::NullsOrder>)>,
     subquery_result_columns: &'a mut Vec<ResultSetColumn>,
     subquery_id: &'a TableInternalId,
@@ -219,8 +221,12 @@ fn split_window_layer(
         current_window.name = Some(format!("window_{processed_window_count}"));
     }
 
+    let keys_are_stored = !current_window.frame_has_range_offset()
+        && outer_plan.group_by.is_none()
+        && outer_plan.aggregates.is_empty();
     let mut ctx = WindowSubqueryContext {
         resolver,
+        keys_are_stored,
         subquery_order_by: &mut subquery_order_by,
         subquery_result_columns: &mut subquery_result_columns,
         subquery_id: &subquery_id,
@@ -275,6 +281,7 @@ fn split_window_layer(
             implicit_column_name: None,
             contains_aggregates: false,
             values_condition_type: None,
+            holds_stored_value: false,
         });
     }
 
@@ -356,13 +363,27 @@ fn append_order_by(
     // skip adding it again. This can happen when the same column appears in both
     // PARTITION BY and ORDER BY (e.g. OVER (PARTITION BY a ORDER BY a)), and prevents
     // the optimizer assertion group_by.exprs.len() >= order_by.len() from being violated.
+    let stored_key = ctx.keys_are_stored
+        && sort_key_stored_form_type(expr, &plan.table_references, ctx.resolver.schema()).is_some();
+    let sort_key = if !stored_key
+        && sort_key_stored_form_type(expr, &plan.table_references, ctx.resolver.schema()).is_some()
+    {
+        Expr::Unary(UnaryOperator::Positive, Box::new(expr.clone()))
+    } else {
+        expr.clone()
+    };
     let already_exists = ctx
         .subquery_order_by
         .iter()
-        .any(|(existing, _, _)| exprs_are_equivalent(existing, expr));
+        .any(|(existing, _, _)| exprs_are_equivalent(existing, &sort_key));
     if !already_exists {
         ctx.subquery_order_by
-            .push((Box::new(expr.clone()), *sort_order, nulls_order));
+            .push((Box::new(sort_key), *sort_order, nulls_order));
+    }
+
+    if stored_key {
+        rewrite_expr_as_stored_subquery_column(expr, ctx);
+        return Ok(());
     }
 
     let contains_aggregates = resolve_window_and_aggregate_functions(
@@ -595,6 +616,30 @@ fn rewrite_late_window_arg(
 
 /// Rewrites an expression into a reference to a subquery column. If an
 /// equivalent expression was already pushed down, reuses its column index.
+fn rewrite_expr_as_stored_subquery_column(expr: &mut Expr, ctx: &mut WindowSubqueryContext) {
+    let position = ctx
+        .subquery_result_columns
+        .iter()
+        .position(|col| col.holds_stored_value && exprs_are_equivalent(&col.expr, expr));
+    let column = position.unwrap_or(ctx.subquery_result_columns.len());
+    if position.is_none() {
+        ctx.subquery_result_columns.push(ResultSetColumn {
+            expr: expr.clone(),
+            alias: None,
+            implicit_column_name: None,
+            contains_aggregates: false,
+            values_condition_type: None,
+            holds_stored_value: true,
+        });
+    }
+    *expr = Expr::Column {
+        database: Some(SUBQUERY_DATABASE_ID),
+        table: *ctx.subquery_id,
+        column,
+        is_rowid_alias: false,
+    };
+}
+
 fn rewrite_expr_as_subquery_column(
     expr: &mut Expr,
     ctx: &mut WindowSubqueryContext,
@@ -603,7 +648,7 @@ fn rewrite_expr_as_subquery_column(
     if let Some(pos) = ctx
         .subquery_result_columns
         .iter()
-        .position(|col| exprs_are_equivalent(&col.expr, expr))
+        .position(|col| !col.holds_stored_value && exprs_are_equivalent(&col.expr, expr))
     {
         *expr = Expr::Column {
             database: Some(SUBQUERY_DATABASE_ID),
@@ -638,6 +683,7 @@ fn push_new_subquery_column(
         implicit_column_name: None,
         contains_aggregates,
         values_condition_type: None,
+        holds_stored_value: false,
     });
 }
 

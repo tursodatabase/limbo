@@ -134,7 +134,10 @@ pub fn emit_select_result(
                     .is_some(),
                 _ => false,
             };
-            if stored_columns.get(i).copied().unwrap_or(false) || stored_in_destination {
+            if stored_columns.get(i).copied().unwrap_or(false)
+                || stored_in_destination
+                || rc.holds_stored_value
+            {
                 translate_stored_value(
                     program,
                     Some(&plan.table_references),

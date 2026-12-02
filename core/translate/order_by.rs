@@ -350,7 +350,7 @@ impl EmitOrderBy {
             // Deduplicated columns share a sort key slot, which stores the encoded
             // (on-disk) value (decode was suppressed during sorter insert). Apply
             // DECODE now so the result set contains human-readable values.
-            if remapping.deduplicated {
+            if remapping.deduplicated && !rc.holds_stored_value {
                 if let Some(type_def) = sort_key_stored_form_type(
                     &rc.expr,
                     &plan.table_references,
