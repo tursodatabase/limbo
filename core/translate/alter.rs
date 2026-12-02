@@ -410,6 +410,7 @@ fn emit_column_constraints_validation(
 
     let mut resolved_table = table.clone();
     resolved_table.prepare_generated_columns()?;
+    resolved_table.bind_generated_columns(namespace, resolver)?;
     let new_column_name = column
         .name
         .as_deref()
@@ -792,7 +793,7 @@ pub fn translate_alter_table(
                 }
                 // Referenced in expression index
                 for pos in 0..index.columns.len() {
-                    if let Some(expr) = index.index_column_expr(pos)? {
+                    if let Some(expr) = index.index_column_expr(pos, btree.columns())? {
                         if reads_dropped_column(expr) {
                             return Err(LimboError::ParseError(format!(
                                 "error in index {} after drop column: no such column: {column_name}",
@@ -1722,23 +1723,19 @@ pub fn translate_alter_table(
                 let ty = column_type(column, table.is_strict, resolver.schema());
                 key_collation(column.text_collation(), &ty, resolver.schema())?;
                 table.prepare_generated_columns()?;
+                table.bind_generated_columns(namespace, resolver)?;
                 let self_table = Table::BTree(Arc::new(table.clone()));
                 for constraint in &definition.constraints {
-                    let (expr, kind) = match &constraint.constraint {
-                        ast::ColumnConstraint::Check { expr, .. } => (expr, SelfReference::Check),
-                        ast::ColumnConstraint::Generated { expr, .. } => {
-                            (expr, SelfReference::GeneratedColumn)
-                        }
-                        _ => continue,
-                    };
-                    bind_self_reference(
-                        &mut expr.as_ref().clone(),
-                        &self_table,
-                        TableInternalId::SELF_TABLE,
-                        namespace,
-                        kind,
-                        resolver,
-                    )?;
+                    if let ast::ColumnConstraint::Check { expr, .. } = &constraint.constraint {
+                        bind_self_reference(
+                            &mut expr.as_ref().clone(),
+                            &self_table,
+                            TableInternalId::SELF_TABLE,
+                            namespace,
+                            SelfReference::Check,
+                            resolver,
+                        )?;
+                    }
                 }
                 Some(table)
             } else {

@@ -131,7 +131,7 @@ impl Trigger {
 
 use crate::ast::{
     self, ColumnDefinition, Expr, InitDeferredPred, Literal, Name, NullsOrder, RefAct, ResolveType,
-    SortOrder, TableInternalId, TypeOperator,
+    SortOrder, TypeOperator,
 };
 use crate::ast::{Cmd, CreateTableBody, Stmt};
 use crate::dialect::identity_table_sql_marker;
@@ -4370,8 +4370,8 @@ impl Schema {
         self.bind_schema_expressions(dialect, syms, None)
     }
 
-    /// Binds again the CHECK constraints and index expressions of one table,
-    /// after ALTER TABLE changed the table's columns.
+    /// Binds again the generated columns, CHECK constraints and index
+    /// expressions of one table, after ALTER TABLE changed the table's columns.
     pub fn rebind_table_expressions(
         &mut self,
         namespace: NamespaceId,
@@ -4382,8 +4382,16 @@ impl Schema {
         let table_name = self.normalize_table_lookup_name(table_name);
         if let Some((table, indexes)) = self.table_with_indices_mut(namespace, &table_name) {
             if let Table::BTree(btree) = Arc::make_mut(table) {
-                for check in &mut Arc::make_mut(btree).check_constraints {
+                let btree = Arc::make_mut(btree);
+                for check in &mut btree.check_constraints {
                     check.bound = None;
+                }
+                for column in &mut btree.columns {
+                    if let GeneratedType::Virtual { bound, .. }
+                    | GeneratedType::Stored { bound, .. } = &mut column.generated_type
+                    {
+                        *bound = None;
+                    }
                 }
             }
             for index in indexes {
@@ -4473,9 +4481,12 @@ impl Schema {
                         .columns()
                         .iter()
                         .enumerate()
-                        .filter(|(_, column)| column.has_unbound_generated_expr())
-                        .map(|(pos, column)| {
-                            let expr = column.generated_expr().expect("the column is generated");
+                        .filter_map(|(pos, column)| match column.generated_type() {
+                            GeneratedType::Virtual { expr, bound: None }
+                            | GeneratedType::Stored { expr, bound: None } => Some((pos, expr)),
+                            _ => None,
+                        })
+                        .map(|(pos, expr)| {
                             match bind(
                                 expr,
                                 table,
@@ -4594,7 +4605,11 @@ impl Schema {
             };
             let mut columns = Arc::make_mut(btree).columns_mut();
             for (pos, expr) in generated {
-                columns[pos].set_bound_generated_expr(expr);
+                if let GeneratedType::Virtual { bound, .. } | GeneratedType::Stored { bound, .. } =
+                    &mut columns[pos].generated_type
+                {
+                    *bound = Some(Ok(Box::new(expr)));
+                }
             }
         }
         for (id, table_name, pos, bound) in bound_indexes {
@@ -6079,7 +6094,7 @@ pub struct CheckConstraint {
 }
 
 /// A schema expression, or the expressions of an index, bound once to
-/// [TableInternalId::SELF_TABLE] by [Schema::bind_schema_expressions] or by the
+/// [ast::TableInternalId::SELF_TABLE] by [Schema::bind_schema_expressions] or by the
 /// statement that creates it, or the error of that binding. None until then.
 pub type Bound<T> = Option<Result<T>>;
 
@@ -7098,24 +7113,14 @@ impl BTreeTable {
         Ok(map)
     }
 
+    /// Refreshes the metadata of the columns, and finds cycles and self
+    /// references in generated columns.
     pub fn prepare_generated_columns(&mut self) -> Result<()> {
-        let mut has_generated_columns = false;
-        let table_name = self.name.as_str().to_string();
-        {
-            let mut guard = self.columns_mut();
-            for i in 0..guard.len() {
-                if guard[i].is_generated() {
-                    has_generated_columns = true;
-                    let mut expr = guard[i].generated_expr().cloned().unwrap();
-                    resolve_gencol_expr_columns(&mut expr, &table_name, &guard)?;
-                    *guard[i].generated_expr_mut().unwrap() = expr;
-                }
-            }
-        }
-        // Building the graph finds cycles and self references in generated
-        // columns. A table without generated columns has none of them, so
-        // column_graph() builds its graph on first use.
-        if has_generated_columns {
+        // Dropping the guard refreshes the metadata.
+        drop(self.columns_mut());
+        // A table without generated columns has no cycle, so column_graph()
+        // builds its graph on first use.
+        if self.has_generated_columns() {
             self.column_graph()?;
         }
         Ok(())
@@ -7132,40 +7137,32 @@ impl BTreeTable {
         });
     }
 
-    pub fn shift_generated_column_indices_after_drop(
+    /// Binds each generated column that is not bound yet, for a statement
+    /// that uses the table before the schema has it, as ALTER TABLE does.
+    pub fn bind_generated_columns(
         &mut self,
-        dropped_index: usize,
+        namespace: crate::namespace::NamespaceRef,
+        resolver: &crate::translate::emitter::Resolver,
     ) -> Result<()> {
-        if !self.has_generated_columns() {
-            return Ok(());
-        }
-
+        let self_table = Table::BTree(Arc::new(self.clone()));
         for column in &mut self.columns {
-            let Some(expr) = column.generated_expr_mut() else {
-                continue;
-            };
-
-            walk_expr_mut(expr, &mut |e| match e {
-                Expr::Column {
-                    table,
-                    column,
-                    is_rowid_alias: _,
-                    ..
-                } if table.is_self_table() => {
-                    if *column == dropped_index {
-                        return Err(LimboError::InternalError(
-                            "dropped column remained referenced by generated column".to_string(),
-                        ));
-                    }
-                    if *column > dropped_index {
-                        *column -= 1;
-                    }
-                    Ok(WalkControl::Continue)
+            if let GeneratedType::Virtual { expr, bound } | GeneratedType::Stored { expr, bound } =
+                &mut column.generated_type
+            {
+                if bound.is_none() {
+                    let mut bound_expr = expr.clone();
+                    crate::translate::expr::bind_self_reference(
+                        &mut bound_expr,
+                        &self_table,
+                        ast::TableInternalId::SELF_TABLE,
+                        namespace,
+                        SelfReference::GeneratedColumn,
+                        resolver,
+                    )?;
+                    *bound = Some(Ok(bound_expr));
                 }
-                _ => Ok(WalkControl::Continue),
-            })?;
+            }
         }
-
         Ok(())
     }
 
@@ -7322,16 +7319,16 @@ fn push_collation(sql: &mut String, collation: Option<TextCollation>) {
 }
 
 fn push_generated_clause(sql: &mut String, column: &Column) {
-    let (original_sql, stored) = match column.generated_type() {
-        GeneratedType::Virtual { original_sql, .. } => (original_sql, false),
-        GeneratedType::Stored { original_sql, .. } => (original_sql, true),
+    let (expr, stored) = match column.generated_type() {
+        GeneratedType::Virtual { expr, .. } => (expr, false),
+        GeneratedType::Stored { expr, .. } => (expr, true),
         GeneratedType::NotGenerated => return,
     };
     if column.generated_always {
         sql.push_str(" GENERATED ALWAYS");
     }
     sql.push_str(" AS (");
-    sql.push_str(original_sql);
+    sql.push_str(&expr.to_string());
     sql.push(')');
     if stored {
         sql.push_str(" STORED");
@@ -7616,93 +7613,6 @@ fn find_column_index_by_name(columns: &[Column], col_name: &str) -> Option<usize
             .filter(|name| name.eq_ignore_ascii_case(col_name))
             .map(|_| i)
     })
-}
-
-/// Resolves each [Expr::Id] in a generated column or an index expression of
-/// the table `table_name` to `Expr::Column { table: SELF_TABLE, column: idx }`.
-/// A qualified name stays as it is written, but its table and column must
-/// exist. The table does not know the name of its database, so
-/// [crate::translate::expr::bind_self_reference] checks the database name and
-/// refuses a qualified name in a generated column, as SQLite's
-/// sqlite3ResolveSelfReference does: when CREATE TABLE or ALTER TABLE binds
-/// the column, and when [Schema::bind_schema_expressions] binds the stored
-/// schema.
-pub fn resolve_gencol_expr_columns(
-    gencol_expr: &mut Expr,
-    table_name: &str,
-    columns: &[Column],
-) -> Result<()> {
-    let has_column = |name: &str| {
-        let name = normalize_ident(name);
-        columns.iter().enumerate().find(|(_, c)| {
-            c.name
-                .as_ref()
-                .is_some_and(|n| n.eq_ignore_ascii_case(&name))
-        })
-    };
-    walk_expr_mut(gencol_expr, &mut |e| match e {
-        Expr::Id(name) => {
-            let Some((idx, col)) = has_column(name.as_str()) else {
-                // As in bind_names, a double-quoted name that matches no column
-                // is a string in a schema expression.
-                if name.quoted_with('"') {
-                    *e = Expr::Literal(ast::Literal::String(name.as_literal()));
-                    return Ok(WalkControl::Continue);
-                }
-                return Err(LimboError::ParseError(format!("no such column: {e}")));
-            };
-            *e = Expr::Column {
-                database: None,
-                table: TableInternalId::SELF_TABLE,
-                column: idx,
-                is_rowid_alias: col.is_rowid_alias(),
-            };
-            Ok(WalkControl::Continue)
-        }
-        Expr::Qualified(tbl, name) | Expr::DoublyQualified(_, tbl, name)
-            if normalize_ident(tbl.as_str()).eq_ignore_ascii_case(table_name)
-                && has_column(name.as_str()).is_some() =>
-        {
-            Ok(WalkControl::Continue)
-        }
-        // The message names the column as written, as SQLite's does.
-        Expr::Qualified(tbl, name) => Err(LimboError::ParseError(format!(
-            "no such column: {}.{}",
-            tbl.as_str(),
-            name.as_str()
-        ))),
-        Expr::DoublyQualified(db, tbl, name) => Err(LimboError::ParseError(format!(
-            "no such column: {}.{}.{}",
-            db.as_str(),
-            tbl.as_str(),
-            name.as_str()
-        ))),
-        _ => Ok(WalkControl::Continue),
-    })?;
-    Ok(())
-}
-
-/// Copy of a generated-column expression with column references turned back into names.
-pub fn generated_expr_with_names(expr: &Expr, columns: &[Column]) -> Result<Expr> {
-    let mut clone = expr.clone();
-    walk_expr_mut(&mut clone, &mut |e| -> Result<WalkControl> {
-        if let Expr::Column { table, column, .. } = e {
-            if table.is_self_table() {
-                if let Some(col) = columns.get(*column) {
-                    if let Some(name) = col.name.as_ref() {
-                        *e = Expr::Id(Name::exact(name.clone()));
-                    }
-                }
-            }
-        }
-        Ok(WalkControl::Continue)
-    })?;
-    Ok(clone)
-}
-
-/// Re-render the SQL text of a generated-column expression using current column names.
-pub fn render_gencol_expr_sql_with_new_names(expr: &Expr, columns: &[Column]) -> Result<String> {
-    Ok(generated_expr_with_names(expr, columns)?.to_string())
 }
 
 /// Peel an optional `COLLATE` wrapper off a PRIMARY KEY / UNIQUE table
@@ -8694,39 +8604,27 @@ impl ColDefFlags {
 
 #[derive(Debug, Clone)]
 pub enum GeneratedType {
-    /// `expr` holds the expression with column references resolved to
-    /// `Expr::Column { table: SELF_TABLE }` for use at compile time.
-    /// `original_sql` preserves the original SQL text for `to_sql()` round-tripping.
-    /// `bound` says whether [Schema::bind_schema_expressions] made `expr`.
+    /// `expr` is the expression as the column definition writes it, and
+    /// `bound` is `expr` bound to [ast::TableInternalId::SELF_TABLE] by
+    /// [Schema::bind_schema_expressions].
     Virtual {
         expr: Box<Expr>,
-        original_sql: String,
-        bound: bool,
+        bound: Bound<Box<Expr>>,
     },
     /// Stored generated column: computed at write time and persisted on disk.
     Stored {
         expr: Box<Expr>,
-        original_sql: String,
-        bound: bool,
+        bound: Bound<Box<Expr>>,
     },
     NotGenerated,
 }
 
 impl GeneratedType {
     fn new(expr: Box<Expr>, stored: bool) -> Self {
-        let original_sql = expr.to_string();
         if stored {
-            GeneratedType::Stored {
-                expr,
-                original_sql,
-                bound: false,
-            }
+            GeneratedType::Stored { expr, bound: None }
         } else {
-            GeneratedType::Virtual {
-                expr,
-                original_sql,
-                bound: false,
-            }
+            GeneratedType::Virtual { expr, bound: None }
         }
     }
 }
@@ -8999,6 +8897,7 @@ impl Column {
         matches!(self.generated_type, GeneratedType::Stored { .. })
     }
 
+    /// The generation expression as the column definition writes it.
     #[inline]
     pub fn generated_expr(&self) -> Option<&Expr> {
         match &self.generated_type {
@@ -9009,53 +8908,25 @@ impl Column {
         }
     }
 
-    /// The generation expression, to change it. The expression is then not
-    /// bound until [Schema::bind_schema_expressions] binds it again.
     #[inline]
     pub fn generated_expr_mut(&mut self) -> Option<&mut Expr> {
         match &mut self.generated_type {
-            GeneratedType::Virtual { expr, bound, .. }
-            | GeneratedType::Stored { expr, bound, .. } => {
-                *bound = false;
+            GeneratedType::Virtual { expr, .. } | GeneratedType::Stored { expr, .. } => {
                 Some(expr.as_mut())
             }
             GeneratedType::NotGenerated => None,
         }
     }
 
-    /// Whether the column is generated and its expression is not bound by
-    /// [Schema::bind_schema_expressions].
-    fn has_unbound_generated_expr(&self) -> bool {
-        matches!(
-            self.generated_type,
-            GeneratedType::Virtual { bound: false, .. }
-                | GeneratedType::Stored { bound: false, .. }
-        )
-    }
-
-    /// Sets the generation expression to `bound_expr`, which
-    /// [Schema::bind_schema_expressions] bound.
-    fn set_bound_generated_expr(&mut self, bound_expr: Expr) {
-        if let GeneratedType::Virtual { expr, bound, .. }
-        | GeneratedType::Stored { expr, bound, .. } = &mut self.generated_type
-        {
-            **expr = bound_expr;
-            *bound = true;
-        }
-    }
-
-    #[inline]
-    pub fn set_generated_original_sql(&mut self, new_sql: String) {
-        if let GeneratedType::Virtual {
-            ref mut original_sql,
-            ..
-        }
-        | GeneratedType::Stored {
-            ref mut original_sql,
-            ..
-        } = self.generated_type
-        {
-            *original_sql = new_sql;
+    /// The generation expression bound by [Schema::bind_schema_expressions].
+    /// A generated column that does not bind fails that pass, so each
+    /// generated column that a statement can see is bound.
+    pub fn bound_generated_expr(&self) -> Option<&Expr> {
+        match &self.generated_type {
+            GeneratedType::Virtual { bound: b, .. } | GeneratedType::Stored { bound: b, .. } => {
+                Some(bound(b).expect("a generated column that does not bind fails the bind pass"))
+            }
+            GeneratedType::NotGenerated => None,
         }
     }
 
@@ -9374,7 +9245,7 @@ pub struct Index {
 }
 
 /// The index expressions and the WHERE clause of an index, bound to
-/// [TableInternalId::SELF_TABLE] as SQLite's sqlite3ResolveSelfReference binds
+/// [ast::TableInternalId::SELF_TABLE] as SQLite's sqlite3ResolveSelfReference binds
 /// them.
 #[derive(Debug, Clone)]
 pub struct BoundIndexExpressions {
@@ -9601,12 +9472,20 @@ impl Index {
     }
 
     /// The bound expression whose value the key column at `pos` holds: the
-    /// key expression, or the expression of a generated column, which the
-    /// table stores bound. None for a column that has no expression.
-    pub fn index_column_expr(&self, pos: usize) -> Result<Option<&Expr>> {
+    /// key expression, or the expression of a virtual generated column of
+    /// the table, whose columns are `columns`. None for a column that has no
+    /// expression.
+    pub fn index_column_expr<'a>(
+        &'a self,
+        pos: usize,
+        columns: &'a [Column],
+    ) -> Result<Option<&'a Expr>> {
         match self.columns[pos].expression() {
             Some(_) => self.bound_key_expr(pos),
-            None => Ok(self.columns[pos].expr.as_deref()),
+            None => Ok(columns
+                .get(self.columns[pos].pos_in_table)
+                .filter(|column| column.is_virtual_generated())
+                .and_then(Column::bound_generated_expr)),
         }
     }
 

@@ -1,4 +1,4 @@
-use crate::schema::{BTreeTable, Column, ColumnLayout, ColumnsTopologicalSort, GeneratedType};
+use crate::schema::{BTreeTable, Column, ColumnLayout, ColumnsTopologicalSort};
 use crate::translate::expr::{
     emit_custom_type_encode_columns, emit_stored_column, maybe_apply_affinity, translate_expr,
     translate_expr_no_constant_opt, NoConstantOptReason, SelfReference,
@@ -114,10 +114,11 @@ fn emit_generated_columns(
     };
     resolver.with_self_table_context(program, Some(&ctx), |program, _| {
         for (idx, column) in columns.iter() {
-            let expr = match column.generated_type() {
-                GeneratedType::Virtual { expr, .. } => expr,
-                GeneratedType::Stored { expr, .. } if which == GeneratedColumns::All => expr,
-                GeneratedType::Stored { .. } | GeneratedType::NotGenerated => continue,
+            let Some(expr) = column
+                .bound_generated_expr()
+                .filter(|_| column.is_virtual_generated() || which == GeneratedColumns::All)
+            else {
+                continue;
             };
             let target_reg = dml_ctx.to_column_reg(idx);
             let stores_value = dml_ctx.holds_stored_value(idx);
