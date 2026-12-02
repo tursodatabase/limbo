@@ -1,9 +1,8 @@
 use crate::ast;
 use crate::ast::TableInternalId;
-use crate::translate::emitter::Resolver;
-use crate::translate::expr::{bind_self_reference, walk_expr, SelfReference, WalkControl};
+use crate::translate::expr::{walk_expr, WalkControl};
 use crate::translate::plan::{ColumnUsedMask, JoinedTable, TableReferences};
-use crate::util::exprs_are_equivalent;
+use crate::util::schema_expr_is_equivalent;
 use crate::{schema::Index, sync::Arc, Result};
 
 /// Find the selected index key that stores this complete expression.
@@ -12,12 +11,11 @@ use crate::{schema::Index, sync::Arc, Result};
 pub fn selected_expression_index<'a>(
     expr: &ast::Expr,
     table_references: &'a TableReferences,
-    resolver: &Resolver<'_>,
 ) -> Option<(&'a JoinedTable, &'a Arc<Index>, usize)> {
     let (table_id, _) = single_table_column_usage(expr)?;
     let table = table_references.find_joined_table_by_internal_id(table_id)?;
     let index = table.op.index()?;
-    let expression_position = index_expression_position(index, expr, table, resolver)?;
+    let expression_position = index_expression_position(index, expr, table)?;
     Some((table, index, expression_position))
 }
 
@@ -27,42 +25,21 @@ pub fn index_expression_position(
     index: &Index,
     expr: &ast::Expr,
     table_reference: &JoinedTable,
-    resolver: &Resolver<'_>,
 ) -> Option<usize> {
-    index.columns.iter().position(|column| {
-        column.expr.as_ref().is_some_and(|index_expr| {
-            schema_expr_is(
-                index_expr,
-                SelfReference::IndexExpression,
-                expr,
-                table_reference,
-                resolver,
-            )
-        })
-    })
+    (0..index.columns.len())
+        .position(|pos| schema_expr_is(index.index_column_expr(pos), expr, table_reference))
 }
 
-/// Whether `schema_expr`, an expression of `table_reference`'s schema of the
-/// given `kind`, bound to `table_reference`, is the bound expression `expr`.
+/// Whether `schema_expr`, a stored bound expression of `table_reference`'s
+/// schema, is the bound expression `expr` of the statement. An expression
+/// that does not bind is no expression of a statement.
 pub fn schema_expr_is(
-    schema_expr: &ast::Expr,
-    kind: SelfReference,
+    schema_expr: Result<Option<&ast::Expr>>,
     expr: &ast::Expr,
     table_reference: &JoinedTable,
-    resolver: &Resolver<'_>,
 ) -> bool {
-    let mut bound = schema_expr.clone();
-    // A bind error means only that `expr` does not match `schema_expr`.
-    bind_self_reference(
-        &mut bound,
-        &table_reference.table,
-        table_reference.internal_id,
-        table_reference.namespace,
-        kind,
-        resolver,
-    )
-    .is_ok()
-        && exprs_are_equivalent(&bound, expr)
+    matches!(schema_expr, Ok(Some(schema_expr))
+        if schema_expr_is_equivalent(schema_expr, table_reference.internal_id, expr))
 }
 
 /// Determine whether an expression references columns from exactly one table
@@ -100,25 +77,9 @@ pub fn single_table_column_usage(expr: &ast::Expr) -> Option<(TableInternalId, C
     }
 }
 
-/// The columns of `table_reference` that `expr`, an expression of its table's
-/// schema of the given `kind`, reads.
-pub fn expression_index_column_usage(
-    expr: &ast::Expr,
-    kind: SelfReference,
-    table_reference: &JoinedTable,
-    resolver: &Resolver<'_>,
-) -> Result<ColumnUsedMask> {
-    let mut bound_expr = expr.clone();
-    bind_self_reference(
-        &mut bound_expr,
-        &table_reference.table,
-        table_reference.internal_id,
-        table_reference.namespace,
-        kind,
-        resolver,
-    )?;
-
-    Ok(single_table_column_usage(&bound_expr)
+/// The columns that `expr`, a bound expression of one table, reads.
+pub fn expression_index_column_usage(expr: &ast::Expr) -> ColumnUsedMask {
+    single_table_column_usage(expr)
         .map(|(_, columns_mask)| columns_mask)
-        .unwrap_or_default())
+        .unwrap_or_default()
 }

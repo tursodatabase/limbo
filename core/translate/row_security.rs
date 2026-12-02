@@ -232,9 +232,15 @@ pub(crate) fn emit_row_checks<'a>(
     for check in checks {
         let mut expr = check.condition.expr.clone();
         replace_scalar_selects(&mut expr);
-        let kind = SelfReference::RowSecurityPolicy;
-        let columns = expression_index_column_usage(&expr, kind, table, resolver)?;
-        read_columns.union_with(&columns)?;
+        bind_self_reference(
+            &mut expr,
+            &table.table,
+            table.internal_id,
+            table.namespace,
+            SelfReference::RowSecurityPolicy,
+            resolver,
+        )?;
+        read_columns.union_with(&expression_index_column_usage(&expr))?;
     }
     with_columns_in_registers(
         program,

@@ -10,8 +10,8 @@ use crate::{
     translate::{
         emitter::Resolver,
         expr::{
-            bind_self_reference, translate_condition_expr, translate_expr_no_constant_opt,
-            ConditionMetadata, NoConstantOptReason, SelfReference,
+            bound_to_table, translate_condition_expr, translate_expr_no_constant_opt,
+            ConditionMetadata, NoConstantOptReason,
         },
         plan::{ColumnUsedMask, IterationDirection, JoinedTable, Operation, Scan, TableReferences},
     },
@@ -260,18 +260,7 @@ fn translate_integrity_check_for_schema(
             database_id,
             id: namespace,
         };
-        let bind = |expr: &ast::Expr, kind| -> crate::Result<ast::Expr> {
-            let mut expr = expr.clone();
-            bind_self_reference(
-                &mut expr,
-                table,
-                table_ref_id,
-                table_namespace,
-                kind,
-                resolver,
-            )?;
-            Ok(expr)
-        };
+        let bind = |expr: &ast::Expr| bound_to_table(expr, table_ref_id);
         let table_references = TableReferences::new(
             vec![JoinedTable {
                 op: Operation::Scan(Scan::BTreeTable {
@@ -311,19 +300,13 @@ fn translate_integrity_check_for_schema(
             let expected_count_reg = program.alloc_register();
             program.emit_int(0, expected_count_reg);
 
-            let mut where_expr = None;
-            if let Some(pred) = index.where_clause.as_deref() {
-                where_expr = Some(bind(pred, SelfReference::PartialIndexWhere)?);
-            }
+            let where_expr = index.bound_where_clause()?.map(bind);
 
             let mut columns = Vec::with_capacity(index.columns.len());
             let mut unique_nullable = Vec::with_capacity(index.columns.len());
-            for col in &index.columns {
-                if let Some(expr) = col.expression() {
-                    columns.push(BoundIndexColumn::Expr(Box::new(bind(
-                        expr,
-                        SelfReference::IndexExpression,
-                    )?)));
+            for (pos, col) in index.columns.iter().enumerate() {
+                if let Some(expr) = index.bound_key_expr(pos)? {
+                    columns.push(BoundIndexColumn::Expr(Box::new(bind(expr))));
                     unique_nullable.push(true);
                 } else {
                     columns.push(BoundIndexColumn::Column(col.pos_in_table));
@@ -343,7 +326,7 @@ fn translate_integrity_check_for_schema(
 
         let mut bound_checks = Vec::with_capacity(btree_table.check_constraints.len());
         for check in &btree_table.check_constraints {
-            bound_checks.push(bind(&check.expr, SelfReference::Check)?);
+            bound_checks.push(bind(check.bound_expr()?));
         }
 
         let row_number_reg = program.alloc_register();

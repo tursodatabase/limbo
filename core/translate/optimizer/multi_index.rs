@@ -543,12 +543,9 @@ impl<'w> MultiIndexSearch<'_, 'w> {
         }
         if let Some(index) = index {
             if index.where_clause.is_some() {
-                let Some(predicate_terms) = partial_index_predicate_terms(
-                    index,
-                    self.rhs_table,
-                    branch_terms,
-                    self.resolver,
-                ) else {
+                let Some(predicate_terms) =
+                    partial_index_predicate_terms(index, self.rhs_table, branch_terms)
+                else {
                     return Ok(None);
                 };
                 for idx in predicate_terms {
@@ -847,8 +844,7 @@ impl<'w> MultiIndexSearch<'_, 'w> {
                 // An unproven partial index cannot be the single-index alternative
                 // that suppresses intersection planning.
                 if index.where_clause.is_some()
-                    && partial_index_predicate_terms(index, table_reference, where_clause, resolver)
-                        .is_none()
+                    && partial_index_predicate_terms(index, table_reference, where_clause).is_none()
                 {
                     continue;
                 }
@@ -1403,6 +1399,7 @@ mod tests {
                 index_method: None,
                 on_conflict: None,
                 constraint_name: None,
+                bound: None,
             })]),
         );
 
@@ -1555,6 +1552,7 @@ mod tests {
                 index_method: None,
                 on_conflict: None,
                 constraint_name: None,
+                bound: None,
             })]),
         );
 
@@ -1668,6 +1666,7 @@ mod tests {
                 index_method: None,
                 on_conflict: None,
                 constraint_name: None,
+                bound: None,
             })]),
         );
 
@@ -1854,6 +1853,7 @@ mod tests {
                 index_method: None,
                 on_conflict: None,
                 constraint_name: None,
+                bound: None,
             })]),
         );
 

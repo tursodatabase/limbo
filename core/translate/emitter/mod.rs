@@ -9,9 +9,9 @@ use super::{
         update::emit_program_for_update,
     },
     expr::{
-        bind_self_reference, emit_column_expression_form, emit_constraint_values_decode,
+        bound_to_table, emit_column_expression_form, emit_constraint_values_decode,
         emit_stored_column, emit_table_column, translate_expr_no_constant_opt, walk_expr,
-        NoConstantOptReason, SelfReference, WalkControl,
+        NoConstantOptReason, WalkControl,
     },
     group_by::GroupByMetadata,
     main_loop::{LeftJoinMetadata, LoopLabels, RightJoinMetadata, SemiAntiJoinMetadata},
@@ -2169,36 +2169,20 @@ pub(crate) fn emit_columns_and_dependencies(
 
 /// Emit code to load the value of an IndexColumn from the OLD image of the row being updated.
 /// Handling expression indexes and regular columns
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_index_column_value_old_image(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     table_references: &mut TableReferences,
     table_cursor_id: usize,
     table_internal_id: TableInternalId,
-    idx_col: &IndexColumn,
+    index: &Index,
+    pos: usize,
     dest_reg: usize,
 ) -> Result<()> {
-    if let Some(expr) = idx_col.expression() {
-        let mut expr = expr.clone();
-        // UPDATE ... FROM writes through an outer reference to the target.
-        let (table, namespace) = table_references
-            .find_joined_table_by_internal_id(table_internal_id)
-            .map(|t| (&t.table, t.namespace))
-            .or_else(|| {
-                table_references
-                    .find_outer_query_ref_by_internal_id(table_internal_id)
-                    .map(|t| (&t.table, t.namespace))
-            })
-            .expect("the index's table is in the statement");
-        bind_self_reference(
-            &mut expr,
-            table,
-            table_internal_id,
-            namespace,
-            SelfReference::IndexExpression,
-            resolver,
-        )?;
-
+    let idx_col = &index.columns[pos];
+    if let Some(expr) = index.bound_key_expr(pos)? {
+        let expr = bound_to_table(expr, table_internal_id);
         let self_table_context = SelfTableContext::ForSelect {
             table_ref_id: table_internal_id,
             referenced_tables: table_references.clone(),
@@ -2249,27 +2233,10 @@ pub(crate) fn emit_partial_index_where_old_image(
     table_internal_id: TableInternalId,
     index: &Index,
 ) -> Result<Option<usize>> {
-    let Some(mut where_clause) = index.where_clause.as_deref().cloned() else {
+    let Some(where_clause) = index.bound_where_clause()? else {
         return Ok(None);
     };
-    // UPDATE ... FROM writes through an outer reference to the target.
-    let (table, namespace) = table_references
-        .find_joined_table_by_internal_id(table_internal_id)
-        .map(|t| (&t.table, t.namespace))
-        .or_else(|| {
-            table_references
-                .find_outer_query_ref_by_internal_id(table_internal_id)
-                .map(|t| (&t.table, t.namespace))
-        })
-        .expect("the index's table is in the statement");
-    bind_self_reference(
-        &mut where_clause,
-        table,
-        table_internal_id,
-        namespace,
-        SelfReference::PartialIndexWhere,
-        resolver,
-    )?;
+    let where_clause = bound_to_table(where_clause, table_internal_id);
     let result_reg = program.alloc_register();
     let table_cursor = [(CursorKey::table(table_internal_id), table_cursor_id)];
     program.with_cursor_overrides(&table_cursor, |program| {
@@ -2314,13 +2281,14 @@ fn emit_index_column_value_new_image(
     columns: &[Column],
     columns_start_reg: usize,
     rowid_reg: usize,
-    idx_col: &IndexColumn,
+    index: &Index,
+    pos: usize,
     dest_reg: usize,
     layout: &ColumnLayout,
     table: &Arc<BTreeTable>,
 ) -> Result<()> {
-    if let Some(expr) = idx_col.expression() {
-        let expr = expr.clone();
+    let idx_col = &index.columns[pos];
+    if let Some(expr) = index.bound_key_expr(pos)? {
         let column_regs: Vec<usize> = columns
             .iter()
             .enumerate()
@@ -2336,7 +2304,6 @@ fn emit_index_column_value_new_image(
             program,
             resolver,
             expr,
-            crate::translate::expr::SelfReference::IndexExpression,
             columns,
             &column_regs,
             rowid_reg,
@@ -2475,15 +2442,7 @@ pub(crate) fn emit_check_constraints<'a>(
     let mut read_columns = ColumnUsedMask::default();
     let mut bound_checks = Vec::with_capacity(check_constraints.len());
     for check in check_constraints {
-        let mut expr = check.expr.clone();
-        bind_self_reference(
-            &mut expr,
-            &target.table,
-            target.internal_id,
-            target.namespace,
-            SelfReference::Check,
-            resolver,
-        )?;
+        let expr = bound_to_table(check.bound_expr()?, target.internal_id);
         if let Some((_, columns)) = single_table_column_usage(&expr) {
             read_columns.union_with(&columns)?;
         }

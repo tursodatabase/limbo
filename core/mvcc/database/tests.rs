@@ -2490,6 +2490,7 @@ fn test_checkpoint_index_writer_overwrites_existing_interior_key() {
         index_method: None,
         on_conflict: None,
         constraint_name: None,
+        bound: None,
     };
 
     pager.begin_read_tx().unwrap();

@@ -11,7 +11,10 @@ use crate::namespace::{demangle_name, mangle_name, NamespaceId};
 use crate::return_if_io;
 use crate::schema::ident::Ident;
 use crate::stats::AnalyzeStats;
-use crate::translate::expr::{walk_expr, walk_expr_mut, WalkControl};
+use crate::sync::RwLock;
+use crate::translate::expr::{
+    bind_stored_self_reference, walk_expr, walk_expr_mut, SelfReference, WalkControl,
+};
 use crate::translate::index::{resolve_index_method_parameters, resolve_sorted_columns};
 use crate::translate::planner::ROWID_STRS;
 use crate::translate::schema::type_def_uses_type;
@@ -2634,6 +2637,7 @@ impl Schema {
                     expr: *rewritten,
                     source: None,
                     column: Some(col_name.clone()),
+                    bound: None,
                 })?;
             }
         }
@@ -3544,7 +3548,7 @@ impl Schema {
         state: &mut MakeFromBtreeState,
         pager: &Arc<Pager>,
         syms: &SymbolTable,
-        dialect: &dyn crate::dialect::Dialect,
+        dialect: &Arc<dyn crate::dialect::Dialect>,
         load_custom_types: bool,
     ) -> IOResultOr<()> {
         let result = self.make_from_btree_internal(state, pager, syms, dialect, load_custom_types);
@@ -3564,7 +3568,7 @@ impl Schema {
         state: &mut MakeFromBtreeState,
         pager: &Arc<Pager>,
         syms: &SymbolTable,
-        dialect: &dyn crate::dialect::Dialect,
+        dialect: &Arc<dyn crate::dialect::Dialect>,
         load_custom_types: bool,
     ) -> IOResultOr<()> {
         loop {
@@ -3664,7 +3668,7 @@ impl Schema {
                         syms,
                         unbuilt,
                         &|_| None,
-                        dialect,
+                        &**dialect,
                     )?;
 
                     state.phase = MakeFromBtreePhase::Advancing;
@@ -4320,7 +4324,7 @@ impl Schema {
     /// report the schema as corrupt.
     pub fn populate_types_views_then_indices(
         &mut self,
-        dialect: &dyn crate::dialect::Dialect,
+        dialect: &Arc<dyn crate::dialect::Dialect>,
         syms: &SymbolTable,
         type_sqls: &[String],
         unbuilt: UnbuiltViewsAndIndexes,
@@ -4335,7 +4339,7 @@ impl Schema {
             self.refuse_custom_types()?;
         }
         if !type_sqls.is_empty() {
-            self.load_type_definitions(dialect, type_sqls, syms)?;
+            self.load_type_definitions(&**dialect, type_sqls, syms)?;
         }
         if !self.namespace_names_loaded && !views.view_info.is_empty() {
             // A view body names tables by their namespace, so the views wait
@@ -4347,22 +4351,177 @@ impl Schema {
             pending
                 .dbsp_state_index_roots
                 .extend(views.dbsp_state_index_roots);
-            return self.populate_indices(
-                dialect,
+            self.populate_indices(
+                &**dialect,
                 syms,
                 from_sql_indexes,
                 automatic_indices,
                 mvcc_enabled,
-            );
+            )?;
+            return self.bind_schema_expressions(dialect, syms, None);
         }
-        self.populate_views(dialect, views)?;
+        self.populate_views(&**dialect, views)?;
         self.populate_indices(
-            dialect,
+            &**dialect,
             syms,
             from_sql_indexes,
             automatic_indices,
             mvcc_enabled,
-        )
+        )?;
+        self.bind_schema_expressions(dialect, syms, None)
+    }
+
+    /// Binds again the CHECK constraints and index expressions of one table,
+    /// after ALTER TABLE changed the table's columns.
+    pub fn rebind_table_expressions(
+        &mut self,
+        namespace: NamespaceId,
+        table_name: &str,
+        dialect: &Arc<dyn crate::dialect::Dialect>,
+        syms: &SymbolTable,
+    ) -> Result<()> {
+        let table_name = self.normalize_table_lookup_name(table_name);
+        if let Some((table, indexes)) = self.table_with_indices_mut(namespace, &table_name) {
+            if let Table::BTree(btree) = Arc::make_mut(table) {
+                for check in &mut Arc::make_mut(btree).check_constraints {
+                    check.bound = None;
+                }
+            }
+            for index in indexes {
+                Arc::make_mut(index).bound = None;
+            }
+        }
+        self.bind_schema_expressions(dialect, syms, Some((namespace, &table_name)))
+    }
+
+    /// Binds each CHECK constraint, index expression and partial index WHERE
+    /// clause that is not bound yet, as SQLite's sqlite3ResolveSelfReference
+    /// does when it reads the schema. Each is bound one time, and each
+    /// statement that uses it uses the bound expression. As in SQLite while
+    /// init.busy is set, a call of an unknown function is not an error. Another
+    /// error is kept, and a statement that uses the expression returns it: an
+    /// older database whose stored schema has such an expression still opens. When `only` names a table, the pass looks only
+    /// at that table and its indexes, so one ALTER TABLE does not walk the
+    /// whole schema.
+    pub fn bind_schema_expressions(
+        &mut self,
+        dialect: &Arc<dyn crate::dialect::Dialect>,
+        syms: &SymbolTable,
+        only: Option<(NamespaceId, &str)>,
+    ) -> Result<()> {
+        type Checks = Vec<Option<Result<Expr>>>;
+        let mut bound_checks: Vec<(NamespaceId, String, Checks)> = vec![];
+        let mut bound_indexes: Vec<(NamespaceId, String, usize, BoundIndexExpressions)> = vec![];
+        {
+            let database_schemas = RwLock::new(HashMap::default());
+            let temp_database = RwLock::new(None);
+            let attached_databases = RwLock::new(crate::DatabaseCatalog::new());
+            let qualifiers = crate::Qualifiers::default();
+            let resolver = crate::translate::emitter::Resolver::new(
+                self,
+                &database_schemas,
+                &temp_database,
+                &attached_databases,
+                &qualifiers,
+                syms,
+                self.custom_types_enabled,
+                crate::translate::emitter::DoubleQuotedDml::Enabled,
+                dialect.clone(),
+                None,
+                crate::security::roles::RoleId::SUPERUSER,
+                crate::statement::StatementOrigin::InternalHelper,
+            );
+            let bind = |expr: &Expr, table: &Table, id: NamespaceId, kind: SelfReference| {
+                let mut expr = expr.clone();
+                let namespace = crate::namespace::NamespaceRef {
+                    database_id: crate::MAIN_DB_ID,
+                    id,
+                };
+                bind_stored_self_reference(&mut expr, table, namespace, kind, &resolver)
+                    .map(|()| expr)
+            };
+            let skip = |id: NamespaceId, name: &str| only.is_some_and(|o| o != (id, name));
+            for (&id, namespace) in &self.namespaces {
+                for (name, table) in &namespace.tables {
+                    if skip(id, name) {
+                        continue;
+                    }
+                    let Some(btree) = table.btree() else {
+                        continue;
+                    };
+                    if btree.check_constraints.iter().all(|c| c.bound.is_some()) {
+                        continue;
+                    }
+                    let checks = btree
+                        .check_constraints
+                        .iter()
+                        .map(|c| match c.bound {
+                            Some(_) => None,
+                            None => Some(bind(&c.expr, table, id, SelfReference::Check)),
+                        })
+                        .collect();
+                    bound_checks.push((id, name.clone(), checks));
+                }
+                for (table_name, indexes) in &namespace.indexes {
+                    if skip(id, table_name) {
+                        continue;
+                    }
+                    for (pos, index) in indexes.iter().enumerate() {
+                        if index.bound.is_some() || !index.has_expressions() {
+                            continue;
+                        }
+                        let Some(table) = namespace.tables.get(table_name) else {
+                            continue;
+                        };
+                        let keys = index
+                            .columns
+                            .iter()
+                            .map(|c| {
+                                let expr = c.expression()?;
+                                Some(bind(expr, table, id, SelfReference::IndexExpression))
+                            })
+                            .collect();
+                        let where_clause = index
+                            .where_clause
+                            .as_deref()
+                            .map(|expr| bind(expr, table, id, SelfReference::PartialIndexWhere));
+                        let bound = BoundIndexExpressions { keys, where_clause };
+                        bound_indexes.push((id, table_name.clone(), pos, bound));
+                    }
+                }
+            }
+        }
+        for (id, name, checks) in bound_checks {
+            let namespace = self
+                .namespaces
+                .get_mut(&id)
+                .expect("namespace was read above");
+            let table = namespace
+                .tables
+                .get_mut(&name)
+                .expect("table was read above");
+            let Table::BTree(btree) = Arc::make_mut(table) else {
+                unreachable!("only a B-tree table has CHECK constraints");
+            };
+            let btree = Arc::make_mut(btree);
+            for (check, bound) in btree.check_constraints.iter_mut().zip(checks) {
+                if bound.is_some() {
+                    check.bound = bound;
+                }
+            }
+        }
+        for (id, table_name, pos, bound) in bound_indexes {
+            let namespace = self
+                .namespaces
+                .get_mut(&id)
+                .expect("namespace was read above");
+            let indexes = namespace
+                .indexes
+                .get_mut(&table_name)
+                .expect("index was read above");
+            Arc::make_mut(&mut indexes[pos]).bound = Some(bound);
+        }
+        Ok(())
     }
 
     /// Refuse a schema that uses custom types when they are not enabled.
@@ -5434,6 +5593,7 @@ impl TryClone for Index {
             index_method: self.index_method.clone(),
             on_conflict: self.on_conflict,
             constraint_name: self.constraint_name.clone(),
+            bound: None,
         })
     }
 }
@@ -5827,6 +5987,10 @@ pub struct CheckConstraint {
     /// Column name if this is a column-level CHECK constraint (defined inline with the column).
     /// None if this is a table-level CHECK constraint.
     pub column: Option<String>,
+    /// `expr`, bound once to [TableInternalId::SELF_TABLE] by
+    /// [Schema::bind_schema_expressions] or by the statement that adds the
+    /// constraint, or the error of that binding. None until then.
+    pub bound: Option<Result<ast::Expr>>,
 }
 
 impl CheckConstraint {
@@ -5841,7 +6005,19 @@ impl CheckConstraint {
             expr: expr.clone(),
             source: source.map(|s| s.to_string()),
             column: column.map(|s| s.to_string()),
+            bound: None,
         }
+    }
+
+    /// The bound expression. A statement that evaluates the constraint uses
+    /// it. Each CHECK constraint that a statement can see is bound.
+    pub fn bound_expr(&self) -> Result<&ast::Expr> {
+        let bound = self.bound.as_ref();
+        turso_assert!(bound.is_some(), "CHECK constraint is not bound");
+        bound
+            .expect("asserted above")
+            .as_ref()
+            .map_err(Clone::clone)
     }
 
     /// Returns the SQL representation of this CHECK constraint (e.g. `CHECK(x > 0)`).
@@ -9142,6 +9318,22 @@ pub struct Index {
     pub on_conflict: Option<ResolveType>,
     /// Explicit constraint name from `CONSTRAINT name UNIQUE/PRIMARY KEY`, if any.
     pub constraint_name: Option<String>,
+    /// The expressions of the index, bound once by [Schema::bind_schema_expressions].
+    /// None until then, and for an index that has no expression.
+    pub bound: Option<BoundIndexExpressions>,
+}
+
+/// The index expressions and the WHERE clause of an index, bound to
+/// [TableInternalId::SELF_TABLE] as SQLite's sqlite3ResolveSelfReference binds
+/// them. An expression that does not bind keeps its error. A statement that
+/// uses the expression returns the error, as when it bound the expression
+/// itself.
+#[derive(Debug, Clone)]
+pub struct BoundIndexExpressions {
+    /// One item for each index column. The item of a column that is not an
+    /// expression is None.
+    pub keys: Vec<Option<Result<Expr>>>,
+    pub where_clause: Option<Result<Expr>>,
 }
 
 #[allow(dead_code)]
@@ -9322,6 +9514,7 @@ impl Index {
                         index_method: Some(descriptor),
                         on_conflict: None,
                         constraint_name: None,
+                        bound: None,
                     })
                 } else {
                     Ok(Index {
@@ -9337,6 +9530,7 @@ impl Index {
                         index_method: None,
                         on_conflict: None,
                         constraint_name: None,
+                        bound: None,
                     })
                 }
             }
@@ -9347,6 +9541,52 @@ impl Index {
     /// Check if this is an expression index.
     pub fn is_expression_index(&self) -> bool {
         self.columns.iter().any(|c| c.expr.is_some())
+    }
+
+    /// The bound expression of the key column at `pos`, or None when the
+    /// column is not an expression.
+    pub fn bound_key_expr(&self, pos: usize) -> Result<Option<&Expr>> {
+        if self.columns[pos].expression().is_none() {
+            return Ok(None);
+        }
+        self.bound_expressions().keys[pos]
+            .as_ref()
+            .map(|key| key.as_ref().map_err(Clone::clone))
+            .transpose()
+    }
+
+    /// The bound expression whose value the key column at `pos` holds: the
+    /// key expression, or the expression of a generated column, which the
+    /// table stores bound. None for a column that has no expression.
+    pub fn index_column_expr(&self, pos: usize) -> Result<Option<&Expr>> {
+        match self.columns[pos].expression() {
+            Some(_) => self.bound_key_expr(pos),
+            None => Ok(self.columns[pos].expr.as_deref()),
+        }
+    }
+
+    /// The bound WHERE clause of a partial index.
+    pub fn bound_where_clause(&self) -> Result<Option<&Expr>> {
+        if self.where_clause.is_none() {
+            return Ok(None);
+        }
+        self.bound_expressions()
+            .where_clause
+            .as_ref()
+            .map(|expr| expr.as_ref().map_err(Clone::clone))
+            .transpose()
+    }
+
+    fn bound_expressions(&self) -> &BoundIndexExpressions {
+        let bound = self.bound.as_ref();
+        turso_assert!(bound.is_some(), "index expressions are not bound", { "index": self.name.as_str() });
+        bound.expect("asserted above")
+    }
+
+    /// Whether the index has an expression that [Schema::bind_schema_expressions]
+    /// binds.
+    fn has_expressions(&self) -> bool {
+        self.where_clause.is_some() || self.columns.iter().any(|c| c.expression().is_some())
     }
 
     /// check if this is special backing_btree index created and managed by custom index_method
@@ -9415,6 +9655,7 @@ impl Index {
             index_method: None,
             on_conflict: conflict_clause,
             constraint_name,
+            bound: None,
         })
     }
 
@@ -9470,6 +9711,7 @@ impl Index {
             index_method: None,
             on_conflict: conflict_clause,
             constraint_name,
+            bound: None,
         })
     }
 
