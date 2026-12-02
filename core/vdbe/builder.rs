@@ -357,6 +357,10 @@ pub struct ProgramBuilder {
     /// When set, `Expr::Id("value")` resolves to the register holding the input value,
     /// and type parameter names resolve to registers holding their concrete values.
     pub id_register_overrides: HashMap<String, usize>,
+    /// For an ephemeral index that holds the result of an `IN (SELECT ...)`, which
+    /// of its columns hold stored values of a custom type instead of the values
+    /// DECODE returns.
+    stored_ephemeral_columns: HashMap<CursorID, Vec<bool>>,
     /// Hash join build signatures keyed by hash table id.
     hash_build_signatures: HashMap<usize, HashBuildSignature>,
     /// Hash tables to keep open across subplans (e.g. materialization).
@@ -948,6 +952,7 @@ impl ProgramBuilder {
             trigger_conflict_override: None,
             cursor_overrides: Vec::new(),
             id_register_overrides: HashMap::default(),
+            stored_ephemeral_columns: HashMap::default(),
             hash_build_signatures: HashMap::default(),
             hash_tables_to_keep_open: BitSet::default(),
             subquery_result_regs: HashMap::default(),
@@ -1526,6 +1531,20 @@ impl ProgramBuilder {
         } else {
             self.alloc_cursor_index(Some(key), index)
         }
+    }
+
+    /// Records which columns of the ephemeral index `cursor_id` hold stored values.
+    pub fn set_stored_ephemeral_columns(&mut self, cursor_id: CursorID, stored: Vec<bool>) {
+        self.stored_ephemeral_columns.insert(cursor_id, stored);
+    }
+
+    /// For each column of the ephemeral index `cursor_id`, whether it holds stored
+    /// values. Empty when none does.
+    pub fn stored_ephemeral_columns(&self, cursor_id: CursorID) -> Vec<bool> {
+        self.stored_ephemeral_columns
+            .get(&cursor_id)
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub fn alloc_cursor_id(&mut self, cursor_type: CursorType) -> usize {

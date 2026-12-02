@@ -1255,6 +1255,37 @@ fn get_subquery_parser<'a>(
                 }
                 let in_affinity_str: Arc<String> = Arc::new(affinity_chars);
 
+                // The rows of a subquery that just reads columns are kept as the
+                // columns store them, and the left side is compared as stored.
+                let reads_columns_only = matches!(
+                    &plan,
+                    Plan::Select(select_plan)
+                        if select_plan.group_by.is_none()
+                            && select_plan.aggregates.is_empty()
+                            && matches!(
+                                select_plan.distinctness,
+                                crate::translate::plan::Distinctness::NonDistinct
+                            )
+                            && select_plan.order_by.is_empty()
+                            && select_plan.window.is_none()
+                            && select_plan.values.is_empty()
+                );
+                let stored_columns = if reads_columns_only {
+                    (0..lhs_column_count)
+                        .map(|i| {
+                            crate::translate::expr::in_subquery_column_is_stored(
+                                lhs_exprs[i],
+                                Some(referenced_tables),
+                                &result_columns[i].expr,
+                                table_references,
+                                resolver,
+                            )
+                        })
+                        .collect::<Result<Vec<_>>>()?
+                } else {
+                    Vec::new()
+                };
+
                 // A string literal or parameter on the left is read as the
                 // type of the column it is compared with.
                 resolver.in_subquery_column_types.insert(
@@ -1304,6 +1335,9 @@ fn get_subquery_parser<'a>(
 
                 let cursor_id =
                     program.alloc_cursor_id(CursorType::BTreeIndex(ephemeral_index.clone()));
+                if stored_columns.iter().any(|stored| *stored) {
+                    program.set_stored_ephemeral_columns(cursor_id, stored_columns);
+                }
 
                 *plan.select_query_destination_mut().unwrap() = QueryDestination::EphemeralIndex {
                     cursor_id,

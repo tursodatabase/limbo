@@ -542,6 +542,46 @@ pub(crate) fn in_list_forms(
     Ok(InListForms { forms, lhs_types })
 }
 
+/// Whether the column `result` of the subquery of `lhs IN (SELECT ...)` is
+/// stored as the type stores it, and `lhs` is compared with it as stored: both
+/// are columns of one type with a DECODE, or `lhs` is a string literal or
+/// parameter and `result` is such a column.
+pub(crate) fn in_subquery_column_is_stored(
+    lhs: &ast::Expr,
+    lhs_tables: Option<&TableReferences>,
+    result: &ast::Expr,
+    subquery_tables: &TableReferences,
+    resolver: &Resolver,
+) -> Result<bool> {
+    if resolver.schema().type_registry.is_empty()
+        || !is_stored_table_column(result, Some(subquery_tables), resolver)
+    {
+        return Ok(false);
+    }
+    let result_type = type_of(result, &TypeEnv::new(Some(subquery_tables), resolver));
+    let ExprType::Custom {
+        type_def: result_type,
+        ..
+    } = result_type
+    else {
+        return Ok(false);
+    };
+    let resolved = resolver
+        .schema()
+        .resolve_type_unchecked(&result_type.name)?
+        .ok_or_else(|| {
+            LimboError::InternalError(format!("type {} does not resolve", result_type.name))
+        })?;
+    if !resolved.has_decode() {
+        return Ok(false);
+    }
+    match type_of(lhs, &TypeEnv::new(lhs_tables, resolver)) {
+        ExprType::Custom { type_def, .. } => Ok(same_type_def(&type_def, &result_type)
+            && is_stored_table_column(lhs, lhs_tables, resolver)),
+        _ => is_untyped_operand(lhs),
+    }
+}
+
 /// The type that `value`, a value of a custom type, and each of `others` are
 /// compared as stored, one register holding `value` for all of them. None when
 /// one of the comparisons is not of stored values, or when they differ in type.
@@ -909,7 +949,7 @@ fn untyped_operands_read_as(
 /// foreign key's parent key, carries the column's type or collation and holds
 /// the column's value. Parentheses don't change this: `('10:00')` is a string
 /// literal too.
-fn is_untyped_operand(expr: &ast::Expr) -> Result<bool> {
+pub(crate) fn is_untyped_operand(expr: &ast::Expr) -> Result<bool> {
     Ok(match unwrap_parens(expr)? {
         ast::Expr::Literal(ast::Literal::String(_)) => true,
         ast::Expr::Variable(variable) => {

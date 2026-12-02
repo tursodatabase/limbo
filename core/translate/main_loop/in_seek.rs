@@ -102,7 +102,8 @@ pub(super) fn emit_in_seek_key(
         reg: seek_reg,
         target_pc: next_value,
     });
-    if let (Some(index), InSeekSource::Subquery { .. }) = (index, source) {
+    if let (Some(index), InSeekSource::Subquery { cursor_id }) = (index, source) {
+        let already_stored = program.stored_ephemeral_columns(*cursor_id);
         encode_seek_keys_for_custom_types(
             program,
             table_references,
@@ -111,7 +112,7 @@ pub(super) fn emit_in_seek_key(
             [None],
             0,
             None,
-            &[],
+            &already_stored,
             resolver,
         )?;
     }

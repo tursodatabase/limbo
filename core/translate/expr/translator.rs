@@ -371,6 +371,60 @@ pub(super) fn has_expression_index_values(
         })
 }
 
+/// Translates the column `column` of the left side of `lhs IN (SELECT ...)` into
+/// `reg` as the type of the column of the subquery stores it. The rows of the
+/// subquery are kept as stored.
+fn translate_in_subquery_lhs_stored(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    lhs_column: &ast::Expr,
+    subquery_id: ast::TableInternalId,
+    column: usize,
+    reg: usize,
+    resolver: &Resolver,
+) -> Result<()> {
+    let column_type = resolver
+        .in_subquery_column_types
+        .get(subquery_id)
+        .and_then(|types| types.get(column).cloned())
+        .ok_or_else(|| {
+            LimboError::InternalError(format!(
+                "IN subquery {subquery_id} has no result column {column}"
+            ))
+        })?;
+    let ExprType::Custom { type_def, .. } = column_type else {
+        return Err(LimboError::InternalError(format!(
+            "result column {column} of IN subquery {subquery_id} is stored but has no custom type"
+        )));
+    };
+    let resolved = resolver
+        .schema()
+        .resolve_type_unchecked(&type_def.name)?
+        .ok_or_else(|| {
+            LimboError::InternalError(format!("type {} does not resolve", type_def.name))
+        })?;
+    if is_stored_table_column(lhs_column, referenced_tables, resolver)
+        || is_untyped_operand(lhs_column)?
+    {
+        return translate_compared_stored(
+            program,
+            referenced_tables,
+            lhs_column,
+            &resolved,
+            reg,
+            resolver,
+        );
+    }
+    translate_expr(program, referenced_tables, lhs_column, reg, resolver)?;
+    emit_encode_for_comparison(
+        program,
+        &resolved.chain,
+        resolved.storage_class()?,
+        reg,
+        resolver,
+    )
+}
+
 #[inline(never)]
 fn translate_subquery_result_expr(
     program: &mut ProgramBuilder,
@@ -419,7 +473,20 @@ fn translate_subquery_result_expr(
             };
             let lhs_column_count = lhs_columns.len();
             let lhs_column_regs_start = program.alloc_registers(lhs_column_count);
+            let stored_columns = program.stored_ephemeral_columns(*cursor_id);
             for (i, lhs_column) in lhs_columns.iter().enumerate() {
+                if stored_columns.get(i).copied().unwrap_or(false) {
+                    translate_in_subquery_lhs_stored(
+                        program,
+                        referenced_tables,
+                        lhs_column,
+                        *subquery_id,
+                        i,
+                        lhs_column_regs_start + i,
+                        resolver,
+                    )?;
+                    continue;
+                }
                 let read_as = read_untyped_operand_as(lhs_column, resolver.schema(), || {
                     let column_types = resolver
                         .in_subquery_column_types

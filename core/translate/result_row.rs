@@ -14,7 +14,8 @@ use super::{
     emitter::{LimitCtx, Resolver},
     expr::{
         expr_type::{type_of, TypeEnv},
-        translate_expr, translate_expr_no_constant_opt, NoConstantOptReason,
+        translate_expr, translate_expr_no_constant_opt, translate_stored_column,
+        NoConstantOptReason,
     },
     expr_context::ExprContext,
     plan::{
@@ -97,6 +98,12 @@ pub fn emit_select_result(
             | QueryDestination::RecursiveCteQueue { .. }
     );
 
+    let stored_columns = match &plan.query_destination {
+        QueryDestination::EphemeralIndex { cursor_id, .. } => {
+            program.stored_ephemeral_columns(*cursor_id)
+        }
+        _ => Vec::new(),
+    };
     if !skip_column_eval {
         for (i, rc) in plan.result_columns.iter().enumerate().filter(|(_, rc)| {
             // For aggregate queries, we handle columns differently; example: select id, first_name, sum(age) from users limit 1;
@@ -109,7 +116,15 @@ pub fn emit_select_result(
                 || reg_nonagg_emit_once_flag.is_none()
         }) {
             let reg = start_reg + i;
-            if disable_constant_opt {
+            if stored_columns.get(i).copied().unwrap_or(false) {
+                translate_stored_column(
+                    program,
+                    Some(&plan.table_references),
+                    &rc.expr,
+                    reg,
+                    resolver,
+                )?;
+            } else if disable_constant_opt {
                 translate_expr_no_constant_opt(
                     program,
                     Some(&plan.table_references),

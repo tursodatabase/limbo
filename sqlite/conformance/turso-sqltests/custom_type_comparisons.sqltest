@@ -2315,3 +2315,44 @@ expect {
     1
     3
 }
+
+@requires strict "uses STRICT tables"
+test cmp-in-subquery-compares-stored-values {
+    CREATE TYPE lossy_ci(value text) BASE text ENCODE value DECODE lower(value);
+    CREATE TABLE t(id INTEGER PRIMARY KEY, c lossy_ci) STRICT;
+    CREATE TABLE s(c lossy_ci) STRICT;
+    INSERT INTO t VALUES (1, 'A'), (2, 'a'), (3, 'b');
+    INSERT INTO s VALUES ('a'), ('z');
+    SELECT id FROM t WHERE c IN (SELECT c FROM s) ORDER BY id;
+    SELECT id FROM t WHERE c NOT IN (SELECT c FROM s) ORDER BY id;
+    SELECT count(*) FROM t WHERE 'a' IN (SELECT c FROM s);
+    SELECT count(*) FROM t WHERE 'A' IN (SELECT c FROM s);
+}
+expect {
+    2
+    1
+    3
+    3
+    0
+}
+
+@requires strict "uses STRICT tables"
+test cmp-in-subquery-on-indexed-column-of-same-type {
+    CREATE TABLE a(id INTEGER PRIMARY KEY, n numeric(10,2)) STRICT;
+    CREATE TABLE b(id INTEGER PRIMARY KEY, n numeric(10,2)) STRICT;
+    INSERT INTO a VALUES (1, 1.5), (2, 2.50), (3, 9), (4, NULL);
+    INSERT INTO b VALUES (10, 1.50), (20, 2.5), (30, 3), (40, NULL);
+    SELECT id FROM a WHERE n IN (SELECT n FROM b) ORDER BY id;
+    SELECT id FROM a WHERE n NOT IN (SELECT n FROM b WHERE n IS NOT NULL) ORDER BY id;
+    CREATE INDEX ai ON a(n);
+    SELECT id FROM a WHERE n IN (SELECT n FROM b) ORDER BY id;
+    SELECT id FROM a WHERE n NOT IN (SELECT n FROM b WHERE n IS NOT NULL) ORDER BY id;
+}
+expect {
+    1
+    2
+    3
+    1
+    2
+    3
+}
