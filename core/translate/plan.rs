@@ -3595,33 +3595,32 @@ fn subquery_output_columns(
     resolver: &Resolver,
 ) -> Result<(alloc::Vec<Column>, alloc::Vec<ExprType>)> {
     let (mut columns, column_types) = query_output_columns(plan, explicit_columns, resolver)?;
-    make_column_names_unique(&mut columns);
+    make_column_names_unique(columns.iter_mut().filter_map(|column| column.name.as_mut()));
     Ok((columns, column_types))
 }
 
-fn make_column_names_unique(columns: &mut [Column]) {
+/// Make column names unique as SQLite's sqlite3ColumnsFromExprList() does.
+/// A name that an earlier name already uses, without regard to the case of
+/// ASCII letters, gets the suffix `:N` with the lowest N that gives an
+/// unused name. A `:N` suffix that the name already has is replaced, not
+/// extended.
+pub(crate) fn make_column_names_unique<'a>(names: impl IntoIterator<Item = &'a mut String>) {
     let mut used_names: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
-    for column in columns {
-        let Some(name) = column.name.clone() else {
-            continue;
-        };
-        let base_name = strip_numbered_suffix(&name);
-        let mut candidate = name.clone();
+    for name in names {
+        let base_name = strip_numbered_suffix(name).to_string();
         let mut count = 0;
-        while !used_names.insert(candidate.to_lowercase()) {
+        while !used_names.insert(name.to_ascii_lowercase()) {
             count += 1;
-            candidate = format!("{base_name}:{count}");
+            *name = format!("{base_name}:{count}");
         }
-        column.name = Some(candidate);
     }
 }
 
+/// `name` without a `:N` suffix. As in SQLite, the part before the colon
+/// can be empty, so the base name of `:1` is the empty string.
 fn strip_numbered_suffix(name: &str) -> &str {
     let without_digits = name.trim_end_matches(|c: char| c.is_ascii_digit());
-    match without_digits.strip_suffix(':') {
-        Some(base_name) if !base_name.is_empty() => base_name,
-        _ => name,
-    }
+    without_digits.strip_suffix(':').unwrap_or(name)
 }
 
 impl JoinedTable {
