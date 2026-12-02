@@ -493,7 +493,7 @@ fn push_compound_arm(
 #[inline(never)]
 fn finish_compound_select_plan(
     left: Vec<(SelectPlan, ast::CompoundOperator)>,
-    mut last: Box<SelectPlan>,
+    last: Box<SelectPlan>,
     order_by: Vec<ast::SortedColumn>,
     limit: Option<ast::Limit>,
     scope: &BindScope,
@@ -510,8 +510,6 @@ fn finish_compound_select_plan(
             );
         }
     }
-    // The rightmost arm evaluates the subqueries of the LIMIT and OFFSET of
-    // the compound.
     let subqueries = std::cell::RefCell::new(Vec::new());
     let scope = BindScope {
         subqueries: Some(&subqueries),
@@ -520,7 +518,6 @@ fn finish_compound_select_plan(
     let (limit, offset) = limit.map_or(Ok((None, None)), |limit| {
         parse_limit(limit, &scope, resolver, program, connection)
     })?;
-    last.non_from_clause_subqueries.extend(subqueries.take());
 
     // ORDER BY names can come from any arm of a compound SELECT.
     let all_plans: Vec<&SelectPlan> = left
@@ -536,6 +533,7 @@ fn finish_compound_select_plan(
         limit,
         offset,
         order_by,
+        limit_offset_subqueries: subqueries.into_inner(),
     })
 }
 
@@ -714,6 +712,7 @@ fn finish_select_plan(
         values: vec![],
         window: None,
         non_from_clause_subqueries: vec![],
+        bound_subqueries: vec![],
         input_cardinality_hint: None,
         estimated_output_rows: None,
         estimated_cost: None,
@@ -1108,7 +1107,7 @@ fn finish_select_plan(
             distinctness.as_ref(),
         );
     }
-    plan.non_from_clause_subqueries = subqueries.take();
+    plan.bound_subqueries = subqueries.take();
     plan.aggregates = aggregates.take();
     let (mut windows, _) = windows.into_inner();
 
@@ -1220,15 +1219,49 @@ fn finish_select_plan(
         // reads the table (sqlite3WhereExprUsage), or reads no table and is a
         // constant. A term such as random() or a subquery that reads no
         // table is not, and then SQLite sorts by every term.
+        // The subqueries are only bound here, so the tables that a subquery
+        // reads are found in its bound plan and in the bound plans in it.
+        let reads_table = |term: &ast::Expr| -> Result<bool> {
+            let is_joined = |id: &ast::TableInternalId| {
+                plan.table_references
+                    .joined_tables()
+                    .iter()
+                    .any(|t| t.internal_id == *id)
+            };
+            let mut reads = false;
+            walk_expr(term, &mut |e: &ast::Expr| -> Result<WalkControl> {
+                match e {
+                    ast::Expr::Column { table, .. } | ast::Expr::RowId { table, .. } => {
+                        reads |= is_joined(table);
+                    }
+                    ast::Expr::SubqueryResult {
+                        subquery_id,
+                        lhs: _lhs,
+                        not_in: _not_in,
+                        query_type: _query_type,
+                    } => {
+                        let subquery = plan
+                            .bound_subqueries
+                            .iter()
+                            .find(|s| s.internal_id == *subquery_id)
+                            .expect("an ORDER BY term reads a subquery of its query");
+                        crate::translate::expr::for_each_outer_read(
+                            &subquery.state,
+                            &mut |read| {
+                                reads |= is_joined(&read.internal_id);
+                                Ok(())
+                            },
+                        )?;
+                    }
+                    _ => {}
+                }
+                Ok(WalkControl::Continue)
+            })?;
+            Ok(reads)
+        };
         let later_terms_satisfied = || -> Result<bool> {
             for (term, _, _) in &key[1..] {
-                let reads_table = !crate::translate::planner::table_mask_from_expr(
-                    term,
-                    &plan.table_references,
-                    &plan.non_from_clause_subqueries,
-                )?
-                .is_empty();
-                if !reads_table && !term.is_constant(resolver) {
+                if !reads_table(term)? && !term.is_constant(resolver) {
                     return Ok(false);
                 }
             }
@@ -1315,7 +1348,7 @@ fn finish_select_plan(
                     .chain(window.order_by.iter().map(|(expr, _, _)| expr))
             })),
     )?;
-    plan.non_from_clause_subqueries.retain(|subquery| {
+    plan.bound_subqueries.retain(|subquery| {
         subquery.origin != SubqueryOrigin::SelectOrderBy || read.get(subquery.internal_id)
     });
     let distinct_on_key_count = distinct_on_expr_count.min(plan.order_by.len());
@@ -1411,7 +1444,7 @@ fn finish_select_plan(
                         .chain(window.order_by.iter().map(|(expr, _, _)| expr))
                 })),
         )?;
-        plan.non_from_clause_subqueries.retain(|subquery| {
+        plan.bound_subqueries.retain(|subquery| {
             read.get(subquery.internal_id)
                 || !matches!(
                     subquery.origin,
@@ -1548,10 +1581,10 @@ fn prepare_values_plan(
 
     let mut table_references = TableReferences::new(vec![], outer_query_refs.to_vec());
 
-    let mut non_from_clause_subqueries = vec![];
+    let mut bound_subqueries = vec![];
     bind_subqueries_from_values(
         program,
-        &mut non_from_clause_subqueries,
+        &mut bound_subqueries,
         &mut table_references,
         &mut values,
         scope,
@@ -1590,7 +1623,8 @@ fn prepare_values_plan(
         distinctness: Distinctness::NonDistinct,
         values,
         window: None,
-        non_from_clause_subqueries,
+        non_from_clause_subqueries: vec![],
+        bound_subqueries,
         input_cardinality_hint: None,
         estimated_output_rows: None,
         estimated_cost: None,

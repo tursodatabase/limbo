@@ -237,7 +237,7 @@ fn split_window_layer(
     for col in outer_plan.result_columns.iter_mut() {
         rewrite_terminal_expr(
             &outer_plan.aggregates,
-            &outer_plan.non_from_clause_subqueries,
+            &outer_plan.bound_subqueries,
             &mut col.expr,
             &mut current_window,
             &mut ctx,
@@ -246,7 +246,7 @@ fn split_window_layer(
     for (expr, _, _) in outer_plan.order_by.iter_mut() {
         rewrite_terminal_expr(
             &outer_plan.aggregates,
-            &outer_plan.non_from_clause_subqueries,
+            &outer_plan.bound_subqueries,
             expr,
             &mut current_window,
             &mut ctx,
@@ -300,6 +300,7 @@ fn split_window_layer(
         values: vec![],
         window: None,
         non_from_clause_subqueries: vec![],
+        bound_subqueries: vec![],
         input_cardinality_hint: None,
         estimated_output_rows: None,
         estimated_cost: None,
@@ -340,11 +341,11 @@ fn move_subqueries_read_by_inner_plan(
             Ok(WalkControl::Continue)
         })?;
     }
-    let (read, not_read) = mem::take(&mut outer_plan.non_from_clause_subqueries)
+    let (read, not_read) = mem::take(&mut outer_plan.bound_subqueries)
         .into_iter()
         .partition(|subquery| read_ids.contains(&subquery.internal_id));
-    inner_plan.non_from_clause_subqueries = read;
-    outer_plan.non_from_clause_subqueries = not_read;
+    inner_plan.bound_subqueries = read;
+    outer_plan.bound_subqueries = not_read;
     Ok(())
 }
 
@@ -407,7 +408,7 @@ fn append_order_by(
 
 fn rewrite_terminal_expr(
     aggregates: &[Aggregate],
-    subqueries: &[crate::translate::plan::NonFromClauseSubquery],
+    subqueries: &[crate::translate::plan::BoundSubquery],
     top_level_expr: &mut Expr,
     current_window: &mut Window,
     ctx: &mut WindowSubqueryContext,

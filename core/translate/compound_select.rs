@@ -98,6 +98,7 @@ fn prepare_compound_select<'a>(
         limit,
         offset,
         order_by,
+        ..
     } = plan
     else {
         crate::bail_parse_error!("expected compound select plan");

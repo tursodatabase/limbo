@@ -9,7 +9,7 @@ use crate::translate::catalog::CatalogContext;
 use crate::translate::expand::{expand_star, CteScope};
 use crate::translate::plan::{
     is_schema_table, merge_columns, resolve_unqualified_column_except, unqualified_column_sources,
-    ColumnLookup, ColumnUsedMask, NonFromClauseSubquery, OuterQueryReference, ResolvedColumn,
+    BoundSubquery, ColumnLookup, ColumnUsedMask, OuterQueryReference, ResolvedColumn,
     SubqueryOrigin,
 };
 use crate::translate::planner::{add_aggregate, link_window_function};
@@ -55,7 +55,7 @@ pub struct BindScope<'a> {
     pub clause: SubqueryOrigin,
     /// The subqueries of the query that the clause belongs to. Binding a
     /// subquery expression adds it here.
-    pub subqueries: Option<&'a std::cell::RefCell<Vec<NonFromClauseSubquery>>>,
+    pub subqueries: Option<&'a std::cell::RefCell<Vec<BoundSubquery>>>,
     /// The clause, text and id of the first copy of each scalar subquery bound
     /// in the query, so that a later copy can name it as its
     /// [NonFromClauseSubquery::same_query].
@@ -880,24 +880,19 @@ fn bind_aggregate_call(
             for mut subquery in moved {
                 subquery.same_query = None;
                 subquery.origin = owner_clause.clause;
-                if let crate::translate::plan::SubqueryState::Unevaluated { plan: Some(plan) } =
-                    &subquery.state
-                {
-                    // This query reads the aggregate, so it still reads the
-                    // tables of the enclosing queries that the subquery
-                    // reads, as SQLite marks each query between them with
-                    // NC_VarSelect.
-                    if let Some(tables) = binding.tables.as_deref_mut() {
-                        for_each_outer_read(plan, &mut |read| {
-                            if let Some(table) =
-                                tables.find_outer_query_ref_by_internal_id_mut(read.internal_id)
-                            {
-                                table.col_used_mask.union_with(&read.col_used_mask)?;
-                                table.rowid_referenced |= read.rowid_referenced;
-                            }
-                            Ok(())
-                        })?;
-                    }
+                // This query reads the aggregate, so it still reads the
+                // tables of the enclosing queries that the subquery reads, as
+                // SQLite marks each query between them with NC_VarSelect.
+                if let Some(tables) = binding.tables.as_deref_mut() {
+                    for_each_outer_read(&subquery.state, &mut |read| {
+                        if let Some(table) =
+                            tables.find_outer_query_ref_by_internal_id_mut(read.internal_id)
+                        {
+                            table.col_used_mask.union_with(&read.col_used_mask)?;
+                            table.rowid_referenced |= read.rowid_referenced;
+                        }
+                        Ok(())
+                    })?;
                 }
                 owner_subqueries.borrow_mut().push(subquery);
             }
@@ -1984,63 +1979,33 @@ fn bind_subquery(
         connection,
         false,
     )?;
-    let column_count = plan.select_result_columns().len();
     let query_type = if is_exists {
         SubqueryType::Exists { result_reg: 0 }
     } else if lhs.is_some() {
-        resolver.in_subquery_column_types.insert(
-            subquery_id,
-            (0..column_count)
-                .map(|i| super::expr_type::query_column_type(&plan, i, resolver))
-                .collect(),
-        );
         SubqueryType::In {
             cursor_id: 0,
             affinity_str: Arc::default(),
         }
     } else {
-        // Like SQLite, a compound takes the affinity of its last SELECT.
-        let columns: Vec<_> = plan
-            .select_result_columns()
-            .iter()
-            .enumerate()
-            .map(
-                |(i, result_col)| crate::translate::emitter::RowValueSubqueryColumn {
-                    affinity: get_expr_affinity(
-                        &result_col.expr,
-                        &ExprContext::new(Some(plan.select_table_references()), resolver),
-                    ),
-                    expr_type: super::expr_type::query_column_type(&plan, i, resolver),
-                },
-            )
-            .collect();
-        if let ([column], Some(tables)) = (columns.as_slice(), referenced_tables) {
-            tables.add_scalar_subquery_affinity(subquery_id, column.affinity);
-        }
-        resolver.row_value_subqueries.insert(
-            subquery_id,
-            crate::translate::emitter::RowValueSubquery { columns },
-        );
         SubqueryType::RowValue {
             result_reg_start: 0,
-            num_regs: column_count,
+            num_regs: plan.select_result_columns().len(),
             column: 0,
             row_count_reg: None,
         }
     };
+    note_subquery_result_types(subquery_id, &query_type, &plan, referenced_tables, resolver);
     *expr = Expr::SubqueryResult {
         subquery_id,
         lhs,
         not_in,
         query_type: query_type.clone(),
     };
-    subqueries.borrow_mut().push(NonFromClauseSubquery {
+    subqueries.borrow_mut().push(BoundSubquery {
         internal_id: subquery_id,
         same_query,
         query_type,
-        state: crate::translate::plan::SubqueryState::Unevaluated {
-            plan: Some(Box::new(plan)),
-        },
+        state: Box::new(plan),
         correlated: false,
         origin: scope.clause,
         eval_phase: scope.clause.phase_floor(),
@@ -2050,11 +2015,59 @@ fn bind_subquery(
     Ok(())
 }
 
+/// Notes the types and affinities of the result of the subquery
+/// `subquery_id`, which the expressions that read it need before it is
+/// planned.
+fn note_subquery_result_types(
+    subquery_id: ast::TableInternalId,
+    query_type: &SubqueryType,
+    plan: &crate::translate::plan::Plan,
+    referenced_tables: Option<&mut TableReferences>,
+    resolver: &Resolver<'_>,
+) {
+    match query_type {
+        SubqueryType::Exists { .. } => {}
+        SubqueryType::In { .. } => {
+            resolver.in_subquery_column_types.insert(
+                subquery_id,
+                (0..plan.select_result_columns().len())
+                    .map(|i| super::expr_type::query_column_type(plan, i, resolver))
+                    .collect(),
+            );
+        }
+        SubqueryType::RowValue { .. } => {
+            // Like SQLite, a compound takes the affinity of its last SELECT.
+            let columns: Vec<_> = plan
+                .select_result_columns()
+                .iter()
+                .enumerate()
+                .map(
+                    |(i, result_col)| crate::translate::emitter::RowValueSubqueryColumn {
+                        affinity: get_expr_affinity(
+                            &result_col.expr,
+                            &ExprContext::new(Some(plan.select_table_references()), resolver),
+                        ),
+                        expr_type: super::expr_type::query_column_type(plan, i, resolver),
+                    },
+                )
+                .collect();
+            if let ([column], Some(tables)) = (columns.as_slice(), referenced_tables) {
+                tables.add_scalar_subquery_affinity(subquery_id, column.affinity);
+            }
+            resolver.row_value_subqueries.insert(
+                subquery_id,
+                crate::translate::emitter::RowValueSubquery { columns },
+            );
+        }
+    }
+}
+
 /// Gives each subquery in `value`, a copy of the value of an alias of
 /// `alias_scope`, a copy of its own, as SQLite's resolveAlias copies the
 /// Select of a subquery with sqlite3ExprDup. The copy gets a new id and goes
-/// to `scope.subqueries`. Its tables keep their ids, as sqlite3SrcListDup keeps
-/// iCursor: the copies are evaluated one after another and can share cursors.
+/// to `scope.subqueries`. The subqueries and tables in it keep their ids, as
+/// sqlite3SrcListDup keeps iCursor: each copy is planned on its own, and the
+/// copies are evaluated one after another, so they can share cursors.
 /// `depth` is the number of queries between the query of `alias_scope` and the
 /// query of `scope`.
 fn copy_subqueries_of_alias_value(
@@ -2082,24 +2095,13 @@ fn copy_subqueries_of_alias_value(
             .expect("an alias's subquery is in the list of the alias's query")
             .clone();
         let copy_id = program.table_reference_counter.next();
-        if let Some(columns) = resolver
-            .row_value_subqueries
-            .get(*subquery_id)
-            .map(|subquery| subquery.columns.clone())
-        {
-            if let ([column], Some(tables)) = (columns.as_slice(), referenced_tables.as_deref_mut())
-            {
-                tables.add_scalar_subquery_affinity(copy_id, column.affinity);
-            }
-            resolver.row_value_subqueries.insert(
-                copy_id,
-                crate::translate::emitter::RowValueSubquery { columns },
-            );
-        }
-        if let Some(types) = resolver.in_subquery_column_types.get(*subquery_id) {
-            let types = types.to_vec();
-            resolver.in_subquery_column_types.insert(copy_id, types);
-        }
+        note_subquery_result_types(
+            copy_id,
+            &copy.query_type,
+            &copy.state,
+            referenced_tables.as_deref_mut(),
+            resolver,
+        );
         copy.internal_id = copy_id;
         copy.same_query = None;
         copy.origin = scope.clause;
@@ -2117,12 +2119,8 @@ fn copy_subqueries_of_alias_value(
             // a call then moves to the query of the alias, the copy is coded
             // with the arguments of the call, and its code reports the misuse
             // of the aggregate that the copy reads (expr.c, TK_AGG_FUNCTION).
-            if let (
-                Some(tables),
-                crate::translate::plan::SubqueryState::Unevaluated { plan: Some(plan) },
-            ) = (referenced_tables.as_deref(), &copy.state)
-            {
-                for_each_outer_read(plan, &mut |read| {
+            if let Some(tables) = referenced_tables.as_deref() {
+                for_each_outer_read(&copy.state, &mut |read| {
                     if let Some(outer) =
                         tables.find_outer_query_ref_by_internal_id(read.internal_id)
                     {
@@ -2168,7 +2166,7 @@ pub(crate) fn for_each_outer_read(
     plan: &crate::translate::plan::Plan,
     f: &mut dyn FnMut(&OuterQueryReference) -> Result<()>,
 ) -> Result<()> {
-    use crate::translate::plan::{Plan, SubqueryState};
+    use crate::translate::plan::Plan;
     for read in plan.used_outer_query_refs() {
         f(read)?;
     }
@@ -2188,10 +2186,8 @@ pub(crate) fn for_each_outer_read(
         Plan::Delete(_) | Plan::Update(_) => vec![],
     };
     for arm in arms {
-        for subquery in arm.non_from_clause_subqueries.iter() {
-            if let SubqueryState::Unevaluated { plan: Some(plan) } = &subquery.state {
-                for_each_outer_read(plan, f)?;
-            }
+        for subquery in arm.bound_subqueries.iter() {
+            for_each_outer_read(&subquery.state, f)?;
         }
         for table in arm.table_references.joined_tables() {
             if let crate::schema::Table::FromClauseSubquery(subquery) = &table.table {

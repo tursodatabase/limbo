@@ -1,0 +1,296 @@
+@database :memory:
+
+# An alias that a clause names is a copy of the value of the result column,
+# as in SQLite's resolveAlias. When the value has a subquery, the copy has
+# copies of the subqueries in that subquery too. Each copy gets its own
+# result registers and cursors, as SQLite gives each copy its own Expr.
+# These tests put a correlated subquery inside the subquery of the alias.
+
+setup tu {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE TABLE u(x);
+    INSERT INTO u VALUES (5), (6);
+}
+
+# The WHERE copy and the result column each have a copy of the correlated IN
+# subquery in the FROM subquery.
+@setup tu
+test in-in-from-subquery-of-alias-in-where {
+    SELECT a, (SELECT max(y) FROM (SELECT x AS y FROM u WHERE x IN (SELECT x FROM u WHERE x > t.a))) AS k FROM t WHERE k > 0;
+}
+expect {
+    1|6
+    2|6
+}
+
+@setup tu
+test in-in-cte-of-alias-in-where {
+    SELECT a, (WITH c AS (SELECT x FROM u WHERE x IN (SELECT x FROM u WHERE x > t.a)) SELECT max(x) FROM c) AS k FROM t WHERE k > 0;
+}
+expect {
+    1|6
+    2|6
+}
+
+@setup tu
+test in-in-from-subquery-of-alias-in-where-with-outer-cte {
+    WITH c AS (SELECT 1) SELECT a, (SELECT max(y) FROM (SELECT x AS y FROM u WHERE x IN (SELECT x FROM u WHERE x > t.a))) AS k FROM t WHERE k > 0;
+}
+expect {
+    1|6
+    2|6
+}
+
+@setup tu
+test in-in-from-subquery-of-alias-in-having {
+    SELECT a, (SELECT y FROM (SELECT x AS y FROM u WHERE x IN (SELECT x FROM u WHERE x > t.a))) AS k FROM t GROUP BY a HAVING k;
+}
+expect {
+    1|5
+    2|5
+}
+
+@setup tu
+test exists-in-alias-in-having {
+    SELECT a, (SELECT max(x) FROM u WHERE EXISTS (SELECT 1 FROM u u2 WHERE u2.x > t.a)) AS k FROM t GROUP BY a HAVING k > 0;
+}
+expect {
+    1|6
+    2|6
+}
+
+@setup tu
+test in-in-alias-in-having {
+    SELECT a, (SELECT max(x) FROM u WHERE x IN (SELECT x FROM u u2 WHERE u2.x > t.a)) AS k FROM t GROUP BY a HAVING k > 0;
+}
+expect {
+    1|6
+    2|6
+}
+
+@setup tu
+test in-in-alias-in-having-null {
+    SELECT a, (SELECT max(x) FROM u WHERE x IN (SELECT x FROM u u2 WHERE u2.x > t.a + 4)) AS k FROM t GROUP BY a HAVING k IS NULL;
+}
+expect {
+    2|
+}
+
+@setup tu
+test in-in-alias-in-where {
+    SELECT a, (SELECT max(x) FROM u WHERE x IN (SELECT x FROM u u2 WHERE u2.x > t.a)) AS k FROM t WHERE k > 0;
+}
+expect {
+    1|6
+    2|6
+}
+
+@setup tu
+test exists-in-alias-in-where {
+    SELECT a, (SELECT max(x) FROM u WHERE EXISTS (SELECT 1 FROM u u2 WHERE u2.x > t.a)) AS k FROM t WHERE k > 0;
+}
+expect {
+    1|6
+    2|6
+}
+
+@setup tu
+test in-in-alias-in-where-null {
+    SELECT a, (SELECT max(x) FROM u WHERE x IN (SELECT x FROM u u2 WHERE u2.x > t.a + 4)) AS k FROM t WHERE k IS NULL OR k > 0;
+}
+expect {
+    1|6
+    2|
+}
+
+@setup tu
+test in-in-alias-in-cte-having {
+    WITH c AS (SELECT x FROM u) SELECT a, (SELECT max(x) FROM c WHERE x IN (SELECT x FROM c c2 WHERE c2.x > t.a)) AS k FROM t GROUP BY a HAVING k > 0;
+}
+expect {
+    1|6
+    2|6
+}
+
+@setup tu
+test in-in-alias-in-materialized-cte-where {
+    WITH c AS MATERIALIZED (SELECT x FROM u) SELECT a, (SELECT max(x) FROM c WHERE x IN (SELECT x FROM c c2 WHERE c2.x > t.a)) AS k FROM t WHERE k > 0;
+}
+expect {
+    1|6
+    2|6
+}
+
+@setup tu
+test in-in-alias-in-group-by {
+    SELECT a, (SELECT max(x) FROM u WHERE x IN (SELECT x FROM u u2 WHERE u2.x > t.a)) AS k FROM t GROUP BY k ORDER BY a;
+}
+expect {
+    1|6
+}
+
+@setup tu
+test exists-in-alias-in-group-by {
+    SELECT a, (SELECT max(x) FROM u WHERE EXISTS (SELECT 1 FROM u u2 WHERE u2.x > t.a)) AS k FROM t GROUP BY k ORDER BY a;
+}
+expect {
+    1|6
+}
+
+@setup tu
+test in-in-alias-in-group-by-and-having {
+    SELECT (SELECT max(x) FROM u WHERE x IN (SELECT x FROM u u2 WHERE u2.x > t.a)) AS k, count(*) FROM t GROUP BY 1 HAVING k > 0 ORDER BY 1;
+}
+expect {
+    6|2
+}
+
+@setup tu
+test in-in-alias-in-where-group-by-having-order-by {
+    SELECT a, (SELECT max(x) FROM u WHERE x IN (SELECT x FROM u u2 WHERE u2.x > t.a)) AS k FROM t WHERE k > 0 GROUP BY k HAVING k > 0 ORDER BY k;
+}
+expect {
+    1|6
+}
+
+@setup tu
+test in-in-alias-in-order-by {
+    SELECT a, (SELECT max(x) FROM u WHERE x IN (SELECT x FROM u u2 WHERE u2.x > t.a)) AS k FROM t ORDER BY k, a;
+}
+expect {
+    1|6
+    2|6
+}
+
+@setup tu
+test in-in-alias-in-window-order-by {
+    SELECT a, (SELECT max(x) FROM u WHERE x IN (SELECT x FROM u u2 WHERE u2.x > t.a)) AS k FROM t WHERE k > 0 ORDER BY row_number() OVER (ORDER BY k);
+}
+expect {
+    1|6
+    2|6
+}
+
+@setup tu
+test in-in-alias-in-join-on {
+    SELECT a, (SELECT max(x) FROM u WHERE x IN (SELECT x FROM u u2 WHERE u2.x > t.a)) AS k FROM t JOIN u ON k > u.x ORDER BY a, x;
+}
+expect {
+    1|6
+    2|6
+}
+
+@setup tu
+test exists-in-alias-in-left-join-on {
+    SELECT a, (SELECT max(x) FROM u WHERE EXISTS (SELECT 1 FROM u u2 WHERE u2.x > t.a)) AS k FROM t LEFT JOIN u ON k = u.x ORDER BY a, x;
+}
+expect {
+    1|6
+    2|6
+}
+
+@setup tu
+test in-in-alias-in-exists-in-where {
+    SELECT a, (SELECT max(x) FROM u WHERE x IN (SELECT x FROM u u2 WHERE u2.x > t.a)) AS k FROM t WHERE EXISTS (SELECT 1 FROM u WHERE x = k);
+}
+expect {
+    1|6
+    2|6
+}
+
+@setup tu
+test in-in-alias-in-in-subquery-in-where {
+    SELECT a, (SELECT max(x) FROM u WHERE x IN (SELECT x FROM u u2 WHERE u2.x > t.a)) AS k FROM t WHERE a IN (SELECT a FROM t t2 WHERE k > 0);
+}
+expect {
+    1|6
+    2|6
+}
+
+@setup tu
+test in-in-alias-in-max-in-having {
+    SELECT a, (SELECT max(x) FROM u WHERE x IN (SELECT x FROM u u2 WHERE u2.x > t.a)) AS k FROM t GROUP BY a HAVING max(k) > 0;
+}
+expect {
+    1|6
+    2|6
+}
+
+@setup tu
+test in-in-alias-in-where-and-having-and-order-by {
+    SELECT a, (SELECT max(x) FROM u WHERE x IN (SELECT x FROM u u2 WHERE u2.x > t.a)) AS k FROM t WHERE k > 0 AND k < 10 GROUP BY a HAVING k > 1 ORDER BY k;
+}
+expect {
+    1|6
+    2|6
+}
+
+# The alias value reads t.a two queries deep.
+@setup tu
+test scalar-in-scalar-in-alias-in-where {
+    SELECT a, (SELECT max(x) FROM u WHERE x IN (SELECT x FROM u u2 WHERE u2.x > (SELECT min(a) FROM t t3 WHERE t3.a >= t.a))) AS k FROM t WHERE k > 0;
+}
+expect {
+    1|6
+    2|6
+}
+
+@setup tu
+test scalar-in-scalar-in-alias-in-having {
+    SELECT a, (SELECT max(x) FROM u WHERE x IN (SELECT x FROM u u2 WHERE u2.x > (SELECT min(a) FROM t t3 WHERE t3.a >= t.a))) AS k FROM t GROUP BY a HAVING k > 0 ORDER BY k;
+}
+expect {
+    1|6
+    2|6
+}
+
+@setup tu
+test scalar-in-alias-in-having {
+    SELECT a, (SELECT max(x) FROM u WHERE x = (SELECT max(x) FROM u u2 WHERE u2.x > t.a)) AS k FROM t GROUP BY a HAVING k > 0;
+}
+expect {
+    1|6
+    2|6
+}
+
+@setup tu
+test two-in-in-alias-in-where {
+    SELECT a, (SELECT max(x) FROM u WHERE x IN (SELECT x FROM u u2 WHERE u2.x > t.a) AND x IN (SELECT x FROM u u3 WHERE u3.x > t.a)) AS k FROM t WHERE k > 0 AND k < 10;
+}
+expect {
+    1|6
+    2|6
+}
+
+@setup tu
+test compound-in-in-alias-in-where {
+    SELECT a, (SELECT max(x) FROM u WHERE x IN (SELECT x FROM u u2 WHERE u2.x > t.a UNION SELECT 6)) AS k FROM t WHERE k > 0;
+}
+expect {
+    1|6
+    2|6
+}
+
+# The copies in WHERE, GROUP BY, HAVING and ORDER BY share the table ids and
+# the nested subquery ids of the correlated FROM subquery, as SQLite's
+# sqlite3SrcListDup keeps iCursor. Each copy is planned on its own and runs
+# to the end before the next one starts, so each row gets its own result.
+@setup tu
+test correlated-from-subquery-in-four-copies {
+    SELECT a, (SELECT sum(y) FROM (SELECT x + t.a AS y FROM u) WHERE y IN (SELECT x + 1 FROM u WHERE x >= t.a)) AS k FROM t WHERE k > 0 GROUP BY k HAVING k > 0 ORDER BY k DESC;
+}
+expect {
+    1|13
+    2|7
+}
+
+@setup tu
+test copy-of-a-copy-in-where {
+    SELECT a, (SELECT max(x) FROM u WHERE x IN (SELECT x FROM u u2 WHERE u2.x > t.a)) AS k FROM t WHERE (SELECT k) > 0 AND (SELECT (SELECT k)) > 0;
+}
+expect {
+    1|6
+    2|6
+}
+

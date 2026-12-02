@@ -65,6 +65,7 @@ impl Display for Plan {
                 limit,
                 offset,
                 order_by,
+                ..
             } => {
                 for (plan, operator) in left {
                     plan.fmt(f)?;

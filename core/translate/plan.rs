@@ -507,6 +507,10 @@ pub enum Plan {
         offset: Option<Box<Expr>>,
         /// ORDER BY for compound selects, or `None` when the query has none.
         order_by: Option<Vec<CompoundOrderByKey>>,
+        /// The subqueries of `limit` and `offset` until the compound is
+        /// planned. Planning moves them to the rightmost arm, which evaluates
+        /// them.
+        limit_offset_subqueries: Vec<BoundSubquery>,
     },
     /// Runs the initial query once, then runs the recursive query for each queued row.
     RecursiveCte(Box<RecursiveCtePlan>),
@@ -1138,6 +1142,10 @@ pub struct SelectPlan {
     pub window: Option<Box<Window>>,
     /// Subqueries that appear in any part of the query apart from the FROM clause
     pub non_from_clause_subqueries: Vec<NonFromClauseSubquery>,
+    /// The subqueries of the expressions of the query, from when the query is
+    /// bound until it is planned. Planning moves each subquery that a clause
+    /// still reads to `non_from_clause_subqueries`.
+    pub bound_subqueries: Vec<BoundSubquery>,
     /// Estimated number of times this SELECT will be invoked by its parent scope.
     ///
     /// Top-level queries and standalone FROM-subqueries default to 1. Correlated
@@ -4466,12 +4474,13 @@ pub enum SubqueryState {
 /// A subquery that is not part of the `FROM` clause.
 /// This is used for subqueries in the WHERE clause, HAVING clause, ORDER BY clause, LIMIT clause, OFFSET clause, etc.
 /// Currently only subqueries in the WHERE clause are supported.
-pub struct NonFromClauseSubquery {
+/// `State` is the plan of a subquery that is only bound (see [BoundSubquery]).
+pub struct NonFromClauseSubquery<State = SubqueryState> {
     pub internal_id: TableInternalId,
     /// An earlier scalar subquery with the same text in the same clause.
     pub same_query: Option<TableInternalId>,
     pub query_type: SubqueryType,
-    pub state: SubqueryState,
+    pub state: State,
     pub correlated: bool,
     pub origin: SubqueryOrigin,
     pub eval_phase: SubqueryEvalPhase,
@@ -4483,6 +4492,30 @@ pub struct NonFromClauseSubquery {
     /// Run after this table, either because a later loop needs fewer calls or
     /// because this table's hash join loads columns the subquery reads.
     pub preferred_eval_after_table: Option<TableInternalId>,
+}
+
+/// A subquery of an expression that the binder made and the planner has not
+/// planned yet. Its state is its plan. The query that holds the expression
+/// owns it, so a copy of the query copies it.
+pub type BoundSubquery = NonFromClauseSubquery<Box<Plan>>;
+
+impl BoundSubquery {
+    /// The subquery with the planned `plan`, which is evaluated later.
+    pub(crate) fn into_planned(self, correlated: bool) -> NonFromClauseSubquery {
+        NonFromClauseSubquery {
+            internal_id: self.internal_id,
+            same_query: self.same_query,
+            query_type: self.query_type,
+            state: SubqueryState::Unevaluated {
+                plan: Some(self.state),
+            },
+            correlated,
+            origin: self.origin,
+            eval_phase: self.eval_phase,
+            reads_aggregate: self.reads_aggregate,
+            preferred_eval_after_table: self.preferred_eval_after_table,
+        }
+    }
 }
 
 impl NonFromClauseSubquery {

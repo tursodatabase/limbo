@@ -1200,6 +1200,7 @@ fn build_materialized_build_input_plan(
         values: vec![],
         window: None,
         non_from_clause_subqueries,
+        bound_subqueries: vec![],
         input_cardinality_hint: None,
         estimated_output_rows: None,
         estimated_cost: None,

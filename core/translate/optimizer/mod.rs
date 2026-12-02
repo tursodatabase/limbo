@@ -1046,7 +1046,7 @@ struct SubqueryPlanCache {
     // The original and changed forms copy the same child subqueries. Keep a
     // finished child plan so the next copy does not plan that child again.
     from_clause: HashMap<TableInternalId, Plan>,
-    correlated: HashMap<(TableInternalId, u64), Plan>,
+    correlated: HashMap<(TableInternalId, usize, u64), Plan>,
 }
 
 /**
@@ -1306,7 +1306,7 @@ fn simplify_select_plan_form(plan: &mut SelectPlan, resolver: &Resolver) -> Resu
     // EXISTS only needs one row. Add LIMIT 1 to subqueries left after the
     // rewrite. The rewrite must see the limit written by the user, if any.
     for subquery in &mut plan.non_from_clause_subqueries {
-        if matches!(subquery.query_type, ast::SubqueryType::Exists { .. }) {
+        if matches!(subquery.query_type, SubqueryType::Exists { .. }) {
             if let SubqueryState::Unevaluated {
                 plan: Some(inner_plan),
                 ..
@@ -2025,6 +2025,7 @@ fn build_update_write_set_plan(
         input_cardinality_hint: None,
         estimated_output_rows: None,
         estimated_cost: None,
+        bound_subqueries: vec![],
         // For regular UPDATEs, only WHERE-clause subqueries move into the ephemeral plan.
         // For UPDATE ... FROM, SET expressions become part of the ephemeral SELECT payload,
         // so their subqueries move too.
@@ -2199,7 +2200,15 @@ fn plan_correlated_subqueries(
         else {
             continue;
         };
-        let key = (subquery.internal_id, call_count.to_bits());
+        // The copies of an alias value share the ids of the subqueries in
+        // them, but each copy is planned with its own result registers or
+        // cursor. So the key has them, and a copy does not take the plan of
+        // another copy.
+        let key = (
+            subquery.internal_id,
+            subquery_result_location(&subquery.query_type),
+            call_count.to_bits(),
+        );
         if let Some(cached) = cache.correlated.remove(&key) {
             **inner_plan = cached;
             continue;
@@ -2211,6 +2220,18 @@ fn plan_correlated_subqueries(
     }
 
     Ok(())
+}
+
+/// The first register or the cursor that holds the result of a planned
+/// subquery.
+fn subquery_result_location(query_type: &SubqueryType) -> usize {
+    match query_type {
+        SubqueryType::Exists { result_reg } => *result_reg,
+        SubqueryType::RowValue {
+            result_reg_start, ..
+        } => *result_reg_start,
+        SubqueryType::In { cursor_id, .. } => *cursor_id,
+    }
 }
 
 /// Set how many times a plan will run, then plan its table reads again.

@@ -36,9 +36,9 @@ use crate::{
         },
         optimizer::optimize_select_plan,
         plan::{
-            plan_has_outer_scope_dependency, plan_is_correlated, ColumnUsedMask, EvalAt, JoinInfo,
-            JoinOrderMember, JoinedTable, NonFromClauseSubquery, Plan, SubqueryEvalPhase,
-            SubqueryOrigin, SubqueryState, TableReferences,
+            plan_has_outer_scope_dependency, plan_is_correlated, BoundSubquery, ColumnUsedMask,
+            EvalAt, JoinInfo, JoinOrderMember, JoinedTable, NonFromClauseSubquery, Plan,
+            SubqueryEvalPhase, SubqueryOrigin, SubqueryState, TableReferences,
         },
     },
     types::Value,
@@ -244,7 +244,40 @@ pub fn plan_subqueries_from_select_plan(
     resolver: &Resolver,
 ) -> Result<()> {
     plan_from_clause_subqueries(program, &mut plan.table_references, resolver)?;
-    let mut bound = std::mem::take(&mut plan.non_from_clause_subqueries);
+    let mut bound = std::mem::take(&mut plan.bound_subqueries);
+    let (exprs, table_references, planned) = subquery_exprs_mut(plan);
+    plan_bound_subqueries(
+        program,
+        exprs.into_iter(),
+        &mut bound,
+        planned,
+        table_references,
+        resolver,
+    )?;
+
+    assign_select_subquery_eval_phases(plan)?;
+    mark_shared_cte_materialization_requirements(
+        &mut plan.table_references,
+        &mut plan.non_from_clause_subqueries,
+    );
+
+    update_column_used_masks(
+        &mut plan.table_references,
+        &mut plan.non_from_clause_subqueries,
+    )?;
+    Ok(())
+}
+
+/// The expressions of `plan` that can hold an expression subquery, the tables
+/// of `plan` and the subquery list of `plan`. The planner plans the
+/// subqueries that these expressions read.
+fn subquery_exprs_mut(
+    plan: &mut SelectPlan,
+) -> (
+    Vec<&mut ast::Expr>,
+    &mut TableReferences,
+    &mut Vec<NonFromClauseSubquery>,
+) {
     let SelectPlan {
         table_references,
         where_clause,
@@ -279,64 +312,23 @@ pub fn plan_subqueries_from_select_plan(
                 .iter_mut()
                 .chain(a.filter_expr.iter_mut())
                 .chain(std::iter::once(&mut a.original_expr))
-        }));
-    plan_bound_subqueries(
-        program,
-        exprs,
-        &mut bound,
-        non_from_clause_subqueries,
-        table_references,
-        resolver,
-    )?;
-
-    assign_select_subquery_eval_phases(plan)?;
-    mark_shared_cte_materialization_requirements(
-        &mut plan.table_references,
-        &mut plan.non_from_clause_subqueries,
-    );
-
-    update_column_used_masks(
-        &mut plan.table_references,
-        &mut plan.non_from_clause_subqueries,
-    )?;
-    Ok(())
+        }))
+        .collect();
+    (exprs, table_references, non_from_clause_subqueries)
 }
 
 /// Plans the bound subqueries that `exprs` read, in the order that `exprs`
 /// read them, and moves them from `bound` to `planned`. Each
 /// [ast::Expr::SubqueryResult] gets the registers or the cursor of its
 /// subquery.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_bound_subqueries<'e>(
     program: &mut ProgramBuilder,
     exprs: impl Iterator<Item = &'e mut ast::Expr>,
-    bound: &mut Vec<NonFromClauseSubquery>,
+    bound: &mut Vec<BoundSubquery>,
     planned: &mut Vec<NonFromClauseSubquery>,
     table_references: &mut TableReferences,
     resolver: &Resolver,
 ) -> Result<()> {
-    let exprs: Vec<&mut ast::Expr> = exprs.collect();
-    // The subqueries in the subqueries that `exprs` read are planned first, in
-    // the order that they were bound, before the subqueries that contain
-    // them.
-    let mut read_ids = Vec::new();
-    for expr in exprs.iter() {
-        walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
-            if let ast::Expr::SubqueryResult { subquery_id, .. } = e {
-                read_ids.push(*subquery_id);
-            }
-            Ok(WalkControl::Continue)
-        })?;
-    }
-    for subquery in bound.iter_mut() {
-        if !read_ids.contains(&subquery.internal_id) {
-            continue;
-        }
-        let SubqueryState::Unevaluated { plan: Some(plan) } = &mut subquery.state else {
-            unreachable!("a bound subquery has a plan");
-        };
-        plan_subqueries_of_query(program, plan, resolver)?;
-    }
     for expr in exprs {
         walk_expr_mut(expr, &mut |e: &mut ast::Expr| {
             plan_subquery_result(program, e, bound, planned, table_references, resolver)
@@ -348,7 +340,7 @@ pub(crate) fn plan_bound_subqueries<'e>(
 fn plan_subquery_result(
     program: &mut ProgramBuilder,
     expr: &mut ast::Expr,
-    bound: &mut Vec<NonFromClauseSubquery>,
+    bound: &mut Vec<BoundSubquery>,
     planned: &mut Vec<NonFromClauseSubquery>,
     table_references: &mut TableReferences,
     resolver: &Resolver,
@@ -371,14 +363,16 @@ fn plan_subquery_result(
     }
     if let Some(index) = bound.iter().position(|s| s.internal_id == *subquery_id) {
         let mut subquery = bound.remove(index);
-        plan_bound_subquery(
+        // The subqueries in the subquery are planned before it.
+        plan_subqueries_of_query(program, &mut subquery.state, resolver)?;
+        let correlated = plan_bound_subquery(
             program,
             &mut subquery,
             lhs.as_deref(),
             table_references,
             resolver,
         )?;
-        planned.push(subquery);
+        planned.push(subquery.into_planned(correlated));
     }
     if let Some(subquery) = planned.iter().find(|s| s.internal_id == *subquery_id) {
         turso_assert!(
@@ -392,17 +386,16 @@ fn plan_subquery_result(
 
 /// Plans a bound subquery and gives it the registers or the cursor of its
 /// result. `lhs` is the left side of an IN subquery. `referenced_tables` are
-/// the tables of the query that contains the subquery.
+/// the tables of the query that contains the subquery. Returns whether the
+/// subquery reads the tables of an outer query.
 fn plan_bound_subquery(
     program: &mut ProgramBuilder,
-    subquery: &mut NonFromClauseSubquery,
+    subquery: &mut BoundSubquery,
     lhs: Option<&ast::Expr>,
     referenced_tables: &TableReferences,
     resolver: &Resolver,
-) -> Result<()> {
-    let SubqueryState::Unevaluated { plan: Some(plan) } = &mut subquery.state else {
-        unreachable!("a bound subquery has a plan");
-    };
+) -> Result<bool> {
+    let plan = &mut subquery.state;
     // EXISTS only checks whether a row comes out, so SQLite drops the ORDER BY
     // of a compound (select.c, "dropping superfluous ORDER BY"). Each arm
     // drops its own in finish_select_plan.
@@ -448,8 +441,7 @@ fn plan_bound_subquery(
             resolver,
         )?,
     };
-    subquery.correlated = correlated;
-    Ok(())
+    Ok(correlated)
 }
 
 /// Plans the subqueries of the expressions of the bound query `plan`. A
@@ -467,6 +459,7 @@ pub(crate) fn plan_subqueries_of_query(
         right_most,
         limit,
         offset,
+        limit_offset_subqueries,
         ..
     } = plan
     else {
@@ -481,29 +474,16 @@ pub(crate) fn plan_subqueries_of_query(
             }
         };
     };
-    // The rightmost arm holds the subqueries of the LIMIT and OFFSET of the
-    // compound, which its own clauses do not read.
-    let mut ids = Vec::new();
-    for expr in limit.iter().chain(offset.iter()) {
-        walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
-            if let ast::Expr::SubqueryResult { subquery_id, .. } = e {
-                ids.push(*subquery_id);
-            }
-            Ok(WalkControl::Continue)
-        })?;
-    }
-    let (mut bound, arm_subqueries) = std::mem::take(&mut right_most.non_from_clause_subqueries)
-        .into_iter()
-        .partition(|s| ids.contains(&s.internal_id));
-    right_most.non_from_clause_subqueries = arm_subqueries;
     for (arm, _) in left.iter_mut() {
         plan_subqueries_from_select_plan(program, arm, resolver)?;
     }
     plan_subqueries_from_select_plan(program, right_most, resolver)?;
+    // The rightmost arm evaluates the subqueries of the LIMIT and OFFSET of
+    // the compound.
     plan_bound_subqueries(
         program,
         limit.iter_mut().chain(offset.iter_mut()).map(|e| &mut **e),
-        &mut bound,
+        limit_offset_subqueries,
         &mut right_most.non_from_clause_subqueries,
         &mut right_most.table_references,
         resolver,
@@ -761,7 +741,7 @@ pub fn plan_bound_update_subqueries<'e>(
     non_from_clause_subqueries: &mut Vec<NonFromClauseSubquery>,
     table_references: &mut TableReferences,
     exprs: impl Iterator<Item = &'e mut ast::Expr>,
-    mut bound: Vec<NonFromClauseSubquery>,
+    mut bound: Vec<BoundSubquery>,
     resolver: &Resolver,
 ) -> Result<()> {
     plan_bound_subqueries(
@@ -780,7 +760,7 @@ pub fn plan_bound_update_subqueries<'e>(
 #[allow(clippy::vec_box)]
 pub fn bind_subqueries_from_values(
     program: &mut ProgramBuilder,
-    bound: &mut Vec<NonFromClauseSubquery>,
+    bound: &mut Vec<BoundSubquery>,
     table_references: &mut TableReferences,
     values: &mut [Vec<Box<ast::Expr>>],
     scope: &BindScope,
