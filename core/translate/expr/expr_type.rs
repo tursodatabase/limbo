@@ -1182,6 +1182,32 @@ fn function_type(name: &ast::Name, args: &[Box<ast::Expr>], env: &TypeEnv) -> Ex
                 .map_or(ExprType::Builtin(BuiltinType::Any), |arg| type_of(arg, env)),
             1,
         ),
+        // `struct_extract(s, 'f')` and `union_extract(u, 'v')` give what `s.f`
+        // and `u.v` give.
+        Func::Scalar(func @ (ScalarFunc::StructExtractFunc | ScalarFunc::UnionExtractFunc)) => {
+            let [base, name] = args else {
+                return ExprType::Builtin(BuiltinType::Any);
+            };
+            let base = type_of(base, env);
+            let (ExprType::Custom { type_def, .. }, Ok(name)) =
+                (&base, super::binding::extract_string_literal(name))
+            else {
+                return ExprType::Builtin(BuiltinType::Any);
+            };
+            let resolution = if func == ScalarFunc::StructExtractFunc {
+                type_def
+                    .find_struct_field(&name)
+                    .map(|(field_index, _)| ast::FieldAccessResolution::StructField { field_index })
+            } else {
+                type_def
+                    .find_union_variant(&name)
+                    .map(|(tag_index, _)| ast::FieldAccessResolution::UnionVariant { tag_index })
+            };
+            match resolution {
+                Some(resolution) => field_type(&base, &resolution, env.schema()),
+                None => ExprType::Builtin(BuiltinType::Any),
+            }
+        }
         Func::Window(WindowFunc::FirstValue | WindowFunc::LastValue | WindowFunc::NthValue) => args
             .first()
             .map_or(ExprType::Builtin(BuiltinType::Any), |arg| type_of(arg, env)),

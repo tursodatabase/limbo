@@ -2606,7 +2606,7 @@ fn emit_update_index_and_fk_checks(
 
             // Evaluate the partial index predicate against the NEW row image.
             // We use emit_dml_expr_index_value which properly sets up SelfTableContext::ForDML,
-            // allowing resolve_union_from_column to find type definitions for custom type
+            // allowing resolve_union_from_expr to find type definitions for custom type
             // functions like union_tag() in the WHERE clause.
             let new_where_expr = index
                 .where_clause

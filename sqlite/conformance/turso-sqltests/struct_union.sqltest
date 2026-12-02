@@ -1392,3 +1392,14 @@ expect {
     CREATE TYPE u7 AS UNION(c real[], d varchar (5))
 }
 
+# union_tag() and union_extract() find the union type of a variant, not only of a column.
+test union-functions-on-nested-union-variant {
+    CREATE TYPE iu AS UNION(i integer, t text);
+    CREATE TYPE ou AS UNION(x iu, n integer);
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v ou) STRICT;
+    INSERT INTO t VALUES (1, union_value('x', union_value('t', 'hi')));
+    SELECT union_tag(v.x), union_extract(v.x, 't'), union_tag(union_extract(v, 'x')) FROM t;
+}
+expect {
+    t|hi|t
+}
