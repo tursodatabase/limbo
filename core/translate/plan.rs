@@ -1886,6 +1886,13 @@ pub struct OuterQueryReference {
     /// Scope depth for this outer reference. 0 = immediate outer scope,
     /// 1 = grandparent scope, etc. Used to avoid false "ambiguous column"
     /// errors when the same column name exists at different nesting depths.
+    /// Only binding reads it, and only in the tables of the query that it is
+    /// binding, which [crate::translate::expr::BindScope::flatten] made from
+    /// the scope of that query. A bound subquery that then moves to another
+    /// query, as the arguments of an aggregate that an enclosing query
+    /// computes or a copy of an alias value do, keeps the depths that it was
+    /// bound with, but it is not bound again, so these depths are not read.
+    /// Code after binding finds a table by its `internal_id`.
     pub scope_depth: usize,
 }
 
@@ -2174,10 +2181,6 @@ impl TableReferences {
     /// Returns an immutable reference to the [OuterQueryReference]s in the query plan.
     pub fn outer_query_refs(&self) -> &[OuterQueryReference] {
         &self.outer_query_refs
-    }
-
-    pub(crate) fn outer_query_refs_mut(&mut self) -> &mut Vec<OuterQueryReference> {
-        &mut self.outer_query_refs
     }
 
     /// Remove outer references after an optimizer rewrite has removed every
