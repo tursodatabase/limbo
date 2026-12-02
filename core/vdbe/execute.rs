@@ -20309,14 +20309,11 @@ fn op_vacuum_into_inner(
                     Some(page_size) => output_open_options.page_size(page_size),
                     None => output_open_options,
                 };
-                let output_db = match &page_codec {
-                    Some(codec) => crate::Database::open(
-                        io,
-                        &dest_path,
-                        output_open_options.page_codec(codec.clone()),
-                    )?,
-                    None => crate::Database::open(io, &dest_path, output_open_options)?,
-                };
+                let output_db = crate::Database::open(
+                    io,
+                    &dest_path,
+                    output_open_options.page_codec(page_codec.clone()),
+                )?;
                 let output_conn = match page_codec {
                     Some(codec) => output_db
                         .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec))?,
