@@ -185,7 +185,7 @@ pub use io::{
 };
 pub use namespace::{NamespaceId, NamespaceRef, Qualifier, Qualifiers};
 pub use numeric::{
-    decimal::{format_numeric_text, Decimal},
+    decimal::{format_numeric_text, Decimal, DSCALE_MAX as NUMERIC_DSCALE_MAX},
     double::Double,
     Numeric,
 };
