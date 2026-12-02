@@ -9505,6 +9505,17 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// already checkpointed. On success, reseeds the MVCC clock and sets the log
     /// writer offset so torn-tail bytes are overwritten. Returns true if any
     /// frames were replayed.
+    #[spec(
+        ensures: [
+            |out| !matches!(out, Ok(IOResult::Done(_))) || !self.has_open_transaction(),
+            |out| !matches!(out, Ok(IOResult::Done(_))) || self.store_version_chains_well_formed(),
+            |out| !matches!(out, Ok(IOResult::Done(_)))
+                || self.clock.peek() > self.store_max_timestamp(),
+            |out| !matches!(out, Ok(IOResult::Done(_)))
+                || self.last_committed_tx_ts.load(Ordering::SeqCst) >= self.store_max_timestamp(),
+            |out| !matches!(out, Ok(IOResult::Done(_))) || self.store_rowids_below_allocators(),
+        ],
+    )]
     pub fn maybe_recover_logical_log(
         &self,
         connection: &Arc<Connection>,
@@ -9776,6 +9787,49 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         "Replaying a committed logical-log transaction never aborts with a corruption error",
         id = "mvcc_recovery_total_on_committed_log",
         verify = "full"
+    )]
+    #[spec(
+        // Commit timestamps do not increase along the log: a transaction gets
+        // its timestamp before it takes the commit lock or joins a group
+        // commit batch. Thus the spec does not require an order of frames, and
+        // checks each version chain that the frame changes instead.
+        requires: frame
+            .first()
+            .is_some_and(|first| frame.iter().all(|op| op.commit_ts() == first.commit_ts())),
+        captures: [
+            ctx.max_commit_ts_seen.max(frame.first().map_or(0, ParsedOp::commit_ts))
+                as expected_max_commit_ts,
+            frame.first().is_some_and(|op| op.commit_ts() > ctx.replay_cutoff_ts) as replayed,
+            frame
+                .iter()
+                .filter_map(|op| match op {
+                    ParsedOp::UpsertTable { rowid, .. } | ParsedOp::DeleteTable { rowid, .. } => {
+                        Some(rowid.clone())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>() as table_rowids,
+            frame
+                .iter()
+                .filter_map(|op| match op {
+                    ParsedOp::UpsertTable { rowid, .. } => Some(rowid.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>() as upserted_rowids,
+        ],
+        ensures: [
+            |out| out.is_err() || ctx.max_commit_ts_seen == expected_max_commit_ts,
+            |out| out.is_err()
+                || !replayed
+                || upserted_rowids.iter().all(|rowid| self.rowid_below_allocator(rowid)),
+            |out| out.is_err()
+                || !replayed
+                || table_rowids.iter().all(|rowid| {
+                    self.rows
+                        .get(rowid)
+                        .is_none_or(|entry| version_chain_well_formed(&entry.value().read()))
+                }),
+        ],
     )]
     fn recover_process_frame(
         &self,
@@ -10489,6 +10543,98 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .chain(index_chains)
             .take(SPEC_STORE_SCAN_LIMIT)
             .any(|chain| chain_has_version_written_by(&chain.read(), tx_id))
+    }
+
+    /// Spec helper: up to `SPEC_STORE_SCAN_LIMIT` version chains of the store.
+    /// The row id is `Some` for a table row and `None` for an index entry.
+    #[cfg(anodized_panic)]
+    fn spec_store_chains(&self) -> Vec<(Option<RowID>, RowVersions<A>)> {
+        const SPEC_STORE_SCAN_LIMIT: usize = 100_000;
+        let table_chains = self
+            .rows
+            .iter()
+            .map(|entry| (Some(entry.key().clone()), entry.value().clone()));
+        let index_chains = self.index_rows.iter().flat_map(|index| {
+            index
+                .value()
+                .iter()
+                .map(|entry| (None, entry.value().clone()))
+                .collect::<Vec<_>>()
+        });
+        table_chains
+            .chain(index_chains)
+            .take(SPEC_STORE_SCAN_LIMIT)
+            .collect()
+    }
+
+    /// Spec helper: true when a transaction is active or preparing.
+    #[cfg(anodized_panic)]
+    fn has_open_transaction(&self) -> bool {
+        self.txs.iter().any(|entry| {
+            matches!(
+                entry.value().state.load(),
+                TransactionState::Active | TransactionState::Preparing(_)
+            )
+        })
+    }
+
+    /// Spec helper: true when the committed lifetimes of each version chain
+    /// are well formed.
+    #[cfg(anodized_panic)]
+    fn store_version_chains_well_formed(&self) -> bool {
+        self.spec_store_chains()
+            .iter()
+            .all(|(_, chain)| version_chain_well_formed(&chain.read()))
+    }
+
+    /// Spec helper: the largest commit timestamp in a begin or end of a version
+    /// in the store, or 0 if there is none.
+    #[cfg(anodized_panic)]
+    fn store_max_timestamp(&self) -> u64 {
+        let timestamp = |ts: Option<TxTimestampOrID>| match ts {
+            Some(TxTimestampOrID::Timestamp(ts)) => ts,
+            _ => 0,
+        };
+        self.spec_store_chains()
+            .iter()
+            .flat_map(|(_, chain)| {
+                chain
+                    .read()
+                    .iter()
+                    .map(|rv| timestamp(rv.begin()).max(timestamp(rv.end())))
+                    .collect::<Vec<_>>()
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Spec helper: true when the rowid allocator of each table is at or above
+    /// the rowid of each table row that has a committed begin.
+    #[cfg(anodized_panic)]
+    fn store_rowids_below_allocators(&self) -> bool {
+        self.spec_store_chains().iter().all(|(rowid, chain)| {
+            let Some(rowid) = rowid else {
+                return true;
+            };
+            let committed = chain
+                .read()
+                .iter()
+                .any(|rv| matches!(rv.begin(), Some(TxTimestampOrID::Timestamp(_))));
+            !committed || self.rowid_below_allocator(rowid)
+        })
+    }
+
+    /// Spec helper: true when the rowid allocator of the table of `rowid`
+    /// exists and is at or above `rowid`. It does not create an allocator.
+    #[cfg(anodized_panic)]
+    fn rowid_below_allocator(&self, rowid: &RowID) -> bool {
+        let RowKey::Int(row_id) = rowid.row_id else {
+            return true;
+        };
+        self.table_id_to_last_rowid
+            .read()
+            .get(&rowid.table_id)
+            .is_some_and(|allocator| allocator.max_rowid.load(Ordering::SeqCst) >= row_id)
     }
 
     /// Spec helper: true when the table row `rowid` has a version in memory
