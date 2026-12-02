@@ -821,7 +821,15 @@ fn bind_aggregate_call(
                     // reads, as SQLite marks each query between them with
                     // NC_VarSelect.
                     if let Some(tables) = binding.tables.as_deref_mut() {
-                        add_outer_reads(tables, plan)?;
+                        for_each_outer_read(plan, &mut |read| {
+                            if let Some(table) =
+                                tables.find_outer_query_ref_by_internal_id_mut(read.internal_id)
+                            {
+                                table.col_used_mask.union_with(&read.col_used_mask)?;
+                                table.rowid_referenced |= read.rowid_referenced;
+                            }
+                            Ok(())
+                        })?;
                     }
                 }
                 owner_subqueries.borrow_mut().push(subquery);
@@ -831,46 +839,6 @@ fn bind_aggregate_call(
             call: Box::new(std::mem::take(expr)),
             queries_out: owner,
         };
-    }
-    Ok(())
-}
-
-/// Adds to the outer tables of `tables` the reads of these tables that `plan`
-/// and the subqueries in it make. The subqueries of a bound subquery are not
-/// planned yet, so their reads are not in the outer tables of `plan`.
-fn add_outer_reads(
-    tables: &mut TableReferences,
-    plan: &crate::translate::plan::Plan,
-) -> Result<()> {
-    use crate::translate::plan::{Plan, SubqueryState};
-    for read in plan.used_outer_query_refs() {
-        if let Some(table) = tables.find_outer_query_ref_by_internal_id_mut(read.internal_id) {
-            table.col_used_mask.union_with(&read.col_used_mask)?;
-            table.rowid_referenced |= read.rowid_referenced;
-        }
-    }
-    let arms: Vec<&crate::translate::plan::SelectPlan> = match plan {
-        Plan::Select(select) => vec![select],
-        Plan::CompoundSelect {
-            left, right_most, ..
-        } => left
-            .iter()
-            .map(|(arm, _)| arm)
-            .chain(std::iter::once(&**right_most))
-            .collect(),
-        Plan::RecursiveCte(_) | Plan::Delete(_) | Plan::Update(_) => vec![],
-    };
-    for arm in arms {
-        for subquery in arm.non_from_clause_subqueries.iter() {
-            if let SubqueryState::Unevaluated { plan: Some(plan) } = &subquery.state {
-                add_outer_reads(tables, plan)?;
-            }
-        }
-        for table in arm.table_references.joined_tables() {
-            if let crate::schema::Table::FromClauseSubquery(subquery) = &table.table {
-                add_outer_reads(tables, &subquery.plan)?;
-            }
-        }
     }
     Ok(())
 }
@@ -917,19 +885,7 @@ fn count_column_reads(
         let depth = tables
             .find_outer_query_ref_by_internal_id(*table)
             .map_or(0, |outer| outer.scope_depth + 1);
-        let mut clause = Some(scope);
-        for queries_out in 0..=depth {
-            let Some(current) = clause else {
-                break;
-            };
-            if let Some(outer_reads) = current.outer_reads {
-                let mut outer_reads = outer_reads.borrow_mut();
-                let depth = depth - queries_out;
-                outer_reads.column_depth =
-                    Some(outer_reads.column_depth.map_or(depth, |d| d.min(depth)));
-            }
-            clause = current.parent;
-        }
+        add_read_to_aggregate_calls(scope, depth);
         Ok(WalkControl::Continue)
     })?;
     Ok(())
@@ -2024,6 +1980,27 @@ fn copy_subqueries_of_alias_value(
         {
             crate::bail_parse_error!("aggregate functions are not allowed in the GROUP BY clause");
         }
+        if let (true, Some(_)) = (depth > 0, &copy.reads_aggregate) {
+            // As sqlite3ReferencesSrcList sees the columns that the copy
+            // reads, they count for the aggregate calls around the copy. When
+            // a call then moves to the query of the alias, the copy is coded
+            // with the arguments of the call, and its code reports the misuse
+            // of the aggregate that the copy reads (expr.c, TK_AGG_FUNCTION).
+            if let (
+                Some(tables),
+                crate::translate::plan::SubqueryState::Unevaluated { plan: Some(plan) },
+            ) = (referenced_tables.as_deref(), &copy.state)
+            {
+                for_each_outer_read(plan, &mut |read| {
+                    if let Some(outer) =
+                        tables.find_outer_query_ref_by_internal_id(read.internal_id)
+                    {
+                        add_read_to_aggregate_calls(scope, outer.scope_depth + 1);
+                    }
+                    Ok(())
+                })?;
+            }
+        }
         *subquery_id = copy_id;
         scope
             .subqueries
@@ -2032,6 +2009,65 @@ fn copy_subqueries_of_alias_value(
             .push(copy);
         Ok(WalkControl::Continue)
     })?;
+    Ok(())
+}
+
+/// Adds a read of a column of the query `depth` queries out from the query of
+/// `scope` to each aggregate call around `scope` whose arguments make the read.
+fn add_read_to_aggregate_calls(scope: &BindScope<'_>, depth: usize) {
+    let mut clause = Some(scope);
+    for queries_out in 0..=depth {
+        let Some(current) = clause else {
+            break;
+        };
+        if let Some(outer_reads) = current.outer_reads {
+            let mut outer_reads = outer_reads.borrow_mut();
+            let depth = depth - queries_out;
+            outer_reads.column_depth =
+                Some(outer_reads.column_depth.map_or(depth, |d| d.min(depth)));
+        }
+        clause = current.parent;
+    }
+}
+
+/// Calls `f` with each table of the enclosing queries that `plan` and the
+/// subqueries in it read. The subqueries of a bound subquery are not planned
+/// yet, so their reads are not in the outer tables of `plan`.
+fn for_each_outer_read(
+    plan: &crate::translate::plan::Plan,
+    f: &mut dyn FnMut(&OuterQueryReference) -> Result<()>,
+) -> Result<()> {
+    use crate::translate::plan::{Plan, SubqueryState};
+    for read in plan.used_outer_query_refs() {
+        f(read)?;
+    }
+    let arms: Vec<&crate::translate::plan::SelectPlan> = match plan {
+        Plan::Select(select) => vec![select],
+        Plan::CompoundSelect {
+            left, right_most, ..
+        } => left
+            .iter()
+            .map(|(arm, _)| arm)
+            .chain(std::iter::once(&**right_most))
+            .collect(),
+        Plan::RecursiveCte(cte) => {
+            for_each_outer_read(&cte.initial_query, f)?;
+            return for_each_outer_read(&cte.recursive_query, f);
+        }
+        Plan::Delete(_) | Plan::Update(_) => vec![],
+    };
+    for arm in arms {
+        for subquery in arm.non_from_clause_subqueries.iter() {
+            if let SubqueryState::Unevaluated { plan: Some(plan) } = &subquery.state {
+                for_each_outer_read(plan, f)?;
+            }
+        }
+        for table in arm.table_references.joined_tables() {
+            if let crate::schema::Table::FromClauseSubquery(subquery) = &table.table {
+                for_each_outer_read(&subquery.plan, f)?;
+            }
+        }
+    }
     Ok(())
 }
 
