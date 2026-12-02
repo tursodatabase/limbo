@@ -322,7 +322,7 @@ fn emit_add_column_custom_type_default_check(
                 column,
                 default_expr,
                 &original_btree.name.to_ascii_lowercase(),
-                default_reg,
+                crate::translate::expr::DefaultTarget::Register(default_reg),
                 resolver,
             )
         })?;

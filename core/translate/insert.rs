@@ -1926,10 +1926,11 @@ fn emit_notnulls(
     row_is_encoded: bool,
     include_column: impl Fn(&Column) -> bool,
 ) -> Result<()> {
-    for column_mapping in insertion
+    for (column_index, column_mapping) in insertion
         .col_mappings
         .iter()
-        .filter(|m| m.column.notnull() && include_column(m.column))
+        .enumerate()
+        .filter(|(_, m)| m.column.notnull() && include_column(m.column))
     {
         let is_key = column_mapping.column.is_rowid_alias();
         if is_key && insertion.generates_integer_primary_keys {
@@ -1961,15 +1962,20 @@ fn emit_notnulls(
                 });
 
                 if row_is_encoded && ctx.table.is_strict {
-                    // The input conversion and ENCODE already ran on the
-                    // original (NULL) value, so the default must go through
-                    // them here, as a value that the statement gives does.
+                    // The input conversion, its type check and ENCODE
+                    // already ran on the original (NULL) value, so the
+                    // default must go through them here, as a value that the
+                    // statement gives does.
                     crate::translate::expr::emit_encoded_default(
                         program,
                         column_mapping.column,
                         default_expr,
                         &ctx.table.name.to_ascii_lowercase(),
-                        column_mapping.register,
+                        crate::translate::expr::DefaultTarget::Row {
+                            table: ctx.table,
+                            start_reg: insertion.first_col_register(),
+                            column_index,
+                        },
                         resolver,
                     )?;
                 } else {

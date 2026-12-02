@@ -92,3 +92,39 @@ test notnull-replace-default-array-with-generated-column {
 expect {
     1|{1,2}|2
 }
+
+# The substituted DEFAULT must pass the same input type check as a value
+# that the statement gives. Here the INSERT that leaves the column out is
+# the reference: it uses the same DEFAULT and fails.
+@skip-if sqlite "SQLite doesn't support custom types"
+@requires custom_types "uses custom types"
+test notnull-replace-default-custom-type-wrong-input-type {
+    CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100;
+    CREATE TABLE t(id INTEGER PRIMARY KEY, c cents NOT NULL ON CONFLICT REPLACE DEFAULT 2.5) STRICT;
+    INSERT INTO t VALUES(1, NULL);
+}
+expect error {
+    cannot store REAL value in INTEGER column t.c
+}
+
+@skip-if sqlite "SQLite doesn't support custom types"
+@requires custom_types "uses custom types"
+test notnull-replace-default-custom-type-wrong-input-type-generated-column {
+    CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100;
+    CREATE TABLE t(id INTEGER PRIMARY KEY, c cents NOT NULL ON CONFLICT REPLACE DEFAULT 2.5, g INTEGER AS (id)) STRICT;
+    INSERT INTO t(id, c) VALUES(1, NULL);
+}
+expect error {
+    cannot store REAL value in INTEGER column t.c
+}
+
+@skip-if sqlite "SQLite doesn't support custom types"
+@requires custom_types "uses custom types"
+test notnull-replace-default-custom-type-wrong-input-type-left-out {
+    CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100;
+    CREATE TABLE t(id INTEGER PRIMARY KEY, c cents NOT NULL ON CONFLICT REPLACE DEFAULT 2.5) STRICT;
+    INSERT INTO t(id) VALUES(1);
+}
+expect error {
+    cannot store REAL value in INTEGER column t.c
+}

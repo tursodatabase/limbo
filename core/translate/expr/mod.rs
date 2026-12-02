@@ -100,7 +100,7 @@ pub(crate) use binary::{row_value_component_expr, row_value_len};
 pub(crate) use binding::check_custom_types;
 pub use binding::{bind_and_rewrite_expr, bind_and_rewrite_expr_except, BindingBehavior};
 pub(super) use binding::{find_unqualified_column, lookup_unqualified_column};
-pub(crate) use columns::emit_encoded_default;
+pub(crate) use columns::{emit_encoded_default, DefaultTarget};
 pub use columns::{emit_stored_column, emit_table_column};
 pub use condition::translate_condition_expr;
 pub(crate) use custom_type_operators::{
