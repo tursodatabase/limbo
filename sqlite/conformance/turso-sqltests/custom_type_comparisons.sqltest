@@ -2460,3 +2460,33 @@ expect {
     A
     B
 }
+
+@requires strict "uses STRICT tables"
+test cmp-compound-operators-compare-stored-values-and-return-decoded {
+    CREATE TYPE lossy_ci(value text) BASE text ENCODE value DECODE lower(value);
+    CREATE TABLE u1(c lossy_ci) STRICT;
+    CREATE TABLE u2(c lossy_ci) STRICT;
+    INSERT INTO u1 VALUES ('A'), ('b');
+    INSERT INTO u2 VALUES ('a'), ('b');
+    SELECT count(*) FROM (SELECT c FROM u1 UNION SELECT c FROM u2);
+    SELECT c FROM u1 UNION SELECT c FROM u2 ORDER BY 1;
+    SELECT c FROM u1 INTERSECT SELECT c FROM u2;
+    SELECT c FROM u1 EXCEPT SELECT c FROM u2;
+    SELECT c FROM u2 EXCEPT SELECT c FROM u1;
+    SELECT count(*) FROM (SELECT c FROM u1 UNION ALL SELECT c FROM u2);
+    SELECT c FROM u1 UNION SELECT upper(c) FROM u2 ORDER BY 1;
+}
+expect {
+    3
+    a
+    a
+    b
+    b
+    a
+    a
+    4
+    A
+    B
+    a
+    b
+}

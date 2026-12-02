@@ -1140,6 +1140,18 @@ pub struct SelectPlan {
 }
 
 impl SelectPlan {
+    /// Whether the plan only reads columns and writes its result columns as they
+    /// are read: no GROUP BY, aggregate, DISTINCT, ORDER BY, window or VALUES list.
+    /// Its rows can be kept in an ephemeral index as stored values.
+    pub(crate) fn reads_columns_only(&self) -> bool {
+        self.group_by.is_none()
+            && self.aggregates.is_empty()
+            && matches!(self.distinctness, Distinctness::NonDistinct)
+            && self.order_by.is_empty()
+            && self.window.is_none()
+            && self.values.is_empty()
+    }
+
     /// The expressions that give result column `column` its values: that of
     /// every row of a VALUES list, whose result columns hold only
     /// placeholders, or else the result column's expression.

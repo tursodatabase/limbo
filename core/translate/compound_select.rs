@@ -1,7 +1,7 @@
 use crate::alloc::{TursoIteratorExt, TursoTryWithCapacityExt, TursoVecExt};
 use crate::ast::{CompoundOperator, Expr, Literal, SortOrder};
 use crate::schema::ident::Ident;
-use crate::schema::{Index, IndexColumn, PseudoCursorType};
+use crate::schema::{Index, IndexColumn, PseudoCursorType, ResolvedType};
 use crate::sync::Arc;
 use crate::translate::collate::{compound_column_collation, CollationSeq};
 use crate::translate::emitter::{
@@ -9,7 +9,7 @@ use crate::translate::emitter::{
     LimitCtx, Resolver, TranslateCtx,
 };
 use crate::translate::eqp::{EqpCompoundOp, EqpDetail, EqpSortMethod};
-use crate::translate::expr::translate_expr;
+use crate::translate::expr::{emit_decode, stored_column_type, translate_expr};
 use crate::translate::order_by::sorter_insert;
 use crate::translate::plan::{
     CompoundOrderByKey, EvalAt, Plan, QueryDestination, ResultSetColumn, SelectPlan, SubqueryOrigin,
@@ -381,6 +381,9 @@ struct CompoundArm {
     limit_ctx: Option<LimitCtx>,
     offset_reg: Option<usize>,
     rows: CompoundArmRows,
+    /// For each column, the type whose stored values the index of the operator
+    /// holds, when the rows that it reads are decoded after they are read.
+    stored_columns: std::vec::Vec<Option<ResolvedType>>,
 }
 
 // Emits bytecode for a compound SELECT statement. The first term is emitted first, and it can
@@ -407,6 +410,7 @@ fn emit_compound_select(
         left,
         right_most,
         collations,
+        resolver,
         &mut limit_ctx,
         &mut offset_reg,
     )?;
@@ -462,10 +466,12 @@ fn prepare_compound_arms(
     left: &mut [(SelectPlan, CompoundOperator)],
     right_most: &mut SelectPlan,
     collations: &[CollationSeq],
+    resolver: &Resolver,
     limit_ctx: &mut Option<LimitCtx>,
     offset_reg: &mut Option<usize>,
 ) -> crate::Result<crate::alloc::Vec<CompoundArm>> {
     let mut arms = crate::alloc::Vec::try_with_capacity_ext(left.len())?;
+    let stored_types = compound_stored_columns(left, right_most, resolver)?;
     for term_idx in (1..=left.len()).rev() {
         let end_label = program.allocate_label();
         if let Some(limit) = limit_ctx {
@@ -481,6 +487,7 @@ fn prepare_compound_arms(
             Some((right, _)) => right,
             None => &mut *right_most,
         };
+        let stored_columns: std::vec::Vec<Option<ResolvedType>>;
         let (op, rows) = match operator {
             CompoundOperator::UnionAll => {
                 if matches!(
@@ -492,6 +499,7 @@ fn prepare_compound_arms(
                 ) {
                     plan.query_destination = right.query_destination.clone();
                 }
+                stored_columns = Vec::new();
                 (EqpCompoundOp::UnionAll, CompoundArmRows::UnionAll)
             }
             CompoundOperator::Union => {
@@ -508,7 +516,11 @@ fn prepare_compound_arms(
                 let new_dedupe_index = reused_index.is_none();
                 let (cursor_id, index) = match reused_index {
                     Some(index) => index,
-                    None => create_dedupe_index(program, right, collations)?,
+                    None => {
+                        let created = create_dedupe_index(program, right, collations)?;
+                        keep_stored_columns(program, created.0, &stored_types);
+                        created
+                    }
                 };
                 for term in [&mut *plan, &mut *right] {
                     term.query_destination = QueryDestination::EphemeralIndex {
@@ -523,6 +535,11 @@ fn prepare_compound_arms(
                     index,
                     destination: new_dedupe_index.then_some(union_destination),
                 };
+                stored_columns = if new_dedupe_index {
+                    stored_types.clone()
+                } else {
+                    Vec::new()
+                };
                 (EqpCompoundOp::Union, rows)
             }
             CompoundOperator::Intersect => {
@@ -532,6 +549,7 @@ fn prepare_compound_arms(
                 let intersect_destination = right.query_destination.clone();
 
                 let (left_cursor_id, left_index) = create_dedupe_index(program, right, collations)?;
+                keep_stored_columns(program, left_cursor_id, &stored_types);
                 plan.query_destination = QueryDestination::EphemeralIndex {
                     cursor_id: left_cursor_id,
                     index: left_index.clone(),
@@ -541,6 +559,7 @@ fn prepare_compound_arms(
 
                 let (right_cursor_id, right_index) =
                     create_dedupe_index(program, right, collations)?;
+                keep_stored_columns(program, right_cursor_id, &stored_types);
                 right.query_destination = QueryDestination::EphemeralIndex {
                     cursor_id: right_cursor_id,
                     index: right_index,
@@ -553,6 +572,7 @@ fn prepare_compound_arms(
                     right_cursor_id,
                     destination: intersect_destination,
                 };
+                stored_columns = stored_types.clone();
                 (EqpCompoundOp::Intersect, rows)
             }
             CompoundOperator::Except => {
@@ -565,7 +585,11 @@ fn prepare_compound_arms(
                 let new_index = reused_index.is_none();
                 let (cursor_id, index) = match reused_index {
                     Some(index) => index,
-                    None => create_dedupe_index(program, right, collations)?,
+                    None => {
+                        let created = create_dedupe_index(program, right, collations)?;
+                        keep_stored_columns(program, created.0, &stored_types);
+                        created
+                    }
                 };
                 plan.query_destination = QueryDestination::EphemeralIndex {
                     cursor_id,
@@ -584,6 +608,11 @@ fn prepare_compound_arms(
                     index,
                     destination: new_index.then_some(except_destination),
                 };
+                stored_columns = if new_index {
+                    stored_types.clone()
+                } else {
+                    Vec::new()
+                };
                 (EqpCompoundOp::Except, rows)
             }
         };
@@ -593,6 +622,7 @@ fn prepare_compound_arms(
             limit_ctx: *limit_ctx,
             offset_reg: *offset_reg,
             rows,
+            stored_columns,
         })?;
         // Only UNION ALL passes its LIMIT and OFFSET to the terms on its left. The other
         // operators apply them when they read their rows from their index.
@@ -673,6 +703,8 @@ fn emit_compound_right_terms(
                         arm.offset_reg,
                         reg_result_cols_start,
                         &destination,
+                        &arm.stored_columns,
+                        resolver,
                     )?;
                 }
             }
@@ -702,6 +734,8 @@ fn emit_compound_right_terms(
                     arm.offset_reg,
                     reg_result_cols_start,
                     &destination,
+                    &arm.stored_columns,
+                    resolver,
                 )?;
             }
         }
@@ -819,6 +853,80 @@ fn destination_index_for_dedupe(
     }
 }
 
+/// For each column of a compound SELECT, the type whose stored values the
+/// dedupe index holds: every term is a plain read of columns, and each term has
+/// a column of one type with a DECODE there. The index then compares stored
+/// values, and the rows are decoded when they are read from it.
+fn compound_stored_columns(
+    left: &[(SelectPlan, CompoundOperator)],
+    right_most: &SelectPlan,
+    resolver: &Resolver,
+) -> crate::Result<std::vec::Vec<Option<ResolvedType>>> {
+    let column_count = right_most.result_columns.len();
+    let terms: std::vec::Vec<&SelectPlan> = left
+        .iter()
+        .map(|(plan, _)| plan)
+        .chain(std::iter::once(right_most))
+        .collect();
+    if !terms.iter().all(|term| term.reads_columns_only()) {
+        return Ok(vec![None; column_count]);
+    }
+    let mut stored = std::vec::Vec::with_capacity(column_count);
+    for column in 0..column_count {
+        let mut common: Option<ResolvedType> = None;
+        for term in &terms {
+            let Some(resolved) = stored_column_type(
+                &term.result_columns[column].expr,
+                Some(&term.table_references),
+                resolver,
+            )?
+            else {
+                common = None;
+                break;
+            };
+            if common
+                .as_ref()
+                .is_some_and(|seen| seen.leaf().name != resolved.leaf().name)
+            {
+                common = None;
+                break;
+            }
+            common = Some(resolved);
+        }
+        stored.push(common);
+    }
+    Ok(stored)
+}
+
+/// Records which columns of the dedupe index hold stored values.
+fn keep_stored_columns(
+    program: &mut ProgramBuilder,
+    cursor_id: usize,
+    stored_types: &[Option<ResolvedType>],
+) {
+    if stored_types.iter().any(|stored| stored.is_some()) {
+        program.set_stored_ephemeral_columns(
+            cursor_id,
+            stored_types.iter().map(|stored| stored.is_some()).collect(),
+        );
+    }
+}
+
+/// Decodes the columns that were read from a dedupe index as stored values.
+fn decode_stored_columns(
+    program: &mut ProgramBuilder,
+    stored_columns: &[Option<ResolvedType>],
+    start_reg: usize,
+    resolver: &Resolver,
+) -> crate::Result<()> {
+    for (i, resolved) in stored_columns.iter().enumerate() {
+        if let Some(resolved) = resolved {
+            emit_decode(program, resolved, start_reg + i, resolver)?;
+        }
+    }
+    Ok(())
+}
+
 // Creates an ephemeral index that will be used to deduplicate the results of any sub-selects
 fn create_dedupe_index(
     program: &mut ProgramBuilder,
@@ -867,6 +975,8 @@ fn read_deduplicated_union_or_except_rows(
     offset_reg: Option<usize>,
     reg_result_cols_start: Option<usize>,
     query_destination: &QueryDestination,
+    stored_columns: &[Option<ResolvedType>],
+    resolver: &Resolver,
 ) -> crate::Result<()> {
     let label_close = program.allocate_label();
     let label_dedupe_next = program.allocate_label();
@@ -895,6 +1005,7 @@ fn read_deduplicated_union_or_except_rows(
             default: None,
         });
     }
+    decode_stored_columns(program, stored_columns, dedupe_cols_start_reg, resolver)?;
     emit_columns_to_destination(
         program,
         query_destination,
@@ -933,6 +1044,8 @@ fn read_intersect_rows(
     offset_reg: Option<usize>,
     reg_result_cols_start: Option<usize>,
     query_destination: &QueryDestination,
+    stored_columns: &[Option<ResolvedType>],
+    resolver: &Resolver,
 ) -> crate::Result<()> {
     let label_close = program.allocate_label();
     let label_loop_start = program.allocate_label();
@@ -974,6 +1087,7 @@ fn read_intersect_rows(
             default: None,
         });
     }
+    decode_stored_columns(program, stored_columns, cols_start_reg, resolver)?;
 
     emit_columns_to_destination(program, query_destination, cols_start_reg, column_count)?;
 
