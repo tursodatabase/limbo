@@ -1,7 +1,7 @@
 use crate::schema::ident::Ident;
 use std::sync::Arc;
 
-use crate::alloc::TursoSliceExt;
+use crate::alloc::{TryClone, TursoSliceExt};
 use crate::translate::expr_context::ExprContext;
 
 use crate::ast::{self, SortOrder, SubqueryType, TableInternalId};
@@ -230,8 +230,8 @@ pub(crate) fn mark_shared_cte_materialization_requirements(
 }
 
 /// Plans the subqueries that the clauses of `plan` bound, in the order of the
-/// clauses: WHERE, GROUP BY, HAVING, the result columns, ORDER BY, LIMIT and
-/// OFFSET. Each [ast::Expr::SubqueryResult] gets the registers or the cursor of
+/// clauses: WHERE, GROUP BY, HAVING, the result columns, ORDER BY, LIMIT,
+/// OFFSET and the rows of VALUES. Each [ast::Expr::SubqueryResult] gets the registers or the cursor of
 /// its subquery. A correlated subquery is evaluated after the tables of the
 /// outer query that it reads are open; an uncorrelated one as early as its
 /// clause allows. A bound subquery that no clause reads any more, as in an
@@ -253,6 +253,7 @@ pub fn plan_subqueries_from_select_plan(
         offset,
         non_from_clause_subqueries,
         aggregates,
+        values,
         ..
     } = plan;
     let exprs = where_clause
@@ -267,6 +268,7 @@ pub fn plan_subqueries_from_select_plan(
         .chain(order_by.iter_mut().map(|(e, _, _)| &mut **e))
         .chain(limit.iter_mut().map(|e| &mut **e))
         .chain(offset.iter_mut().map(|e| &mut **e))
+        .chain(values.iter_mut().flatten().map(|e| &mut **e))
         // The aggregates of enclosing queries are not in this query's
         // expressions, and the copies in the list must get the same
         // registers as the expressions they were copied from.
@@ -311,6 +313,28 @@ pub(crate) fn plan_bound_subqueries<'e>(
     table_references: &mut TableReferences,
     resolver: &Resolver,
 ) -> Result<()> {
+    let exprs: Vec<&mut ast::Expr> = exprs.collect();
+    // The subqueries in the subqueries that `exprs` read are planned first, in
+    // the order that they were bound, before the subqueries that contain
+    // them.
+    let mut read_ids = Vec::new();
+    for expr in exprs.iter() {
+        walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
+            if let ast::Expr::SubqueryResult { subquery_id, .. } = e {
+                read_ids.push(*subquery_id);
+            }
+            Ok(WalkControl::Continue)
+        })?;
+    }
+    for subquery in bound.iter_mut() {
+        if !read_ids.contains(&subquery.internal_id) {
+            continue;
+        }
+        let SubqueryState::Unevaluated { plan: Some(plan) } = &mut subquery.state else {
+            unreachable!("a bound subquery has a plan");
+        };
+        plan_subqueries_of_query(program, plan, resolver)?;
+    }
     for expr in exprs {
         walk_expr_mut(expr, &mut |e: &mut ast::Expr| {
             plan_subquery_result(program, e, bound, planned, table_references, resolver)
@@ -424,6 +448,90 @@ fn plan_bound_subquery(
     };
     subquery.correlated = correlated;
     Ok(())
+}
+
+/// Plans the subqueries of the expressions of the bound query `plan`. A
+/// subquery of an expression is only bound with its query, and its own
+/// subqueries are planned here, when its query plans it. So a subquery in a
+/// clause that its query drops is never planned, as SQLite generates no code
+/// for it.
+pub(crate) fn plan_subqueries_of_query(
+    program: &mut ProgramBuilder,
+    plan: &mut Plan,
+    resolver: &Resolver,
+) -> Result<()> {
+    let Plan::CompoundSelect {
+        left,
+        right_most,
+        limit,
+        offset,
+        ..
+    } = plan
+    else {
+        let Plan::Select(plan) = plan else {
+            unreachable!("only a SELECT or a compound SELECT is bound with its subqueries");
+        };
+        return plan_subqueries_of_select(program, plan, resolver);
+    };
+    // The rightmost arm holds the subqueries of the LIMIT and OFFSET of the
+    // compound, which its own clauses do not read.
+    let mut ids = Vec::new();
+    for expr in limit.iter().chain(offset.iter()) {
+        walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
+            if let ast::Expr::SubqueryResult { subquery_id, .. } = e {
+                ids.push(*subquery_id);
+            }
+            Ok(WalkControl::Continue)
+        })?;
+    }
+    let (mut bound, arm_subqueries) = std::mem::take(&mut right_most.non_from_clause_subqueries)
+        .into_iter()
+        .partition(|s| ids.contains(&s.internal_id));
+    right_most.non_from_clause_subqueries = arm_subqueries;
+    for (arm, _) in left.iter_mut() {
+        plan_subqueries_of_select(program, arm, resolver)?;
+    }
+    plan_subqueries_of_select(program, right_most, resolver)?;
+    plan_bound_subqueries(
+        program,
+        limit.iter_mut().chain(offset.iter_mut()).map(|e| &mut **e),
+        &mut bound,
+        &mut right_most.non_from_clause_subqueries,
+        &mut right_most.table_references,
+        resolver,
+    )
+}
+
+/// Plans the subqueries of one SELECT. When the SELECT has windows, the
+/// innermost layer of its windows holds the FROM, WHERE and GROUP BY clauses
+/// and the subqueries that they read (see [crate::translate::window::plan_windows]), so that layer is
+/// planned first.
+fn plan_subqueries_of_select(
+    program: &mut ProgramBuilder,
+    plan: &mut SelectPlan,
+    resolver: &Resolver,
+) -> Result<()> {
+    if plan.window.is_some() {
+        let mut layer = &mut *plan;
+        while layer.window.is_some() {
+            let Table::FromClauseSubquery(subquery) =
+                &mut layer.table_references.joined_tables_mut()[0].table
+            else {
+                unreachable!("a window layer reads the subquery of the layer below it");
+            };
+            // A copy of an alias value shares the layers with the original.
+            if crate::sync::Arc::get_mut(subquery).is_none() {
+                *subquery = crate::sync::Arc::new(subquery.as_ref().try_clone()?);
+            }
+            let subquery = crate::sync::Arc::get_mut(subquery).expect("the layer is not shared");
+            let Plan::Select(inner) = &mut *subquery.plan else {
+                unreachable!("the layer below a window layer is a SELECT");
+            };
+            layer = inner;
+        }
+        plan_subqueries_from_select_plan(program, layer, resolver)?;
+    }
+    plan_subqueries_from_select_plan(program, plan, resolver)
 }
 
 /// Gives a planned scalar or row-value subquery the registers of its result
@@ -605,7 +713,7 @@ fn finish_in_subquery_plan(
 }
 
 /// Binds the names and the subqueries of `exprs`, which are in `clause` of a
-/// statement that is not a SELECT, or in VALUES, and plans the subqueries.
+/// statement that is not a SELECT, and plans the subqueries.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn bind_and_plan_subqueries<'a>(
     program: &mut ProgramBuilder,
@@ -666,34 +774,40 @@ pub fn plan_bound_update_subqueries<'e>(
     update_column_used_masks(table_references, non_from_clause_subqueries)
 }
 
-/// Binds and plans the subqueries in VALUES expressions.
-/// This is used by INSERT statements with VALUES clauses and SELECT with VALUES.
+/// Binds the names and the subqueries of the rows of a VALUES clause. The
+/// subqueries go to `bound`, and are planned with the query.
 #[allow(clippy::vec_box)]
-pub fn plan_subqueries_from_values(
+pub fn bind_subqueries_from_values(
     program: &mut ProgramBuilder,
-    non_from_clause_subqueries: &mut Vec<NonFromClauseSubquery>,
+    bound: &mut Vec<NonFromClauseSubquery>,
     table_references: &mut TableReferences,
     values: &mut [Vec<Box<ast::Expr>>],
     scope: &BindScope,
     resolver: &Resolver,
     connection: &Arc<Connection>,
 ) -> Result<()> {
-    bind_and_plan_subqueries(
-        program,
-        non_from_clause_subqueries,
-        table_references,
-        values.iter_mut().flatten().map(|e| e.as_mut()),
-        SubqueryOrigin::SelectList,
-        // Like SQLite, a row of VALUES is bound as the result columns of a
-        // SELECT. VALUES computes no aggregate of its own, so only an
-        // aggregate of an enclosing query can be in it.
-        &BindScope {
-            allows_aggregates: true,
-            ..*scope
-        },
-        resolver,
-        connection,
-    )
+    let subqueries = std::cell::RefCell::new(Vec::new());
+    // Like SQLite, a row of VALUES is bound as the result columns of a
+    // SELECT. VALUES computes no aggregate of its own, so only an aggregate
+    // of an enclosing query can be in it.
+    let scope = BindScope {
+        clause: SubqueryOrigin::SelectList,
+        subqueries: Some(&subqueries),
+        allows_aggregates: true,
+        ..*scope
+    };
+    for expr in values.iter_mut().flatten() {
+        bind_names_and_subqueries(
+            expr,
+            Some(table_references),
+            &scope,
+            resolver,
+            program,
+            connection,
+        )?;
+    }
+    bound.extend(subqueries.take());
+    Ok(())
 }
 
 /// Binds and plans the subqueries in RETURNING expressions.

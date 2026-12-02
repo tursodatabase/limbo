@@ -1,0 +1,62 @@
+@database :memory:
+
+# A query with an aggregate and no GROUP BY returns one row, so SQLite drops
+# its ORDER BY and generates no code for the subqueries in it. An error that
+# only planning such a subquery finds is not reported.
+
+@cross-check-integrity
+test in-column-count-in-dropped-order-by {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    SELECT sum(a) FROM t ORDER BY (SELECT 1 WHERE 1 IN (SELECT 1, 2));
+}
+expect {
+    3
+}
+
+@cross-check-integrity
+test in-column-count-in-dropped-order-by-with-from {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE TABLE u(x);
+    SELECT sum(a) FROM t ORDER BY (SELECT 1 FROM u WHERE 1 IN (SELECT 1, 2));
+}
+expect {
+    3
+}
+
+# The first ORDER BY term is the rowid, so SQLite drops each later term that
+# reads t, and generates no code for it. These terms read t only in a FROM
+# subquery or in a subquery of their subquery.
+
+@cross-check-integrity
+test row-value-in-dropped-order-by-term-that-reads-in-from-subquery {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2);
+    SELECT rowid FROM t ORDER BY rowid, (SELECT n, 1 FROM (SELECT t.a AS n));
+}
+expect {
+    1
+    2
+}
+
+@cross-check-integrity
+test row-value-in-dropped-order-by-term-that-reads-in-nested-subquery {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2);
+    SELECT rowid FROM t ORDER BY rowid, (SELECT (SELECT t.a), 1);
+}
+expect {
+    1
+    2
+}
+
+# The ORDER BY is not dropped, so the error is reported.
+test in-column-count-in-order-by {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    SELECT a FROM t ORDER BY (SELECT 1 WHERE 1 IN (SELECT 1, 2));
+}
+expect error {
+    sub-select returns 2 columns - expected 1
+}

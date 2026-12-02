@@ -32,9 +32,7 @@ use crate::translate::planner::{
     break_predicate_at_and_boundaries, parse_limit, parse_where,
 };
 use crate::translate::result_row::emit_select_result;
-use crate::translate::subquery::{
-    plan_bound_subqueries, plan_subqueries_from_select_plan, plan_subqueries_from_values,
-};
+use crate::translate::subquery::{bind_subqueries_from_values, plan_subqueries_of_query};
 use crate::translate::window::plan_windows;
 use crate::util::{exprs_are_equivalent, exprs_are_equivalent_as_written, normalize_ident};
 use crate::vdbe::builder::ProgramBuilderOpts;
@@ -301,13 +299,50 @@ pub fn prepare_select_plan(
     )
 }
 
-/// Plans a first SELECT arm followed by zero or more compound arms.
+/// Binds a first SELECT arm followed by zero or more compound arms, and then
+/// plans the subqueries in them.
 ///
 /// Accepting the arms directly lets recursive CTE planning divide a stored
 /// SELECT without allocating temporary compound-arm vectors.
 #[allow(clippy::too_many_arguments)]
-#[turso_macros::trace_stack]
 pub(crate) fn prepare_select_plan_from_arms(
+    first_arm: ast::OneSelect,
+    compound_arms: impl IntoIterator<Item = CompoundSelect, IntoIter: ExactSizeIterator>,
+    with: Option<ast::With>,
+    order_by: Vec<ast::SortedColumn>,
+    limit: Option<ast::Limit>,
+    resolver: &Resolver,
+    program: &mut ProgramBuilder,
+    outer_query_refs: &[OuterQueryReference],
+    enclosing: Option<&BindScope>,
+    query_destination: QueryDestination,
+    connection: &Arc<crate::Connection>,
+    is_insert_source: bool,
+) -> Result<Plan> {
+    let mut plan = bind_select_plan_from_arms(
+        first_arm,
+        compound_arms,
+        with,
+        order_by,
+        limit,
+        resolver,
+        program,
+        outer_query_refs,
+        enclosing,
+        query_destination,
+        connection,
+        is_insert_source,
+    )?;
+    plan_subqueries_of_query(program, &mut plan, resolver)?;
+    Ok(plan)
+}
+
+/// Binds a first SELECT arm followed by zero or more compound arms. The
+/// subqueries in them are only bound. A subquery of an expression is bound
+/// this way, and its subqueries are planned when its query plans it.
+#[allow(clippy::too_many_arguments)]
+#[turso_macros::trace_stack]
+pub(crate) fn bind_select_plan_from_arms(
     first_arm: ast::OneSelect,
     compound_arms: impl IntoIterator<Item = CompoundSelect, IntoIter: ExactSizeIterator>,
     with: Option<ast::With>,
@@ -337,8 +372,8 @@ pub(crate) fn prepare_select_plan_from_arms(
     // copy of the next arm in this frame and in the frame of
     // prepare_compound_select_plan while the arms are planned.
     let compound_arms = compound_arms.into_iter();
-    if compound_arms.len() == 0 {
-        return Ok(Plan::Select(prepare_one_select_plan(
+    let plan = if compound_arms.len() == 0 {
+        Plan::Select(prepare_one_select_plan(
             first_arm,
             resolver,
             program,
@@ -349,34 +384,36 @@ pub(crate) fn prepare_select_plan_from_arms(
             query_destination,
             connection,
             is_insert_source,
-        )?));
-    }
-    let first = prepare_first_compound_arm(
-        first_arm,
-        resolver,
-        program,
-        &scope,
-        outer_query_refs,
-        &query_destination,
-        connection,
-    )?;
-    prepare_compound_select_plan(
-        first,
-        compound_arms,
-        &scope,
-        order_by,
-        limit,
-        resolver,
-        program,
-        outer_query_refs,
-        query_destination,
-        connection,
-    )
+        )?)
+    } else {
+        let first = prepare_first_compound_arm(
+            first_arm,
+            resolver,
+            program,
+            &scope,
+            outer_query_refs,
+            &query_destination,
+            connection,
+        )?;
+        prepare_compound_select_plan(
+            first,
+            compound_arms,
+            &scope,
+            order_by,
+            limit,
+            resolver,
+            program,
+            outer_query_refs,
+            query_destination,
+            connection,
+        )?
+    };
+    Ok(plan)
 }
 
 /// Plans the first arm of a compound SELECT. The arm can hold the nested FROM
 /// subqueries. This function is not inlined, so that the copy of the query
-/// destination is not in the frame of [prepare_select_plan_from_arms] while
+/// destination is not in the frame of [bind_select_plan_from_arms] while
 /// the arm is planned.
 #[inline(never)]
 fn prepare_first_compound_arm(
@@ -406,7 +443,7 @@ fn prepare_first_compound_arm(
 /// after it.
 ///
 /// This function is not inlined, so that the values of the compound plan are
-/// not in the stack frame of [prepare_select_plan_from_arms].
+/// not in the stack frame of [bind_select_plan_from_arms].
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn prepare_compound_select_plan(
@@ -491,17 +528,10 @@ fn finish_compound_select_plan(
         subqueries: Some(&subqueries),
         ..*scope
     };
-    let (mut limit, mut offset) = limit.map_or(Ok((None, None)), |limit| {
+    let (limit, offset) = limit.map_or(Ok((None, None)), |limit| {
         parse_limit(limit, &scope, resolver, program, connection)
     })?;
-    plan_bound_subqueries(
-        program,
-        limit.iter_mut().chain(offset.iter_mut()).map(|e| &mut **e),
-        &mut subqueries.take(),
-        &mut last.non_from_clause_subqueries,
-        &mut last.table_references,
-        resolver,
-    )?;
+    last.non_from_clause_subqueries.extend(subqueries.take());
 
     // ORDER BY names can come from any arm of a compound SELECT.
     let all_plans: Vec<&SelectPlan> = left
@@ -1407,7 +1437,6 @@ fn finish_select_plan(
         plan.order_by.clear();
     }
     plan.codegen_error = codegen_error.take();
-    plan_subqueries_from_select_plan(program, &mut plan, resolver)?;
 
     {
         trace_stack!("validate_plan");
@@ -1531,7 +1560,7 @@ fn prepare_values_plan(
     let mut table_references = TableReferences::new(vec![], outer_query_refs.to_vec());
 
     let mut non_from_clause_subqueries = vec![];
-    plan_subqueries_from_values(
+    bind_subqueries_from_values(
         program,
         &mut non_from_clause_subqueries,
         &mut table_references,

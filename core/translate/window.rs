@@ -26,7 +26,6 @@ use crate::translate::plan::{
 };
 use crate::translate::result_row::emit_select_result;
 use crate::translate::select::first_aggregate_without_over_clause;
-use crate::translate::subquery::plan_subqueries_from_select_plan;
 use crate::types::KeyInfo;
 use crate::util::exprs_are_equivalent;
 use crate::vdbe::builder::{CursorType, ProgramBuilder};
@@ -135,10 +134,9 @@ fn prepare_window_subquery(
     windows: &mut Vec<Window>,
     processed_window_count: usize,
 ) -> crate::Result<()> {
+    // The innermost plan holds the original FROM/WHERE/GROUP BY and the bound
+    // subqueries that they read. Its subqueries are planned with the query.
     if windows.is_empty() {
-        // The innermost plan holds the original FROM/WHERE/GROUP BY and the
-        // bound subqueries that they read.
-        plan_subqueries_from_select_plan(program, outer_plan, resolver)?;
         return Ok(());
     }
 

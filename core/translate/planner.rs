@@ -927,16 +927,16 @@ pub fn table_mask_from_expr(
                 };
                 match &subquery.state {
                     SubqueryState::Unevaluated { plan } => {
-                        let outer_ref_ids = plan.as_ref().unwrap().used_outer_query_ref_ids();
-                        for outer_ref_id in &outer_ref_ids {
+                        for_each_outer_read_id(plan.as_ref().unwrap(), &mut |outer_ref_id| {
                             if let Some(table_idx) = table_references
                                 .joined_tables()
                                 .iter()
-                                .position(|t| t.internal_id == *outer_ref_id)
+                                .position(|t| t.internal_id == outer_ref_id)
                             {
                                 mask.set(table_idx)?;
                             }
-                        }
+                            Ok(())
+                        })?;
                     }
                     SubqueryState::Evaluated { outer_ref_ids, .. } => {
                         // Now hash-join plans can now translate some correlated subqueries early, we
@@ -964,6 +964,49 @@ pub fn table_mask_from_expr(
     })?;
 
     Ok(mask)
+}
+
+/// Calls `f` with the id of each table of the enclosing queries that `plan`
+/// and the subqueries in it read. A subquery that is bound but whose query is
+/// not planned yet has not planned its own subqueries, so their reads are not
+/// in the outer tables of `plan` yet. The ORDER BY of a query looks at its
+/// subqueries before the query is planned.
+fn for_each_outer_read_id(
+    plan: &crate::translate::plan::Plan,
+    f: &mut dyn FnMut(TableInternalId) -> Result<()>,
+) -> Result<()> {
+    use crate::translate::plan::Plan;
+    for id in plan.used_outer_query_ref_ids() {
+        f(id)?;
+    }
+    let arms: Vec<&crate::translate::plan::SelectPlan> = match plan {
+        Plan::Select(select) => vec![select],
+        Plan::CompoundSelect {
+            left, right_most, ..
+        } => left
+            .iter()
+            .map(|(arm, _)| arm)
+            .chain(std::iter::once(&**right_most))
+            .collect(),
+        Plan::RecursiveCte(cte) => {
+            for_each_outer_read_id(&cte.initial_query, f)?;
+            return for_each_outer_read_id(&cte.recursive_query, f);
+        }
+        Plan::Delete(_) | Plan::Update(_) => vec![],
+    };
+    for arm in arms {
+        for subquery in &arm.non_from_clause_subqueries {
+            if let SubqueryState::Unevaluated { plan: Some(plan) } = &subquery.state {
+                for_each_outer_read_id(plan, f)?;
+            }
+        }
+        for table in arm.table_references.joined_tables() {
+            if let crate::schema::Table::FromClauseSubquery(subquery) = &table.table {
+                for_each_outer_read_id(&subquery.plan, f)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn expr_reads_an_outer_query(
