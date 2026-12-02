@@ -2827,29 +2827,15 @@ pub fn emit_fk_drop_table_check(
 
     // For RESTRICT/NO ACTION FKs, scan child table for matching rows and count violations
     for fk_ref in &check_fk_refs {
-        // Determine which parent columns are referenced
-        let parent_cols: &[String] = &fk_ref.parent_cols;
-        let ncols = parent_cols.len();
-
-        // Build the parent key vector from the current parent row
-        let parent_key_start = program.alloc_registers(ncols);
-        build_parent_key(
+        emit_fk_drop_table_child_scan(
             program,
+            resolver,
+            fk_ref,
             &parent_tbl,
-            parent_cols,
             parent_write_cur,
             current_rowid_reg,
-            parent_key_start,
-            resolver,
-        )?;
-
-        table_scan_match_any(
-            program,
-            fk_ref,
-            parent_key_start,
-            is_self_ref(fk_ref).then_some(SkipChildRowid::AtMost(current_rowid_reg)),
+            is_self_ref(fk_ref),
             database_id,
-            resolver,
             |p| {
                 // A RESTRICT key fails the DROP even when it is deferred,
                 // as it does for DELETE.
@@ -2893,6 +2879,46 @@ pub fn emit_fk_drop_table_check(
     }
 
     Ok(())
+}
+
+/// For a row of a table that DROP TABLE removes, emits `on_match` for each
+/// child row that references the key of the row through `fk_ref`. The cursor
+/// `parent_cursor` is on the row, and `current_rowid_reg` holds its rowid.
+#[allow(clippy::too_many_arguments)]
+fn emit_fk_drop_table_child_scan<F>(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    fk_ref: &ResolvedFkRef,
+    parent_tbl: &BTreeTable,
+    parent_cursor: usize,
+    current_rowid_reg: usize,
+    is_self_ref: bool,
+    database_id: usize,
+    on_match: F,
+) -> Result<()>
+where
+    F: FnMut(&mut ProgramBuilder) -> Result<()>,
+{
+    let parent_cols: &[String] = &fk_ref.parent_cols;
+    let parent_key_start = program.alloc_registers(parent_cols.len());
+    build_parent_key(
+        program,
+        parent_tbl,
+        parent_cols,
+        parent_cursor,
+        current_rowid_reg,
+        parent_key_start,
+        resolver,
+    )?;
+    table_scan_match_any(
+        program,
+        fk_ref,
+        parent_key_start,
+        is_self_ref.then_some(SkipChildRowid::AtMost(current_rowid_reg)),
+        database_id,
+        resolver,
+        on_match,
+    )
 }
 
 /// Before DROP TABLE removes a child table, subtracts from the deferred
