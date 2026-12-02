@@ -11687,6 +11687,43 @@ fn test_auto_rowid_after_negative_explicit_rowid_uses_next_negative() {
     assert_eq!(rows[1][1].to_string(), "auto");
 }
 
+/// An uncommitted explicit negative rowid of another transaction must raise the
+/// rowid allocator, as a positive rowid does. Otherwise automatic rowids reuse it.
+#[test]
+fn test_auto_rowid_skips_concurrent_uncommitted_negative_rowid() {
+    // The positive case passes. The negative case must behave the same way.
+    for (base, explicit) in [(10, 12), (-10, -8)] {
+        let db = MvccTestDbNoConn::new_with_random_db();
+        let conn1 = db.connect();
+        let conn2 = db.connect();
+
+        conn1
+            .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+            .unwrap();
+        conn1
+            .execute(format!("INSERT INTO t(id, v) VALUES({base}, 'base')"))
+            .unwrap();
+
+        conn2.execute("BEGIN CONCURRENT").unwrap();
+        conn2
+            .execute(format!(
+                "INSERT INTO t(id, v) VALUES({explicit}, 'explicit')"
+            ))
+            .unwrap();
+
+        conn1.execute("INSERT INTO t(v) VALUES('auto1')").unwrap();
+        conn1.execute("INSERT INTO t(v) VALUES('auto2')").unwrap();
+
+        let commit = conn2.execute("COMMIT");
+        let rows = get_rows(&conn1, "SELECT id, v FROM t ORDER BY id");
+        assert!(
+            commit.is_ok(),
+            "explicit rowid {explicit}: commit failed with {commit:?}, rows {rows:?}"
+        );
+        assert_eq!(rows.len(), 4, "{rows:?}");
+    }
+}
+
 /// A passive checkpoint must not panic when collecting or writing a user-data tombstone
 /// for a table whose B-tree was destroyed in a prior checkpoint (e.g. DROP SEQUENCE after
 /// the backing table was materialized).

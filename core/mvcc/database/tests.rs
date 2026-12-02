@@ -499,7 +499,10 @@ fn mv_store_insert_allocation_failure_leaves_tx_state_untouched() {
     assert!(matches!(result, Err(LimboError::OutOfMemory)));
 
     assert!(store.rows.get(&row_id).is_none());
-    assert_eq!(allocator.max_rowid.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        allocator.max_rowid.load(Ordering::SeqCst),
+        RowidAllocator::NO_ROWID
+    );
 
     let tx = store.txs.get(&tx_id).unwrap();
     let tx = tx.value();
