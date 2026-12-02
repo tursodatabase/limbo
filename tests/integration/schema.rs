@@ -53,7 +53,7 @@ fn test_column_definition_matches_create_table() -> Result<()> {
         else {
             panic!("expected CREATE TABLE: {sql}");
         };
-        let table = create_table("t", &body, 0, false)?;
+        let table = create_table("t", &body, 0, false, false)?;
         let CreateTableBody::ColumnsAndConstraints { columns, .. } = body else {
             panic!("expected column definitions: {sql}");
         };
@@ -580,8 +580,7 @@ pub fn test_primary_key_inline_multiple_forbidden() -> Result<()> {
 #[test]
 pub fn test_conflicting_on_conflict_unique_rejected() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a UNIQUE ON CONFLICT FAIL, b, UNIQUE(a) ON CONFLICT IGNORE);"#;
-    let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false);
-    let error = table.unwrap_err();
+    let error = new_table(sql).unwrap_err();
     assert!(
         matches!(error, LimboError::ParseError(e) if e.contains("conflicting ON CONFLICT clauses"))
     );
@@ -591,12 +590,21 @@ pub fn test_conflicting_on_conflict_unique_rejected() -> Result<()> {
 #[test]
 pub fn test_conflicting_on_conflict_composite_unique_rejected() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a, b, UNIQUE(a, b) ON CONFLICT FAIL, UNIQUE(a, b) ON CONFLICT IGNORE);"#;
-    let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false);
-    let error = table.unwrap_err();
+    let error = new_table(sql).unwrap_err();
     assert!(
         matches!(error, LimboError::ParseError(e) if e.contains("conflicting ON CONFLICT clauses"))
     );
     Ok(())
+}
+
+/// Builds a table from a CREATE TABLE statement that creates a new table.
+fn new_table(sql: &str) -> Result<turso_core::schema::BTreeTable> {
+    let Some(Cmd::Stmt(Stmt::CreateTable { tbl_name, body, .. })) =
+        turso_core::dialect::parse_statement(&SqliteDialect, sql)?
+    else {
+        panic!("expected CREATE TABLE: {sql}");
+    };
+    create_table(tbl_name.name.as_str(), &body, 0, false, false)
 }
 
 #[test]

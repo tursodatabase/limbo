@@ -1,0 +1,241 @@
+# A second PRIMARY KEY or UNIQUE constraint on the same columns does not create a
+# second index. If the first constraint has no ON CONFLICT clause, the index takes
+# the clause of the later constraint. If both have a clause and the clauses differ,
+# CREATE TABLE fails (see on_conflict_constraint_def.sqltest).
+
+@database :memory:
+
+test column-unique-then-table-unique-ignore {
+    CREATE TABLE t1(a INTEGER PRIMARY KEY, b UNIQUE, UNIQUE (b) ON CONFLICT IGNORE);
+    INSERT INTO t1 VALUES (1, 7), (2, 7);
+    SELECT * FROM t1;
+}
+expect {
+    1|7
+}
+
+test table-unique-then-table-unique-replace {
+    CREATE TABLE t2(a INTEGER PRIMARY KEY, b, UNIQUE (b), UNIQUE (b) ON CONFLICT REPLACE);
+    INSERT INTO t2 VALUES (1, 7), (2, 7);
+    SELECT * FROM t2;
+}
+expect {
+    2|7
+}
+
+test column-unique-ignore-then-table-unique {
+    CREATE TABLE t3(a INTEGER PRIMARY KEY, b UNIQUE ON CONFLICT IGNORE, UNIQUE (b));
+    INSERT INTO t3 VALUES (1, 7), (2, 7);
+    SELECT * FROM t3;
+}
+expect {
+    1|7
+}
+
+test composite-unique-with-different-sort-order {
+    CREATE TABLE t4(b, c, UNIQUE (b, c), UNIQUE (b DESC, c) ON CONFLICT IGNORE);
+    INSERT INTO t4 VALUES (1, 2), (1, 2);
+    SELECT * FROM t4;
+}
+expect {
+    1|2
+}
+
+test primary-key-then-unique-ignore {
+    CREATE TABLE t5(a, b PRIMARY KEY, UNIQUE (b) ON CONFLICT IGNORE);
+    INSERT INTO t5 VALUES (1, 7), (2, 7);
+    SELECT * FROM t5;
+}
+expect {
+    1|7
+}
+
+test unique-then-primary-key-replace {
+    CREATE TABLE t6(a, b UNIQUE, PRIMARY KEY (b) ON CONFLICT REPLACE);
+    INSERT INTO t6 VALUES (1, 7), (2, 7);
+    SELECT * FROM t6;
+}
+expect {
+    2|7
+}
+
+test unique-then-primary-key-is-one-pk-index {
+    CREATE TABLE t7(a, b UNIQUE, PRIMARY KEY (b) ON CONFLICT IGNORE);
+    PRAGMA index_list(t7);
+}
+expect {
+    0|sqlite_autoindex_t7_1|1|pk|0
+}
+
+# An INTEGER PRIMARY KEY is the rowid and has no index, so UNIQUE (a) is a
+# separate index with its own clause.
+test integer-primary-key-ignore-and-unique {
+    CREATE TABLE t8(a INTEGER PRIMARY KEY ON CONFLICT IGNORE, UNIQUE (a));
+    INSERT INTO t8 VALUES (1), (1);
+    SELECT * FROM t8;
+}
+expect {
+    1
+}
+
+@skip-if mvcc "WITHOUT ROWID writes are not supported in MVCC mode"
+test without-rowid-primary-key-then-unique-ignore {
+    CREATE TABLE t9(a PRIMARY KEY, b, UNIQUE (a) ON CONFLICT IGNORE) WITHOUT ROWID;
+    INSERT INTO t9 VALUES (7, 1), (7, 2);
+    SELECT * FROM t9;
+}
+expect {
+    7|1
+}
+
+@skip-if mvcc "WITHOUT ROWID writes are not supported in MVCC mode"
+test without-rowid-unique-then-primary-key {
+    CREATE TABLE t10(a UNIQUE, b, PRIMARY KEY (a) ON CONFLICT IGNORE) WITHOUT ROWID;
+    INSERT INTO t10 VALUES (7, 1), (7, 2);
+    SELECT * FROM t10;
+    PRAGMA index_list(t10);
+}
+expect {
+    7|1
+    0|sqlite_autoindex_t10_1|1|pk|0
+}
+
+# ALTER TABLE rewrites the CREATE TABLE text and parses it again.
+test merged-clause-survives-alter-table {
+    CREATE TABLE t11(a INTEGER PRIMARY KEY, b UNIQUE, UNIQUE (b) ON CONFLICT IGNORE);
+    ALTER TABLE t11 ADD COLUMN c;
+    INSERT INTO t11 VALUES (1, 7, 0), (2, 7, 0);
+    SELECT * FROM t11;
+}
+expect {
+    1|7|0
+}
+
+# The index of the earlier constraint is kept with its own sort order, also when the
+# later constraint is the PRIMARY KEY.
+test unique-then-primary-key-desc-keeps-asc-index {
+    CREATE TABLE t12(a, b UNIQUE, PRIMARY KEY (b DESC));
+    INSERT INTO t12 VALUES (1, 1), (2, 2), (3, 3);
+    SELECT name, desc FROM pragma_index_xinfo('sqlite_autoindex_t12_1') WHERE key;
+    SELECT b FROM t12 ORDER BY b;
+    PRAGMA integrity_check;
+}
+expect {
+    b|0
+    1
+    2
+    3
+    ok
+}
+
+test unique-desc-then-primary-key-keeps-desc-index {
+    CREATE TABLE t13(a, b, UNIQUE (b DESC), PRIMARY KEY (b));
+    INSERT INTO t13 VALUES (1, 1), (2, 2), (3, 3);
+    SELECT name, desc FROM pragma_index_xinfo('sqlite_autoindex_t13_1') WHERE key;
+    SELECT b FROM t13 ORDER BY b;
+    PRAGMA integrity_check;
+}
+expect {
+    b|1
+    1
+    2
+    3
+    ok
+}
+
+# A table without rowid is stored in the order of its PRIMARY KEY index, so a scan
+# returns the rows in the sort order of the kept index.
+@skip-if mvcc "WITHOUT ROWID writes are not supported in MVCC mode"
+test without-rowid-unique-then-primary-key-desc-keeps-asc-order {
+    CREATE TABLE t14(a, b UNIQUE, PRIMARY KEY (b DESC)) WITHOUT ROWID;
+    INSERT INTO t14 VALUES (1, 1), (2, 2), (3, 3);
+    SELECT b FROM t14;
+    SELECT name, desc FROM pragma_index_xinfo('sqlite_autoindex_t14_1') WHERE key;
+    PRAGMA integrity_check;
+}
+expect {
+    1
+    2
+    3
+    b|0
+    ok
+}
+
+@skip-if mvcc "WITHOUT ROWID writes are not supported in MVCC mode"
+test without-rowid-unique-desc-then-primary-key-keeps-desc-order {
+    CREATE TABLE t15(a, b, UNIQUE (b DESC), PRIMARY KEY (b)) WITHOUT ROWID;
+    INSERT INTO t15 VALUES (1, 1), (2, 2), (3, 3);
+    SELECT b FROM t15;
+    SELECT name, desc FROM pragma_index_xinfo('sqlite_autoindex_t15_1') WHERE key;
+    PRAGMA integrity_check;
+}
+expect {
+    3
+    2
+    1
+    b|1
+    ok
+}
+
+# Constraints with different collations are different indexes.
+test unique-and-unique-nocase-are-two-indexes {
+    CREATE TABLE t16(a, b UNIQUE, UNIQUE (b COLLATE NOCASE));
+    INSERT INTO t16 VALUES (1, 'x');
+    INSERT OR IGNORE INTO t16 VALUES (2, 'X');
+    SELECT * FROM t16;
+    SELECT name FROM pragma_index_list('t16') ORDER BY name;
+    PRAGMA integrity_check;
+}
+expect {
+    1|x
+    sqlite_autoindex_t16_1
+    sqlite_autoindex_t16_2
+    ok
+}
+
+# A constraint column without COLLATE has the collation of the column.
+test column-nocase-unique-then-unique-ignore {
+    CREATE TABLE t17(a, b COLLATE NOCASE UNIQUE, UNIQUE (b) ON CONFLICT IGNORE);
+    INSERT INTO t17 VALUES (1, 'x'), (2, 'X');
+    SELECT * FROM t17;
+    SELECT name FROM pragma_index_list('t17');
+}
+expect {
+    1|x
+    sqlite_autoindex_t17_1
+}
+
+test column-nocase-unique-and-unique-binary-are-two-indexes {
+    CREATE TABLE t18(a, b COLLATE NOCASE UNIQUE, UNIQUE (b COLLATE BINARY));
+    INSERT INTO t18 VALUES (1, 'x');
+    INSERT OR IGNORE INTO t18 VALUES (2, 'X');
+    SELECT * FROM t18;
+    SELECT name FROM pragma_index_list('t18') ORDER BY name;
+    PRAGMA integrity_check;
+}
+expect {
+    1|x
+    sqlite_autoindex_t18_1
+    sqlite_autoindex_t18_2
+    ok
+}
+
+# The PRIMARY KEY index is `pk` and the UNIQUE index on the same column with
+# another collation is `u`.
+test index-list-origin-primary-key-and-collated-unique {
+    CREATE TABLE t_origin(a TEXT PRIMARY KEY, b, UNIQUE (a COLLATE nocase));
+    SELECT seq, origin FROM pragma_index_list('t_origin') ORDER BY seq;
+}
+expect {
+    0|u
+    1|pk
+}
+
+# The first constraint has no clause and takes IGNORE from the second, which then
+# differs from the REPLACE of the third.
+test reject-two-later-constraints-with-conflicting-clauses {
+    CREATE TABLE t_later(a, b UNIQUE, UNIQUE (b) ON CONFLICT IGNORE, UNIQUE (b) ON CONFLICT REPLACE);
+}
+expect error {
+    conflicting ON CONFLICT clauses
+}
