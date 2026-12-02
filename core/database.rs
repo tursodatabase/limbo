@@ -751,6 +751,16 @@ pub(crate) enum RegistryEntry {
     Ready(Weak<Database>),
 }
 
+/// The registry entry of a database file, from [`Database::find_in_registry`].
+enum RegistryLookup {
+    /// No live database for the file.
+    Absent,
+    /// Another caller is opening the file.
+    Opening,
+    /// The live database of the file.
+    Open(Arc<Database>),
+}
+
 /// The database manager ensures that there is a single, shared
 /// `Database` object per a database file. We need because it is not safe
 /// to have multiple independent WAL files open because coordination
@@ -787,6 +797,12 @@ pub(crate) static DATABASE_MANAGER: LazyLock<
 #[cfg(feature = "simulator")]
 pub fn clear_database_registry() {
     DATABASE_MANAGER.lock().clear();
+}
+
+/// Returns true when a database for the file at `path` is open in this process, or another
+/// caller is opening it.
+pub(crate) fn is_file_open_in_process(path: &str) -> bool {
+    !matches!(Database::find_in_registry(path), RegistryLookup::Absent)
 }
 
 #[cfg(test)]
@@ -1270,23 +1286,9 @@ impl Database {
         page_codec: Option<&dyn PageCodec>,
         requested_page_size: Option<PageSize>,
     ) -> Result<Option<Arc<Database>>> {
-        if is_memory_like(path) {
+        let RegistryLookup::Open(db) = Self::find_in_registry(path) else {
             return Ok(None);
-        }
-        let file_id = match io::get_file_id(path) {
-            Ok(id) => id,
-            Err(_) => return Ok(None), // file doesn't exist yet
         };
-        let key = DatabaseKey::File(file_id);
-        let registry = DATABASE_MANAGER.lock();
-        let db = match registry.get(&key) {
-            Some(RegistryEntry::Ready(weak)) => match weak.upgrade() {
-                Some(db) => db,
-                None => return Ok(None),
-            },
-            _ => return Ok(None),
-        };
-        drop(registry);
 
         db.validate_encryption_options(encryption_opts.as_ref())?;
         db.validate_page_codec(page_codec)?;
@@ -1295,6 +1297,26 @@ impl Database {
         db.validate_requested_page_size(requested_page_size)?;
 
         Ok(Some(db))
+    }
+
+    /// Finds the registry entry of the file at `path` by file identity. The registry lock is
+    /// held only while the entry is read, so a returned database is never dropped under it.
+    fn find_in_registry(path: &str) -> RegistryLookup {
+        if is_memory_like(path) {
+            return RegistryLookup::Absent;
+        }
+        // A file that does not exist yet cannot be in the registry.
+        let Ok(file_id) = io::get_file_id(path) else {
+            return RegistryLookup::Absent;
+        };
+        let registry = DATABASE_MANAGER.lock();
+        match registry.get(&DatabaseKey::File(file_id)) {
+            Some(RegistryEntry::Ready(weak)) => weak
+                .upgrade()
+                .map_or(RegistryLookup::Absent, RegistryLookup::Open),
+            Some(RegistryEntry::Opening) => RegistryLookup::Opening,
+            None => RegistryLookup::Absent,
+        }
     }
 
     fn validate_encryption_options(&self, options: Option<&EncryptionOpts>) -> Result<()> {
@@ -2586,6 +2608,47 @@ impl Database {
                 Err(_) => self.path.to_string(),
             }
         }
+    }
+
+    /// Returns the path that [`Database::get_database_canonical_path`] gives for a database at
+    /// `path` after an open with create makes the file. The open follows symbolic links, so the
+    /// result is the canonical directory of the file at the end of the links, joined with the
+    /// name of that file. No part of the result is a link, so an open of the result gets that
+    /// file and no other. As in the Unix VFS of SQLite, a `/` or `/.` at the end of a name has no
+    /// effect. It follows at most 200 links, so a loop of links ends. Returns `None` if a
+    /// directory on the way does not exist or cannot be used, or if the links do not end within
+    /// 200 links. On WASI the result is `path`.
+    pub(crate) fn canonical_path_before_create(path: &str) -> Option<std::path::PathBuf> {
+        if cfg!(target_os = "wasi") {
+            // `std::fs::canonicalize` always fails on WASI, so `get_database_canonical_path`
+            // gives the path as given.
+            return Some(path.into());
+        }
+        // `file_name` and `parent` ignore a `/` or `/.` at the end. The `./` in front of a
+        // relative name gives it a parent.
+        let mut target = std::path::Path::new(".").join(path);
+        for _ in 0..=200 {
+            let Some(name) = target.file_name() else {
+                // The path is `.`, ends with `..` or is a root, so it names a directory.
+                return std::fs::canonicalize(&target).ok();
+            };
+            let dir = target.parent().expect("a path with a name has a parent");
+            // The text of a link is joined to a canonical directory, not to the path so far,
+            // so the path does not grow past PATH_MAX after a few links.
+            let dir = std::fs::canonicalize(dir).ok()?;
+            let file = dir.join(name);
+            match std::fs::symlink_metadata(&file) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    target = dir.join(std::fs::read_link(&file).ok()?);
+                }
+                // A file system that ignores letter case can keep the name in another case, and
+                // `get_database_canonical_path` gives the name as it is kept.
+                Ok(_) => return std::fs::canonicalize(&file).ok(),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some(file),
+                Err(_) => return None,
+            }
+        }
+        None
     }
 
     pub(crate) fn encryption_cipher(&self) -> CipherMode {

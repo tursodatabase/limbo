@@ -20196,21 +20196,43 @@ fn op_vacuum_into_inner(
                 let output_in_memory = target.path.is_empty()
                     || target.path == crate::util::MEMORY_PATH
                     || target.mode == crate::util::OpenMode::Memory;
-                if !output_in_memory {
+                let dest_path = if output_in_memory {
+                    crate::util::MEMORY_PATH.to_string()
+                } else {
                     if target.mode != crate::util::OpenMode::ReadWriteCreate {
                         return Err(LimboError::InvalidArgument(format!(
                             "unable to open database: {dest_path}"
                         ))
                         .into());
                     }
-                    if std::fs::metadata(&target.path).is_ok_and(|m| m.len() > 0) {
+                    let path = if crate::is_memory_like(&target.path) {
+                        format!("./{}", target.path)
+                    } else {
+                        target.path.clone()
+                    };
+                    // The checks below must look at the file that the open writes, and at the
+                    // MVCC log of the copy, which is named after the canonical path of the copy.
+                    // So the checks and the open all use the canonical path.
+                    let Some(canonical_path) = crate::Database::canonical_path_before_create(&path)
+                    else {
+                        return Err(LimboError::InvalidArgument(format!(
+                            "unable to open database: {dest_path}"
+                        ))
+                        .into());
+                    };
+                    let canonical_path = canonical_path
+                        .into_os_string()
+                        .into_string()
+                        .unwrap_or(path);
+                    if std::fs::metadata(&canonical_path).is_ok_and(|m| m.len() > 0) {
                         return Err(LimboError::ParseError(format!(
                             "output file already exists: {}",
                             target.path
                         ))
                         .into());
                     }
-                }
+                    canonical_path
+                };
 
                 // Pin source metadata before building the output database. The
                 // BEGIN and pragma helpers here are blocking convenience wrappers;
@@ -20274,19 +20296,42 @@ fn op_vacuum_into_inner(
                 // can resolve custom types, generated columns, vtab modules, etc.
                 let output_opts = vacuum_target_opts_from_source(&source_db);
 
-                let (io, dest_path): (Arc<dyn crate::IO>, String) = if output_in_memory {
-                    (
-                        Arc::new(crate::MemoryIO::new()),
-                        crate::util::MEMORY_PATH.to_string(),
-                    )
-                } else if crate::is_memory_like(&target.path) {
-                    (
-                        Arc::new(crate::io::PlatformIO::new()?),
-                        format!("./{}", target.path),
-                    )
+                let io: Arc<dyn crate::IO> = if output_in_memory {
+                    Arc::new(crate::MemoryIO::new())
                 } else {
-                    (Arc::new(crate::io::PlatformIO::new()?), target.path)
+                    Arc::new(crate::io::PlatformIO::new()?)
                 };
+                if !output_in_memory {
+                    // The copy of an MVCC source is an MVCC database, and its log file name
+                    // drops the file extension: `app.bak` would use `app.db-log`, the live log
+                    // of `app.db`. The copy would replay a log that exists, and its checkpoint
+                    // would truncate it.
+                    if source_db.mvcc_enabled() {
+                        let log_path = crate::storage::journal_mode::logical_log_path(
+                            std::path::Path::new(&dest_path),
+                        );
+                        if log_path.exists() {
+                            return Err(LimboError::InvalidArgument(format!(
+                                "the MVCC log file of the VACUUM INTO destination already exists: {}",
+                                log_path.display()
+                            ))
+                            .into());
+                        }
+                    }
+                    // Each handle keeps the auto-vacuum mode that the file had when the handle
+                    // was opened, so another handle that has the empty destination open would
+                    // write without auto-vacuum and put data on pointer-map pages.
+                    if source_auto_vacuum_mode != crate::storage::pager::AutoVacuumMode::None
+                        && crate::database::is_file_open_in_process(&dest_path)
+                    {
+                        return Err(LimboError::InvalidArgument(
+                            "VACUUM INTO cannot write an auto-vacuum copy into a database that is \
+                             open in this process; close or detach it first"
+                                .to_string(),
+                        )
+                        .into());
+                    }
+                }
                 let page_codec = source_pager.page_codec_external();
                 let output_db = match &page_codec {
                     Some(codec) => crate::Database::open(

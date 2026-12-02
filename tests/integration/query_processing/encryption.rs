@@ -226,6 +226,9 @@ fn invalid_encryption_options_are_rejected_before_creating_a_file() -> anyhow::R
             "Invalid key size",
         ),
         ("unknown-cipher", KEY_A, "Unknown cipher name"),
+        // A key given as the cipher, for example with the cipher and the key swapped. The error
+        // must not repeat it, because applications log errors.
+        (KEY_A, KEY_B, "Unknown cipher name"),
     ];
     for (index, (cipher, hexkey, expected)) in cases.into_iter().enumerate() {
         let directory = tempfile::tempdir()?;
@@ -247,6 +250,7 @@ fn invalid_encryption_options_are_rejected_before_creating_a_file() -> anyhow::R
             Err(error) => error.to_string(),
         };
         assert!(error.contains(expected), "{error}");
+        assert!(!error.contains(KEY_A), "{error}");
         assert_no_database_files(&path);
 
         let path = directory.path().join(format!("uri-{index}.db"));
@@ -264,6 +268,7 @@ fn invalid_encryption_options_are_rejected_before_creating_a_file() -> anyhow::R
             Err(error) => error.to_string(),
         };
         assert!(error.contains(expected), "{error}");
+        assert!(!error.contains(KEY_A), "{error}");
         assert_no_database_files(&path);
 
         // The SDK kit, which most bindings use, opens the file before it calls core.
@@ -285,6 +290,7 @@ fn invalid_encryption_options_are_rejected_before_creating_a_file() -> anyhow::R
             Err(error) => error.to_string(),
         };
         assert!(error.contains(expected), "{error}");
+        assert!(!error.contains(KEY_A), "{error}");
         assert_no_database_files(&path);
     }
     Ok(())
