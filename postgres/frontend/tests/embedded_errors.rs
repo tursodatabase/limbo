@@ -603,6 +603,8 @@ fn constraint_details_show_custom_type_values_as_the_user_wrote_them() {
         "CREATE TABLE t_ck (value INT, id uuid, n INT CHECK (n > 0))",
         "CREATE TABLE t_nn (id uuid, n INT NOT NULL, b uuid NOT NULL)",
         "CREATE TABLE t_arr (a INT[] UNIQUE, ids uuid[], n INT CHECK (n > 0))",
+        "CREATE TABLE t_bool (b boolean UNIQUE, bs boolean[], n INT CHECK (n > 0))",
+        "INSERT INTO t_bool VALUES (true, NULL, 1)",
         "INSERT INTO t_arr VALUES ('{1,2}', NULL, 1)",
     ] {
         conn.execute(sql).unwrap();
@@ -614,7 +616,7 @@ fn constraint_details_show_custom_type_values_as_the_user_wrote_them() {
         ),
         (
             "INSERT INTO t_j VALUES ('{\"a\":1}')",
-            "Key (j)=({\"a\":1}) already exists.",
+            "Key (j)=({\"a\": 1}) already exists.",
         ),
         (
             "UPDATE t_u SET id = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' WHERE k = 2",
@@ -637,6 +639,14 @@ fn constraint_details_show_custom_type_values_as_the_user_wrote_them() {
         (
             "INSERT INTO t_nn VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 1, NULL)",
             "Failing row contains (a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11, 1, null).",
+        ),
+        (
+            "INSERT INTO t_bool VALUES (true, NULL, 1)",
+            "Key (b)=(t) already exists.",
+        ),
+        (
+            "INSERT INTO t_bool VALUES (false, '{t,f}', 0)",
+            "Failing row contains (f, {t,f}, 0).",
         ),
         (
             "INSERT INTO t_arr VALUES ('{1,2}', NULL, 1)",
@@ -1064,7 +1074,7 @@ fn copy_text_encoding_returns_one_record_per_row() {
     update
         .bind_at(
             std::num::NonZero::new(1).unwrap(),
-            Value::from_blob(vec![0, 255]),
+            Value::from_slice(&[0, 255]).unwrap(),
         )
         .unwrap();
     update.run_ignore_rows().unwrap();

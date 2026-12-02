@@ -352,13 +352,19 @@ fn in_seek_source_from_expr(
     chosen: &ChosenInSeekCandidate,
 ) -> Option<InSeekSource> {
     match expr {
-        ast::Expr::InList { rhs, .. } => Some(InSeekSource::LiteralList {
+        ast::Expr::InList {
+            rhs,
+            lhs: _lhs,
+            not: _not,
+        } => Some(InSeekSource::LiteralList {
             values: rhs.iter().map(|e| *e.clone()).collect(),
             affinity: chosen.affinity,
         }),
         ast::Expr::SubqueryResult {
             query_type: ast::SubqueryType::In { cursor_id, .. },
-            ..
+            subquery_id: _subquery_id,
+            lhs: _lhs,
+            not_in: _not_in,
         } => Some(InSeekSource::Subquery {
             cursor_id: *cursor_id,
         }),
@@ -1362,6 +1368,7 @@ mod tests {
     use crate::alloc::TursoSliceExt;
     use crate::ast::{self, Expr, Operator, TableInternalId};
     use crate::namespace::NamespaceRef;
+    use crate::schema::ident::Ident;
     use crate::translate::emitter::Resolver;
     use crate::{
         schema::{
@@ -1438,7 +1445,7 @@ mod tests {
         join_info: Option<JoinInfo>,
         internal_id: TableInternalId,
     ) -> JoinedTable {
-        let name = table.name.clone();
+        let name = table.name.to_ascii_lowercase();
         let table = Table::BTree(table);
         JoinedTable {
             op: Operation::default_scan_for(&table),
@@ -1542,7 +1549,7 @@ mod tests {
             &joined_tables,
             "item",
             VecDeque::from([Arc::new(Index {
-                name: "idx_item_id".to_string(),
+                name: Ident::new("idx_item_id".to_string()),
                 table_name: "item".to_string(),
                 where_clause: None,
                 columns: IndexColumn::new_many(vec!["id"]),
@@ -1689,7 +1696,7 @@ mod tests {
             &joined_tables,
             "item",
             VecDeque::from([Arc::new(Index {
-                name: "idx_item_a".to_string(),
+                name: Ident::new("idx_item_a".to_string()),
                 table_name: "item".to_string(),
                 where_clause: None,
                 columns: crate::alloc::vec![IndexColumn::new(
@@ -1805,7 +1812,7 @@ mod tests {
             &joined_tables,
             "item",
             VecDeque::from([Arc::new(Index {
-                name: "idx_item_id_kind".to_string(),
+                name: Ident::new("idx_item_id_kind".to_string()),
                 table_name: "item".to_string(),
                 where_clause: None,
                 columns: IndexColumn::new_many(vec!["id", "kind"]),
@@ -1990,7 +1997,7 @@ mod tests {
             &joined_tables,
             "item",
             VecDeque::from([Arc::new(Index {
-                name: "idx_item_id".to_string(),
+                name: Ident::new("idx_item_id".to_string()),
                 table_name: "item".to_string(),
                 where_clause: None,
                 columns: IndexColumn::new_many(vec!["id"]),

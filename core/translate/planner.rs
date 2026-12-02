@@ -1,6 +1,6 @@
 use crate::namespace::NamespaceRef;
 use crate::sync::{Arc, Mutex};
-use crate::{turso_assert, turso_assert_greater_than_or_equal};
+use crate::turso_assert;
 
 use super::plan::NamedWindowBound;
 use super::{
@@ -341,7 +341,11 @@ impl RecursiveRefCounter<'_> {
                     count += self.count_select(select, scope);
                     Ok(WalkControl::SkipChildren)
                 }
-                Expr::InSelect { rhs, .. } => {
+                Expr::InSelect {
+                    rhs,
+                    lhs: _lhs,
+                    not: _not,
+                } => {
                     count += self.count_select(rhs, scope);
                     // The walker does not descend into the subquery, only the
                     // left-hand side expression.
@@ -531,9 +535,15 @@ pub fn collect_subquery_table_refs_in_expr(expr: &Expr, out: &mut Vec<String>) {
                 collect_from_clause_table_refs(select, out);
                 Ok(WalkControl::SkipChildren)
             }
-            Expr::InSelect { rhs, .. } => {
+            Expr::InSelect {
+                rhs,
+                lhs: _lhs,
+                not: _not,
+            } => {
                 collect_from_clause_table_refs(rhs, out);
-                Ok(WalkControl::SkipChildren)
+                // The walker does not descend into the subquery, only the
+                // left-hand side expression.
+                Ok(WalkControl::Continue)
             }
             _ => Ok(WalkControl::Continue),
         }
@@ -1744,7 +1754,67 @@ pub fn plan_ctes_as_outer_refs(
     )
 }
 
+/// Plans one table of a FROM clause, and adds it to `table_references`.
+///
+/// [parse_from] and [parse_join] call this function for the tables of each
+/// level of nested FROM subqueries. Each kind of table is planned in a
+/// function that is not inlined, so that this function adds no values to
+/// their frames.
+#[inline]
 fn parse_from_clause_table(
+    table: Box<ast::SelectTable>,
+    resolver: &Resolver,
+    program: &mut ProgramBuilder,
+    table_references: &mut TableReferences,
+    vtab_predicates: &mut Vec<Expr>,
+    cte_definitions: &[CteDefinition],
+    connection: &Arc<crate::Connection>,
+) -> Result<()> {
+    match table.as_ref() {
+        ast::SelectTable::Select { .. } => parse_subquery_table(
+            table,
+            resolver,
+            program,
+            table_references,
+            cte_definitions,
+            connection,
+        ),
+        ast::SelectTable::Table(..) | ast::SelectTable::TableCall(..) => parse_named_table(
+            table,
+            resolver,
+            program,
+            table_references,
+            vtab_predicates,
+            cte_definitions,
+            connection,
+        ),
+        ast::SelectTable::Sub(from_clause, _) if from_clause.joins.is_empty() => {
+            parse_one_source_group(
+                table,
+                resolver,
+                program,
+                table_references,
+                vtab_predicates,
+                cte_definitions,
+                connection,
+            )
+        }
+        ast::SelectTable::Sub(..) => parse_join_group_table(
+            table,
+            resolver,
+            program,
+            table_references,
+            vtab_predicates,
+            cte_definitions,
+            connection,
+        ),
+    }
+}
+
+/// Plans a table, a view, a CTE reference or a table-valued function of a FROM
+/// clause.
+#[inline(never)]
+fn parse_named_table(
     table: Box<ast::SelectTable>,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
@@ -1766,14 +1836,6 @@ fn parse_from_clause_table(
             indexed.clone(),
             connection,
         ),
-        ast::SelectTable::Select { .. } => parse_subquery_table(
-            table,
-            resolver,
-            program,
-            table_references,
-            cte_definitions,
-            connection,
-        ),
         ast::SelectTable::TableCall(qualified_name, args, maybe_alias) => parse_table(
             table_references,
             resolver,
@@ -1786,44 +1848,46 @@ fn parse_from_clause_table(
             None, // table-valued functions don't support INDEXED BY
             connection,
         ),
-        ast::SelectTable::Sub(from_clause, _) if from_clause.joins.is_empty() => {
-            // SQLite unwraps a one-source group. An outer alias replaces the
-            // alias inside the parentheses, including when the outer alias is absent.
-            let ast::SelectTable::Sub(from_clause, maybe_alias) = *table else {
-                unreachable!("the table is a parenthesized group");
-            };
-            parse_from_clause_table(
-                replace_select_table_alias(from_clause.select, maybe_alias),
-                resolver,
-                program,
-                table_references,
-                vtab_predicates,
-                cte_definitions,
-                connection,
-            )
-        }
-        ast::SelectTable::Sub(..) => parse_join_group_table(
-            table,
-            resolver,
-            program,
-            table_references,
-            vtab_predicates,
-            cte_definitions,
-            connection,
-        ),
+        _ => unreachable!("the table is a named table or a table-valued function"),
     }
+}
+
+/// Plans a parenthesized group with one source as that source.
+#[inline(never)]
+fn parse_one_source_group(
+    table: Box<ast::SelectTable>,
+    resolver: &Resolver,
+    program: &mut ProgramBuilder,
+    table_references: &mut TableReferences,
+    vtab_predicates: &mut Vec<Expr>,
+    cte_definitions: &[CteDefinition],
+    connection: &Arc<crate::Connection>,
+) -> Result<()> {
+    // SQLite unwraps a one-source group. An outer alias replaces the
+    // alias inside the parentheses, including when the outer alias is absent.
+    let ast::SelectTable::Sub(from_clause, maybe_alias) = *table else {
+        unreachable!("the table is a parenthesized group");
+    };
+    parse_from_clause_table(
+        replace_select_table_alias(from_clause.select, maybe_alias),
+        resolver,
+        program,
+        table_references,
+        vtab_predicates,
+        cte_definitions,
+        connection,
+    )
 }
 
 /// Plans a subquery in a FROM clause, and adds it to `table_references`.
 ///
 /// This function is on the stack one time for each level of nested FROM
-/// subqueries. It is not inlined into [parse_from_clause_table], which is
-/// also on the stack for each CTE reference and view. The work before and
-/// after the planning of the subquery is in functions that are not inlined,
-/// so that their values are not in this frame while the subquery is planned.
+/// subqueries. The work before and after the planning of the subquery is in
+/// functions that are not inlined, so that their values are not in this frame
+/// while the subquery is planned.
 #[inline(never)]
 fn parse_subquery_table(
-    table: Box<ast::SelectTable>,
+    mut table: Box<ast::SelectTable>,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
     table_references: &mut TableReferences,
@@ -1834,13 +1898,14 @@ fn parse_subquery_table(
         select: subselect,
         alias: maybe_alias,
         lateral,
-    } = *table
+    } = &mut *table
     else {
         unreachable!("the table is a subquery");
     };
-    let lateral = lateral && !table_references.joined_tables().is_empty();
+    let maybe_alias = maybe_alias.take();
+    let lateral = *lateral && !table_references.joined_tables().is_empty();
     let outer_query_refs_for_subquery = subquery_outer_query_refs(
-        &subselect,
+        subselect,
         lateral,
         table_references,
         cte_definitions,
@@ -1848,25 +1913,47 @@ fn parse_subquery_table(
         program,
         connection,
     )?;
-    let subplan = if lateral {
-        prepare_lateral_subquery_plan(
-            subselect,
-            resolver,
-            program,
-            &outer_query_refs_for_subquery,
-            connection,
-        )?
+    let subplan = prepare_subquery_plan(
+        table,
+        lateral,
+        resolver,
+        program,
+        &outer_query_refs_for_subquery,
+        connection,
+    )?;
+    add_subquery_table(subplan, maybe_alias, table_references, resolver, program)
+}
+
+/// Plans the query of a subquery table in a FROM clause. It takes the table
+/// in a Box, so that the [Select] is moved out of the Box here and not in the
+/// frame of [parse_subquery_table] while the subquery is planned.
+#[inline(never)]
+fn prepare_subquery_plan(
+    table: Box<ast::SelectTable>,
+    lateral: bool,
+    resolver: &Resolver,
+    program: &mut ProgramBuilder,
+    outer_query_refs: &[OuterQueryReference],
+    connection: &Arc<crate::Connection>,
+) -> Result<Plan> {
+    let ast::SelectTable::Select {
+        select: subselect, ..
+    } = *table
+    else {
+        unreachable!("the table is a subquery");
+    };
+    if lateral {
+        prepare_lateral_subquery_plan(subselect, resolver, program, outer_query_refs, connection)
     } else {
         prepare_select_plan(
             subselect,
             resolver,
             program,
-            &outer_query_refs_for_subquery,
+            outer_query_refs,
             QueryDestination::placeholder_for_subquery(),
             connection,
-        )?
-    };
-    add_subquery_table(subplan, maybe_alias, table_references, resolver, program)
+        )
+    }
 }
 
 /// Returns the outer query references of a subquery in a FROM clause. It also
@@ -2591,11 +2678,11 @@ fn add_schema_table(
             resolver,
             connection,
             namespace,
-            &table.name,
+            &table.name.to_ascii_lowercase(),
             ast::Privilege::Select,
-            Object::Table(table.name.clone()),
+            Object::Table(table.name.to_ascii_lowercase()),
         )?;
-        match resolver.table_overlay(namespace, &table.name) {
+        match resolver.table_overlay(namespace, table.name.as_str()) {
             Some(overlay) => {
                 // The statement reads the overlay, and its cursor reads the
                 // stored table and its indexes with a statement of its own,
@@ -2904,7 +2991,7 @@ fn transform_args_into_where_terms(
     if args_iter.next().is_some() {
         return Err(crate::LimboError::ParseError(format!(
             "Too many arguments for {}: expected at most {}, got {}",
-            table.get_name(),
+            table.legacy_name(),
             hidden_count,
             hidden_count + 1 + args_iter.count()
         )));
@@ -2974,19 +3061,8 @@ pub fn parse_from(
     let mut shadowed_outer_ctes = Vec::new();
 
     if let Some(with) = with {
-        cte_definitions = collect_cte_definitions(with, program)?;
-
-        // This WITH clause's definitions shadow same-named CTEs from outer
-        // scopes that are still being planned, so references to those names
-        // here are not circular.
-        let shadowing_names = cte_definitions
-            .iter()
-            .map(|definition| definition.name.clone())
-            .collect::<Vec<_>>();
-        shadowed_outer_ctes = program.mask_shadowed_ctes_being_defined(&shadowing_names);
-
-        add_ctes_read_by_subqueries_as_outer_refs(
-            &cte_definitions,
+        (cte_definitions, shadowed_outer_ctes) = plan_with_clause(
+            with,
             table_refs_outside_from,
             resolver,
             program,
@@ -2997,19 +3073,11 @@ pub fn parse_from(
 
     // Process FROM clause if present
     if let Some(from_owned) = from {
-        let mut select_owned = from_owned.select;
-        let mut joins_owned = from_owned.joins;
-        // SQLite removes an unaliased group when it starts the FROM clause.
-        // Keep the inner joins before the joins that follow the group.
-        while let ast::SelectTable::Sub(inner, None) = *select_owned {
-            select_owned = inner.select;
-            joins_owned.splice(0..0, inner.joins);
-        }
-        // SQLite enables strict USING checks for the whole FROM list.
-        // A RIGHT or FULL JOIN can appear after the USING clause that needs the check.
-        let has_right_or_full_join = joins_owned
-            .iter()
-            .any(|join| PlanJoinType::from_join_operator(&join.operator).keeps_right_rows());
+        let from_owned = unwrap_leading_from_groups(from_owned);
+        let select_owned = from_owned.select;
+        let joins_owned = from_owned.joins;
+        let from_item_start = table_references.joined_tables().len();
+        let has_right_or_full_join = any_right_or_full_join(&joins_owned);
         parse_from_clause_table(
             select_owned,
             resolver,
@@ -3019,23 +3087,124 @@ pub fn parse_from(
             &cte_definitions,
             connection,
         )?;
-
-        for join in joins_owned.into_iter() {
-            parse_join(
-                join,
-                resolver,
-                program,
-                &cte_definitions,
-                out_where_clause,
-                vtab_predicates,
-                table_references,
-                connection,
-                has_right_or_full_join,
-            )?;
-        }
+        parse_joins(
+            joins_owned,
+            resolver,
+            program,
+            &cte_definitions,
+            out_where_clause,
+            vtab_predicates,
+            table_references,
+            connection,
+            has_right_or_full_join,
+            from_item_start,
+        )?;
     }
 
     program.unmask_shadowed_ctes_being_defined(shadowed_outer_ctes);
+    Ok(())
+}
+
+/// Plans the CTEs of a WITH clause. Returns their definitions and the names of
+/// the CTEs from outer scopes that they shadow.
+///
+/// [parse_from] is on the stack one time for each level of nested FROM
+/// subqueries. This function is not inlined, so that its values are not in
+/// that frame while the subqueries are planned.
+#[inline(never)]
+fn plan_with_clause(
+    with: With,
+    table_refs_outside_from: &[String],
+    resolver: &Resolver,
+    program: &mut ProgramBuilder,
+    table_references: &mut TableReferences,
+    connection: &Arc<crate::Connection>,
+) -> Result<(Vec<CteDefinition>, Vec<String>)> {
+    let cte_definitions = collect_cte_definitions(with, program)?;
+
+    // This WITH clause's definitions shadow same-named CTEs from outer
+    // scopes that are still being planned, so references to those names
+    // here are not circular.
+    let shadowing_names = cte_definitions
+        .iter()
+        .map(|definition| definition.name.clone())
+        .collect::<Vec<_>>();
+    let shadowed_outer_ctes = program.mask_shadowed_ctes_being_defined(&shadowing_names);
+
+    add_ctes_read_by_subqueries_as_outer_refs(
+        &cte_definitions,
+        table_refs_outside_from,
+        resolver,
+        program,
+        table_references,
+        connection,
+    )?;
+    Ok((cte_definitions, shadowed_outer_ctes))
+}
+
+/// Removes the unaliased groups that start a FROM clause. This function is not
+/// inlined, so that the moves of the [SelectTable] are not in the frame of
+/// [parse_from].
+#[inline(never)]
+fn unwrap_leading_from_groups(from: FromClause) -> FromClause {
+    let mut select_owned = from.select;
+    let mut joins_owned = from.joins;
+    // SQLite removes an unaliased group when it starts the FROM clause.
+    // Keep the inner joins before the joins that follow the group.
+    while let ast::SelectTable::Sub(inner, None) = *select_owned {
+        select_owned = inner.select;
+        joins_owned.splice(0..0, inner.joins);
+    }
+    FromClause {
+        select: select_owned,
+        joins: joins_owned,
+    }
+}
+
+/// Tells if a join of a FROM clause is a RIGHT or FULL join.
+///
+/// SQLite enables strict USING checks for the whole FROM list. A RIGHT or FULL
+/// JOIN can appear after the USING clause that needs the check.
+fn any_right_or_full_join(joins: &[ast::JoinedSelectTable]) -> bool {
+    joins
+        .iter()
+        .any(|join| PlanJoinType::from_join_operator(&join.operator).keeps_right_rows())
+}
+
+/// Plans the joins that follow the first table of a FROM clause. This function
+/// is not inlined, so that its values are not in the frame of [parse_from]
+/// while the first table is planned.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn parse_joins(
+    joins: Vec<ast::JoinedSelectTable>,
+    resolver: &Resolver,
+    program: &mut ProgramBuilder,
+    cte_definitions: &[CteDefinition],
+    out_where_clause: &mut Vec<WhereTerm>,
+    vtab_predicates: &mut Vec<Expr>,
+    table_references: &mut TableReferences,
+    connection: &Arc<crate::Connection>,
+    has_right_or_full_join: bool,
+    mut from_item_start: usize,
+) -> Result<()> {
+    for join in joins {
+        if matches!(join.operator, ast::JoinOperator::Comma) {
+            from_item_start = table_references.joined_tables().len();
+        }
+        parse_join(
+            join,
+            resolver,
+            program,
+            cte_definitions,
+            out_where_clause,
+            vtab_predicates,
+            table_references,
+            connection,
+            has_right_or_full_join,
+            from_item_start,
+        )?;
+    }
     Ok(())
 }
 
@@ -3287,7 +3456,17 @@ pub fn determine_where_to_eval_term(
     if changes_per_call && !join_order.is_empty() {
         eval_at = eval_at.max(EvalAt::Loop(0));
     }
-    if let Some(origin) = term.origin.join_origin() {
+    // Like SQLite, an inner join's ON term is placed like a WHERE term unless the
+    // query has a RIGHT or FULL JOIN, whose unmatched-row pass needs the term in the
+    // right table's loop. So `u JOIN t ON abs(-9223372036854775808)` fails before
+    // the loops even when t is empty, as the same term in WHERE does.
+    let has_right_or_full_join =
+        table_references.is_some_and(TableReferences::has_right_or_full_join);
+    if let Some(origin) = term
+        .origin
+        .join_origin()
+        .filter(|origin| origin.is_outer() || has_right_or_full_join)
+    {
         // A materialized hash input can remove an inner join's right table.
         // The ON term then runs when all of its remaining tables are ready.
         if let Some(join_loop) =
@@ -3399,7 +3578,12 @@ pub fn table_mask_from_expr(
             // Given something like WHERE t.a = (SELECT ...), we can only evaluate that expression
             // when all both table 't' and all outer scope tables referenced by the subquery OR its nested subqueries are in scope.
             // Hence, the tables referenced in subqueries must be added to the table mask.
-            Expr::SubqueryResult { subquery_id, .. } => {
+            Expr::SubqueryResult {
+                subquery_id,
+                lhs: _lhs,
+                not_in: _not_in,
+                query_type: _query_type,
+            } => {
                 let Some(subquery) = subqueries.iter().find(|s| s.internal_id == *subquery_id)
                 else {
                     crate::bail_parse_error!("subquery not found");
@@ -3461,7 +3645,12 @@ pub fn expr_reads_an_outer_query(
             Expr::Column { table, .. } | Expr::RowId { table, .. } => {
                 reads_an_outer_query |= is_outer_query_table(table);
             }
-            Expr::SubqueryResult { subquery_id, .. } => {
+            Expr::SubqueryResult {
+                subquery_id,
+                lhs: _lhs,
+                not_in: _not_in,
+                query_type: _query_type,
+            } => {
                 let Some(subquery) = subqueries.iter().find(|s| s.internal_id == *subquery_id)
                 else {
                     crate::bail_parse_error!("subquery not found");
@@ -3509,7 +3698,12 @@ pub fn determine_where_to_eval_expr(
             }
             // Given something like WHERE t.a = (SELECT ...), we can only evaluate that expression
             // when all both table 't' and all outer scope tables referenced by the subquery OR its nested subqueries are in scope.
-            Expr::SubqueryResult { subquery_id, .. } => {
+            Expr::SubqueryResult {
+                subquery_id,
+                lhs: _lhs,
+                not_in: _not_in,
+                query_type: _query_type,
+            } => {
                 let Some(subquery) = subqueries.iter().find(|s| s.internal_id == *subquery_id)
                 else {
                     crate::bail_parse_error!("subquery not found");
@@ -3556,14 +3750,14 @@ fn loop_index_for_table_row(
 }
 
 /// Plans one join of a FROM clause.
+/// `from_item_start` is the index of the first table listed after the last comma.
 ///
-/// This function is not inlined, so that its values are not in the frame of
-/// [parse_from], which is on the stack one time for each level of nested
-/// queries. This function is on the stack one time for each level of nested
-/// queries in joins, so the work after the planning of the joined table is
-/// in [plan_join_constraint].
+/// This function is inlined into [parse_joins], so that one frame, and not
+/// two, is on the stack for the joined table of each level of nested queries
+/// in joins. The work after the planning of the joined table is in
+/// [plan_join_constraint].
 #[allow(clippy::too_many_arguments)]
-#[inline(never)]
+#[inline(always)]
 fn parse_join(
     join: ast::JoinedSelectTable,
     resolver: &Resolver,
@@ -3574,6 +3768,7 @@ fn parse_join(
     table_references: &mut TableReferences,
     connection: &Arc<crate::Connection>,
     has_right_or_full_join: bool,
+    from_item_start: usize,
 ) -> Result<()> {
     let ast::JoinedSelectTable {
         operator: join_operator,
@@ -3597,11 +3792,13 @@ fn parse_join(
         out_where_clause,
         table_references,
         has_right_or_full_join,
+        from_item_start,
     )
 }
 
 /// Plans the join operator and the join constraint of the table that a join
 /// added last to `table_references`.
+/// `from_item_start` is the index of the first table listed after the last comma.
 #[inline(never)]
 fn plan_join_constraint(
     join_operator: ast::JoinOperator,
@@ -3610,6 +3807,7 @@ fn plan_join_constraint(
     out_where_clause: &mut Vec<WhereTerm>,
     table_references: &mut TableReferences,
     has_right_or_full_join: bool,
+    from_item_start: usize,
 ) -> Result<()> {
     let lateral_reference = left_table_read_by_rightmost_table(table_references).map(str::to_owned);
 
@@ -3644,21 +3842,35 @@ fn plan_join_constraint(
 
     // SQLite allows duplicate table names/aliases in FROM clauses.
     // Ambiguity is detected later during column resolution.
-    let rightmost_table = table_references.joined_tables().last().unwrap();
+    // The condition can name the tables from `first_visible_table` on.
+    let first_visible_table = if resolver
+        .catalog
+        .dialect
+        .join_condition_reads_only_tables_since_comma()
+    {
+        from_item_start
+    } else {
+        0
+    };
+    let (rightmost_table, left_tables) = table_references
+        .joined_tables()
+        .split_last()
+        .expect("the joined table was just added");
+    let visible_left_tables = &left_tables[first_visible_table..];
+    let hidden_tables: Vec<TableInternalId> = left_tables[..first_visible_table]
+        .iter()
+        .map(|table| table.internal_id)
+        .collect();
     let join_origin = JoinOrigin::new(rightmost_table.internal_id, outer);
     let constraint = if natural {
-        turso_assert_greater_than_or_equal!(table_references.joined_tables().len(), 2);
+        turso_assert!(!visible_left_tables.is_empty());
         // NATURAL JOIN is first transformed into a USING join with the common columns
         let mut distinct_names: Vec<ast::Name> = vec![];
         // TODO: O(n^2) maybe not great for large tables or big multiway joins
         // SQLite doesn't use HIDDEN columns for NATURAL joins: https://www3.sqlite.org/src/info/ab09ef427181130b
         for right_col in rightmost_table.columns().iter().filter(|col| !col.hidden()) {
             let mut found_match = false;
-            for left_table in table_references
-                .joined_tables()
-                .iter()
-                .take(table_references.joined_tables().len() - 1)
-            {
+            for left_table in visible_left_tables {
                 for left_col in left_table.columns().iter().filter(|col| !col.hidden()) {
                     if left_col
                         .name
@@ -3697,12 +3909,13 @@ fn plan_join_constraint(
                 break_predicate_at_and_boundaries(*expr, out_where_clause);
                 for predicate in out_where_clause[start_idx..].iter_mut() {
                     predicate.origin = WhereTermOrigin::Join(join_origin);
-                    bind_and_rewrite_expr(
+                    bind_and_rewrite_expr_except(
                         &mut predicate.expr,
                         Some(table_references),
                         None,
                         resolver,
                         BindingBehavior::TryResultColumnsFirst,
+                        &hidden_tables,
                     )?;
                 }
             }
@@ -3711,7 +3924,8 @@ fn plan_join_constraint(
                 for distinct_name in distinct_names.iter() {
                     let name_normalized = normalize_ident(distinct_name.as_str());
                     let cur_table_idx = table_references.joined_tables().len() - 1;
-                    let left_tables = &table_references.joined_tables()[..cur_table_idx];
+                    let left_tables =
+                        &table_references.joined_tables()[first_visible_table..cur_table_idx];
                     turso_assert!(!left_tables.is_empty());
                     let right_table = table_references.joined_tables().last().unwrap();
                     // SQLite checks the right side before it checks ambiguity on the left.
@@ -3778,6 +3992,10 @@ fn plan_join_constraint(
                 using = distinct_names;
             }
         }
+    }
+
+    if !hidden_tables.is_empty() {
+        table_references.hide_tables_from_join_condition(join_origin.right_table(), hidden_tables);
     }
 
     assert!(table_references.joined_tables().len() >= 2);
@@ -3915,7 +4133,12 @@ fn vtab_predicate_table_id(expr: &Expr) -> Option<TableInternalId> {
             if matches!(rhs.as_ref(), Expr::Unary(ast::UnaryOperator::Positive, _)) =>
         {
             match lhs.as_ref() {
-                Expr::Column { table, .. } => Some(*table),
+                Expr::Column {
+                    table,
+                    database: _database,
+                    column: _column,
+                    is_rowid_alias: _is_rowid_alias,
+                } => Some(*table),
                 _ => None,
             }
         }

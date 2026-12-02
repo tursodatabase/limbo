@@ -119,7 +119,7 @@ impl TursoPgServer {
                                 if let Err(e) = process_socket(socket, None, factory).await {
                                     error!("Error processing connection from {}: {}", addr, e);
                                 }
-                                if let Err(e) = session.close() {
+                                if let Err(e) = run_blocking(|| session.close()) {
                                     error!("Error closing the session of {}: {}", addr, e);
                                 }
                             });
@@ -304,12 +304,13 @@ impl SimpleQueryHandler for TursoPgHandler {
             let mut stmt = conn.prepare(sql).map_err(pg_error)?;
             let parsed = parse_statement(sql)?;
 
-            if stmt.result_kind() != StatementResultKind::Rows {
-                responses.push(execute_non_query(&mut stmt, &parsed)?);
+            let response = if stmt.result_kind() != StatementResultKind::Rows {
+                execute_non_query(&mut stmt, &parsed)?
             } else {
                 let header = Arc::new(build_field_info(&stmt, &Format::UnifiedText)?);
-                responses.push(execute_query(&mut stmt, header)?);
-            }
+                execute_query(&mut stmt, header)?
+            };
+            responses.push(response);
         }
 
         Ok(responses)
@@ -374,10 +375,7 @@ where
     PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
 {
     let mut stmt = conn.prepare_copy_to_stdout(copy).map_err(pg_error)?;
-    let mut has_row = stmt
-        .run_one_step_blocking(|| Ok(()), || Ok(()))
-        .map_err(pg_error)?
-        .is_some();
+    let mut has_row = step_statement(&mut stmt).map_err(pg_error)?;
     let encoder = turso_pg::CopyTextEncoder::new(&stmt);
     let column_count = i16::try_from(stmt.num_columns())
         .map_err(|error| PgWireError::UserError(Box::new(error_info(&error.to_string()))))?;
@@ -396,10 +394,7 @@ where
             .send(PgWireBackendMessage::CopyData(CopyData::new(data.into())))
             .await?;
         row_count += 1;
-        has_row = stmt
-            .run_one_step_blocking(|| Ok(()), || Ok(()))
-            .map_err(pg_error)?
-            .is_some();
+        has_row = step_statement(&mut stmt).map_err(pg_error)?;
     }
     client
         .send(PgWireBackendMessage::CopyDone(CopyDone::new()))
@@ -747,13 +742,15 @@ enum BinaryEncoding {
     Bytea,
     /// Four bytes, the oid as an unsigned number: regclass and regtype.
     OidAlias,
+    /// The byte 1, which is the version of the format, and then the text.
+    Jsonb,
 }
 
 impl BinaryEncoding {
     /// None for a type whose binary format tursopg neither reads nor writes.
     fn of(pg_type: &Type) -> Option<Self> {
         match *pg_type {
-            Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME => Some(Self::Text),
+            Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::JSON => Some(Self::Text),
             Type::BOOL => Some(Self::Bool),
             Type::INT2 => Some(Self::Int2),
             Type::INT4 => Some(Self::Int4),
@@ -761,6 +758,7 @@ impl BinaryEncoding {
             Type::FLOAT8 => Some(Self::Float8),
             Type::BYTEA => Some(Self::Bytea),
             Type::REGCLASS | Type::REGTYPE => Some(Self::OidAlias),
+            Type::JSONB => Some(Self::Jsonb),
             _ => None,
         }
     }
@@ -868,7 +866,7 @@ fn execute_query(
     let connection = stmt.connection().clone();
     let mut encode_failed = false;
 
-    let result = stmt.run_with_row_callback(|row| {
+    let on_row = |row: &turso_core::Row| {
         let mut encoder = DataRowEncoder::new(header_clone.clone());
         for (i, val) in row.get_values().enumerate() {
             let (pg_type, format) = header_clone
@@ -889,7 +887,8 @@ fn execute_query(
         }
         rows.push(encoder.finish());
         Ok(())
-    });
+    };
+    let result = run_statement(stmt, on_row);
     if encode_failed {
         stop_statement(stmt)?;
     }
@@ -904,7 +903,8 @@ fn execute_query(
 /// that an autocommit `INSERT ... RETURNING` has already written.
 fn stop_statement(stmt: &mut turso_pg::Statement) -> PgWireResult<()> {
     stmt.interrupt();
-    match stmt.run_ignore_rows() {
+    let result = run_statement(stmt, |_| Ok(()));
+    match result {
         Err(error) if matches!(error.core_error(), turso_core::LimboError::Interrupt) => Ok(()),
         Err(error) => Err(pg_error(error)),
         Ok(()) => unreachable!("a statement interrupted after returning a row ran to its end"),
@@ -916,7 +916,7 @@ fn execute_non_query(
     stmt: &mut turso_pg::Statement,
     parsed: &ParseResult,
 ) -> PgWireResult<Response> {
-    stmt.run_ignore_rows().map_err(pg_error)?;
+    run_statement(stmt, |_| Ok(())).map_err(pg_error)?;
 
     let affected = stmt.n_change() as usize;
     // A COMMIT that ended an aborted block performed a rollback; its tag
@@ -926,6 +926,26 @@ fn execute_non_query(
         None => wire_tag(CommandTag::of(parsed), affected),
     };
     Ok(Response::Execution(tag))
+}
+
+/// Runs `stmt` to its end and gives each row to `on_row`. The run can block on
+/// I/O, so it runs inside run_blocking.
+#[turso_macros::funnel(id = "pg-nonblocking-step")]
+fn run_statement(
+    stmt: &mut turso_pg::Statement,
+    on_row: impl FnMut(&turso_core::Row) -> turso_pg::Result<()>,
+) -> turso_pg::Result<()> {
+    run_blocking(|| stmt.run_with_row_callback(on_row))
+}
+
+/// Runs `stmt` until its next row and returns true if it returned a row. The
+/// run can block on I/O, so it runs inside run_blocking.
+#[turso_macros::funnel(id = "pg-nonblocking-step")]
+fn step_statement(stmt: &mut turso_pg::Statement) -> turso_pg::Result<bool> {
+    run_blocking(|| {
+        stmt.run_one_step_blocking(|| Ok(()), || Ok(()))
+            .map(|row| row.is_some())
+    })
 }
 
 fn wire_tag(tag: CommandTag, affected_rows: usize) -> Tag {
@@ -1019,14 +1039,17 @@ fn binary_parameter_value(
 ) -> PgWireResult<Value> {
     match BinaryEncoding::of(pg_type) {
         Some(BinaryEncoding::Text) => pg_bytes_to_value(bytes, pg_type, Some(connection)),
-        Some(BinaryEncoding::Bytea) => Ok(Value::from_blob(bytes.to_vec())),
+        // A failed allocation of the copy is an out-of-memory error.
+        Some(BinaryEncoding::Bytea) => Value::from_slice(bytes)
+            .map_err(|error| pg_error(turso_core::LimboError::from(error).into())),
         Some(
             BinaryEncoding::Bool
             | BinaryEncoding::Int2
             | BinaryEncoding::Int4
             | BinaryEncoding::Int8
             | BinaryEncoding::Float8
-            | BinaryEncoding::OidAlias,
+            | BinaryEncoding::OidAlias
+            | BinaryEncoding::Jsonb,
         )
         | None => Err(binary_not_supported(&format!("parameter ${n}"), pg_type)),
     }
@@ -1059,20 +1082,6 @@ fn pg_bytes_to_value(
             })?;
             Ok(Value::from_f64(f))
         }
-        Type::BYTEA => {
-            // PostgreSQL text format for bytea uses \x hex encoding
-            if let Some(hex_str) = text.strip_prefix("\\x") {
-                let data = decode_hex(hex_str).map_err(|e| {
-                    PgWireError::UserError(Box::new(error_info(&format!(
-                        "invalid bytea hex parameter: {e}"
-                    ))))
-                })?;
-                Ok(Value::from_blob(data))
-            } else {
-                // Raw bytes as-is
-                Ok(Value::from_blob(bytes.to_vec()))
-            }
-        }
         // FIXME(pg-catalog): PostgreSQL resolves an unknown-type parameter from its context, as an operand of an operator or a function or as a target column. A typed expression tree replaces this guess.
         // UNKNOWN: try to infer type from text content (numeric-looking values
         // should be bound as numbers so comparisons with COUNT/SUM etc. work)
@@ -1091,32 +1100,6 @@ fn pg_bytes_to_value(
         }
         // TEXT, VARCHAR, and all other types → text
         _ => Ok(Value::from_text(text.to_owned())),
-    }
-}
-
-/// Decode a hex string into bytes.
-fn decode_hex(hex: &str) -> Result<Vec<u8>, String> {
-    if hex.len() % 2 != 0 {
-        return Err("odd-length hex string".to_owned());
-    }
-    hex.as_bytes()
-        .chunks_exact(2)
-        .enumerate()
-        .map(|(pair_index, pair)| {
-            let position = 2 * pair_index;
-            let high = decode_hex_digit(pair[0], position)?;
-            let low = decode_hex_digit(pair[1], position + 1)?;
-            Ok((high << 4) | low)
-        })
-        .collect()
-}
-
-fn decode_hex_digit(byte: u8, position: usize) -> Result<u8, String> {
-    match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'f' => Ok(byte - b'a' + 10),
-        b'A'..=b'F' => Ok(byte - b'A' + 10),
-        _ => Err(format!("invalid hex at position {position}")),
     }
 }
 
@@ -1165,7 +1148,7 @@ fn encode_binary(
     connection: &Arc<turso_core::Connection>,
 ) -> turso_core::Result<()> {
     use turso_core::Numeric::{Float, Integer};
-    use BinaryEncoding::{Bool, Bytea, Float8, Int2, Int4, Int8, OidAlias, Text};
+    use BinaryEncoding::{Bool, Bytea, Float8, Int2, Int4, Int8, Jsonb, OidAlias, Text};
     let encoding = BinaryEncoding::of(pg_type)
         .expect("build_field_info refuses binary format for a type without a binary encoding");
     let written = match (encoding, val) {
@@ -1193,6 +1176,20 @@ fn encode_binary(
             ),
             Err(_) => return Err(binary_value_not_supported(pg_type)),
         },
+        (Jsonb, _) => {
+            let text = turso_pg::value_text(val, text_type, connection);
+            let text = text
+                .as_deref()
+                .expect("a value that is not NULL has a text");
+            let bytes = [&[1], text.as_bytes()].concat();
+            // pgwire writes a byte slice as it is for Type::BYTEA.
+            encoder.encode_field_with_type_and_format(
+                &bytes.as_slice(),
+                &Type::BYTEA,
+                FieldFormat::Binary,
+                &FormatOptions::default(),
+            )
+        }
         (Bool | Int2 | Int4 | Int8 | OidAlias, Value::Numeric(Float(_)))
         | (Bytea, Value::Numeric(_))
         | (Bool | Int2 | Int4 | Int8 | Float8 | Bytea | OidAlias, Value::Text(_))
@@ -1225,6 +1222,8 @@ fn sqlite_type_to_pg_type(type_str: &str) -> Type {
         "BOOLEAN" | "BOOL" => Type::BOOL,
         "REGCLASS" => Type::REGCLASS,
         "REGTYPE" => Type::REGTYPE,
+        "INT2VECTOR" => Type::INT2_VECTOR,
+        "OIDVECTOR" => Type::OID_VECTOR,
         "UUID" => Type::UUID,
         "JSON" => Type::JSON,
         "JSONB" => Type::JSONB,
@@ -1331,10 +1330,24 @@ where
     Ok(())
 }
 
+/// Runs synchronous work, such as a statement, from an async handler. On a
+/// multi-thread runtime, block_in_place lets tokio move the other tasks of
+/// this worker to a different thread meanwhile. block_in_place panics on a
+/// current-thread runtime, so there the work runs in place.
+fn run_blocking<R>(work: impl FnOnce() -> R) -> R {
+    let flavor = tokio::runtime::Handle::try_current().map(|handle| handle.runtime_flavor());
+    match flavor {
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(work),
+        _ => work(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use turso_pg_parser::sqlstate::SQLSTATE_INVALID_TEXT_REPRESENTATION;
+    use turso_pg_parser::sqlstate::{
+        SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_INVALID_TEXT_REPRESENTATION,
+    };
 
     use turso_pg_client::{BackendEvent, ConnParams, PgConn};
 
@@ -1405,7 +1418,7 @@ mod tests {
             let mut stmt = conn
                 .prepare(r#"UPDATE "A""B;C" SET data = $1 WHERE id = $2"#)
                 .unwrap();
-            stmt.bind_at(NonZero::new(1).unwrap(), Value::from_blob(bytes))
+            stmt.bind_at(NonZero::new(1).unwrap(), Value::from_slice(&bytes).unwrap())
                 .unwrap();
             stmt.bind_at(NonZero::new(2).unwrap(), Value::from_i64(id))
                 .unwrap();
@@ -1565,7 +1578,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
         std::thread::spawn(move || {
-            tokio::runtime::Builder::new_current_thread()
+            tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
                 .unwrap()
@@ -1736,6 +1749,20 @@ mod tests {
                 b"\0\0\0\x08\x3f\xf0\0\0\0\0\0\0",
                 b"\0\0\0\x011",
             ),
+            // The binary format of json is its text, and that of jsonb is
+            // the version byte 1 and then its text.
+            (
+                "SELECT '{\"a\":{\"b\":1}}'::json -> 'a'",
+                Type::JSON,
+                b"\0\0\0\x07{\"b\":1}",
+                b"\0\0\0\x07{\"b\":1}",
+            ),
+            (
+                "SELECT '{\"a\":{\"b\":1}}'::jsonb -> 'a'",
+                Type::JSONB,
+                b"\0\0\0\x09\x01{\"b\": 1}",
+                b"\0\0\0\x08{\"b\": 1}",
+            ),
         ] {
             for (format, expected) in [(Format::UnifiedBinary, binary), (Format::UnifiedText, text)]
             {
@@ -1802,7 +1829,7 @@ mod tests {
             (
                 vec![Some(Type::BYTEA)],
                 b"\\x41",
-                Some(Value::from_blob(b"\\x41".to_vec())),
+                Some(Value::from_slice(b"\\x41").unwrap()),
             ),
             (vec![Some(Type::INT8)], b"\0\0\0\0\0\0\0\x2a", None),
             (vec![Some(Type::TIMESTAMPTZ)], b"\0\0\0\0\0\0\0\0", None),
@@ -2453,17 +2480,27 @@ mod tests {
     #[test]
     fn test_pg_bytes_to_value_bytea() {
         let val = pg_bytes_to_value(b"\\xDEADBEEF", &Type::BYTEA, None).unwrap();
-        assert_eq!(val, Value::from_blob(vec![0xDE, 0xAD, 0xBE, 0xEF]));
+        assert_eq!(val, Value::from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]).unwrap());
     }
 
     #[test]
-    fn test_pg_bytes_to_value_bytea_rejects_multi_byte_character() {
-        let result = pg_bytes_to_value("\\x\u{20ac}a".as_bytes(), &Type::BYTEA, None);
-        assert!(matches!(
-            result,
-            Err(PgWireError::UserError(info))
-                if info.message == "invalid bytea hex parameter: invalid hex at position 0"
-        ));
+    fn test_pg_bytes_to_value_bytea_reads_the_escape_format() {
+        let val = pg_bytes_to_value(b"a\\101\\\\", &Type::BYTEA, None).unwrap();
+        assert_eq!(val, Value::from_slice(b"aA\\").unwrap());
+    }
+
+    #[test]
+    fn test_pg_bytes_to_value_bytea_rejects_bad_hex() {
+        for text in ["\\xabc", "\\xzz", "\\x\u{20ac}a"] {
+            let Err(error) = pg_bytes_to_value(text.as_bytes(), &Type::BYTEA, None) else {
+                panic!("{text:?}: no error");
+            };
+            assert_eq!(
+                sqlstate(error),
+                SQLSTATE_INVALID_PARAMETER_VALUE,
+                "{text:?}"
+            );
+        }
     }
 
     #[test]
@@ -2520,37 +2557,6 @@ mod tests {
                 "{text:?}"
             );
         }
-    }
-
-    #[test]
-    fn test_decode_hex() {
-        assert_eq!(
-            decode_hex("DEADBEEF").unwrap(),
-            vec![0xDE, 0xAD, 0xBE, 0xEF]
-        );
-        assert_eq!(decode_hex("00ff").unwrap(), vec![0x00, 0xFF]);
-        assert_eq!(decode_hex("0aff").unwrap(), vec![0x0A, 0xFF]);
-        assert_eq!(
-            decode_hex("0123456789abcdefABCDEF").unwrap(),
-            vec![0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0xAB, 0xCD, 0xEF]
-        );
-        assert_eq!(decode_hex("").unwrap(), Vec::<u8>::new());
-        assert!(decode_hex("0").is_err()); // odd length
-        assert!(decode_hex("GG").is_err()); // invalid hex
-        assert!(decode_hex("zz").is_err());
-        assert!(decode_hex("+f").is_err());
-    }
-
-    #[test]
-    fn test_decode_hex_rejects_multi_byte_character() {
-        assert_eq!(
-            decode_hex("\u{20ac}a"),
-            Err("invalid hex at position 0".to_owned())
-        );
-        assert_eq!(
-            decode_hex("a\u{20ac}"),
-            Err("invalid hex at position 1".to_owned())
-        );
     }
 
     #[test]

@@ -84,6 +84,17 @@ pub struct DependentObjects {
     pub dependents: Vec<String>,
 }
 
+/// A DROP of one kind of object that named an object of another kind.
+#[derive(Debug, Clone)]
+pub struct WrongObjectType {
+    /// The name of the object.
+    pub name: String,
+    /// The kind of the object, such as `type`.
+    pub kind: &'static str,
+    /// The kind of object that the DROP expects, such as `domain`.
+    pub expected: &'static str,
+}
+
 #[derive(Debug, Clone, Error, miette::Diagnostic)]
 pub enum LimboError {
     #[error("Corrupt database: {0}")]
@@ -108,6 +119,10 @@ pub enum LimboError {
     SequenceExhausted { name: String, ascending: bool },
     #[error("{0}")]
     ParseError(String),
+    /// A statement names a column that its table does not have. The message
+    /// is the one that SQLite gives.
+    #[error("{0}")]
+    UndefinedColumn(String),
     /// Boxed: the parser error is ~96 bytes inline and would dominate
     /// `LimboError`'s size, which rides in every hot-path `Result`.
     #[error(transparent)]
@@ -149,6 +164,12 @@ pub enum LimboError {
     PermissionDenied(Box<crate::security::permission::PermissionDenied>),
     #[error("{0}")]
     Constraint(String),
+    /// A value has the wrong type for where it is used, such as a non-integer
+    /// value for an INTEGER PRIMARY KEY or a LIMIT. This is SQLITE_MISMATCH,
+    /// not a constraint violation, so a statement's conflict clause (such as
+    /// OR ROLLBACK or OR FAIL) does not apply to it.
+    #[error("datatype mismatch")]
+    DatatypeMismatch,
     #[error("{}", .0.message)]
     ConstraintViolation(Box<ConstraintViolation>),
     #[error("{0}")]
@@ -169,8 +190,14 @@ pub enum LimboError {
     DivisionByZero,
     #[error("invalid input syntax for type numeric: \"{0}\"")]
     InvalidTextRepresentation(String),
+    /// A number does not fit its type, such as a numeric with too many digits.
+    #[error("{0}")]
+    NumberOutOfRange(String),
     #[error("string or blob too big")]
     TooBig,
+    /// An array has a bound that does not fit its 32-bit subscripts.
+    #[error("array {which} bound is too large: {bound}")]
+    ArrayBoundTooLarge { which: &'static str, bound: i64 },
     #[error("database table is locked")]
     TableLocked,
     #[error("attempt to write a readonly database")]
@@ -235,6 +262,14 @@ pub enum LimboError {
     Dialect(Box<DialectError>),
     #[error("cannot drop {} because other objects depend on it: {}", .0.dropped, .0.dependents.join(", "))]
     DependentObjects(Box<DependentObjects>),
+    /// A statement named an object that does not exist. `kind` is the kind
+    /// of object the statement expects, such as `type` or `domain`.
+    #[error("no such {kind}: {name}")]
+    UndefinedObject { kind: &'static str, name: String },
+    /// A DROP of one kind of object, such as `domain`, named an object of
+    /// another kind, such as `type`.
+    #[error("{} is a {}, not a {}. Use DROP {} instead", .0.name, .0.kind, .0.expected, .0.kind.to_ascii_uppercase())]
+    WrongObjectType(Box<WrongObjectType>),
 }
 
 impl LimboError {
@@ -284,10 +319,8 @@ impl LimboError {
     /// shell appends after a runtime error message ("... (19)").
     pub fn sqlite_result_code(&self) -> i32 {
         match self {
-            Self::Constraint(_)
-            | Self::ConstraintViolation(_)
-            | Self::ForeignKeyConstraint(_)
-            | Self::Raise(..) => 19,
+            Self::ForeignKeyConstraint(_) | Self::Raise(..) => 19,
+            error if error.is_constraint_failure() => 19,
             Self::Busy | Self::BusySnapshot | Self::StatementsInProgress(_) => 5,
             Self::TableLocked => 6,
             Self::ReadOnly => 8,
@@ -297,6 +330,7 @@ impl LimboError {
             Self::CompletionError(CompletionError::IOError(_, "open")) => 14,
             Self::SchemaUpdated | Self::SchemaConflict => 17,
             Self::TooBig => 18,
+            Self::DatatypeMismatch => 20,
             Self::PermissionDenied(_) => 23,
             Self::NotADB => 26,
             Self::BlobHandleExpired => 4,
@@ -546,6 +580,19 @@ impl LimboError {
             )),
             error => error,
         }
+    }
+
+    /// Whether the error is a failed constraint or a value that a type
+    /// refuses, which the conflict clause of the statement handles.
+    pub fn is_constraint_failure(&self) -> bool {
+        matches!(
+            self,
+            Self::Constraint(_)
+                | Self::ConstraintViolation(_)
+                | Self::InvalidTextRepresentation(_)
+                | Self::NumberOutOfRange(_)
+                | Self::DivisionByZero
+        )
     }
 
     pub(crate) fn is_foreign_key_constraint(&self) -> bool {

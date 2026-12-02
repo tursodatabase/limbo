@@ -1,3 +1,4 @@
+use crate::schema::ident::Ident;
 use crate::sync::Arc;
 use rustc_hash::FxHashMap as HashMap;
 use smallvec::SmallVec;
@@ -52,7 +53,8 @@ use super::{
         MultiIndexTableWork,
     },
     order::{
-        btree_access_order_consumed, subquery_intrinsic_order_consumed, ColumnTarget, OrderTarget,
+        btree_access_order_consumed, subquery_intrinsic_order_consumed, ColumnTarget,
+        EliminatesSortBy, OrderTarget, OrderTargetPurpose,
     },
     AvailableIndexes,
 };
@@ -201,6 +203,32 @@ pub(super) enum BranchReadMode {
     FullRow,
 }
 
+/// Going to the table for every row is slow, but the planner thinks it is fast.
+/// So we only skip the sort if the index already has all the columns we read.
+fn unique_key_order_needs_no_lookup(
+    table: &JoinedTable,
+    index: Option<&Index>,
+    order_target: &OrderTarget,
+    consumed: usize,
+) -> bool {
+    let Some(index) = index else {
+        return true;
+    };
+    // GROUP BY still reads the dropped columns.
+    let ignore_dropped =
+        order_target.purpose == OrderTargetPurpose::EliminatesSort(EliminatesSortBy::Order);
+    table.index_covers_columns_except(
+        index,
+        order_target.columns[consumed..]
+            .iter()
+            .filter(|_| ignore_dropped)
+            .filter_map(|column| match column.target {
+                ColumnTarget::Column(column_pos) => Some(column_pos),
+                _ => None,
+            }),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 /// Choose the best ordinary btree lookup candidate for one table under the
 /// current join-order prefix.
@@ -306,28 +334,38 @@ pub(super) fn choose_best_btree_candidate(
                 // validation. Candidate scoring only needs to know whether
                 // this specific access path can emit rows ordered after its seek
                 // key.
-                let all_same_direction = btree_access_order_consumed(
-                    rhs_table,
-                    IterationDirection::Forwards,
-                    candidate.index.as_deref(),
-                    &usable_constraint_refs,
-                    order_target,
-                    0,
-                    schema,
-                )
-                .consumed
-                    == order_target.columns.len();
-                let all_opposite_direction = btree_access_order_consumed(
-                    rhs_table,
-                    IterationDirection::Backwards,
-                    candidate.index.as_deref(),
-                    &usable_constraint_refs,
-                    order_target,
-                    0,
-                    schema,
-                )
-                .consumed
-                    == order_target.columns.len();
+                let consumption = |iter_dir| {
+                    btree_access_order_consumed(
+                        rhs_table,
+                        iter_dir,
+                        candidate.index.as_deref(),
+                        &usable_constraint_refs,
+                        &rhs_constraints.constraints,
+                        order_target,
+                        0,
+                        schema,
+                    )
+                };
+                let forwards = consumption(IterationDirection::Forwards);
+                let backwards = consumption(IterationDirection::Backwards);
+                let all_same_direction =
+                    forwards.satisfies(order_target, rhs_table.internal_id, || {
+                        unique_key_order_needs_no_lookup(
+                            rhs_table,
+                            candidate.index.as_deref(),
+                            order_target,
+                            forwards.consumed,
+                        )
+                    });
+                let all_opposite_direction =
+                    backwards.satisfies(order_target, rhs_table.internal_id, || {
+                        unique_key_order_needs_no_lookup(
+                            rhs_table,
+                            candidate.index.as_deref(),
+                            order_target,
+                            backwards.consumed,
+                        )
+                    });
 
                 let satisfies_order = all_same_direction || all_opposite_direction;
                 if satisfies_order {
@@ -1502,8 +1540,8 @@ pub fn try_hash_join_access_method(
         }),
     );
     tracing::debug!(
-        build_table = build_table.table.get_name(),
-        probe_table = probe_table.table.get_name(),
+        build_table = build_table.table.name(),
+        probe_table = probe_table.table.name(),
         join_key_count = join_keys.len(),
         "hash-join equi-join keys"
     );
@@ -1770,14 +1808,18 @@ fn hash_keys_cover_unique_build_key(
             ast::Expr::Column {
                 table,
                 is_rowid_alias,
-                ..
+                database: _database,
+                column: _column,
             } if *table == build_table.internal_id => {
                 if *is_rowid_alias {
                     return true;
                 }
                 join_key_indices.push(join_key.where_clause_idx);
             }
-            ast::Expr::RowId { table, .. } if *table == build_table.internal_id => return true,
+            ast::Expr::RowId {
+                table,
+                database: _database,
+            } if *table == build_table.internal_id => return true,
             _ => {}
         }
     }
@@ -2060,7 +2102,7 @@ fn find_best_access_method_for_subquery(
     let has_search_constraints = !usable_constraint_refs.is_empty();
     if !has_search_constraints {
         tracing::trace!(
-            table = rhs_table.table.get_name(),
+            table = rhs_table.table.name(),
             cost = ?scan_cost,
             "using coroutine subquery access because no usable seek constraints remain"
         );
@@ -2081,6 +2123,7 @@ fn find_best_access_method_for_subquery(
             rhs_table,
             &ephemeral_index,
             &usable_constraint_refs,
+            &rhs_constraints.constraints,
             maybe_order_target,
             schema,
             base_row_count,
@@ -2239,7 +2282,7 @@ fn materialized_subquery_ephemeral_index(
     Ok(Arc::new(Index {
         // Match the runtime autoindex naming so EQP and bytecode make it clear
         // that this is a synthetic probe/index-on-temp-table path.
-        name: format!("ephemeral_subquery_{}", rhs_table.internal_id),
+        name: Ident::new(format!("ephemeral_subquery_{}", rhs_table.internal_id)),
         columns: index_columns,
         unique: false,
         ephemeral: true,
@@ -2258,10 +2301,12 @@ fn materialized_subquery_ephemeral_index(
 ///
 /// The returned bonus is the estimated sorter work avoided by getting rows in
 /// the right order directly from the temporary index.
+#[allow(clippy::too_many_arguments)]
 fn materialized_subquery_order_properties(
     rhs_table: &JoinedTable,
     index: &Arc<Index>,
     constraint_refs: &[RangeConstraintRef],
+    constraints: &[Constraint],
     maybe_order_target: Option<&OrderTarget>,
     schema: &Schema,
     base_row_count: RowCountEstimate,
@@ -2278,6 +2323,7 @@ fn materialized_subquery_order_properties(
         IterationDirection::Forwards,
         Some(index.as_ref()),
         constraint_refs,
+        constraints,
         order_target,
         0,
         schema,
@@ -2289,6 +2335,7 @@ fn materialized_subquery_order_properties(
         IterationDirection::Backwards,
         Some(index.as_ref()),
         constraint_refs,
+        constraints,
         order_target,
         0,
         schema,

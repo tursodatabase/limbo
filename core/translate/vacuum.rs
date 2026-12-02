@@ -59,7 +59,9 @@ pub fn translate_vacuum(
             match &dest_expr {
                 Expr::SubqueryResult {
                     query_type: SubqueryType::RowValue { num_regs, .. },
-                    ..
+                    subquery_id: _subquery_id,
+                    lhs: _lhs,
+                    not_in: _not_in,
                 } if *num_regs != 1 => {
                     bail_parse_error!("sub-select returns {num_regs} columns - expected 1");
                 }

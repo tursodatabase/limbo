@@ -13,7 +13,6 @@ use crate::dialect::{
     CreateVirtualTable, DropSchema, DropTable, DropType, TableText,
 };
 use crate::sync::Arc;
-use crate::HashMap;
 use crate::LimboError;
 
 use crate::ext::VTabImpl;
@@ -23,8 +22,8 @@ use crate::namespace::{NamespaceId, NamespaceRef};
 
 use crate::schema::{
     create_table, translate_ident_to_string_literal, type_registry_key, BTreeCharacteristics,
-    BTreeTable, ColDef, Column, Schema, SchemaObjectType, StructDef, Table, Type, TypeDef,
-    TypeDefKind, UnionDef, SQLITE_SEQUENCE_TABLE_NAME, TURSO_TYPES_TABLE_NAME,
+    BTreeTable, ColDef, Column, ConstraintPlacement, Schema, SchemaObjectType, StructDef, Table,
+    Type, TypeDef, TypeDefKind, UnionDef, SQLITE_SEQUENCE_TABLE_NAME, TURSO_TYPES_TABLE_NAME,
 };
 use crate::stats::STATS_TABLE;
 use crate::storage::pager::CreateBTreeFlags;
@@ -102,7 +101,8 @@ pub(crate) fn validate_check_expr(
                 args,
                 filter_over,
                 order_by,
-                ..
+                distinctness: _distinctness,
+                within_group: _within_group,
             } => {
                 super::expr::validate_function_tail(
                     name.as_str(),
@@ -193,6 +193,7 @@ pub(crate) fn validate_default_expr(expr: &ast::Expr, col: &ColumnDefinition) ->
 /// Resolved type of an expression node for strict type checking of CHECK constraints.
 /// In STRICT tables, every comparison operand must have a determinable, compatible type.
 /// If a type cannot be determined (e.g. function calls), the user must use an explicit CAST.
+// FIXME(registered-types): This checks the kinds of values that the engine has, not the types of the dialect, so it refuses `bytea_column = '\x6162'` where PostgreSQL reads the literal as bytea. A typed expression tree gives the check the types it needs.
 #[derive(Debug, Clone, PartialEq)]
 enum CheckExprType {
     Integer,
@@ -316,7 +317,10 @@ fn resolve_check_expr_type(
             }
         }
         ast::Expr::Collate(inner, _) => resolve_check_expr_type(inner, columns, resolver),
-        ast::Expr::Cast { type_name, .. } => {
+        ast::Expr::Cast {
+            type_name,
+            expr: _expr,
+        } => {
             if let Some(ref tn) = type_name {
                 resolve_type_name(&dequote(&tn.name), resolver)
             } else {
@@ -405,7 +409,14 @@ fn resolve_check_expr_type(
             }
         }
         ast::Expr::NotNull(_) | ast::Expr::IsNull(_) => Ok(CheckExprType::Integer),
-        ast::Expr::FunctionCall { name, args, .. } => {
+        ast::Expr::FunctionCall {
+            name,
+            args,
+            distinctness: _distinctness,
+            order_by: _order_by,
+            within_group: _within_group,
+            filter_over: _filter_over,
+        } => {
             if let Some(func) = resolver.resolve_function(name.as_str(), args.len())? {
                 resolve_func_return_type(&func, name.as_str(), args, columns, resolver)
             } else {
@@ -417,7 +428,10 @@ fn resolve_check_expr_type(
                 );
             }
         }
-        ast::Expr::FunctionCallStar { name, .. } => {
+        ast::Expr::FunctionCallStar {
+            name,
+            filter_over: _filter_over,
+        } => {
             if let Some(func) = resolver.resolve_function(name.as_str(), 0)? {
                 resolve_func_return_type(&func, name.as_str(), &[], columns, resolver)
             } else {
@@ -618,7 +632,10 @@ fn validate_check_types_in_expr(
             }
         }
         ast::Expr::Between {
-            lhs, start, end, ..
+            lhs,
+            start,
+            end,
+            not: _not,
         } => {
             let lty = resolve_check_expr_type(lhs, columns, resolver)?;
             let sty = resolve_check_expr_type(start, columns, resolver)?;
@@ -638,7 +655,11 @@ fn validate_check_types_in_expr(
                 );
             }
         }
-        ast::Expr::InList { lhs, rhs, .. } => {
+        ast::Expr::InList {
+            lhs,
+            rhs,
+            not: _not,
+        } => {
             let lty = resolve_check_expr_type(lhs, columns, resolver)?;
             for item in rhs {
                 let ity = resolve_check_expr_type(item, columns, resolver)?;
@@ -675,13 +696,48 @@ fn validate_check_types_in_expr(
                 validate_check_types_in_expr(else_e, columns, resolver)?;
             }
         }
-        ast::Expr::FunctionCall { args, .. } => {
+        ast::Expr::FunctionCall {
+            args,
+            name: _name,
+            distinctness: _distinctness,
+            order_by: _order_by,
+            within_group: _within_group,
+            filter_over: _filter_over,
+        } => {
             for arg in args {
                 validate_check_types_in_expr(arg, columns, resolver)?;
             }
         }
-        // Leaf nodes and other expressions: no nested comparisons to validate
-        _ => {}
+        // The child expressions of these variants are not checked. SQLite accepts
+        // a CHECK with a mismatched comparison inside them, so databases that hold
+        // such a CHECK must still open and vacuum.
+        ast::Expr::Cast { .. }
+        | ast::Expr::Collate(_, _)
+        | ast::Expr::IsNull(_)
+        | ast::Expr::NotNull(_)
+        | ast::Expr::Like { .. }
+        | ast::Expr::InSelect { .. }
+        | ast::Expr::InTable { .. }
+        | ast::Expr::FieldAccess { .. }
+        | ast::Expr::Subscript { .. }
+        | ast::Expr::Array { .. }
+        | ast::Expr::MergedColumn(_) => {}
+        // Leaves, and subqueries, which a CHECK constraint cannot contain
+        ast::Expr::Id(_)
+        | ast::Expr::Name(_)
+        | ast::Expr::Qualified(_, _)
+        | ast::Expr::DoublyQualified(_, _, _)
+        | ast::Expr::Literal(_)
+        | ast::Expr::Variable(_)
+        | ast::Expr::Register { .. }
+        | ast::Expr::Column { .. }
+        | ast::Expr::RowId { .. }
+        | ast::Expr::Default
+        | ast::Expr::FunctionCallStar { .. }
+        | ast::Expr::Raise(_, _)
+        | ast::Expr::Exists(_)
+        | ast::Expr::Subquery(_)
+        | ast::Expr::SubqueryResult { .. } => {}
     }
     Ok(())
 }
@@ -789,6 +845,21 @@ fn validate(
         // Rules for new tables only: VACUUM creates the tables the database
         // already has as nested statements, and those may break these rules.
         if !is_nested {
+            // Checked here rather than in `create_table` so that databases
+            // where older Turso versions stored such tables still open.
+            for constraint in constraints {
+                if let ast::TableConstraint::ForeignKey { columns, .. } = &constraint.constraint {
+                    if let Some(unknown) = columns
+                        .iter()
+                        .find(|c| table.get_column(c.col_name.as_str()).is_none())
+                    {
+                        return Err(LimboError::UndefinedColumn(format!(
+                            "unknown column \"{}\" in foreign key definition",
+                            unknown.col_name.as_str()
+                        )));
+                    }
+                }
+            }
             if !table.has_rowid {
                 if table.has_autoincrement {
                     bail_parse_error!("AUTOINCREMENT is not allowed on WITHOUT ROWID tables");
@@ -813,7 +884,8 @@ fn validate(
                     col.ty_str.eq_ignore_ascii_case("INTEGER")
                         && col.ty_params.is_empty()
                         && !col.is_array()
-                }) && !(table.primary_key_is_inline
+                }) && !(table.primary_key_placement
+                    == Some(ConstraintPlacement::Column)
                     && *pk_order == ast::SortOrder::Desc);
                 if !is_integer_primary_key {
                     bail_parse_error!("AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY");
@@ -964,21 +1036,12 @@ fn derive_ctas_schema(
         _ => None,
     };
 
-    // Collect names first, then deduplicate using SQLite's :N suffix convention.
+    // Collect names first, then make them unique as a FROM subquery does.
     let mut names: Vec<String> = result_columns
         .iter()
         .map(|col| col.name_or_expr(table_refs))
         .collect();
-
-    let mut seen: HashMap<String, usize> = HashMap::default();
-    for name in &mut names {
-        let lower = name.to_lowercase();
-        let count = seen.entry(lower).or_insert(0);
-        if *count > 0 {
-            *name = format!("{name}:{count}");
-        }
-        *count += 1;
-    }
+    crate::translate::plan::make_column_names_unique(&mut names);
 
     let mut sql_parts = Vec::with_capacity(result_columns.len());
     let mut col_defs = Vec::with_capacity(result_columns.len());
@@ -987,8 +1050,8 @@ fn derive_ctas_schema(
         // Names come from the leftmost arm, but compound affinity can weaken its type.
         let ty = compound_arms
             .as_ref()
-            .map(|arms| compound_column_affinity(arms, column_index).short_type_name())
-            .unwrap_or_else(|| col.declared_type(table_refs));
+            .map(|arms| compound_column_affinity(arms, column_index, resolver).short_type_name())
+            .unwrap_or_else(|| col.declared_type(table_refs, resolver));
 
         let quoted = quote_identifier(name);
         if ty.is_empty() {
@@ -1624,7 +1687,9 @@ pub fn translate_create_table(
         p5: 0,
     });
 
-    let escaped_tbl_name = escape_sql_string_literal(&mangled_tbl_name);
+    // The rows of the table have the name as the statement wrote it.
+    let escaped_tbl_name =
+        escape_sql_string_literal(&resolver.mangle_name(namespace, tbl_name.name.as_str()));
     let mut parse_schema_where_clause = String::with_capacity(
         "tbl_name = '' AND type != 'trigger'".len()
             + escaped_tbl_name.len()
@@ -1790,7 +1855,10 @@ fn collect_autoindexes(
         }
         let col_name = &us.columns.first().unwrap().name;
         let Some((_pos, col)) = table.get_column(col_name) else {
-            bail_parse_error!("Column {col_name} not found in table {}", table.name);
+            bail_parse_error!(
+                "Column {col_name} not found in table {}",
+                table.name.to_ascii_lowercase()
+            );
         };
 
         let needs_index = if us.is_primary_key {
@@ -1908,7 +1976,7 @@ pub fn translate_create_virtual_table(
     let opts = ProgramBuilderOpts::new(2, 40, 2);
     program.extend(&opts);
     let module_name_reg = program.emit_string8_new_reg(module_name_str.clone());
-    let table_name_reg = program.emit_string8_new_reg(table_name.clone());
+    let table_name_reg = program.emit_string8_new_reg(table_name);
     let args_reg = if !args_vec.is_empty() {
         let args_start = program.alloc_registers(args_vec.len());
 
@@ -1953,7 +2021,8 @@ pub fn translate_create_virtual_table(
         value: resolver.schema().schema_version as i32 + 1,
         p5: 0,
     });
-    let escaped_table_name = escape_sql_string_literal(&table_name);
+    // The row of the table has the name as the statement wrote it.
+    let escaped_table_name = escape_sql_string_literal(tbl_name.name.as_str());
     let parse_schema_where_clause =
         format!("tbl_name = '{escaped_table_name}' AND type != 'trigger'");
     program.emit_insn(Insn::ParseSchema {
@@ -2454,12 +2523,13 @@ pub fn translate_drop_table(
         program.emit_column_or_rowid(ver_cursor_id, 0, ver_table_name_reg);
 
         let continue_ver_label = program.allocate_label();
+        // The table can have one version row for each spelling of its name.
         program.emit_insn(Insn::Ne {
             lhs: ver_table_name_reg,
             rhs: dropped_name_reg,
             target_pc: continue_ver_label,
             flags: CmpInsFlags::default(),
-            collation: CollationSeq::for_internal_values(),
+            collation: CollationSeq::NOCASE,
         });
 
         if let (Some(index), Some(cursor_id)) = (&version_index, ver_index_cursor_id) {
@@ -2600,15 +2670,15 @@ pub(crate) fn find_object_using_sequence(
         }
         match owner {
             SchemaExprOwner::ColumnDefault { table, column } => {
-                is_dropped_table(owner_namespace, table.get_name())
+                is_dropped_table(owner_namespace, &table.legacy_name())
                     || column.name.as_deref().is_some_and(|column| {
-                        is_dropped_column(owner_namespace, table.get_name(), column)
+                        is_dropped_column(owner_namespace, &table.legacy_name(), column)
                     })
             }
             SchemaExprOwner::CheckConstraint { table, constraint } => {
-                is_dropped_table(owner_namespace, table.get_name())
+                is_dropped_table(owner_namespace, &table.legacy_name())
                     || constraint.column.as_deref().is_some_and(|column| {
-                        is_dropped_column(owner_namespace, table.get_name(), column)
+                        is_dropped_column(owner_namespace, &table.legacy_name(), column)
                             && check_expr_references_column(
                                 &constraint.expr,
                                 &normalize_ident(column),
@@ -2617,7 +2687,7 @@ pub(crate) fn find_object_using_sequence(
             }
             SchemaExprOwner::GeneratedColumn { table, .. }
             | SchemaExprOwner::Policy { table, .. } => {
-                is_dropped_table(owner_namespace, table.get_name())
+                is_dropped_table(owner_namespace, &table.legacy_name())
             }
             SchemaExprOwner::Index(index) => is_dropped_table(owner_namespace, &index.table_name),
             SchemaExprOwner::Trigger(trigger) => {
@@ -2672,7 +2742,9 @@ fn validate_type_expr(expr: &ast::Expr, kind: &str, resolver: &CatalogContext) -
                 name,
                 args,
                 filter_over,
-                ..
+                distinctness: _distinctness,
+                order_by: _order_by,
+                within_group: _within_group,
             } => {
                 if filter_over.over_clause.is_some() {
                     bail_parse_error!("window functions prohibited in {kind} expressions");
@@ -2696,7 +2768,10 @@ fn validate_type_expr(expr: &ast::Expr, kind: &str, resolver: &CatalogContext) -
                     }
                 }
             }
-            ast::Expr::FunctionCallStar { name, .. } => {
+            ast::Expr::FunctionCallStar {
+                name,
+                filter_over: _filter_over,
+            } => {
                 bail_parse_error!(
                     "aggregate functions prohibited in {kind} expressions: {}",
                     name.as_str()
@@ -2802,6 +2877,9 @@ pub fn translate_create_type(
     connection: &Arc<Connection>,
     program: &mut ProgramBuilder,
 ) -> Result<()> {
+    if matches!(body, ast::CreateTypeBody::Enum { .. }) {
+        return Err(crate::schema::enum_types_not_supported());
+    }
     let normalized_name = normalize_ident(type_name);
 
     // Reject names that shadow SQLite base types
@@ -2970,6 +3048,9 @@ fn build_create_type_sql(name: &str, body: &ast::CreateTypeBody) -> String {
                 field_strs.join(", ")
             )
         }
+        ast::CreateTypeBody::Enum { .. } => {
+            unreachable!("translate_create_type refuses CREATE TYPE ... AS ENUM")
+        }
         ast::CreateTypeBody::Union(fields) => {
             let variant_strs: Vec<String> = fields
                 .iter()
@@ -3128,18 +3209,24 @@ pub fn translate_drop_type(
         if if_exists {
             return Ok(());
         }
-        bail_parse_error!("no such {kind}: {normalized_name}");
+        return Err(LimboError::UndefinedObject {
+            kind,
+            name: normalized_name,
+        });
     }
 
     let type_def = type_def.unwrap();
 
-    // Validate that DROP TYPE targets a type and DROP DOMAIN targets a domain
-    let target_is_domain = type_def.is_domain;
-    if is_domain_drop && !target_is_domain {
-        bail_parse_error!("{normalized_name} is a type, not a domain. Use DROP TYPE instead");
-    }
-    if !is_domain_drop && target_is_domain {
-        bail_parse_error!("{normalized_name} is a domain, not a type. Use DROP DOMAIN instead");
+    // A domain is a type, so DROP TYPE drops it, as in PostgreSQL. Only
+    // DROP DOMAIN checks the kind of its target.
+    if is_domain_drop && !type_def.is_domain {
+        return Err(LimboError::WrongObjectType(Box::new(
+            crate::error::WrongObjectType {
+                name: normalized_name,
+                kind: "type",
+                expected: "domain",
+            },
+        )));
     }
 
     // Check if built-in type
@@ -3220,7 +3307,7 @@ fn find_type_use(
                     return Ok(Some(format!(
                         "column {} in table {}",
                         column.name.as_deref().unwrap_or("?"),
-                        table.get_name()
+                        table.legacy_name()
                     )));
                 }
             }
@@ -3273,7 +3360,9 @@ pub(crate) fn type_def_uses_type(type_def: &TypeDef, registry_key: &str) -> Resu
         stored_form_sorts_in_value_order: _,
         is_type_of_conditions: _,
         casts_to_numbers_and_booleans: _,
+        output: _,
         can_be_rowid_alias: _,
+        array_element: _,
         sql: _,
         domain_checks,
         kind,

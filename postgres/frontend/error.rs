@@ -331,12 +331,16 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         LimboError::Constraint(_) => SQLSTATE_INTEGRITY_CONSTRAINT_VIOLATION,
         LimboError::LexerError(_) => SQLSTATE_SYNTAX_ERROR,
         LimboError::ParseError(msg) => parse_error_sqlstate(msg),
+        LimboError::UndefinedColumn(_) => SQLSTATE_UNDEFINED_COLUMN,
         LimboError::SqlError(msg) => sql_error_sqlstate(msg),
         LimboError::PlanningError(_) => SQLSTATE_SYNTAX_OR_ACCESS_VIOLATION,
         LimboError::DivisionByZero => SQLSTATE_DIVISION_BY_ZERO,
         LimboError::InvalidTextRepresentation(_) => SQLSTATE_INVALID_TEXT_REPRESENTATION,
-        LimboError::IntegerOverflow => SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+        LimboError::IntegerOverflow | LimboError::NumberOutOfRange(_) => {
+            SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE
+        }
         LimboError::TooBig => SQLSTATE_STRING_DATA_RIGHT_TRUNCATION,
+        LimboError::ArrayBoundTooLarge { .. } => SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
         LimboError::InvalidDate(_)
         | LimboError::InvalidTime(_)
         | LimboError::InvalidModifier(_) => SQLSTATE_INVALID_DATETIME_FORMAT,
@@ -347,9 +351,9 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
             SQLSTATE_INVALID_TEXT_REPRESENTATION
         }
         LimboError::NullValue => SQLSTATE_NULL_VALUE_NOT_ALLOWED,
-        LimboError::InvalidColumnType | LimboError::InvalidBlobSize(_) => {
-            SQLSTATE_DATATYPE_MISMATCH
-        }
+        LimboError::InvalidColumnType
+        | LimboError::InvalidBlobSize(_)
+        | LimboError::DatatypeMismatch => SQLSTATE_DATATYPE_MISMATCH,
         LimboError::SequenceExhausted { .. } => SQLSTATE_SEQUENCE_LIMIT_EXCEEDED,
         LimboError::TxError(msg) => tx_error_sqlstate(msg),
         LimboError::NoActiveTransaction { .. } => SQLSTATE_NO_ACTIVE_SQL_TRANSACTION,
@@ -374,6 +378,8 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         LimboError::Dialect(error) => error.code,
         LimboError::PermissionDenied(_) => SQLSTATE_INSUFFICIENT_PRIVILEGE,
         LimboError::DependentObjects(_) => SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST,
+        LimboError::UndefinedObject { .. } => SQLSTATE_UNDEFINED_OBJECT,
+        LimboError::WrongObjectType(_) => SQLSTATE_WRONG_OBJECT_TYPE,
         _ => SQLSTATE_INTERNAL_ERROR,
     }
 }
@@ -389,6 +395,7 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
 fn parse_error_sqlstate(msg: &str) -> &'static str {
     if (msg.starts_with("cannot drop column") && msg.contains(": referenced in VIEW "))
         || msg.starts_with("cannot drop type")
+        || msg.starts_with("cannot drop built-in type: ")
         || (msg.starts_with("cannot change column \"") && msg.contains("\" because policy \""))
         || (msg.starts_with("error in table ")
             && msg.contains(" after drop column: no such column"))
@@ -409,9 +416,13 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
         || msg.starts_with("no such view")
         || msg.contains("table not found")
         || msg.starts_with("no such object")
+        || (msg.starts_with("table ") && msg.contains(" is not in FROM clause"))
     {
         SQLSTATE_UNDEFINED_TABLE
-    } else if msg.contains("no such column") || msg.contains("column not found") {
+    } else if msg.contains("no such column")
+        || msg.contains("column not found")
+        || msg.starts_with("cannot join using column ")
+    {
         SQLSTATE_UNDEFINED_COLUMN
     } else if msg.contains("no such function") || msg.contains("no such window") {
         SQLSTATE_UNDEFINED_FUNCTION
@@ -684,6 +695,14 @@ mod tests {
                 SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
             ),
             (
+                LimboError::NumberOutOfRange("x".to_string()),
+                SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+            ),
+            (
+                LimboError::UndefinedColumn("c".to_string()),
+                SQLSTATE_UNDEFINED_COLUMN,
+            ),
+            (
                 LimboError::ForeignKeyConstraint("fk".to_string()),
                 SQLSTATE_FK_VIOLATION,
             ),
@@ -705,7 +724,15 @@ mod tests {
         for (msg, code) in [
             ("no such table: t", SQLSTATE_UNDEFINED_TABLE),
             ("no such view: v", SQLSTATE_UNDEFINED_TABLE),
+            (
+                "table t is not in FROM clause — cross-database column references require the table to be explicitly joined",
+                SQLSTATE_UNDEFINED_TABLE,
+            ),
             ("no such column: c", SQLSTATE_UNDEFINED_COLUMN),
+            (
+                "cannot join using column c - column not present in both tables",
+                SQLSTATE_UNDEFINED_COLUMN,
+            ),
             ("no such function: f", SQLSTATE_UNDEFINED_FUNCTION),
             ("table t already exists", SQLSTATE_DUPLICATE_TABLE),
             ("relation \"t\" already exists", SQLSTATE_DUPLICATE_TABLE),

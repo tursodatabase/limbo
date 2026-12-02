@@ -45,14 +45,25 @@ pub fn normalize_expr_for_index_matching(
         .position(|t| t.internal_id == table_reference.internal_id)
         .expect("table must exist in table_references");
     let columns = table_reference.table.columns();
+    let table_id = table_reference.internal_id;
+    // A column of another table (for example of an outer query) stays bound,
+    // so the expression cannot match an expression of this table's index.
     let mut normalize = |e: &mut ast::Expr| -> Result<WalkControl> {
         match e {
-            ast::Expr::Column { column, .. } => {
+            ast::Expr::Column {
+                column,
+                database: _database,
+                table,
+                is_rowid_alias: _is_rowid_alias,
+            } if *table == table_id => {
                 if let Some(name) = columns.get(*column).and_then(|c| c.name.as_ref()) {
                     *e = ast::Expr::Id(ast::Name::exact(name.clone()));
                 }
             }
-            ast::Expr::RowId { .. } => {
+            ast::Expr::RowId {
+                database: _database,
+                table,
+            } if *table == table_id => {
                 *e = ast::Expr::Id(ast::Name::exact(ROWID_STRS[0].to_string()));
             }
             _ => {}
@@ -112,7 +123,7 @@ pub fn expression_index_column_usage(
     let mut bound_expr = expr.clone();
     let mut binding_table = table_reference.clone();
     if let Some(btree_table) = binding_table.table.btree() {
-        binding_table.identifier.clone_from(&btree_table.name);
+        binding_table.identifier = btree_table.name.to_ascii_lowercase();
     }
     let mut binding_tables = TableReferences::new(vec![binding_table], vec![]);
     bind_and_rewrite_expr(

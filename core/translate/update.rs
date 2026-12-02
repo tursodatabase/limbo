@@ -63,12 +63,14 @@ addr  opcode         p1    p2    p3    p4             p5  comment
 17    Integer        5     7     0                    0   r[7]=5
 18    Goto           0     1     0                    0
 */
-pub fn translate_update(
+/// Plans and optimizes an UPDATE, up to its emission with
+/// [crate::translate::emitter::emit_program].
+pub fn plan_update(
     body: ast::Update,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
     connection: &Arc<crate::Connection>,
-) -> crate::Result<()> {
+) -> crate::Result<Plan> {
     let plan = prepare_and_optimize_update_plan(program, resolver, body, connection, false, None)?;
     let Plan::Update(ref update_plan) = plan else {
         unreachable!("prepare_and_optimize_update_plan must return Plan::Update");
@@ -77,8 +79,7 @@ pub fn translate_update(
 
     let opts = ProgramBuilderOpts::new(1, 20, 4);
     program.extend(&opts);
-    emit_program(connection, resolver, program, plan)?;
-    Ok(())
+    Ok(plan)
 }
 
 /// Normalize a planned UPDATE RHS into the per-column expressions consumed by SET.
@@ -208,7 +209,7 @@ fn prepare_and_optimize_update_plan(
             resolver,
             connection,
             target.namespace,
-            target.table.get_name(),
+            &target.table.legacy_name(),
             ast::Privilege::Update,
             reads_target_columns,
         )?;
@@ -224,7 +225,7 @@ fn prepare_and_optimize_update_plan(
             resolver,
             connection,
             update_plan.target_table.namespace,
-            update_plan.target_table.table.get_name(),
+            &update_plan.target_table.table.legacy_name(),
         );
     }
     mark_shared_cte_materialization_requirements(
@@ -276,7 +277,7 @@ fn apply_update_policies(
     plan.row_checks = row_security::new_row_checks(
         resolver,
         target_table.namespace,
-        target_table.table.get_name(),
+        &target_table.table.legacy_name(),
         Command::Update,
         reads_target_columns,
     );
@@ -385,7 +386,7 @@ fn prepare_update_plan(
     let or_conflict = body.or_conflict.take();
     let indexed = body.indexed.take();
 
-    let table_name = table.get_name();
+    let table_name = table.legacy_name();
 
     let target_table = JoinedTable {
         table: table.as_ref().clone(),
@@ -455,7 +456,7 @@ fn prepare_update_plan(
     let illegal_target_reference = from_tables.joined_tables().iter().any(|joined| {
         joined.namespace == namespace
             && normalize_ident(joined.identifier.as_str()) == target_identifier
-            && normalize_ident(joined.table.get_name()) == target_table_name
+            && joined.table.name().eq_ignore_ascii_case(&target_table_name)
     });
     if illegal_target_reference {
         bail_parse_error!(
@@ -500,7 +501,7 @@ fn prepare_update_plan(
         connection,
     )?;
 
-    let set_clauses = collect_update_set_clauses(&mut body.sets, &table, table_name, resolver)?;
+    let set_clauses = collect_update_set_clauses(&mut body.sets, &table, &table_name, resolver)?;
 
     let result_columns = if !body.returning.is_empty() {
         // Plan subqueries in RETURNING expressions before processing
@@ -553,7 +554,7 @@ fn prepare_update_plan(
 
     let indexes_to_update = collect_indexes_to_update(
         &table,
-        table_name,
+        &table_name,
         namespace,
         columns,
         &set_clauses,

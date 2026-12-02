@@ -1,0 +1,326 @@
+# Known tursopg gaps against PostgreSQL: enum types
+#
+# See ddl-catalog.sqltest for how a gap test reads. PostgreSQL sorts and
+# compares the values of an enum in the order of its labels as declared, and
+# lets ALTER TYPE add a label before or after another one and rename a label.
+
+@database :memory:
+
+setup moods_by_feeling {
+    CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+    CREATE TABLE t (id int, m mood);
+    INSERT INTO t VALUES (1, 'happy'), (2, 'sad'), (3, 'ok'), (4, 'happy');
+}
+
+@setup moods_by_feeling
+@compat-gap "type:mood"
+test enum-order-by-follows-declaration-order {
+    SELECT m FROM t ORDER BY m, id;
+}
+expect {
+    sad
+    ok
+    happy
+    happy
+}
+expect @tursopg {
+    happy
+    happy
+    ok
+    sad
+}
+
+@setup moods_by_feeling
+@compat-gap "type:mood"
+test enum-order-by-desc-follows-declaration-order {
+    SELECT m FROM t ORDER BY m DESC, id;
+}
+expect {
+    happy
+    happy
+    ok
+    sad
+}
+expect @tursopg {
+    sad
+    ok
+    happy
+    happy
+}
+
+@setup moods_by_feeling
+@compat-gap "operator:anyenum < anyenum"
+test enum-comparison-follows-declaration-order {
+    SELECT 'sad'::mood < 'happy'::mood, 'ok'::mood > 'sad'::mood, 'happy'::mood <= 'ok'::mood;
+}
+expect {
+    t|t|f
+}
+expect @tursopg {
+    f|f|t
+}
+
+@setup moods_by_feeling
+@compat-gap "operator:anyenum < anyenum"
+test enum-between-follows-declaration-order {
+    SELECT id FROM t WHERE m BETWEEN 'sad' AND 'ok' ORDER BY id;
+}
+expect {
+    2
+    3
+}
+expect @tursopg {
+}
+
+@setup moods_by_feeling
+@compat-gap "function:min"
+test enum-min-and-max-follow-declaration-order {
+    SELECT min(m), max(m) FROM t;
+}
+expect {
+    sad|happy
+}
+expect @tursopg {
+    happy|sad
+}
+
+@setup moods_by_feeling
+@compat-gap "type:mood"
+test enum-group-by-follows-declaration-order {
+    SELECT m, count(*) FROM t GROUP BY m ORDER BY m;
+}
+expect {
+    sad|1
+    ok|1
+    happy|2
+}
+expect @tursopg {
+    happy|2
+    ok|1
+    sad|1
+}
+
+@setup moods_by_feeling
+@compat-gap "type:mood"
+test enum-index-keeps-declaration-order {
+    CREATE INDEX t_m ON t (m);
+    SELECT m FROM t ORDER BY m, id;
+}
+expect {
+    sad
+    ok
+    happy
+    happy
+}
+expect @tursopg {
+    happy
+    happy
+    ok
+    sad
+}
+
+@setup moods_by_feeling
+@compat-gap "syntax:alter-type"
+test alter-type-add-value-before-a-label {
+    ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok';
+    INSERT INTO t VALUES (5, 'meh');
+    SELECT m FROM t ORDER BY m, id;
+}
+expect {
+    sad
+    meh
+    ok
+    happy
+    happy
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup moods_by_feeling
+@compat-gap "syntax:alter-type"
+test alter-type-add-value-after-a-label {
+    ALTER TYPE mood ADD VALUE 'great' AFTER 'happy';
+    INSERT INTO t VALUES (5, 'great');
+    SELECT m FROM t ORDER BY m DESC, id;
+}
+expect {
+    great
+    happy
+    happy
+    ok
+    sad
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup moods_by_feeling
+@compat-gap "syntax:alter-type"
+test alter-type-add-value-if-not-exists-keeps-the-label {
+    ALTER TYPE mood ADD VALUE IF NOT EXISTS 'ok';
+    SELECT m FROM t ORDER BY m, id;
+}
+expect {
+    sad
+    ok
+    happy
+    happy
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup moods_by_feeling
+@compat-gap "syntax:alter-type"
+test alter-type-add-value-rejects-an-existing-label {
+    ALTER TYPE mood ADD VALUE 'ok';
+}
+@sqlstate 42710
+expect error {
+    enum label "ok" already exists
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup moods_by_feeling
+@compat-gap "syntax:alter-type"
+test alter-type-add-value-rejects-a-missing-neighbor {
+    ALTER TYPE mood ADD VALUE 'meh' BEFORE 'nope';
+}
+@sqlstate 22023
+expect error {
+    "nope" is not an existing enum label
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup moods_by_feeling
+@compat-gap "syntax:alter-type"
+test alter-type-rename-value-changes-the-rows-that-hold-it {
+    ALTER TYPE mood RENAME VALUE 'sad' TO 'blue';
+    SELECT m FROM t ORDER BY m, id;
+}
+expect {
+    blue
+    ok
+    happy
+    happy
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup moods_by_feeling
+@compat-gap "syntax:alter-type"
+test alter-type-rename-value-keeps-the-order {
+    ALTER TYPE mood RENAME VALUE 'ok' TO 'zzz';
+    SELECT m FROM t ORDER BY m, id;
+}
+expect {
+    sad
+    zzz
+    happy
+    happy
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup moods_by_feeling
+@compat-gap "syntax:alter-type"
+test alter-type-rename-value-rejects-a-missing-label {
+    ALTER TYPE mood RENAME VALUE 'nope' TO 'x';
+}
+@sqlstate 22023
+expect error {
+    "nope" is not an existing enum label
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup moods_by_feeling
+@compat-gap "syntax:alter-type"
+test alter-type-rename-value-rejects-an-existing-label {
+    ALTER TYPE mood RENAME VALUE 'sad' TO 'ok';
+}
+@sqlstate 42710
+expect error {
+    enum label "ok" already exists
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup moods_by_feeling
+@compat-gap "function:enum_range"
+test enum-range-lists-the-labels-in-order {
+    SELECT enum_range(NULL::mood);
+}
+expect {
+    {sad,ok,happy}
+}
+@sqlstate 42883
+expect @tursopg error {}
+
+setup moods_and_colors {
+    CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+    CREATE TYPE color AS ENUM ('red', 'blue');
+    CREATE TABLE t (id int, m mood);
+    INSERT INTO t VALUES (1, 'sad');
+}
+
+@setup moods_and_colors
+test enum-casts-to-text-and-back {
+    SELECT 'sad'::mood::text, 'ok'::text::mood, 'happy'::varchar::mood;
+}
+expect {
+    sad|ok|happy
+}
+
+@setup moods_and_colors
+test enum-does-not-cast-to-a-number {
+    SELECT m::int FROM t;
+}
+@sqlstate 42846
+expect error {
+}
+
+@setup moods_and_colors
+@compat-gap "cast:mood -> color"
+test enum-does-not-cast-to-another-enum {
+    SELECT 'sad'::mood::color;
+}
+@sqlstate 42846
+expect error {
+}
+@sqlstate 22P02
+expect @tursopg error {}
+
+@setup moods_and_colors
+@compat-gap "cast:int4 -> mood"
+test number-does-not-cast-to-enum {
+    SELECT 1::mood;
+}
+@sqlstate 42846
+expect error {
+}
+@sqlstate 22P02
+expect @tursopg error {}
+
+@setup moods_and_colors
+@compat-gap "operator:anyenum = anyenum"
+test enum-is-not-compared-with-another-enum {
+    SELECT 'sad'::mood = 'red'::color;
+}
+@sqlstate 42883
+expect error {
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup moods_and_colors
+@compat-gap "operator:mood = text"
+test enum-is-not-compared-with-text {
+    SELECT id FROM t WHERE m = 'sad'::text;
+}
+@sqlstate 42883
+expect error {
+}
+expect @tursopg {
+    1
+}

@@ -93,7 +93,7 @@ The PostgreSQL frontend exposes primary keys through its system catalogs, includ
 
 #### AUTOINCREMENT
 
-The `AUTOINCREMENT` keyword can only be used with `INTEGER PRIMARY KEY`. It prevents the reuse of rowid values from previously deleted rows by maintaining a counter in the `sqlite_sequence` system table.
+The `AUTOINCREMENT` keyword can only be used with `INTEGER PRIMARY KEY`. It prevents the reuse of rowid values from previously deleted rows by maintaining a counter in the `sqlite_sequence` system table. The `name` column of `sqlite_sequence` has the table name with the case that `CREATE TABLE` gave it.
 
 ```sql
 CREATE TABLE events (
@@ -109,7 +109,7 @@ Without `AUTOINCREMENT`, Turso may reuse rowid values after rows are deleted. Wi
 </Info>
 
 <Warning>
-**AUTOINCREMENT under MVCC (`journal_mode=experimental_mvcc`)**: `sqlite_sequence` is updated lazily — only when the WAL is checkpointed. Between checkpoints it may lag the actual high-water mark or be empty for a freshly-created AUTOINCREMENT table. Do **not** rely on `sqlite_sequence` to recover the current value in MVCC mode. Instead, query the internal sequence backing table directly:
+**AUTOINCREMENT under MVCC (`journal_mode=mvcc`)**: `sqlite_sequence` is updated lazily — only when the WAL is checkpointed. Between checkpoints it may lag the actual high-water mark or be empty for a freshly-created AUTOINCREMENT table. Do **not** rely on `sqlite_sequence` to recover the current value in MVCC mode. Instead, query the internal sequence backing table directly:
 
 ```sql
 SELECT MAX(value) FROM "__turso_internal_seq___turso_internal_autoincrement_<table_name>";
@@ -336,6 +336,8 @@ FOREIGN KEY (column-name [, column-name ...])
     [ON DELETE action] [ON UPDATE action]
     [DEFERRABLE INITIALLY DEFERRED]
 ```
+
+The columns in `FOREIGN KEY (...)` must be columns of the table. Otherwise `CREATE TABLE` fails with `unknown column "name" in foreign key definition`, as in SQLite.
 
 #### Foreign Key Actions
 

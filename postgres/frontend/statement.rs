@@ -470,15 +470,23 @@ impl Statement {
     }
 
     pub fn run_ignore_rows(&mut self) -> Result<()> {
-        self.run_with_row_callback(|_| Ok(()))
+        turso_macros::funnel_bypass!(
+            id = "pg-nonblocking-step",
+            reason = "a blocking API for callers outside the nonblocking path",
+            self.run_with_row_callback(|_| Ok(()))
+        )
     }
 
     pub fn run_collect_rows(&mut self) -> Result<Vec<Vec<Value>>> {
         let mut rows = Vec::new();
-        self.run_with_row_callback(|row| {
-            rows.push(row.get_values().cloned().collect());
-            Ok(())
-        })?;
+        turso_macros::funnel_bypass!(
+            id = "pg-nonblocking-step",
+            reason = "a blocking API for callers outside the nonblocking path",
+            self.run_with_row_callback(|row| {
+                rows.push(row.get_values().cloned().collect());
+                Ok(())
+            })
+        )?;
         Ok(rows)
     }
 
@@ -499,10 +507,25 @@ impl Statement {
         }
     }
 
+    // The frontend runs on a path that must yield on I/O, so it runs
+    // statements only through the *_nonblock methods. A blocking run helper
+    // spins the I/O loop inside that path (PR 11194).
+    #[turso_macros::funnel(
+        id = "pg-nonblocking-step",
+        bans = [
+            "$S.run_ignore_rows()",
+            "$S.run_collect_rows()",
+            "$S.run_with_row_callback($$$)",
+            "$S.run_one_step_blocking($$$)",
+        ],
+        scope = ["postgres/frontend/**/*.rs", "postgres/server/**/*.rs"],
+        ignores = ["postgres/**/tests/**"],
+    )]
     pub fn run_ignore_rows_nonblock(&mut self) -> Result<IOResult<()>> {
         self.run_with_row_callback_nonblock(|_| Ok(()))
     }
 
+    #[turso_macros::funnel(id = "pg-nonblocking-step")]
     pub fn run_with_row_callback_nonblock(
         &mut self,
         mut callback: impl FnMut(&Row) -> Result<()>,

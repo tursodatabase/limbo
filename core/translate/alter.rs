@@ -26,7 +26,8 @@ use crate::{
     },
     schema::{
         collect_column_dependencies_of_expr, BTreeTable, CheckConstraint, Column, ColumnLayout,
-        ForeignKey, FromDefinitionFlags, Index, Schema, Table, EXPR_INDEX_SENTINEL,
+        ConstraintPlacement, ForeignKey, FromDefinitionFlags, Index, Schema, Table,
+        EXPR_INDEX_SENTINEL,
     },
     translate::{
         collate::key_collation,
@@ -320,8 +321,8 @@ fn emit_add_column_custom_type_default_check(
                 program,
                 column,
                 default_expr,
-                &original_btree.name,
-                default_reg,
+                &original_btree.name.to_ascii_lowercase(),
+                crate::translate::expr::DefaultTarget::Register(default_reg),
                 resolver,
             )
         })?;
@@ -419,7 +420,7 @@ fn emit_column_constraints_validation(
     let (new_column_idx, _) = resolved_table.get_column(new_column_name).ok_or_else(|| {
         LimboError::ParseError(format!(
             "new generated column unexpectedly missing from table {}",
-            resolved_table.name
+            resolved_table.name.to_ascii_lowercase()
         ))
     })?;
 
@@ -481,6 +482,7 @@ fn emit_column_constraints_validation(
             let type_passed = program.allocate_label();
             program.emit_insn(Insn::IsType {
                 reg: result_reg,
+                column: None,
                 target_pc: type_passed,
                 value_type,
             });
@@ -508,7 +510,7 @@ fn emit_column_constraints_validation(
                 std::slice::from_ref(column),
                 store_reg,
                 None,
-                &table.name,
+                &table.name.to_ascii_lowercase(),
                 &ColumnLayout::Identity { column_count: 1 },
             )?;
         }
@@ -522,7 +524,7 @@ fn emit_column_constraints_validation(
                 op: Operation::default_scan_for(&table),
                 unmatched_right_rows_plan: None,
                 table,
-                identifier: resolved_table.name.clone(),
+                identifier: resolved_table.name.to_ascii_lowercase(),
                 has_alias: false,
                 internal_id: program.table_reference_counter.next(),
                 join_info: None,
@@ -770,7 +772,7 @@ pub fn translate_alter_table(
                 if let Some((pos_in_index, indexed_col)) = maybe_indexed_col {
                     return Err(LimboError::ParseError(format!(
                         "cannot drop column \"{column_name}\": it is referenced in the index {}; position in index is {pos_in_index}, position in table is {}",
-                        index.name, indexed_col.pos_in_table
+                        index.name.as_str(), indexed_col.pos_in_table
                     )));
                 }
                 // Referenced in expression index
@@ -779,7 +781,7 @@ pub fn translate_alter_table(
                         if check_expr_references_column(expr, &col_normalized) {
                             return Err(LimboError::ParseError(format!(
                                 "error in index {} after drop column: no such column: {column_name}",
-                                index.name
+                                index.name.as_str()
                             )));
                         }
                     }
@@ -840,27 +842,12 @@ pub fn translate_alter_table(
                 }
             }
 
-            // Handle CHECK constraints:
-            // - Column-level CHECK constraints for the dropped column are silently removed
-            // - Table-level CHECK constraints referencing the dropped column cause an error
-            for check in &btree.check_constraints {
-                if check.column.is_some() {
-                    // Column-level constraint: will be removed below
-                    continue;
-                }
-                // Table-level constraint: check if it references the dropped column
-                if check_expr_references_column(&check.expr, &col_normalized) {
-                    return Err(LimboError::ParseError(format!(
-                        "error in table {table_name} after drop column: no such column: {column_name}"
-                    )));
-                }
-            }
-            // Remove column-level CHECK constraints for the dropped column
-            btree.check_constraints.retain(|c| {
-                c.column
-                    .as_ref()
-                    .is_none_or(|col| normalize_ident(col) != normalize_ident(column_name))
-            });
+            // SQLite finds the errors below when it parses the changed CREATE TABLE
+            // statement, and the order of the checks here gives the same error.
+            // A foreign key error stops the parse, so SQLite reports it first. The
+            // other errors come at the end of the statement, where the last error
+            // replaces the earlier ones. Thus "must have at least one non-generated
+            // column" replaces the errors for CHECK constraints and generated columns.
 
             // Check if column is used in a foreign key constraint (child side)
             // SQLite does not allow dropping a column that is part of a FK constraint
@@ -887,6 +874,41 @@ pub fn translate_alter_table(
                     )));
                 }
             }
+
+            // Handle CHECK constraints as SQLite does:
+            // - CHECK constraints on the dropped column are removed with the column.
+            // - Any other CHECK constraint, table-level or on another column, that
+            //   references the dropped column causes an error.
+            // If the dropped column is named rowid, oid or _rowid_ and the table has a
+            // rowid, the name refers to the rowid after the drop. Then a CHECK constraint
+            // that uses the name stays valid, and SQLite allows the drop.
+            let name_means_rowid_after_drop = btree.has_rowid
+                && ROWID_STRS
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&col_normalized));
+            for check in &btree.check_constraints {
+                if check
+                    .column
+                    .as_ref()
+                    .is_some_and(|col| normalize_ident(col) == col_normalized)
+                {
+                    // Constraint on the dropped column: removed below
+                    continue;
+                }
+                if !name_means_rowid_after_drop
+                    && check_expr_references_column(&check.expr, &col_normalized)
+                {
+                    return Err(LimboError::ParseError(format!(
+                        "error in table {table_name} after drop column: no such column: {column_name}"
+                    )));
+                }
+            }
+            // Remove column-level CHECK constraints for the dropped column
+            btree.check_constraints.retain(|c| {
+                c.column
+                    .as_ref()
+                    .is_none_or(|col| normalize_ident(col) != normalize_ident(column_name))
+            });
 
             // Check if any generated column depends on the dropped column
             {
@@ -1051,7 +1073,7 @@ pub fn translate_alter_table(
             program.emit_insn(Insn::DropColumn {
                 db: database_id,
                 namespace: namespace.id,
-                table: btree.name.clone(),
+                table: btree.name.to_ascii_lowercase(),
                 column_index: dropped_index,
             });
         }
@@ -1108,7 +1130,7 @@ pub fn translate_alter_table(
             if btree.columns().len() >= crate::types::MAX_COLUMN {
                 return Err(LimboError::ParseError(format!(
                     "too many columns on {}",
-                    btree.name
+                    btree.name.to_ascii_lowercase()
                 )));
             }
 
@@ -1166,7 +1188,12 @@ pub fn translate_alter_table(
                             .iter()
                             .filter_map(|c| c.name.as_deref())
                             .collect();
-                        validate_check_expr(expr, &btree.name, &column_names, &resolver.catalog)?;
+                        validate_check_expr(
+                            expr,
+                            btree.name.as_str(),
+                            &column_names,
+                            &resolver.catalog,
+                        )?;
                         btree.check_constraints.push(CheckConstraint::new(
                             constraint.name.as_ref(),
                             expr,
@@ -1455,10 +1482,12 @@ pub fn translate_alter_table(
             });
 
             program.emit_insn(Insn::RenameTable {
-                db: database_id,
-                namespace: namespace.id,
-                from: table_name.to_owned(),
-                to: new_name.to_owned(),
+                data: Box::new(crate::vdbe::insn::RenameTableData {
+                    db: database_id,
+                    namespace: namespace.id,
+                    from: table_name.to_owned(),
+                    to: new_name.to_owned(),
+                }),
             });
         }
         body @ (ast::AlterTableBody::AlterColumn { .. }
@@ -1519,7 +1548,7 @@ pub fn translate_alter_table(
                     old_column_name,
                     col_name,
                 )? {
-                    renamed_index_methods.push((index.name.clone(), attachment));
+                    renamed_index_methods.push((index.name.as_str().to_string(), attachment));
                 }
             }
 
@@ -1548,7 +1577,9 @@ pub fn translate_alter_table(
             // including an INTEGER PRIMARY KEY, would be lost.
             if !rename {
                 let old_column = &btree.columns()[column_index];
-                if old_column.primary_key() && btree.primary_key_is_inline {
+                if old_column.primary_key()
+                    && btree.primary_key_placement == Some(ConstraintPlacement::Column)
+                {
                     return Err(LimboError::ParseError(
                         "PRIMARY KEY constraint cannot be altered".to_string(),
                     ));
@@ -1589,7 +1620,7 @@ pub fn translate_alter_table(
                         // Switching between a rowid alias and a key with an automatic
                         // index would need that index created or dropped.
                         if old_column.primary_key()
-                            && !btree.primary_key_is_inline
+                            && btree.primary_key_placement != Some(ConstraintPlacement::Column)
                             && old_column.is_rowid_alias() != replacement_column.is_rowid_alias()
                         {
                             return Err(LimboError::ParseError(
@@ -1719,7 +1750,12 @@ pub fn translate_alter_table(
                     .collect();
                 for constraint in &definition.constraints {
                     if let ast::ColumnConstraint::Check { expr, .. } = &constraint.constraint {
-                        validate_check_expr(expr, &table.name, &column_names, &resolver.catalog)?;
+                        validate_check_expr(
+                            expr,
+                            table.name.as_str(),
+                            &column_names,
+                            &resolver.catalog,
+                        )?;
                     }
                 }
                 Some(table)
@@ -2236,7 +2272,7 @@ fn reject_change_of_indexed_column_order(
                     Some(_) if new_column.type_ordering().is_some() => {
                         return Err(LimboError::ParseError(format!(
                             "cannot ALTER COLUMN \"{column_name}\": index {} names a COLLATE for it, and the new type has its own order",
-                            index.name
+                            index.name.as_str()
                         )));
                     }
                     Some(_) => false,
@@ -2259,7 +2295,7 @@ fn reject_change_of_indexed_column_order(
             if order_changes {
                 return Err(LimboError::ParseError(format!(
                     "cannot ALTER COLUMN \"{column_name}\": it changes how the column sorts, and index {} is sorted by it",
-                    index.name
+                    index.name.as_str()
                 )));
             }
         }
@@ -2436,7 +2472,7 @@ fn validate_indexes_can_be_rewritten(
         {
             return Err(LimboError::ParseError(format!(
                 "cannot ALTER COLUMN \"{column_name}\": rebuilding affected custom index {} is not supported",
-                index.name
+                index.name.as_str()
             )));
         }
     }
@@ -2515,7 +2551,7 @@ fn emit_rewrite_table_rows(
 
     let non_virtual_column_count = layout.num_non_virtual_cols();
     let root_page = rewritten_table.root_page;
-    let table_name = rewritten_table.name.clone();
+    let table_name = rewritten_table.name.to_ascii_lowercase();
     let affinity_str = non_virtual_affinity_str(rewritten_table);
     let cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(original_btree.clone()));
 
@@ -2647,14 +2683,22 @@ fn emit_strict_column_conversion(
     )?;
     // An array converted to a column that is not an array becomes its text,
     // such as `{1,2}`. A column added by ADD COLUMN is not in the original table.
-    let was_array = original_table
+    let original_column = original_table
         .columns()
         .get(column_index)
-        .is_some_and(|column| column.is_array());
-    if was_array && !rewritten_table.columns()[column_index].is_array() {
-        program.emit_insn(Insn::ArrayDecode {
-            reg: layout.to_register(start_reg, column_index),
-        });
+        .filter(|column| column.is_array());
+    if let Some(column) = original_column {
+        if !rewritten_table.columns()[column_index].is_array() {
+            program.emit_insn(Insn::ArrayDecode {
+                reg: layout.to_register(start_reg, column_index),
+                element_output: crate::translate::expr::expr_type::column_type(
+                    column,
+                    original_table.is_strict,
+                    resolver.schema(),
+                )
+                .element_output(resolver.schema()),
+            });
+        }
     }
     let mut sources = vec![crate::dialect::CastSource::Unnamed; rewritten_table.columns().len()];
     sources[column_index] = value_source;
@@ -2673,7 +2717,7 @@ fn emit_strict_column_conversion(
         rewritten_table.columns(),
         start_reg,
         Some(&column_mask),
-        &rewritten_table.name,
+        &rewritten_table.name.to_ascii_lowercase(),
         layout,
     )?;
     program.emit_insn(Insn::TypeCheck {
@@ -2749,10 +2793,12 @@ fn translate_rename_virtual_table(
     });
 
     program.emit_insn(Insn::RenameTable {
-        db: database_id,
-        namespace: namespace.id,
-        from: old_name.to_owned(),
-        to: new_name_norm,
+        data: Box::new(crate::vdbe::insn::RenameTableData {
+            db: database_id,
+            namespace: namespace.id,
+            from: old_name.to_owned(),
+            to: new_name_norm,
+        }),
     });
 
     program.emit_insn(Insn::Close {
@@ -2890,9 +2936,20 @@ fn rewrite_trigger_sql_for_column_rename(
     // Get the trigger's owning table to check unqualified column references
     let trigger_table_name_raw = tbl_name.name.as_str();
     let trigger_table_name = normalize_ident(trigger_table_name_raw);
-    let trigger_table = resolver
-        .with_schema(trigger_database_id, |schema| {
-            schema.get_btree_table(NamespaceId::ROOT, &trigger_table_name)
+    // A TEMP trigger can be on a table in another database (`ON main.t`, or an
+    // unqualified name that is not a temp table), so look the table up where
+    // the trigger's table lives, not in the trigger's own schema.
+    let trigger_table_namespace = trigger_table_namespace(
+        resolver,
+        trigger_database_id,
+        &trigger_table_name,
+        tbl_name.namespace.as_ref().map(|db| db.as_str()),
+    );
+    let trigger_table = trigger_table_namespace
+        .and_then(|namespace| {
+            resolver.with_schema(namespace.database_id, |schema| {
+                schema.get_btree_table(namespace.id, &trigger_table_name)
+            })
         })
         .ok_or_else(|| {
             LimboError::ParseError(format!("trigger table not found: {trigger_table_name}"))
@@ -2913,7 +2970,8 @@ fn rewrite_trigger_sql_for_column_rename(
     }
 
     // Rewrite UPDATE OF column list if renaming a column in the trigger's owning table
-    let is_renaming_trigger_table = trigger_table_name == target_table_name;
+    let is_renaming_trigger_table = trigger_table_name == target_table_name
+        && trigger_table_namespace.is_some_and(|ns| ns.database_id == target_database_id);
     let new_event = if is_renaming_trigger_table {
         match event {
             ast::TriggerEvent::UpdateOf(mut cols) => {
@@ -2993,6 +3051,7 @@ fn rewrite_trigger_sql_for_column_rename(
             cmd,
             &trigger_table,
             trigger_table_name_raw,
+            is_renaming_trigger_table,
             &target_table_name,
             &old_col_norm,
             &new_col_norm,
@@ -3008,6 +3067,7 @@ fn rewrite_trigger_sql_for_column_rename(
         &new_commands,
         trigger_table.as_ref(),
         trigger_table_name_raw,
+        is_renaming_trigger_table,
         &target_table_name,
         &old_col_norm,
         trigger_database_id,
@@ -3346,6 +3406,7 @@ fn apply_expr_for_column_rename(
     traversal: ColumnRenameExprTraversal,
     trigger_table: &BTreeTable,
     trigger_table_name: &str,
+    is_renaming_trigger_table: bool,
     target_table_name: &str,
     old_col_norm: &str,
     context_table_name: Option<&str>,
@@ -3353,8 +3414,6 @@ fn apply_expr_for_column_rename(
     database_id: usize,
     resolver: &Resolver,
 ) -> Result<()> {
-    let is_renaming_trigger_table = trigger_table_name.eq_ignore_ascii_case(target_table_name);
-
     let context_table_info: Option<(Arc<BTreeTable>, String, bool)> = if let Some(ctx_name) =
         context_table_name
     {
@@ -3380,6 +3439,7 @@ fn apply_expr_for_column_rename(
                     select,
                     trigger_table,
                     trigger_table_name,
+                    is_renaming_trigger_table,
                     target_table_name,
                     old_col_norm,
                     from_target_qualifiers,
@@ -3393,6 +3453,7 @@ fn apply_expr_for_column_rename(
                     select,
                     trigger_table,
                     trigger_table_name,
+                    is_renaming_trigger_table,
                     target_table_name,
                     old_col_norm,
                     from_target_qualifiers,
@@ -3400,12 +3461,17 @@ fn apply_expr_for_column_rename(
                     resolver,
                 )?;
             }
-            ast::Expr::InSelect { rhs, .. } => {
+            ast::Expr::InSelect {
+                rhs,
+                lhs: _lhs,
+                not: _not,
+            } => {
                 apply_select_for_column_rename(
                     mode,
                     rhs,
                     trigger_table,
                     trigger_table_name,
+                    is_renaming_trigger_table,
                     target_table_name,
                     old_col_norm,
                     from_target_qualifiers,
@@ -3442,6 +3508,7 @@ fn apply_result_expr_for_column_rename(
     expr: &mut ast::Expr,
     trigger_table: &BTreeTable,
     trigger_table_name: &str,
+    is_renaming_trigger_table: bool,
     target_table_name: &str,
     old_col_norm: &str,
     visible_target_qualifiers: &TargetQualifiers,
@@ -3458,6 +3525,7 @@ fn apply_result_expr_for_column_rename(
         traversal,
         trigger_table,
         trigger_table_name,
+        is_renaming_trigger_table,
         target_table_name,
         old_col_norm,
         None,
@@ -3473,6 +3541,7 @@ fn apply_upsert_for_column_rename(
     upsert: &mut ast::Upsert,
     trigger_table: &BTreeTable,
     trigger_table_name: &str,
+    is_renaming_trigger_table: bool,
     target_table_name: &str,
     insert_table_name: &str,
     old_col_norm: &str,
@@ -3490,6 +3559,7 @@ fn apply_upsert_for_column_rename(
                 ColumnRenameExprTraversal::Normal,
                 trigger_table,
                 trigger_table_name,
+                is_renaming_trigger_table,
                 target_table_name,
                 old_col_norm,
                 Some(&insert_table_name_norm),
@@ -3510,6 +3580,7 @@ fn apply_upsert_for_column_rename(
                 ColumnRenameExprTraversal::Normal,
                 trigger_table,
                 trigger_table_name,
+                is_renaming_trigger_table,
                 target_table_name,
                 old_col_norm,
                 Some(&insert_table_name_norm),
@@ -3544,6 +3615,7 @@ fn apply_upsert_for_column_rename(
                 ColumnRenameExprTraversal::Normal,
                 trigger_table,
                 trigger_table_name,
+                is_renaming_trigger_table,
                 target_table_name,
                 old_col_norm,
                 Some(&insert_table_name_norm),
@@ -3564,6 +3636,7 @@ fn apply_upsert_for_column_rename(
                 ColumnRenameExprTraversal::Normal,
                 trigger_table,
                 trigger_table_name,
+                is_renaming_trigger_table,
                 target_table_name,
                 old_col_norm,
                 Some(&insert_table_name_norm),
@@ -3585,6 +3658,7 @@ fn apply_upsert_for_column_rename(
             next,
             trigger_table,
             trigger_table_name,
+            is_renaming_trigger_table,
             target_table_name,
             insert_table_name,
             old_col_norm,
@@ -3602,6 +3676,7 @@ fn apply_select_for_column_rename(
     select: &mut ast::Select,
     trigger_table: &BTreeTable,
     trigger_table_name: &str,
+    is_renaming_trigger_table: bool,
     target_table_name: &str,
     old_col_norm: &str,
     outer_target_qualifiers: &TargetQualifiers,
@@ -3626,6 +3701,7 @@ fn apply_select_for_column_rename(
                 &mut cte.select,
                 trigger_table,
                 trigger_table_name,
+                is_renaming_trigger_table,
                 target_table_name,
                 old_col_norm,
                 outer_target_qualifiers,
@@ -3640,6 +3716,7 @@ fn apply_select_for_column_rename(
         &mut select.body.select,
         trigger_table,
         trigger_table_name,
+        is_renaming_trigger_table,
         target_table_name,
         old_col_norm,
         outer_target_qualifiers,
@@ -3653,6 +3730,7 @@ fn apply_select_for_column_rename(
             &mut compound.select,
             trigger_table,
             trigger_table_name,
+            is_renaming_trigger_table,
             target_table_name,
             old_col_norm,
             outer_target_qualifiers,
@@ -3687,6 +3765,7 @@ fn apply_select_for_column_rename(
             ColumnRenameExprTraversal::Normal,
             trigger_table,
             trigger_table_name,
+            is_renaming_trigger_table,
             target_table_name,
             old_col_norm,
             None,
@@ -3703,6 +3782,7 @@ fn apply_select_for_column_rename(
             ColumnRenameExprTraversal::Normal,
             trigger_table,
             trigger_table_name,
+            is_renaming_trigger_table,
             target_table_name,
             old_col_norm,
             None,
@@ -3717,6 +3797,7 @@ fn apply_select_for_column_rename(
                 ColumnRenameExprTraversal::Normal,
                 trigger_table,
                 trigger_table_name,
+                is_renaming_trigger_table,
                 target_table_name,
                 old_col_norm,
                 None,
@@ -3736,6 +3817,7 @@ fn apply_one_select_for_column_rename(
     one_select: &mut ast::OneSelect,
     trigger_table: &BTreeTable,
     trigger_table_name: &str,
+    is_renaming_trigger_table: bool,
     target_table_name: &str,
     old_col_norm: &str,
     outer_target_qualifiers: &TargetQualifiers,
@@ -3766,6 +3848,7 @@ fn apply_one_select_for_column_rename(
                         expr,
                         trigger_table,
                         trigger_table_name,
+                        is_renaming_trigger_table,
                         target_table_name,
                         old_col_norm,
                         &visible_target_qualifiers,
@@ -3781,6 +3864,7 @@ fn apply_one_select_for_column_rename(
                     from_clause,
                     trigger_table,
                     trigger_table_name,
+                    is_renaming_trigger_table,
                     target_table_name,
                     old_col_norm,
                     outer_target_qualifiers,
@@ -3796,6 +3880,7 @@ fn apply_one_select_for_column_rename(
                     ColumnRenameExprTraversal::Normal,
                     trigger_table,
                     trigger_table_name,
+                    is_renaming_trigger_table,
                     target_table_name,
                     old_col_norm,
                     None,
@@ -3815,6 +3900,7 @@ fn apply_one_select_for_column_rename(
                     ColumnRenameExprTraversal::Normal,
                     trigger_table,
                     trigger_table_name,
+                    is_renaming_trigger_table,
                     target_table_name,
                     old_col_norm,
                     None,
@@ -3832,6 +3918,7 @@ fn apply_one_select_for_column_rename(
                         ColumnRenameExprTraversal::Normal,
                         trigger_table,
                         trigger_table_name,
+                        is_renaming_trigger_table,
                         target_table_name,
                         old_col_norm,
                         None,
@@ -3847,6 +3934,7 @@ fn apply_one_select_for_column_rename(
                         ColumnRenameExprTraversal::Normal,
                         trigger_table,
                         trigger_table_name,
+                        is_renaming_trigger_table,
                         target_table_name,
                         old_col_norm,
                         None,
@@ -3863,6 +3951,7 @@ fn apply_one_select_for_column_rename(
                     &mut window_def.window,
                     trigger_table,
                     trigger_table_name,
+                    is_renaming_trigger_table,
                     target_table_name,
                     old_col_norm,
                     &visible_target_qualifiers,
@@ -3880,6 +3969,7 @@ fn apply_one_select_for_column_rename(
                         ColumnRenameExprTraversal::Normal,
                         trigger_table,
                         trigger_table_name,
+                        is_renaming_trigger_table,
                         target_table_name,
                         old_col_norm,
                         None,
@@ -3900,6 +3990,7 @@ fn apply_from_clause_for_column_rename(
     from_clause: &mut ast::FromClause,
     trigger_table: &BTreeTable,
     trigger_table_name: &str,
+    is_renaming_trigger_table: bool,
     target_table_name: &str,
     old_col_norm: &str,
     visible_target_qualifiers: &TargetQualifiers,
@@ -3911,6 +4002,7 @@ fn apply_from_clause_for_column_rename(
         &mut from_clause.select,
         trigger_table,
         trigger_table_name,
+        is_renaming_trigger_table,
         target_table_name,
         old_col_norm,
         visible_target_qualifiers,
@@ -3957,6 +4049,7 @@ fn apply_from_clause_for_column_rename(
             &mut join.table,
             trigger_table,
             trigger_table_name,
+            is_renaming_trigger_table,
             target_table_name,
             old_col_norm,
             table_target_qualifiers,
@@ -3970,6 +4063,7 @@ fn apply_from_clause_for_column_rename(
                 ColumnRenameExprTraversal::Normal,
                 trigger_table,
                 trigger_table_name,
+                is_renaming_trigger_table,
                 target_table_name,
                 old_col_norm,
                 None,
@@ -3988,6 +4082,7 @@ fn apply_select_table_for_column_rename(
     select_table: &mut ast::SelectTable,
     trigger_table: &BTreeTable,
     trigger_table_name: &str,
+    is_renaming_trigger_table: bool,
     target_table_name: &str,
     old_col_norm: &str,
     outer_target_qualifiers: &TargetQualifiers,
@@ -4001,6 +4096,7 @@ fn apply_select_table_for_column_rename(
                 select,
                 trigger_table,
                 trigger_table_name,
+                is_renaming_trigger_table,
                 target_table_name,
                 old_col_norm,
                 outer_target_qualifiers,
@@ -4014,6 +4110,7 @@ fn apply_select_table_for_column_rename(
                 from_clause,
                 trigger_table,
                 trigger_table_name,
+                is_renaming_trigger_table,
                 target_table_name,
                 old_col_norm,
                 outer_target_qualifiers,
@@ -4029,6 +4126,7 @@ fn apply_select_table_for_column_rename(
                     ColumnRenameExprTraversal::Normal,
                     trigger_table,
                     trigger_table_name,
+                    is_renaming_trigger_table,
                     target_table_name,
                     old_col_norm,
                     None,
@@ -4050,6 +4148,7 @@ fn apply_window_for_column_rename(
     window: &mut ast::Window,
     trigger_table: &BTreeTable,
     trigger_table_name: &str,
+    is_renaming_trigger_table: bool,
     target_table_name: &str,
     old_col_norm: &str,
     visible_target_qualifiers: &TargetQualifiers,
@@ -4063,6 +4162,7 @@ fn apply_window_for_column_rename(
             ColumnRenameExprTraversal::Normal,
             trigger_table,
             trigger_table_name,
+            is_renaming_trigger_table,
             target_table_name,
             old_col_norm,
             None,
@@ -4079,6 +4179,7 @@ fn apply_window_for_column_rename(
             ColumnRenameExprTraversal::Normal,
             trigger_table,
             trigger_table_name,
+            is_renaming_trigger_table,
             target_table_name,
             old_col_norm,
             None,
@@ -4097,6 +4198,7 @@ fn apply_trigger_cmd_for_column_rename(
     cmd: &mut ast::TriggerCmd,
     trigger_table: &BTreeTable,
     trigger_table_name: &str,
+    is_renaming_trigger_table: bool,
     target_table_name: &str,
     old_col_norm: &str,
     database_id: usize,
@@ -4141,6 +4243,7 @@ fn apply_trigger_cmd_for_column_rename(
                     ColumnRenameExprTraversal::Normal,
                     trigger_table,
                     trigger_table_name,
+                    is_renaming_trigger_table,
                     target_table_name,
                     old_col_norm,
                     Some(&update_table_name_norm),
@@ -4157,6 +4260,7 @@ fn apply_trigger_cmd_for_column_rename(
                     ColumnRenameExprTraversal::Normal,
                     trigger_table,
                     trigger_table_name,
+                    is_renaming_trigger_table,
                     target_table_name,
                     old_col_norm,
                     Some(&update_table_name_norm),
@@ -4172,6 +4276,7 @@ fn apply_trigger_cmd_for_column_rename(
                     from_clause,
                     trigger_table,
                     trigger_table_name,
+                    is_renaming_trigger_table,
                     target_table_name,
                     old_col_norm,
                     &TargetQualifiers::default(),
@@ -4204,6 +4309,7 @@ fn apply_trigger_cmd_for_column_rename(
                 select,
                 trigger_table,
                 trigger_table_name,
+                is_renaming_trigger_table,
                 target_table_name,
                 old_col_norm,
                 &TargetQualifiers::default(),
@@ -4217,6 +4323,7 @@ fn apply_trigger_cmd_for_column_rename(
                     upsert,
                     trigger_table,
                     trigger_table_name,
+                    is_renaming_trigger_table,
                     target_table_name,
                     tbl_name.as_str(),
                     old_col_norm,
@@ -4237,6 +4344,7 @@ fn apply_trigger_cmd_for_column_rename(
                     ColumnRenameExprTraversal::Normal,
                     trigger_table,
                     trigger_table_name,
+                    is_renaming_trigger_table,
                     target_table_name,
                     old_col_norm,
                     Some(&delete_table_name_norm),
@@ -4252,6 +4360,7 @@ fn apply_trigger_cmd_for_column_rename(
                 select,
                 trigger_table,
                 trigger_table_name,
+                is_renaming_trigger_table,
                 target_table_name,
                 old_col_norm,
                 &TargetQualifiers::default(),
@@ -4271,13 +4380,14 @@ fn validate_trigger_after_column_rename(
     commands: &[ast::TriggerCmd],
     trigger_table: &BTreeTable,
     trigger_table_name: &str,
+    is_renaming_trigger_table: bool,
     target_table_name: &str,
     old_col_norm: &str,
     database_id: usize,
     resolver: &Resolver,
 ) -> Result<()> {
     let mut event = event.clone();
-    if trigger_table_name.eq_ignore_ascii_case(target_table_name) {
+    if is_renaming_trigger_table {
         if let ast::TriggerEvent::UpdateOf(cols) = &mut event {
             for col in cols {
                 if normalize_ident(col.as_str()) == *old_col_norm {
@@ -4295,6 +4405,7 @@ fn validate_trigger_after_column_rename(
             ColumnRenameExprTraversal::Normal,
             trigger_table,
             trigger_table_name,
+            is_renaming_trigger_table,
             target_table_name,
             old_col_norm,
             None,
@@ -4311,6 +4422,7 @@ fn validate_trigger_after_column_rename(
             &mut cmd,
             trigger_table,
             trigger_table_name,
+            is_renaming_trigger_table,
             target_table_name,
             old_col_norm,
             database_id,
@@ -4351,6 +4463,7 @@ fn rewrite_trigger_cmd_for_column_rename(
     cmd: ast::TriggerCmd,
     trigger_table: &BTreeTable,
     trigger_table_name: &str,
+    is_renaming_trigger_table: bool,
     target_table_name: &str,
     old_col_norm: &str,
     new_col_norm: &str,
@@ -4363,6 +4476,7 @@ fn rewrite_trigger_cmd_for_column_rename(
         &mut cmd,
         trigger_table,
         trigger_table_name,
+        is_renaming_trigger_table,
         target_table_name,
         old_col_norm,
         database_id,
@@ -4635,6 +4749,19 @@ impl crate::util::AstVisitor for RenameTableRefCheck<'_> {
     fn report_target_tables(&self) -> bool {
         true
     }
+
+    fn trigger_table(&mut self, trigger: &crate::schema::Trigger) -> Result<()> {
+        // Name a TEMP trigger's own table with the `aux.` its `ON aux.s`
+        // writes, so it is looked up in aux rather than in temp and main.
+        // The qualifier is resolved by name, as SQLite does, so a database
+        // that was detached and attached again is still found.
+        let table_name = ast::Name::exact(trigger.table_name.clone());
+        let name = match trigger.written_table_qualifier(self.resolver.catalog.dialect.as_ref()) {
+            Some(db_name) => ast::QualifiedName::fullname(db_name, table_name),
+            None => ast::QualifiedName::single(table_name),
+        };
+        self.table(&name)
+    }
 }
 
 fn table_reference_exists_after_rename(
@@ -4711,7 +4838,11 @@ fn validate_expr_column_refs_after_drop(
                 altered_database_id,
             );
         }
-        ast::Expr::InSelect { lhs, rhs, .. } => {
+        ast::Expr::InSelect {
+            lhs,
+            rhs,
+            not: _not,
+        } => {
             let lhs_bad = validate_expr_column_refs_after_drop(
                 lhs,
                 visible_columns,
@@ -4775,7 +4906,11 @@ fn validate_expr_column_refs_after_drop(
                 )?;
                 Ok(WalkControl::SkipChildren)
             }
-            ast::Expr::InSelect { lhs, rhs, .. } => {
+            ast::Expr::InSelect {
+                lhs,
+                rhs,
+                not: _not,
+            } => {
                 bad = validate_expr_column_refs_after_drop(
                     lhs,
                     visible_columns,

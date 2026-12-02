@@ -86,6 +86,7 @@ static PG_FUNCS: phf::Map<&'static str, PgFunc> = phf_map! {
     "bit_length" => PgFunc { immutability: Immutability::Always, set_returning: false, aggregate: false },
     "btrim" => PgFunc { immutability: Immutability::Always, set_returning: false, aggregate: false },
     "cbrt" => PgFunc { immutability: Immutability::Always, set_returning: false, aggregate: false },
+    "cardinality" => PgFunc { immutability: Immutability::Always, set_returning: false, aggregate: false },
     "ceil" => PgFunc { immutability: Immutability::Always, set_returning: false, aggregate: false },
     "ceiling" => PgFunc { immutability: Immutability::Always, set_returning: false, aggregate: false },
     "char_length" => PgFunc { immutability: Immutability::Always, set_returning: false, aggregate: false },

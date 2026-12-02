@@ -17,6 +17,93 @@ use turso_ext::{ConstraintOp, ResultCode, VTabCursor, VTabModule, VTable};
 use turso_sqlite::SqliteDialect;
 
 #[test]
+fn native_nan_results_are_null_before_sql_consumes_them() {
+    let conn = connection(
+        OpenOptions::new(Arc::new(SqliteDialect))
+            .extension_function(
+                ExternalFunc::new_native_scalar(
+                    "raw_nan".into(),
+                    FunctionArity::Exact(0),
+                    false,
+                    RawNan,
+                )
+                .unwrap(),
+            )
+            .extension_function(
+                ExternalFunc::new_native_scalar(
+                    "typed_nan".into(),
+                    FunctionArity::Exact(0),
+                    false,
+                    TypedNan,
+                )
+                .unwrap(),
+            ),
+    );
+    assert_eq!(
+        conn.prepare("SELECT raw_nan() IS NULL, typed_nan() IS NULL, coalesce(abs(raw_nan()), 7)")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap(),
+        vec![vec![
+            Value::from_i64(1),
+            Value::from_i64(1),
+            Value::from_i64(7)
+        ]]
+    );
+    conn.execute("CREATE TABLE t(x)").unwrap();
+    conn.execute("CREATE INDEX t_x ON t(x)").unwrap();
+    conn.execute("INSERT INTO t VALUES (raw_nan()), (typed_nan())")
+        .unwrap();
+    assert_eq!(
+        conn.prepare("SELECT count(*) FROM t INDEXED BY t_x WHERE x IS NULL")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap(),
+        vec![vec![Value::from_i64(2)]]
+    );
+    conn.execute("DELETE FROM t WHERE x IS NULL").unwrap();
+    assert_eq!(
+        conn.prepare("PRAGMA integrity_check")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap(),
+        vec![vec![Value::build_text("ok")]]
+    );
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RawNan;
+impl ScalarFunction for RawNan {
+    type Call = Self;
+    fn create_call(&self) -> Result<Self> {
+        Ok(*self)
+    }
+}
+impl ScalarCall for RawNan {
+    type Output = Value;
+    fn step(&mut self, _context: &ScalarFuncContext<'_>, _args: &[Register]) -> IOResultOr<Value> {
+        Ok(IOResult::Done(Value::Numeric(Numeric::Float(
+            turso_core::Double::new(f64::NAN),
+        ))))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TypedNan;
+impl ScalarFunction for TypedNan {
+    type Call = Self;
+    fn create_call(&self) -> Result<Self> {
+        Ok(*self)
+    }
+}
+impl ScalarCall for TypedNan {
+    type Output = f64;
+    fn step(&mut self, _context: &ScalarFuncContext<'_>, _args: &[Register]) -> IOResultOr<f64> {
+        Ok(IOResult::Done(f64::NAN))
+    }
+}
+
+#[test]
 fn native_scalar_accepts_only_declared_argument_counts() {
     for arity in [
         FunctionArity::OneOf(&[]),
@@ -1208,7 +1295,7 @@ fn live_aggregate_accumulators_cannot_be_copied() {
         Value::from_i64(17),
         Value::build_text("aggregate payload"),
     ]));
-    let external = Register::Aggregate(AggContext::External(ExternalAggState {
+    let external = Register::Aggregate(AggContext::External(Box::new(ExternalAggState {
         context: 0,
         state: std::ptr::null_mut(),
         argc: 2,
@@ -1216,7 +1303,7 @@ fn live_aggregate_accumulators_cannot_be_copied() {
         finalize_fn: unused_aggregate_finalize,
         aggregate_destructor: None,
         value_destructor: None,
-    }));
+    })));
     for source in [&builtin, &external, &original] {
         assert!(catch_unwind(AssertUnwindSafe(|| source.try_clone())).is_err());
         let mut destination = Register::Value(Value::from_i64(97));
@@ -1363,11 +1450,7 @@ fn native_module_creation_and_reload_receive_sql_arguments_as_core_values() {
                 "create virtual table reloaded using argument_module{args}"
             )),
             &conn.syms.read(),
-            &mut turso_core::alloc::vec![],
-            &mut turso_core::HashMap::default(),
-            &mut turso_core::HashMap::default(),
-            &mut turso_core::HashMap::default(),
-            &mut turso_core::HashMap::default(),
+            &mut turso_core::schema::UnbuiltViewsAndIndexes::default(),
             &|_| None,
             &SqliteDialect,
         )

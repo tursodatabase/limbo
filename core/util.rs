@@ -14,7 +14,7 @@ use crate::IO;
 use crate::{
     schema::{Column, Index, Schema, Table, Trigger, Type},
     types::{Value, ValueType},
-    LimboError, OpenFlags, Result,
+    EncryptionOpts, LimboError, OpenFlags, Result,
 };
 use either::Either;
 use rustc_hash::FxHashMap as HashMap;
@@ -224,15 +224,19 @@ pub const PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX: &str = "sqlite_autoindex_";
 /// The name of automatic index `index_name` of table `old_table` once the
 /// table is named `new_table`, the tables by the names their schema rows
 /// have; None when the index is not an automatic index of `old_table`.
+/// The case of ASCII letters in `old_table` does not count, because the
+/// index name has the table name as CREATE TABLE wrote it.
 pub fn renamed_automatic_index_name(
     index_name: &str,
     old_table: &str,
     new_table: &str,
 ) -> Option<String> {
-    let ordinal = index_name
-        .strip_prefix(PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX)?
-        .strip_prefix(old_table)?
-        .strip_prefix('_')?;
+    let rest = index_name.strip_prefix(PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX)?;
+    let table = rest.get(..old_table.len())?;
+    if !table.eq_ignore_ascii_case(old_table) {
+        return None;
+    }
+    let ordinal = rest[old_table.len()..].strip_prefix('_')?;
     Some(format!(
         "{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{new_table}_{ordinal}"
     ))
@@ -1018,6 +1022,22 @@ impl<'a> OpenOptions<'a> {
         Ok(opts)
     }
 
+    pub fn encryption_opts(&self) -> Result<Option<EncryptionOpts>> {
+        match (&self.cipher, &self.hexkey) {
+            (Some(cipher), Some(hexkey)) => Ok(Some(EncryptionOpts {
+                cipher: cipher.clone(),
+                hexkey: hexkey.clone(),
+            })),
+            (Some(_), None) => Err(LimboError::InvalidArgument(
+                "hexkey is required when cipher is provided".to_string(),
+            )),
+            (None, Some(_)) => Err(LimboError::InvalidArgument(
+                "cipher is required when hexkey is provided".to_string(),
+            )),
+            (None, None) => Ok(None),
+        }
+    }
+
     pub fn get_flags(&self) -> Result<OpenFlags> {
         // Only use modeof if we're in a mode that can create files
         if self.mode != OpenMode::ReadWriteCreate && self.modeof.is_some() {
@@ -1412,9 +1432,11 @@ pub fn parse_pragma_bool(expr: &Expr) -> Result<bool> {
     ))
 }
 
-/// Extract column name from an expression (e.g., for SELECT clauses)
+/// Extract column name from an expression (e.g., for SELECT clauses).
+/// SQLite's parser keeps no node for parentheses, so `(x)` is named x.
 pub fn extract_column_name_from_expr(expr: impl AsRef<ast::Expr>) -> Option<String> {
-    match expr.as_ref() {
+    let expr = expr.as_ref();
+    match crate::translate::expr::unwrap_parens(expr).unwrap_or(expr) {
         ast::Expr::Id(name) => Some(name.as_str().to_string()),
         ast::Expr::DoublyQualified(_, _, name) | ast::Expr::Qualified(_, name) => {
             Some(normalize_ident(name.as_str()))
@@ -1464,6 +1486,16 @@ pub trait AstVisitor {
     fn report_target_tables(&self) -> bool {
         false
     }
+
+    /// A trigger's own table, when `report_target_tables` is on. By default it
+    /// goes to `table()` by its bare name. `trigger.target_database_id` holds
+    /// the database an `ON db.t` qualifier resolved to, for a visitor that
+    /// needs to look the table up there.
+    fn trigger_table(&mut self, trigger: &Trigger) -> Result<()> {
+        self.table(&ast::QualifiedName::single(ast::Name::exact(
+            trigger.table_name.clone(),
+        )))
+    }
 }
 
 impl<F> AstVisitor for F
@@ -1508,21 +1540,21 @@ impl std::fmt::Display for SchemaExprOwner<'_> {
                 f,
                 "the default of column {} in table {}",
                 column_name(column),
-                table.get_name()
+                table.legacy_name()
             ),
             Self::GeneratedColumn { table, column } => write!(
                 f,
                 "generated column {} in table {}",
                 column_name(column),
-                table.get_name()
+                table.legacy_name()
             ),
             Self::CheckConstraint { table, .. } => {
-                write!(f, "a CHECK constraint in table {}", table.get_name())
+                write!(f, "a CHECK constraint in table {}", table.legacy_name())
             }
             Self::Policy { table, policy } => {
-                write!(f, "policy {} on table {}", policy.name, table.get_name())
+                write!(f, "policy {} on table {}", policy.name, table.legacy_name())
             }
-            Self::Index(index) => write!(f, "index {}", index.name),
+            Self::Index(index) => write!(f, "index {}", index.name.as_str()),
             Self::View(name) => write!(f, "view {name}"),
             Self::MaterializedView(name) => write!(f, "materialized view {name}"),
             Self::Trigger(trigger) => write!(f, "trigger {}", trigger.name),
@@ -1577,7 +1609,7 @@ where
                     })?;
                 }
             }
-            for policy in dialect.row_security_policies(schema, namespace, table.get_name()) {
+            for policy in dialect.row_security_policies(schema, namespace, &table.legacy_name()) {
                 for policy_expr in [&policy.using_expr, &policy.check_expr]
                     .into_iter()
                     .flatten()
@@ -1587,13 +1619,10 @@ where
                     })?;
                 }
             }
-            if let Some(view) = schema.get_materialized_view(namespace, table.get_name()) {
+            if let Some(view) = schema.get_materialized_view(namespace, table.name()) {
+                let name = table.legacy_name();
                 walk_select_expressions(&view.lock().select_stmt, &mut |expr| {
-                    func(
-                        namespace,
-                        SchemaExprOwner::MaterializedView(table.get_name()),
-                        expr,
-                    )
+                    func(namespace, SchemaExprOwner::MaterializedView(&name), expr)
                 })?;
             }
         }
@@ -1737,9 +1766,7 @@ pub fn visit_stmt<V: AstVisitor>(stmt: &ast::Stmt, visitor: &mut V) -> Result<()
 /// when the visitor asks for target tables.
 pub fn visit_trigger<V: AstVisitor>(trigger: &Trigger, visitor: &mut V) -> Result<()> {
     if visitor.report_target_tables() {
-        visitor.table(&ast::QualifiedName::single(ast::Name::exact(
-            trigger.table_name.clone(),
-        )))?;
+        visitor.trigger_table(trigger)?;
     }
     if let Some(when_clause) = &trigger.when_clause {
         visit_expr_with_subqueries(when_clause, visitor)?;
@@ -2523,6 +2550,41 @@ pub mod tests {
         let opts = OpenOptions::parse(uri).unwrap();
         assert_eq!(opts.path, "/home/user/db.sqlite");
         assert_eq!(opts.authority, None);
+    }
+
+    #[test]
+    fn test_uri_encryption_opts_none() {
+        for uri in ["test.db", "file:test.db?mode=ro"] {
+            let opts = OpenOptions::parse(uri).unwrap();
+            assert!(opts.encryption_opts().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn test_uri_encryption_opts_pair() {
+        let opts = OpenOptions::parse("file:test.db?cipher=aegis%32%35%36&hexkey=0011%32%32%33%33")
+            .unwrap();
+        let encryption_opts = opts.encryption_opts().unwrap().unwrap();
+        assert_eq!(encryption_opts.cipher, "aegis256");
+        assert_eq!(encryption_opts.hexkey, "00112233");
+    }
+
+    #[test]
+    fn test_uri_encryption_opts_incomplete() {
+        for (uri, expected) in [
+            (
+                "file:test.db?cipher=aegis256",
+                "hexkey is required when cipher is provided",
+            ),
+            (
+                "file:test.db?hexkey=00112233",
+                "cipher is required when hexkey is provided",
+            ),
+        ] {
+            let opts = OpenOptions::parse(uri).unwrap();
+            let err = opts.encryption_opts().unwrap_err();
+            assert!(matches!(err, LimboError::InvalidArgument(ref message) if message == expected));
+        }
     }
 
     #[test]

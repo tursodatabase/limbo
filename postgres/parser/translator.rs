@@ -11,15 +11,15 @@ use crate::names::{
 };
 use crate::policy_condition::written_condition;
 use crate::sqlstate::{
-    SQLSTATE_DUPLICATE_COLUMN, SQLSTATE_DUPLICATE_OBJECT, SQLSTATE_FEATURE_NOT_SUPPORTED,
-    SQLSTATE_GROUPING_ERROR, SQLSTATE_INVALID_COLUMN_REFERENCE, SQLSTATE_INVALID_ESCAPE_SEQUENCE,
-    SQLSTATE_INVALID_GRANT_OPERATION, SQLSTATE_INVALID_NAME, SQLSTATE_INVALID_OBJECT_DEFINITION,
-    SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_INVALID_RECURSION,
-    SQLSTATE_INVALID_SCHEMA_DEFINITION, SQLSTATE_INVALID_USE_OF_ESCAPE_CHARACTER,
-    SQLSTATE_RESERVED_NAME, SQLSTATE_SYNTAX_ERROR, SQLSTATE_UNDEFINED_COLUMN,
-    SQLSTATE_UNDEFINED_FUNCTION, SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNDEFINED_PARAMETER,
-    SQLSTATE_UNDEFINED_TABLE, SQLSTATE_UNIQUE_VIOLATION, SQLSTATE_WINDOWING_ERROR,
-    SQLSTATE_WRONG_OBJECT_TYPE,
+    SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_DUPLICATE_COLUMN, SQLSTATE_DUPLICATE_OBJECT,
+    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_GROUPING_ERROR, SQLSTATE_INVALID_COLUMN_REFERENCE,
+    SQLSTATE_INVALID_ESCAPE_SEQUENCE, SQLSTATE_INVALID_GRANT_OPERATION, SQLSTATE_INVALID_NAME,
+    SQLSTATE_INVALID_OBJECT_DEFINITION, SQLSTATE_INVALID_PARAMETER_VALUE,
+    SQLSTATE_INVALID_RECURSION, SQLSTATE_INVALID_SCHEMA_DEFINITION,
+    SQLSTATE_INVALID_USE_OF_ESCAPE_CHARACTER, SQLSTATE_RESERVED_NAME, SQLSTATE_SYNTAX_ERROR,
+    SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_FUNCTION, SQLSTATE_UNDEFINED_OBJECT,
+    SQLSTATE_UNDEFINED_PARAMETER, SQLSTATE_UNDEFINED_TABLE, SQLSTATE_UNIQUE_VIOLATION,
+    SQLSTATE_WINDOWING_ERROR, SQLSTATE_WRONG_OBJECT_TYPE,
 };
 use crate::ParseError;
 use pg_query::protobuf::JoinType as PgJoinType;
@@ -127,12 +127,13 @@ impl PostgreSQLTranslator {
         if !range_var.catalogname.is_empty() {
             return Err(ParseError::not_supported("a cross-database reference"));
         }
-        let is_schemata = range_var
-            .schemaname
-            .eq_ignore_ascii_case("information_schema")
-            && range_var.relname.eq_ignore_ascii_case("schemata");
-        let mapped_name = if is_schemata {
-            "pg_information_schema_schemata".to_string()
+        let is_information_schema_view = range_var.schemaname == "information_schema"
+            && matches!(
+                range_var.relname.as_str(),
+                "schemata" | "tables" | "columns"
+            );
+        let mapped_name = if is_information_schema_view {
+            format!("pg_information_schema_{}", range_var.relname)
         } else {
             self.map_table_name(&range_var.relname)
         };
@@ -192,8 +193,6 @@ impl PostgreSQLTranslator {
             | "pg_extension"
             | "pg_tables"
             | "pg_indexes" => table_name.to_string(),
-            "information_schema.tables" => "sqlite_master".to_string(),
-            "information_schema.columns" => "pragma_table_info".to_string(),
             // Default: keep original name
             _ => table_name.to_string(),
         }
@@ -1791,6 +1790,25 @@ impl PostgreSQLTranslator {
                 }
             }
             Some(Node::String(s)) => ast::QualifiedName::single(exact_name(s.sval.clone())),
+            // PostgreSQL never drops the element type here: DROP TYPE on
+            // `t[]` fails because `t` requires its array type, and DROP DOMAIN
+            // on it fails because an array type is not a domain. Turso has no
+            // array types for user-defined types to report these errors on.
+            Some(Node::TypeName(tn)) if !tn.array_bounds.is_empty() => {
+                return Err(ParseError::not_supported(format!(
+                    "DROP {} on an array type",
+                    drop_object_type_name(remove_type)
+                )));
+            }
+            // PostgreSQL looks the type up first and then refuses the modifier
+            // with 42601, so a missing type still gets 42704, or is skipped
+            // with IF EXISTS. The parser cannot tell if the type exists.
+            Some(Node::TypeName(tn)) if !tn.typmods.is_empty() => {
+                return Err(ParseError::not_supported(format!(
+                    "DROP {} with a type modifier",
+                    drop_object_type_name(remove_type)
+                )));
+            }
             Some(Node::TypeName(tn)) => ast::QualifiedName::single(exact_name(object_name(
                 &tn.names,
                 is_default_schema,
@@ -4444,7 +4462,23 @@ impl PostgreSQLTranslator {
             } else {
                 *right
             };
-            return Ok(function_call(func_name, vec![*left, key]));
+            // FIXME(pg-catalog): PostgreSQL refuses a string literal or NULL without a type as the left operand of `->` and `#>` with 42725, because json and jsonb both have the operator. tursopg reads it as json, so that the result has a type and a comparison of the result is checked. Operator resolution in pg_operator replaces this.
+            let document = match *left {
+                literal @ ast::Expr::Literal(ast::Literal::String(_) | ast::Literal::Null)
+                    if matches!(op_name, "->" | "#>") =>
+                {
+                    ast::Expr::Cast {
+                        expr: Box::new(literal),
+                        type_name: Some(ast::Type {
+                            name: "json".to_string(),
+                            size: None,
+                            array_dimensions: 0,
+                        }),
+                    }
+                }
+                left => left,
+            };
+            return Ok(function_call(func_name, vec![document, key]));
         }
 
         // Map PostgreSQL operators to Turso operators
@@ -4742,42 +4776,25 @@ impl PostgreSQLTranslator {
         };
         let lhs = fold_case(self.translate_operand(lexpr)?);
 
-        // A literal pattern becomes GLOB, a core operator that also works in
-        // index expressions, where frontend functions such as textlike() cannot.
-        if let Some(pg_query::protobuf::node::Node::AConst(pg_query::protobuf::AConst {
-            val: Some(pg_query::protobuf::a_const::Val::Sval(pattern)),
-            ..
-        })) = &rexpr.node
+        // The dialect chooses the function that runs `~~` for the types of the
+        // operands: SQLite's own LIKE ignores case and has no default escape
+        // character.
+        let rhs = self.translate_operand(rexpr)?;
+        if self.translating_index.get()
+            && matches!(&rhs, ast::Expr::FunctionCall { name, .. } if name.as_str().eq_ignore_ascii_case("like_escape"))
         {
-            if let Some(glob) = like_pattern_to_glob(&pattern.sval) {
-                return Ok(ast::Expr::Like {
-                    lhs: Box::new(lhs),
-                    not,
-                    op: ast::LikeOperator::Glob,
-                    rhs: Box::new(fold_case(ast::Expr::Literal(ast::Literal::String(
-                        format!("'{}'", glob.replace('\'', "''")),
-                    )))),
-                    escape: None,
-                });
-            }
-        }
-
-        if self.translating_index.get() {
-            return Err(ParseError::sqlstate(SQLSTATE_FEATURE_NOT_SUPPORTED,
-                "CREATE INDEX supports LIKE and ILIKE only with a string-literal pattern that does not use ESCAPE or end with the escape character".to_string(),
+            return Err(ParseError::sqlstate(
+                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                "CREATE INDEX does not support LIKE with ESCAPE".to_string(),
             ));
         }
-
-        // SQLite's LIKE ignores case and has no default escape character, so
-        // other PostgreSQL LIKE patterns run through the frontend's textlike() function.
-        let call = function_call(
-            "textlike",
-            vec![lhs, fold_case(self.translate_operand(rexpr)?)],
-        );
-        Ok(if not {
-            ast::Expr::Unary(ast::UnaryOperator::Not, Box::new(call))
-        } else {
-            call
+        let rhs = fold_case(rhs);
+        Ok(ast::Expr::Like {
+            lhs: Box::new(lhs),
+            not,
+            op: ast::LikeOperator::Like,
+            rhs: Box::new(rhs),
+            escape: None,
         })
     }
 
@@ -4854,6 +4871,17 @@ impl PostgreSQLTranslator {
                 "substring() with a regular expression or SIMILAR pattern",
             ));
         }
+        // A call with another number of arguments finds no function, which is
+        // the error PostgreSQL reports first.
+        if polymorphic_argument_counts(&func_name)
+            .is_some_and(|counts| counts.contains(&func_call.args.len()))
+            && is_untyped_literal(&func_call.args[0])
+        {
+            return Err(ParseError::sqlstate(
+                SQLSTATE_DATATYPE_MISMATCH,
+                "could not determine polymorphic type because input has type unknown",
+            ));
+        }
         if func_call.func_variadic {
             return Err(ParseError::not_supported("a VARIADIC function argument")
                 .with_hint("Pass the array elements as separate arguments."));
@@ -4887,11 +4915,29 @@ impl PostgreSQLTranslator {
         }
 
         // Translate function arguments
-        let args = func_call
+        let mut args = func_call
             .args
             .iter()
             .map(|arg| Ok(Box::new(self.translate_expr(arg)?)))
             .collect::<Result<Vec<_>, ParseError>>()?;
+        // FIXME(pg-catalog): This hand-codes the first entry of proargtypes of jsonb_extract_path in pg_proc, which is jsonb: PostgreSQL reads a string literal or NULL without a type there as jsonb. Function resolution in pg_proc replaces this.
+        if func_name.eq_ignore_ascii_case("jsonb_extract_path") {
+            if let Some(document) = args.first_mut() {
+                if matches!(
+                    **document,
+                    ast::Expr::Literal(ast::Literal::String(_) | ast::Literal::Null)
+                ) {
+                    *document = Box::new(ast::Expr::Cast {
+                        expr: document.clone(),
+                        type_name: Some(ast::Type {
+                            name: "jsonb".to_string(),
+                            size: None,
+                            array_dimensions: 0,
+                        }),
+                    });
+                }
+            }
+        }
 
         let distinctness = if func_call.agg_distinct {
             Some(ast::Distinctness::Distinct)
@@ -6952,6 +6998,7 @@ pub fn is_catalog_table_name(name: &str) -> bool {
             | "pg_collation"
             | "pg_attrdef"
             | "pg_description"
+            | "pg_enum"
             | "pg_seclabels"
             | "pg_publication"
             | "pg_publication_namespace"
@@ -8170,12 +8217,18 @@ fn pg_type_name_to_ast_type(
         ("TIME", _) => "time",
         ("TIMESTAMP", _) => "timestamp",
         ("TIMESTAMPTZ", _) => "timestamptz",
+        // A json or jsonb value is checked and stored as a column of the type
+        // does, and the cast gives the value that type, which to_json() and
+        // the operators read.
+        ("JSON", false) => "json",
+        ("JSONB", false) => "jsonb",
         // For CAST expressions, map all text-like PG types to TEXT.
         (
             "TEXT" | "VARCHAR" | "CHAR" | "BPCHAR" | "NAME" | "UUID" | "INET" | "JSON" | "JSONB"
             | "XML" | "CIDR" | "MACADDR" | "BIT" | "VARBIT" | "TSVECTOR" | "TSQUERY",
             _,
         ) => "TEXT",
+        ("BYTEA", false) => "bytea",
         ("BYTEA" | "BLOB", _) => "BLOB",
         _ => &pg_type,
     };
@@ -10605,43 +10658,6 @@ fn exact_name(name: impl Into<String>) -> ast::Name {
     ast::Name::exact(name.into())
 }
 
-/// SQLite's default SQLITE_MAX_LIKE_PATTERN_LENGTH, which core enforces on
-/// GLOB patterns.
-const SQLITE_MAX_LIKE_PATTERN_LENGTH: usize = 50000;
-
-/// PostgreSQL's LIKE is case-sensitive like GLOB. `%` and `_` become `*` and
-/// `?`, and a character escaped with `\` or special to GLOB is matched literally.
-/// Returns None when GLOB cannot express the pattern: it ends with the escape
-/// character, which is an error only once matching reaches it, or it grows past
-/// SQLite's pattern length limit because each literal `*`, `?` and `[` takes
-/// three bytes in GLOB.
-fn like_pattern_to_glob(pattern: &str) -> Option<String> {
-    let mut glob = String::with_capacity(pattern.len());
-    let mut chars = pattern.chars();
-    while let Some(c) = chars.next() {
-        let literal = match c {
-            '%' => {
-                glob.push('*');
-                continue;
-            }
-            '_' => {
-                glob.push('?');
-                continue;
-            }
-            '\\' => chars.next()?,
-            c => c,
-        };
-        if matches!(literal, '*' | '?' | '[') {
-            glob.push('[');
-            glob.push(literal);
-            glob.push(']');
-        } else {
-            glob.push(literal);
-        }
-    }
-    (glob.len() <= SQLITE_MAX_LIKE_PATTERN_LENGTH).then_some(glob)
-}
-
 /// The pattern and ESCAPE string of a SIMILAR TO, when both are string
 /// literals. pg_query passes them as the arguments of
 /// similar_to_escape(pattern[, escape]); without ESCAPE, `\` is the escape.
@@ -11127,6 +11143,37 @@ fn is_text_pattern(node: &pg_query::protobuf::Node) -> bool {
             .any(|n| matches!(&n.node, Some(Node::String(s)) if s.sval == "||")),
         _ => false,
     }
+}
+
+/// The numbers of arguments that the function `name` takes, when its first
+/// parameter is polymorphic: PostgreSQL takes its type from the argument.
+// FIXME(pg-catalog): This hand-codes the proargtypes of to_json and to_jsonb
+// in pg_proc, which are (anyelement), and of array_to_json, which are
+// (anyarray) and (anyarray, boolean). Function resolution in pg_proc, which
+// refuses an argument of the type unknown for a polymorphic parameter,
+// replaces this list.
+fn polymorphic_argument_counts(name: &str) -> Option<std::ops::RangeInclusive<usize>> {
+    match name.to_ascii_lowercase().as_str() {
+        "to_json" | "to_jsonb" => Some(1..=1),
+        "array_to_json" => Some(1..=2),
+        _ => None,
+    }
+}
+
+/// Whether `node` is a quoted literal or NULL without a type. PostgreSQL gives
+/// such a literal the type unknown until something decides its type.
+fn is_untyped_literal(node: &pg_query::protobuf::Node) -> bool {
+    use pg_query::protobuf::node::Node;
+    matches!(
+        &node.node,
+        Some(Node::AConst(pg_query::protobuf::AConst {
+            isnull: true,
+            ..
+        })) | Some(Node::AConst(pg_query::protobuf::AConst {
+            val: Some(pg_query::protobuf::a_const::Val::Sval(_)),
+            ..
+        }))
+    )
 }
 
 /// The error PostgreSQL reports for `f(*)` when the function named by
@@ -11973,15 +12020,15 @@ mod tests {
         let ast::Expr::Like {
             lhs,
             not: false,
-            op: ast::LikeOperator::Glob,
+            op: ast::LikeOperator::Like,
             rhs,
             escape: None,
         } = &where_expr
         else {
-            panic!("Expected GLOB expression but got: {where_expr:?}");
+            panic!("Expected LIKE expression but got: {where_expr:?}");
         };
         assert!(matches!(**lhs, ast::Expr::Id(_)));
-        assert!(matches!(&**rhs, ast::Expr::Literal(ast::Literal::String(p)) if p == "'John*'"));
+        assert!(matches!(&**rhs, ast::Expr::Literal(ast::Literal::String(p)) if p == "'John%'"));
     }
 
     #[test]
@@ -11989,39 +12036,130 @@ mod tests {
         let where_expr = where_clause_of("SELECT * FROM users WHERE name NOT LIKE 'sqlite\\_%'");
         let ast::Expr::Like {
             not: true,
-            op: ast::LikeOperator::Glob,
+            op: ast::LikeOperator::Like,
             rhs,
             ..
         } = &where_expr
         else {
-            panic!("Expected NOT GLOB expression but got: {where_expr:?}");
+            panic!("Expected NOT LIKE expression but got: {where_expr:?}");
         };
-        assert!(matches!(&**rhs, ast::Expr::Literal(ast::Literal::String(p)) if p == "'sqlite_*'"));
+        assert!(
+            matches!(&**rhs, ast::Expr::Literal(ast::Literal::String(p)) if p == "'sqlite\\_%'")
+        );
     }
 
     #[test]
     fn test_like_with_column_pattern_translation() {
         let where_expr = where_clause_of("SELECT * FROM users WHERE name NOT LIKE pattern");
-        let ast::Expr::Unary(ast::UnaryOperator::Not, inner) = &where_expr else {
-            panic!("Expected NOT textlike() but got: {where_expr:?}");
+        let ast::Expr::Like {
+            not: true,
+            op: ast::LikeOperator::Like,
+            rhs,
+            ..
+        } = &where_expr
+        else {
+            panic!("Expected NOT LIKE expression but got: {where_expr:?}");
         };
+        assert!(matches!(**rhs, ast::Expr::Id(_)));
+    }
+
+    fn without_parentheses(expr: &ast::Expr) -> &ast::Expr {
+        match expr {
+            ast::Expr::Parenthesized(inner) if inner.len() == 1 => without_parentheses(&inner[0]),
+            other => other,
+        }
+    }
+
+    fn index_where_clause_of(sql: &str) -> Result<ast::Expr, ParseError> {
+        let translator = PostgreSQLTranslator::new();
+        let parsed = crate::parse(sql).unwrap();
+        let ast::Stmt::CreateIndex { where_clause, .. } = translator.translate(&parsed)? else {
+            panic!("Expected CreateIndex statement");
+        };
+        Ok(*where_clause.expect("Expected a predicate"))
+    }
+
+    #[test]
+    fn test_like_in_an_index_is_the_node_of_a_query() {
+        let in_index = index_where_clause_of(
+            "CREATE INDEX i ON users (id) WHERE name LIKE 'John%' AND name NOT LIKE 'a\\_b'",
+        )
+        .unwrap();
+        let in_query = where_clause_of(
+            "SELECT * FROM users WHERE name LIKE 'John%' AND name NOT LIKE 'a\\_b'",
+        );
+        let (
+            ast::Expr::Binary(left, ast::Operator::And, right),
+            ast::Expr::Binary(q_left, _, q_right),
+        ) = (&in_index, &in_query)
+        else {
+            panic!("Expected AND but got: {in_index:?} and {in_query:?}");
+        };
+        assert!(matches!(
+            without_parentheses(left),
+            ast::Expr::Like {
+                not: false,
+                op: ast::LikeOperator::Like,
+                ..
+            }
+        ));
+        assert!(matches!(
+            without_parentheses(right),
+            ast::Expr::Like {
+                not: true,
+                op: ast::LikeOperator::Like,
+                ..
+            }
+        ));
+        assert_eq!(without_parentheses(left), without_parentheses(q_left));
+        assert_eq!(without_parentheses(right), without_parentheses(q_right));
+    }
+
+    #[test]
+    fn test_like_in_an_index_takes_a_computed_pattern() {
+        let where_expr =
+            index_where_clause_of("CREATE INDEX i ON users (id) WHERE name LIKE 'a' || '%'")
+                .unwrap();
+        assert!(matches!(
+            without_parentheses(&where_expr),
+            ast::Expr::Like {
+                op: ast::LikeOperator::Like,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn test_like_in_an_index_with_escape_is_refused() {
+        let error =
+            index_where_clause_of("CREATE INDEX i ON users (id) WHERE name LIKE 'a#_c' ESCAPE '#'")
+                .unwrap_err();
         assert!(
-            matches!(&**inner, ast::Expr::FunctionCall { name, .. } if name.as_str() == "textlike"),
-            "Expected textlike() call but got: {inner:?}"
+            error
+                .to_string()
+                .contains("CREATE INDEX does not support LIKE with ESCAPE"),
+            "{error}"
         );
     }
 
     #[test]
-    fn test_like_pattern_too_long_for_glob_uses_textlike() {
-        let sql = format!(
-            "SELECT * FROM users WHERE name LIKE '{}'",
-            "*".repeat(16667)
-        );
-        let where_expr = where_clause_of(&sql);
-        assert!(
-            matches!(&where_expr, ast::Expr::FunctionCall { name, .. } if name.as_str() == "textlike"),
-            "Expected textlike() call but got: {where_expr:?}"
-        );
+    fn test_ilike_translation_folds_case_of_both_sides() {
+        let where_expr = where_clause_of("SELECT * FROM users WHERE name ILIKE 'John%'");
+        let ast::Expr::Like {
+            lhs,
+            op: ast::LikeOperator::Like,
+            rhs,
+            ..
+        } = &where_expr
+        else {
+            panic!("Expected LIKE expression but got: {where_expr:?}");
+        };
+        for side in [lhs, rhs] {
+            assert!(
+                matches!(&**side, ast::Expr::FunctionCall { name, .. } if name.as_str() == "lower"),
+                "Expected lower() call but got: {side:?}"
+            );
+        }
     }
 
     #[test]
@@ -14196,6 +14334,23 @@ mod tests {
             err.contains("not supported") && err.contains(needle),
             "{sql}: expected a not-supported error mentioning {needle:?}, got: {err}"
         );
+    }
+
+    #[test]
+    fn a_quoted_information_schema_name_in_another_case_is_not_the_information_schema() {
+        for sql in [
+            "SELECT * FROM \"INFORMATION_SCHEMA\".tables",
+            "SELECT * FROM information_schema.\"Tables\"",
+        ] {
+            let parsed = crate::parse(sql).unwrap();
+            let translated = PostgreSQLTranslator::new()
+                .translate_with_prereqs(&parsed)
+                .unwrap();
+            assert!(
+                !format!("{translated:?}").contains("pg_information_schema_"),
+                "{sql}: {translated:?}"
+            );
+        }
     }
 
     fn assert_rejected(sql: &str, needle: &str) {

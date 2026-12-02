@@ -155,9 +155,192 @@ mod tests {
         conn.close().unwrap();
     }
 
+    /// A database with the numerics 1.5 and 2.5 in the stored form of
+    /// version 1, in the column `n` of `t`. SQLite writes the blobs, because
+    /// the numeric type does not take a blob.
+    fn database_with_version_1_numerics(n_constraint: &str) -> (TempDatabase, TempDir) {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("version1.db");
+        let sqlite = rusqlite::Connection::open(&path).unwrap();
+        sqlite.pragma_update(None, "journal_mode", "wal").unwrap();
+        sqlite
+            .execute_batch(&format!(
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, n BLOB {n_constraint}) STRICT;
+                 INSERT INTO t VALUES (1, x'01000100000000000000010000000F000000');
+                 INSERT INTO t VALUES (2, x'010001000000000000000100000019000000');
+                 PRAGMA writable_schema = ON;
+                 UPDATE sqlite_schema SET sql = replace(sql, 'n BLOB', 'n numeric(10,2)');"
+            ))
+            .unwrap();
+        drop(sqlite);
+        let db = TempDatabase::new_with_existent_with_opts(
+            &path,
+            turso_core::DatabaseOpts::new().with_custom_types(true),
+        );
+        (db, dir)
+    }
+
+    #[test]
+    fn numerics_stored_in_version_1_fail_and_are_not_ordered_as_blobs() {
+        const SQLITE_CORRUPT: i32 = 11;
+        let statements = |indexed: bool| {
+            let mut statements = vec![
+                "SELECT n FROM t",
+                "SELECT id FROM t WHERE n = '1.5'",
+                "SELECT id FROM t WHERE n > 1",
+                "SELECT count(*) FROM t GROUP BY n",
+                "SELECT DISTINCT n FROM t",
+                "SELECT max(n) FROM t",
+                "SELECT a.id FROM t a JOIN t b ON a.n = b.n",
+                "CREATE INDEX t_n_id ON t(n, id)",
+            ];
+            if indexed {
+                statements.extend([
+                    "INSERT INTO t VALUES (3, '1.5')",
+                    "INSERT INTO t VALUES (3, '7')",
+                    "UPDATE t SET n = 9 WHERE id = 1",
+                    "DELETE FROM t WHERE id = 1",
+                    "PRAGMA integrity_check",
+                ]);
+            } else {
+                statements.extend([
+                    "SELECT id FROM t ORDER BY n",
+                    "SELECT id FROM t ORDER BY n DESC LIMIT 1",
+                ]);
+            }
+            statements
+        };
+        for (n_constraint, indexed) in [("", false), ("UNIQUE", true)] {
+            let (db, _dir) = database_with_version_1_numerics(n_constraint);
+            let conn = db.connect_limbo();
+            for sql in statements(indexed) {
+                let error = conn.execute(sql).expect_err(sql);
+                assert_eq!(
+                    error.to_string(),
+                    "Corrupt database: unsupported numeric blob version: 1",
+                    "{n_constraint}: {sql}"
+                );
+                assert_eq!(error.sqlite_result_code(), SQLITE_CORRUPT, "{sql}");
+            }
+            let ids: Vec<(i64,)> = conn.exec_rows("SELECT id FROM t ORDER BY id");
+            assert_eq!(ids, vec![(1,), (2,)], "{n_constraint}");
+        }
+    }
+
+    #[test]
+    fn numeric_errors_follow_the_conflict_clause_as_other_type_errors_do() {
+        const SQLITE_CONSTRAINT: i32 = 19;
+        let outcomes = |ty: &str, good: &str, bad: &str| {
+            let db = TempDatabase::builder()
+                .with_opts(turso_core::DatabaseOpts::new().with_custom_types(true))
+                .build();
+            let conn = db.connect_limbo();
+            let count = |table: &str| -> i64 {
+                let rows: Vec<(i64,)> = conn.exec_rows(&format!("SELECT count(*) FROM {table}"));
+                rows[0].0
+            };
+            let fails = |sql: &str| {
+                let error = conn.execute(sql).unwrap_err();
+                assert_eq!(error.sqlite_result_code(), SQLITE_CONSTRAINT, "{ty}: {sql}");
+            };
+            conn.execute(format!(
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, v {ty}) STRICT"
+            ))
+            .unwrap();
+            conn.execute(format!(
+                "CREATE TABLE log(id INTEGER PRIMARY KEY, v {ty}) STRICT"
+            ))
+            .unwrap();
+            conn.execute("CREATE TABLE src(id INTEGER PRIMARY KEY)")
+                .unwrap();
+            conn.execute(format!(
+                "CREATE TRIGGER tr AFTER INSERT ON src BEGIN INSERT INTO log VALUES \
+                 (NEW.id, CASE WHEN NEW.id = 2 THEN {bad} ELSE {good} END); END"
+            ))
+            .unwrap();
+            let mut counts = Vec::new();
+            fails(&format!("INSERT INTO t VALUES (1, {good}), (2, {bad})"));
+            counts.push(count("t"));
+            fails(&format!(
+                "INSERT OR FAIL INTO t VALUES (1, {good}), (2, {bad})"
+            ));
+            counts.push(count("t"));
+            fails(&format!(
+                "INSERT OR IGNORE INTO t VALUES (4, {good}), (5, {bad})"
+            ));
+            counts.push(count("t"));
+            conn.execute("BEGIN").unwrap();
+            conn.execute(format!("INSERT INTO t VALUES (10, {good})"))
+                .unwrap();
+            fails(&format!(
+                "INSERT OR ROLLBACK INTO t VALUES (11, {good}), (12, {bad})"
+            ));
+            assert!(
+                conn.get_auto_commit(),
+                "{ty}: OR ROLLBACK ends the transaction"
+            );
+            counts.push(count("t"));
+            conn.execute("BEGIN").unwrap();
+            conn.execute(format!("INSERT INTO t VALUES (20, {good})"))
+                .unwrap();
+            fails(&format!(
+                "INSERT OR FAIL INTO t VALUES (21, {good}), (22, {bad})"
+            ));
+            fails(&format!("INSERT INTO t VALUES (23, {good}), (24, {bad})"));
+            conn.execute("COMMIT").unwrap();
+            counts.push(count("t"));
+            fails("INSERT INTO src VALUES (1), (2), (3)");
+            counts.extend([count("src"), count("log")]);
+            conn.execute("INSERT OR IGNORE INTO src VALUES (1), (2), (3)")
+                .unwrap();
+            counts.extend([count("src"), count("log")]);
+            fails(&format!("UPDATE OR FAIL t SET v = {bad}"));
+            let kept: Vec<(i64,)> =
+                conn.exec_rows(&format!("SELECT count(*) FROM t WHERE v = {good}"));
+            counts.push(kept[0].0);
+            counts
+        };
+        let expected = vec![0, 1, 1, 1, 3, 0, 0, 3, 2, 3];
+        assert_eq!(outcomes("inet", "'1.2.3.4'", "'abc'"), expected);
+        assert_eq!(outcomes("numeric(5,2)", "'1.5'", "'abc'"), expected);
+        assert_eq!(outcomes("numeric(5,2)", "'1.5'", "'99999'"), expected);
+        assert_eq!(outcomes("numeric(5,2)", "'1.5'", "'Infinity'"), expected);
+    }
+
     /// Custom types must be loaded from __turso_internal_types when reopening
     /// a database. Without this, SELECT returns raw encoded values and PRAGMA
     /// list_types omits user-defined types.
+    #[test]
+    fn test_create_type_as_enum_is_refused_as_not_supported() {
+        let opts = turso_core::DatabaseOpts::new().with_custom_types(true);
+        let db = TempDatabase::builder().with_opts(opts).build();
+        let conn = db.connect_limbo();
+        let error = conn
+            .execute("CREATE TYPE mood AS ENUM ('sad' = 3, 'ok')")
+            .unwrap_err();
+        let turso_core::LimboError::Dialect(error) = error else {
+            panic!("expected a dialect error, got {error:?}");
+        };
+        assert_eq!(error.code, "0A000");
+        assert_eq!(
+            error.message,
+            "CREATE TYPE ... AS ENUM is not supported yet"
+        );
+    }
+
+    #[test]
+    fn test_refused_create_type_as_enum_leaves_the_transaction_usable() {
+        let opts = turso_core::DatabaseOpts::new().with_custom_types(true);
+        let db = TempDatabase::builder().with_opts(opts).build();
+        let conn = db.connect_limbo();
+        conn.execute("BEGIN").unwrap();
+        conn.execute("CREATE TYPE mood AS ENUM ('sad')")
+            .unwrap_err();
+        conn.execute("CREATE TABLE t(x)").unwrap();
+        conn.execute("COMMIT").unwrap();
+        conn.execute("INSERT INTO t VALUES (1)").unwrap();
+    }
+
     #[test]
     fn test_custom_types_persist_across_reopen() {
         let temp_dir = TempDir::new().unwrap();
@@ -203,6 +386,120 @@ mod tests {
 
             conn.close().unwrap();
         }
+    }
+
+    /// The types table declares `name TEXT PRIMARY KEY`, so SQLite expects
+    /// its automatic index in `sqlite_schema` with one entry per type, after
+    /// each CREATE and DROP of a type or domain.
+    #[test]
+    fn test_types_table_has_its_primary_key_index() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("types_table_index.db");
+        {
+            let db = TempDatabase::new_with_existent_with_opts(
+                &path,
+                turso_core::DatabaseOpts::new().with_custom_types(true),
+            );
+            let conn = db.connect_limbo();
+            for sql in [
+                "CREATE DOMAIN pos AS integer CHECK (value > 0)",
+                "CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100",
+                "CREATE DOMAIN short AS text",
+                "DROP DOMAIN pos",
+                "DROP TYPE cents",
+                "CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100",
+            ] {
+                conn.execute(sql).unwrap();
+            }
+            conn.close().unwrap();
+        }
+        let sqlite = rusqlite::Connection::open(&path).unwrap();
+        let index_names: Vec<String> = sqlite
+            .prepare("SELECT name FROM sqlite_schema WHERE type = 'index'")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            index_names,
+            vec!["sqlite_autoindex___turso_internal_types_1"]
+        );
+        let integrity: String = sqlite
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        for (name, count) in [("pos", 0), ("cents", 1), ("short", 1)] {
+            let found: i64 = sqlite
+                .query_row(
+                    "SELECT count(*) FROM __turso_internal_types WHERE name = ?1",
+                    [name],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(found, count, "{name}");
+        }
+    }
+
+    /// The index of the types table keeps names unique even for a row that
+    /// the schema of the connection does not know.
+    #[test]
+    fn test_create_type_fails_when_types_table_has_its_name() {
+        let db = TempDatabase::builder()
+            .with_opts(turso_core::DatabaseOpts::new().with_custom_types(true))
+            .build();
+        let conn = db.connect_limbo();
+        conn.execute("CREATE DOMAIN a AS integer").unwrap();
+        conn.start_nested();
+        let stmt = conn.prepare("UPDATE __turso_internal_types SET name = 'b'");
+        conn.end_nested();
+        stmt.unwrap().run_ignore_rows().unwrap();
+
+        let err = conn.execute("CREATE DOMAIN b AS text").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("UNIQUE constraint failed: __turso_internal_types.name"),
+            "{err}"
+        );
+        let rows: Vec<(String,)> = conn.exec_rows("SELECT name FROM __turso_internal_types");
+        assert_eq!(rows, vec![("b".to_string(),)]);
+        let integrity: Vec<(String,)> = conn.exec_rows("PRAGMA integrity_check");
+        assert_eq!(integrity, vec![("ok".to_string(),)]);
+    }
+
+    /// A types table that an older version created has no index. Types are
+    /// still created and dropped in it, and the file stays as it was.
+    #[test]
+    fn test_types_table_without_index_from_older_version() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("types_table_without_index.db");
+        // Write the file with SQLite and not with Turso: SQLite cannot update
+        // the page checksums that Turso writes with the `checksum` feature.
+        // SQLite makes the index of a PRIMARY KEY, so create the table without
+        // it and then change its SQL to what older versions wrote.
+        {
+            let sqlite = rusqlite::Connection::open(&path).unwrap();
+            sqlite
+                .execute_batch(
+                    "CREATE TABLE __turso_internal_types(name TEXT, sql TEXT);
+                     INSERT INTO __turso_internal_types
+                      VALUES ('pos', 'CREATE DOMAIN pos AS integer');
+                     PRAGMA writable_schema = ON;
+                     UPDATE sqlite_schema
+                      SET sql = 'CREATE TABLE __turso_internal_types(name TEXT PRIMARY KEY, sql TEXT)'
+                      WHERE name = '__turso_internal_types';",
+                )
+                .unwrap();
+        }
+        let db = TempDatabase::new_with_existent_with_opts(
+            &path,
+            turso_core::DatabaseOpts::new().with_custom_types(true),
+        );
+        let conn = db.connect_limbo();
+        conn.execute("CREATE DOMAIN neg AS integer").unwrap();
+        conn.execute("DROP DOMAIN pos").unwrap();
+        let rows: Vec<(String,)> = conn.exec_rows("SELECT name FROM __turso_internal_types");
+        assert_eq!(rows, vec![("neg".to_string(),)]);
     }
 
     /// Indexes on custom-type columns must keep their order after reopening:

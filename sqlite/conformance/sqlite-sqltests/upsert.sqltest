@@ -1460,35 +1460,40 @@ expect {
 }
 
 # With an upsert clause that does not target the rowid, the INTEGER PRIMARY
-# KEY ON CONFLICT REPLACE check runs right after the upsert target indexes,
-# before the other indexes: the old row is deleted before `a` is checked.
+# KEY ON CONFLICT REPLACE check still runs after all other constraint checks,
+# so an IGNORE or ABORT on another index fires before the old row is deleted.
+# SQLite 3.50.4 checks the rowid right after the upsert target indexes. When a
+# later IGNORE then skips the row, it has removed the old row's index entries
+# but kept the row, so integrity_check fails (see
+# upsert-do-nothing-rowid-replace-runs-after-other-index-ignore). The tests of
+# this order follow SQLite 3.54.1, the first release that defers the rowid check.
 @cross-check-integrity
-test upsert-rowid-replace-runs-before-other-index-ignore {
+@skip-if sqlite "SQLite 3.50.4 checks the rowid REPLACE before the other indexes; SQLite 3.54.1 defers it"
+test upsert-rowid-replace-runs-after-other-index-ignore {
     CREATE TABLE u(id INTEGER PRIMARY KEY ON CONFLICT REPLACE, a UNIQUE ON CONFLICT IGNORE, b UNIQUE, n);
     INSERT INTO u VALUES(0,0,0,0);
     INSERT INTO u VALUES(0,0,4,0) ON CONFLICT(b) DO UPDATE SET n=n+1;
     SELECT * FROM u;
 }
 expect {
-    0|0|4|0
+    0|0|0|0
 }
 
+# Follows SQLite 3.54.1, which defers the rowid REPLACE (see above).
 @cross-check-integrity
-test upsert-rowid-replace-runs-before-other-index-abort {
+@skip-if sqlite "SQLite 3.50.4 checks the rowid REPLACE before the other indexes; SQLite 3.54.1 defers it"
+test upsert-rowid-replace-runs-after-other-index-abort {
     CREATE TABLE u(id INTEGER PRIMARY KEY ON CONFLICT REPLACE, a UNIQUE, b UNIQUE, n);
     INSERT INTO u VALUES(0,0,0,0);
     INSERT INTO u VALUES(0,0,4,0) ON CONFLICT(b) DO UPDATE SET n=n+1;
-    SELECT * FROM u;
 }
-expect {
-    0|0|4|0
+expect error {
+    UNIQUE constraint failed: u.a
 }
 
-# The rowid REPLACE delete has already run when `a` conflicts with another row
-# and IGNORE skips the new row. The foreign key makes SQLite delete the whole
-# old row; without one it removes only the old row's index entries, which
-# leaves its indexes out of step with the table.
+# Follows SQLite 3.54.1, which defers the rowid REPLACE (see above).
 @cross-check-integrity
+@skip-if sqlite "SQLite 3.50.4 checks the rowid REPLACE before the other indexes; SQLite 3.54.1 defers it"
 test upsert-rowid-replace-then-other-index-ignore-on-other-row {
     PRAGMA foreign_keys=ON;
     CREATE TABLE u(id INTEGER PRIMARY KEY ON CONFLICT REPLACE, a UNIQUE ON CONFLICT IGNORE, b UNIQUE, n);
@@ -1501,8 +1506,38 @@ test upsert-rowid-replace-then-other-index-ignore-on-other-row {
 }
 expect {
     0|0|0|0
+    1|1|1|1
     2|2|2|2
-    NULL
+    1
+}
+
+# Follows SQLite 3.54.1. SQLite 3.50.4 removes row 2's index entries and then
+# skips the new row on the IGNORE of b, so integrity_check fails.
+@cross-check-integrity
+@skip-if sqlite "SQLite 3.50.4 checks the rowid REPLACE before the other indexes; SQLite 3.54.1 defers it"
+test upsert-do-nothing-rowid-replace-runs-after-other-index-ignore {
+    CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT REPLACE, b UNIQUE ON CONFLICT IGNORE, c UNIQUE);
+    INSERT INTO t VALUES (1,'x',1),(2,'y',2);
+    INSERT INTO t VALUES (2,'x',3) ON CONFLICT(c) DO NOTHING;
+    SELECT * FROM t ORDER BY a;
+}
+expect {
+    1|x|1
+    2|y|2
+}
+
+# The deferred rowid REPLACE deletes the old row when no other constraint
+# stops the new row.
+@cross-check-integrity
+test upsert-do-nothing-deferred-rowid-replace-replaces-row {
+    CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT REPLACE, b UNIQUE ON CONFLICT IGNORE, c UNIQUE);
+    INSERT INTO t VALUES (1,'x',1),(2,'y',2);
+    INSERT INTO t VALUES (2,'z',3) ON CONFLICT(c) DO NOTHING;
+    SELECT * FROM t ORDER BY a;
+}
+expect {
+    1|x|1
+    2|z|3
 }
 
 # An INTEGER PRIMARY KEY is stored only as the rowid, with NULL in its record
@@ -1599,4 +1634,26 @@ test upsert-excluded-reads-the-generated-rowid {
 }
 expect {
     1|10|b22
+}
+
+@cross-check-integrity
+test upsert-excluded-reads-a-column-named-rowid {
+    CREATE TABLE p(a INTEGER PRIMARY KEY, rowid TEXT);
+    INSERT INTO p VALUES (1, 'x');
+    INSERT INTO p VALUES (1, 'y') ON CONFLICT DO UPDATE SET rowid = excluded.rowid;
+    SELECT * FROM p;
+}
+expect {
+    1|y
+}
+
+@cross-check-integrity
+test upsert-do-update-reads-a-column-named-oid {
+    CREATE TABLE p(a INTEGER PRIMARY KEY, oid TEXT, b TEXT);
+    INSERT INTO p VALUES (1, 'x', 'b');
+    INSERT INTO p VALUES (1, 'y', 'c') ON CONFLICT DO UPDATE SET oid = excluded.oid || p.oid || oid, b = excluded.rowid || p._rowid_ || rowid;
+    SELECT * FROM p;
+}
+expect {
+    1|yxx|111
 }

@@ -78,6 +78,31 @@ expect error {
     FOREIGN KEY constraint failed
 }
 
+# An FK action finds the child rows with `OLD.parent_col = child_col`. When the
+# parent column is the rowid, OLD.parent_col has INTEGER affinity, so the text
+# '1' in an untyped child column matches the parent key 1.
+@cross-check-integrity
+test fk-actions-rowid-parent-find-text-child {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY, b, UNIQUE(id, b));
+    CREATE TABLE c_cascade(x REFERENCES p(id) ON DELETE CASCADE);
+    CREATE TABLE c_set_null(x REFERENCES p(id) ON DELETE SET NULL);
+    CREATE TABLE c_update(x REFERENCES p ON UPDATE CASCADE);
+    CREATE TABLE c_multi(x, y, FOREIGN KEY(x, y) REFERENCES p(id, b) ON DELETE CASCADE);
+    INSERT INTO p VALUES (1, 'a'), (2, 'b');
+    INSERT INTO c_cascade VALUES ('1');
+    INSERT INTO c_set_null VALUES ('1');
+    INSERT INTO c_update VALUES ('2');
+    INSERT INTO c_multi VALUES ('1', 'a');
+    DELETE FROM p WHERE id = 1;
+    UPDATE p SET id = 3 WHERE id = 2;
+    SELECT (SELECT count(*) FROM c_cascade), (SELECT quote(x) FROM c_set_null),
+           (SELECT quote(x) FROM c_update), (SELECT count(*) FROM c_multi);
+}
+expect {
+    0|NULL|3|0
+}
+
 @cross-check-integrity
 test fk-basic-ok {
     PRAGMA foreign_keys=ON;
@@ -263,6 +288,140 @@ test fk-rowid-alias-parent-missing {
     INSERT INTO c VALUES (1, 9999);
 }
 expect error {
+}
+
+# A parent column named rowid, oid or _rowid_ is the real column when the
+# table has one. Only a name that is not a column of the table means the rowid,
+# and the rowid cannot be a parent key.
+@cross-check-integrity
+test fk-parent-column-named-oid {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(oid int PRIMARY KEY);
+    CREATE TABLE c(x REFERENCES p(oid));
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1);
+    SELECT x FROM c;
+}
+expect {
+    1
+}
+
+test fk-parent-column-named-oid-missing {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(oid int PRIMARY KEY);
+    CREATE TABLE c(x REFERENCES p(oid));
+    INSERT INTO c VALUES (2);
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+@cross-check-integrity
+test fk-parent-text-column-named-rowid {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY, rowid TEXT UNIQUE);
+    CREATE TABLE c(x REFERENCES p(rowid));
+    INSERT INTO p VALUES (1, 'a');
+    INSERT INTO c VALUES ('a');
+    SELECT x FROM c;
+}
+expect {
+    a
+}
+
+test fk-parent-text-column-named-rowid-is-not-the-rowid {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY, rowid TEXT UNIQUE);
+    CREATE TABLE c(x REFERENCES p(rowid));
+    INSERT INTO p VALUES (1, 'a');
+    INSERT INTO c VALUES (1);
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+@cross-check-integrity
+test fk-parent-text-column-named-rowid-update-cascade {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY, rowid TEXT UNIQUE);
+    CREATE TABLE c(x REFERENCES p(rowid) ON UPDATE CASCADE);
+    INSERT INTO p VALUES (1, 'a');
+    INSERT INTO c VALUES ('a');
+    UPDATE p SET rowid = 'b';
+    SELECT x FROM c;
+}
+expect {
+    b
+}
+
+@cross-check-integrity
+test fk-parent-text-column-named-rowid-delete-cascade {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY, rowid TEXT UNIQUE);
+    CREATE TABLE c(x REFERENCES p(rowid) ON DELETE CASCADE);
+    INSERT INTO p VALUES (1, 'a');
+    INSERT INTO c VALUES ('a');
+    DELETE FROM p;
+    SELECT count(*) FROM c;
+}
+expect {
+    0
+}
+
+@cross-check-integrity
+test fk-parent-text-column-named-rowid-deferred-parent-insert {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY, rowid TEXT UNIQUE);
+    CREATE TABLE c(x REFERENCES p(rowid) DEFERRABLE INITIALLY DEFERRED);
+    BEGIN;
+    INSERT INTO c VALUES ('a');
+    INSERT INTO p VALUES (5, 'a');
+    COMMIT;
+    SELECT x FROM c;
+}
+expect {
+    a
+}
+
+@cross-check-integrity
+test fk-parent-rowid-alias-named-rowid {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(rowid INTEGER PRIMARY KEY);
+    CREATE TABLE c(x REFERENCES p(rowid));
+    INSERT INTO p VALUES (7);
+    INSERT INTO c VALUES (7);
+    SELECT x FROM c;
+}
+expect {
+    7
+}
+
+test fk-parent-rowid-without-such-column-is-a-mismatch {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(x REFERENCES p(rowid));
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1);
+}
+expect error {
+    foreign key mismatch - "c" referencing "p"
+}
+
+# The parent insert does not give a, so the rowid is generated. The new parent
+# key must use that rowid for a.
+@cross-check-integrity
+test fk-composite-parent-key-with-generated-rowid-deferred-parent-insert {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE q(a INTEGER PRIMARY KEY, b, UNIQUE(a, b));
+    CREATE TABLE c(x, y, FOREIGN KEY(x, y) REFERENCES q(a, b) DEFERRABLE INITIALLY DEFERRED);
+    BEGIN;
+    INSERT INTO c VALUES (1, 'z');
+    INSERT INTO q(b) VALUES ('z');
+    COMMIT;
+    SELECT x, y FROM c;
+}
+expect {
+    1|z
 }
 
 @cross-check-integrity
@@ -587,6 +746,70 @@ test fk-parent-unique-index-missing {
     INSERT INTO child  VALUES (2,'A','X');   -- no ('A','X') in parent
 }
 expect error {
+}
+
+test fk-child-column-unknown {
+    CREATE TABLE p(id PRIMARY KEY);
+    CREATE TABLE c(a, FOREIGN KEY(zz) REFERENCES p(id));
+}
+expect error {
+    unknown column "zz" in foreign key definition
+}
+
+test fk-child-column-unknown-keeps-spelling {
+    CREATE TABLE p(id PRIMARY KEY);
+    CREATE TABLE c(a, FOREIGN KEY("ZZ") REFERENCES p(id));
+}
+expect error {
+    unknown column "ZZ" in foreign key definition
+}
+
+test fk-child-column-unknown-in-composite-key {
+    CREATE TABLE p(a, b, UNIQUE(a, b));
+    CREATE TABLE c(x, FOREIGN KEY(x, nope) REFERENCES p(a, b));
+}
+expect error {
+    unknown column "nope" in foreign key definition
+}
+
+test fk-child-column-rowid-is-unknown {
+    CREATE TABLE p(id PRIMARY KEY);
+    CREATE TABLE c(a, FOREIGN KEY(rowid) REFERENCES p(id));
+}
+expect error {
+    unknown column "rowid" in foreign key definition
+}
+
+# The child columns are checked before the parent table is looked up.
+test fk-child-column-unknown-with-missing-parent {
+    CREATE TABLE c(a, FOREIGN KEY(zz) REFERENCES nosuch(id));
+}
+expect error {
+    unknown column "zz" in foreign key definition
+}
+
+@cross-check-integrity
+test fk-child-column-matches-in-any-case {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id PRIMARY KEY);
+    CREATE TABLE c("Mixed", FOREIGN KEY(mixed) REFERENCES p(id));
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1);
+    SELECT * FROM c;
+}
+expect {
+    1
+}
+
+@cross-check-integrity
+test fk-child-column-unknown-if-not-exists-skips-existing-table {
+    CREATE TABLE p(id PRIMARY KEY);
+    CREATE TABLE c(a);
+    CREATE TABLE IF NOT EXISTS c(a, FOREIGN KEY(zz) REFERENCES p(id));
+    SELECT count(*) FROM c;
+}
+expect {
+    0
 }
 
 # A parent key without a UNIQUE index is a mismatch, but only statements that

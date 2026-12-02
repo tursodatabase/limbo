@@ -36,6 +36,7 @@ use crate::translate::trigger_exec::{
 };
 use crate::translate::update::{rowid_name_column_index, split_update_set_values};
 use crate::vdbe::insn::{to_u32, CmpInsFlags, ConstraintInfo};
+use crate::Connection;
 use crate::{
     bail_parse_error,
     error::SQLITE_CONSTRAINT_NOTNULL,
@@ -66,7 +67,6 @@ use crate::{
         insn::{IdxInsertFlags, InsertFlags, Insn},
     },
 };
-use crate::{CaptureDataChangesExt, Connection};
 // The following comment is copied directly from SQLite source and should be used as a guiding light
 // whenever we encounter compatibility bugs related to conflict clause handling:
 
@@ -260,14 +260,18 @@ fn index_expression_cols(table: &Table, out: &mut ColumnMask, expr: &ast::Expr) 
             }
             Expr::Qualified(ns, c) | Expr::DoublyQualified(_, ns, c) => {
                 let nsn = normalize_ident(ns.as_str());
-                let tname = normalize_ident(table.get_name());
-                if nsn.eq_ignore_ascii_case(&tname) {
+                if nsn.eq_ignore_ascii_case(table.name()) {
                     if let Some((i, _)) = table.get_column_by_name(&normalize_ident(c.as_str())) {
                         out.set(i)?;
                     }
                 }
             }
-            Expr::Column { column, .. } => out.set(*column)?,
+            Expr::Column {
+                column,
+                database: _database,
+                table: _table,
+                is_rowid_alias: _is_rowid_alias,
+            } => out.set(*column)?,
             _ => {}
         }
         Ok(WalkControl::Continue)
@@ -275,7 +279,7 @@ fn index_expression_cols(table: &Table, out: &mut ColumnMask, expr: &ast::Expr) 
 }
 
 fn bind_partial_index_where_expr(expr: &mut ast::Expr, table: &Table) {
-    let table_name = normalize_ident(table.get_name());
+    let table_name = normalize_ident(table.name());
 
     let _ = walk_expr_mut(
         expr,
@@ -457,7 +461,7 @@ pub fn resolve_upsert_target(
     }
 
     // Otherwise match a UNIQUE index, also covering non-rowid PRIMARY KEYs
-    for idx in schema.get_indices(namespace, table.get_name()) {
+    for idx in schema.get_indices(namespace, table.name()) {
         if idx.unique && upsert_matches_index(upsert, idx, table) {
             return Ok(ResolvedUpsertTarget::Index(Arc::clone(idx)));
         }
@@ -510,6 +514,8 @@ pub fn emit_upsert(
     row_checks: &UpsertRowChecks,
 ) -> crate::Result<()> {
     let constraint_on_error = do_update_constraint_on_error(program);
+    // The messages and the instructions below have the lowercase name.
+    let table_name = table.legacy_name();
 
     // Seek & snapshot CURRENT
     program.emit_insn(Insn::SeekRowid {
@@ -680,7 +686,7 @@ pub fn emit_upsert(
             table,
             expr_current_start,
             ctx.conflict_rowid_reg,
-            Some(table.get_name()),
+            Some(&table_name),
             table_alias,
             Some(insertion),
             true,
@@ -737,7 +743,7 @@ pub fn emit_upsert(
             table,
             expr_current_start,
             ctx.conflict_rowid_reg,
-            Some(table.get_name()),
+            Some(&table_name),
             table_alias,
             Some(insertion),
             true,
@@ -911,7 +917,7 @@ pub fn emit_upsert(
                 bt.columns(),
                 new_start,
                 None,
-                &bt.name,
+                &bt.name.to_ascii_lowercase(),
                 &layout,
             )?;
 
@@ -1004,9 +1010,7 @@ pub fn emit_upsert(
         }
         _ => crate::alloc::vec![],
     };
-    let has_parent_fk_checks = affected_parent_fks
-        .iter()
-        .any(|fk| resolver.fk_counts_children_of_old_parent_key(&fk.fk, fk.fk.on_update));
+    let has_parent_fk_checks = !affected_parent_fks.is_empty();
     let has_parent_fk_actions = affected_parent_fks.iter().any(|fk| {
         matches!(
             fk.fk.on_update,
@@ -1189,7 +1193,7 @@ pub fn emit_upsert(
                 emit_fk_child_update_counters(
                     program,
                     &bt,
-                    table.get_name(),
+                    &table_name,
                     ctx.cursor_id,
                     new_start,
                     rowid_new_reg,
@@ -1201,7 +1205,7 @@ pub fn emit_upsert(
                 )?;
             }
             let upsert_indices: Vec<_> = resolver.with_schema(upsert_database_id, |s| {
-                s.get_indices(ctx.namespace.id, table.get_name())
+                s.get_indices(ctx.namespace.id, table.name())
                     .cloned()
                     .collect()
             });
@@ -1265,7 +1269,7 @@ pub fn emit_upsert(
             err_code: SQLITE_CONSTRAINT_PRIMARYKEY,
             description: format!(
                 "{}.{}",
-                table.get_name(),
+                table.name(),
                 table
                     .columns()
                     .iter()
@@ -1296,7 +1300,7 @@ pub fn emit_upsert(
         for (idx_name, _root, idx_cid) in &ctx.idx_cursors {
             let idx_meta = resolver
                 .with_schema(ctx.namespace.database_id, |s| {
-                    s.get_index(ctx.namespace.id, table.get_name(), idx_name)
+                    s.get_index(ctx.namespace.id, table.name(), idx_name)
                         .cloned()
                 })
                 .expect("index exists");
@@ -1532,9 +1536,6 @@ pub fn emit_upsert(
     let record_reg = program.alloc_register();
     emit_make_record(program, table.columns().iter(), new_start, record_reg);
 
-    let cdc_wants_before =
-        ctx.cdc_table.is_some() && program.capture_data_changes_info().has_before();
-
     // If rowid changed, delete+insert (uniqueness of the new rowid was
     // already verified before index maintenance above)
     let cdc_before_rec = if let Some(rnew) = new_rowid_reg {
@@ -1548,33 +1549,30 @@ pub fn emit_upsert(
 
         // Read the before image before the delete below removes it; reading
         // it after the write would return the new row instead of the old one.
-        let cdc_before_rec = cdc_wants_before
-            .then(|| {
-                emit_cdc_full_record(
-                    program,
-                    resolver,
-                    table.columns(),
-                    ctx.cursor_id,
-                    ctx.conflict_rowid_reg,
-                )
-            })
-            .transpose()?;
+        let cdc_before_rec = if ctx.cdc_table.is_some() {
+            emit_cdc_full_record(
+                program,
+                resolver,
+                table.columns(),
+                ctx.cursor_id,
+                ctx.conflict_rowid_reg,
+            )?
+        } else {
+            None
+        };
 
         // Now replace the row
         program.emit_insn(Insn::Delete {
             cursor_id: ctx.cursor_id,
-            table_name: table.get_name().to_string(),
+            table_name: table_name.clone(),
             is_part_of_update: true,
         });
         program.emit_insn(Insn::Insert {
             cursor: ctx.cursor_id,
             key_reg: rnew,
             record_reg,
-            flag: InsertFlags::new()
-                .require_seek()
-                .update_rowid_change()
-                .skip_last_rowid(),
-            table_name: table.get_name().to_string(),
+            flag: InsertFlags::new().require_seek().update_rowid_change(),
+            table_name: table_name.clone(),
         });
 
         // MVCC AUTOINCREMENT: an ON CONFLICT DO UPDATE that moves the rowid
@@ -1590,7 +1588,7 @@ pub fn emit_upsert(
             && connection.mv_store_for_db(upsert_database_id).is_some()
         {
             let seq_name = crate::schema::autoincrement_sequence_name(
-                &resolver.mangle_name(upsert_namespace, table.get_name()),
+                &resolver.mangle_name(upsert_namespace, &table_name),
             );
             let seq = resolver
                 .with_schema(upsert_database_id, |s| {
@@ -1598,8 +1596,7 @@ pub fn emit_upsert(
                 })
                 .ok_or_else(|| {
                     crate::LimboError::InternalError(format!(
-                        "missing implicit sequence for AUTOINCREMENT table \"{}\"",
-                        table.get_name()
+                        "missing implicit sequence for AUTOINCREMENT table \"{table_name}\""
                     ))
                 })?;
             crate::translate::sequence::emit_disk_advance_past(
@@ -1615,23 +1612,23 @@ pub fn emit_upsert(
         cdc_before_rec
     } else {
         // Read the before image before the insert below overwrites it in place.
-        let cdc_before_rec = cdc_wants_before
-            .then(|| {
-                emit_cdc_full_record(
-                    program,
-                    resolver,
-                    table.columns(),
-                    ctx.cursor_id,
-                    ctx.conflict_rowid_reg,
-                )
-            })
-            .transpose()?;
+        let cdc_before_rec = if ctx.cdc_table.is_some() {
+            emit_cdc_full_record(
+                program,
+                resolver,
+                table.columns(),
+                ctx.cursor_id,
+                ctx.conflict_rowid_reg,
+            )?
+        } else {
+            None
+        };
         program.emit_insn(Insn::Insert {
             cursor: ctx.cursor_id,
             key_reg: ctx.conflict_rowid_reg,
             record_reg,
-            flag: InsertFlags::new().skip_last_rowid(),
-            table_name: table.get_name().to_string(),
+            flag: InsertFlags::new(),
+            table_name: table_name.clone(),
         });
         cdc_before_rec
     };
@@ -1656,17 +1653,12 @@ pub fn emit_upsert(
                 cdc_before_rec,
                 None,
                 None,
-                table.get_name(),
+                &table_name,
             )?;
 
             // INSERT (after)
-            let after_rec = if program.capture_data_changes_info().has_after() {
-                Some(emit_cdc_patch_record(
-                    program, table, new_start, record_reg, new_rowid, &layout,
-                ))
-            } else {
-                None
-            };
+            let after_rec =
+                emit_cdc_patch_record(program, table, new_start, record_reg, new_rowid, &layout);
             emit_cdc_insns(
                 program,
                 resolver,
@@ -1676,21 +1668,17 @@ pub fn emit_upsert(
                 None,
                 after_rec,
                 None,
-                table.get_name(),
+                &table_name,
             )?;
         } else {
-            let after_rec = if program.capture_data_changes_info().has_after() {
-                Some(emit_cdc_patch_record(
-                    program,
-                    table,
-                    new_start,
-                    record_reg,
-                    ctx.conflict_rowid_reg,
-                    &layout,
-                ))
-            } else {
-                None
-            };
+            let after_rec = emit_cdc_patch_record(
+                program,
+                table,
+                new_start,
+                record_reg,
+                ctx.conflict_rowid_reg,
+                &layout,
+            );
             emit_cdc_insns(
                 program,
                 resolver,
@@ -1700,7 +1688,7 @@ pub fn emit_upsert(
                 cdc_before_rec,
                 after_rec,
                 None,
-                table.get_name(),
+                &table_name,
             )?;
         }
     }
@@ -1973,7 +1961,7 @@ fn emit_set_value_notnull_check(
             constraint_info: None,
             target_reg: set_value_reg,
             err_code: SQLITE_CONSTRAINT_NOTNULL,
-            description: String::from(table.get_name()) + "." + column.name.as_ref().unwrap(),
+            description: table.name().to_string() + "." + column.name.as_ref().unwrap(),
             on_error,
         });
     }
@@ -2025,7 +2013,7 @@ fn emit_generated_column_notnull_checks(
             err_code: SQLITE_CONSTRAINT_NOTNULL,
             description: format!(
                 "{}.{}",
-                ctx.table.name,
+                ctx.table.name.as_str(),
                 column.name.as_deref().expect("table columns have names")
             ),
             on_error,
@@ -2185,16 +2173,18 @@ fn rewrite_expr_to_registers(
     };
 
     // Map a column name to its register within the row image at `base_start`.
+    // A declared column shadows the rowid names, as in SQLite.
     let col_reg_from_row_image = |name: &str| -> Option<Expr> {
-        if ROWID_STRS.iter().any(|s| s.eq_ignore_ascii_case(name)) {
-            return Some(Expr::register(rowid_reg));
+        if let Some((idx, c)) = table.get_column_by_name(name) {
+            if c.is_rowid_alias() {
+                return Some(Expr::register(rowid_reg));
+            }
+            return Some(decoded_column(base_start + layout.to_reg_offset(idx), idx));
         }
-        let (idx, c) = table.get_column_by_name(name)?;
-        if c.is_rowid_alias() {
-            Some(Expr::register(rowid_reg))
-        } else {
-            Some(decoded_column(base_start + layout.to_reg_offset(idx), idx))
-        }
+        ROWID_STRS
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(name))
+            .then(|| Expr::register(rowid_reg))
     };
 
     walk_expr_mut(
@@ -2219,9 +2209,8 @@ fn rewrite_expr_to_registers(
                     if allow_excluded && ns.eq_ignore_ascii_case("excluded") && !is_target_namespace
                     {
                         if let Some(ins) = insertion {
-                            if ROWID_STRS.iter().any(|s| s.eq_ignore_ascii_case(&c)) {
-                                *expr = Expr::register(ins.key_register());
-                            } else if let Some(cm) = ins.get_col_mapping_by_name(&c) {
+                            // A declared column shadows the rowid names, as in SQLite.
+                            if let Some(cm) = ins.get_col_mapping_by_name(&c) {
                                 if cm.column.is_rowid_alias() {
                                     *expr = Expr::register(ins.key_register());
                                     return Ok(WalkControl::Continue);
@@ -2238,6 +2227,8 @@ fn rewrite_expr_to_registers(
                                 } else {
                                     *expr = Expr::register(cm.register);
                                 }
+                            } else if ROWID_STRS.iter().any(|s| s.eq_ignore_ascii_case(&c)) {
+                                *expr = Expr::register(ins.key_register());
                             } else {
                                 bail_parse_error!("no such column in EXCLUDED: {}", c);
                             }

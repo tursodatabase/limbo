@@ -247,7 +247,11 @@ impl PgConnection {
     pub fn execute(&self, sql: impl AsRef<str>) -> crate::Result<()> {
         for stmt in self.query_runner(sql.as_ref().as_bytes()) {
             if let Some(mut stmt) = stmt? {
-                stmt.run_ignore_rows()?;
+                turso_macros::funnel_bypass!(
+                    id = "pg-nonblocking-step",
+                    reason = "a blocking API for callers outside the nonblocking path",
+                    stmt.run_ignore_rows()
+                )?;
             }
         }
         Ok(())
@@ -321,10 +325,10 @@ pub fn split_statements(sql: &str) -> crate::Result<Vec<String>> {
 /// database instead.
 pub(crate) fn refuse_tables_in_no_schema(conn: &Arc<Connection>) -> Result<()> {
     let schema = conn.current_schema();
-    let has_tables_in_no_schema = schema
-        .tables(turso_core::NamespaceId::ROOT)
-        .any(|table| table.btree().is_some() && !catalog::is_system_table_name(table.get_name()))
-        || schema.views(turso_core::NamespaceId::ROOT).next().is_some();
+    let has_tables_in_no_schema =
+        schema.tables(turso_core::NamespaceId::ROOT).any(|table| {
+            table.btree().is_some() && !catalog::is_system_table_name(&table.legacy_name())
+        }) || schema.views(turso_core::NamespaceId::ROOT).next().is_some();
     if has_tables_in_no_schema {
         return Err(sqlstate_error(
             SQLSTATE_FEATURE_NOT_SUPPORTED,
@@ -2646,17 +2650,17 @@ fn foreign_key_from_outside(schema: &Schema, dropped: &[Relation]) -> Option<(St
     schema.namespace_ids().find_map(|namespace| {
         schema
             .tables(namespace)
-            .filter(|table| !is_dropped(namespace, table.get_name()))
+            .filter(|table| !is_dropped(namespace, table.name()))
             .find_map(|table| {
                 let foreign_key = table
                     .btree()?
                     .foreign_keys
                     .iter()
-                    .find(|fk| is_dropped(fk.parent_namespace, &fk.parent_table))?
+                    .find(|fk| is_dropped(fk.parent_namespace, fk.parent_table.as_str()))?
                     .clone();
                 Some((
-                    table.get_name().to_string(),
-                    foreign_key.parent_table.clone(),
+                    table.legacy_name(),
+                    foreign_key.parent_table.to_ascii_lowercase(),
                 ))
             })
     })
@@ -2822,14 +2826,14 @@ fn schema_objects(conn: &Arc<Connection>, schema: &str) -> Vec<SchemaObject> {
         .collect();
     let mut tables: Vec<String> = Vec::new();
     for table in current.tables(namespace) {
-        let name = table.get_name();
-        if !is_user_object(name) || !matches!(table.as_ref(), Table::BTree(_)) {
+        let name = table.legacy_name();
+        if !is_user_object(&name) || !matches!(table.as_ref(), Table::BTree(_)) {
             continue;
         }
-        if current.is_materialized_view(namespace, name) {
-            views.push(name.to_string());
+        if current.is_materialized_view(namespace, &name) {
+            views.push(name);
         } else {
-            tables.push(name.to_string());
+            tables.push(name);
         }
     }
     let mut sequences: Vec<String> = current

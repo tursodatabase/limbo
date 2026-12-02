@@ -1976,3 +1976,25 @@ test array-set-element-two-args {
 expect error {
     wrong number of arguments to function array_set_element()
 }
+test cardinality-counts-every-dimension {
+    SELECT cardinality(ARRAY[1,2,3]), cardinality(ARRAY[ARRAY[1,2], ARRAY[3,4]]);
+}
+expect {
+    3|4
+}
+
+test cardinality-of-empty-and-null-arrays {
+    SELECT cardinality(CAST('{}' AS INTEGER[])), cardinality(NULL) IS NULL;
+}
+expect {
+    0|1
+}
+
+test cardinality-of-an-array-column {
+    CREATE TABLE card (id INTEGER PRIMARY KEY, a INTEGER[], m INTEGER[][]) STRICT;
+    INSERT INTO card VALUES (1, ARRAY[1,2,3], ARRAY[ARRAY[1,2], ARRAY[3,4]]);
+    SELECT cardinality(a), cardinality(m) FROM card;
+}
+expect {
+    3|4
+}

@@ -268,6 +268,16 @@ impl NoPumpInsideStepIo {
     /// yield comes back to us and we pump it ourselves. Returns how many
     /// times the statement handed us I/O.
     fn drive(&self, conn: &Arc<Connection>, sql: &str) -> usize {
+        let (io_yields, result) = self.drive_to_end(conn, sql);
+        if let Err(err) = result {
+            panic!("unexpected error driving {sql}: {err}");
+        }
+        io_yields
+    }
+
+    /// Like [`Self::drive`], but the statement can also end with an error.
+    /// Returns how many times the statement handed us I/O, and how it ended.
+    fn drive_to_end(&self, conn: &Arc<Connection>, sql: &str) -> (usize, Result<()>) {
         let mut stmt = conn.prepare(sql).unwrap();
         let mut io_yields = 0;
         loop {
@@ -276,14 +286,15 @@ impl NoPumpInsideStepIo {
             let result = stmt.step();
             self.inside_step
                 .store(false, std::sync::atomic::Ordering::SeqCst);
-            match result.unwrap() {
-                StepResult::IO => {
+            match result {
+                Ok(StepResult::IO) => {
                     io_yields += 1;
                     self.inner.step().unwrap();
                 }
-                StepResult::Yield => {}
-                StepResult::Done => return io_yields,
-                other => panic!("unexpected result driving {sql}: {other:?}"),
+                Ok(StepResult::Yield) => {}
+                Ok(StepResult::Done) => return (io_yields, Ok(())),
+                Err(err) => return (io_yields, Err(err)),
+                Ok(other) => panic!("unexpected result driving {sql}: {other:?}"),
             }
         }
     }
@@ -800,6 +811,84 @@ fn toy_index_backing_store_ddl_yields_real_io_on_a_deferred_backend() {
             )[0][0],
             Value::from_i64(0),
             "mvcc={mvcc}"
+        );
+    }
+}
+
+/// A FAIL error keeps the rows that the statement wrote before the error, and
+/// an autocommit statement then commits them. That commit must give its I/O
+/// to the caller, like every other commit. Each FAIL shape is tested: the
+/// statement's OR FAIL, RAISE(FAIL) in a trigger, and a constraint with
+/// ON CONFLICT FAIL. Runs in WAL and MVCC journal modes.
+#[cfg(feature = "io_memory_yield")]
+#[test]
+fn fail_commit_yields_real_io_on_a_deferred_backend() {
+    for mvcc in [false, true] {
+        let io = Arc::new(NoPumpInsideStepIo::new(Arc::new(
+            turso_core::MemoryYieldIO::new(),
+        )));
+        let db = Database::open_file_with_flags(
+            io.clone(),
+            &format!("fail-commit-deferred-io-{mvcc}.db"),
+            OpenFlags::default(),
+            DatabaseOpts::new(),
+            None,
+            Arc::new(SqliteDialect),
+        )
+        .unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        if mvcc {
+            conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+        }
+        conn.execute(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, u UNIQUE, n NOT NULL ON CONFLICT FAIL)",
+        )
+        .unwrap();
+        conn.execute(
+            "CREATE TRIGGER stop BEFORE INSERT ON t WHEN NEW.u < 0 BEGIN \
+             SELECT RAISE(FAIL, 'stop'); END",
+        )
+        .unwrap();
+
+        for (sql, expected_error) in [
+            (
+                "INSERT OR FAIL INTO t VALUES (1, 1, 1), (2, 1, 2)",
+                "UNIQUE",
+            ),
+            ("INSERT INTO t VALUES (3, 3, 3), (4, -1, 4)", "stop"),
+            ("INSERT INTO t VALUES (5, 5, 5), (6, 6, NULL)", "NOT NULL"),
+        ] {
+            let (io_yields, result) = io.drive_to_end(&conn, sql);
+            let error = result.expect_err(sql);
+            assert!(
+                error.to_string().contains(expected_error),
+                "{sql} (mvcc={mvcc}): unexpected error {error}"
+            );
+            assert_eq!(
+                io.pumps_inside_step(),
+                0,
+                "{sql} pumped deferred I/O inside Statement::step (mvcc={mvcc})"
+            );
+            assert!(
+                io_yields > 0,
+                "the deferred backend surfaced no I/O during {sql} (mvcc={mvcc})"
+            );
+        }
+
+        // Another connection sees only committed rows.
+        let reader = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        assert_eq!(
+            get_rows(&reader, "SELECT id FROM t ORDER BY id"),
+            vec![
+                vec![Value::from_i64(1)],
+                vec![Value::from_i64(3)],
+                vec![Value::from_i64(5)],
+            ],
+            "FAIL keeps and commits the rows written before the error (mvcc={mvcc})"
         );
     }
 }

@@ -485,11 +485,23 @@ impl JsonFunc {
         match self {
             Self::Json | Self::Jsonb | Self::JsonQuote | Self::JsonErrorPosition => &[1],
             Self::JsonPatch | Self::JsonbPatch => &[2],
-            Self::JsonArrayLength | Self::JsonType | Self::JsonValid => &[1, 2],
+            Self::JsonArrayLength | Self::JsonType | Self::JsonValid | Self::JsonPretty => &[1, 2],
             // Operators — filtered out, arity doesn't matter
             Self::JsonArrowExtract | Self::JsonArrowShiftExtract => &[2],
-            // Variable-arg
-            _ => &[-1],
+            Self::JsonArray
+            | Self::JsonbArray
+            | Self::JsonExtract
+            | Self::JsonbExtract
+            | Self::JsonObject
+            | Self::JsonbObject
+            | Self::JsonRemove
+            | Self::JsonbRemove
+            | Self::JsonReplace
+            | Self::JsonbReplace
+            | Self::JsonInsert
+            | Self::JsonbInsert
+            | Self::JsonSet
+            | Self::JsonbSet => &[-1],
         }
     }
 }
@@ -571,9 +583,9 @@ impl VectorFunc {
             Self::VectorDistanceCos
             | Self::VectorDistanceL2
             | Self::VectorDistanceJaccard
-            | Self::VectorDistanceDot => &[2],
+            | Self::VectorDistanceDot
+            | Self::VectorConcat => &[2],
             Self::VectorSlice => &[3],
-            Self::VectorConcat => &[-1],
         }
     }
 }
@@ -1114,6 +1126,9 @@ pub enum ScalarFunc {
     ArraySetElement,
     // Array utility functions
     ArrayLength,
+    Cardinality,
+    ArrayLower,
+    ArrayUpper,
     ArrayAppend,
     ArrayPrepend,
     ArrayCat,
@@ -1240,6 +1255,9 @@ impl Deterministic for ScalarFunc {
             | ScalarFunc::ArrayElement
             | ScalarFunc::ArraySetElement
             | ScalarFunc::ArrayLength
+            | ScalarFunc::Cardinality
+            | ScalarFunc::ArrayLower
+            | ScalarFunc::ArrayUpper
             | ScalarFunc::ArrayAppend
             | ScalarFunc::ArrayPrepend
             | ScalarFunc::ArrayCat
@@ -1312,6 +1330,9 @@ impl ScalarFunc {
             | Self::BooleanToInt
             | Self::DateDiff
             | Self::ArrayLength
+            | Self::Cardinality
+            | Self::ArrayLower
+            | Self::ArrayUpper
             | Self::ArrayPosition
             | Self::NextVal
             | Self::CurrVal
@@ -1500,6 +1521,9 @@ impl ScalarFunc {
             | Self::DateDiff
             | Self::ArrayElement
             | Self::ArrayLength
+            | Self::Cardinality
+            | Self::ArrayLower
+            | Self::ArrayUpper
             | Self::ArraySlice
             | Self::StringToArray
             | Self::ArrayToString
@@ -1636,6 +1660,9 @@ impl Display for ScalarFunc {
             Self::ArrayElement => "array_element",
             Self::ArraySetElement => "array_set_element",
             Self::ArrayLength => "array_length",
+            Self::Cardinality => "cardinality",
+            Self::ArrayLower => "array_lower",
+            Self::ArrayUpper => "array_upper",
             Self::ArrayAppend => "array_append",
             Self::ArrayPrepend => "array_prepend",
             Self::ArrayCat => "array_cat",
@@ -1787,6 +1814,8 @@ impl ScalarFunc {
             Self::ArraySetElement => &[3],
             // Array functions
             Self::ArrayLength => &[1, 2],
+            Self::Cardinality => &[1],
+            Self::ArrayLower | Self::ArrayUpper => &[2],
             Self::ArrayAppend
             | Self::ArrayPrepend
             | Self::ArrayCat
@@ -2089,9 +2118,10 @@ pub enum ResultType {
     /// The first argument, unchanged: `nullif(x, y)` and `likely(x)` return x.
     FirstArgument,
     /// FIXME(pg-catalog): HACK. Only `ExternalFunc::returning_argument_type`
-    /// gives it, for pg_timestamp_plus_interval (index 0) and date_trunc
-    /// (index 1); a pg_proc and pg_operator lookup replaces it. The argument
-    /// at this index, unchanged.
+    /// gives it, for pg_timestamp_plus_interval (index 0), date_trunc
+    /// (index 1), and jsonb_field, jsonb_extract_path and
+    /// jsonb_extract_path_op (index 0); a pg_proc and pg_operator lookup
+    /// replaces it. The argument at this index, unchanged.
     Argument(usize),
     /// One of the arguments, unchanged: `coalesce`, `ifnull`, `min`, `max`.
     OneOfTheArguments,

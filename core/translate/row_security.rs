@@ -27,8 +27,9 @@ use crate::{
     translate::{
         emitter::{with_columns_in_registers, Resolver},
         expr::{
-            bind_and_rewrite_expr, translate_expr, translate_expr_no_constant_opt, walk_expr,
-            walk_expr_mut, BindingBehavior, NoConstantOptReason, WalkControl,
+            bind_and_rewrite_expr, translate_expr, translate_expr_no_constant_opt,
+            validate_function_tail, walk_expr, walk_expr_mut, BindingBehavior, NoConstantOptReason,
+            WalkControl,
         },
         plan::{JoinInfo, JoinOrigin, JoinedTable, TableReferences, WhereTerm, WhereTermOrigin},
         planner::break_predicate_at_and_boundaries,
@@ -74,7 +75,7 @@ pub(crate) fn filter_rows(
         };
         let mut conditions = Vec::new();
         for command in commands {
-            match policy(resolver, table.namespace, &btree.declared_name, *command) {
+            match policy(resolver, table.namespace, btree.name.as_str(), *command) {
                 Policy::Allow => break,
                 Policy::Apply(policies) => {
                     conditions.extend(conditions_of(&policies, using_condition));
@@ -259,7 +260,7 @@ pub(crate) fn emit_row_checks<'a>(
                 });
                 program.emit_insn(Insn::RowSecurityViolation {
                     denial: Box::new(PermissionDenied::policy(
-                        Object::Table(btree.declared_name.clone()),
+                        Object::Table(btree.name.as_str().to_string()),
                         check.condition.policy.clone(),
                         check.using_condition,
                     )),
@@ -482,7 +483,7 @@ fn bind_policy_expr(
     program: &mut ProgramBuilder,
 ) -> Result<ast::Expr> {
     let mut policy_table = table.clone();
-    policy_table.identifier = normalize_ident(&btree.declared_name);
+    policy_table.identifier = btree.name.to_ascii_lowercase();
     policy_table.has_alias = false;
     policy_table.join_info = None;
     let mut table_references = TableReferences::new(vec![policy_table], Vec::new());
@@ -594,7 +595,7 @@ pub(crate) fn translate_set_row_security(
     translate_access_statement(
         &AccessStatement::SetRowSecurity {
             namespace: namespace.id,
-            name: &normalize_ident(&table.declared_name),
+            name: &table.name.to_ascii_lowercase(),
             enabled,
         },
         resolver,
@@ -644,7 +645,7 @@ pub(crate) fn translate_create_policy(
     translate_access_statement(
         &AccessStatement::CreatePolicy {
             namespace: namespace.id,
-            name: &normalize_ident(&table.declared_name),
+            name: &table.name.to_ascii_lowercase(),
             policy: &stored,
         },
         resolver,
@@ -679,7 +680,7 @@ pub(crate) fn translate_drop_policy(
     translate_access_statement(
         &AccessStatement::DropPolicy {
             namespace: namespace.id,
-            name: &normalize_ident(&table.declared_name),
+            name: &table.name.to_ascii_lowercase(),
             policy_name: policy_name.as_str(),
             if_exists,
         },
@@ -793,7 +794,7 @@ fn prepare_policy_expr(
     table: &BTreeTable,
     resolver: &Resolver,
 ) -> Result<()> {
-    let table_name = normalize_ident(&table.declared_name);
+    let table_name = table.name.to_ascii_lowercase();
     walk_expr_mut(expr, &mut |expr: &mut ast::Expr| {
         match expr {
             ast::Expr::Subquery(select) => {
@@ -830,10 +831,29 @@ fn prepare_policy_expr(
             ast::Expr::Variable(_) => {
                 bail_parse_error!("there is no parameter $1")
             }
-            ast::Expr::FunctionCall { name, args, .. } => {
+            ast::Expr::FunctionCall {
+                name,
+                args,
+                distinctness: _distinctness,
+                order_by,
+                within_group: _within_group,
+                filter_over,
+            } => {
                 check_policy_function(name.as_str(), args.len(), resolver)?;
+                // Reject FILTER, OVER and ORDER BY on a scalar function now. Otherwise
+                // CREATE POLICY succeeds and every later statement on the table fails.
+                validate_function_tail(
+                    name.as_str(),
+                    args.len(),
+                    filter_over,
+                    !order_by.is_empty(),
+                    &resolver.catalog,
+                )?;
             }
-            ast::Expr::FunctionCallStar { name, .. } => {
+            ast::Expr::FunctionCallStar {
+                name,
+                filter_over: _filter_over,
+            } => {
                 check_policy_function(name.as_str(), 0, resolver)?;
             }
             _ => {}

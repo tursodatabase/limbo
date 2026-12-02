@@ -16,11 +16,9 @@ pub fn rewrite_fk_parent_cols_if_self_ref(
     from: &str,
     to: &str,
 ) {
-    if clause.tbl_name.as_str().eq_ignore_ascii_case(table) {
-        for c in &mut clause.columns {
-            if c.col_name.as_str().eq_ignore_ascii_case(from) {
-                c.col_name = ast::Name::exact(to.to_owned());
-            }
+    for c in &mut clause.columns {
+        if renames_fk_parent_col(&clause.tbl_name, &c.col_name, table, from) {
+            c.col_name = ast::Name::exact(to.to_owned());
         }
     }
 }
@@ -1208,18 +1206,41 @@ pub fn rewrite_column_references_if_needed(
 
 /// For a column definition like `parent_id REFERENCES parent(old_col)`, update
 /// the referenced parent column names when another table renames
-/// `old_col -> new_col`.
+/// `old_col -> new_col`. Returns whether a name changed. When each name that
+/// the rewrite replaces is equal to `to` already, the column does not change.
 pub fn rewrite_column_level_fk_parent_columns_if_needed(
     col: &mut ast::ColumnDefinition,
     table: &str,
     from: &str,
     to: &str,
-) {
-    for cc in &mut col.constraints {
-        if let ast::ColumnConstraint::ForeignKey { clause, .. } = &mut cc.constraint {
-            rewrite_fk_parent_cols_if_self_ref(clause, table, from, to);
+) -> bool {
+    // RENAME COLUMN calls this for each column of each other table. A first
+    // pass finds whether a name changes, so that the caller does not rewrite
+    // a copy of each column and compare it with the column. A name compares
+    // by its text, as `Name` does. The first pass and the rewrite find the
+    // names with the same rule.
+    let changes_a_name = col.constraints.iter().any(|cc| match &cc.constraint {
+        ast::ColumnConstraint::ForeignKey { clause, .. } => clause.columns.iter().any(|c| {
+            renames_fk_parent_col(&clause.tbl_name, &c.col_name, table, from)
+                && c.col_name.as_str() != to
+        }),
+        _ => false,
+    });
+    if changes_a_name {
+        for cc in &mut col.constraints {
+            if let ast::ColumnConstraint::ForeignKey { clause, .. } = &mut cc.constraint {
+                rewrite_fk_parent_cols_if_self_ref(clause, table, from, to);
+            }
         }
     }
+    changes_a_name
+}
+
+/// Whether RENAME COLUMN replaces the name `col` of a parent column in a
+/// foreign key clause that refers to table `parent`, when it renames column
+/// `from` of table `table`.
+fn renames_fk_parent_col(parent: &ast::Name, col: &ast::Name, table: &str, from: &str) -> bool {
+    parent.as_str().eq_ignore_ascii_case(table) && col.as_str().eq_ignore_ascii_case(from)
 }
 
 /// If a FK REFERENCES targets `old_tbl`, change it to `new_tbl`
@@ -1730,5 +1751,107 @@ fn rewrite_upsert_table_refs(upsert: &mut ast::Upsert, old_tbl: &str, new_tbl: &
     }
     if let Some(ref mut next) = upsert.next {
         rewrite_upsert_table_refs(next, old_tbl, new_tbl);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A column `p REFERENCES <parent>(<parent_column>)`.
+    fn column_referencing(parent: &str, parent_column: &str) -> ast::ColumnDefinition {
+        ast::ColumnDefinition {
+            col_name: ast::Name::exact("p".to_string()),
+            col_type: None,
+            constraints: vec![ast::NamedColumnConstraint {
+                name: None,
+                constraint: ast::ColumnConstraint::ForeignKey {
+                    clause: ast::ForeignKeyClause {
+                        tbl_name: ast::Name::exact(parent.to_string()),
+                        columns: vec![ast::IndexedColumn {
+                            col_name: ast::Name::from_string(parent_column),
+                            collation_name: None,
+                            order: None,
+                        }],
+                        args: vec![],
+                    },
+                    defer_clause: None,
+                },
+            }],
+        }
+    }
+
+    fn parent_column(col: &ast::ColumnDefinition) -> &ast::Name {
+        let ast::ColumnConstraint::ForeignKey { clause, .. } = &col.constraints[0].constraint
+        else {
+            unreachable!("the column has a FOREIGN KEY constraint");
+        };
+        &clause.columns[0].col_name
+    }
+
+    #[test]
+    fn column_level_fk_rewrite_reports_a_changed_name() {
+        // The table and the column match without regard to case.
+        let mut col = column_referencing("T", "A");
+        assert!(rewrite_column_level_fk_parent_columns_if_needed(
+            &mut col, "t", "a", "b"
+        ));
+        assert_eq!(parent_column(&col).as_str(), "b");
+
+        // A reference to another table or to another column does not change.
+        for (parent, column) in [("u", "a"), ("t", "c")] {
+            let mut col = column_referencing(parent, column);
+            assert!(!rewrite_column_level_fk_parent_columns_if_needed(
+                &mut col, "t", "a", "b"
+            ));
+            assert_eq!(parent_column(&col).as_str(), column);
+        }
+
+        // A name that is already the new name keeps its quotes.
+        let mut col = column_referencing("t", "\"b\"");
+        assert!(!rewrite_column_level_fk_parent_columns_if_needed(
+            &mut col, "t", "b", "b"
+        ));
+        assert!(parent_column(&col).quoted_with('"'));
+    }
+
+    /// The first pass of `rewrite_column_level_fk_parent_columns_if_needed`
+    /// and `rewrite_fk_parent_cols_if_self_ref` must find the same names. The
+    /// result must be the result of the code before the first pass: rewrite a
+    /// copy of the column, and keep the copy only when it is not equal to the
+    /// column.
+    #[test]
+    fn column_level_fk_rewrite_gives_the_result_of_a_rewritten_copy() {
+        let references = [
+            ("t", "a"),
+            ("T", "A"),
+            ("t", "\"A\""),
+            ("t", "\"b\""),
+            ("t", "c"),
+            ("u", "a"),
+        ];
+        for (parent, parent_col) in references {
+            for (from, to) in [("a", "b"), ("a", "A"), ("b", "b")] {
+                let col = column_referencing(parent, parent_col);
+                let mut copy = col.clone();
+                for cc in &mut copy.constraints {
+                    if let ast::ColumnConstraint::ForeignKey { clause, .. } = &mut cc.constraint {
+                        rewrite_fk_parent_cols_if_self_ref(clause, "t", from, to);
+                    }
+                }
+                let changed = copy != col;
+                let expected = if changed { copy } else { col.clone() };
+
+                let mut actual = col;
+                let case = format!("REFERENCES {parent}({parent_col}), {from} -> {to}");
+                assert_eq!(
+                    rewrite_column_level_fk_parent_columns_if_needed(&mut actual, "t", from, to),
+                    changed,
+                    "{case}"
+                );
+                // `==` ignores quotes, and the debug text shows them.
+                assert_eq!(format!("{actual:?}"), format!("{expected:?}"), "{case}");
+            }
+        }
     }
 }

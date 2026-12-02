@@ -7,7 +7,7 @@ use turso_ast::error::Error;
 use turso_ast::{
     check::ColumnCount, AlterTable, AlterTableBody, As, Cmd, ColumnConstraint, ColumnDefinition,
     CommonTableExpr, CompoundOperator, CompoundSelect, CreateTableBody, CreateTypeBody,
-    CreateVirtualTable, DeferSubclause, Distinctness, DomainConstraint, EqpFormat, Expr,
+    CreateVirtualTable, DeferSubclause, Distinctness, DomainConstraint, EnumLabel, EqpFormat, Expr,
     ForeignKeyClause, FrameBound, FrameClause, FrameExclude, FrameMode, FromClause, FunctionTail,
     GeneratedColumnType, GroupBy, Indexed, IndexedColumn, InitDeferredPred, InsertBody,
     JoinConstraint, JoinOperator, JoinType, JoinedSelectTable, LikeOperator, Limit, Literal,
@@ -1437,6 +1437,57 @@ impl<'a> Parser<'a> {
         result
     }
 
+    /// Parses `('label' [= id], ...) [IDENTITY n]`.
+    fn parse_enum_body(&mut self) -> Result<CreateTypeBody> {
+        let labels = self.parse_enum_label_list()?;
+        let identity =
+            match self.peek()? {
+                Some(tok)
+                    if tok.token_type.fallback_id_if_ok() == TK_ID
+                        && from_bytes_as_str(tok.as_bytes()).eq_ignore_ascii_case("IDENTITY") =>
+                {
+                    eat_assert!(self, TK_ID);
+                    let tok = eat_expect!(self, TK_INTEGER);
+                    let digits = from_bytes_as_str(tok.as_bytes());
+                    Some(digits.parse::<u64>().map_err(|_| {
+                        Error::ParseError(format!("invalid enum identity {digits}"))
+                    })?)
+                }
+                _ => None,
+            };
+        Ok(CreateTypeBody::Enum { labels, identity })
+    }
+
+    /// Parses `('label' [= id], ...)`.
+    fn parse_enum_label_list(&mut self) -> Result<Vec<EnumLabel>> {
+        eat_expect!(self, TK_LP);
+        let mut labels = Vec::new();
+        if matches!(self.peek()?, Some(tok) if tok.token_type == TK_RP) {
+            eat_assert!(self, TK_RP);
+            return Ok(labels);
+        }
+        loop {
+            let tok = eat_expect!(self, TK_STRING);
+            let label = Name::from_bytes(tok.as_bytes()).as_str().to_owned();
+            let id = match self.peek()? {
+                Some(tok) if tok.token_type == TK_EQ => {
+                    eat_assert!(self, TK_EQ);
+                    Some(self.parse_signed_i64()?)
+                }
+                _ => None,
+            };
+            labels.push(EnumLabel { label, id });
+            match self.peek()? {
+                Some(tok) if tok.token_type == TK_COMMA => {
+                    eat_assert!(self, TK_COMMA);
+                }
+                _ => break,
+            }
+        }
+        eat_expect!(self, TK_RP);
+        Ok(labels)
+    }
+
     fn parse_type_field_list_inner(&mut self) -> Result<Vec<TypeField>> {
         eat_expect!(self, TK_LP);
         let mut fields = Vec::new();
@@ -2704,7 +2755,7 @@ impl<'a> Parser<'a> {
             return Ok(vec![]);
         }
 
-        let mut columns = vec![self.parse_eid()?];
+        let mut columns = list_with_first(self.parse_eid()?);
         loop {
             match self.peek()? {
                 Some(tok) if tok.token_type == TK_COMMA => {
@@ -2921,7 +2972,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_nm_list(&mut self) -> Result<Vec<Name>> {
-        let mut names = vec![self.parse_nm()?];
+        let mut names = list_with_first(self.parse_nm()?);
 
         loop {
             match self.peek()? {
@@ -2973,73 +3024,107 @@ impl<'a> Parser<'a> {
     /// Parses the joins that follow the first table of a FROM clause. This
     /// function is not inlined, so that its values are not in the frame of
     /// [Self::parse_from_clause] while the first table is parsed.
+    ///
+    /// This function is on the stack one time for each level of nested queries
+    /// in joins. The join operator and the work after the joined table are in
+    /// functions that are not inlined, so that their values are not in this
+    /// frame while a nested query is parsed.
     #[inline(never)]
     fn parse_joined_tables(&mut self) -> Result<Vec<JoinedSelectTable>> {
         let mut result = vec![];
-        while let Some(tok) = self.peek()? {
-            let op = match tok.token_type {
-                TK_COMMA => {
-                    eat_assert!(self, TK_COMMA);
-                    JoinOperator::Comma
-                }
-                TK_JOIN => {
-                    eat_assert!(self, TK_JOIN);
-                    JoinOperator::TypedJoin(None)
-                }
-                TK_JOIN_KW => {
-                    let jkw = eat_assert!(self, TK_JOIN_KW);
-                    let tok = eat_expect!(self, TK_JOIN, TK_ID, TK_STRING, TK_INDEXED, TK_JOIN_KW);
-
-                    match tok.token_type {
-                        TK_JOIN => JoinOperator::TypedJoin(Some(new_join_type(
-                            jkw.as_bytes(),
-                            None,
-                            None,
-                        )?)),
-                        _ => {
-                            let name_1 = tok.value;
-                            let tok = eat_expect!(
-                                self, TK_JOIN, TK_ID, TK_STRING, TK_INDEXED, TK_JOIN_KW,
-                            );
-
-                            match tok.token_type {
-                                TK_JOIN => JoinOperator::TypedJoin(Some(new_join_type(
-                                    jkw.as_bytes(),
-                                    Some(name_1),
-                                    None,
-                                )?)),
-                                _ => {
-                                    let name_2 = tok.value;
-                                    eat_expect!(self, TK_JOIN);
-                                    JoinOperator::TypedJoin(Some(new_join_type(
-                                        jkw.as_bytes(),
-                                        Some(name_1),
-                                        Some(name_2),
-                                    )?))
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => break,
-            };
-
-            let table = self.parse_select_table()?;
-            let constraint = self.parse_on_using()?;
-            result.push(JoinedSelectTable {
-                operator: op,
-                table,
-                constraint,
-            });
+        while let Some(operator) = self.parse_join_operator()? {
+            let table = self.parse_select_table();
+            self.push_joined_table(&mut result, operator, table)?;
         }
 
         Ok(result)
     }
 
+    /// Parses the operator of the next join of a FROM clause. Returns None if
+    /// the next token does not start a join.
+    #[inline(never)]
+    fn parse_join_operator(&mut self) -> Result<Option<JoinOperator>> {
+        let Some(tok) = self.peek()? else {
+            return Ok(None);
+        };
+        let op = match tok.token_type {
+            TK_COMMA => {
+                eat_assert!(self, TK_COMMA);
+                JoinOperator::Comma
+            }
+            TK_JOIN => {
+                eat_assert!(self, TK_JOIN);
+                JoinOperator::TypedJoin(None)
+            }
+            TK_JOIN_KW => {
+                let jkw = eat_assert!(self, TK_JOIN_KW);
+                let tok = eat_expect!(self, TK_JOIN, TK_ID, TK_STRING, TK_INDEXED, TK_JOIN_KW);
+
+                match tok.token_type {
+                    TK_JOIN => {
+                        JoinOperator::TypedJoin(Some(new_join_type(jkw.as_bytes(), None, None)?))
+                    }
+                    _ => {
+                        let name_1 = tok.value;
+                        let tok =
+                            eat_expect!(self, TK_JOIN, TK_ID, TK_STRING, TK_INDEXED, TK_JOIN_KW);
+
+                        match tok.token_type {
+                            TK_JOIN => JoinOperator::TypedJoin(Some(new_join_type(
+                                jkw.as_bytes(),
+                                Some(name_1),
+                                None,
+                            )?)),
+                            _ => {
+                                let name_2 = tok.value;
+                                eat_expect!(self, TK_JOIN);
+                                JoinOperator::TypedJoin(Some(new_join_type(
+                                    jkw.as_bytes(),
+                                    Some(name_1),
+                                    Some(name_2),
+                                )?))
+                            }
+                        }
+                    }
+                }
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(op))
+    }
+
+    /// Parses the constraint of a joined table, and adds the join to `joins`.
+    #[inline(never)]
+    fn push_joined_table(
+        &mut self,
+        joins: &mut Vec<JoinedSelectTable>,
+        operator: JoinOperator,
+        table: Result<Box<SelectTable>>,
+    ) -> Result<()> {
+        let table = table?;
+        let constraint = self.parse_on_using()?;
+        joins.push(JoinedSelectTable {
+            operator,
+            table,
+            constraint,
+        });
+        Ok(())
+    }
+
     /// Parses a FROM clause: the first table or subquery, and the joins that
     /// follow it.
     fn parse_from_clause(&mut self) -> Result<FromClause> {
-        let select = self.parse_select_table()?;
+        let select = self.parse_select_table();
+        self.finish_from_clause(select)
+    }
+
+    /// Makes a FROM clause from the result of the parsing of its first table.
+    /// Then parses the joins that follow it. This function is not inlined, so
+    /// that its values are not in the frame of [Self::parse_from_clause] while
+    /// a nested query is parsed.
+    #[inline(never)]
+    fn finish_from_clause(&mut self, select: Result<Box<SelectTable>>) -> Result<FromClause> {
+        let select = select?;
         let joins = self.parse_joined_tables()?;
         Ok(FromClause { select, joins })
     }
@@ -3072,7 +3157,7 @@ impl<'a> Parser<'a> {
                 eat_assert!(self, TK_LP);
                 match self.peek_no_eof()?.token_type {
                     TK_SELECT | TK_WITH | TK_VALUES => {
-                        let select = self.parse_nested(Self::parse_select);
+                        let select = self.parse_nested(Self::parse_boxed_select);
                         self.finish_subquery_table(select, 1, false)
                     }
                     _ => {
@@ -3095,7 +3180,7 @@ impl<'a> Parser<'a> {
             eat_assert!(self, TK_LP);
             open_parentheses += 1;
         }
-        let select = self.parse_nested(Self::parse_select);
+        let select = self.parse_nested(Self::parse_boxed_select);
         self.finish_subquery_table(select, open_parentheses, true)
     }
 
@@ -3130,11 +3215,11 @@ impl<'a> Parser<'a> {
     #[inline(never)]
     fn finish_subquery_table(
         &mut self,
-        select: Result<Select>,
+        select: Result<Box<Select>>,
         closing_parentheses: usize,
         lateral: bool,
     ) -> Result<Box<SelectTable>> {
-        let select = select?;
+        let select = *select?;
         for _ in 0..closing_parentheses {
             eat_expect!(self, TK_RP);
         }
@@ -3174,16 +3259,39 @@ impl<'a> Parser<'a> {
         result
     }
 
+    /// Parses a FROM clause if the next token is FROM.
+    ///
+    /// This function is on the stack one time for each level of nested queries
+    /// in FROM clauses. The keyword check and the work after the first table
+    /// are in functions that are not inlined, so that their values are not in
+    /// this frame while a nested query is parsed.
     fn parse_from_clause_opt(&mut self) -> Result<Option<FromClause>> {
+        if !self.eat_from_keyword()? {
+            return Ok(None);
+        }
+        let select = self.parse_select_table();
+        self.finish_from_clause_opt(select)
+    }
+
+    /// Eats the FROM keyword if it is the next token. Returns whether it did.
+    #[inline(never)]
+    fn eat_from_keyword(&mut self) -> Result<bool> {
         match self.peek()? {
-            None => return Ok(None),
             Some(tok) if tok.token_type == TK_FROM => {
                 eat_assert!(self, TK_FROM);
+                Ok(true)
             }
-            _ => return Ok(None),
+            _ => Ok(false),
         }
+    }
 
-        Ok(Some(self.parse_from_clause()?))
+    /// Like [Self::finish_from_clause], for a FROM clause that is optional.
+    #[inline(never)]
+    fn finish_from_clause_opt(
+        &mut self,
+        select: Result<Box<SelectTable>>,
+    ) -> Result<Option<FromClause>> {
+        self.finish_from_clause(select).map(Some)
     }
 
     fn parse_select_column(&mut self) -> Result<ResultColumn> {
@@ -3234,7 +3342,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_select_columns(&mut self) -> Result<Vec<ResultColumn>> {
-        let mut result = vec![self.parse_select_column()?];
+        let mut result = list_with_first(self.parse_select_column()?);
 
         while let Some(tok) = self.peek()? {
             if tok.token_type == TK_COMMA {
@@ -3254,7 +3362,7 @@ impl<'a> Parser<'a> {
         let first = self.parse_expr(0)?;
         // Tallest element, reported via `last_expr_height` for the caller.
         let mut max_h = self.last_expr_height;
-        let mut result = vec![first];
+        let mut result = list_with_first(first);
         while let Some(tok) = self.peek()? {
             if tok.token_type == TK_COMMA {
                 eat_assert!(self, TK_COMMA);
@@ -3280,14 +3388,23 @@ impl<'a> Parser<'a> {
         let tok = eat_expect!(self, TK_SELECT, TK_VALUES);
         match tok.token_type {
             TK_SELECT => {
-                let distinct = self.parse_select_distinct()?;
-                let collist = self.parse_select_columns()?;
-                let from = self.parse_from_clause_opt()?;
+                let (distinct, collist) = self.parse_select_head()?;
+                let from = self.parse_from_clause_opt();
                 self.finish_one_select(distinct, collist, from)
             }
             TK_VALUES => self.parse_values(),
             _ => unreachable!(),
         }
+    }
+
+    /// Parses the DISTINCT clause and the result columns of a SELECT term.
+    /// This function is not inlined, so that its values are not in the frame
+    /// of [Self::parse_one_select] while a nested query is parsed.
+    #[inline(never)]
+    fn parse_select_head(&mut self) -> Result<(Option<SelectDistinctness>, Vec<ResultColumn>)> {
+        let distinct = self.parse_select_distinct()?;
+        let collist = self.parse_select_columns()?;
+        Ok((distinct, collist))
     }
 
     /// Parses the clauses of a SELECT term that follow its FROM clause, and
@@ -3297,8 +3414,9 @@ impl<'a> Parser<'a> {
         &mut self,
         distinctness: Option<SelectDistinctness>,
         columns: Vec<ResultColumn>,
-        from: Option<FromClause>,
+        from: Result<Option<FromClause>>,
     ) -> Result<OneSelect> {
+        let from = from?;
         let where_clause = self.parse_where()?;
         let group_by = self.parse_group_by()?;
         let window_clause = self.parse_window_clause()?;
@@ -3316,7 +3434,7 @@ impl<'a> Parser<'a> {
     #[inline(never)]
     fn parse_values(&mut self) -> Result<OneSelect> {
         eat_expect!(self, TK_LP);
-        let mut values = vec![self.parse_nexpr_list()?];
+        let mut values = list_with_first(self.parse_nexpr_list()?);
         eat_expect!(self, TK_RP);
 
         while let Some(tok) = self.peek()? {
@@ -3355,12 +3473,6 @@ impl<'a> Parser<'a> {
                 Ok(Some(SelectDistinctness::DistinctOn(exprs)))
             }
         }
-    }
-
-    fn parse_select_body(&mut self) -> Result<SelectBody> {
-        let select = self.parse_one_select()?;
-        let compounds = self.parse_compound_selects()?;
-        Ok(SelectBody { select, compounds })
     }
 
     /// Parses the compound terms that follow the first term of a query. This
@@ -3431,7 +3543,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_sort_list(&mut self) -> Result<Vec<SortedColumn>> {
-        let mut columns = vec![self.parse_sorted_column()?];
+        let mut columns = list_with_first(self.parse_sorted_column()?);
         // Tallest sort expression, reported via `last_expr_height` so callers that
         // fold these clauses into their own height (function calls) see them.
         let mut max_h = self.last_expr_height;
@@ -3508,21 +3620,35 @@ impl<'a> Parser<'a> {
     /// Parses a query after its WITH clause.
     ///
     /// This function is on the stack one time for each level of nested
-    /// queries. The work after the body of the query is in
+    /// queries. The work after the first term is in
     /// [Self::finish_select], which is not inlined, so that its values are not
     /// in this frame while a nested query is parsed.
     fn parse_select_without_cte(&mut self, with: Option<With>) -> Result<Select> {
-        // The body goes to finish_select before it is unwrapped, so that this
-        // frame holds one copy of it.
-        let body = self.parse_select_body();
-        self.finish_select(with, body)
+        self.parse_query_terms(with, Self::finish_select)
     }
 
-    /// Makes a query from the result of the parsing of its body. Then parses
-    /// the ORDER BY and LIMIT clauses that follow the body.
+    /// Parses the first term of a query, then calls `finish` to parse the rest
+    /// and make the query. [Self::parse_select_without_cte] and
+    /// [Self::parse_boxed_select] differ only in `finish`.
+    fn parse_query_terms<T>(
+        &mut self,
+        with: Option<With>,
+        finish: fn(&mut Self, Option<With>, Result<OneSelect>) -> Result<T>,
+    ) -> Result<T> {
+        // The first term goes to finish before it is unwrapped, so that this
+        // frame holds one copy of it.
+        let first = self.parse_one_select();
+        finish(self, with, first)
+    }
+
+    /// Makes a query from the result of the parsing of its first term. Then
+    /// parses the compound terms, and the ORDER BY and LIMIT clauses that
+    /// follow the first term.
     #[inline(never)]
-    fn finish_select(&mut self, with: Option<With>, body: Result<SelectBody>) -> Result<Select> {
-        let body = body?;
+    fn finish_select(&mut self, with: Option<With>, first: Result<OneSelect>) -> Result<Select> {
+        let select = first?;
+        let compounds = self.parse_compound_selects()?;
+        let body = SelectBody { select, compounds };
         let order_by = self.parse_order_by()?;
         let limit = self.parse_limit()?;
         if !order_by.is_empty() || limit.is_some() {
@@ -3562,6 +3688,24 @@ impl<'a> Parser<'a> {
     fn parse_select(&mut self) -> Result<Select> {
         let with = self.parse_with()?;
         self.parse_select_without_cte(with)
+    }
+
+    /// Parses the query of a FROM subquery into a Box. This function is on the
+    /// stack one time for each level of nested queries. The Box is made in
+    /// [Self::finish_boxed_select], which is not inlined, so that the
+    /// [Select] is not in this frame while a nested query is parsed.
+    fn parse_boxed_select(&mut self) -> Result<Box<Select>> {
+        let with = self.parse_with()?;
+        self.parse_query_terms(with, Self::finish_boxed_select)
+    }
+
+    #[inline(never)]
+    fn finish_boxed_select(
+        &mut self,
+        with: Option<With>,
+        first: Result<OneSelect>,
+    ) -> Result<Box<Select>> {
+        self.finish_select(with, first).map(Box::new)
     }
 
     fn parse_primary_table_constraint(&mut self) -> Result<TableConstraint> {
@@ -3751,7 +3895,7 @@ impl<'a> Parser<'a> {
         match tok.token_type {
             TK_AS => Ok(CreateTableBody::AsSelect(self.parse_select()?)),
             TK_LP => {
-                let mut columns = vec![self.parse_column_definition(false)?];
+                let mut columns = list_with_first(self.parse_column_definition(false)?);
                 let mut generated_count = 0;
                 let mut has_primary_key = false;
                 for cs in &columns[0].constraints {
@@ -4702,7 +4846,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_set_list(&mut self) -> Result<Vec<Set>> {
-        let mut results = vec![self.parse_set()?];
+        let mut results = list_with_first(self.parse_set()?);
         loop {
             match self.peek()? {
                 Some(tok) if tok.token_type == TK_COMMA => {
@@ -5021,12 +5165,20 @@ impl<'a> Parser<'a> {
                         let kw = from_bytes_as_str(t.as_bytes());
                         let is_struct = kw.eq_ignore_ascii_case("STRUCT");
                         let is_union = kw.eq_ignore_ascii_case("UNION");
-                        if !is_struct && !is_union {
+                        let is_enum = kw.eq_ignore_ascii_case("ENUM");
+                        if !is_struct && !is_union && !is_enum {
                             return Err(Error::ParseError(format!(
-                                "expected STRUCT or UNION after AS, got {kw}"
+                                "expected STRUCT, UNION or ENUM after AS, got {kw}"
                             )));
                         }
                         eat_assert!(self, TK_ID);
+                        if is_enum {
+                            return Ok(Stmt::CreateType {
+                                if_not_exists,
+                                type_name,
+                                body: self.parse_enum_body()?,
+                            });
+                        }
                         let fields = self.parse_type_field_list()?;
                         let body = if is_struct {
                             CreateTypeBody::Struct(fields)
@@ -5041,7 +5193,7 @@ impl<'a> Parser<'a> {
                     }
                     _ => {
                         return Err(Error::ParseError(
-                            "expected STRUCT or UNION after AS".to_owned(),
+                            "expected STRUCT, UNION or ENUM after AS".to_owned(),
                         ))
                     }
                 }
@@ -5378,7 +5530,7 @@ impl<'a> Parser<'a> {
                             if matches!(self.peek()?, Some(t) if t.token_type == TK_WITH) {
                                 eat_assert!(self, TK_WITH);
                             }
-                            start = Some(self.parse_sequence_i64()?);
+                            start = Some(self.parse_signed_i64()?);
                         }
                         "INCREMENT" => {
                             eat_assert!(self, TK_ID);
@@ -5386,15 +5538,15 @@ impl<'a> Parser<'a> {
                             if matches!(self.peek()?, Some(t) if t.token_type == TK_BY) {
                                 eat_assert!(self, TK_BY);
                             }
-                            increment = Some(self.parse_sequence_i64()?);
+                            increment = Some(self.parse_signed_i64()?);
                         }
                         "MINVALUE" => {
                             eat_assert!(self, TK_ID);
-                            min_value = Some(self.parse_sequence_i64()?);
+                            min_value = Some(self.parse_signed_i64()?);
                         }
                         "MAXVALUE" => {
                             eat_assert!(self, TK_ID);
-                            max_value = Some(self.parse_sequence_i64()?);
+                            max_value = Some(self.parse_signed_i64()?);
                         }
                         "CYCLE" => {
                             eat_assert!(self, TK_ID);
@@ -5432,23 +5584,29 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_sequence_i64(&mut self) -> Result<i64> {
+    fn parse_signed_i64(&mut self) -> Result<i64> {
         let tok = self.peek_no_eof()?;
-        let sign: i64 = if tok.token_type == TK_MINUS {
-            eat_assert!(self, TK_MINUS);
-            -1
-        } else if tok.token_type == TK_PLUS {
-            eat_assert!(self, TK_PLUS);
-            1
-        } else {
-            1
+        let negative = match tok.token_type {
+            TK_MINUS => {
+                eat_assert!(self, TK_MINUS);
+                true
+            }
+            TK_PLUS => {
+                eat_assert!(self, TK_PLUS);
+                false
+            }
+            _ => false,
         };
         let num_tok = eat_expect!(self, TK_INTEGER);
-        let s = from_bytes(num_tok.as_bytes());
-        let val: i64 = s.parse().map_err(|e| {
-            Error::ParseError(format!("invalid integer in sequence definition: {e}"))
-        })?;
-        Ok(sign * val)
+        let digits = from_bytes(num_tok.as_bytes());
+        let signed = if negative {
+            format!("-{digits}")
+        } else {
+            digits
+        };
+        signed
+            .parse()
+            .map_err(|e| Error::ParseError(format!("invalid integer {signed}: {e}")))
     }
 
     fn parse_drop_stmt(&mut self) -> Result<Stmt> {
@@ -5647,6 +5805,15 @@ impl<'a> Parser<'a> {
             _ => Ok(Stmt::Optimize { idx_name: None }),
         }
     }
+}
+
+/// Starts a comma-separated list with its first item, with room for four
+/// items. A list from `vec![first]` has room for one item, and the push of
+/// the second item moves it to a new allocation for four items.
+fn list_with_first<T>(first: T) -> Vec<T> {
+    let mut list = Vec::with_capacity(4);
+    list.push(first);
+    list
 }
 
 #[cfg(test)]
@@ -13632,6 +13799,139 @@ mod tests {
     }
 
     #[test]
+    fn test_create_type_as_enum() {
+        let sql = b"CREATE TYPE mood AS ENUM ('sad' = 3, 'ok', 'it''s' = -7)";
+        let cmd = Parser::new(sql).next().unwrap().unwrap();
+        let Cmd::Stmt(Stmt::CreateType {
+            type_name, body, ..
+        }) = cmd
+        else {
+            panic!("expected CreateType");
+        };
+        assert_eq!(type_name, "mood");
+        assert_eq!(
+            body,
+            CreateTypeBody::Enum {
+                labels: vec![
+                    EnumLabel {
+                        label: "sad".to_string(),
+                        id: Some(3)
+                    },
+                    EnumLabel {
+                        label: "ok".to_string(),
+                        id: None
+                    },
+                    EnumLabel {
+                        label: "it's".to_string(),
+                        id: Some(-7)
+                    },
+                ],
+                identity: None
+            }
+        );
+    }
+
+    #[test]
+    fn test_create_type_as_enum_with_identity() {
+        let sql = "CREATE TYPE mood AS ENUM ('sad' = 1) IDENTITY 18446744073709551615";
+        let cmd = Parser::new(sql.as_bytes()).next().unwrap().unwrap();
+        let Cmd::Stmt(Stmt::CreateType { body, .. }) = &cmd else {
+            panic!("expected CreateType");
+        };
+        let CreateTypeBody::Enum { identity, .. } = body else {
+            panic!("expected Enum body");
+        };
+        assert_eq!(*identity, Some(u64::MAX));
+        let again = Parser::new(cmd.to_string().as_bytes())
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(cmd, again);
+        assert!(Parser::new(b"CREATE TYPE mood AS ENUM ('sad') IDENTITY -1")
+            .next()
+            .unwrap()
+            .is_err());
+    }
+
+    #[test]
+    fn test_create_type_as_enum_takes_the_smallest_and_the_largest_id() {
+        for (sql, id) in [
+            (
+                "CREATE TYPE e AS ENUM ('a' = -9223372036854775808)",
+                i64::MIN,
+            ),
+            (
+                "CREATE TYPE e AS ENUM ('a' = 9223372036854775807)",
+                i64::MAX,
+            ),
+        ] {
+            let cmd = Parser::new(sql.as_bytes()).next().unwrap().unwrap();
+            let Cmd::Stmt(Stmt::CreateType {
+                body: CreateTypeBody::Enum { labels, .. },
+                ..
+            }) = cmd
+            else {
+                panic!("expected an enum");
+            };
+            assert_eq!(labels[0].id, Some(id));
+        }
+        for sql in [
+            "CREATE TYPE e AS ENUM ('a' = 9223372036854775808)",
+            "CREATE TYPE e AS ENUM ('a' = -9223372036854775809)",
+        ] {
+            assert!(
+                Parser::new(sql.as_bytes()).next().unwrap().is_err(),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_create_type_as_enum_without_labels() {
+        let sql = "CREATE TYPE empty_mood AS ENUM ()";
+        let cmd = Parser::new(sql.as_bytes()).next().unwrap().unwrap();
+        let Cmd::Stmt(Stmt::CreateType { body, .. }) = &cmd else {
+            panic!("expected CreateType");
+        };
+        assert_eq!(
+            *body,
+            CreateTypeBody::Enum {
+                labels: Vec::new(),
+                identity: None
+            }
+        );
+        let again = Parser::new(cmd.to_string().as_bytes())
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(cmd, again);
+    }
+
+    #[test]
+    fn test_create_type_as_enum_round_trips_through_sql() {
+        let sql = "CREATE TYPE mood AS ENUM ('sad' = 3, 'ok', 'it''s' = -7)";
+        let cmd = Parser::new(sql.as_bytes()).next().unwrap().unwrap();
+        let written = cmd.to_string();
+        let again = Parser::new(written.as_bytes()).next().unwrap().unwrap();
+        assert_eq!(cmd, again);
+    }
+
+    #[test]
+    fn test_create_type_as_enum_rejects_a_label_that_is_not_a_string() {
+        for sql in [
+            "CREATE TYPE mood AS ENUM (sad)",
+            "CREATE TYPE mood AS ENUM ('sad' = ok)",
+            "CREATE TYPE mood AS ENUM ('sad',)",
+            "CREATE TYPE mood AS ENUM ('sad'",
+        ] {
+            assert!(
+                Parser::new(sql.as_bytes()).next().unwrap().is_err(),
+                "{sql} was accepted"
+            );
+        }
+    }
+
+    #[test]
     fn test_create_domain_not_null_after_default_is_not_part_of_default() {
         for (sql, expected_default, expected_not_null) in [
             ("CREATE DOMAIN n AS int DEFAULT 3 NOT NULL", "3", true),
@@ -13848,6 +14148,16 @@ mod tests {
             }
             _ => panic!("expected CreateSequence"),
         }
+    }
+
+    #[test]
+    fn test_parse_create_sequence_takes_the_smallest_minvalue() {
+        let sql = b"CREATE SEQUENCE foo MINVALUE -9223372036854775808";
+        let cmd = Parser::new(sql).next().unwrap().unwrap();
+        let Cmd::Stmt(Stmt::CreateSequence { min_value, .. }) = cmd else {
+            panic!("expected CreateSequence");
+        };
+        assert_eq!(min_value, Some(i64::MIN));
     }
 
     #[test]

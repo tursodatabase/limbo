@@ -291,3 +291,25 @@ test vector-sparse-valid-still-parses {
 expect {
     [1,0,0]
 }
+
+# A correlated subquery runs a new index search for each outer row.
+@requires index_method "uses CREATE INDEX ... USING"
+test vector-index-correlated-subquery {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, e BLOB);
+    CREATE INDEX ti ON t USING toy_vector_sparse_ivf (e);
+    INSERT INTO t VALUES
+        (1, vector32_sparse('[1,0,0.5]')),
+        (2, vector32_sparse('[0,1,0]')),
+        (4, vector32_sparse('[0,0,0.2]'));
+    CREATE TABLE q(k INTEGER, v BLOB);
+    INSERT INTO q VALUES
+        (1, vector32_sparse('[1,0,0]')),
+        (2, vector32_sparse('[0,1,0]')),
+        (3, vector32_sparse('[0,0,1]'));
+    SELECT k, (SELECT id FROM t ORDER BY vector_distance_jaccard(t.e, q.v) LIMIT 1) FROM q;
+}
+expect {
+    1|1
+    2|2
+    3|1
+}
