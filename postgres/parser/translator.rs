@@ -8205,7 +8205,7 @@ fn non_decimal_literal_as_decimal(literal: &str) -> Option<String> {
     Some(format!("{sign}{digits}"))
 }
 
-/// FIXME(pg-catalog): This lowers PostgreSQL types to SQLite types in the parser (oid and the serial types to INTEGER; numeric and money to REAL; varchar, json and inet to TEXT; every array element type), so the PostgreSQL type is gone before the cast is checked. float4, float8, text and uuid keep their PostgreSQL name, which the cast table of the frontend reads, and the integer types keep the name they are registered with. Once every type is registered, each cast keeps the name of its type and this map goes away.
+/// FIXME(pg-catalog): This lowers PostgreSQL types to SQLite types in the parser (oid and the serial types to INTEGER; numeric and money to REAL; varchar and inet to TEXT; the element type of most arrays), so the PostgreSQL type is gone before the cast is checked. float4, float8, text and uuid keep their PostgreSQL name, which the cast table of the frontend reads, and the integer types keep the name they are registered with. Once every type is registered, each cast keeps the name of its type and this map goes away.
 /// Convert a pg_query TypeName to a Turso AST Type for use in CAST expressions.
 /// A type that the frontend registers, such as boolean, keeps its name, and
 /// so do other names, so that enums and domains resolve to their custom type.
@@ -8245,13 +8245,14 @@ fn pg_type_name_to_ast_type(
         ("TIMESTAMPTZ", _) => "timestamptz",
         // A json or jsonb value is checked and stored as a column of the type
         // does, and the cast gives the value that type, which to_json() and
-        // the operators read.
-        ("JSON", false) => "json",
-        ("JSONB", false) => "jsonb",
+        // the operators read. A cast to an array of json or jsonb converts
+        // each element so, and the operators see an array of that type.
+        ("JSON", _) => "json",
+        ("JSONB", _) => "jsonb",
         // For CAST expressions, map all text-like PG types to TEXT.
         (
-            "TEXT" | "VARCHAR" | "CHAR" | "BPCHAR" | "UUID" | "INET" | "JSON" | "JSONB" | "XML"
-            | "CIDR" | "MACADDR" | "BIT" | "VARBIT" | "TSVECTOR" | "TSQUERY",
+            "TEXT" | "VARCHAR" | "CHAR" | "BPCHAR" | "UUID" | "INET" | "XML" | "CIDR" | "MACADDR"
+            | "BIT" | "VARBIT" | "TSVECTOR" | "TSQUERY",
             _,
         ) => "TEXT",
         ("BYTEA", false) => "bytea",

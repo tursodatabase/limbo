@@ -298,6 +298,8 @@ Through the PostgreSQL frontend, `?`, `?|` and `?&` test the keys at the top lev
 
 Through the PostgreSQL frontend, `to_json(value)` and `to_jsonb(value)` give a value as JSON, as in PostgreSQL. The type of the value decides the JSON: a number is a JSON number, a boolean is `true` or `false`, an array is a JSON array, a json or jsonb value is the value itself, and a value of another type is a JSON string of its text. Thus `to_json(ARRAY[1,2])` is `[1,2]` and `to_json('a'::text)` is `"a"`. `to_jsonb` gives a jsonb value. A string literal without a type, as in `to_json('a')`, fails with SQLSTATE 42804.
 
+Through the PostgreSQL frontend, a cast to `json[]` or `jsonb[]` reads each element as json or jsonb input, as in PostgreSQL. Thus `'{"[1]","x"}'::json[]` and `'{"[1]","x"}'::jsonb[]` fail with SQLSTATE 22P02.
+
 ### json_type
 
 Returns the type of a JSON value as a string: `"null"`, `"true"`, `"false"`, `"integer"`, `"real"`, `"text"`, `"array"`, or `"object"`.
