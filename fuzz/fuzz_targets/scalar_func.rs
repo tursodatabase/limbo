@@ -2,10 +2,7 @@
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
-use turso_core::functions::datetime::{
-    exec_date, exec_datetime_full, exec_julianday, exec_strftime, exec_time, exec_timediff,
-    exec_unixepoch,
-};
+use turso_core::functions::datetime::{exec_date, exec_date_time_function, exec_julianday};
 use turso_core::functions::printf::exec_printf;
 use turso_core::io::clock::DefaultClock;
 use turso_core::json::{
@@ -15,6 +12,7 @@ use turso_core::json::{
 };
 use turso_core::vdbe::Register;
 use turso_core::MathFunc;
+use turso_core::ScalarFunc;
 use turso_core::Value as CoreValue;
 
 const MAX_VARIADIC_ARGS: usize = 100;
@@ -351,7 +349,7 @@ fn execute_scalar_func(call: ScalarFuncCall) {
                     let _ = CoreValue::exec_substring(&v1, &v2, None);
                 }
                 BinaryFunc::Timediff => {
-                    let _ = exec_timediff(&DefaultClock, [v1, v2]);
+                    let _ = exec_date_time_function(&ScalarFunc::TimeDiff, &DefaultClock, [v1, v2]);
                 }
             }
         }
@@ -395,19 +393,22 @@ fn execute_scalar_func(call: ScalarFuncCall) {
                     let _ = exec_date(&DefaultClock, vals.iter());
                 }
                 VariadicFunc::Time => {
-                    let _ = exec_time(&DefaultClock, vals.iter());
+                    let _ = exec_date_time_function(&ScalarFunc::Time, &DefaultClock, vals.iter());
                 }
                 VariadicFunc::DateTime => {
-                    let _ = exec_datetime_full(&DefaultClock, vals.iter());
+                    let _ =
+                        exec_date_time_function(&ScalarFunc::DateTime, &DefaultClock, vals.iter());
                 }
                 VariadicFunc::JulianDay => {
                     let _ = exec_julianday(&DefaultClock, vals.iter());
                 }
                 VariadicFunc::UnixEpoch => {
-                    let _ = exec_unixepoch(&DefaultClock, vals.iter());
+                    let _ =
+                        exec_date_time_function(&ScalarFunc::UnixEpoch, &DefaultClock, vals.iter());
                 }
                 VariadicFunc::Strftime => {
-                    let _ = exec_strftime(&DefaultClock, vals.iter());
+                    let _ =
+                        exec_date_time_function(&ScalarFunc::StrfTime, &DefaultClock, vals.iter());
                 }
             }
         }

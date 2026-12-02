@@ -1215,6 +1215,7 @@ fn translate_function_call_expr(
         CollationSeq::BINARY
     };
     let func_ctx = FuncCtx {
+        pure_call: program.pure_call(),
         func,
         arg_count: args_count,
         collation,

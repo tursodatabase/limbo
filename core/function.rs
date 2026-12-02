@@ -8,6 +8,7 @@ use turso_ext::{
 };
 
 use crate::translate::collate::{CollationSeq, TextCollation};
+use crate::translate::expr::SelfReference;
 use crate::LimboError;
 
 pub type ContextCollationFunction = unsafe extern "C" fn(
@@ -2067,6 +2068,23 @@ pub struct FuncCtx {
     /// The collation the function compares its arguments with when
     /// [Func::needs_collation] is true. BINARY for the other functions.
     pub collation: CollationSeq,
+    /// The schema expression that holds the call, where SQLite emits
+    /// OP_PureFunc in place of OP_Function. A date and time function then
+    /// fails when it reads the clock or the local time zone.
+    pub(crate) pure_call: Option<SelfReference>,
+}
+
+impl FuncCtx {
+    /// A call of `func` outside a schema expression, which compares with
+    /// BINARY.
+    pub fn new(func: Func, arg_count: usize) -> Self {
+        Self {
+            func,
+            arg_count,
+            collation: CollationSeq::BINARY,
+            pure_call: None,
+        }
+    }
 }
 
 impl Deterministic for Func {

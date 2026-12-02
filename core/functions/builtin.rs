@@ -3,8 +3,7 @@
 
 use crate::dialect::ScalarFuncContext;
 use crate::functions::datetime::{
-    exec_date, exec_date_diff, exec_date_minus, exec_date_plus, exec_datetime_full, exec_julianday,
-    exec_strftime, exec_time, exec_timediff, exec_unixepoch,
+    exec_date_diff, exec_date_minus, exec_date_plus, exec_date_time_function,
 };
 use crate::functions::datetime_input::exec_temporal_encode;
 use crate::functions::math::{exec_gcd, exec_lcm};
@@ -723,26 +722,26 @@ pub fn call_builtin_scalar(
                 length_value.map(|x| x.get_value()),
             )?)
         }
-        ScalarFunc::Date => Ok(exec_date(context.clock, registers_to_ref_values(args))),
-        ScalarFunc::Time => Ok(exec_time(context.clock, registers_to_ref_values(args))),
-        ScalarFunc::TimeDiff => {
-            if args.len() != 2 {
-                return Ok(Value::Null);
+        ScalarFunc::Date
+        | ScalarFunc::Time
+        | ScalarFunc::DateTime
+        | ScalarFunc::JulianDay
+        | ScalarFunc::UnixEpoch
+        | ScalarFunc::StrfTime
+        | ScalarFunc::TimeDiff => {
+            let (value, not_pure) =
+                exec_date_time_function(func, context.clock, registers_to_ref_values(args));
+            match context.pure_call {
+                // The text of SQLite's sqlite3NotPureFunc.
+                Some(place) if not_pure => Err(LimboError::SqlError(format!(
+                    "non-deterministic use of {func}() in {place}"
+                ))),
+                _ => Ok(value),
             }
-            Ok(exec_timediff(
-                context.clock,
-                [args[0].get_value(), args[1].get_value()],
-            ))
         }
         ScalarFunc::TotalChanges => Ok(Value::from_i64(
             connection.total_changes.load(Ordering::SeqCst),
         )),
-        ScalarFunc::DateTime => Ok(exec_datetime_full(
-            context.clock,
-            registers_to_ref_values(args),
-        )),
-        ScalarFunc::JulianDay => Ok(exec_julianday(context.clock, registers_to_ref_values(args))),
-        ScalarFunc::UnixEpoch => Ok(exec_unixepoch(context.clock, registers_to_ref_values(args))),
         ScalarFunc::SqliteVersion => Ok(Value::build_text(execute_sqlite_version())),
         ScalarFunc::SqliteSourceId => Ok(Value::build_text(format!(
             "{} {}",
@@ -757,7 +756,6 @@ pub fn call_builtin_scalar(
                 args[2].get_value(),
             )?)
         }
-        ScalarFunc::StrfTime => Ok(exec_strftime(context.clock, registers_to_ref_values(args))),
         ScalarFunc::Printf => exec_printf(args),
         ScalarFunc::TableColumnsJsonArray => {
             assert_eq!(args.len(), 1);

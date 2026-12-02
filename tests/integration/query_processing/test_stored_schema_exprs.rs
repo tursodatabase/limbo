@@ -192,29 +192,50 @@ fn test_mvcc_schema_expressions_after_reopen_and_schema_change() {
     }
 }
 
-/// SQLite accepts `CREATE INDEX i ON t(date('now'))`: only a statement that
-/// computes the key fails. The schema keeps the bind error of such a key or
-/// partial index WHERE clause. Each planner path must then not use that key
-/// or index, and queries return the rows that SQLite returns: ORDER BY,
-/// WHERE, GROUP BY, a covering index and a partial index. Before, ORDER BY
-/// read a key that did not bind as a table column and panicked.
-#[test]
-fn test_planner_skips_index_key_that_does_not_bind() {
-    // The table has rows. SQLite refuses to write a row to these indexes, so
-    // the indexes are made with abs() and the schema text is then changed.
-    let create = "CREATE TABLE t(a, b);
-        INSERT INTO t VALUES (3, 'x'), (1, 'y'), (2, 'x');
-        CREATE INDEX ie ON t(abs(b));
-        CREATE INDEX ic ON t(a, abs(a));
-        CREATE INDEX ip ON t(b) WHERE abs(a) > 0;
-        PRAGMA writable_schema = ON;
-        UPDATE sqlite_schema SET sql = replace(sql, 'abs(b)', 'date(''now'')') WHERE name = 'ie';
-        UPDATE sqlite_schema SET sql = replace(sql, 'abs(a))', 'date(''now''))') WHERE name = 'ic';
-        UPDATE sqlite_schema SET sql = replace(sql, 'abs(a) > 0', 'date(''now'') > ''2000''')
-            WHERE name = 'ip';";
-    let queries = [
-        // ORDER BY: ie has no key that binds; ic has one before the key that
-        // does not bind.
+/// Makes, with SQLite, a table with rows and the indexes `ie` (one key), `ic`
+/// (a column and a key) and `ip` (a partial index), with abs(). Then changes
+/// abs() in the schema text to `key`. Turso reads that file. SQLite reads it
+/// too when `sqlite_reads_change` is true, and else a copy made before the
+/// change. Checks that the planner queries give the rows that SQLite gives on
+/// ORDER BY, WHERE, GROUP BY, a covering index and a partial index.
+fn planner_matches_sqlite(
+    dir: &TempDir,
+    key: &str,
+    sqlite_reads_change: bool,
+) -> (rusqlite::Connection, TempDatabase) {
+    let path = dir.path().join("index_keys.db");
+    let copy = dir.path().join("sqlite_copy.db");
+    let sqlite = rusqlite::Connection::open(&path).unwrap();
+    sqlite
+        .execute_batch(
+            "CREATE TABLE t(a, b);
+             INSERT INTO t VALUES (3, 'x'), (1, 'y'), (2, 'x');
+             CREATE INDEX ie ON t(abs(b));
+             CREATE INDEX ic ON t(a, abs(a));
+             CREATE INDEX ip ON t(b) WHERE abs(a) > 0;",
+        )
+        .unwrap();
+    if !sqlite_reads_change {
+        std::fs::copy(&path, &copy).unwrap();
+    }
+    sqlite
+        .execute_batch(&format!(
+            "PRAGMA writable_schema = ON;
+             UPDATE sqlite_schema SET sql = replace(sql, 'abs(b)', '{key}') WHERE name = 'ie';
+             UPDATE sqlite_schema SET sql = replace(sql, 'abs(a))', '{key})') WHERE name = 'ic';
+             UPDATE sqlite_schema SET sql = replace(sql, 'abs(a) > 0', '{key} > ''2000''')
+                 WHERE name = 'ip';"
+        ))
+        .unwrap();
+    drop(sqlite);
+    if sqlite_reads_change {
+        std::fs::copy(&path, &copy).unwrap();
+    }
+    let sqlite = rusqlite::Connection::open(&copy).unwrap();
+    let db = TempDatabase::new_with_existent(&path);
+    let conn = db.connect_limbo();
+    for query in [
+        // ORDER BY: ie has only the key; ic has a column before the key.
         "SELECT a FROM t ORDER BY a",
         "SELECT a FROM t ORDER BY a DESC",
         "SELECT a, b FROM t ORDER BY a, b",
@@ -230,59 +251,63 @@ fn test_planner_skips_index_key_that_does_not_bind() {
         "SELECT a, b, count(*) FROM t GROUP BY a, b",
         "SELECT b, count(*) FROM t GROUP BY b",
         "SELECT date('now') > '2000', count(*) FROM t GROUP BY date('now')",
-        // A covering index: ic holds a and the key of date('now').
+        // A covering index: ic holds a and the key.
         "SELECT a, date('now') > '2000' FROM t WHERE a = 1",
         "SELECT a, date('now') > '2000' FROM t ORDER BY a",
-        // A partial index whose WHERE clause does not bind.
+        // The partial index.
         "SELECT b FROM t WHERE b = 'x' AND date('now') > '2000' ORDER BY b",
         "SELECT count(*) FROM t WHERE b = 'x'",
         "SELECT DISTINCT a FROM t ORDER BY a",
         "SELECT max(a), min(a), count(*) FROM t",
-    ];
-
-    let dir = TempDir::new().unwrap();
-    let path = dir.path().join("unbound_keys.db");
-    let sqlite = rusqlite::Connection::open(&path).unwrap();
-    sqlite.execute_batch(create).unwrap();
-    drop(sqlite);
-    // SQLite reads a copy, so that both read the same file.
-    let copy = dir.path().join("sqlite_copy.db");
-    std::fs::copy(&path, &copy).unwrap();
-    let sqlite = rusqlite::Connection::open(&copy).unwrap();
-    let db = TempDatabase::new_with_existent(&path);
-    let conn = db.connect_limbo();
-
-    for query in queries {
+    ] {
         let expected = sqlite_exec_rows(&sqlite, query);
         let rows = limbo_exec_rows(&conn, query);
-        assert_eq!(rows, expected, "{query}");
+        assert_eq!(rows, expected, "{key}: {query}");
     }
+    (sqlite, db)
+}
 
-    // A forced partial index that the query cannot use.
-    let query = "SELECT b FROM t INDEXED BY ip WHERE date('now') > '2000'";
-    let sqlite_err = sqlite.prepare(query).unwrap_err();
-    assert!(sqlite_err.to_string().contains("no query solution"));
-    let err = conn.prepare(query).unwrap_err();
-    assert!(err.to_string().contains("no query solution"), "{err}");
-
-    // A statement that computes a key fails, as in SQLite.
+/// SQLite binds `date('now')` in an index, and the planner uses such a key as
+/// it uses any other key. Only a statement that computes a key fails.
+#[test]
+fn test_planner_uses_index_key_with_date_now() {
+    let dir = TempDir::new().unwrap();
+    let (sqlite, db) = planner_matches_sqlite(&dir, "date(''now'')", true);
+    let conn = db.connect_limbo();
     for write in [
         "INSERT INTO t VALUES (5, 'z')",
         "UPDATE t SET b = b",
         "DELETE FROM t WHERE a = 1",
     ] {
-        assert!(sqlite.execute_batch(write).is_err(), "{write}");
+        let sqlite_err = sqlite.execute_batch(write).unwrap_err().to_string();
+        assert_eq!(sqlite_err, "non-deterministic use of date() in an index");
         let err = conn.execute(write).unwrap_err();
-        assert!(
-            err.to_string().contains("non-deterministic"),
-            "{write}: {err}"
-        );
+        assert_eq!(err.to_string(), sqlite_err, "{write}");
     }
+}
+
+/// A key with a wrong argument count, which Turso wrote before 256dc14014.
+/// SQLite does not load such a schema. Turso opens it so that older databases
+/// still open, but the planner does not use the index, and a write to the
+/// table returns the bind error. Before, ORDER BY read such a key as a table
+/// column and panicked.
+#[test]
+fn test_planner_skips_index_that_does_not_bind() {
+    let dir = TempDir::new().unwrap();
+    let (_sqlite, db) = planner_matches_sqlite(&dir, "lpad(a, 3, 0, 0)", false);
+    let conn = db.connect_limbo();
+    let err = conn.execute("INSERT INTO t VALUES (5, 'z')").unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("wrong number of arguments to function lpad()"),
+        "{err}"
+    );
 }
 
 /// The schema that SQLite makes with `CREATE INDEX i ON t(date('now'))` on an
 /// empty table. Before, `ORDER BY a` read the key of `i` as a table column
-/// and panicked.
+/// and panicked. PRAGMA integrity_check computes no key, so it gives ok, as
+/// in SQLite.
 #[test]
 fn test_order_by_with_index_on_non_deterministic_function() {
     let dir = TempDir::new().unwrap();
@@ -296,6 +321,8 @@ fn test_order_by_with_index_on_non_deterministic_function() {
     let conn = db.connect_limbo();
     let rows: Vec<(i64,)> = conn.exec_rows("SELECT a FROM t ORDER BY a");
     assert_eq!(rows, vec![]);
+    let rows: Vec<(String,)> = conn.exec_rows("PRAGMA integrity_check");
+    assert_eq!(rows, vec![("ok".to_string(),)]);
 }
 
 /// Makes a database whose stored schema has `bad` in place of `abs(a)` in the

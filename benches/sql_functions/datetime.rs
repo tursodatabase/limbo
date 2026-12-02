@@ -1,11 +1,20 @@
 use divan::black_box;
 use turso_benches::Bencher;
-use turso_core::functions::datetime::{
-    exec_date, exec_datetime_full, exec_julianday, exec_strftime, exec_time, exec_timediff,
-    exec_unixepoch,
-};
+use turso_core::functions::datetime::{exec_date, exec_date_time_function, exec_julianday};
 use turso_core::io::clock::DefaultClock;
 use turso_core::types::Value;
+use turso_core::ScalarFunc;
+
+// A call of a date and time function, as the query engine makes it.
+macro_rules! date_time_fns {
+    ($($name:ident => $func:ident),*) => {$(
+        fn $name(clock: &DefaultClock, values: &[Value]) -> Value {
+            exec_date_time_function(&ScalarFunc::$func, clock, values).0
+        }
+    )*};
+}
+date_time_fns!(exec_time => Time, exec_datetime_full => DateTime, exec_unixepoch => UnixEpoch,
+    exec_timediff => TimeDiff, exec_strftime => StrfTime);
 
 // =============================================================================
 // Fast Path Parsing Benchmarks

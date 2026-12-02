@@ -573,7 +573,9 @@ pub(crate) fn emit_dml_expr_index_value(
         table: Arc::clone(table),
     };
     resolver.with_self_table_context(program, Some(&ctx), |program, _| {
-        translate_expr(program, None, expr, dest_reg, resolver)?;
+        program.with_pure_calls(SelfReference::IndexExpression, |program| {
+            translate_expr(program, None, expr, dest_reg, resolver)
+        })?;
         Ok(())
     })?;
     Ok(())

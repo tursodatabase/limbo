@@ -60,6 +60,11 @@ pub struct ScalarFuncContext<'a> {
     pub statement_times: &'a Cell<Option<StatementTimes>>,
     /// The collation of the call site, for functions that compare arguments.
     pub collation: CollationSeq,
+    /// Set when the call is in a CHECK constraint, an index or a generated
+    /// column: the text that names that place. A date and time function then
+    /// fails when it reads the clock or the local time zone, as SQLite's
+    /// sqlite3NotPureFunc does.
+    pub pure_call: Option<&'static str>,
 }
 
 impl ScalarFuncContext<'_> {

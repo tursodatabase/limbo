@@ -542,18 +542,20 @@ pub(crate) fn emit_refill_index(
         if let Some(where_clause) = where_clause {
             let label = program.allocate_label();
             let condition_true_label = program.allocate_label();
-            translate_condition_expr(
-                program,
-                &table_references,
-                &where_clause,
-                ConditionMetadata {
-                    jump_if_condition_is_true: false,
-                    jump_target_when_false: label,
-                    jump_target_when_true: condition_true_label,
-                    jump_target_when_null: label,
-                },
-                resolver,
-            )?;
+            program.with_pure_calls(SelfReference::IndexExpression, |program| {
+                translate_condition_expr(
+                    program,
+                    &table_references,
+                    &where_clause,
+                    ConditionMetadata {
+                        jump_if_condition_is_true: false,
+                        jump_target_when_false: label,
+                        jump_target_when_true: condition_true_label,
+                        jump_target_when_null: label,
+                    },
+                    resolver,
+                )
+            })?;
             program.preassign_label_to_next_insn(condition_true_label);
             skip_row_label = Some(label);
         }
@@ -643,18 +645,20 @@ pub(crate) fn emit_refill_index(
         if let Some(where_clause) = where_clause {
             let label = program.allocate_label();
             let condition_true_label = program.allocate_label();
-            translate_condition_expr(
-                program,
-                &table_references,
-                &where_clause,
-                ConditionMetadata {
-                    jump_if_condition_is_true: false,
-                    jump_target_when_false: label,
-                    jump_target_when_true: condition_true_label,
-                    jump_target_when_null: label,
-                },
-                resolver,
-            )?;
+            program.with_pure_calls(SelfReference::IndexExpression, |program| {
+                translate_condition_expr(
+                    program,
+                    &table_references,
+                    &where_clause,
+                    ConditionMetadata {
+                        jump_if_condition_is_true: false,
+                        jump_target_when_false: label,
+                        jump_target_when_true: condition_true_label,
+                        jump_target_when_null: label,
+                    },
+                    resolver,
+                )
+            })?;
             program.preassign_label_to_next_insn(condition_true_label);
             skip_row_label = Some(label);
         }
@@ -1282,7 +1286,9 @@ fn emit_index_column_value_from_cursor(
             referenced_tables: table_references.clone(),
         };
         resolver.with_self_table_context(program, Some(&self_table_context), |program, _| {
-            translate_expr(program, Some(table_references), &expr, dest_reg, resolver)?;
+            program.with_pure_calls(SelfReference::IndexExpression, |program| {
+                translate_expr(program, Some(table_references), &expr, dest_reg, resolver)
+            })?;
             Ok(())
         })?;
     } else if table.columns()[idx_col.pos_in_table].is_virtual_generated() {

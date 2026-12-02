@@ -538,11 +538,7 @@ fn emit_index_stats(
         constant_mask: 0,
         start_reg: crate::vdbe::insn::to_u32(reg_chng),
         dest: crate::vdbe::insn::to_u32(reg_accum),
-        func: FuncCtx {
-            func: Func::Scalar(ScalarFunc::StatInit),
-            arg_count: 1,
-            collation: CollationSeq::BINARY,
-        },
+        func: FuncCtx::new(Func::Scalar(ScalarFunc::StatInit), 1),
     });
 
     // Labels for control flow
@@ -627,11 +623,7 @@ fn emit_index_stats(
         constant_mask: 0,
         start_reg: crate::vdbe::insn::to_u32(reg_accum),
         dest: crate::vdbe::insn::to_u32(reg_accum),
-        func: FuncCtx {
-            func: Func::Scalar(ScalarFunc::StatPush),
-            arg_count: 2,
-            collation: CollationSeq::BINARY,
-        },
+        func: FuncCtx::new(Func::Scalar(ScalarFunc::StatPush), 2),
     });
 
     // Next iteration
@@ -648,11 +640,7 @@ fn emit_index_stats(
         constant_mask: 0,
         start_reg: crate::vdbe::insn::to_u32(reg_accum),
         dest: crate::vdbe::insn::to_u32(reg_stat),
-        func: FuncCtx {
-            func: Func::Scalar(ScalarFunc::StatGet),
-            arg_count: 1,
-            collation: CollationSeq::BINARY,
-        },
+        func: FuncCtx::new(Func::Scalar(ScalarFunc::StatGet), 1),
     });
 
     // Skip insert if stat is NULL (empty index)

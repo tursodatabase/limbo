@@ -1,0 +1,102 @@
+@database :memory:
+
+# SQLite binds a date and time function in a CHECK constraint, an index or a
+# generated column. A call fails when it reads the clock or the local time
+# zone (sqlite3NotPureFunc). Before, Turso refused 'now' in CREATE, accepted
+# it in a CHECK, and accepted a 'now' that came from a column value.
+
+test check-date-now {
+    CREATE TABLE t1(a CHECK(date('now') IS NOT NULL));
+    INSERT INTO t1 VALUES(1);
+}
+expect error {
+    ^non-deterministic use of date\(\) in a CHECK constraint$
+}
+
+test check-date-of-now-value {
+    CREATE TABLE t2(a CHECK(date(a) IS NOT NULL));
+    INSERT INTO t2 VALUES('now');
+}
+expect error {
+    ^non-deterministic use of date\(\) in a CHECK constraint$
+}
+
+test check-date-localtime {
+    CREATE TABLE t3(a CHECK(date(a, 'localtime') IS NOT NULL));
+    INSERT INTO t3 VALUES('2020-01-01');
+}
+expect error {
+    ^non-deterministic use of date\(\) in a CHECK constraint$
+}
+
+test check-date-now-with-bad-modifier {
+    CREATE TABLE t4(a, b CHECK(date('now', 'x') IS NULL));
+    INSERT OR IGNORE INTO t4 VALUES(1, 2);
+}
+expect error {
+    ^non-deterministic use of date\(\) in a CHECK constraint$
+}
+
+test index-key-date-of-now-value {
+    CREATE TABLE t5(a);
+    CREATE INDEX i5 ON t5(date(a));
+    INSERT INTO t5 VALUES('now');
+}
+expect error {
+    ^non-deterministic use of date\(\) in an index$
+}
+
+test partial-index-date-utc {
+    CREATE TABLE t6(a);
+    CREATE INDEX i6 ON t6(a) WHERE date(a, 'utc') > '2000';
+    INSERT INTO t6 VALUES('2020-01-01');
+}
+expect error {
+    ^non-deterministic use of date\(\) in an index$
+}
+
+test create-index-date-now-on-rows {
+    CREATE TABLE t7(a);
+    INSERT INTO t7 VALUES(1);
+    CREATE INDEX i7 ON t7(date('now'));
+}
+expect error {
+    ^non-deterministic use of date\(\) in an index$
+}
+
+test virtual-column-unixepoch-subsec {
+    CREATE TABLE t8(a, b AS (unixepoch('subsec')));
+    INSERT INTO t8(a) VALUES(1);
+    SELECT b FROM t8;
+}
+expect error {
+    ^non-deterministic use of unixepoch\(\) in a generated column$
+}
+
+test stored-column-strftime-now {
+    CREATE TABLE t9(a, b AS (strftime('%Y', 'now')) STORED);
+    INSERT INTO t9(a) VALUES(1);
+}
+expect error {
+    ^non-deterministic use of strftime\(\) in a generated column$
+}
+
+test virtual-column-timediff-now {
+    CREATE TABLE t10(a, b AS (timediff(a, 'now')));
+    INSERT INTO t10(a) VALUES('2020-01-01');
+    SELECT b FROM t10;
+}
+expect error {
+    ^non-deterministic use of timediff\(\) in a generated column$
+}
+
+# A call that does not read the clock or the time zone works.
+test schema-date-functions-without-clock {
+    CREATE TABLE t11(a CHECK(date(a, '+1 day') IS NOT NULL), b AS (date(a, 'start of month')));
+    CREATE INDEX i11 ON t11(julianday(a));
+    INSERT INTO t11(a) VALUES('2020-01-05');
+    SELECT b FROM t11;
+}
+expect {
+    2020-01-01
+}

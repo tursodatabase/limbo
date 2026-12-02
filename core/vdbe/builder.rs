@@ -46,6 +46,7 @@ use super::{
     BranchOffset, CursorID, Insn, InsnReference, PrepareContext, PreparedProgram, Program,
 };
 use crate::translate::eqp::{EqpCteMaterialization, EqpDetail};
+use crate::translate::expr::SelfReference;
 use crate::translate::plan::BitSet;
 use std::num::NonZeroUsize;
 
@@ -362,6 +363,9 @@ pub struct ProgramBuilder {
     /// Temporary cursor mappings for code that reads a source through a second cursor.
     /// A later mapping takes priority, which permits nested translation scopes.
     cursor_overrides: Vec<(CursorKey, CursorID)>,
+    /// The schema expression whose function calls are emitted now. See
+    /// [crate::function::FuncCtx::pure_call].
+    pure_call: Option<SelfReference>,
     /// Maps identifier names to registers for custom type encode/decode expressions.
     /// When set, `Expr::Id("value")` resolves to the register holding the input value,
     /// and type parameter names resolve to registers holding their concrete values.
@@ -956,6 +960,7 @@ impl ProgramBuilder {
             resolve_type: ResolveType::Abort,
             trigger_conflict_override: None,
             cursor_overrides: Vec::new(),
+            pure_call: None,
             id_register_overrides: HashMap::default(),
             hash_build_signatures: HashMap::default(),
             hash_tables_to_keep_open: BitSet::default(),
@@ -2326,6 +2331,24 @@ impl ProgramBuilder {
 
     /// Emit code with temporary cursor mappings, then restore the prior mappings.
     /// The mappings are also restored when code generation returns an error.
+    pub(crate) fn pure_call(&self) -> Option<SelfReference> {
+        self.pure_call
+    }
+
+    /// Emits the code of a schema expression of `kind`, as SQLite resolves it
+    /// with NC_IsCheck, NC_IdxExpr, NC_PartIdx or NC_GenCol. A generated
+    /// column read inside the code sets its own kind, as SQLite does.
+    pub(crate) fn with_pure_calls<T>(
+        &mut self,
+        kind: SelfReference,
+        emit: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let previous = self.pure_call.replace(kind);
+        let result = emit(self);
+        self.pure_call = previous;
+        result
+    }
+
     pub fn with_cursor_overrides<T>(
         &mut self,
         overrides: &[(CursorKey, CursorID)],

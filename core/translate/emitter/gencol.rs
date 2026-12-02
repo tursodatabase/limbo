@@ -1,7 +1,7 @@
 use crate::schema::{BTreeTable, Column, ColumnLayout, ColumnsTopologicalSort, GeneratedType};
 use crate::translate::expr::{
     emit_custom_type_encode_columns, emit_stored_column, maybe_apply_affinity, translate_expr,
-    translate_expr_no_constant_opt, NoConstantOptReason,
+    translate_expr_no_constant_opt, NoConstantOptReason, SelfReference,
 };
 use crate::translate::plan::ColumnMask;
 use crate::vdbe::builder::{DmlColumnContext, DmlRowForm, SelfTableContext};
@@ -128,16 +128,20 @@ fn emit_generated_columns(
             {
                 // ENCODE changes the register in place below, so the expression must
                 // write the register again for each row.
-                translate_expr_no_constant_opt(
-                    program,
-                    None,
-                    expr,
-                    target_reg,
-                    resolver,
-                    NoConstantOptReason::CustomTypeEncode,
-                )?;
+                program.with_pure_calls(SelfReference::GeneratedColumn, |program| {
+                    translate_expr_no_constant_opt(
+                        program,
+                        None,
+                        expr,
+                        target_reg,
+                        resolver,
+                        NoConstantOptReason::CustomTypeEncode,
+                    )
+                })?;
             } else {
-                translate_expr(program, None, expr, target_reg, resolver)?;
+                program.with_pure_calls(SelfReference::GeneratedColumn, |program| {
+                    translate_expr(program, None, expr, target_reg, resolver)
+                })?;
             }
             let source = crate::translate::expr::expr_type::cast_source_of(
                 expr,

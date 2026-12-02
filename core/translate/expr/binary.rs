@@ -777,11 +777,7 @@ pub(super) fn emit_binary_insn(
                 constant_mask: 0,
                 start_reg: crate::vdbe::insn::to_u32(start),
                 dest: crate::vdbe::insn::to_u32(target_register),
-                func: FuncCtx {
-                    func: Func::Json(json_func),
-                    arg_count: 2,
-                    collation: CollationSeq::BINARY,
-                },
+                func: FuncCtx::new(Func::Json(json_func), 2),
             })
         }
         ast::Operator::Concat => {
@@ -808,11 +804,7 @@ pub(super) fn emit_binary_insn(
                 constant_mask: 0,
                 start_reg: crate::vdbe::insn::to_u32(start),
                 dest: crate::vdbe::insn::to_u32(target_register),
-                func: FuncCtx {
-                    func,
-                    arg_count: 2,
-                    collation: CollationSeq::BINARY,
-                },
+                func: FuncCtx::new(func, 2),
             });
         }
         other_unimplemented => todo!("{:?}", other_unimplemented),
@@ -1077,11 +1069,7 @@ pub(super) fn emit_binary_condition_insn(
                 constant_mask: 0,
                 start_reg: crate::vdbe::insn::to_u32(start),
                 dest: crate::vdbe::insn::to_u32(target_register),
-                func: FuncCtx {
-                    func: Func::Json(json_func),
-                    arg_count: 2,
-                    collation: CollationSeq::BINARY,
-                },
+                func: FuncCtx::new(Func::Json(json_func), 2),
             });
             eval_result(program, target_register);
         }
@@ -1110,11 +1098,7 @@ pub(super) fn emit_binary_condition_insn(
                 constant_mask: 0,
                 start_reg: crate::vdbe::insn::to_u32(start),
                 dest: crate::vdbe::insn::to_u32(target_register),
-                func: FuncCtx {
-                    func,
-                    arg_count: 2,
-                    collation: CollationSeq::BINARY,
-                },
+                func: FuncCtx::new(func, 2),
             });
             eval_result(program, target_register);
         }

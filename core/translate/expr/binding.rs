@@ -1,5 +1,6 @@
 use super::*;
 use crate::alloc::TursoIteratorExt;
+use crate::function::Deterministic;
 use crate::namespace::NamespaceRef;
 use crate::schema::{
     SCHEMA_TABLE_NAME, SCHEMA_TABLE_NAME_ALT, TEMP_SCHEMA_TABLE_NAME, TEMP_SCHEMA_TABLE_NAME_ALT,
@@ -112,6 +113,17 @@ pub(crate) enum SelfReference {
 }
 
 impl SelfReference {
+    /// How SQLite's sqlite3NotPureFunc names the place of a call that reads
+    /// the clock or the local time zone.
+    pub(crate) fn pure_call_place(self) -> &'static str {
+        match self {
+            Self::Check => "a CHECK constraint",
+            Self::GeneratedColumn => "a generated column",
+            Self::IndexExpression | Self::PartialIndexWhere => "an index",
+            Self::RowSecurityPolicy => unreachable!("a row security policy has no pure calls"),
+        }
+    }
+
     /// Whether the expression can name the rowid. As in SQLite's lookupName,
     /// an index expression and a generated column cannot.
     fn names_rowid(self) -> bool {
@@ -1312,9 +1324,13 @@ fn not_valid_in_schema(
         return Ok(());
     };
     // An aggregate or a window function is refused as a misuse when it is bound.
+    // SQLite marks the date and time functions SQLITE_FUNC_CONSTANT (PURE_DATE in
+    // date.c), so resolve.c accepts them here. A call fails only when it reads
+    // the clock or the time zone at run time (sqlite3NotPureFunc).
     if deterministic_only
         && !matches!(func, Func::Agg(_) | Func::Window(_))
-        && !crate::schema::is_deterministic_schema_function_call(&func, args)
+        && !func.is_deterministic()
+        && !matches!(func, Func::Scalar(scalar) if scalar.is_date_time_function())
     {
         crate::bail_parse_error!("non-deterministic functions prohibited in {place}");
     }
