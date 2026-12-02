@@ -1181,8 +1181,9 @@ fn translate_function_call_expr(
 
     let func = func_type.unwrap();
     let env = TypeEnv::new(referenced_tables, resolver);
-    let func = match custom_function_call(name.as_str(), &func, args, &env)? {
-        Some(call) => call.func,
+    let first_type = || args.first().map(|arg| type_of(arg, &env));
+    let func = match custom_function_call(name.as_str(), &func, args, &env, first_type)? {
+        Some((func, _)) => func,
         None => func,
     };
     let collation = if func.needs_collation() {

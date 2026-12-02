@@ -6,6 +6,7 @@
 //! shapes itself.
 
 use crate::ast;
+use std::cell::OnceCell;
 
 use super::custom_type_operators::find_operator_call;
 use super::custom_types::custom_function_call;
@@ -1171,8 +1172,18 @@ fn function_type(name: &ast::Name, args: &[Box<ast::Expr>], env: &TypeEnv) -> Ex
     let Ok(Some(func)) = env.resolve_function(name.as_str(), args.len()) else {
         return ExprType::Builtin(BuiltinType::Any);
     };
-    if let Ok(Some(call)) = custom_function_call(name.as_str(), &func, args, env) {
-        return call_result_type(&call.result, env.schema());
+    // The custom function lookup and the result type can both read the type
+    // of the first argument. It is worked out once: when the argument is a
+    // call too, each extra time doubles the work at each level of nesting.
+    let first = OnceCell::new();
+    let first_type = || {
+        first
+            .get_or_init(|| args.first().map(|arg| type_of(arg, env)))
+            .clone()
+    };
+    if let Ok(Some((_, result))) = custom_function_call(name.as_str(), &func, args, env, first_type)
+    {
+        return call_result_type(&result, env.schema());
     }
     match func {
         Func::Scalar(ScalarFunc::Array) => {
@@ -1189,16 +1200,20 @@ fn function_type(name: &ast::Name, args: &[Box<ast::Expr>], env: &TypeEnv) -> Ex
         Func::Window(WindowFunc::FirstValue | WindowFunc::LastValue | WindowFunc::NthValue) => args
             .first()
             .map_or(ExprType::Builtin(BuiltinType::Any), |arg| type_of(arg, env)),
-        func => result_type(func.result_type(), args, env),
+        func => result_type(func.result_type(), args, env, first_type),
     }
 }
 
 /// The type of a call to a function, from the way its result type follows
-/// from its arguments.
-fn result_type(result_type: ResultType, args: &[Box<ast::Expr>], env: &TypeEnv) -> ExprType {
+/// from its arguments. `first_argument` gives the type of the first argument.
+fn result_type(
+    result_type: ResultType,
+    args: &[Box<ast::Expr>],
+    env: &TypeEnv,
+    first_argument: impl Fn() -> Option<ExprType>,
+) -> ExprType {
     let any = ExprType::Builtin(BuiltinType::Any);
     // A call with the wrong number of arguments is reported when it is translated.
-    let first_argument = || args.first().map(|arg| type_of(arg, env));
     match result_type {
         ResultType::Declared(return_type) => declared_return_type(return_type, args, env),
         ResultType::FirstArgument => first_argument().unwrap_or(any),
@@ -1232,11 +1247,13 @@ fn result_type(result_type: ResultType, args: &[Box<ast::Expr>], env: &TypeEnv) 
             let is_real =
                 |arg: &ast::Expr| matches!(type_of(arg, env), ExprType::Builtin(BuiltinType::Real));
             // A text or blob is not an exact number, so it is converted to a real.
-            let first_is_not_a_number = matches!(
+            let first_is_real_or_not_a_number = matches!(
                 first_argument(),
-                Some(ExprType::Builtin(BuiltinType::Text | BuiltinType::Blob))
+                Some(ExprType::Builtin(
+                    BuiltinType::Real | BuiltinType::Text | BuiltinType::Blob
+                ))
             );
-            if first_is_not_a_number || args.iter().any(|arg| is_real(arg)) {
+            if first_is_real_or_not_a_number || args.iter().skip(1).any(|arg| is_real(arg)) {
                 ExprType::Builtin(BuiltinType::Real)
             } else {
                 any

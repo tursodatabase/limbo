@@ -56,32 +56,35 @@ pub(super) fn emit_custom_type_operator(
     Ok(Some(result_reg))
 }
 
-/// A function of a custom type that runs a call to a built-in function.
-pub(crate) struct CustomFunctionCall {
-    pub(crate) func: Func,
-    /// The type the function returns.
-    pub(crate) result: ast::Type,
-}
-
 /// The function that runs the call `name(args)` to the built-in function
 /// `func` when its first argument has a custom type that declares one, such as
-/// `numeric_round` for `round(n)`. `None` means `func` runs. Code generation
-/// calls it to emit the call and `type_of` calls it to know the type of the
-/// result, so the two always agree.
+/// `numeric_round` for `round(n)`, and the type it returns. `None` means
+/// `func` runs. `first_type` gives the type of the first argument. Code
+/// generation calls this to emit the call and `type_of` calls it to know the
+/// type of the result, so the two always agree.
 pub(crate) fn custom_function_call(
     name: &str,
     func: &Func,
     args: &[Box<ast::Expr>],
     env: &TypeEnv,
-) -> Result<Option<CustomFunctionCall>> {
+    first_type: impl FnOnce() -> Option<ExprType>,
+) -> Result<Option<(Func, ast::Type)>> {
     // A function of an extension or of the dialect keeps its own body.
-    if !matches!(func, Func::Scalar(_) | Func::Math(_)) || env.schema().type_registry.is_empty() {
+    if !matches!(func, Func::Scalar(_) | Func::Math(_)) {
         return Ok(None);
     }
-    let Some(first) = args.first() else {
+    // Most calls are to a function that no type declares. They return here,
+    // before the type of the first argument is worked out: for an argument
+    // that is a call too, that walks the whole nested expression.
+    let declared = env
+        .schema()
+        .type_registry
+        .values()
+        .any(|type_def| type_def.function_signature(name, args.len()).is_some());
+    if !declared {
         return Ok(None);
-    };
-    let ExprType::Custom { type_def, .. } = type_of(first, env) else {
+    }
+    let Some(ExprType::Custom { type_def, .. }) = first_type() else {
         return Ok(None);
     };
     // A domain has the functions of the type it is based on.
@@ -98,14 +101,12 @@ pub(crate) fn custom_function_call(
             signature.func, type_def.name
         )));
     };
-    Ok(Some(CustomFunctionCall {
-        func,
-        result: ast::Type {
-            name: signature.result.to_string(),
-            size: None,
-            array_dimensions: 0,
-        },
-    }))
+    let result = ast::Type {
+        name: signature.result.to_string(),
+        size: None,
+        array_dimensions: 0,
+    };
+    Ok(Some((func, result)))
 }
 
 /// Translates `operand`, which is compared with `other`, into `reg`. A string
