@@ -1206,6 +1206,9 @@ pub fn table_constraints_from_where_clause(
             if let Some(position_in_index) = match constraint.table_col_pos {
                 Some(pos) => index.column_table_pos_to_index_pos(pos),
                 None => constraint.expr.as_ref().and_then(|e| {
+                    if is_unary_plus_of_lossy_column(e, table_reference, resolver) {
+                        return None;
+                    }
                     let normalized =
                         normalize_expr_for_index_matching(e, table_reference, table_references);
                     index.expression_to_index_pos(&normalized)
@@ -2109,6 +2112,42 @@ fn analyze_binary_term_index_info<'a>(
         side,
         is_rowid,
     })
+}
+
+/// Whether `expr` is a column of a type whose DECODE can read different stored
+/// values back as the same value, under a unary plus. An index on such an
+/// expression holds the values DECODE returns, where a comparison of the
+/// expression compares the stored values.
+fn is_unary_plus_of_lossy_column(
+    expr: &ast::Expr,
+    table_reference: &JoinedTable,
+    resolver: &Resolver,
+) -> bool {
+    let mut peeled = expr;
+    let mut wrapped = false;
+    loop {
+        match peeled {
+            ast::Expr::Unary(ast::UnaryOperator::Positive, inner) => {
+                peeled = inner;
+                wrapped = true;
+            }
+            ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => peeled = &exprs[0],
+            _ => break,
+        }
+    }
+    let ast::Expr::Column { column, .. } = peeled else {
+        return false;
+    };
+    wrapped
+        && table_reference
+            .table
+            .columns()
+            .get(*column)
+            .is_some_and(|column| {
+                resolver
+                    .schema()
+                    .column_is_lossy(column, table_reference.table.is_strict())
+            })
 }
 
 /// Whether the binary term `lhs operator rhs` must not drive an index: it

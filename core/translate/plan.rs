@@ -2459,8 +2459,16 @@ impl TableReferences {
     /// for result columns, ORDER BY, and GROUP BY expressions. If a
     /// SELECT lists `LOWER(name)` and an index exists on `LOWER(name)`, we
     /// can plan a covering scan because the expression value lives inside
-    /// the index key.
+    /// the index key. A unary plus on a column is not registered: it reads the
+    /// column, and a type's DECODE would make the index hold another value.
     pub fn register_expression_index_usage(&mut self, expr: &ast::Expr) {
+        if matches!(
+            expr,
+            ast::Expr::Unary(ast::UnaryOperator::Positive, inner)
+                if matches!(inner.as_ref(), ast::Expr::Column { .. })
+        ) {
+            return;
+        }
         let Some((table_id, columns_mask)) = single_table_column_usage(expr) else {
             return;
         };

@@ -2782,3 +2782,18 @@ expect {
     3
     a,b
 }
+
+@requires strict "uses STRICT tables"
+test cmp-expression-index-on-unary-plus-of-lossy-column-does-not-serve-comparisons {
+    CREATE TYPE lossy_ci(value text) BASE text ENCODE value DECODE lower(value);
+    CREATE TABLE t(id INTEGER PRIMARY KEY, c lossy_ci) STRICT;
+    CREATE INDEX i ON t(+c);
+    INSERT INTO t VALUES (1, 'A'), (2, 'a'), (3, 'b');
+    SELECT id FROM t WHERE +c = 'a';
+    SELECT id FROM t WHERE +c IN ('a', 'b') ORDER BY id;
+}
+expect {
+    2
+    2
+    3
+}

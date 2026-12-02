@@ -569,19 +569,6 @@ pub(crate) fn is_stored_table_column(
     let Ok(peeled) = unwrap_parens_and_plus(expr) else {
         return false;
     };
-    // An expression index supplies the value of the whole expression, such as
-    // `+c`, as the user sees it.
-    let wrapped = !std::ptr::eq(peeled, expr);
-    if wrapped
-        && referenced_tables.is_some_and(|tables| {
-            tables
-                .joined_tables()
-                .iter()
-                .any(|t| !t.expression_index_usages.is_empty())
-        })
-    {
-        return false;
-    }
     let expr = peeled;
     let ast::Expr::Column { table, column, .. } = expr else {
         return false;
@@ -1772,7 +1759,8 @@ pub(crate) fn translate_stored_column(
 ) -> Result<()> {
     let suppressed = program.flags.suppress_custom_type_decode();
     program.flags.set_suppress_custom_type_decode(true);
-    let result = translate_expr(program, referenced_tables, expr, reg, resolver);
+    let column = unwrap_parens_and_plus(expr).unwrap_or(expr);
+    let result = translate_expr(program, referenced_tables, column, reg, resolver);
     program.flags.set_suppress_custom_type_decode(suppressed);
     result.map(|_| ())
 }
