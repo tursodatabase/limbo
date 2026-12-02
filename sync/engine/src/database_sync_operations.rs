@@ -19,7 +19,7 @@ use crate::{
     client_proto::{
         LogicalOp, LogicalOpType, LogicalSchemaAction, LogicalSchemaKind, LogicalTxnData,
     },
-    database_replay_generator::DatabaseReplayGenerator,
+    database_replay_generator::{quote_ident, DatabaseReplayGenerator},
     database_sync_engine::{DataStats, DatabaseSyncEngineOpts},
     database_sync_engine_io::{DataCompletion, DataPollResult, SyncEngineIo},
     database_tape::{
@@ -30,8 +30,8 @@ use crate::{
     errors::Error,
     io_operations::IoOperations,
     server_proto::{
-        self, Batch, BatchCond, BatchStep, BatchStreamReq, PageData, PageUpdatesEncodingReq,
-        PullUpdatesApplyMode, PullUpdatesProtocol, PullUpdatesReqProtoBody,
+        self, Batch, BatchCond, BatchCondList, BatchStep, BatchStreamReq, PageData,
+        PageUpdatesEncodingReq, PullUpdatesApplyMode, PullUpdatesProtocol, PullUpdatesReqProtoBody,
         PullUpdatesRespProtoBody, PullUpdatesStreamKind, Stmt, StmtResult, StreamRequest,
     },
     sync_cipher::ChangeKind,
@@ -3111,7 +3111,7 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
         }),
     };
 
-    let mut add_column_step_indices = std::collections::HashSet::new();
+    let mut add_column_probe_indices = std::collections::HashSet::new();
     let mut sql_over_http_requests = vec![
         BatchStep {
             stmt: Stmt {
@@ -3165,9 +3165,20 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
             DatabaseRowTransformResult::Keep => {
                 let mut replay_info = generator.replay_info(ctx.coro, change).await?;
                 // for now we try to support DDL statements which "extends" the schema (CREATE INDEX, CREATE TABLE, ALTER TABLE ADD COLUMN) and they have `IF NOT EXISTS` semantic
-                // as ALTER TABLE has no such syntax - we ignore error for such statements from remote for now
-                let is_alter_add_column =
-                    replay_info.is_ddl_replay && is_alter_table_add_column(&replay_info.query);
+                // as ALTER TABLE has no such syntax - we send a probe step before it which
+                // fails only if the remote table has no such column, and run ADD COLUMN
+                // only when the probe fails. The probe error is expected, but an error
+                // of ADD COLUMN itself must fail the push.
+                let add_column_probe_step = if replay_info.is_ddl_replay {
+                    alter_table_add_column_probe(&replay_info.query).map(|probe| {
+                        sql_over_http_requests.push(step(probe, Vec::new()));
+                        let index = sql_over_http_requests.len() - 1;
+                        add_column_probe_indices.insert(index);
+                        index
+                    })
+                } else {
+                    None
+                };
                 if replay_info.is_ddl_replay {
                     // the remote may already have this schema object because another
                     // client pushed its own version of the DDL first - replay CREATE
@@ -3180,8 +3191,8 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
                     // static batch of SQL that the remote executes in a single
                     // /v2/pipeline round trip - there is no way to inspect the
                     // remote schema before choosing what to send, so rewriting the
-                    // SQL text (or ignoring specific step errors, as done for ALTER
-                    // TABLE ADD COLUMN above) is the only available lever
+                    // SQL text (or a conditional step, as done for ALTER TABLE ADD
+                    // COLUMN above) is the only available lever
                     if let Some(rewritten) = rewrite_create_ddl_as_if_not_exists(&replay_info.query)
                     {
                         replay_info.query = rewritten;
@@ -3261,8 +3272,18 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
                             .push(step(replay_info.query.clone(), convert_to_args(values)));
                     }
                 }
-                if is_alter_add_column {
-                    add_column_step_indices.insert(sql_over_http_requests.len() - 1);
+                if let Some(probe_step) = add_column_probe_step {
+                    let add_column_step = sql_over_http_requests.last_mut().unwrap();
+                    add_column_step.condition = Some(BatchCond::And(BatchCondList {
+                        conds: vec![
+                            add_column_step.condition.take().unwrap(),
+                            BatchCond::Not {
+                                cond: Box::new(BatchCond::Ok {
+                                    step: probe_step as u32,
+                                }),
+                            },
+                        ],
+                    }));
                 }
             }
         }
@@ -3302,7 +3323,7 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
         .into(),
     };
 
-    let _ = sql_execute_http(ctx, replay_hrana_request, &add_column_step_indices).await?;
+    let _ = sql_execute_http(ctx, replay_hrana_request, &add_column_probe_indices).await?;
     Ok((rows_changed, last_change_id.unwrap_or(0)))
 }
 
@@ -3994,20 +4015,27 @@ async fn sql_execute_http<IO: SyncEngineIo, Ctx>(
     Ok(results)
 }
 
-fn is_alter_table_add_column(sql: &str) -> bool {
+/// For an `ALTER TABLE ... ADD COLUMN` statement, return a query that fails if
+/// the table has no column with this name. Returns None for other statements.
+fn alter_table_add_column_probe(sql: &str) -> Option<String> {
     let mut parser = turso_parser::parser::Parser::new(sql.as_bytes());
-    let Some(Ok(ast)) = parser.next() else {
-        return false;
+    let Some(Ok(turso_core::ast::Cmd::Stmt(turso_core::ast::Stmt::AlterTable(alter)))) =
+        parser.next()
+    else {
+        return None;
     };
-    matches!(
-        ast,
-        turso_core::ast::Cmd::Stmt(turso_core::ast::Stmt::AlterTable(
-            turso_core::ast::AlterTable {
-                body: turso_core::ast::AlterTableBody::AddColumn(_),
-                ..
-            }
-        ))
-    )
+    let turso_core::ast::AlterTableBody::AddColumn(column) = &alter.body else {
+        return None;
+    };
+    let table = &alter.name;
+    // `SELECT *` gives only the declared columns, so a column named `rowid`
+    // does not match the implicit rowid. The column reference is qualified
+    // because an unqualified double-quoted name that matches no column is a
+    // string literal, and the probe would not fail.
+    Some(format!(
+        "SELECT \"probe\".{} FROM (SELECT * FROM {table}) AS \"probe\" LIMIT 0",
+        quote_ident(column.col_name.as_str())
+    ))
 }
 
 /// Rewrite a CREATE statement with `IF NOT EXISTS` so it can be replayed on a

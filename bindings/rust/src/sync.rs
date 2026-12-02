@@ -2919,7 +2919,7 @@ mod tests {
     }
 
     /// Push test: local adds a column that remote already has.
-    /// The push must succeed (ALTER TABLE ADD COLUMN error is ignored in the batch).
+    /// The push must succeed (the batch skips ALTER TABLE ADD COLUMN when remote has the column).
     #[tokio::test]
     pub async fn test_sync_push_alter_table_add_column_idempotent() {
         let _ = tracing_subscriber::fmt::try_init();
@@ -2980,6 +2980,107 @@ mod tests {
         assert_eq!(remote_rows[1][0], Value::Text("b".to_string()));
         assert_eq!(remote_rows[1][1], Value::Text("beta".to_string()));
         assert_eq!(remote_rows[1][2], Value::Text("from-local".to_string()));
+    }
+
+    /// Push test: remote rejects ALTER TABLE ADD COLUMN for a reason other than
+    /// an existing column. The push must fail and the remote must stay unchanged.
+    #[tokio::test]
+    pub async fn test_sync_push_alter_table_add_column_error_fails_push() {
+        let _ = tracing_subscriber::fmt::try_init();
+        // Both statements pass on the empty local table, but fail on the
+        // remote table, which has a row that this replica did not pull.
+        for (alter, expected_error) in [
+            (
+                "ALTER TABLE t ADD COLUMN c TEXT DEFAULT CURRENT_TIMESTAMP",
+                "Cannot add a column with non-constant default",
+            ),
+            (
+                "ALTER TABLE t ADD COLUMN d TEXT NOT NULL",
+                "Cannot add a NOT NULL column with default value NULL",
+            ),
+        ] {
+            let server = TursoServer::new().await.unwrap();
+            server
+                .db_sql("CREATE TABLE t (x TEXT PRIMARY KEY)")
+                .await
+                .unwrap();
+            let db = crate::sync::Builder::new_remote(":memory:")
+                .with_remote_url(server.db_url())
+                .build()
+                .await
+                .unwrap();
+            let conn = db.connect().await.unwrap();
+            server
+                .db_sql("INSERT INTO t VALUES ('remote')")
+                .await
+                .unwrap();
+            conn.execute(alter, ()).await.unwrap();
+
+            let err = db.push().await.unwrap_err().to_string();
+            assert!(err.contains(expected_error), "{alter}: {err}");
+            let remote_columns = server
+                .db_sql("SELECT name FROM pragma_table_info('t')")
+                .await
+                .unwrap();
+            assert_eq!(
+                remote_columns,
+                vec![vec![Value::Text("x".to_string())]],
+                "{alter}"
+            );
+        }
+    }
+
+    /// Push test: ALTER TABLE ADD COLUMN gets to the remote for column names
+    /// that the remote could confuse with something else: `rowid` (the implicit
+    /// rowid of the table) and names with quotes.
+    #[tokio::test]
+    pub async fn test_sync_push_alter_table_add_column_special_names() {
+        let _ = tracing_subscriber::fmt::try_init();
+        let server = TursoServer::new().await.unwrap();
+        server
+            .db_sql(r#"CREATE TABLE "t ""1" (x TEXT PRIMARY KEY)"#)
+            .await
+            .unwrap();
+        let db = crate::sync::Builder::new_remote(":memory:")
+            .with_remote_url(server.db_url())
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().await.unwrap();
+        conn.execute(r#"ALTER TABLE "t ""1" ADD COLUMN rowid TEXT"#, ())
+            .await
+            .unwrap();
+        conn.execute(r#"ALTER TABLE "t ""1" ADD COLUMN 'c''1' TEXT"#, ())
+            .await
+            .unwrap();
+        conn.execute(r#"INSERT INTO "t ""1" VALUES ('a', 'b', 'c')"#, ())
+            .await
+            .unwrap();
+        db.push().await.unwrap();
+        // A second push replays nothing; the remote must not change.
+        db.push().await.unwrap();
+
+        let remote_columns = server
+            .db_sql(r#"SELECT name FROM pragma_table_info('t "1')"#)
+            .await
+            .unwrap();
+        assert_eq!(
+            remote_columns,
+            vec![
+                vec![Value::Text("x".to_string())],
+                vec![Value::Text("rowid".to_string())],
+                vec![Value::Text("c'1".to_string())],
+            ]
+        );
+        let remote_rows = server.db_sql(r#"SELECT * FROM "t ""1""#).await.unwrap();
+        assert_eq!(
+            remote_rows,
+            vec![vec![
+                Value::Text("a".to_string()),
+                Value::Text("b".to_string()),
+                Value::Text("c".to_string()),
+            ]]
+        );
     }
 
     /// Read-only consumer: pull + checkpoint loop with concurrent readers must
