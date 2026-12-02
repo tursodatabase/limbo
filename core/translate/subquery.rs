@@ -2448,6 +2448,14 @@ fn assign_select_subquery_eval_phases(plan: &mut SelectPlan) -> Result<()> {
             // without GROUP BY reads the same saved row as the bare columns.
             // Run in the loop, it would read the last row when its result
             // column is computed after the loop.
+            // A window query outputs its rows after it reads them. A
+            // correlated subquery in its result columns or ORDER BY runs
+            // when the query outputs the row (SQLite's windowReturnOneRow).
+            SubqueryOrigin::SelectList | SubqueryOrigin::SelectOrderBy
+                if subquery.correlated && plan.window.is_some() =>
+            {
+                SubqueryEvalPhase::WindowOutput
+            }
             SubqueryOrigin::SelectList
                 if subquery.correlated
                     && has_ungrouped_aggregate_output

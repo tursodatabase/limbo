@@ -397,7 +397,7 @@ fn emit_query_loops<'a>(
         // Handle aggregation without GROUP BY (or HAVING without GROUP BY)
         emit_ungrouped_aggregation(program, t_ctx, plan, &mut grouped_output_subqueries)?;
     } else if plan.window.is_some() {
-        emit_window_flush(program, t_ctx, plan)?;
+        emit_window_flush(program, t_ctx, plan, &mut grouped_output_subqueries)?;
     }
 
     // Process ORDER BY results if needed
