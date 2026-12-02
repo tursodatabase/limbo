@@ -3106,9 +3106,8 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
             want_rows: Some(false),
             replication_index: None,
         },
-        condition: Some(BatchCond::Not {
-            cond: Box::new(BatchCond::IsAutocommit {}),
-        }),
+        // set below, once all steps are known
+        condition: None,
     };
 
     let mut add_column_probe_indices = std::collections::HashSet::new();
@@ -3169,17 +3168,11 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
                 // fails only if the remote table has no such column, and run ADD COLUMN
                 // only when the probe fails. The probe error is expected, but an error
                 // of ADD COLUMN itself must fail the push.
-                let add_column_probe_step = if replay_info.is_ddl_replay {
-                    alter_table_add_column_probe(&replay_info.query).map(|probe| {
-                        sql_over_http_requests.push(step(probe, Vec::new()));
-                        let index = sql_over_http_requests.len() - 1;
-                        add_column_probe_indices.insert(index);
-                        index
-                    })
-                } else {
-                    None
-                };
                 if replay_info.is_ddl_replay {
+                    if let Some(probe) = alter_table_add_column_probe(&replay_info.query) {
+                        sql_over_http_requests.push(step(probe, Vec::new()));
+                        add_column_probe_indices.insert(sql_over_http_requests.len() - 1);
+                    }
                     // the remote may already have this schema object because another
                     // client pushed its own version of the DDL first - replay CREATE
                     // statements with IF NOT EXISTS so the push stays idempotent.
@@ -3272,19 +3265,6 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
                             .push(step(replay_info.query.clone(), convert_to_args(values)));
                     }
                 }
-                if let Some(probe_step) = add_column_probe_step {
-                    let add_column_step = sql_over_http_requests.last_mut().unwrap();
-                    add_column_step.condition = Some(BatchCond::And(BatchCondList {
-                        conds: vec![
-                            add_column_step.condition.take().unwrap(),
-                            BatchCond::Not {
-                                cond: Box::new(BatchCond::Ok {
-                                    step: probe_step as u32,
-                                }),
-                            },
-                        ],
-                    }));
-                }
             }
         }
     }
@@ -3310,6 +3290,47 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
         ));
     }
     sql_over_http_requests.push(step("COMMIT".to_string(), Vec::new()));
+
+    // A failed step does not end the transaction on the remote. Each step runs
+    // only if all steps before it succeeded, so that COMMIT does not run after an
+    // error and the final ROLLBACK discards the partial batch. Otherwise the
+    // remote would record the change id of a change that it did not apply, and
+    // the next push would skip this change.
+    let mut previous_steps_ok = BatchCond::Ok { step: 0 };
+    for (i, request) in sql_over_http_requests.iter_mut().enumerate().skip(1) {
+        let condition = if add_column_probe_indices.contains(&(i - 1)) {
+            // ADD COLUMN runs only when the probe fails, and after it the batch is
+            // ok if the probe or ADD COLUMN succeeded.
+            let probe = BatchCond::Ok {
+                step: (i - 1) as u32,
+            };
+            let condition = BatchCond::And(BatchCondList {
+                conds: vec![
+                    previous_steps_ok,
+                    BatchCond::Not {
+                        cond: Box::new(probe.clone()),
+                    },
+                ],
+            });
+            previous_steps_ok = BatchCond::Or(BatchCondList {
+                conds: vec![probe, BatchCond::Ok { step: i as u32 }],
+            });
+            condition
+        } else if add_column_probe_indices.contains(&i) {
+            // the probe can fail, so the ADD COLUMN step after it decides whether
+            // the batch is still ok
+            previous_steps_ok.clone()
+        } else {
+            std::mem::replace(&mut previous_steps_ok, BatchCond::Ok { step: i as u32 })
+        };
+        request.condition = Some(condition);
+    }
+    sql_over_http_requests.push(BatchStep {
+        condition: Some(BatchCond::Not {
+            cond: Box::new(BatchCond::IsAutocommit {}),
+        }),
+        ..step("ROLLBACK".to_string(), Vec::new())
+    });
 
     tracing::debug!("hrana request: {:?}", sql_over_http_requests);
     let replay_hrana_request = server_proto::PipelineReqBody {

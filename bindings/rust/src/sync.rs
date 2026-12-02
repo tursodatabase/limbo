@@ -2987,16 +2987,24 @@ mod tests {
     #[tokio::test]
     pub async fn test_sync_push_alter_table_add_column_error_fails_push() {
         let _ = tracing_subscriber::fmt::try_init();
-        // Both statements pass on the empty local table, but fail on the
-        // remote table, which has a row that this replica did not pull.
-        for (alter, expected_error) in [
+        // Each ALTER TABLE passes locally, but fails on the remote: the first two
+        // because the remote table has a row that this replica did not pull, the
+        // last because the remote no longer has the table.
+        for (remote_sql, alter, expected_error) in [
             (
+                "INSERT INTO t VALUES ('remote')",
                 "ALTER TABLE t ADD COLUMN c TEXT DEFAULT CURRENT_TIMESTAMP",
                 "Cannot add a column with non-constant default",
             ),
             (
+                "INSERT INTO t VALUES ('remote')",
                 "ALTER TABLE t ADD COLUMN d TEXT NOT NULL",
                 "Cannot add a NOT NULL column with default value NULL",
+            ),
+            (
+                "DROP TABLE t",
+                "ALTER TABLE t ADD COLUMN e TEXT",
+                "no such table",
             ),
         ] {
             let server = TursoServer::new().await.unwrap();
@@ -3010,23 +3018,35 @@ mod tests {
                 .await
                 .unwrap();
             let conn = db.connect().await.unwrap();
-            server
-                .db_sql("INSERT INTO t VALUES ('remote')")
-                .await
-                .unwrap();
+            server.db_sql(remote_sql).await.unwrap();
             conn.execute(alter, ()).await.unwrap();
 
             let err = db.push().await.unwrap_err().to_string();
             assert!(err.contains(expected_error), "{alter}: {err}");
-            let remote_columns = server
-                .db_sql("SELECT name FROM pragma_table_info('t')")
+            // the remote must not commit the rest of the batch: if it records the
+            // change id of the ALTER TABLE, the next push sends only the INSERT
+            conn.execute("INSERT INTO t VALUES ('local', 'v')", ())
                 .await
                 .unwrap();
-            assert_eq!(
-                remote_columns,
-                vec![vec![Value::Text("x".to_string())]],
-                "{alter}"
-            );
+            let err = db.push().await.unwrap_err().to_string();
+            assert!(err.contains(expected_error), "{alter}: {err}");
+            if remote_sql != "DROP TABLE t" {
+                let remote_columns = server
+                    .db_sql("SELECT name FROM pragma_table_info('t')")
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    remote_columns,
+                    vec![vec![Value::Text("x".to_string())]],
+                    "{alter}"
+                );
+                let remote_rows = server.db_sql("SELECT x FROM t").await.unwrap();
+                assert_eq!(
+                    remote_rows,
+                    vec![vec![Value::Text("remote".to_string())]],
+                    "{alter}"
+                );
+            }
         }
     }
 
