@@ -119,9 +119,11 @@ pub fn emit_stored_column(
                 .schema()
                 .resolve_type(&column.ty_str, table.is_strict)?;
             match (column.default.as_ref(), custom_type) {
-                (Some(default_expr), Some(_)) => Some((table, column, default_expr)),
+                (Some(default_expr), Some(resolved)) => {
+                    Some((table, column, default_expr, Some(resolved)))
+                }
                 (Some(default_expr), None) if column.is_array() => {
-                    Some((table, column, default_expr))
+                    Some((table, column, default_expr, None))
                 }
                 // A plain column's default is stored as written; without a
                 // DEFAULT, a row written before ADD COLUMN reads NULL.
@@ -130,7 +132,7 @@ pub fn emit_stored_column(
         }
         None => None,
     };
-    let Some((table, column, default_expr)) = encoded_default else {
+    let Some((table, column, default_expr, custom_type)) = encoded_default else {
         program.emit_column_or_rowid(cursor_id, column_index, target_register);
         return Ok(());
     };
@@ -146,6 +148,20 @@ pub fn emit_stored_column(
         target_register,
         resolver,
     )?;
+    // An index on the column keeps what the version that wrote the row
+    // stored, which for a row of an older version can be another form.
+    for type_def in custom_type.iter().flat_map(|resolved| &resolved.chain) {
+        if let Some(older_stored_form) = type_def.older_stored_form() {
+            emit_conversion(
+                program,
+                type_def,
+                "older stored form",
+                older_stored_form,
+                target_register,
+                resolver,
+            )?;
+        }
+    }
     program.preassign_label_to_next_insn(has_field_label);
     Ok(())
 }
