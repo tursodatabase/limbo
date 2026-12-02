@@ -57,6 +57,7 @@ mod temp_file;
 mod transaction_errors;
 mod trigger;
 mod unreliable_io;
+mod vdbe_diff_trace;
 mod views;
 mod wal;
 
