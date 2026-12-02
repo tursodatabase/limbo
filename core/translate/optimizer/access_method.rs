@@ -7,7 +7,7 @@ use std::iter;
 use crate::ast::{self, SortOrder, TableInternalId};
 use turso_ext::{ConstraintInfo, ConstraintUsage, ResultCode};
 
-use crate::alloc::{TursoIteratorExt, TursoTryWithCapacityExt, TursoVecExt};
+use crate::alloc::{TryClone, TursoIteratorExt, TursoTryWithCapacityExt, TursoVecExt};
 use crate::schema::Schema;
 use crate::stats::AnalyzeStats;
 use crate::translate::collate::comparison_collation;
@@ -485,52 +485,36 @@ fn residual_selectivity(
     usable_constraint_refs: &[RangeConstraintRef],
     rhs_table_mask: &TableMask,
 ) -> Result<f64> {
-    let loop_prereq_mask = {
-        let mut mask = TableMask::default();
-        for ucref in usable_constraint_refs.iter() {
-            for idx in [
-                ucref.eq.as_ref().map(|e| e.constraint_pos),
-                ucref.lower_bound,
-                ucref.upper_bound,
-            ]
-            .into_iter()
-            .flatten()
-            {
-                mask.union_with(&rhs_constraints.constraints[idx].lhs_mask)?;
-            }
-        }
-        mask
-    };
     // Tables whose constraints this loop can account for: the loop's own
-    // prerequisite tables plus the current table itself.
-    let mut allowed_mask = loop_prereq_mask;
-    allowed_mask.union_with(rhs_table_mask)?;
-
-    // Collect which constraint positions are consumed by the index seek.
-    let consumed: SmallVec<[usize; 8]> = usable_constraint_refs
-        .iter()
-        .flat_map(|ucref| {
-            [
-                ucref.eq.as_ref().map(|e| e.constraint_pos),
-                ucref.lower_bound,
-                ucref.upper_bound,
-            ]
-            .into_iter()
-            .flatten()
-        })
-        .collect();
+    // prerequisite tables plus the current table itself. One pass over the
+    // refs also collects which constraint positions the index seek consumes.
+    let mut allowed_mask = rhs_table_mask.try_clone()?;
+    let mut consumed: SmallVec<[usize; 8]> = SmallVec::new();
+    for ucref in usable_constraint_refs {
+        for idx in [
+            ucref.eq.as_ref().map(|e| e.constraint_pos),
+            ucref.lower_bound,
+            ucref.upper_bound,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            allowed_mask.union_with(&rhs_constraints.constraints[idx].lhs_mask)?;
+            consumed.push(idx);
+        }
+    }
 
     // Multiply selectivities of residual constraints whose prerequisites
     // are within the allowed mask (i.e. already satisfied by this loop).
+    // The tests of the constraint's own fields come first, because they are
+    // cheaper than the tests of the consumed positions and the masks.
     Ok(rhs_constraints
         .constraints
         .iter()
         .enumerate()
         .filter(|(i, c)| {
-            !consumed.contains(i)
-                && c.usable
+            c.usable
                 && c.outer_join_compatible
-                && allowed_mask.contains_all_set_bits_of(&c.lhs_mask)
                 && matches!(
                     c.operator,
                     ConstraintOperator::AstNativeOperator(ast::Operator::Equals)
@@ -539,6 +523,8 @@ fn residual_selectivity(
                         | ConstraintOperator::AstNativeOperator(ast::Operator::Less)
                         | ConstraintOperator::AstNativeOperator(ast::Operator::LessEquals)
                 )
+                && !consumed.contains(i)
+                && allowed_mask.contains_all_set_bits_of(&c.lhs_mask)
         })
         .map(|(_, c)| c.selectivity)
         .product())
