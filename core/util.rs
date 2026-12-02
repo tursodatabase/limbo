@@ -1432,9 +1432,11 @@ pub fn parse_pragma_bool(expr: &Expr) -> Result<bool> {
     ))
 }
 
-/// Extract column name from an expression (e.g., for SELECT clauses)
+/// Extract column name from an expression (e.g., for SELECT clauses).
+/// SQLite's parser keeps no node for parentheses, so `(x)` is named x.
 pub fn extract_column_name_from_expr(expr: impl AsRef<ast::Expr>) -> Option<String> {
-    match expr.as_ref() {
+    let expr = expr.as_ref();
+    match crate::translate::expr::unwrap_parens(expr).unwrap_or(expr) {
         ast::Expr::Id(name) => Some(name.as_str().to_string()),
         ast::Expr::DoublyQualified(_, _, name) | ast::Expr::Qualified(_, name) => {
             Some(normalize_ident(name.as_str()))

@@ -41,6 +41,7 @@ use crate::ast::TableInternalId;
 
 use super::emitter::OperationMode;
 use super::expr::expr_type::{query_column_type, type_ordering, ExprType};
+use super::expr::unwrap_parens;
 
 /// Infer the affinity of a subquery result column from its expression.
 ///
@@ -142,7 +143,8 @@ impl ResultSetColumn {
         if let Some(alias) = &self.alias {
             return Some(alias);
         }
-        match &self.expr {
+        // SQLite's parser keeps no node for parentheses, so `(t.x)` is named x.
+        match unwrap_parens(&self.expr).unwrap_or(&self.expr) {
             ast::Expr::Column {
                 table,
                 column,
