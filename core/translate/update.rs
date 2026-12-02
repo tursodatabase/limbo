@@ -31,7 +31,7 @@ use super::plan::{
 use super::planner::{append_vtab_predicates_to_where_clause, bind_join_conditions, parse_where};
 use super::subquery::{
     mark_shared_cte_materialization_requirements, plan_bound_update_subqueries,
-    plan_subqueries_from_returning,
+    plan_from_clause_subqueries, plan_subqueries_from_returning,
 };
 /*
 * Update is simple. By default we scan the table, and for each row, we check the WHERE
@@ -420,6 +420,7 @@ fn prepare_update_plan(
         &mut from_tables,
         connection,
     )?;
+    plan_from_clause_subqueries(program, &mut from_tables, resolver)?;
     let subqueries = std::cell::RefCell::new(Vec::new());
     let where_scope = BindScope {
         clause: SubqueryOrigin::DmlWhere,

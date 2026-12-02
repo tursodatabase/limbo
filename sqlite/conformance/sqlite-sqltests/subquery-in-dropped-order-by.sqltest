@@ -306,3 +306,84 @@ test alias-with-outer-aggregate-in-where-of-aggregate-query {
 expect {
     3
 }
+
+# The same holds for a subquery in a FROM subquery or a CTE of a dropped
+# ORDER BY: SQLite generates no code for it.
+
+@cross-check-integrity
+test alias-with-outer-aggregate-in-from-subquery-of-dropped-order-by {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE TABLE u(x);
+    INSERT INTO u VALUES (5), (6);
+    SELECT (SELECT sum(a) FROM u) AS k FROM t ORDER BY (SELECT y FROM (SELECT k AS y));
+}
+expect {
+    3
+}
+
+@cross-check-integrity
+test alias-with-outer-aggregate-in-cte-of-dropped-order-by {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE TABLE u(x);
+    INSERT INTO u VALUES (5), (6);
+    SELECT (SELECT sum(a) FROM u) AS k FROM t ORDER BY (WITH c AS (SELECT k AS y) SELECT y FROM c);
+}
+expect {
+    3
+}
+
+@cross-check-integrity
+test in-column-count-in-from-subquery-of-dropped-order-by {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    SELECT sum(a) FROM t ORDER BY (SELECT 1 FROM (SELECT 1 WHERE 1 IN (SELECT 1, 2)));
+}
+expect {
+    3
+}
+
+@cross-check-integrity
+test in-column-count-in-cte-of-dropped-order-by {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    SELECT sum(a) FROM t ORDER BY (WITH c AS (SELECT 1 WHERE 1 IN (SELECT 1, 2)) SELECT * FROM c);
+}
+expect {
+    3
+}
+
+# EXISTS needs no result column, so SQLite generates no code for the result
+# columns of its subquery.
+@cross-check-integrity
+test in-column-count-in-from-subquery-of-exists-result-column {
+    CREATE TABLE u(x);
+    INSERT INTO u VALUES (5), (6);
+    SELECT EXISTS (SELECT (SELECT 1 FROM (SELECT 1 WHERE 1 IN (SELECT 1, 2))) FROM u);
+}
+expect {
+    1
+}
+
+# The FROM subquery is in a clause that is not dropped, so the error is
+# reported.
+test in-column-count-in-from-subquery-of-order-by {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    SELECT a FROM t ORDER BY (SELECT 1 FROM (SELECT 1 WHERE 1 IN (SELECT 1, 2)));
+}
+expect error {
+    sub-select returns 2 columns - expected 1
+}
+
+test alias-with-outer-aggregate-in-from-subquery-of-grouped-order-by {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE TABLE u(x);
+    INSERT INTO u VALUES (5), (6);
+    SELECT (SELECT sum(a) FROM u) AS k FROM t GROUP BY b ORDER BY (SELECT y FROM (SELECT k AS y));
+}
+expect error {
+    misuse of aggregate: sum()
+}
