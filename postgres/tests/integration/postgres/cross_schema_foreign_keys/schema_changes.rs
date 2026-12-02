@@ -1,5 +1,11 @@
 //! DROP and ALTER statements on the tables and schemas of a foreign key
 //! between two schemas.
+//!
+//! tursopg refuses `ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY` and
+//! `ALTER TABLE ... DROP CONSTRAINT`. Gaps E-10 and E-12 in
+//! `conformance/pg-sqltests/gaps/ddl-catalog.sqltest` are the tests of that.
+//! The one test of E-10 here adds a foreign key over a row without a parent,
+//! which the test there does not do.
 
 use super::{connect_to_users_and_profiles, connect_with_foreign_keys, rows};
 use crate::common::TempDatabase;
@@ -280,49 +286,16 @@ fn foreign_key_follows_the_child_column_when_it_is_renamed(db: TempDatabase) {
     );
 }
 
-// tursopg: SQLSTATE 0A000, ALTER TABLE ADD CONSTRAINT is not supported.
-// PostgreSQL: adds the foreign key. After that, an insert of a profile of a
-// user that does not exist fails with SQLSTATE 23503.
-#[turso_macros::test]
-fn tursopg_returns_wrong_result_alter_table_adds_a_foreign_key_to_another_schema(db: TempDatabase) {
-    // GIVEN: users in `auth`, and a `profiles` table in `public` without a
-    // foreign key. Each profile has a user that exists.
-    let conn = connect_with_foreign_keys(&db);
-    conn.execute(
-        "CREATE SCHEMA auth;
-         CREATE TABLE auth.users (id int PRIMARY KEY);
-         CREATE TABLE profiles (id int PRIMARY KEY, user_id int);
-         INSERT INTO auth.users VALUES (1);
-         INSERT INTO profiles VALUES (10, 1);",
-    )
-    .unwrap();
-
-    // WHEN: a foreign key from `profiles` to `auth.users` is added.
-    let error = conn
-        .execute(
-            "ALTER TABLE profiles ADD CONSTRAINT profiles_user_id_fkey
-             FOREIGN KEY (user_id) REFERENCES auth.users (id)",
-        )
-        .unwrap_err();
-
-    // THEN: the statement is refused and adds no foreign key.
-    assert_eq!(error.sqlstate, "0A000");
-    assert_eq!(
-        rows(
-            &conn,
-            "SELECT count(*) FROM pg_constraint WHERE contype = 'f'"
-        ),
-        "0"
-    );
-}
-
+// E-10: ADD CONSTRAINT FOREIGN KEY
+// The test of E-10 in gaps/ddl-catalog.sqltest adds a foreign key to a table
+// without rows. This test adds it to a table with a row without a parent.
 // tursopg: SQLSTATE 0A000, ALTER TABLE ADD CONSTRAINT is not supported.
 // PostgreSQL: SQLSTATE 23503 with the message
 // insert or update on table "profiles" violates foreign key constraint "profiles_user_id_fkey"
 // and the DETAIL
 // Key (user_id)=(99) is not present in table "users".
 #[turso_macros::test]
-fn tursopg_returns_wrong_result_alter_table_adds_a_foreign_key_over_a_row_without_a_parent(
+fn gap_e_10_tursopg_returns_wrong_result_add_constraint_foreign_key_over_a_row_without_a_parent(
     db: TempDatabase,
 ) {
     // GIVEN: users in `auth`, and a `profiles` table in `public` without a
@@ -390,32 +363,6 @@ fn tursopg_returns_wrong_result_alter_table_adds_a_column_that_references_anothe
             "SELECT count(*) FROM pg_constraint WHERE contype = 'f'"
         ),
         "0"
-    );
-}
-
-// tursopg: SQLSTATE 0A000, ALTER TABLE DROP CONSTRAINT is not supported.
-// PostgreSQL: drops the foreign key. After that, `profiles` accepts each
-// value of `user_id`, and `pg_constraint` has no foreign key.
-#[turso_macros::test]
-fn tursopg_returns_wrong_result_alter_table_drops_a_foreign_key_to_another_schema(
-    db: TempDatabase,
-) {
-    // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
-    let conn = connect_to_users_and_profiles(&db);
-
-    // WHEN: the foreign key of `profiles` is dropped.
-    let error = conn
-        .execute("ALTER TABLE profiles DROP CONSTRAINT profiles_user_id_fkey")
-        .unwrap_err();
-
-    // THEN: the statement is refused and the foreign key stays.
-    assert_eq!(error.sqlstate, "0A000");
-    assert_eq!(
-        rows(
-            &conn,
-            "SELECT count(*) FROM pg_constraint WHERE contype = 'f'"
-        ),
-        "1"
     );
 }
 

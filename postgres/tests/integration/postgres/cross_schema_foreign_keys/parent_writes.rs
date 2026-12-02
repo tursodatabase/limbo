@@ -1,6 +1,11 @@
 //! Deletes, updates and truncates of the parent table, whose child table is
 //! in another schema. The foreign keys here have no `ON DELETE` or
 //! `ON UPDATE` action, or the action `RESTRICT`.
+//!
+//! `TRUNCATE` of the parent and the child in one statement is not here.
+//! tursopg refuses each `TRUNCATE` of several tables. Gap B-100 in
+//! `conformance/pg-sqltests/gaps/operators-functions.sqltest` is the test of
+//! that.
 
 use super::{connect_to_users_and_profiles, connect_with_foreign_keys, rows};
 use crate::common::TempDatabase;
@@ -232,25 +237,4 @@ fn tursopg_returns_wrong_result_truncate_of_a_table_that_another_schema_referenc
     // of a row that is still referenced.
     assert_eq!(error.sqlstate, "23503");
     assert_eq!(rows(&conn, "SELECT count(*) FROM auth.users"), "2");
-}
-
-// tursopg: SQLSTATE 0A000, a TRUNCATE of several tables is not supported.
-// PostgreSQL: the statement empties the two tables.
-#[turso_macros::test]
-fn tursopg_returns_wrong_result_truncate_of_parent_and_child_in_one_statement(db: TempDatabase) {
-    // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
-    let conn = connect_to_users_and_profiles(&db);
-
-    // WHEN: `auth.users` and `profiles` are truncated in one statement.
-    let error = conn.execute("TRUNCATE auth.users, profiles").unwrap_err();
-
-    // THEN: the statement is refused and the rows stay.
-    assert_eq!(error.sqlstate, "0A000");
-    assert_eq!(
-        rows(
-            &conn,
-            "SELECT (SELECT count(*) FROM auth.users), (SELECT count(*) FROM profiles)"
-        ),
-        "2|1"
-    );
 }

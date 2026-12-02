@@ -34,10 +34,13 @@ fn pg_constraint_gives_the_child_and_the_parent_with_their_schemas(db: TempDatab
     );
 }
 
+// E-35: pg_constraint rows for non-public schema
+// The test of E-35 in gaps/ddl-catalog.sqltest reads the primary key and the
+// NOT NULL constraint of a table. This test reads a foreign key.
 // tursopg: invoices_user_id_fkey|public
 // PostgreSQL: invoices_user_id_fkey|billing
 #[turso_macros::test]
-fn tursopg_returns_wrong_result_pg_constraint_namespace_of_a_foreign_key_of_a_schema(
+fn gap_e_35_tursopg_returns_wrong_result_pg_constraint_namespace_of_a_foreign_key_of_a_schema(
     db: TempDatabase,
 ) {
     // GIVEN: a foreign key from `billing.invoices` to `auth.users`.
