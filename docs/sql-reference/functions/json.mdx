@@ -290,7 +290,7 @@ Through the PostgreSQL frontend, `@>` and `<@` compare jsonb values as in Postgr
 
 Through the PostgreSQL frontend, `#>` and `#>>` find the value at a path, as in PostgreSQL. The right operand is a text array: `'{"a":{"b":[1,2]}}'::jsonb #>> '{a,b,1}'` is `2`. Each element of the path is the name of a field of an object, or the index of an element of an array. An index is a decimal integer, and a negative index counts from the end of the array. A path to no value, or a path with a NULL element, gives NULL. The empty path `'{}'` gives the whole document.
 
-`#>` returns the JSON text of the value, as `->` does, and `#>>` returns the value as text, as `->>` does. The functions `jsonb_extract_path(json, key, ...)` and `jsonb_extract_path_text(json, key, ...)` take the elements of the path as more arguments.
+`->` and `#>` return the value with the type of the document, json or jsonb, and `->>` and `#>>` return the value as text. The functions `jsonb_extract_path(json, key, ...)` and `jsonb_extract_path_text(json, key, ...)` take the elements of the path as more arguments.
 
 Through the PostgreSQL frontend, `?`, `?|` and `?&` test the keys at the top level of a jsonb value, as in PostgreSQL. A key is the name of a field of an object, or a string element of an array. Thus `'{"a":1}'::jsonb ? 'a'` and `'["a",1]'::jsonb ? 'a'` are true, but `'["a",1]'::jsonb ? '1'` is false.
 

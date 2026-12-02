@@ -4462,7 +4462,23 @@ impl PostgreSQLTranslator {
             } else {
                 *right
             };
-            return Ok(function_call(func_name, vec![*left, key]));
+            // FIXME(pg-catalog): PostgreSQL refuses a string literal or NULL without a type as the left operand of `->` and `#>` with 42725, because json and jsonb both have the operator. tursopg reads it as json, so that the result has a type and a comparison of the result is checked. Operator resolution in pg_operator replaces this.
+            let document = match *left {
+                literal @ ast::Expr::Literal(ast::Literal::String(_) | ast::Literal::Null)
+                    if matches!(op_name, "->" | "#>") =>
+                {
+                    ast::Expr::Cast {
+                        expr: Box::new(literal),
+                        type_name: Some(ast::Type {
+                            name: "json".to_string(),
+                            size: None,
+                            array_dimensions: 0,
+                        }),
+                    }
+                }
+                left => left,
+            };
+            return Ok(function_call(func_name, vec![document, key]));
         }
 
         // Map PostgreSQL operators to Turso operators
@@ -4899,11 +4915,29 @@ impl PostgreSQLTranslator {
         }
 
         // Translate function arguments
-        let args = func_call
+        let mut args = func_call
             .args
             .iter()
             .map(|arg| Ok(Box::new(self.translate_expr(arg)?)))
             .collect::<Result<Vec<_>, ParseError>>()?;
+        // FIXME(pg-catalog): This hand-codes the first entry of proargtypes of jsonb_extract_path in pg_proc, which is jsonb: PostgreSQL reads a string literal or NULL without a type there as jsonb. Function resolution in pg_proc replaces this.
+        if func_name.eq_ignore_ascii_case("jsonb_extract_path") {
+            if let Some(document) = args.first_mut() {
+                if matches!(
+                    **document,
+                    ast::Expr::Literal(ast::Literal::String(_) | ast::Literal::Null)
+                ) {
+                    *document = Box::new(ast::Expr::Cast {
+                        expr: document.clone(),
+                        type_name: Some(ast::Type {
+                            name: "jsonb".to_string(),
+                            size: None,
+                            array_dimensions: 0,
+                        }),
+                    });
+                }
+            }
+        }
 
         let distinctness = if func_call.agg_distinct {
             Some(ast::Distinctness::Distinct)

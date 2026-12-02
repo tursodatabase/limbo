@@ -79,6 +79,38 @@ pub(crate) fn register_functions(options: OpenOptions) -> OpenOptions {
             })
             .receiving_argument_types(),
         )
+        // `->`, `#>` and jsonb_extract_path() give a value of the type of the
+        // document, json or jsonb, so that to_json() and the casts of jsonb
+        // read it as that type.
+        .extension_function(
+            pg_scalar_function("jsonb_field", FunctionArity::Exact(2), true, |_, args| {
+                Ok(exec_jsonb_field(args[0].get_value(), args[1].get_value())?.into_value())
+            })
+            .returning_argument_type(0),
+        )
+        .extension_function(
+            pg_scalar_function(
+                "jsonb_extract_path",
+                FunctionArity::Variadic,
+                true,
+                |_, args| Ok(exec_jsonb_extract_path(args)?.into_value()),
+            )
+            .returning_argument_type(0),
+        )
+        .extension_function(
+            pg_scalar_function(
+                "jsonb_extract_path_op",
+                FunctionArity::Exact(2),
+                true,
+                |_, args| {
+                    Ok(
+                        exec_jsonb_extract_path_op(args[0].get_value(), args[1].get_value())?
+                            .into_value(),
+                    )
+                },
+            )
+            .returning_argument_type(0),
+        )
         .extension_function(
             pg_scalar_function(
                 "date_trunc",
@@ -389,23 +421,14 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
         "json_strip_nulls"(FunctionArity::Exact(1), true) => {
             exec_json_strip_nulls(args[0].get_value())?
         },
-        "jsonb_field"(FunctionArity::Exact(2), true) => {
-            exec_jsonb_field(args[0].get_value(), args[1].get_value())?
-        },
         "jsonb_field_text"(FunctionArity::Exact(2), true) => {
             exec_jsonb_field_text(args[0].get_value(), args[1].get_value())?
         },
         "jsonb_contains"(FunctionArity::Exact(2), true) => {
             exec_jsonb_contains(args[0].get_value(), args[1].get_value())?
         },
-        "jsonb_extract_path"(FunctionArity::Variadic, true) => {
-            exec_jsonb_extract_path(args)?
-        },
         "jsonb_extract_path_text"(FunctionArity::Variadic, true) => {
             exec_jsonb_extract_path_text(args)?
-        },
-        "jsonb_extract_path_op"(FunctionArity::Exact(2), true) => {
-            exec_jsonb_extract_path_op(args[0].get_value(), args[1].get_value())?
         },
         "jsonb_extract_path_text_op"(FunctionArity::Exact(2), true) => {
             exec_jsonb_extract_path_text_op(args[0].get_value(), args[1].get_value())?
@@ -1056,7 +1079,7 @@ pub(crate) fn quote_literal(text: &str) -> String {
 
 /// PostgreSQL's json_strip_nulls(json): drops object fields whose value is null,
 /// keeping number text and duplicate keys as the json type does.
-fn exec_json_strip_nulls(value: &Value) -> Result<Option<String>> {
+fn exec_json_strip_nulls(value: &Value) -> Result<Option<Json>> {
     let json = match value {
         Value::Null => return Ok(None),
         Value::Text(text) => text.as_str(),
@@ -1071,7 +1094,7 @@ fn exec_json_strip_nulls(value: &Value) -> Result<Option<String>> {
     serde_json::from_str::<serde::de::IgnoredAny>(json).map_err(|_| invalid_json())?;
     let mut stripped = String::with_capacity(json.len());
     copy_without_null_fields(json, &mut 0, 0, &mut stripped)?;
-    Ok(Some(stripped))
+    Ok(Some(Json(stripped)))
 }
 
 /// Appends the rows of PostgreSQL's json_each(json): the key of each member
