@@ -297,3 +297,66 @@ fn test_order_by_with_index_on_non_deterministic_function() {
     let rows: Vec<(i64,)> = conn.exec_rows("SELECT a FROM t ORDER BY a");
     assert_eq!(rows, vec![]);
 }
+
+/// Makes a database whose stored schema has `bad` in place of `abs(a)` in the
+/// schema row `name`. Returns the error of SQLite on the first statement and
+/// the error of Turso when it opens the file.
+fn malformed_schema_errors(create: &str, name: &str, bad: &str) -> (String, String) {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("malformed.db");
+    let sqlite = rusqlite::Connection::open(&path).unwrap();
+    sqlite
+        .execute_batch(&format!(
+            "{create}
+             INSERT INTO t(a, b) VALUES (1, 2);
+             PRAGMA writable_schema = ON;
+             UPDATE sqlite_schema SET sql = replace(sql, 'abs(a)', '{bad}') WHERE name = '{name}';"
+        ))
+        .unwrap();
+    drop(sqlite);
+    let sqlite = rusqlite::Connection::open(&path).unwrap();
+    let sqlite_err = sqlite.prepare("SELECT 1").unwrap_err().to_string();
+    drop(sqlite);
+    let result = turso_core::Database::open_file_with_flags(
+        std::sync::Arc::new(turso_core::PlatformIO::new().unwrap()),
+        path.to_str().unwrap(),
+        turso_core::OpenFlags::default(),
+        turso_core::DatabaseOpts::new(),
+        None,
+        std::sync::Arc::new(turso_sqlite::SqliteDialect),
+    );
+    let Err(turso_core::LimboError::Corrupt(turso_err)) = result else {
+        panic!("{bad} in {name}: expected a malformed schema error at open");
+    };
+    (sqlite_err, turso_err)
+}
+
+/// While SQLite reads the stored schema, a call of an unknown function is not
+/// an error, but FILTER, OVER and ORDER BY on it are. Then SQLite does not
+/// load the schema, and each statement fails with "malformed database
+/// schema". Turso loads the schema when it opens the file, so the open fails
+/// with the same message.
+#[test]
+fn test_unknown_function_with_filter_over_or_order_by_in_schema() {
+    let check = "CREATE TABLE t(a, b, CHECK(abs(a) > 0));";
+    let index = "CREATE TABLE t(a, b); CREATE INDEX i ON t(abs(a));";
+    let partial = "CREATE TABLE t(a, b); CREATE INDEX i ON t(b) WHERE abs(a) > 0;";
+    let cases = [
+        (check, "t", "nosuchfn(a ORDER BY b)"),
+        (check, "t", "nosuchfn(a) FILTER (WHERE b > 0)"),
+        (check, "t", "nosuchfn(a) OVER ()"),
+        (check, "t", "nosuchfn(a ORDER BY b) FILTER (WHERE b > 0)"),
+        (index, "i", "nosuchfn(a ORDER BY b)"),
+        (index, "i", "nosuchfn(a) OVER ()"),
+        (partial, "i", "nosuchfn(a) FILTER (WHERE b > 0)"),
+        (partial, "i", "nosuchfn(a ORDER BY b)"),
+    ];
+    for (create, name, bad) in cases {
+        let (sqlite_err, turso_err) = malformed_schema_errors(create, name, bad);
+        assert!(
+            sqlite_err.starts_with(&format!("malformed database schema ({name}) - ")),
+            "{bad}: {sqlite_err}"
+        );
+        assert_eq!(turso_err, sqlite_err, "{bad}");
+    }
+}

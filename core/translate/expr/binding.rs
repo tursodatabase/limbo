@@ -1155,14 +1155,52 @@ fn check_schema_expr_node(
             return Ok(());
         }
     }
+    let expr: &Expr = expr;
     not_valid_in_schema(expr, kind, &|name, argc| match resolver
         .catalog
         .resolve_function(name, argc)?
     {
         Some(func) => Ok(Some(func)),
-        None if stored_schema => Ok(None),
+        None if stored_schema => {
+            refuse_clauses_of_unknown_function(expr)?;
+            Ok(None)
+        }
         None => crate::bail_parse_error!("no such function: {name}"),
     })
+}
+
+/// Refuses FILTER, OVER and ORDER BY on `expr`, a call of a function that the
+/// connection does not have, in the stored schema. SQLite's resolveExprStep
+/// skips "no such function" while init.busy is set, but it still refuses
+/// these clauses on a function that is not an aggregate, and then the schema
+/// does not load. The error is [LimboError::Corrupt], which makes the schema
+/// load fail.
+fn refuse_clauses_of_unknown_function(expr: &Expr) -> Result<()> {
+    let (name, filter_over, has_order_by) = match expr {
+        Expr::FunctionCall {
+            name,
+            filter_over,
+            order_by,
+            args: _args,
+            distinctness: _distinctness,
+            within_group: _within_group,
+        } => (name, filter_over, !order_by.is_empty()),
+        Expr::FunctionCallStar { name, filter_over } => (name, filter_over, false),
+        _ => return Ok(()),
+    };
+    // SQLite marks a call with FILTER or OVER as EP_WinFunc, and reports both
+    // with this message, before it checks ORDER BY.
+    if filter_over.filter_clause.is_some() || filter_over.over_clause.is_some() {
+        return Err(LimboError::Corrupt(format!(
+            "FILTER may not be used with non-aggregate {name}()"
+        )));
+    }
+    if has_order_by {
+        return Err(LimboError::Corrupt(format!(
+            "ORDER BY may not be used with non-aggregate {name}()"
+        )));
+    }
+    Ok(())
 }
 
 /// Refuses `expr`, one node of a schema expression of `kind`, as SQLite's
