@@ -1,0 +1,190 @@
+@database :memory:
+
+# When an aggregate call has a copy of an alias value, the columns that the
+# copy reads decide which query computes the call, as in SQLite's
+# sqlite3ReferencesSrcList.
+
+setup tu {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE TABLE u(x);
+    INSERT INTO u VALUES (5), (6);
+}
+
+# The copy in (SELECT k) reads t.a. As sqlite3ReferencesSrcList sees that
+# read, max() belongs to the outer query, which has no aggregate there.
+@setup tu
+test alias-column-read-in-aggregate-in-order-by {
+    SELECT (SELECT max(x) FROM u WHERE x > t.a) AS k FROM t ORDER BY (SELECT max((SELECT k)) FROM u);
+}
+expect error {
+    misuse of aggregate: max()
+}
+
+@setup tu
+test alias-column-read-in-count-in-order-by {
+    SELECT (SELECT count(*) FROM u WHERE x > a) AS k FROM t ORDER BY (SELECT count((SELECT k)) FROM u);
+}
+expect error {
+    misuse of aggregate: count()
+}
+
+@setup tu
+test alias-column-read-in-aggregate-in-where {
+    SELECT (SELECT max(x) FROM u WHERE x > t.a) AS k FROM t WHERE (SELECT max((SELECT k)) FROM u);
+}
+expect error {
+    misuse of aggregate: max()
+}
+
+@setup tu
+test alias-column-read-in-nested-copy-in-aggregate {
+    SELECT (SELECT max(x) FROM u WHERE x > t.a) AS k FROM t ORDER BY (SELECT max((SELECT (SELECT k))) FROM u);
+}
+expect error {
+    misuse of aggregate: max()
+}
+
+# Here the aggregate also reads u.x, so it belongs to the subquery.
+@setup tu
+test alias-column-read-with-inner-column-in-aggregate {
+    SELECT (SELECT max(x) FROM u WHERE x > t.a) AS k FROM t ORDER BY (SELECT max((SELECT k) + x) FROM u);
+}
+expect {
+    6
+    6
+}
+
+# The value of k reads no outer column, so max() belongs to the subquery.
+@setup tu
+test alias-without-column-read-in-aggregate {
+    SELECT (SELECT max(x) FROM u WHERE x > 5) AS k FROM t ORDER BY (SELECT max((SELECT k)) FROM u);
+}
+expect {
+    6
+    6
+}
+
+# In HAVING, the outer query computes max().
+@setup tu
+test alias-column-read-in-aggregate-in-having {
+    SELECT (SELECT max(x) FROM u WHERE x > t.a) AS k FROM t GROUP BY a HAVING (SELECT max((SELECT k)) FROM u);
+}
+expect {
+    6
+    6
+}
+
+
+# SQLite 3.50 binds ORDER BY with no enclosing query, so the clause cannot
+# name t. The copy of k still reads t.a two queries out. The loop of
+# sqlite3ReferencesSrcList then goes past the last name context, and max()
+# belongs to the query just outside the ORDER BY clause. That query is not an
+# aggregate query, so SQLite reports misuse.
+@setup tu
+test alias-column-read-two-queries-out-in-aggregate {
+    SELECT (SELECT (SELECT max(x) FROM u WHERE x > t.a) AS k FROM u w ORDER BY (SELECT max((SELECT k)) FROM u u9) LIMIT 1) FROM t;
+}
+expect error {
+    misuse of aggregate: max()
+}
+
+# count(*) makes the outer query an aggregate query, so it computes max().
+@setup tu
+test alias-column-read-two-queries-out-in-aggregate-of-aggregate-query {
+    SELECT (SELECT (SELECT max(x) FROM u WHERE x > t.a) AS k FROM u w ORDER BY (SELECT max((SELECT k)) FROM u u9) LIMIT 1), count(*) FROM t;
+}
+expect {
+    6|2
+}
+
+@setup tu
+test alias-column-read-three-queries-out-in-aggregate {
+    SELECT (SELECT (SELECT max(x) FROM u WHERE x > t.a) AS k FROM u w ORDER BY (SELECT (SELECT max((SELECT k)) FROM u u8) FROM u u9) LIMIT 1) FROM t;
+}
+expect error {
+    misuse of aggregate: max()
+}
+
+@setup tu
+test alias-column-read-three-queries-out-in-aggregate-of-aggregate-query {
+    SELECT (SELECT (SELECT max(x) FROM u WHERE x > t.a) AS k FROM u w ORDER BY (SELECT (SELECT max((SELECT k)) FROM u u8) FROM u u9) LIMIT 1), count(*) FROM t;
+}
+expect {
+    6|2
+}
+
+# The query just outside the ORDER BY clause is uu, not t. uu is not an
+# aggregate query, so the aggregate query t does not help.
+@setup tu
+test alias-column-read-beyond-order-by-owner-is-next-query {
+    SELECT (SELECT (SELECT (SELECT max(x) FROM u WHERE x > t.a) AS k FROM u w ORDER BY (SELECT max((SELECT k)) FROM u u9) LIMIT 1) FROM u uu LIMIT 1), sum(a) FROM t;
+}
+expect error {
+    misuse of aggregate: max()
+}
+
+# Here uu is an aggregate query, so it computes max().
+@setup tu
+test alias-column-read-beyond-order-by-owner-is-aggregate-query {
+    SELECT (SELECT (SELECT (SELECT max(x) FROM u WHERE x > t.a) AS k FROM u w ORDER BY (SELECT max((SELECT k)) FROM u u9) LIMIT 1) FROM u uu GROUP BY x LIMIT 1) FROM t;
+}
+expect {
+    6
+    6
+}
+
+# VALUES is never an aggregate query, so it does not compute a call that
+# belongs to it, and SQLite reports misuse.
+@setup tu
+test alias-column-read-beyond-order-by-in-values {
+    SELECT (VALUES ((SELECT (SELECT max(x) FROM u WHERE x > t.a) AS k FROM u w ORDER BY (SELECT max((SELECT k)) FROM u u9) LIMIT 1))) FROM t;
+}
+expect error {
+    misuse of aggregate: max()
+}
+
+@setup tu
+test alias-column-read-beyond-order-by-in-multi-row-values {
+    SELECT (VALUES ((SELECT (SELECT max(x) FROM u WHERE x > t.a) AS k FROM u w ORDER BY (SELECT max((SELECT k)) FROM u u9) LIMIT 1)), (1)) FROM t;
+}
+expect error {
+    misuse of aggregate: max()
+}
+
+@setup tu
+test alias-column-read-beyond-order-by-in-values-in-from {
+    SELECT (SELECT * FROM (VALUES ((SELECT (SELECT max(x) FROM u WHERE x > t.a) AS k FROM u w ORDER BY (SELECT max((SELECT k)) FROM u u9) LIMIT 1)), (1)) LIMIT 1) FROM t;
+}
+expect error {
+    misuse of aggregate: max()
+}
+
+# In RETURNING, a column of the target table is a register (NC_UBaseReg in
+# resolve.c lookupName), not a column for sqlite3ReferencesSrcList. So the
+# read of t.a does not count, and u9 computes max().
+@setup tu
+test alias-column-read-of-returning-row-in-update {
+    UPDATE t SET b = 0 RETURNING (SELECT (SELECT max(x) FROM u WHERE x > t.a) AS k FROM u w ORDER BY (SELECT max((SELECT k)) FROM u u9) LIMIT 1);
+}
+expect {
+    6
+    6
+}
+
+@setup tu
+test alias-column-read-of-returning-row-in-delete {
+    DELETE FROM t RETURNING (SELECT (SELECT max(x) FROM u WHERE x > t.a) AS k FROM u w ORDER BY (SELECT max((SELECT k)) FROM u u9) LIMIT 1);
+}
+expect {
+    6
+    6
+}
+
+@setup tu
+test alias-column-read-of-returning-row-in-insert {
+    INSERT INTO t VALUES (3, 30) RETURNING (SELECT (SELECT max(x) FROM u WHERE x > t.a) AS k FROM u w ORDER BY (SELECT max((SELECT k)) FROM u u9) LIMIT 1);
+}
+expect {
+    6
+}

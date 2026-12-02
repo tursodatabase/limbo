@@ -726,11 +726,13 @@ fn finish_select_plan(
     let subqueries = std::cell::RefCell::new(Vec::new());
     let first_scalar_subqueries = std::cell::RefCell::new(Vec::new());
     let aggregates = std::cell::RefCell::new(Vec::new());
+    let aggregates_if_aggregate_query = std::cell::RefCell::new(Vec::new());
     let codegen_error = std::cell::RefCell::new(None);
     let scope = &BindScope {
         subqueries: Some(&subqueries),
         first_scalar_subqueries: Some(&first_scalar_subqueries),
         aggregates: Some(&aggregates),
+        aggregates_if_aggregate_query: Some(&aggregates_if_aggregate_query),
         allows_aggregates: true,
         codegen_error: Some(&codegen_error),
         ..*scope
@@ -929,6 +931,15 @@ fn finish_select_plan(
         // too, but a later one.
         let allows_aggregates = group_by.as_ref().is_some_and(|g| !g.exprs.is_empty())
             || !aggregates.borrow().is_empty();
+        if allows_aggregates {
+            for call in aggregates_if_aggregate_query.take() {
+                crate::translate::planner::add_aggregate(
+                    &mut aggregates.borrow_mut(),
+                    &call,
+                    resolver,
+                )?;
+            }
+        }
         if !allows_aggregates && group_by.as_ref().is_some_and(|g| g.having.is_some()) {
             crate::bail_parse_error!("HAVING clause on a non-aggregate query");
         }

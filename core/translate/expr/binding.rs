@@ -67,6 +67,11 @@ pub struct BindScope<'a> {
     /// The aggregates of the query that the clause belongs to, as SQLite's
     /// AggInfo. Binding an aggregate call that the query computes adds it here.
     pub(crate) aggregates: Option<&'a std::cell::RefCell<Vec<crate::translate::plan::Aggregate>>>,
+    /// The aggregate calls that the query that the clause belongs to
+    /// computes only if it is an aggregate query for other reasons. These are
+    /// calls in its result columns whose arguments read the query from a
+    /// clause that cannot name it. See [add_aggregate_of_query].
+    pub(crate) aggregates_if_aggregate_query: Option<&'a std::cell::RefCell<Vec<Expr>>>,
     /// The windows and named windows of the query that the clause belongs
     /// to, when the clause can call a window function, as SQLite's
     /// NC_AllowWin. Binding a window function call links it to its window
@@ -170,6 +175,13 @@ pub(crate) struct SubqueryOuterReads {
 }
 
 impl BindScope<'_> {
+    /// Tells whether `table` is a pseudo table of this clause or of a clause
+    /// around it. See [BindScope::pseudo_tables].
+    fn is_pseudo_table(&self, table: TableInternalId) -> bool {
+        std::iter::successors(Some(self), |scope| scope.parent)
+            .any(|scope| scope.pseudo_tables.contains(&table))
+    }
+
     /// The number of queries out from this clause in which a name can find a
     /// table or an alias. A clause `n` queries out that hides the enclosing
     /// queries allows `n` queries, and one more when its parent is a LATERAL
@@ -857,14 +869,23 @@ fn bind_aggregate_call(
         return Ok(());
     }
     let reads = reads.into_inner();
-    let owner = reads.column_depth.unwrap_or(0);
-    let owner_clause = match add_aggregate_of_query(expr, name, scope, owner, resolver) {
-        Ok(owner_clause) => owner_clause,
-        Err(error) => {
-            report_error(binding, error, resolver)?;
-            return Ok(());
-        }
-    };
+    let mut owner = reads.column_depth.unwrap_or(0);
+    // SQLite binds GROUP BY and ORDER BY with no enclosing query, but an
+    // alias copy can read a query beyond them. Then resolve.c marks no query
+    // with NC_HasAgg, and the call belongs to the query just outside the
+    // clause that hides the others.
+    let beyond_named_queries = owner > scope.queries_named();
+    if beyond_named_queries {
+        owner = scope.queries_named() + 1;
+    }
+    let owner_clause =
+        match add_aggregate_of_query(expr, name, scope, owner, beyond_named_queries, resolver) {
+            Ok(owner_clause) => owner_clause,
+            Err(error) => {
+                report_error(binding, error, resolver)?;
+                return Ok(());
+            }
+        };
     if owner > 0 {
         // The subqueries in the arguments are evaluated with the
         // arguments, by the query that computes the aggregate.
@@ -939,9 +960,7 @@ fn count_column_reads(
         // sqlite3ReferencesSrcList looks only in FROM clauses, so a read of a
         // pseudo table (NC_UUpsert, NC_UBaseReg) does not move an aggregate
         // call out of its query.
-        if std::iter::successors(Some(scope), |scope| scope.parent)
-            .any(|scope| scope.pseudo_tables.contains(table))
-        {
+        if scope.is_pseudo_table(*table) {
             return Ok(WalkControl::Continue);
         }
         let depth = tables
@@ -1108,7 +1127,7 @@ fn bind_node(
                             hold_misused_aggregate(scope, name);
                             return Ok(WalkControl::SkipChildren);
                         }
-                        add_aggregate_of_query(copy, name, scope, depth, resolver)?;
+                        add_aggregate_of_query(copy, name, scope, depth, false, resolver)?;
                         *copy = Expr::AggregateOfEnclosingQuery {
                             call: Box::new(std::mem::take(copy)),
                             queries_out: depth,
@@ -1258,8 +1277,7 @@ fn bind_node(
                     // SQLite finds a pseudo table only by an
                     // unqualified table name (resolve.c lookupName).
                     QualifiedNameMatch::Found(table_id, column)
-                        if !std::iter::successors(Some(scope), |s| s.parent)
-                            .any(|s| s.pseudo_tables.contains(&table_id)) =>
+                        if !scope.is_pseudo_table(table_id) =>
                     {
                         if let Some(kind) = scope.self_reference {
                             kind.refuse_qualified(
@@ -1783,6 +1801,7 @@ fn add_aggregate_of_query<'s>(
     name: &str,
     scope: &'s BindScope<'s>,
     owner: usize,
+    beyond_named_queries: bool,
     resolver: &Resolver<'_>,
 ) -> Result<&'s BindScope<'s>> {
     let mut owner_clause = scope;
@@ -1791,33 +1810,54 @@ fn add_aggregate_of_query<'s>(
             .parent
             .expect("the query that computes an aggregate encloses the clause");
     }
-    // Like SQLite's sqlite3Select, a query computes only the aggregates of its
-    // result columns, ORDER BY and HAVING (sqlite3ExprAnalyzeAggList). The
-    // code that reads another one reports the misuse.
-    let aggregates = match (owner_clause.clause, owner_clause.aggregates) {
-        (SubqueryOrigin::SelectGroupBy, _) => {
-            crate::bail_parse_error!("aggregate functions are not allowed in the GROUP BY clause")
+    // Such a call does not make its query an aggregate query. SQLite's
+    // analyzeAggregate computes it only in a query that is one for other
+    // reasons; otherwise expr.c reports misuse when it codes the call.
+    if beyond_named_queries {
+        match (owner_clause.clause, owner_clause.aggregates) {
+            // Turso does not support an aggregate VALUES query yet, so VALUES
+            // has no list.
+            (SubqueryOrigin::SelectList, _) => {
+                if let Some(calls) = owner_clause.aggregates_if_aggregate_query {
+                    calls.borrow_mut().push(expr.clone());
+                }
+            }
+            (SubqueryOrigin::SelectOrderBy | SubqueryOrigin::SelectHaving, Some(aggregates)) => {
+                add_aggregate(&mut aggregates.borrow_mut(), expr, resolver)?
+            }
+            _ => {}
         }
-        // In PostgreSQL an aggregate in ORDER BY or DISTINCT ON makes the
-        // query an aggregate query (parseCheckAggregates looks at the whole
-        // query after parse analysis), so it is not a misuse there.
-        (SubqueryOrigin::SelectOrderBy, None)
-            if resolver.catalog.dialect.binding_stops_at_first_error() =>
-        {
-            return Ok(owner_clause);
-        }
-        (SubqueryOrigin::SelectWhere, _) | (_, None)
-            if resolver.catalog.dialect.binding_stops_at_first_error() =>
-        {
-            crate::bail_parse_error!("misuse of aggregate: {}()", name)
-        }
-        (SubqueryOrigin::SelectWhere, _) | (_, None) => {
-            hold_misused_aggregate(scope, name);
-            return Ok(owner_clause);
-        }
-        (_, Some(aggregates)) => aggregates,
-    };
-    add_aggregate(&mut aggregates.borrow_mut(), expr, resolver)?;
+    } else {
+        // Like SQLite's sqlite3Select, a query computes only the aggregates of its
+        // result columns, ORDER BY and HAVING (sqlite3ExprAnalyzeAggList). The
+        // code that reads another one reports the misuse.
+        let aggregates = match (owner_clause.clause, owner_clause.aggregates) {
+            (SubqueryOrigin::SelectGroupBy, _) => {
+                crate::bail_parse_error!(
+                    "aggregate functions are not allowed in the GROUP BY clause"
+                )
+            }
+            // In PostgreSQL an aggregate in ORDER BY or DISTINCT ON makes the
+            // query an aggregate query (parseCheckAggregates looks at the whole
+            // query after parse analysis), so it is not a misuse there.
+            (SubqueryOrigin::SelectOrderBy, None)
+                if resolver.catalog.dialect.binding_stops_at_first_error() =>
+            {
+                return Ok(owner_clause);
+            }
+            (SubqueryOrigin::SelectWhere, _) | (_, None)
+                if resolver.catalog.dialect.binding_stops_at_first_error() =>
+            {
+                crate::bail_parse_error!("misuse of aggregate: {}()", name)
+            }
+            (SubqueryOrigin::SelectWhere, _) | (_, None) => {
+                hold_misused_aggregate(scope, name);
+                return Ok(owner_clause);
+            }
+            (_, Some(aggregates)) => aggregates,
+        };
+        add_aggregate(&mut aggregates.borrow_mut(), expr, resolver)?;
+    }
     let coded = std::iter::successors(Some(scope), |clause| clause.parent)
         .take(owner + 1)
         .all(|clause| !clause.never_evaluated);
@@ -2113,23 +2153,20 @@ fn copy_subqueries_of_alias_value(
         {
             crate::bail_parse_error!("aggregate functions are not allowed in the GROUP BY clause");
         }
-        if let (true, Some(_)) = (depth > 0, &copy.reads_aggregate) {
-            // As sqlite3ReferencesSrcList sees the columns that the copy
-            // reads, they count for the aggregate calls around the copy. When
-            // a call then moves to the query of the alias, the copy is coded
-            // with the arguments of the call, and its code reports the misuse
-            // of the aggregate that the copy reads (expr.c, TK_AGG_FUNCTION).
-            if let Some(tables) = referenced_tables.as_deref() {
-                for_each_outer_read(&copy.state, &mut |read| {
-                    if let Some(outer) =
-                        tables.find_outer_query_ref_by_internal_id(read.internal_id)
-                    {
-                        add_read_to_aggregate_calls(scope, outer.scope_depth + 1);
-                    }
-                    Ok(())
-                })?;
+        // sqlite3ReferencesSrcList also counts the columns that the copy
+        // reads, even where its clause cannot name their table. The outer
+        // tables of the copy count the queries out from the alias's query.
+        let copy_tables = copy.state.select_table_references();
+        for_each_outer_read(&copy.state, &mut |read| {
+            // A read of a pseudo table is a register (NC_UBaseReg).
+            if scope.is_pseudo_table(read.internal_id) {
+                return Ok(());
             }
-        }
+            if let Some(outer) = copy_tables.find_outer_query_ref_by_internal_id(read.internal_id) {
+                add_read_to_aggregate_calls(scope, depth + outer.scope_depth);
+            }
+            Ok(())
+        })?;
         *subquery_id = copy_id;
         scope
             .subqueries
