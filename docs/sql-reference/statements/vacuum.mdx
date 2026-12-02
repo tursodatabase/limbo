@@ -177,6 +177,9 @@ VACUUM;
 | `cipher is required when hexkey is provided` | The destination URI specifies a key without a cipher. |
 | `encryption is an opt in feature` | The destination URI requests encryption, but encryption was not enabled when opening the main database, and the source is not an attached database opened with its own `cipher` and `hexkey`. |
 | `database is already open without encryption` | The destination URI requests encryption, but the empty destination file is already open in this process as a plaintext database, for example as an attached database. Detach it first, or attach it with the same `cipher` and `hexkey`. |
+| `encryption cipher does not match the database` | The destination URI requests encryption, but the empty destination file is already open in this process with another cipher, for example as an attached database. Detach it first, or attach it with the same `cipher` and `hexkey`. |
+| `Decryption failed for page=1` | The destination URI requests encryption, but the empty destination file is already open in this process with another key. Detach it first, or attach it with the same `cipher` and `hexkey`. |
+| `page size mismatch: requested <n> bytes, database uses <m> bytes` | The destination URI requests encryption, and the empty destination file is already open in this process with a page size other than the page size of the copy (see [VACUUM INTO](#vacuum-into)). The page size of an encrypted database cannot change after it is opened. Detach the destination first. |
 | `Unknown cipher name: <name>` | The destination `cipher` is not a supported [cipher](/docs/sql-reference/pragmas#cipher). |
 | `Invalid hex string: <reason>` | The destination `hexkey` is not a valid hexadecimal string. |
 | `Hex string must decode to exactly 16 or 32 bytes, got <n>` | The destination `hexkey` does not decode to 16 or 32 bytes. |
