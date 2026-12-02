@@ -3078,6 +3078,7 @@ pub fn op_array_element(
             array_reg,
             index_reg,
             dest,
+            subscript: type_subscript,
         },
         insn
     );
@@ -3110,6 +3111,9 @@ pub fn op_array_element(
             },
             Err(_) => Value::Null,
         },
+        Value::Text(text) => (*type_subscript)
+            .and_then(|element_of| element_of(text.as_str(), *subscript))
+            .map_or(Value::Null, Value::build_text),
         _ => Value::Null,
     };
 

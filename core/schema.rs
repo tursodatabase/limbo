@@ -502,6 +502,9 @@ pub struct TypeDef {
     /// OUTPUT of the type (see `Type::output`). None for a domain, a user
     /// type and a STRUCT or UNION.
     pub output: Option<crate::types::TextOutput>,
+    /// The subscripts of the type (see `Type::subscript`). None for a domain,
+    /// a user type and a STRUCT or UNION.
+    pub subscript: Option<crate::types::Subscript>,
     /// Whether a PRIMARY KEY of one column of the type is the rowid of its
     /// table (see `Type::can_be_rowid_alias`). False for a domain, a user
     /// type and a STRUCT or UNION.
@@ -855,6 +858,7 @@ impl TypeDef {
                     is_type_of_conditions: false,
                     casts_to_numbers_and_booleans: false,
                     output: None,
+                    subscript: None,
                     can_be_rowid_alias: false,
                     array_element: None,
                     sql,
@@ -895,6 +899,7 @@ impl TypeDef {
                     is_type_of_conditions: false,
                     casts_to_numbers_and_booleans: false,
                     output: None,
+                    subscript: None,
                     can_be_rowid_alias: false,
                     array_element: None,
                     sql,
@@ -929,6 +934,7 @@ impl TypeDef {
             is_type_of_conditions: ty.is_type_of_conditions(),
             casts_to_numbers_and_booleans: ty.casts_to_numbers_and_booleans(),
             output: ty.output(),
+            subscript: ty.subscript(),
             can_be_rowid_alias: ty.can_be_rowid_alias(),
             array_element: ty.array_element().map(str::to_string),
             sql,
@@ -970,6 +976,7 @@ impl TypeDef {
             is_type_of_conditions: false,
             casts_to_numbers_and_booleans: false,
             output: None,
+            subscript: None,
             can_be_rowid_alias: false,
             array_element: None,
             sql,
@@ -5286,6 +5293,7 @@ impl TryClone for VirtualTable {
         Ok(Self {
             name: self.name.clone(),
             columns: self.columns.try_clone()?,
+            strict: self.strict,
             kind: self.kind,
             vtab_type: self.vtab_type.clone(),
             vtab_id: self.vtab_id,
@@ -5718,7 +5726,7 @@ impl Table {
     pub fn is_strict(&self) -> bool {
         match self {
             Self::BTree(table) => table.is_strict,
-            Self::Virtual(_) => false,
+            Self::Virtual(table) => table.strict,
             Self::FromClauseSubquery(_) => false,
             Self::RecursiveCteInput(_) => false,
         }

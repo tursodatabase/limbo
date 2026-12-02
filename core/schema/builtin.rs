@@ -68,6 +68,7 @@ fn pragma_tables() -> crate::Result<&'static [(String, Arc<Table>)]> {
             let vtab = VirtualTable {
                 name: format!("pragma_{}", tab.pragma_name),
                 columns: VirtualTable::columns_from_definitions(&columns)?,
+                strict: false,
                 kind: VTabKind::TableValuedFunction,
                 vtab_type: VirtualTableType::Pragma(tab),
                 vtab_id: 0,

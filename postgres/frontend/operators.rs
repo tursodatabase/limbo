@@ -724,9 +724,10 @@ fn check_operator(op: &str, types: &[Option<i64>]) -> Result<()> {
 /// because PostgreSQL has no comparison of json: a comparison with a json
 /// operand finds no operator. Only the comparisons of json and jsonb are
 /// decided.
-const CHECKED_TYPES: [i64; 19] = [
+const CHECKED_TYPES: [i64; 20] = [
     BOOL,
     BYTEA,
+    NAME,
     OID,
     REGCLASS,
     REGTYPE,
@@ -815,6 +816,7 @@ const BYTEA: i64 = 17;
 const INT8: i64 = 20;
 const INT2: i64 = 21;
 const INT4: i64 = 23;
+const NAME: i64 = 19;
 const TEXT: i64 = 25;
 const OID: i64 = 26;
 const JSON: i64 = 114;
@@ -863,11 +865,24 @@ pub(crate) const OPERATORS: &[Operator] = operators![
     (82, ">=", INT4, INT8, BOOL, 420, 37, false, false),
     (85, "<>", BOOL, BOOL, BOOL, 85, 91, false, false),
     (91, "=", BOOL, BOOL, BOOL, 91, 85, true, true),
+    (93, "=", NAME, NAME, BOOL, 93, 643, true, true),
     (94, "=", INT2, INT2, BOOL, 94, 519, true, true),
     (95, "<", INT2, INT2, BOOL, 520, 524, false, false),
     (96, "=", INT4, INT4, BOOL, 96, 518, true, true),
     (97, "<", INT4, INT4, BOOL, 521, 525, false, false),
     (98, "=", TEXT, TEXT, BOOL, 98, 531, true, true),
+    (254, "=", NAME, TEXT, BOOL, 260, 259, true, true),
+    (255, "<", NAME, TEXT, BOOL, 264, 257, false, false),
+    (256, "<=", NAME, TEXT, BOOL, 263, 258, false, false),
+    (257, ">=", NAME, TEXT, BOOL, 262, 255, false, false),
+    (258, ">", NAME, TEXT, BOOL, 261, 256, false, false),
+    (259, "<>", NAME, TEXT, BOOL, 265, 254, false, false),
+    (260, "=", TEXT, NAME, BOOL, 254, 265, true, true),
+    (261, "<", TEXT, NAME, BOOL, 258, 263, false, false),
+    (262, "<=", TEXT, NAME, BOOL, 257, 264, false, false),
+    (263, ">=", TEXT, NAME, BOOL, 256, 261, false, false),
+    (264, ">", TEXT, NAME, BOOL, 255, 262, false, false),
+    (265, "<>", TEXT, NAME, BOOL, 259, 260, false, false),
     (410, "=", INT8, INT8, BOOL, 410, 411, true, true),
     (411, "<>", INT8, INT8, BOOL, 411, 410, false, false),
     (412, "<", INT8, INT8, BOOL, 413, 415, false, false),
@@ -945,9 +960,16 @@ pub(crate) const OPERATORS: &[Operator] = operators![
     (623, ">", FLOAT4, FLOAT4, BOOL, 622, 624, false, false),
     (624, "<=", FLOAT4, FLOAT4, BOOL, 625, 623, false, false),
     (625, ">=", FLOAT4, FLOAT4, BOOL, 624, 622, false, false),
+    (639, "~", NAME, TEXT, BOOL, 0, 640, false, false),
+    (640, "!~", NAME, TEXT, BOOL, 0, 639, false, false),
     (641, "~", TEXT, TEXT, BOOL, 0, 642, false, false),
     (642, "!~", TEXT, TEXT, BOOL, 0, 641, false, false),
+    (643, "<>", NAME, NAME, BOOL, 643, 93, false, false),
     (654, "||", TEXT, TEXT, TEXT, 0, 0, false, false),
+    (660, "<", NAME, NAME, BOOL, 662, 663, false, false),
+    (661, "<=", NAME, NAME, BOOL, 663, 662, false, false),
+    (662, ">", NAME, NAME, BOOL, 660, 661, false, false),
+    (663, ">=", NAME, NAME, BOOL, 661, 660, false, false),
     (664, "<", TEXT, TEXT, BOOL, 666, 667, false, false),
     (665, "<=", TEXT, TEXT, BOOL, 667, 666, false, false),
     (666, ">", TEXT, TEXT, BOOL, 664, 665, false, false),
@@ -1007,8 +1029,12 @@ pub(crate) const OPERATORS: &[Operator] = operators![
     (1133, ">", FLOAT8, FLOAT4, BOOL, 1122, 1134, false, false),
     (1134, "<=", FLOAT8, FLOAT4, BOOL, 1125, 1133, false, false),
     (1135, ">=", FLOAT8, FLOAT4, BOOL, 1124, 1132, false, false),
+    (1207, "~~", NAME, TEXT, BOOL, 0, 1208, false, false),
+    (1208, "!~~", NAME, TEXT, BOOL, 0, 1207, false, false),
     (1209, "~~", TEXT, TEXT, BOOL, 0, 1210, false, false),
     (1210, "!~~", TEXT, TEXT, BOOL, 0, 1209, false, false),
+    (1226, "~*", NAME, TEXT, BOOL, 0, 1227, false, false),
+    (1227, "!~*", NAME, TEXT, BOOL, 0, 1226, false, false),
     (1228, "~*", TEXT, TEXT, BOOL, 0, 1229, false, false),
     (1229, "!~*", TEXT, TEXT, BOOL, 0, 1228, false, false),
     (1320, "=", TIMESTAMPTZ, TIMESTAMPTZ, BOOL, 1320, 1321, true, true),
@@ -1017,6 +1043,8 @@ pub(crate) const OPERATORS: &[Operator] = operators![
     (1323, "<=", TIMESTAMPTZ, TIMESTAMPTZ, BOOL, 1325, 1324, false, false),
     (1324, ">", TIMESTAMPTZ, TIMESTAMPTZ, BOOL, 1322, 1323, false, false),
     (1325, ">=", TIMESTAMPTZ, TIMESTAMPTZ, BOOL, 1323, 1322, false, false),
+    (1625, "~~*", NAME, TEXT, BOOL, 0, 1626, false, false),
+    (1626, "!~~*", NAME, TEXT, BOOL, 0, 1625, false, false),
     (1694, "<=", BOOL, BOOL, BOOL, 1695, 59, false, false),
     (1695, ">=", BOOL, BOOL, BOOL, 1694, 58, false, false),
     (1751, "-", NONE, NUMERIC, NUMERIC, 0, 0, false, false),

@@ -90,6 +90,7 @@ pub(super) fn emit_array_element_loop(
         array_reg: reg,
         index_reg: reg_idx,
         dest: reg_elem,
+        subscript: None,
     });
 
     transform_element(program, reg_elem)?;

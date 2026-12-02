@@ -291,6 +291,7 @@ fn registered_cast_type(name: &str) -> Option<CastType> {
         "oid" => Oid,
         "regclass" => RegClass,
         "uuid" => Uuid,
+        "name" => Name,
         "regtype" => RegType,
         "int2vector" => Int2Vector,
         "oidvector" => OidVector,
@@ -335,7 +336,7 @@ fn named_cast_type(name: &str, place: NamePlace) -> Option<CastType> {
         ("real", Column | Value) => Float8,
         // A decimal literal, which core types NUMERIC.
         ("numeric", Value) => Numeric,
-        // FIXME(pg-catalog): The translator lowers a CAST to varchar, char, name, json, jsonb, inet, cidr, macaddr and xml to a CAST to TEXT, so all of them are cast as text here. Registered types that keep their name in the CAST replace this.
+        // FIXME(pg-catalog): The translator lowers a CAST to varchar, char, json, jsonb, inet, cidr, macaddr and xml to a CAST to TEXT, so all of them are cast as text here. Registered types that keep their name in the CAST replace this.
         ("text", _) => Text,
         (_, Column | CastTarget | Value) => return None,
     })

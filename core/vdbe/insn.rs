@@ -1084,6 +1084,8 @@ pub enum Insn {
         array_reg: usize,
         index_reg: usize,
         dest: usize,
+        /// The subscripts of the type of the operand, when it is a text of a type that has them.
+        subscript: Option<crate::types::Subscript>,
     },
 
     /// Get the number of elements in a record-format array BLOB.
