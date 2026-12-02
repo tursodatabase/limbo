@@ -27,7 +27,7 @@ use crate::{
         },
         eqp::eqp_detail_for_table_op,
         expr::{
-            bind_self_reference, emit_constraint_values_decode, emit_dml_expr_index_value,
+            bind_stored_self_reference, emit_constraint_values_decode, emit_dml_expr_index_value,
             emit_returning_results, emit_returning_scan_back, emit_table_column,
             restore_returning_row_image_in_cache, seed_returning_row_image_in_cache,
             translate_expr, translate_expr_no_constant_opt, walk_expr, NoConstantOptReason,
@@ -1986,14 +1986,15 @@ fn emit_update_insns<'a>(
         if !btree_table.check_constraints.is_empty() {
             // As SQLite's checkConstraintUnchanged, a CHECK runs when it reads
             // a column that the UPDATE changes, or the rowid when the UPDATE
-            // changes the rowid.
+            // changes the rowid. It is bound here only to find the columns it
+            // reads, as the stored schema: a CHECK that calls a function this
+            // connection does not have fails only when the UPDATE codes it.
             let mut relevant_checks: Vec<CheckConstraint> = Vec::new();
             for check in &btree_table.check_constraints {
                 let mut expr = check.expr.clone();
-                bind_self_reference(
+                bind_stored_self_reference(
                     &mut expr,
                     &target_table.table,
-                    target_table.internal_id,
                     target_table.namespace,
                     SelfReference::Check,
                     &t_ctx.resolver,
