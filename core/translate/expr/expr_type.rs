@@ -487,15 +487,19 @@ pub(crate) fn type_of(expr: &ast::Expr, env: &TypeEnv) -> ExprType {
 /// `type_of` is enough and this goes away.
 pub(crate) fn column_custom_type(expr: &ast::Expr, env: &TypeEnv) -> Option<ColumnCustomType> {
     match without_wrappers(expr) {
-        ast::Expr::Column { table, column, .. } => {
-            match base_table_column_type(*table, *column, env)? {
-                ExprType::Custom { type_def, params } => {
-                    Some(ColumnCustomType { type_def, params })
-                }
-                _ => None,
-            }
-        }
-        ast::Expr::Register { custom_type, .. } => Some(ColumnCustomType::from_type_name(
+        ast::Expr::Column {
+            table,
+            column,
+            database: _database,
+            is_rowid_alias: _is_rowid_alias,
+        } => match base_table_column_type(*table, *column, env)? {
+            ExprType::Custom { type_def, params } => Some(ColumnCustomType { type_def, params }),
+            _ => None,
+        },
+        ast::Expr::Register {
+            custom_type,
+            register: _register,
+        } => Some(ColumnCustomType::from_type_name(
             custom_type.as_deref()?,
             env.schema(),
         )),
@@ -1396,7 +1400,12 @@ fn reads_only_declared_types(expr: &ast::Expr, env: &TypeEnv) -> bool {
         expr,
         &mut |expr: &ast::Expr| -> Result<super::WalkControl> {
             declared &= match expr {
-                ast::Expr::Column { table, .. } => env
+                ast::Expr::Column {
+                    table,
+                    database: _database,
+                    column: _column,
+                    is_rowid_alias: _is_rowid_alias,
+                } => env
                     .tables()
                     .and_then(|tables| tables.find_table_by_internal_id(*table))
                     .is_some_and(|(_, table)| table.is_strict()),

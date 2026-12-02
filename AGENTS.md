@@ -66,6 +66,9 @@ A release build takes several times longer than a debug build and doubles the si
 ## Writing code and text
 
 - In comments, documentation, and PRs, use simple English (ASD-STE100 without the dictionary).
+- If a rule can be checked on the syntax tree, write an ast-grep rule in `scripts/lint/rules/`
+  instead of a rule in this file. Put shared matchers in `scripts/lint/utils/`. Use dylint only
+  when the rule needs type information. Run the rules with `scripts/lint/run.sh`.
 - In a file, place each function below the functions that call it.
 - Before you open a pull request, run `scripts/new-definitions.sh`. For each new
   definition, search for an existing function or type that does the same job, and use it

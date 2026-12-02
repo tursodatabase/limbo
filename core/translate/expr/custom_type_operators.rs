@@ -636,7 +636,7 @@ fn decided_operator<'a>(
             rhs,
             op: ast::LikeOperator::Like,
             escape: None,
-            ..
+            not: _not,
         } => ("~~", vec![lhs.as_ref(), rhs.as_ref()], [].as_slice()),
         _ => return None,
     };
@@ -876,7 +876,13 @@ pub(super) fn emit_operator_call(
     let operands: Vec<&ast::Expr> = match expr {
         ast::Expr::Binary(lhs, _, rhs) => vec![lhs, rhs],
         ast::Expr::Unary(_, operand) => vec![operand],
-        ast::Expr::Like { lhs, rhs, .. } => vec![lhs, rhs],
+        ast::Expr::Like {
+            lhs,
+            rhs,
+            not: _not,
+            op: _op,
+            escape: _escape,
+        } => vec![lhs, rhs],
         _ => unreachable!("a custom type's function only runs operators"),
     };
     assert_eq!(

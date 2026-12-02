@@ -433,6 +433,10 @@ jobs:
       - name: Clippy
         run: |
           cargo clippy --workspace --all-features --all-targets --locked --exclude memory-benchmark -- --deny=warnings
+      - name: ast-grep rules
+        run: |
+          npm install --global @ast-grep/cli@0.51.3
+          scripts/lint/run.sh
 
   simulator:
     runs-on: blacksmith-4vcpu-ubuntu-2404

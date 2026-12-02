@@ -1808,14 +1808,18 @@ fn hash_keys_cover_unique_build_key(
             ast::Expr::Column {
                 table,
                 is_rowid_alias,
-                ..
+                database: _database,
+                column: _column,
             } if *table == build_table.internal_id => {
                 if *is_rowid_alias {
                     return true;
                 }
                 join_key_indices.push(join_key.where_clause_idx);
             }
-            ast::Expr::RowId { table, .. } if *table == build_table.internal_id => return true,
+            ast::Expr::RowId {
+                table,
+                database: _database,
+            } if *table == build_table.internal_id => return true,
             _ => {}
         }
     }

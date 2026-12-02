@@ -352,13 +352,19 @@ fn in_seek_source_from_expr(
     chosen: &ChosenInSeekCandidate,
 ) -> Option<InSeekSource> {
     match expr {
-        ast::Expr::InList { rhs, .. } => Some(InSeekSource::LiteralList {
+        ast::Expr::InList {
+            rhs,
+            lhs: _lhs,
+            not: _not,
+        } => Some(InSeekSource::LiteralList {
             values: rhs.iter().map(|e| *e.clone()).collect(),
             affinity: chosen.affinity,
         }),
         ast::Expr::SubqueryResult {
             query_type: ast::SubqueryType::In { cursor_id, .. },
-            ..
+            subquery_id: _subquery_id,
+            lhs: _lhs,
+            not_in: _not_in,
         } => Some(InSeekSource::Subquery {
             cursor_id: *cursor_id,
         }),

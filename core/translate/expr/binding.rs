@@ -593,7 +593,8 @@ pub fn bind_and_rewrite_expr_except<'a>(
                     args,
                     filter_over,
                     order_by,
-                    ..
+                    distinctness: _distinctness,
+                    within_group: _within_group,
                 } => {
                     validate_function_tail(
                         name.as_str(),
@@ -1104,9 +1105,12 @@ pub(super) fn resolve_typedef_from_column(
     resolver: &Resolver,
 ) -> Option<Arc<TypeDef>> {
     let ty_str = match expr {
-        ast::Expr::Column { table, column, .. } => {
-            resolve_column_type_str(*table, *column, referenced_tables, resolver)?
-        }
+        ast::Expr::Column {
+            table,
+            column,
+            database: _database,
+            is_rowid_alias: _is_rowid_alias,
+        } => resolve_column_type_str(*table, *column, referenced_tables, resolver)?,
         ast::Expr::Variable(var) => var.custom_type.as_ref()?.name.clone(),
         _ => return None,
     };
@@ -1133,9 +1137,21 @@ pub(super) fn resolve_struct_from_expr(
     resolver: &Resolver,
 ) -> Option<Arc<TypeDef>> {
     match expr {
-        ast::Expr::Column { .. } => resolve_typedef_from_column(expr, referenced_tables, resolver)
+        ast::Expr::Column {
+            database: _database,
+            table: _table,
+            column: _column,
+            is_rowid_alias: _is_rowid_alias,
+        } => resolve_typedef_from_column(expr, referenced_tables, resolver)
             .filter(|td| td.is_struct()),
-        ast::Expr::FunctionCall { name, args, .. } => {
+        ast::Expr::FunctionCall {
+            name,
+            args,
+            distinctness: _distinctness,
+            order_by: _order_by,
+            within_group: _within_group,
+            filter_over: _filter_over,
+        } => {
             let normalized = crate::util::normalize_ident(name.as_str());
             match normalized.as_str() {
                 // union_extract(col, 'tag') → variant's type

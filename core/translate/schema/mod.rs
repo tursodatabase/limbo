@@ -102,7 +102,8 @@ pub(crate) fn validate_check_expr(
                 args,
                 filter_over,
                 order_by,
-                ..
+                distinctness: _distinctness,
+                within_group: _within_group,
             } => {
                 super::expr::validate_function_tail(
                     name.as_str(),
@@ -317,7 +318,10 @@ fn resolve_check_expr_type(
             }
         }
         ast::Expr::Collate(inner, _) => resolve_check_expr_type(inner, columns, resolver),
-        ast::Expr::Cast { type_name, .. } => {
+        ast::Expr::Cast {
+            type_name,
+            expr: _expr,
+        } => {
             if let Some(ref tn) = type_name {
                 resolve_type_name(&dequote(&tn.name), resolver)
             } else {
@@ -406,7 +410,14 @@ fn resolve_check_expr_type(
             }
         }
         ast::Expr::NotNull(_) | ast::Expr::IsNull(_) => Ok(CheckExprType::Integer),
-        ast::Expr::FunctionCall { name, args, .. } => {
+        ast::Expr::FunctionCall {
+            name,
+            args,
+            distinctness: _distinctness,
+            order_by: _order_by,
+            within_group: _within_group,
+            filter_over: _filter_over,
+        } => {
             if let Some(func) = resolver.resolve_function(name.as_str(), args.len())? {
                 resolve_func_return_type(&func, name.as_str(), args, columns, resolver)
             } else {
@@ -418,7 +429,10 @@ fn resolve_check_expr_type(
                 );
             }
         }
-        ast::Expr::FunctionCallStar { name, .. } => {
+        ast::Expr::FunctionCallStar {
+            name,
+            filter_over: _filter_over,
+        } => {
             if let Some(func) = resolver.resolve_function(name.as_str(), 0)? {
                 resolve_func_return_type(&func, name.as_str(), &[], columns, resolver)
             } else {
@@ -619,7 +633,10 @@ fn validate_check_types_in_expr(
             }
         }
         ast::Expr::Between {
-            lhs, start, end, ..
+            lhs,
+            start,
+            end,
+            not: _not,
         } => {
             let lty = resolve_check_expr_type(lhs, columns, resolver)?;
             let sty = resolve_check_expr_type(start, columns, resolver)?;
@@ -639,7 +656,11 @@ fn validate_check_types_in_expr(
                 );
             }
         }
-        ast::Expr::InList { lhs, rhs, .. } => {
+        ast::Expr::InList {
+            lhs,
+            rhs,
+            not: _not,
+        } => {
             let lty = resolve_check_expr_type(lhs, columns, resolver)?;
             for item in rhs {
                 let ity = resolve_check_expr_type(item, columns, resolver)?;
@@ -676,13 +697,48 @@ fn validate_check_types_in_expr(
                 validate_check_types_in_expr(else_e, columns, resolver)?;
             }
         }
-        ast::Expr::FunctionCall { args, .. } => {
+        ast::Expr::FunctionCall {
+            args,
+            name: _name,
+            distinctness: _distinctness,
+            order_by: _order_by,
+            within_group: _within_group,
+            filter_over: _filter_over,
+        } => {
             for arg in args {
                 validate_check_types_in_expr(arg, columns, resolver)?;
             }
         }
-        // Leaf nodes and other expressions: no nested comparisons to validate
-        _ => {}
+        // The child expressions of these variants are not checked. SQLite accepts
+        // a CHECK with a mismatched comparison inside them, so databases that hold
+        // such a CHECK must still open and vacuum.
+        ast::Expr::Cast { .. }
+        | ast::Expr::Collate(_, _)
+        | ast::Expr::IsNull(_)
+        | ast::Expr::NotNull(_)
+        | ast::Expr::Like { .. }
+        | ast::Expr::InSelect { .. }
+        | ast::Expr::InTable { .. }
+        | ast::Expr::FieldAccess { .. }
+        | ast::Expr::Subscript { .. }
+        | ast::Expr::Array { .. }
+        | ast::Expr::MergedColumn(_) => {}
+        // Leaves, and subqueries, which a CHECK constraint cannot contain
+        ast::Expr::Id(_)
+        | ast::Expr::Name(_)
+        | ast::Expr::Qualified(_, _)
+        | ast::Expr::DoublyQualified(_, _, _)
+        | ast::Expr::Literal(_)
+        | ast::Expr::Variable(_)
+        | ast::Expr::Register { .. }
+        | ast::Expr::Column { .. }
+        | ast::Expr::RowId { .. }
+        | ast::Expr::Default
+        | ast::Expr::FunctionCallStar { .. }
+        | ast::Expr::Raise(_, _)
+        | ast::Expr::Exists(_)
+        | ast::Expr::Subquery(_)
+        | ast::Expr::SubqueryResult { .. } => {}
     }
     Ok(())
 }
@@ -2695,7 +2751,9 @@ fn validate_type_expr(expr: &ast::Expr, kind: &str, resolver: &CatalogContext) -
                 name,
                 args,
                 filter_over,
-                ..
+                distinctness: _distinctness,
+                order_by: _order_by,
+                within_group: _within_group,
             } => {
                 if filter_over.over_clause.is_some() {
                     bail_parse_error!("window functions prohibited in {kind} expressions");
@@ -2719,7 +2777,10 @@ fn validate_type_expr(expr: &ast::Expr, kind: &str, resolver: &CatalogContext) -
                     }
                 }
             }
-            ast::Expr::FunctionCallStar { name, .. } => {
+            ast::Expr::FunctionCallStar {
+                name,
+                filter_over: _filter_over,
+            } => {
                 bail_parse_error!(
                     "aggregate functions prohibited in {kind} expressions: {}",
                     name.as_str()

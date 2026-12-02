@@ -404,7 +404,11 @@ fn rewrite_trigger_expr_single_for_subprogram(
             rewrite_expressions_in_select_for_subprogram(select, ctx)?;
             return Ok(());
         }
-        Expr::InSelect { rhs, .. } => {
+        Expr::InSelect {
+            rhs,
+            lhs: _lhs,
+            not: _not,
+        } => {
             rewrite_expressions_in_select_for_subprogram(rhs, ctx)?;
             return Ok(());
         }
@@ -1327,7 +1331,11 @@ fn rewrite_trigger_expr_single_for_when_clause(
             rewrite_expressions_in_select_for_when_clause(select, ctx, column_types)?;
             return Ok(());
         }
-        Expr::InSelect { rhs, .. } => {
+        Expr::InSelect {
+            rhs,
+            lhs: _lhs,
+            not: _not,
+        } => {
             rewrite_expressions_in_select_for_when_clause(rhs, ctx, column_types)?;
             return Ok(());
         }

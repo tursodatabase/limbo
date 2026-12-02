@@ -919,7 +919,12 @@ pub fn table_constraints_from_where_clause(
                 (rhs, lhs, BinaryExprSide::Lhs, opposite_cmp_op(operator)),
             ] {
                 let (table_col_pos, expr, is_rowid, table_column, index) = match constrained {
-                    ast::Expr::Column { table, column, .. } => {
+                    ast::Expr::Column {
+                        table,
+                        column,
+                        database: _database,
+                        is_rowid_alias: _is_rowid_alias,
+                    } => {
                         if *table != table_reference.internal_id {
                             continue;
                         }
@@ -931,7 +936,10 @@ pub fn table_constraints_from_where_clause(
                             index_for_column(*column),
                         )
                     }
-                    ast::Expr::RowId { table, .. } => {
+                    ast::Expr::RowId {
+                        table,
+                        database: _database,
+                    } => {
                         if *table != table_reference.internal_id {
                             continue;
                         }
@@ -1266,10 +1274,16 @@ fn in_operand_column(
     rowid_alias_column: Option<usize>,
 ) -> Option<(Option<usize>, bool)> {
     match operand {
-        ast::Expr::Column { table, column, .. } if *table == table_id => {
-            Some((Some(*column), rowid_alias_column == Some(*column)))
-        }
-        ast::Expr::RowId { table, .. } if *table == table_id => Some((rowid_alias_column, true)),
+        ast::Expr::Column {
+            table,
+            column,
+            database: _database,
+            is_rowid_alias: _is_rowid_alias,
+        } if *table == table_id => Some((Some(*column), rowid_alias_column == Some(*column))),
+        ast::Expr::RowId {
+            table,
+            database: _database,
+        } if *table == table_id => Some((rowid_alias_column, true)),
         _ => None,
     }
 }
@@ -1785,12 +1799,20 @@ fn estimate_bound_expr_selectivity(
     // ANALYZE-aware selectivity. Returns (Column, column_pos, is_rowid).
     let resolve_side = |side: &ast::Expr| -> Option<(Option<&Column>, Option<usize>, bool)> {
         match side {
-            Expr::Column { table, column, .. } if *table == table_reference.internal_id => Some((
+            Expr::Column {
+                table,
+                column,
+                database: _database,
+                is_rowid_alias: _is_rowid_alias,
+            } if *table == table_reference.internal_id => Some((
                 Some(&table_reference.table.columns()[*column]),
                 Some(*column),
                 false,
             )),
-            Expr::RowId { table, .. } if *table == table_reference.internal_id => {
+            Expr::RowId {
+                table,
+                database: _database,
+            } if *table == table_reference.internal_id => {
                 let rowid_alias = table_reference
                     .columns()
                     .iter()
@@ -1874,7 +1896,12 @@ fn estimate_bound_expr_selectivity(
         Expr::Binary(lhs, op, rhs) => leaf_selectivity(lhs, rhs, (*op).into()),
         Expr::IsNull(_) => params.sel_is_null,
         Expr::NotNull(_) => params.sel_is_not_null,
-        Expr::Between { not, .. } => {
+        Expr::Between {
+            not,
+            lhs: _lhs,
+            start: _start,
+            end: _end,
+        } => {
             if *not {
                 1.0 - params.sel_range
             } else {
@@ -1901,7 +1928,13 @@ fn estimate_bound_expr_selectivity(
                 is_rowid,
             )
         }
-        Expr::Like { not, .. } => {
+        Expr::Like {
+            not,
+            lhs: _lhs,
+            op: _op,
+            rhs: _rhs,
+            escape: _escape,
+        } => {
             if *not {
                 params.sel_not_like
             } else {
@@ -2063,19 +2096,27 @@ fn analyze_binary_term_index_info<'a>(
 
     // Check if this is an indexable constraint on our table
     let (table_col_pos, constraining_expr, side, is_rowid) = match lhs {
-        ast::Expr::Column { table, column, .. } if *table == table_id => {
-            (Some(*column), rhs, BinaryExprSide::Rhs, false)
-        }
-        ast::Expr::RowId { table, .. } if *table == table_id => {
-            (rowid_alias_column, rhs, BinaryExprSide::Rhs, true)
-        }
+        ast::Expr::Column {
+            table,
+            column,
+            database: _database,
+            is_rowid_alias: _is_rowid_alias,
+        } if *table == table_id => (Some(*column), rhs, BinaryExprSide::Rhs, false),
+        ast::Expr::RowId {
+            table,
+            database: _database,
+        } if *table == table_id => (rowid_alias_column, rhs, BinaryExprSide::Rhs, true),
         _ => match rhs {
-            ast::Expr::Column { table, column, .. } if *table == table_id => {
-                (Some(*column), lhs, BinaryExprSide::Lhs, false)
-            }
-            ast::Expr::RowId { table, .. } if *table == table_id => {
-                (rowid_alias_column, lhs, BinaryExprSide::Lhs, true)
-            }
+            ast::Expr::Column {
+                table,
+                column,
+                database: _database,
+                is_rowid_alias: _is_rowid_alias,
+            } if *table == table_id => (Some(*column), lhs, BinaryExprSide::Lhs, false),
+            ast::Expr::RowId {
+                table,
+                database: _database,
+            } if *table == table_id => (rowid_alias_column, lhs, BinaryExprSide::Lhs, true),
             _ => return None, // Doesn't reference our table
         },
     };

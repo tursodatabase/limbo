@@ -28,10 +28,21 @@ pub fn where_expr_steps(expr: &ast::Expr) -> usize {
 
 pub fn where_node_steps(expr: &ast::Expr) -> usize {
     match expr {
-        ast::Expr::Between { .. } => 2,
-        ast::Expr::InList { rhs, .. } => rhs.len().max(1),
+        ast::Expr::Between {
+            lhs: _lhs,
+            not: _not,
+            start: _start,
+            end: _end,
+        } => 2,
+        ast::Expr::InList {
+            rhs,
+            lhs: _lhs,
+            not: _not,
+        } => rhs.len().max(1),
         ast::Expr::Case {
-            when_then_pairs, ..
+            when_then_pairs,
+            base: _base,
+            else_expr: _else_expr,
         } => when_then_pairs.len().max(1),
         ast::Expr::Register { .. }
         | ast::Expr::Collate(..)

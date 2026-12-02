@@ -1271,7 +1271,10 @@ fn resolve_index_column<'a>(
         Expr::Qualified(_, col) | Expr::DoublyQualified(_, _, col) => {
             table.get_column(col.as_str())?
         }
-        Expr::RowId { .. } => table.get_rowid_alias_column()?,
+        Expr::RowId {
+            database: _database,
+            table: _table,
+        } => table.get_rowid_alias_column()?,
         _ => return None,
     };
     let column_name = column
@@ -1357,8 +1360,18 @@ fn validate_index_expression(expr: &Expr, table: &BTreeTable) -> bool {
                     ok = false;
                 } else {
                     let argc = match e {
-                        Expr::FunctionCall { args, .. } => args.as_slice(),
-                        Expr::FunctionCallStar { .. } => &[] as &[Box<Expr>],
+                        Expr::FunctionCall {
+                            args,
+                            name: _name,
+                            distinctness: _distinctness,
+                            order_by: _order_by,
+                            within_group: _within_group,
+                            filter_over: _filter_over,
+                        } => args.as_slice(),
+                        Expr::FunctionCallStar {
+                            name: _name,
+                            filter_over: _filter_over,
+                        } => &[] as &[Box<Expr>],
                         _ => unreachable!(),
                     };
                     if !is_deterministic_fn(name.as_str(), argc) {
