@@ -371,17 +371,19 @@ module MvccPassiveSequence {
 
   // A blocking (TRUNCATE) checkpoint waits for the checkpoint lock, so no
   // transaction is open while it runs.
-  action CheckpointStart: bool = all {
-    ck.pc == "idle",
-    nCk < MaxCheckpoints,
-    Mode == "blocking" implies Registered == Set(),
-    ck' = { pc: "collect", snap: SnapshotTs, old: durable, wset: EmptyFn, frame: 0,
-            seqdel: Set() },
-    nCk' = nCk + 1,
-    clock' = clock, chain' = chain, lastCommitted' = lastCommitted, llog' = llog,
-    wal' = wal, nBackfill' = nBackfill, db' = db, dbMeta' = dbMeta, durable' = durable,
-    backfillFloor' = backfillFloor, tx' = tx, writes' = writes, handed' = handed,
-    err' = err,
+  action CheckpointStart: bool = {
+    all {
+      ck.pc == "idle",
+      nCk < MaxCheckpoints,
+      Mode == "blocking" implies Registered == Set(),
+      ck' = { pc: "collect", snap: SnapshotTs, old: durable, wset: EmptyFn, frame: 0,
+              seqdel: Set() },
+      nCk' = nCk + 1,
+      clock' = clock, chain' = chain, lastCommitted' = lastCommitted, llog' = llog,
+      wal' = wal, nBackfill' = nBackfill, db' = db, dbMeta' = dbMeta, durable' = durable,
+      backfillFloor' = backfillFloor, tx' = tx, writes' = writes, handed' = handed,
+      err' = err,
+    }
   }
 
   def ChangedSince(c: Set[Version], old: int, snap: int): bool =
