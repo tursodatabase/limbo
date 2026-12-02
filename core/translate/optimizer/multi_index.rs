@@ -35,7 +35,7 @@ use crate::translate::planner::{table_mask_from_expr, TableMask};
 use crate::Result;
 use std::cell::OnceCell;
 use std::sync::Arc;
-use turso_macros::turso_assert_eq;
+use turso_macros::{turso_assert_eq, turso_debug_assert};
 
 #[derive(Debug, Clone)]
 /// Parameters for a single branch of a multi-index scan.
@@ -109,7 +109,7 @@ struct UnionTerm<'a> {
 }
 
 /// The branch-local terms and constraints of one disjunct of a [UnionTerm].
-/// `None` if they cannot be made.
+/// `None` if they cannot be made, or if they give no seek.
 type UnionBranch = Option<(Vec<WhereTerm>, TableConstraints)>;
 
 /// Internal branch representation while evaluating a candidate multi-index plan.
@@ -411,16 +411,7 @@ impl<'w> MultiIndexSearch<'_, 'w> {
             ..
         } = *self;
         let analyze_stats = self.analyze_stats;
-        // A branch needs an index seek or an IN seek. Without a constraint that
-        // an index can use, and without an IN constraint, it has neither.
-        if table_constraints
-            .candidates
-            .iter()
-            .all(|candidate| candidate.refs.is_empty())
-            && !has_in_seek_constraint(table_constraints)
-        {
-            return Ok(None);
-        }
+        turso_debug_assert!(branch_can_seek(table_constraints));
         let chosen_seek = choose_best_btree_candidate(
             rhs_table,
             table_constraints,
@@ -957,6 +948,16 @@ impl<'w> MultiIndexSearch<'_, 'w> {
             }
         };
         for or_term in or_terms {
+            // The branch of a disjunct does not depend on the tables before this
+            // table. A disjunct without a branch makes the term unusable for each
+            // set of these tables, so the term is not planned again.
+            if or_term
+                .branches
+                .iter()
+                .any(|branch| matches!(branch.get(), Some(None)))
+            {
+                continue;
+            }
             let term = &where_clause[or_term.where_term_idx];
             let rhs_idx = or_term.table_idx;
             let mut allowed_mask = lhs_mask.try_clone()?;
@@ -970,8 +971,10 @@ impl<'w> MultiIndexSearch<'_, 'w> {
                 .iter()
                 .zip(&or_term.branches)
                 .map(|(disjunct_expr, branch)| {
-                    let branch =
-                        branch.get_or_init(|| self.union_branch_constraints(disjunct_expr, term));
+                    let branch = branch.get_or_init(|| {
+                        self.union_branch_constraints(disjunct_expr, term)
+                            .filter(|(_, table_constraints)| branch_can_seek(table_constraints))
+                    });
                     let Some((synthetic_where_terms, table_constraints)) = branch else {
                         return Ok(None);
                     };
@@ -1181,6 +1184,17 @@ impl<'w> MultiIndexSearch<'_, 'w> {
             best_cost,
         )
     }
+}
+
+/// Whether `table_constraints` can drive a branch. A branch needs an index
+/// seek or an IN seek. Without a constraint that an index can use, and without
+/// an IN constraint, it has neither.
+fn branch_can_seek(table_constraints: &TableConstraints) -> bool {
+    table_constraints
+        .candidates
+        .iter()
+        .any(|candidate| !candidate.refs.is_empty())
+        || has_in_seek_constraint(table_constraints)
 }
 
 #[cfg(test)]
