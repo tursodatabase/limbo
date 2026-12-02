@@ -91,6 +91,10 @@ pub struct BindScope<'a> {
     /// The clause is an expression of one table's schema, as SQLite's
     /// NC_IsDDL with the type flag of sqlite3ResolveSelfReference.
     pub(crate) self_reference: Option<SelfReference>,
+    /// The schema expression comes from the stored schema, as when SQLite's
+    /// init.busy is set. A call of an unknown function is then not an error
+    /// here. It fails when a statement translates the call.
+    pub(crate) stored_schema: bool,
 }
 
 /// The kind of schema expression that [bind_self_reference] binds. It is the
@@ -332,6 +336,41 @@ pub(crate) fn bind_self_reference(
     kind: SelfReference,
     resolver: &Resolver<'_>,
 ) -> Result<()> {
+    bind_self_reference_of(expr, table, internal_id, namespace, kind, resolver, false)
+}
+
+/// Binds an expression of `table`'s schema, as [bind_self_reference] does, to
+/// [TableInternalId::SELF_TABLE], when the expression comes from the stored
+/// schema. As in SQLite's resolveExprStep while init.busy is set, a call of an
+/// unknown function is not an error: the expression is valid when it was
+/// created, and the function can be one that this connection does not have.
+pub(crate) fn bind_stored_self_reference(
+    expr: &mut ast::Expr,
+    table: &Table,
+    namespace: NamespaceRef,
+    kind: SelfReference,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
+    bind_self_reference_of(
+        expr,
+        table,
+        TableInternalId::SELF_TABLE,
+        namespace,
+        kind,
+        resolver,
+        true,
+    )
+}
+
+fn bind_self_reference_of(
+    expr: &mut ast::Expr,
+    table: &Table,
+    internal_id: TableInternalId,
+    namespace: NamespaceRef,
+    kind: SelfReference,
+    resolver: &Resolver<'_>,
+    stored_schema: bool,
+) -> Result<()> {
     let mut tables = TableReferences::new(
         vec![crate::translate::plan::JoinedTable {
             op: Operation::Scan(crate::translate::plan::Scan::BTreeTable {
@@ -356,6 +395,7 @@ pub(crate) fn bind_self_reference(
     );
     let scope = BindScope {
         self_reference: Some(kind),
+        stored_schema,
         ..BindScope::default()
     };
     // SQLite's resolveExprStep refuses the "." operator in an index
@@ -400,7 +440,7 @@ fn bind_names(
         top_level_expr,
         &mut |expr: &mut ast::Expr| -> Result<WalkControl> {
             if let Some(kind) = scope.self_reference {
-                check_schema_expr_node(expr, kind, resolver)?;
+                check_schema_expr_node(expr, kind, scope.stored_schema, resolver)?;
             }
             match expr {
                 Expr::Subquery(_) | Expr::Exists(_) | Expr::InSelect { .. } => {
@@ -1086,6 +1126,7 @@ fn bind_names(
 fn check_schema_expr_node(
     expr: &mut Expr,
     kind: SelfReference,
+    stored_schema: bool,
     resolver: &Resolver<'_>,
 ) -> Result<()> {
     if let Expr::DoublyQualified(_, table, column) = expr {
@@ -1102,6 +1143,7 @@ fn check_schema_expr_node(
         .resolve_function(name, argc)?
     {
         Some(func) => Ok(Some(func)),
+        None if stored_schema => Ok(None),
         None => crate::bail_parse_error!("no such function: {name}"),
     })
 }

@@ -31,9 +31,9 @@ use crate::{
         collate::key_collation,
         emitter::{emit_check_constraints, gencol::compute_virtual_columns, Resolver},
         expr::{
-            bind_self_reference, emit_stored_column, expr_type::column_type,
-            translate_expr_no_constant_opt, walk_expr, walk_expr_mut, NoConstantOptReason,
-            SelfReference, WalkControl,
+            bind_self_reference, bind_stored_self_reference, emit_stored_column,
+            expr_type::column_type, translate_expr_no_constant_opt, walk_expr, walk_expr_mut,
+            NoConstantOptReason, SelfReference, WalkControl,
         },
         expression_index::single_table_column_usage,
         index::expression_type_ordering,
@@ -763,14 +763,7 @@ pub fn translate_alter_table(
             // Whether `expr`, an expression of the table, reads the dropped column.
             let reads_dropped_column = |expr: &ast::Expr, kind| -> Result<bool> {
                 let mut expr = expr.clone();
-                bind_self_reference(
-                    &mut expr,
-                    &self_table,
-                    TableInternalId::SELF_TABLE,
-                    namespace,
-                    kind,
-                    resolver,
-                )?;
+                bind_stored_self_reference(&mut expr, &self_table, namespace, kind, resolver)?;
                 Ok(single_table_column_usage(&expr)
                     .is_some_and(|(_, columns)| columns.get(dropped_index)))
             };
