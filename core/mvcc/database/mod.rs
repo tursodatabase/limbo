@@ -61,6 +61,7 @@ use std::ops::Bound;
 use strum::EnumCount;
 use tracing::instrument;
 use tracing::Level;
+use turso_macros::spec;
 
 pub mod checkpoint;
 #[cfg(not(nightly))]
@@ -1123,6 +1124,10 @@ impl<A: RowVersionAllocator> WriteSet<A> {
         Self::default()
     }
 
+    #[spec(
+        requires: self.entries.len() > 4096
+            || !self.entries.iter().any(|(_, chain)| Arc::ptr_eq(chain, &row_versions)),
+    )]
     fn push(&mut self, id: RowID, row_versions: RowVersions<A>) {
         self.entries.push((id, row_versions));
     }
@@ -1598,6 +1603,7 @@ impl std::fmt::Display for TransactionState {
 }
 
 impl AtomicTransactionState {
+    #[spec(requires: transaction_state_transition_is_legal(self.load(), state))]
     fn store(&self, state: TransactionState) {
         self.state.store(state.encode(), Ordering::Release);
     }
@@ -3198,6 +3204,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
     /// `MVCC_COMMIT_BATCH_SIZE` rowids per call, then yields. The transaction
     /// is already in the Committed state at this point; un-rewritten TxID
     /// references resolve via `txs[tx_id]` for visibility/conflict checks.
+    #[spec(
+        ensures: |out| !matches!(out, Ok(TransitionResult::Continue))
+            || !mvcc_store.store_has_txid_ref(self.tx_id),
+    )]
     fn step_rewrite_live_versions(
         &mut self,
         mvcc_store: &Arc<MvStore<Clock, A>>,
@@ -5908,6 +5918,28 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         }
     }
 
+    #[spec(
+        requires: version_chain_well_formed(versions),
+        captures: versions.iter().map(RowVersion::end).collect::<Vec<_>>() as old_ends,
+        ensures: [
+            |out| out.is_err() || version_chain_well_formed(versions),
+            // Only `Ok(Some(id))` ends a version: the version `id`, which had no end.
+            |out| {
+                let changed: Vec<usize> = (0..versions.len())
+                    .filter(|&i| versions[i].end() != old_ends[i])
+                    .collect();
+                match out {
+                    Ok(Some(id)) => {
+                        changed.len() == 1
+                            && versions[changed[0]].id == *id
+                            && old_ends[changed[0]].is_none()
+                            && versions[changed[0]].end() == Some(TxTimestampOrID::TxID(tx.tx_id))
+                    }
+                    Ok(None) | Err(_) => changed.is_empty(),
+                }
+            },
+        ],
+    )]
     fn end_visible_version(
         &self,
         tx: &Transaction<A>,
@@ -7162,6 +7194,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         verify = "test",
         id = "rollback_transfers_frozen_write_set"
     )]
+    #[spec(ensures: !self.store_has_txid_ref(tx_id))]
     fn rollback_tx_inner(&self, tx_id: TxID, connection: Option<&Connection>, db: usize) {
         let tx_unlocked = self
             .txs
@@ -7285,6 +7318,13 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         }
     }
 
+    #[spec(
+        requires: version_chain_well_formed(versions),
+        ensures: [
+            !chain_has_version_written_by(versions, tx_id),
+            version_chain_well_formed(versions),
+        ],
+    )]
     fn rollback_version_chain(tx_id: u64, versions: &mut RowVersionChain<A>) -> (usize, bool) {
         let before = versions.len();
         let mut restores_rowid = false;
@@ -7404,6 +7444,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// a commit statement dropped mid-`RewriteLiveVersions` must finish
     /// publishing its timestamps before the tx is removed from `txs`, so no
     /// row version is left referencing a TxID that no longer resolves.
+    #[spec(ensures: !self.store_has_txid_ref(tx_id))]
     fn rewrite_live_versions_for_committed_tx(&self, tx_id: TxID, end_ts: u64) {
         let Some(tx_entry) = self.txs.get(&tx_id) else {
             return;
@@ -8244,6 +8285,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// without holding that lock. An `lwm` of `u64::MAX` is checked again
     /// against the open transactions, because a reader may have begun after
     /// the sample.
+    #[spec(requires: lwm == u64::MAX || lwm <= self.compute_lwm())]
     pub(crate) fn gc_chain_now(
         &self,
         versions: &mut RowVersionChain<A>,
@@ -8640,6 +8682,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// Truncate uses `ckpt_max` instead. Both require `materialized_at` before
     /// dropping a live copy: a `ckpt_max` above this version's begin says a
     /// checkpoint ran, not that this row reached a B-tree leaf.
+    #[spec(
+        captures: versions.to_vec() as old_versions,
+        ensures: gc_removed_only_dead_versions(&old_versions, versions, lwm),
+    )]
     fn gc_version_chain(
         versions: &mut RowVersionChain<A>,
         lwm: u64,
@@ -8946,6 +8992,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// Inserts a new row version into the internal data structure for versions,
     /// while making sure that the row version is inserted in the correct order.
     #[turso_macros::allocation_site(crate::alloc::MvStoreAllocationSite::RowVersionReserve)]
+    #[spec(
+        requires: version_chain_well_formed(versions),
+        ensures: |out| out.is_err() || version_chain_well_formed(versions),
+    )]
     pub fn insert_version_raw(
         &self,
         versions: &mut RowVersionChain<A>,
@@ -10420,6 +10470,42 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .map_or(table_id, |root_page| root_page as i64)
     }
 
+    /// Spec helper: true when a version chain in the store still has a `TxID`
+    /// stamp of `tx_id`. It takes each chain lock for reading, one at a time.
+    /// It looks at most at `SPEC_STORE_SCAN_LIMIT` chains and returns false for
+    /// the rest, so that specs stay cheap on big stores.
+    #[cfg(anodized_panic)]
+    fn store_has_txid_ref(&self, tx_id: TxID) -> bool {
+        const SPEC_STORE_SCAN_LIMIT: usize = 100_000;
+        let table_chains = self.rows.iter().map(|entry| entry.value().clone());
+        let index_chains = self.index_rows.iter().flat_map(|index| {
+            index
+                .value()
+                .iter()
+                .map(|entry| entry.value().clone())
+                .collect::<Vec<_>>()
+        });
+        table_chains
+            .chain(index_chains)
+            .take(SPEC_STORE_SCAN_LIMIT)
+            .any(|chain| chain_has_version_written_by(&chain.read(), tx_id))
+    }
+
+    /// Spec helper: true when the table row `rowid` has a version in memory
+    /// that has a begin and no end, committed or not.
+    #[cfg(anodized_panic)]
+    pub(crate) fn table_rowid_has_live_version(&self, table_id: MVTableId, rowid: i64) -> bool {
+        self.rows
+            .get(&RowID::new(table_id, RowKey::Int(rowid)))
+            .is_some_and(|entry| {
+                entry
+                    .value()
+                    .read()
+                    .iter()
+                    .any(|rv| rv.begin().is_some() && rv.end().is_none())
+            })
+    }
+
     pub fn get_rowid_allocator(&self, table_id: &MVTableId) -> Arc<RowidAllocator> {
         // Every insert comes through here, so the common case, an allocator
         // that exists, must not take the map's write lock.
@@ -10537,6 +10623,75 @@ fn chain_has_version_written_by(versions: &[RowVersion], tx_id: TxID) -> bool {
         rv.begin() == Some(TxTimestampOrID::TxID(tx_id))
             || rv.end() == Some(TxTimestampOrID::TxID(tx_id))
     })
+}
+
+/// Spec helper: true when the committed lifetimes in `versions` are well formed.
+/// A version with a `Timestamp` begin has the lifetime `[begin, end)`, where an
+/// end that is not a `Timestamp` is infinite. Each lifetime has `begin <= end`
+/// (one transaction that inserts and deletes a row gives `begin == end`), and no
+/// two non-empty lifetimes overlap.
+#[cfg(anodized_panic)]
+fn version_chain_well_formed(versions: &[RowVersion]) -> bool {
+    let mut lifetimes = Vec::new();
+    for rv in versions {
+        let Some(TxTimestampOrID::Timestamp(begin)) = rv.begin() else {
+            continue;
+        };
+        let end = match rv.end() {
+            Some(TxTimestampOrID::Timestamp(end)) => end,
+            None | Some(TxTimestampOrID::TxID(_)) => u64::MAX,
+        };
+        if begin > end {
+            return false;
+        }
+        lifetimes.push((begin, end));
+    }
+    lifetimes.sort_unstable();
+    let mut covered_until = 0;
+    for (begin, end) in lifetimes {
+        if begin == end {
+            continue;
+        }
+        if begin < covered_until {
+            return false;
+        }
+        covered_until = end;
+    }
+    true
+}
+
+/// Spec helper: true when garbage collection removed only versions that no
+/// transaction can see. `before` is the chain before GC, `after` is the chain
+/// after GC. A removed version has no `TxID` stamp, and it is aborted garbage
+/// (no begin and no end), or it ended at or below `lwm`, or it was the last
+/// current version of an idle store (`lwm == u64::MAX`).
+#[cfg(anodized_panic)]
+fn gc_removed_only_dead_versions(before: &[RowVersion], after: &[RowVersion], lwm: u64) -> bool {
+    before
+        .iter()
+        .filter(|old| !after.iter().any(|new| new.id == old.id))
+        .all(|removed| match (removed.begin(), removed.end()) {
+            (Some(TxTimestampOrID::TxID(_)), _) | (_, Some(TxTimestampOrID::TxID(_))) => false,
+            (None, None) => true,
+            (_, Some(TxTimestampOrID::Timestamp(end))) => end <= lwm,
+            (Some(TxTimestampOrID::Timestamp(_)), None) => lwm == u64::MAX && after.is_empty(),
+        })
+}
+
+/// Spec helper: true when the change from `old` to `new` is a legal transaction
+/// state transition, or no change.
+#[cfg(anodized_panic)]
+fn transaction_state_transition_is_legal(old: TransactionState, new: TransactionState) -> bool {
+    use TransactionState::*;
+    match (old, new) {
+        (Active, Preparing(_)) => true,
+        (Preparing(old_ts), Committed(new_ts)) | (Committed(old_ts), Committed(new_ts)) => {
+            old_ts == new_ts
+        }
+        (Active | Preparing(_), Aborted) => true,
+        (Aborted, Terminated) => true,
+        _ => false,
+    }
 }
 
 impl RowidAllocator {

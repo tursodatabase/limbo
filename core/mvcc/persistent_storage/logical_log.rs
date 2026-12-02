@@ -253,6 +253,7 @@ use crate::{
     util::IOExt as _,
     Buffer, Completion, CompletionError, LimboError, Result,
 };
+use turso_macros::spec;
 
 use crate::storage::encryption::EncryptionContext;
 use crate::File;
@@ -687,6 +688,26 @@ impl LogicalLog {
     /// `advance_offset_immediately`: when true, the writer offset advances right
     /// after the pwrite (checkpoint path). When false, the offset stays behind
     /// until `advance_offset_after_success` is called (MVCC commit path).
+    #[spec(
+        requires: self.pending_running_crc.is_none(),
+        // A finished header write or truncate that the body publishes first can
+        // move the offset, so the offset is checked only when none was pending.
+        captures: [
+            self.offset as old_offset,
+            self.pending_header_change.is_some() as header_change_pending,
+        ],
+        ensures: |out| match out {
+            Ok((_, bytes)) if advance_offset_immediately => {
+                (header_change_pending || self.offset == old_offset + *bytes)
+                    && self.pending_running_crc.is_none()
+            }
+            Ok(_) => {
+                (header_change_pending || self.offset == old_offset)
+                    && self.pending_running_crc.is_some()
+            }
+            Err(_) => true,
+        },
+    )]
     fn frame_and_pwrite_tx(
         &mut self,
         mut tx: LogRecord,
