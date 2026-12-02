@@ -4971,9 +4971,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         } else {
             table_id.into()
         };
-        if minimum <= self.next_table_id.load(Ordering::SeqCst) {
-            self.next_table_id.store(minimum - 1, Ordering::SeqCst);
-        }
+        // One atomic op: a passive checkpoint runs this while CREATE TABLE calls
+        // `get_next_table_id`, and a load+store can move the counter up and give an id twice.
+        self.next_table_id.fetch_min(minimum - 1, Ordering::SeqCst);
     }
 
     /// Insert a live `table_id -> root_page` binding (bootstrap/recovery, or an

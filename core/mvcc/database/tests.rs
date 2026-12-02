@@ -4183,3 +4183,40 @@ fn empty_version_chain() -> RowVersionChain<TursoAllocator> {
         TursoAllocator,
     )
 }
+
+#[cfg(shuttle)]
+mod shuttle_tests {
+    use super::*;
+    use crate::thread;
+
+    /// A passive checkpoint publish calls `record_rootpage_alloc` while a CREATE TABLE in
+    /// another thread calls `get_next_table_id`. The bump must not move `next_table_id`
+    /// up again, else one table id goes to two tables.
+    #[test]
+    fn shuttle_record_rootpage_alloc_races_get_next_table_id() {
+        shuttle::check_random(
+            || {
+                let store = Arc::new(empty_mv_store());
+                assert_eq!(store.next_table_id.load(Ordering::SeqCst), -2);
+                let checkpoint = {
+                    let store = store.clone();
+                    thread::spawn(move || {
+                        store.record_rootpage_alloc(MVTableId::from(-4), 4, 1, WalPos::ORIGIN);
+                    })
+                };
+                let create_table = {
+                    let store = store.clone();
+                    thread::spawn(move || (0..4).map(|_| store.get_next_table_id()).collect())
+                };
+                checkpoint.join().unwrap();
+                let mut ids: Vec<i64> = create_table.join().unwrap();
+                ids.extend((0..3).map(|_| store.get_next_table_id()));
+                let mut sorted = ids.clone();
+                sorted.sort_unstable();
+                sorted.dedup();
+                assert_eq!(sorted.len(), ids.len(), "duplicate table ids: {ids:?}");
+            },
+            1000,
+        );
+    }
+}
