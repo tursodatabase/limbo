@@ -6,3 +6,4 @@ mod snapshot;
 pub use remote::{database_opts, Remote};
 pub use replica::Replica;
 pub use server::InProcessServer;
+pub use snapshot::Snapshot;

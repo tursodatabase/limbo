@@ -41,6 +41,7 @@ bytes = "1.11.1"
 prost = "0.14.1"
 tempfile = { workspace = true }
 turso_core = { path = "../../core", default-features = false, features = ["baseline", "io_memory_yield"] }
+turso_parser = { workspace = true }
 turso_sqlite = { workspace = true }
 
 [build-dependencies]
