@@ -842,27 +842,12 @@ pub fn translate_alter_table(
                 }
             }
 
-            // Handle CHECK constraints:
-            // - Column-level CHECK constraints for the dropped column are silently removed
-            // - Table-level CHECK constraints referencing the dropped column cause an error
-            for check in &btree.check_constraints {
-                if check.column.is_some() {
-                    // Column-level constraint: will be removed below
-                    continue;
-                }
-                // Table-level constraint: check if it references the dropped column
-                if check_expr_references_column(&check.expr, &col_normalized) {
-                    return Err(LimboError::ParseError(format!(
-                        "error in table {table_name} after drop column: no such column: {column_name}"
-                    )));
-                }
-            }
-            // Remove column-level CHECK constraints for the dropped column
-            btree.check_constraints.retain(|c| {
-                c.column
-                    .as_ref()
-                    .is_none_or(|col| normalize_ident(col) != normalize_ident(column_name))
-            });
+            // SQLite finds the errors below when it parses the changed CREATE TABLE
+            // statement, and the order of the checks here gives the same error.
+            // A foreign key error stops the parse, so SQLite reports it first. The
+            // other errors come at the end of the statement, where the last error
+            // replaces the earlier ones. Thus "must have at least one non-generated
+            // column" replaces the errors for CHECK constraints and generated columns.
 
             // Check if column is used in a foreign key constraint (child side)
             // SQLite does not allow dropping a column that is part of a FK constraint
@@ -889,6 +874,41 @@ pub fn translate_alter_table(
                     )));
                 }
             }
+
+            // Handle CHECK constraints as SQLite does:
+            // - CHECK constraints on the dropped column are removed with the column.
+            // - Any other CHECK constraint, table-level or on another column, that
+            //   references the dropped column causes an error.
+            // If the dropped column is named rowid, oid or _rowid_ and the table has a
+            // rowid, the name refers to the rowid after the drop. Then a CHECK constraint
+            // that uses the name stays valid, and SQLite allows the drop.
+            let name_means_rowid_after_drop = btree.has_rowid
+                && ROWID_STRS
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&col_normalized));
+            for check in &btree.check_constraints {
+                if check
+                    .column
+                    .as_ref()
+                    .is_some_and(|col| normalize_ident(col) == col_normalized)
+                {
+                    // Constraint on the dropped column: removed below
+                    continue;
+                }
+                if !name_means_rowid_after_drop
+                    && check_expr_references_column(&check.expr, &col_normalized)
+                {
+                    return Err(LimboError::ParseError(format!(
+                        "error in table {table_name} after drop column: no such column: {column_name}"
+                    )));
+                }
+            }
+            // Remove column-level CHECK constraints for the dropped column
+            btree.check_constraints.retain(|c| {
+                c.column
+                    .as_ref()
+                    .is_none_or(|col| normalize_ident(col) != normalize_ident(column_name))
+            });
 
             // Check if any generated column depends on the dropped column
             {
