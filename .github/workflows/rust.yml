@@ -433,6 +433,13 @@ jobs:
       - name: Clippy
         run: |
           cargo clippy --workspace --all-features --all-targets --locked --exclude memory-benchmark -- --deny=warnings
+      - name: Clippy with specs
+        # A normal build does not compile the `turso_macros::spec` specs.
+        env:
+          RUSTFLAGS: --cfg anodized_panic --cfg anodized_discard_specs
+          CARGO_TARGET_DIR: target-anodized
+        run: |
+          cargo clippy -p turso_core --all-targets --locked -- --deny=warnings
       - name: ast-grep rules
         run: |
           npm install --global @ast-grep/cli@0.51.3
