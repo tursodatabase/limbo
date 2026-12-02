@@ -18061,11 +18061,18 @@ pub fn op_alter_column(
                         let view = Arc::make_mut(view_arc);
                         view.sql = rewritten.sql;
                         view.select_stmt = rewritten.select_stmt;
-                        view.columns = rewritten.columns;
                     }
                     Ok(())
                 },
             )??;
+        }
+
+        // The columns of a view follow from its SQL and the tables it reads.
+        // An alias, `SELECT *` and other views decide which names the rename
+        // changes, so the columns are computed again, as a reopen does.
+        refresh_view_columns(&conn, *db, *namespace)?;
+        if *db != crate::TEMP_DB_ID {
+            refresh_view_columns(&conn, crate::TEMP_DB_ID, NamespaceId::ROOT)?;
         }
 
         if *db != crate::MAIN_DB_ID {
@@ -18093,6 +18100,57 @@ pub fn op_alter_column(
 
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
+}
+
+/// Computes the stored columns of the views in `namespace` of database `db`
+/// again from their SQL, as the schema does when it loads them. A view can
+/// read another view, so the views are computed again until no name changes.
+fn refresh_view_columns(conn: &Arc<Connection>, db: usize, namespace: NamespaceId) -> Result<()> {
+    if !conn.with_schema(db, |schema| schema.views(namespace).next().is_some()) {
+        return Ok(());
+    }
+    conn.with_database_schema_mut(db, |schema| -> Result<()> {
+        let view_names: Vec<String> = schema
+            .views(namespace)
+            .map(|(name, _)| name.to_string())
+            .collect();
+        // Each pass gives new names to the views that read a view whose
+        // names changed in the pass before. Before this, the rewrite of the
+        // view SQL fails on a circularly defined view. Thus a chain of views
+        // has at most `view_names.len()` views, and the last pass changes
+        // nothing.
+        let mut changed = true;
+        for _ in 0..=view_names.len() {
+            changed = false;
+            for view_name in &view_names {
+                let Some(view) = schema.get_view(namespace, view_name) else {
+                    continue;
+                };
+                let columns = schema.view_columns(
+                    namespace,
+                    &view.select_stmt,
+                    view.explicit_columns.iter().map(String::as_str),
+                )?;
+                if view
+                    .columns
+                    .iter()
+                    .map(|column| column.name.as_deref())
+                    .eq(columns.iter().map(|column| column.name.as_deref()))
+                {
+                    continue;
+                }
+                if let Some(view_arc) = schema.view_mut(namespace, view_name) {
+                    Arc::make_mut(view_arc).columns = columns;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        turso_debug_assert!(!changed, "the names of a view changed in the last pass");
+        Ok(())
+    })?
 }
 
 fn replace_trigger_sql(

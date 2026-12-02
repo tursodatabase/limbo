@@ -4169,19 +4169,35 @@ impl Schema {
         column_names: &[ast::IndexedColumn],
         select: ast::Select,
     ) -> Result<()> {
-        let mut columns = view::extract_view_columns(namespace, &select, self)?;
-        columns.rename_columns(column_names);
+        let columns = self.view_columns(
+            namespace,
+            &select,
+            column_names.iter().map(|column| column.col_name.as_str()),
+        )?;
         let view = View::new(
             name,
             sql,
             select,
-            columns.flat_columns()?,
+            columns,
             column_names
                 .iter()
                 .map(|column| column.col_name.as_str().to_string())
                 .try_collect()?,
         );
         self.add_view(namespace, view)
+    }
+
+    /// The columns that the schema stores for a view of `namespace` with the
+    /// body `select` and the column list `column_names`.
+    pub(crate) fn view_columns<'a>(
+        &self,
+        namespace: NamespaceId,
+        select: &ast::Select,
+        column_names: impl IntoIterator<Item = &'a str>,
+    ) -> Result<crate::alloc::Vec<Column>> {
+        let mut columns = view::extract_view_columns(namespace, select, self)?;
+        columns.rename_columns(column_names);
+        columns.flat_columns()
     }
 
     /// Every name a materialized view's dependency must be registered under:

@@ -1,0 +1,55 @@
+@database :memory:
+
+# After ALTER TABLE RENAME COLUMN, a view gets the column names that its SQL
+# gives against the renamed table, the same names as when the database is
+# opened again.
+
+test rename-column-keeps-view-alias-with-old-column-name {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT b AS a, a AS c FROM t;
+    ALTER TABLE t RENAME COLUMN a TO z;
+    SELECT name FROM pragma_table_info('v');
+}
+expect {
+    a
+    c
+}
+
+test rename-column-renames-star-column-of-view-of-view {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT * FROM t;
+    CREATE VIEW w AS SELECT * FROM v;
+    ALTER TABLE t RENAME COLUMN a TO z;
+    SELECT name FROM pragma_table_info('v');
+    SELECT name FROM pragma_table_info('w');
+}
+expect {
+    z
+    b
+    z
+    b
+}
+
+# A reference to a column that an alias names, in another view, a FROM
+# subquery or a CTE, is not a reference to the renamed column.
+test rename-column-keeps-references-to-alias-with-old-column-name {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES(1, 2);
+    CREATE VIEW v1 AS SELECT b AS a FROM t;
+    CREATE VIEW v2 AS SELECT a FROM v1;
+    CREATE VIEW v3 AS SELECT a FROM (SELECT b AS a FROM t);
+    CREATE VIEW v4 AS WITH c AS (SELECT b AS a FROM t) SELECT a FROM c;
+    ALTER TABLE t RENAME COLUMN a TO z;
+    SELECT sql FROM sqlite_schema WHERE name IN ('v2', 'v3', 'v4') ORDER BY name;
+    SELECT * FROM v2;
+    SELECT * FROM v3;
+    SELECT * FROM v4;
+}
+expect {
+    CREATE VIEW v2 AS SELECT a FROM v1
+    CREATE VIEW v3 AS SELECT a FROM (SELECT b AS a FROM t)
+    CREATE VIEW v4 AS WITH c AS (SELECT b AS a FROM t) SELECT a FROM c
+    2
+    2
+    2
+}

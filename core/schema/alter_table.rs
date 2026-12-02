@@ -121,8 +121,11 @@ mod rename_column_view {
 
         let rewrite_result = (|| -> Result<Option<RewrittenView>> {
             let original_select = select.clone();
-            let original_columns =
-                view_columns_from_select(&original_select, schema, namespace, &view_columns)?;
+            let original_columns = schema.view_columns(
+                namespace,
+                &original_select,
+                view_columns.iter().map(|column| column.col_name.as_str()),
+            )?;
 
             let ctx = ViewRewriteCtx::new(
                 dialect,
@@ -182,7 +185,7 @@ mod rename_column_view {
         let mut columns = view_columns.columns;
 
         for view_column in &mut columns {
-            if view_column.table_index == usize::MAX {
+            if view_column.table_index == usize::MAX || view_column.named_by_alias {
                 continue;
             }
             let table = &view_columns.tables[view_column.table_index];
@@ -205,22 +208,6 @@ mod rename_column_view {
             .map(|vc| vc.column)
             .try_collect()
             .expect(crate::alloc::ALLOC_ERR_MSG)
-    }
-
-    fn view_columns_from_select(
-        select: &ast::Select,
-        schema: &Schema,
-        namespace: NamespaceId,
-        explicit: &[ast::IndexedColumn],
-    ) -> Result<crate::alloc::Vec<Column>> {
-        let view_column_schema = extract_view_columns(namespace, select, schema)?;
-        let mut columns = view_column_schema.flat_columns()?;
-        for (i, indexed_col) in explicit.iter().enumerate() {
-            if let Some(col) = columns.get_mut(i) {
-                col.name = Some(indexed_col.col_name.as_str().to_string());
-            }
-        }
-        Ok(columns)
     }
 
     fn columns_equivalent(left: &[Column], right: &[Column]) -> bool {
@@ -1023,7 +1010,7 @@ mod rename_column_view {
         if apply_rename {
             let target_norm = ctx.target_table_norm.as_str();
             for view_column in &mut columns {
-                if view_column.table_index == usize::MAX {
+                if view_column.table_index == usize::MAX || view_column.named_by_alias {
                     continue;
                 }
                 let table = &view_columns.tables[view_column.table_index];

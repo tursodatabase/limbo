@@ -36,6 +36,10 @@ pub struct ViewColumn {
     pub table_index: usize,
     /// The actual column definition
     pub column: Column,
+    /// Whether an `AS` alias gives the name, here or in the subquery or CTE
+    /// column that this column reads. A rename of a source column does not
+    /// rename such a column.
+    pub named_by_alias: bool,
 }
 
 /// Schema information for a view, tracking which columns come from which tables
@@ -68,11 +72,11 @@ impl ViewColumnSchema {
     }
 
     /// Name the view's columns from the column list of `CREATE VIEW v(x, y)`.
-    pub fn rename_columns(&mut self, names: &[ast::IndexedColumn]) {
+    /// Give a name of the list as `Name::as_str()`: its Display gives the
+    /// quoted form, with the quote characters in the name.
+    pub fn rename_columns<'a>(&mut self, names: impl IntoIterator<Item = &'a str>) {
         for (view_column, name) in self.columns.iter_mut().zip(names) {
-            // as_str: Display would render the quoted form, embedding literal
-            // quote characters in the name
-            view_column.column.name = Some(name.col_name.as_str().to_string());
+            view_column.column.name = Some(name.to_string());
         }
     }
 }
@@ -165,6 +169,7 @@ fn view_source_from_select_table(
                 .map(|column| ViewColumn {
                     table_index,
                     column,
+                    named_by_alias: false,
                 })
                 .collect();
             Ok(ViewSource {
@@ -233,6 +238,7 @@ fn view_source_from_select_table(
                         .map(|column| ViewColumn {
                             table_index,
                             column,
+                            named_by_alias: false,
                         })
                         .collect()
                 })
@@ -279,6 +285,7 @@ fn view_output_column(source: &ViewColumn) -> ViewColumn {
             source.column.text_collation(),
             ColDef::default(),
         ),
+        named_by_alias: source.named_by_alias,
     }
 }
 
@@ -491,6 +498,7 @@ fn view_merged_column(first_column: &ViewColumn) -> ViewColumn {
             first_column.column.text_collation(),
             ColDef::default(),
         ),
+        named_by_alias: first_column.named_by_alias,
     }
 }
 
@@ -531,6 +539,7 @@ fn extract_view_columns_inner(
                     .unwrap_or_else(|| expr.to_string());
                 let mut column = view_result_column(expr, &sources);
                 column.column.name = Some(name);
+                column.named_by_alias |= alias.as_ref().is_some_and(ast::As::is_explicit);
                 columns.push(column);
             }
             ast::ResultColumn::Star => {
@@ -543,6 +552,7 @@ fn extract_view_columns_inner(
                             "TEXT".to_string(),
                             None,
                         ),
+                        named_by_alias: false,
                     });
                 }
                 columns.extend(expanded);
@@ -653,6 +663,7 @@ fn view_result_column(expr: &ast::Expr, sources: &[ViewSource]) -> ViewColumn {
             None,
             ColDef::default(),
         ),
+        named_by_alias: false,
     }
 }
 
