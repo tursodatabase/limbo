@@ -470,11 +470,12 @@ fn rewrite_terminal_expr(
                     not_in: _not_in,
                     query_type: _query_type,
                 } => {
-                    let subquery = subqueries.iter().find(|s| s.internal_id == *subquery_id);
-                    if let Some((0, name)) = subquery.and_then(|s| s.reads_aggregate.as_ref()) {
-                        crate::bail_parse_error!("misuse of aggregate: {}()", name);
-                    }
-                    if let Some(subquery) = subquery {
+                    // The outer query computes no aggregate, so the code of
+                    // an aggregate of this query in the subquery reports the
+                    // misuse (expr.c, TK_AGG_FUNCTION).
+                    if let Some(subquery) =
+                        subqueries.iter().find(|s| s.internal_id == *subquery_id)
+                    {
                         push_columns_read_by_subquery(subquery, tables, current_window, ctx)?;
                     }
                     // The walk continues into the left side of an IN, which
@@ -683,10 +684,12 @@ fn rewrite_late_window_arg(
                 rewrite_expr_as_subquery_column(node, ctx, false);
                 return Ok(WalkControl::SkipChildren);
             }
-            Expr::SubqueryResult { .. }
-            | Expr::Exists(..)
-            | Expr::InSelect { .. }
-            | Expr::Subquery(..) => {
+            Expr::SubqueryResult {
+                subquery_id: _subquery_id,
+                lhs: _lhs,
+                not_in: _not_in,
+                query_type: _query_type,
+            } => {
                 rewrite_expr_as_subquery_column(node, ctx, false);
                 return Ok(WalkControl::SkipChildren);
             }
