@@ -127,6 +127,18 @@ pub(crate) fn resolve_compared_value(
     other: &ast::Expr,
     resolver: &Resolver,
 ) -> Result<usize> {
+    if let Some(resolved) = stored_comparison_type(operand, other, referenced_tables, resolver)? {
+        let reg = program.alloc_register();
+        translate_compared_stored(
+            program,
+            referenced_tables,
+            operand,
+            &resolved,
+            reg,
+            resolver,
+        )?;
+        return Ok(reg);
+    }
     match untyped_operand_type(operand, other, referenced_tables, resolver)? {
         Some(resolved) => {
             let reg = program.alloc_register();
@@ -141,6 +153,111 @@ pub(crate) fn resolve_compared_value(
         }
         None => resolve_expr(program, referenced_tables, operand, resolver),
     }
+}
+
+/// The type whose stored values `operand` and `other` are compared as, if
+/// they are: both are values of one custom type with a DECODE, or one is and
+/// the other is a string literal or parameter.
+fn stored_comparison_type(
+    operand: &ast::Expr,
+    other: &ast::Expr,
+    referenced_tables: Option<&TableReferences>,
+    resolver: &Resolver,
+) -> Result<Option<ResolvedType>> {
+    if resolver.schema().type_registry.is_empty() {
+        return Ok(None);
+    }
+    let env = TypeEnv::new(referenced_tables, resolver);
+    let operand_type = type_of(operand, &env);
+    let other_type = type_of(other, &env);
+    let type_def = match (&operand_type, &other_type) {
+        (ExprType::Custom { type_def: a, .. }, ExprType::Custom { type_def: b, .. })
+            if same_type_def(a, b) =>
+        {
+            a
+        }
+        (ExprType::Custom { type_def, .. }, _) if is_untyped_operand(other)? => type_def,
+        (_, ExprType::Custom { type_def, .. }) if is_untyped_operand(operand)? => type_def,
+        _ => return Ok(None),
+    };
+    let resolved = resolver
+        .schema()
+        .resolve_type_unchecked(&type_def.name)?
+        .ok_or_else(|| {
+            LimboError::InternalError(format!("type {} does not resolve", type_def.name))
+        })?;
+    Ok(resolved.has_decode().then_some(resolved))
+}
+
+/// Translates `operand`, which is compared with a value of `resolved`, into
+/// `reg` as the type stores it. A string literal or parameter is converted as
+/// [translate_untyped_operand_as] converts it, but not read back.
+fn translate_compared_stored(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    operand: &ast::Expr,
+    resolved: &ResolvedType,
+    reg: usize,
+    resolver: &Resolver,
+) -> Result<()> {
+    if is_untyped_operand(operand)? {
+        if converts_untyped_operands(resolved) {
+            emit_untyped_operand(
+                program,
+                referenced_tables,
+                operand,
+                resolved,
+                false,
+                reg,
+                resolver,
+            )?;
+        } else {
+            translate_expr(program, referenced_tables, operand, reg, resolver)?;
+        }
+        return Ok(());
+    }
+    if is_stored_table_column(operand, referenced_tables, resolver) {
+        return translate_stored_column(program, referenced_tables, operand, reg, resolver);
+    }
+    translate_expr(program, referenced_tables, operand, reg, resolver)?;
+    emit_encode_for_comparison(
+        program,
+        &resolved.chain,
+        resolved.storage_class()?,
+        reg,
+        resolver,
+    )
+}
+
+/// Whether `expr` is a column of a table that holds the values as stored, so
+/// reading it without its DECODE gives the stored value. A column whose value
+/// is cached in a register as the user sees it is not.
+fn is_stored_table_column(
+    expr: &ast::Expr,
+    referenced_tables: Option<&TableReferences>,
+    resolver: &Resolver,
+) -> bool {
+    let ast::Expr::Column { table, column, .. } = expr else {
+        return false;
+    };
+    if table.is_self_table() {
+        return false;
+    }
+    if resolver
+        .resolve_cached_expr_reg(expr)
+        .is_some_and(|(_, holds_stored_value)| !holds_stored_value)
+    {
+        return false;
+    }
+    let Some((_, Table::BTree(btree))) =
+        referenced_tables.and_then(|tables| tables.find_table_by_internal_id(*table))
+    else {
+        return false;
+    };
+    btree
+        .columns()
+        .get(*column)
+        .is_some_and(|column| !column.is_virtual_generated() && !column.is_array())
 }
 
 /// Translates the two operands of a comparison into `lhs_reg` and `rhs_reg`.
@@ -406,11 +523,36 @@ pub(crate) fn translate_untyped_operand_as(
     reg: usize,
     resolver: &Resolver,
 ) -> Result<usize> {
+    emit_untyped_operand(
+        program,
+        referenced_tables,
+        operand,
+        resolved,
+        true,
+        reg,
+        resolver,
+    )
+}
+
+/// Translates the string literal or parameter `operand` into `reg` as a
+/// value of `resolved`, stored as a column of the type stores it, and read
+/// back when `read_back` is set.
+fn emit_untyped_operand(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    operand: &ast::Expr,
+    resolved: &ResolvedType,
+    read_back: bool,
+    reg: usize,
+    resolver: &Resolver,
+) -> Result<usize> {
     // The operand is a constant, so its conversion is computed once with it.
     let constant_span = (!program.constant_span_is_open()).then(|| program.constant_span_start());
     translate_expr(program, referenced_tables, operand, reg, resolver)?;
     emit_untyped_operand_store(program, resolved, reg, resolver)?;
-    emit_decode(program, resolved, reg, resolver)?;
+    if read_back {
+        emit_decode(program, resolved, reg, resolver)?;
+    }
     if let Some(span) = constant_span {
         program.constant_span_end(span);
     }

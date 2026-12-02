@@ -2182,3 +2182,18 @@ test cmp-concat-of-array-of-timestamp-and-date-compares-nothing {
 expect {
     text
 }
+
+@requires strict "uses STRICT tables"
+test cmp-compares-stored-values-not-decoded-values {
+    CREATE TYPE lossy_ci(value text) BASE text ENCODE value DECODE lower(value);
+    CREATE TABLE t(id INTEGER PRIMARY KEY, c lossy_ci) STRICT;
+    INSERT INTO t VALUES (1, 'A'), (2, 'a');
+    SELECT id FROM t WHERE c = 'a';
+    SELECT id FROM t WHERE c = CAST('a' AS lossy_ci);
+    SELECT id FROM t WHERE c <> 'a';
+}
+expect {
+    2
+    2
+    1
+}
