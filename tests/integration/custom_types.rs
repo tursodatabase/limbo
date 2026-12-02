@@ -1055,6 +1055,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn every_array_function_needs_the_custom_types_flag() {
+        let db = TempDatabase::new_empty();
+        let conn = db.connect_limbo();
+        for call in [
+            "array_length(x'00', 1)",
+            "cardinality(x'00')",
+            "array_dims(x'00')",
+            "array_lower(x'00', 1)",
+            "array_upper(x'00', 1)",
+        ] {
+            let error = conn
+                .prepare(format!("SELECT {call}"))
+                .err()
+                .unwrap_or_else(|| panic!("{call} ran without the flag"));
+            assert!(
+                error.to_string().contains("Array features"),
+                "{call}: {error}"
+            );
+        }
+    }
+
     /// Without custom types enabled, a database that uses them is refused: its
     /// custom-type columns would read as stored bytes, and an index on them
     /// would be read and written in a different order than it was built in.

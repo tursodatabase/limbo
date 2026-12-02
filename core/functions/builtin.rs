@@ -20,10 +20,11 @@ use crate::stats::StatAccum;
 use crate::translate::roles;
 use crate::types::AsValueRef;
 use crate::vdbe::array::{
-    compute_array_length_at_dim, compute_array_lower_at_dim, compute_array_upper_at_dim,
-    compute_cardinality, exec_array_append, exec_array_cat, exec_array_contains,
-    exec_array_contains_all, exec_array_overlap, exec_array_position, exec_array_prepend,
-    exec_array_remove, exec_array_slice, exec_array_to_string, exec_string_to_array,
+    compute_array_dims, compute_array_length_at_dim, compute_array_lower_at_dim,
+    compute_array_upper_at_dim, compute_cardinality, exec_array_append, exec_array_cat,
+    exec_array_contains, exec_array_contains_all, exec_array_overlap, exec_array_position,
+    exec_array_prepend, exec_array_remove, exec_array_slice, exec_array_to_string,
+    exec_string_to_array, is_beyond_dimensions,
 };
 use crate::vdbe::value::{sqlite_bytes_prefix, SqliteUtf8Chars};
 use crate::vdbe::{registers_to_ref_values, Register};
@@ -426,6 +427,7 @@ pub(crate) fn resolve_builtin_function_name(
         // Array functions
         "array_length" => Ok(Some(Func::Scalar(ScalarFunc::ArrayLength))),
         "cardinality" => Ok(Some(Func::Scalar(ScalarFunc::Cardinality))),
+        "array_dims" => Ok(Some(Func::Scalar(ScalarFunc::ArrayDims))),
         "array_lower" => Ok(Some(Func::Scalar(ScalarFunc::ArrayLower))),
         "array_upper" => Ok(Some(Func::Scalar(ScalarFunc::ArrayUpper))),
         "array_append" => Ok(Some(Func::Scalar(ScalarFunc::ArrayAppend))),
@@ -1181,11 +1183,11 @@ pub fn call_builtin_scalar(
             ))
         }
         ScalarFunc::ArrayLength => {
-            let dim = if args.len() >= 2 {
-                args[1].get_value().as_int().unwrap_or(0)
-            } else {
-                1
-            };
+            check_arg_count(args, 3)?;
+            let dim = args[1].get_value().as_int().unwrap_or(0);
+            if is_beyond_dimensions(dim, args[2].get_value().as_int().unwrap_or(0)) {
+                return Ok(Value::Null);
+            }
             Ok(
                 match compute_array_length_at_dim(args[0].get_value(), dim) {
                     Some(count) => Value::from_i64(count),
@@ -1199,9 +1201,18 @@ pub fn call_builtin_scalar(
             Ok(compute_cardinality(args[0].get_value(), dimensions)
                 .map_or(Value::Null, Value::from_i64))
         }
-        ScalarFunc::ArrayLower | ScalarFunc::ArrayUpper => {
+        ScalarFunc::ArrayDims => {
             check_arg_count(args, 2)?;
+            let dimensions = args[1].get_value().as_int().unwrap_or(1);
+            Ok(compute_array_dims(args[0].get_value(), dimensions)
+                .map_or(Value::Null, Value::build_text))
+        }
+        ScalarFunc::ArrayLower | ScalarFunc::ArrayUpper => {
+            check_arg_count(args, 3)?;
             let dim = args[1].get_value().as_int().unwrap_or(0);
+            if is_beyond_dimensions(dim, args[2].get_value().as_int().unwrap_or(0)) {
+                return Ok(Value::Null);
+            }
             let bound = match func {
                 ScalarFunc::ArrayLower => compute_array_lower_at_dim(args[0].get_value(), dim),
                 _ => compute_array_upper_at_dim(args[0].get_value(), dim),

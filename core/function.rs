@@ -1115,6 +1115,7 @@ pub enum ScalarFunc {
     // Array utility functions
     ArrayLength,
     Cardinality,
+    ArrayDims,
     ArrayLower,
     ArrayUpper,
     ArrayAppend,
@@ -1244,6 +1245,7 @@ impl Deterministic for ScalarFunc {
             | ScalarFunc::ArraySetElement
             | ScalarFunc::ArrayLength
             | ScalarFunc::Cardinality
+            | ScalarFunc::ArrayDims
             | ScalarFunc::ArrayLower
             | ScalarFunc::ArrayUpper
             | ScalarFunc::ArrayAppend
@@ -1319,6 +1321,7 @@ impl ScalarFunc {
             | Self::DateDiff
             | Self::ArrayLength
             | Self::Cardinality
+            | Self::ArrayDims
             | Self::ArrayLower
             | Self::ArrayUpper
             | Self::ArrayPosition
@@ -1510,6 +1513,7 @@ impl ScalarFunc {
             | Self::ArrayElement
             | Self::ArrayLength
             | Self::Cardinality
+            | Self::ArrayDims
             | Self::ArrayLower
             | Self::ArrayUpper
             | Self::ArraySlice
@@ -1649,6 +1653,7 @@ impl Display for ScalarFunc {
             Self::ArraySetElement => "array_set_element",
             Self::ArrayLength => "array_length",
             Self::Cardinality => "cardinality",
+            Self::ArrayDims => "array_dims",
             Self::ArrayLower => "array_lower",
             Self::ArrayUpper => "array_upper",
             Self::ArrayAppend => "array_append",
@@ -1676,6 +1681,32 @@ impl Display for ScalarFunc {
 }
 
 impl ScalarFunc {
+    /// Whether this function belongs to the array feature of the custom types.
+    pub(crate) fn is_array_function(&self) -> bool {
+        matches!(
+            self,
+            Self::Array
+                | Self::ArrayElement
+                | Self::ArraySetElement
+                | Self::ArrayLength
+                | Self::Cardinality
+                | Self::ArrayDims
+                | Self::ArrayLower
+                | Self::ArrayUpper
+                | Self::ArrayAppend
+                | Self::ArrayPrepend
+                | Self::ArrayCat
+                | Self::ArrayRemove
+                | Self::ArrayContains
+                | Self::ArrayPosition
+                | Self::ArraySlice
+                | Self::StringToArray
+                | Self::ArrayToString
+                | Self::ArrayOverlap
+                | Self::ArrayContainsAll
+        )
+    }
+
     /// Returns true for internal functions that should not appear in PRAGMA function_list.
     pub fn is_internal(&self) -> bool {
         matches!(
@@ -1802,7 +1833,7 @@ impl ScalarFunc {
             Self::ArraySetElement => &[3],
             // Array functions
             Self::ArrayLength => &[1, 2],
-            Self::Cardinality => &[1],
+            Self::Cardinality | Self::ArrayDims => &[1],
             Self::ArrayLower | Self::ArrayUpper => &[2],
             Self::ArrayAppend
             | Self::ArrayPrepend

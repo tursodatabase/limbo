@@ -370,13 +370,42 @@ pub(crate) fn compute_cardinality(val: &Value, dimensions: i64) -> Option<i64> {
         return None;
     }
     let mut total = array_from_any(val)?.elements.len() as i64;
-    for dim in 2..=dimensions {
+    for dim in 2..=dimensions_of(val, dimensions) {
         match array_dimension(val, dim) {
             Some((_, length)) => total *= length,
             None => return Some(0),
         }
     }
     Some(total)
+}
+
+/// The bounds of an array of `dimensions` dimensions as PostgreSQL's
+/// `array_dims` prints them, such as `[1:2][0:1]`. None for NULL, for a value
+/// that is not an array and for an empty array.
+pub(crate) fn compute_array_dims(val: &Value, dimensions: i64) -> Option<String> {
+    if matches!(val, Value::Null) || array_from_any(val)?.elements.is_empty() {
+        return None;
+    }
+    let mut dims = String::new();
+    for dim in 1..=dimensions_of(val, dimensions) {
+        let (lower_bound, length) = array_dimension(val, dim)?;
+        let _ = write!(dims, "[{lower_bound}:{}]", lower_bound + length - 1);
+    }
+    Some(dims)
+}
+
+/// Whether `dim` is past the `dimensions` of the argument type; 0 dimensions means the type is unknown.
+pub(crate) fn is_beyond_dimensions(dim: i64, dimensions: i64) -> bool {
+    dimensions > 0 && dim > dimensions
+}
+
+/// `dimensions` if the type gives it; for an unknown type (0), the depth of the first elements.
+fn dimensions_of(val: &Value, dimensions: i64) -> i64 {
+    if dimensions > 0 {
+        return dimensions;
+    }
+    let depth = (1..).take_while(|dim| array_dimension(val, *dim).is_some());
+    (depth.count() as i64).max(1)
 }
 
 /// The lower bound of array dimension `dim` (1-based). None for NULL, for a
@@ -509,7 +538,10 @@ fn array_find_streaming(
 }
 
 pub(crate) fn exec_array_slice(arr: &Value, start: &Value, end: &Value) -> Result<Value> {
-    if matches!(arr, Value::Null) {
+    if [arr, start, end]
+        .iter()
+        .any(|value| matches!(value, Value::Null))
+    {
         return Ok(Value::Null);
     }
     let Some(array) = array_from_any(arr) else {

@@ -38,3 +38,60 @@ test cardinality-of-an-array-column {
 expect {
     3|4
 }
+
+test array-dims-of-three-dimensions {
+    SELECT array_dims(ARRAY[ARRAY[ARRAY[1,2], ARRAY[3,4]], ARRAY[ARRAY[5,6], ARRAY[7,8]]]);
+}
+expect {
+    [1:2][1:2][1:2]
+}
+
+test array-dims-shows-the-lower-bound {
+    SELECT array_dims('[0:2]={1,2,3}'::int[]), array_dims('[-3:-2]={1,2}'::int[]);
+}
+expect {
+    [0:2]|[-3:-2]
+}
+
+test array-dims-of-an-empty-array-and-of-null-is-null {
+    SELECT array_dims('{}'::int[]) IS NULL, array_dims(NULL::int[]) IS NULL;
+}
+expect {
+    t|t
+}
+
+test a-bytea-element-is-not-a-dimension {
+    SELECT array_length(ARRAY['\x0301010304'::bytea], 2) IS NULL,
+           array_lower(ARRAY['\x0301010304'::bytea], 2) IS NULL,
+           array_upper(ARRAY['\x0301010304'::bytea], 2) IS NULL,
+           array_length(ARRAY['\x0301010304'::bytea], 1);
+}
+expect {
+    t|t|t|1
+}
+
+test dimensions-of-an-array-of-arrays {
+    SELECT array_length(ARRAY[ARRAY[1,2], ARRAY[3,4]], 2),
+           array_lower(ARRAY[ARRAY[1,2], ARRAY[3,4]], 2),
+           array_upper(ARRAY[ARRAY[1,2], ARRAY[3,4]], 2),
+           array_length(ARRAY[ARRAY[1,2], ARRAY[3,4]], 3) IS NULL;
+}
+expect {
+    2|1|2|t
+}
+
+test dimensions-of-an-array-of-unknown-type {
+    SELECT cardinality(x), array_dims(x), array_length(x, 2)
+    FROM (VALUES (ARRAY[ARRAY[1,2], ARRAY[3,4]])) v(x);
+}
+expect {
+    4|[1:2][1:2]|2
+}
+
+test dimensions-of-an-aggregate-of-arrays {
+    SELECT cardinality(array_agg(a)), array_dims(array_agg(a))
+    FROM (VALUES (ARRAY[1,2]), (ARRAY[3,4])) t(a);
+}
+expect {
+    4|[1:2][1:2]
+}

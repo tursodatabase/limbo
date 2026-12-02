@@ -1998,3 +1998,24 @@ test cardinality-of-an-array-column {
 expect {
     3|4
 }
+
+test array-dims-of-one-and-two-dimensions {
+    SELECT array_dims(ARRAY[1,2,3]), array_dims(ARRAY[ARRAY[1,2], ARRAY[3,4]]);
+}
+expect {
+    [1:3]|[1:2][1:2]
+}
+
+test array-dims-shows-the-lower-bound {
+    SELECT array_dims(CAST('[0:2]={1,2,3}' AS INTEGER[]));
+}
+expect {
+    [0:2]
+}
+
+test array-dims-of-an-empty-array-is-null {
+    SELECT array_dims(CAST('{}' AS INTEGER[])) IS NULL;
+}
+expect {
+    1
+}

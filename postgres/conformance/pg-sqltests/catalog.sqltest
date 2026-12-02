@@ -820,16 +820,35 @@ expect error {permission denied for table pg_operator}
 @sqlstate 42501
 expect @tursopg error {cannot delete from pg_catalog table "pg_operator"}
 
-# pg_proc has the row of PostgreSQL for cardinality.
-test pg-proc-lists-cardinality {
+# pg_proc has the rows of PostgreSQL for the array functions of the frontend.
+# The filter on the argument types leaves out the overloads that the frontend
+# does not have, such as array_position with a start.
+test pg-proc-lists-the-array-functions {
     SELECT oid, proname, pronamespace, proowner, prolang, procost::int, prorows::int, provariadic,
            prokind, prosecdef, proleakproof, proisstrict, proretset, provolatile, proparallel,
            pronargs, pronargdefaults, prorettype, proargtypes::text
     FROM pg_proc
-    WHERE proname = 'cardinality';
+    WHERE proname IN ('array_agg', 'array_append', 'array_cat', 'array_dims', 'array_length', 'array_lower', 'array_position', 'array_prepend', 'array_remove', 'array_to_string', 'array_upper', 'cardinality', 'string_to_array')
+      AND proargtypes::text IN ('2277', '2277 23', '2277 25', '2277 25 25', '25 25', '25 25 25', '2776', '5077 5078', '5078 5077', '5078 5078')
+    ORDER BY oid;
 }
 expect {
+    376|string_to_array|11|10|12|1|0|0|f|f|f|f|f|i|s|3|0|1009|25 25 25
+    378|array_append|11|10|12|1|0|0|f|f|f|f|f|i|s|2|0|5078|5078 5077
+    379|array_prepend|11|10|12|1|0|0|f|f|f|f|f|i|s|2|0|5078|5077 5078
+    383|array_cat|11|10|12|1|0|0|f|f|f|f|f|i|s|2|0|5078|5078 5078
+    384|array_to_string|11|10|12|1|0|0|f|f|f|f|f|s|s|3|0|25|2277 25 25
+    394|string_to_array|11|10|12|1|0|0|f|f|f|f|f|i|s|2|0|1009|25 25
+    395|array_to_string|11|10|12|1|0|0|f|f|f|t|f|s|s|2|0|25|2277 25
+    747|array_dims|11|10|12|1|0|0|f|f|f|t|f|i|s|1|0|25|2277
+    2091|array_lower|11|10|12|1|0|0|f|f|f|t|f|i|s|2|0|23|2277 23
+    2092|array_upper|11|10|12|1|0|0|f|f|f|t|f|i|s|2|0|23|2277 23
+    2176|array_length|11|10|12|1|0|0|f|f|f|t|f|i|s|2|0|23|2277 23
+    2335|array_agg|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|2277|2776
+    3167|array_remove|11|10|12|1|0|0|f|f|f|f|f|i|s|2|0|5078|5078 5077
     3179|cardinality|11|10|12|1|0|0|f|f|f|t|f|i|s|1|0|23|2277
+    3277|array_position|11|10|12|1|0|0|f|f|f|f|f|i|s|2|0|23|5078 5077
+    4053|array_agg|11|10|12|1|0|0|a|f|f|f|f|i|s|1|0|2277|2277
 }
 
 # pg_proc has the rows of PostgreSQL for the functions of the frontend: the
