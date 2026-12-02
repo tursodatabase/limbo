@@ -1117,6 +1117,11 @@ pub enum ScalarFunc {
     NumericDiv,
     NumericMod,
     NumericNeg,
+    NumericAbs,
+    NumericRound,
+    NumericTrunc,
+    NumericCeil,
+    NumericFloor,
     // Date type functions
     DatePlus,
     DateMinus,
@@ -1250,6 +1255,11 @@ impl Deterministic for ScalarFunc {
             | ScalarFunc::NumericDiv
             | ScalarFunc::NumericMod
             | ScalarFunc::NumericNeg
+            | ScalarFunc::NumericAbs
+            | ScalarFunc::NumericRound
+            | ScalarFunc::NumericTrunc
+            | ScalarFunc::NumericCeil
+            | ScalarFunc::NumericFloor
             | ScalarFunc::DatePlus
             | ScalarFunc::DateMinus
             | ScalarFunc::DateDiff => true,
@@ -1388,6 +1398,11 @@ impl ScalarFunc {
             | Self::NumericDiv
             | Self::NumericMod
             | Self::NumericNeg
+            | Self::NumericAbs
+            | Self::NumericRound
+            | Self::NumericTrunc
+            | Self::NumericCeil
+            | Self::NumericFloor
             | Self::DatePlus
             | Self::DateMinus
             | Self::ArrayToString
@@ -1520,6 +1535,11 @@ impl ScalarFunc {
             | Self::NumericDiv
             | Self::NumericMod
             | Self::NumericNeg
+            | Self::NumericAbs
+            | Self::NumericRound
+            | Self::NumericTrunc
+            | Self::NumericCeil
+            | Self::NumericFloor
             | Self::DatePlus
             | Self::DateMinus
             | Self::DateDiff
@@ -1658,6 +1678,11 @@ impl Display for ScalarFunc {
             Self::NumericDiv => "numeric_div",
             Self::NumericMod => "numeric_mod",
             Self::NumericNeg => "numeric_neg",
+            Self::NumericAbs => "numeric_abs",
+            Self::NumericRound => "numeric_round",
+            Self::NumericTrunc => "numeric_trunc",
+            Self::NumericCeil => "numeric_ceil",
+            Self::NumericFloor => "numeric_floor",
             Self::DatePlus => "date_plus",
             Self::DateMinus => "date_minus",
             Self::DateDiff => "date_diff",
@@ -1802,7 +1827,11 @@ impl ScalarFunc {
             | Self::ValidateIpAddr
             | Self::NumericEncode
             | Self::NumericDecode
-            | Self::NumericNeg => &[1],
+            | Self::NumericNeg
+            | Self::NumericAbs
+            | Self::NumericCeil
+            | Self::NumericFloor => &[1],
+            Self::NumericRound | Self::NumericTrunc => &[1, 2],
             Self::TemporalEncode
             | Self::EnumInvalidLabel
             | Self::NumericAdd

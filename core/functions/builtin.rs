@@ -417,6 +417,11 @@ pub(crate) fn resolve_builtin_function_name(
         "numeric_div" => Ok(Some(Func::Scalar(ScalarFunc::NumericDiv))),
         "numeric_mod" => Ok(Some(Func::Scalar(ScalarFunc::NumericMod))),
         "numeric_neg" => Ok(Some(Func::Scalar(ScalarFunc::NumericNeg))),
+        "numeric_abs" => Ok(Some(Func::Scalar(ScalarFunc::NumericAbs))),
+        "numeric_round" => Ok(Some(Func::Scalar(ScalarFunc::NumericRound))),
+        "numeric_trunc" => Ok(Some(Func::Scalar(ScalarFunc::NumericTrunc))),
+        "numeric_ceil" => Ok(Some(Func::Scalar(ScalarFunc::NumericCeil))),
+        "numeric_floor" => Ok(Some(Func::Scalar(ScalarFunc::NumericFloor))),
         "date_plus" => Ok(Some(Func::Scalar(ScalarFunc::DatePlus))),
         "date_minus" => Ok(Some(Func::Scalar(ScalarFunc::DateMinus))),
         "date_diff" => Ok(Some(Func::Scalar(ScalarFunc::DateDiff))),
@@ -1148,6 +1153,41 @@ pub fn call_builtin_scalar(
                 Value::Null => Value::Null,
                 val => Value::build_text(Decimal::from_value(val)?.neg().to_string()),
             })
+        }
+        ScalarFunc::NumericAbs | ScalarFunc::NumericCeil | ScalarFunc::NumericFloor => {
+            check_arg_count(args, 1)?;
+            let value = match args[0].get_value() {
+                Value::Null => return Ok(Value::Null),
+                value => Decimal::from_value(value)?,
+            };
+            let result = match func {
+                ScalarFunc::NumericAbs => value.abs(),
+                ScalarFunc::NumericCeil => value.ceil()?,
+                ScalarFunc::NumericFloor => value.floor()?,
+                _ => unreachable!(),
+            };
+            Ok(Value::build_text(result.to_string()))
+        }
+        ScalarFunc::NumericRound | ScalarFunc::NumericTrunc => {
+            assert!(args.len() == 1 || args.len() == 2);
+            let value = match args[0].get_value() {
+                Value::Null => return Ok(Value::Null),
+                value => Decimal::from_value(value)?,
+            };
+            // The scale is read as round() reads its precision: text is
+            // converted to a number, and a real is truncated toward zero.
+            let scale = match args.get(1).map(|arg| Numeric::from_value(arg.get_value())) {
+                None => 0,
+                Some(None) => return Ok(Value::Null),
+                Some(Some(Numeric::Integer(scale))) => scale,
+                Some(Some(Numeric::Float(scale))) => f64::from(scale) as i64,
+            };
+            let result = match func {
+                ScalarFunc::NumericRound => value.round_to_scale(scale)?,
+                ScalarFunc::NumericTrunc => value.trunc_to_scale(scale)?,
+                _ => unreachable!(),
+            };
+            Ok(Value::build_text(result.to_string()))
         }
         ScalarFunc::DatePlus | ScalarFunc::DateMinus | ScalarFunc::DateDiff => {
             check_arg_count(args, 2)?;

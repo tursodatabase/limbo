@@ -1914,6 +1914,11 @@ fn translate_function_call_expr(
                 | ScalarFunc::NumericDiv
                 | ScalarFunc::NumericMod
                 | ScalarFunc::NumericNeg
+                | ScalarFunc::NumericAbs
+                | ScalarFunc::NumericRound
+                | ScalarFunc::NumericTrunc
+                | ScalarFunc::NumericCeil
+                | ScalarFunc::NumericFloor
                 | ScalarFunc::DatePlus
                 | ScalarFunc::DateMinus
                 | ScalarFunc::DateDiff
