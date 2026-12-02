@@ -4174,7 +4174,7 @@ impl Schema {
                 root_page: main_root,
                 columns: cols,
                 primary_key_columns: vec![],
-                primary_key_is_inline: false,
+                primary_key_placement: None,
                 has_rowid: true,
                 is_strict: false,
                 has_autoincrement: false,
@@ -5297,7 +5297,7 @@ impl TryClone for BTreeTable {
             root_page: self.root_page,
             name: self.name.clone(),
             primary_key_columns: self.primary_key_columns.try_clone()?,
-            primary_key_is_inline: self.primary_key_is_inline,
+            primary_key_placement: self.primary_key_placement,
             columns: self.columns.try_clone()?,
             has_rowid: self.has_rowid,
             is_strict: self.is_strict,
@@ -5966,7 +5966,8 @@ pub struct BTreeTable {
     pub root_page: i64,
     pub name: Ident,
     pub primary_key_columns: Vec<(String, SortOrder)>,
-    pub primary_key_is_inline: bool,
+    /// Where the PRIMARY KEY is declared. None when the table has no PRIMARY KEY.
+    pub primary_key_placement: Option<ConstraintPlacement>,
     columns: Vec<Column>,
     pub has_rowid: bool,
     pub is_strict: bool,
@@ -6034,18 +6035,26 @@ impl BTreeTable {
             .iter()
             .find(|set| set.is_primary_key)
             .and_then(|set| set.constraint_name.clone());
-        let primary_key_is_inline = unique_sets
-            .iter()
-            .find(|set| set.is_primary_key)
-            .map_or_else(
-                || primary_key_columns.len() == 1 && columns.iter().any(|c| c.primary_key()),
-                |set| set.placement == ConstraintPlacement::Column,
-            );
+        let primary_key_placement = if primary_key_columns.is_empty() {
+            None
+        } else {
+            Some(match unique_sets.iter().find(|set| set.is_primary_key) {
+                Some(set) => set.placement,
+                // An INTEGER PRIMARY KEY has no unique set. It is a column
+                // constraint when its one column is marked PRIMARY KEY.
+                None if primary_key_columns.len() == 1
+                    && columns.iter().any(|c| c.primary_key()) =>
+                {
+                    ConstraintPlacement::Column
+                }
+                None => ConstraintPlacement::Table,
+            })
+        };
         Self {
             root_page,
             name: Ident::new(name),
             primary_key_columns,
-            primary_key_is_inline,
+            primary_key_placement,
             columns,
             has_rowid,
             is_strict: characteristics.contains(BTreeCharacteristics::STRICT),
@@ -6255,7 +6264,10 @@ impl BTreeTable {
         let [(key_name, key_order)] = self.primary_key_columns.as_slice() else {
             return Ok(());
         };
-        if !self.has_rowid || (self.primary_key_is_inline && *key_order == SortOrder::Desc) {
+        if !self.has_rowid
+            || (self.primary_key_placement == Some(ConstraintPlacement::Column)
+                && *key_order == SortOrder::Desc)
+        {
             return Ok(());
         }
         let key_name = key_name.clone();
@@ -6323,7 +6335,9 @@ impl BTreeTable {
         if self.is_strict {
             column.resolve_custom_type(schema)?;
         }
-        if self.columns()[column_index].primary_key() && !self.primary_key_is_inline {
+        if self.columns()[column_index].primary_key()
+            && self.primary_key_placement != Some(ConstraintPlacement::Column)
+        {
             if column.is_generated() {
                 bail_parse_error!(
                     "generated column \"{}\" cannot be part of the PRIMARY KEY",
@@ -6447,7 +6461,7 @@ impl BTreeTable {
                 .filter_map(|(position, column)| Some((position, column.identity?))),
         );
         sql.push_str(&format!("CREATE TABLE {} (", quote_ident(name)));
-        let needs_pk_inline = self.primary_key_is_inline
+        let needs_pk_inline = self.primary_key_placement == Some(ConstraintPlacement::Column)
             && self.primary_key_columns.len() == 1
             && self
                 .get_column(&self.primary_key_columns[0].0)
@@ -7557,7 +7571,7 @@ pub fn create_table(
     let has_rowid;
     let mut has_autoincrement = false;
     let mut primary_key_columns = vec![];
-    let mut primary_key_is_inline = false;
+    let mut primary_key_placement = None;
     let mut foreign_keys = vec![];
     let mut check_constraints = vec![];
     let mut cols: Vec<Column> = vec![];
@@ -7601,6 +7615,7 @@ pub fn create_table(
                             tbl_name
                         );
                     }
+                    primary_key_placement = Some(ConstraintPlacement::Table);
                     if *auto_increment {
                         has_autoincrement = true;
                     }
@@ -7846,7 +7861,7 @@ pub fn create_table(
                                 );
                             }
                             primary_key = true;
-                            primary_key_is_inline = true;
+                            primary_key_placement = Some(ConstraintPlacement::Column);
                             if *auto_increment {
                                 has_autoincrement = true;
                             }
@@ -8087,7 +8102,7 @@ pub fn create_table(
         name: Ident::new(tbl_name.to_string()),
         has_rowid,
         primary_key_columns,
-        primary_key_is_inline,
+        primary_key_placement,
         has_autoincrement,
         columns: cols,
         is_strict,
@@ -9122,7 +9137,7 @@ pub fn sqlite_schema_table() -> Result<BTreeTable> {
         is_strict: false,
         has_autoincrement: false,
         primary_key_columns: try_vec![]?,
-        primary_key_is_inline: false,
+        primary_key_placement: None,
         columns,
         foreign_keys: try_vec![]?,
         check_constraints: try_vec![]?,
@@ -10061,7 +10076,7 @@ mod tests {
             is_strict: false,
             has_autoincrement: false,
             primary_key_columns: vec![("nonexistent".to_string(), SortOrder::Asc)],
-            primary_key_is_inline: false,
+            primary_key_placement: Some(ConstraintPlacement::Table),
             columns,
             unique_sets: vec![],
             foreign_keys: vec![],

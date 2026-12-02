@@ -23,8 +23,8 @@ use crate::namespace::{NamespaceId, NamespaceRef};
 
 use crate::schema::{
     create_table, translate_ident_to_string_literal, type_registry_key, BTreeCharacteristics,
-    BTreeTable, ColDef, Column, Schema, SchemaObjectType, StructDef, Table, Type, TypeDef,
-    TypeDefKind, UnionDef, SQLITE_SEQUENCE_TABLE_NAME, TURSO_TYPES_TABLE_NAME,
+    BTreeTable, ColDef, Column, ConstraintPlacement, Schema, SchemaObjectType, StructDef, Table,
+    Type, TypeDef, TypeDefKind, UnionDef, SQLITE_SEQUENCE_TABLE_NAME, TURSO_TYPES_TABLE_NAME,
 };
 use crate::stats::STATS_TABLE;
 use crate::storage::pager::CreateBTreeFlags;
@@ -829,7 +829,8 @@ fn validate(
                     col.ty_str.eq_ignore_ascii_case("INTEGER")
                         && col.ty_params.is_empty()
                         && !col.is_array()
-                }) && !(table.primary_key_is_inline
+                }) && !(table.primary_key_placement
+                    == Some(ConstraintPlacement::Column)
                     && *pk_order == ast::SortOrder::Desc);
                 if !is_integer_primary_key {
                     bail_parse_error!("AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY");

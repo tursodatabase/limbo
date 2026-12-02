@@ -26,7 +26,8 @@ use crate::{
     },
     schema::{
         collect_column_dependencies_of_expr, BTreeTable, CheckConstraint, Column, ColumnLayout,
-        ForeignKey, FromDefinitionFlags, Index, Schema, Table, EXPR_INDEX_SENTINEL,
+        ConstraintPlacement, ForeignKey, FromDefinitionFlags, Index, Schema, Table,
+        EXPR_INDEX_SENTINEL,
     },
     translate::{
         collate::key_collation,
@@ -1554,7 +1555,9 @@ pub fn translate_alter_table(
             // including an INTEGER PRIMARY KEY, would be lost.
             if !rename {
                 let old_column = &btree.columns()[column_index];
-                if old_column.primary_key() && btree.primary_key_is_inline {
+                if old_column.primary_key()
+                    && btree.primary_key_placement == Some(ConstraintPlacement::Column)
+                {
                     return Err(LimboError::ParseError(
                         "PRIMARY KEY constraint cannot be altered".to_string(),
                     ));
@@ -1595,7 +1598,7 @@ pub fn translate_alter_table(
                         // Switching between a rowid alias and a key with an automatic
                         // index would need that index created or dropped.
                         if old_column.primary_key()
-                            && !btree.primary_key_is_inline
+                            && btree.primary_key_placement != Some(ConstraintPlacement::Column)
                             && old_column.is_rowid_alias() != replacement_column.is_rowid_alias()
                         {
                             return Err(LimboError::ParseError(
