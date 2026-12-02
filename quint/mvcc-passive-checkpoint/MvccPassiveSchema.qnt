@@ -95,7 +95,6 @@ module MvccPassiveSchema {
   const GuardPatchKeepsEnd: bool     // publish patches the schema row payload, keeps end (#7956)
   const GuardEndedCreated: bool      // publish adds ended created roots to dropped roots (#7956)
   const GuardFreedOnly: bool         // publish clears only freed roots from dropped roots (#7957)
-  const GuardRootGcProtect: bool     // rootpage_gc_protected in GC
   const GuardRefreshRoot: bool       // is_btree_allocated: a negative root takes the binding's page (#8537)
   const GuardFrozenMark: bool        // every statement of a transaction reads pages at the
                                      // WAL mark that its begin pinned
@@ -939,7 +938,6 @@ module MvccPassiveSchema {
     chain.get(o) != Set(),
     chain.get(o).forall(v => v.mat != 0 and v.mat <= GcFloor),
     Lwm == Inf,
-    GuardRootGcProtect implies not(bind.get(o).in and bind.get(o).mat > GcFloor),
     chain' = chain.set(o, Set()),
     clock' = clock, lastCommitted' = lastCommitted, UnchangedSchemaVars, ins' = ins,
     UnchangedStoreVars, rd' = rd, seen' = seen, err' = err,
