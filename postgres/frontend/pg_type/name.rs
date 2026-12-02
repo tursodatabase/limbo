@@ -2,11 +2,12 @@
 
 use super::{FormatName, RegisteredType};
 use turso_core::ast;
-use turso_core::types::{Conversion, StorageClass, TextInput, Type};
+use turso_core::types::{Conversion, StorageClass, Subscript, TextInput, Type};
 use turso_core::{Result, Value};
+use turso_pg_parser::translator::clip_to_identifier_length;
 
-/// The longest name, in bytes: NAMEDATALEN (64) less the terminating zero.
-const MAX_NAME_BYTES: usize = 63;
+/// The highest subscript of a name: its longest length in bytes.
+const MAX_NAME_SUBSCRIPT: i64 = 63;
 
 /// PostgreSQL's name: the type of the names of the objects in the catalogs.
 /// It holds at most 63 bytes of text, and a longer text is cut.
@@ -21,7 +22,7 @@ impl Type for Name {
     fn params(&self) -> Vec<ast::TypeParam> {
         vec![ast::TypeParam {
             name: "value".to_string(),
-            ty: Some("any".to_string()),
+            ty: Some("text".to_string()),
         }]
     }
 
@@ -37,6 +38,10 @@ impl Type for Name {
         Some(Conversion::Function(name_encode))
     }
 
+    fn subscript(&self) -> Option<Subscript> {
+        Some(name_subscript)
+    }
+
     fn reads_as(&self) -> Option<StorageClass> {
         Some(StorageClass::Text)
     }
@@ -45,11 +50,23 @@ impl Type for Name {
 /// The name that `text` is, as `namein` reads it: the text cut before the
 /// first character that does not end within 63 bytes.
 pub(crate) fn name_input(text: &str) -> Result<Value> {
-    let mut end = text.len().min(MAX_NAME_BYTES);
-    while !text.is_char_boundary(end) {
-        end -= 1;
+    Ok(Value::build_text(
+        clip_to_identifier_length(text).to_string(),
+    ))
+}
+
+/// The byte of `name` at `subscript`, as PostgreSQL's raw array subscripts
+/// of a name give it: from 0 to 63, empty past the end of the name. A byte
+/// that is not ASCII is not text, so it gives NULL.
+fn name_subscript(name: &str, subscript: i64) -> Option<String> {
+    if !(0..=MAX_NAME_SUBSCRIPT).contains(&subscript) {
+        return None;
     }
-    Ok(Value::build_text(text[..end].to_string()))
+    match name.as_bytes().get(subscript as usize) {
+        None => Some(String::new()),
+        Some(byte) if byte.is_ascii() => Some(char::from(*byte).to_string()),
+        Some(_) => None,
+    }
 }
 
 /// A text that is stored in a column, or compared with one, is cut as the

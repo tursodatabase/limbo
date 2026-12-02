@@ -30,6 +30,10 @@ pub type TextInput = fn(connection: Option<&Arc<Connection>>, text: &str) -> Res
 /// the text of that type.
 pub type TextOutput = fn(value: &Value) -> Result<String>;
 
+/// A Rust function that gives the element of `text` at `subscript`, or None
+/// when the type has no element there.
+pub type Subscript = fn(text: &str, subscript: i64) -> Option<String>;
+
 /// How a type converts a value when it stores the value or reads it back.
 #[derive(Debug, Clone)]
 pub enum Conversion {
@@ -122,6 +126,14 @@ pub trait Type: Debug + Send + Sync {
     ///
     /// FIXME(pg-catalog): Only a type written in Rust has an OUTPUT. PostgreSQL's CREATE TYPE names the output function of a new type (`CREATE TYPE name (INPUT = function, OUTPUT = function, ...)`). When the PostgreSQL frontend supports that statement, the function it names is the OUTPUT of the type it creates, as for INPUT. Do not add another way to write the text of a type.
     fn output(&self) -> Option<TextOutput> {
+        None
+    }
+
+    /// The subscripts of the type, as `typsubscript` in pg_type names them:
+    /// gives the element of a value that `value[subscript]` reaches. A value
+    /// of a type without one gives NULL for a subscript, as a value that is
+    /// not an array does.
+    fn subscript(&self) -> Option<Subscript> {
         None
     }
 

@@ -47,6 +47,54 @@ expect {
     name|name[]
 }
 
+test a-subscript-of-a-name-gives-its-byte {
+    CREATE TABLE t (n name);
+    INSERT INTO t VALUES ('int4');
+    SELECT n[0], n[1], n[3], n[4] = '', n[63] = '' FROM t;
+}
+expect {
+    i|n|4|t|t
+}
+
+test a-subscript-of-a-name-outside-0-to-63-is-null {
+    CREATE TABLE t (n name);
+    INSERT INTO t VALUES ('int4');
+    SELECT n[-1] IS NULL, n[64] IS NULL FROM t;
+}
+expect {
+    t|t
+}
+
+test two-subscripts-of-a-name-array-are-not-a-name-subscript {
+    SELECT ('{ab,cd}'::name[])[1][1] IS NULL, (ARRAY['ab'::name])[1][0] IS NULL;
+}
+expect {
+    t|t
+}
+
+test a-subscript-of-an-array-element-is-not-a-name-subscript {
+    SELECT (ARRAY['ab', 'cd'])[1][0] IS NULL, (ARRAY['ab', 'cd'])[1][1] IS NULL;
+}
+expect {
+    t|t
+}
+
+test typname-of-pg-type-is-a-name {
+    SELECT typname[0], typname[1], typname[2], typname[3], typname[4] = ''
+    FROM pg_type WHERE oid = 23;
+}
+expect {
+    i|n|t|4|t
+}
+
+test pg-dump-tells-the-array-types-from-the-others {
+    SELECT typname, typname[0] = '_' FROM pg_type WHERE oid IN (23, 1007) ORDER BY oid;
+}
+expect {
+    int4|f
+    _int4|t
+}
+
 test a-value-casts-to-name-through-its-text {
     SELECT true::name, 12::name, '2024-01-02'::date::name, 'a'::bytea::name, '{"a": 1}'::jsonb::name;
 }
