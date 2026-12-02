@@ -794,7 +794,7 @@ expect {
     799
 }
 expect @tursopg {
-    233
+    239
 }
 
 # pg_proc of tursopg does not have the functions of PostgreSQL under their
