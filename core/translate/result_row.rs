@@ -126,7 +126,15 @@ pub fn emit_select_result(
                 || reg_nonagg_emit_once_flag.is_none()
         }) {
             let reg = start_reg + i;
-            if stored_columns.get(i).copied().unwrap_or(false) {
+            let stored_in_destination = match &plan.query_destination {
+                QueryDestination::RowValueSubqueryResult {
+                    result_reg_start, ..
+                } => program
+                    .stored_result_register(result_reg_start + i)
+                    .is_some(),
+                _ => false,
+            };
+            if stored_columns.get(i).copied().unwrap_or(false) || stored_in_destination {
                 translate_stored_value(
                     program,
                     Some(&plan.table_references),

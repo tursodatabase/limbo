@@ -316,6 +316,9 @@ pub(crate) struct RowValueSubqueryColumn {
     /// The column's type, which decides custom-type operators: in
     /// `d - (SELECT e FROM u)` with `e` a date, the result is a number of days.
     pub(crate) expr_type: ExprType,
+    /// The type whose stored value the subquery leaves in the register, when
+    /// the column is read as stored and decoded when the subquery is read.
+    pub(crate) stored: Option<crate::schema::ResolvedType>,
 }
 
 impl RowValueSubquery {

@@ -806,7 +806,18 @@ fn assign_new_subquery_output(
             row_count_reg,
             ..
         } => {
+            let old_start = match &subquery.query_type {
+                SubqueryType::RowValue {
+                    result_reg_start, ..
+                } => *result_reg_start,
+                _ => unreachable!(),
+            };
             let result_reg_start = program.alloc_registers(*num_regs);
+            for i in 0..*num_regs {
+                if let Some(resolved) = program.stored_result_register(old_start + i).cloned() {
+                    program.set_stored_result_register(result_reg_start + i, resolved);
+                }
+            }
             let row_count_reg = row_count_reg.map(|_| program.alloc_register());
             (
                 SubqueryType::RowValue {

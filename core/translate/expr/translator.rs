@@ -433,6 +433,7 @@ fn translate_subquery_result_expr(
     target_register: usize,
     resolver: &Resolver,
 ) -> Result<usize> {
+    let stored_requested = program.take_stored_returns_request();
     let ast::Expr::SubqueryResult {
         subquery_id,
         lhs,
@@ -708,6 +709,11 @@ fn translate_subquery_result_expr(
                 dst_reg: target_register,
                 extra_amount: 0,
             });
+            if stored_requested.is_none() {
+                if let Some(resolved) = program.stored_result_register(*result_reg_start).cloned() {
+                    emit_decode(program, &resolved, target_register, resolver)?;
+                }
+            }
             Ok(target_register)
         }
     }

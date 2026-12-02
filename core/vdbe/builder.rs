@@ -361,6 +361,7 @@ pub struct ProgramBuilder {
     /// of its columns hold stored values of a custom type instead of the values
     /// DECODE returns.
     stored_ephemeral_columns: HashMap<CursorID, Vec<bool>>,
+    stored_result_registers: HashMap<usize, crate::schema::ResolvedType>,
     /// Set for the next CAST to a custom type that is translated: it leaves the
     /// stored value in its register, without DECODE.
     cast_keeps_stored_value: bool,
@@ -957,6 +958,7 @@ impl ProgramBuilder {
             cursor_overrides: Vec::new(),
             id_register_overrides: HashMap::default(),
             stored_ephemeral_columns: HashMap::default(),
+            stored_result_registers: HashMap::default(),
             cast_keeps_stored_value: false,
             stored_returns: None,
             hash_build_signatures: HashMap::default(),
@@ -1560,6 +1562,21 @@ impl ProgramBuilder {
     /// The request ends, so an expression inside it is not affected.
     pub fn take_stored_returns_request(&mut self) -> Option<crate::schema::ResolvedType> {
         self.stored_returns.take()
+    }
+
+    /// Records that register `reg`, a result register of a scalar subquery,
+    /// holds a value of `resolved` as the type stores it.
+    pub fn set_stored_result_register(
+        &mut self,
+        reg: usize,
+        resolved: crate::schema::ResolvedType,
+    ) {
+        self.stored_result_registers.insert(reg, resolved);
+    }
+
+    /// The type whose stored value register `reg` holds, if it holds one.
+    pub fn stored_result_register(&self, reg: usize) -> Option<&crate::schema::ResolvedType> {
+        self.stored_result_registers.get(&reg)
     }
 
     /// Records which columns of the ephemeral index `cursor_id` hold stored values.

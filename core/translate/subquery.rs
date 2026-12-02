@@ -1044,8 +1044,14 @@ fn get_subquery_parser<'a>(
                             &ExprContext::new(Some(plan.select_table_references()), resolver),
                         ),
                         expr_type: query_column_type(&plan, i, resolver),
+                        stored: scalar_subquery_stored_type(&plan, i, resolver),
                     })
                     .collect();
+                for (i, column) in columns.iter().enumerate() {
+                    if let Some(resolved) = &column.stored {
+                        program.set_stored_result_register(reg_start + i, resolved.clone());
+                    }
+                }
                 if let [column] = columns.as_slice() {
                     referenced_tables.add_scalar_subquery_affinity(subquery_id, column.affinity);
                 }
@@ -3132,4 +3138,27 @@ fn outer_aggregate_read_by_subquery(
         }
     }
     found
+}
+
+/// The type whose stored value result column `column` of the scalar subquery
+/// `plan` leaves in its register: the plan only reads columns, and the column
+/// is a stored operand of a type with a DECODE.
+fn scalar_subquery_stored_type(
+    plan: &Plan,
+    column: usize,
+    resolver: &Resolver,
+) -> Option<crate::schema::ResolvedType> {
+    let Plan::Select(select_plan) = plan else {
+        return None;
+    };
+    if !select_plan.reads_columns_only() {
+        return None;
+    }
+    crate::translate::expr::stored_type_of_operand(
+        &select_plan.result_columns.get(column)?.expr,
+        Some(&select_plan.table_references),
+        resolver,
+    )
+    .ok()
+    .flatten()
 }

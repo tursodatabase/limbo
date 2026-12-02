@@ -288,7 +288,9 @@ pub(crate) fn translate_compared_stored(
     ) {
         return translate_expr(program, referenced_tables, operand, reg, resolver).map(|_| ());
     }
-    if is_stored_returning(operand, referenced_tables, resolver)? {
+    if is_stored_returning(operand, referenced_tables, resolver)?
+        || is_stored_scalar_subquery(operand, resolver)?
+    {
         return translate_stored_returning(
             program,
             referenced_tables,
@@ -377,7 +379,62 @@ pub(crate) fn is_stored_operand(
 ) -> Result<bool> {
     Ok(is_stored_table_column(expr, referenced_tables, resolver)
         || stored_cast_type(expr, referenced_tables, resolver)?.is_some()
-        || is_stored_returning(expr, referenced_tables, resolver)?)
+        || is_stored_returning(expr, referenced_tables, resolver)?
+        || is_stored_scalar_subquery(expr, resolver)?)
+}
+
+/// The type whose stored value `expr` gives when it is read as stored, if it
+/// has a DECODE and [is_stored_operand] accepts it.
+pub(crate) fn stored_type_of_operand(
+    expr: &ast::Expr,
+    referenced_tables: Option<&TableReferences>,
+    resolver: &Resolver,
+) -> Result<Option<ResolvedType>> {
+    if resolver.schema().type_registry.is_empty()
+        || !is_stored_operand(expr, referenced_tables, resolver)?
+    {
+        return Ok(None);
+    }
+    let ExprType::Custom { type_def, .. } =
+        type_of(expr, &TypeEnv::new(referenced_tables, resolver))
+    else {
+        return Ok(None);
+    };
+    let resolved = resolver
+        .schema()
+        .resolve_type_unchecked(&type_def.name)?
+        .ok_or_else(|| {
+            LimboError::InternalError(format!("type {} does not resolve", type_def.name))
+        })?;
+    Ok(resolved.has_decode().then_some(resolved))
+}
+
+/// Whether `expr` is the result of a scalar subquery that leaves the stored
+/// value in its register.
+fn is_stored_scalar_subquery(expr: &ast::Expr, resolver: &Resolver) -> Result<bool> {
+    let ast::Expr::SubqueryResult {
+        subquery_id,
+        lhs: None,
+        query_type:
+            ast::SubqueryType::RowValue {
+                result_reg_start,
+                num_regs: 1,
+                ..
+            },
+        ..
+    } = unwrap_parens_and_plus(expr)?
+    else {
+        return Ok(false);
+    };
+    if resolver.resolve_cached_expr_reg(expr).is_some() {
+        return Ok(false);
+    }
+    let Some(subquery) = resolver.row_value_subqueries.get(*subquery_id) else {
+        return Ok(false);
+    };
+    Ok(subquery
+        .column(*result_reg_start)
+        .is_some_and(|column| column.stored.is_some()))
 }
 
 /// The values that `expr` returns one of, when it is a coalesce, ifnull, iif

@@ -2600,3 +2600,20 @@ expect {
     2
     2
 }
+
+@requires strict "uses STRICT tables"
+test cmp-scalar-subquery-returns-stored-value {
+    CREATE TYPE lossy_ci(value text) BASE text ENCODE value DECODE lower(value);
+    CREATE TABLE t(id INTEGER PRIMARY KEY, c lossy_ci) STRICT;
+    CREATE TABLE u(id INTEGER PRIMARY KEY, d lossy_ci) STRICT;
+    INSERT INTO t VALUES (1, 'A'), (2, 'a'), (3, 'b');
+    INSERT INTO u VALUES (1, 'a');
+    SELECT id FROM t WHERE c = (SELECT d FROM u) ORDER BY id;
+    SELECT id FROM t WHERE (SELECT d FROM u) = c ORDER BY id;
+    SELECT (SELECT d FROM u), (SELECT coalesce(d, 'x') FROM u);
+}
+expect {
+    2
+    2
+    a|a
+}
