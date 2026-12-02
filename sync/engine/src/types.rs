@@ -640,6 +640,11 @@ pub enum DatabaseSchemaReplay {
         kind: DatabaseSchemaKind,
         name: String,
         sql: String,
+        /// False when the remote transaction that changed the table changed
+        /// no rows of the table. DROP COLUMN of a regular column changes
+        /// every row, so then the remote dropped no regular column, or the
+        /// table had no rows.
+        rows_changed: bool,
     },
     Alter {
         sql: String,

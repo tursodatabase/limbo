@@ -721,7 +721,12 @@ impl DatabaseReplaySession {
                                 ))
                             })?;
                     }
-                    DatabaseSchemaReplay::Refresh { kind, name, sql } => {
+                    DatabaseSchemaReplay::Refresh {
+                        kind,
+                        name,
+                        sql,
+                        rows_changed,
+                    } => {
                         let refresh_error = |err: Error| {
                             Error::DatabaseTapeError(format!(
                                 "failed to replay schema refresh DDL `{sql}`: {err}"
@@ -729,7 +734,11 @@ impl DatabaseReplaySession {
                         };
                         if kind == DatabaseSchemaKind::Table {
                             self.generator
-                                .rename_and_drop_local_columns_to_match_remote(coro, &sql)
+                                .rename_and_drop_local_columns_to_match_remote(
+                                    coro,
+                                    &sql,
+                                    rows_changed,
+                                )
                                 .await
                                 .map_err(refresh_error)?;
                         } else {
@@ -1209,6 +1218,7 @@ mod tests {
                                 kind: DatabaseSchemaKind::Table,
                                 name: "t".to_string(),
                                 sql: "CREATE TABLE t(x INTEGER PRIMARY KEY, note TEXT)".to_string(),
+                                rows_changed: true,
                             }),
                         )
                         .await
@@ -4436,6 +4446,7 @@ mod tests {
             kind: DatabaseSchemaKind::Table,
             name: "core".to_string(),
             sql: sql.to_string(),
+            rows_changed: true,
         })
     }
 

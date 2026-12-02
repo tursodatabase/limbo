@@ -671,6 +671,7 @@ impl DatabaseReplayGenerator {
         &self,
         coro: &Coro<Ctx>,
         create_table: &str,
+        rows_changed: bool,
     ) -> Result<()> {
         let mut parser = Parser::new(create_table.as_bytes());
         let Some(Ok(turso_core::ast::Cmd::Stmt(turso_core::ast::Stmt::CreateTable {
@@ -685,20 +686,57 @@ impl DatabaseReplayGenerator {
         let Some(mut local_columns) = self.local_column_definitions(coro, table_name).await? else {
             return Ok(());
         };
-        let (renamed_columns, dropped_columns) =
-            renamed_and_dropped_columns(&local_columns, &columns);
-        let dropped_columns = dropped_columns
-            .into_iter()
-            .map(|name| name.as_str().to_string())
-            .collect::<Vec<_>>();
-        let renamed_any_column = !renamed_columns.is_empty();
-        for (old_name, new_name) in renamed_columns {
-            let rename_column =
-                format!("ALTER TABLE {tbl_name} RENAME COLUMN {old_name} TO {new_name}");
-            self.execute_ddl(&rename_column)?;
-        }
-        if dropped_columns.is_empty() {
-            return Ok(());
+        let column_match = match_columns(&local_columns, &columns, rows_changed);
+        let names = |names: &[&turso_core::ast::Name]| {
+            names
+                .iter()
+                .map(|name| name.as_str().to_string())
+                .collect::<Vec<_>>()
+        };
+        let renames = |renamed: &[(&turso_core::ast::Name, &turso_core::ast::Name)]| {
+            renamed
+                .iter()
+                .map(|(old_name, new_name)| ((*old_name).clone(), (*new_name).clone()))
+                .collect::<Vec<_>>()
+        };
+        let renamed_regular = renames(&column_match.renamed_regular);
+        let mut renamed_generated = renames(&column_match.renamed_generated);
+        let mut dropped_columns = names(&column_match.dropped_regular);
+        dropped_columns.extend(names(&column_match.dropped_generated));
+        // A regular column can get the name of a local generated column. That
+        // generated column keeps no values, so it is dropped first and added
+        // again from the remote table.
+        let mut dropped_first = Vec::new();
+        dropped_columns.retain(|name| {
+            let first = renamed_regular
+                .iter()
+                .any(|(_, new_name)| new_name.as_str().eq_ignore_ascii_case(name));
+            if first {
+                dropped_first.push(name.clone());
+            }
+            !first
+        });
+        renamed_generated.retain(|(old_name, _)| {
+            let first = renamed_regular
+                .iter()
+                .any(|(_, new_name)| new_name.as_str().eq_ignore_ascii_case(old_name.as_str()));
+            if first {
+                dropped_first.push(old_name.as_str().to_string());
+            }
+            !first
+        });
+        self.drop_columns_and_their_users(&tbl_name, &mut local_columns, dropped_first, &columns)?;
+        let mut renamed_any_column = false;
+        // A generated column can get the name of a column that is dropped
+        // later. That rename waits for the drops.
+        let mut renamed_after_drops = Vec::new();
+        for (old_name, new_name) in renamed_regular.into_iter().chain(renamed_generated) {
+            if has_column(&local_columns, new_name.as_str()) {
+                renamed_after_drops.push((old_name, new_name));
+                continue;
+            }
+            self.rename_column(&tbl_name, &mut local_columns, &old_name, &new_name)?;
+            renamed_any_column = true;
         }
         if renamed_any_column {
             // RENAME COLUMN also changes the expressions of the generated
@@ -714,6 +752,60 @@ impl DatabaseReplayGenerator {
             dropped_columns,
             &columns,
         )?;
+        let mut dropped_columns = Vec::new();
+        for (old_name, new_name) in renamed_after_drops {
+            if has_column(&local_columns, new_name.as_str())
+                || !has_column(&local_columns, old_name.as_str())
+            {
+                // The column keeps no values, so the caller adds it again
+                // from the remote table.
+                dropped_columns.push(old_name.as_str().to_string());
+                continue;
+            }
+            self.rename_column(&tbl_name, &mut local_columns, &old_name, &new_name)?;
+            renamed_any_column = true;
+        }
+        if dropped_columns.is_empty() {
+            return Ok(());
+        }
+        if renamed_any_column {
+            local_columns = self
+                .local_column_definitions(coro, table_name)
+                .await?
+                .expect("RENAME COLUMN keeps the table");
+        }
+        self.drop_columns_and_their_users(
+            &tbl_name,
+            &mut local_columns,
+            dropped_columns,
+            &columns,
+        )?;
+        Ok(())
+    }
+
+    /// Renames the column `old_name` of the table `tbl_name` to `new_name`, and
+    /// gives the new name to it in `local_columns`.
+    fn rename_column(
+        &self,
+        tbl_name: &turso_core::ast::QualifiedName,
+        local_columns: &mut [turso_core::ast::ColumnDefinition],
+        old_name: &turso_core::ast::Name,
+        new_name: &turso_core::ast::Name,
+    ) -> Result<()> {
+        // The names keep their form from the remote schema, so the local
+        // schema gets the same text.
+        self.execute_ddl(&format!(
+            "ALTER TABLE {tbl_name} RENAME COLUMN {old_name} TO {new_name}"
+        ))?;
+        for column in local_columns {
+            if column
+                .col_name
+                .as_str()
+                .eq_ignore_ascii_case(old_name.as_str())
+            {
+                column.col_name = new_name.clone();
+            }
+        }
         Ok(())
     }
 
@@ -1053,16 +1145,73 @@ impl DatabaseReplayGenerator {
 /// Matches the columns of the local table with the columns of the remote table
 /// by position. Returns the local columns to rename, each with its remote name,
 /// and the local columns to drop.
-fn renamed_and_dropped_columns<'a>(
+/// How the local columns of a table become the columns of the remote table.
+#[derive(Debug)]
+struct ColumnMatch<'a> {
+    /// Regular columns that the remote renamed, as (local name, remote name).
+    renamed_regular: Vec<(&'a turso_core::ast::Name, &'a turso_core::ast::Name)>,
+    /// Generated columns that the remote renamed, as (local name, remote name).
+    renamed_generated: Vec<(&'a turso_core::ast::Name, &'a turso_core::ast::Name)>,
+    /// Regular columns that the remote dropped.
+    dropped_regular: Vec<&'a turso_core::ast::Name>,
+    /// Generated columns that the remote dropped.
+    dropped_generated: Vec<&'a turso_core::ast::Name>,
+}
+
+/// Finds which local columns the remote renamed or dropped. A rename keeps a
+/// column generated or regular, so the match never pairs a generated column
+/// with a regular column. It matches the regular columns and the generated
+/// columns apart, each by position: a rename keeps the position, and an
+/// added column goes at the end.
+///
+/// A pull sends a row with the values of the regular columns in their order,
+/// so the regular columns must match. A generated column keeps no values, so
+/// a wrong match of generated columns costs only a drop and an add.
+fn match_columns<'a>(
     local_columns: &'a [turso_core::ast::ColumnDefinition],
     remote_columns: &'a [turso_core::ast::ColumnDefinition],
+    rows_changed: bool,
+) -> ColumnMatch<'a> {
+    let lane = |columns: &'a [turso_core::ast::ColumnDefinition], generated: bool| {
+        columns
+            .iter()
+            .filter(move |column| is_generated(column) == generated)
+    };
+    // DROP COLUMN of a regular column changes every row. When the remote
+    // changed no rows and kept at least as many regular columns, the remote
+    // renamed the columns that have a different name at the same position.
+    let rename_by_position =
+        !rows_changed && lane(remote_columns, false).count() >= lane(local_columns, false).count();
+    let (renamed_regular, dropped_regular) = match_columns_by_position(
+        lane(local_columns, false),
+        lane(remote_columns, false),
+        rename_by_position,
+    );
+    let (renamed_generated, dropped_generated) =
+        match_columns_by_position(lane(local_columns, true), lane(remote_columns, true), false);
+    ColumnMatch {
+        renamed_regular,
+        renamed_generated,
+        dropped_regular,
+        dropped_generated,
+    }
+}
+
+/// Matches the columns `local_columns` with the columns `remote_columns` by
+/// position, and returns the renamed and the dropped local columns.
+#[allow(clippy::type_complexity)]
+fn match_columns_by_position<'a>(
+    local_columns: impl Iterator<Item = &'a turso_core::ast::ColumnDefinition>,
+    remote_columns: impl Iterator<Item = &'a turso_core::ast::ColumnDefinition>,
+    rename_by_position: bool,
 ) -> (
     Vec<(&'a turso_core::ast::Name, &'a turso_core::ast::Name)>,
     Vec<&'a turso_core::ast::Name>,
 ) {
+    let local_columns = local_columns.collect::<Vec<_>>();
+    let mut remote_columns = remote_columns.peekable();
     let mut renamed = Vec::new();
     let mut dropped = Vec::new();
-    let mut remote_columns = remote_columns.iter().peekable();
     for (index, local_column) in local_columns.iter().enumerate() {
         let local_name = &local_column.col_name;
         let Some(remote_column) = remote_columns.peek() else {
@@ -1075,25 +1224,18 @@ fn renamed_and_dropped_columns<'a>(
             .eq_ignore_ascii_case(remote_name.as_str())
         {
             remote_columns.next();
-        } else if has_column(&local_columns[index + 1..], remote_name.as_str()) {
-            // This doesn't correctly handle a remote transaction that swaps two columns,
-            // https://github.com/tursodatabase/turso/issues/9430 . But for now, this is the
-            // best we can do. Note that this change didn't introduce the bug.
-            dropped.push(local_name);
-        } else if local_columns[index..].iter().all(is_generated)
-            && dropped
-                .iter()
-                .any(|name| name.as_str().eq_ignore_ascii_case(remote_name.as_str()))
+        } else if !rename_by_position
+            && local_columns[index + 1..].iter().any(|column| {
+                column
+                    .col_name
+                    .as_str()
+                    .eq_ignore_ascii_case(remote_name.as_str())
+            })
         {
-            // The remote dropped the column `remote_name` and added it again at
-            // the end, so it added the remote columns from here on after that
-            // column. A rename to that name would fail, because the local column
-            // that is dropped still has it. This column and the later local
-            // columns are generated and keep no values, so they are dropped too
-            // and added again from the remote table. When one of them is regular,
-            // the column goes to the rename, as before: the remote can have
-            // renamed it to the dropped name. A drop here would make the match
-            // give that name to the next regular column, with its values.
+            // The remote dropped this column, or renamed columns in a chain
+            // and changed rows in the same transaction. This doesn't
+            // correctly handle the chain,
+            // https://github.com/tursodatabase/turso/issues/9430 .
             dropped.push(local_name);
         } else {
             renamed.push((local_name, remote_name));
@@ -1537,6 +1679,48 @@ mod tests {
             .upsert_needs_null_safe_predelete(&rowid_alias, &[turso_core::Value::Null, text("v")]));
     }
 
+    /// A `ColumnMatch` with owned names, which a test can compare.
+    #[derive(Debug, Default, PartialEq)]
+    struct MatchedNames {
+        /// As (local name, remote name).
+        renamed_regular: Vec<(String, String)>,
+        /// As (local name, remote name).
+        renamed_generated: Vec<(String, String)>,
+        dropped_regular: Vec<String>,
+        dropped_generated: Vec<String>,
+    }
+
+    /// Returns the result of `match_columns` as `MatchedNames`.
+    fn match_names(
+        local: &[turso_core::ast::ColumnDefinition],
+        remote: &[turso_core::ast::ColumnDefinition],
+        rows_changed: bool,
+    ) -> MatchedNames {
+        let column_match = match_columns(local, remote, rows_changed);
+        let to_names = |names: &[&turso_core::ast::Name]| {
+            names
+                .iter()
+                .map(|name| name.as_str().to_string())
+                .collect::<Vec<_>>()
+        };
+        let to_renames = |renamed: &[(&turso_core::ast::Name, &turso_core::ast::Name)]| {
+            renamed
+                .iter()
+                .map(|(old_name, new_name)| rename(old_name.as_str(), new_name.as_str()))
+                .collect::<Vec<_>>()
+        };
+        MatchedNames {
+            renamed_regular: to_renames(&column_match.renamed_regular),
+            renamed_generated: to_renames(&column_match.renamed_generated),
+            dropped_regular: to_names(&column_match.dropped_regular),
+            dropped_generated: to_names(&column_match.dropped_generated),
+        }
+    }
+
+    fn rename(old_name: &str, new_name: &str) -> (String, String) {
+        (old_name.to_string(), new_name.to_string())
+    }
+
     /// The remote drops `k` and renames the generated column `g` to `k`. The
     /// match must rename `g`, and not drop `g` and give the name `k` to the
     /// regular column `z` after it.
@@ -1548,35 +1732,107 @@ mod tests {
         let remote = column_definitions(
             "CREATE TABLE t (id INTEGER PRIMARY KEY, x TEXT, k TEXT AS (upper(x)), z TEXT)",
         );
-        let (renamed, dropped) = renamed_and_dropped_columns(&local, &remote);
-        let renamed = renamed
-            .iter()
-            .map(|(old_name, new_name)| (old_name.as_str(), new_name.as_str()))
-            .collect::<Vec<_>>();
-        let dropped = dropped.iter().map(|name| name.as_str()).collect::<Vec<_>>();
-        assert_eq!(renamed, vec![("g", "k")]);
-        assert_eq!(dropped, vec!["k"]);
+        assert_eq!(
+            match_names(&local, &remote, true),
+            MatchedNames {
+                renamed_generated: vec![rename("g", "k")],
+                dropped_regular: vec!["k".to_string()],
+                ..Default::default()
+            }
+        );
     }
 
-    /// The remote renames `x` to `y`, and then the generated column `l`, the
-    /// last column, to `x`. Only generated columns follow `l`, so the rule for
-    /// a name that the remote added again can apply to it. The match must still
-    /// rename `l`, because it drops no column with the name `x`.
+    /// The remote renames `x` to `y`, and then the generated column `l` to
+    /// `x`. The match must rename both columns.
     #[test]
-    fn match_renames_trailing_generated_column_to_name_of_renamed_column() {
+    fn match_renames_generated_column_to_name_of_renamed_column() {
         let local = column_definitions(
             "CREATE TABLE t (id INTEGER PRIMARY KEY, x TEXT, l TEXT AS (upper(x)))",
         );
         let remote = column_definitions(
             "CREATE TABLE t (id INTEGER PRIMARY KEY, y TEXT, x TEXT AS (upper(y)))",
         );
-        let (renamed, dropped) = renamed_and_dropped_columns(&local, &remote);
-        let renamed = renamed
-            .iter()
-            .map(|(old_name, new_name)| (old_name.as_str(), new_name.as_str()))
-            .collect::<Vec<_>>();
-        assert_eq!(renamed, vec![("x", "y"), ("l", "x")]);
-        assert!(dropped.is_empty());
+        assert_eq!(
+            match_names(&local, &remote, true),
+            MatchedNames {
+                renamed_regular: vec![rename("x", "y")],
+                renamed_generated: vec![rename("l", "x")],
+                ..Default::default()
+            }
+        );
+    }
+
+    /// The remote drops the generated column `search` and adds the regular
+    /// column `body` (issue 12917). The match must not rename `search` to
+    /// `body`, because a rename keeps a column generated.
+    #[test]
+    fn match_never_renames_generated_column_to_regular_column() {
+        let local = column_definitions(
+            "CREATE TABLE notes (id TEXT PRIMARY KEY, title TEXT, search TEXT AS (title))",
+        );
+        let remote =
+            column_definitions("CREATE TABLE notes (id TEXT PRIMARY KEY, title TEXT, body TEXT)");
+        assert_eq!(
+            match_names(&local, &remote, true),
+            MatchedNames {
+                dropped_generated: vec!["search".to_string()],
+                ..Default::default()
+            }
+        );
+    }
+
+    /// The remote renames `wand` to `wand_wood`, and then `house` to `wand`,
+    /// and changes no rows. The match must rename both columns.
+    #[test]
+    fn match_renames_chain_of_columns_when_no_rows_changed() {
+        let local = column_definitions(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, house TEXT, wand TEXT, w TEXT AS (wand))",
+        );
+        let remote = column_definitions(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, wand TEXT, wand_wood TEXT, w TEXT AS (wand_wood))",
+        );
+        assert_eq!(
+            match_names(&local, &remote, false),
+            MatchedNames {
+                renamed_regular: vec![rename("house", "wand"), rename("wand", "wand_wood")],
+                ..Default::default()
+            }
+        );
+    }
+
+    /// The remote drops `house` and adds `wand_wood`. The drop changes every
+    /// row, so the match must drop `house` and not rename it.
+    #[test]
+    fn match_drops_column_when_rows_changed() {
+        let local =
+            column_definitions("CREATE TABLE t (id INTEGER PRIMARY KEY, house TEXT, wand TEXT)");
+        let remote = column_definitions(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, wand TEXT, wand_wood TEXT)",
+        );
+        assert_eq!(
+            match_names(&local, &remote, true),
+            MatchedNames {
+                dropped_regular: vec!["house".to_string()],
+                ..Default::default()
+            }
+        );
+    }
+
+    /// The remote drops `house` from a table that has no rows, so it changes
+    /// no rows. The remote has fewer regular columns, so the match must drop
+    /// `house` and not rename the columns after it.
+    #[test]
+    fn match_drops_column_of_table_without_rows() {
+        let local =
+            column_definitions("CREATE TABLE t (id INTEGER PRIMARY KEY, house TEXT, wand TEXT)");
+        let remote = column_definitions("CREATE TABLE t (id INTEGER PRIMARY KEY, wand TEXT)");
+        assert_eq!(
+            match_names(&local, &remote, false),
+            MatchedNames {
+                dropped_regular: vec!["house".to_string()],
+                ..Default::default()
+            }
+        );
     }
 
     /// The number of random cases of
@@ -1597,27 +1853,39 @@ mod tests {
         for case in 0..MATCH_FUZZ_CASES {
             let local = random_columns(&mut rng);
             let (remote, renamed, dropped) = random_remote_change(&mut rng, &local);
+            let generated = |name: &String| {
+                local
+                    .iter()
+                    .any(|column| &column.name == name && column.generated)
+            };
+            let (renamed_generated, renamed_regular): (Vec<_>, Vec<_>) = renamed
+                .into_iter()
+                .partition(|(old_name, _)| generated(old_name));
+            let (dropped_generated, dropped_regular): (Vec<_>, Vec<_>) =
+                dropped.into_iter().partition(generated);
             let local_sql = create_table_sql(&mut rng, &local);
             let remote_sql = create_table_sql(&mut rng, &remote);
             let local_columns = column_definitions(&local_sql);
             let remote_columns = column_definitions(&remote_sql);
-            let (actual_renamed, actual_dropped) =
-                renamed_and_dropped_columns(&local_columns, &remote_columns);
-            let actual_renamed = actual_renamed
-                .iter()
-                .map(|(old_name, new_name)| {
-                    (old_name.as_str().to_string(), new_name.as_str().to_string())
-                })
-                .collect::<Vec<_>>();
-            let actual_dropped = actual_dropped
-                .iter()
-                .map(|name| name.as_str().to_string())
-                .collect::<Vec<_>>();
+            let expected = MatchedNames {
+                renamed_regular,
+                renamed_generated,
+                dropped_regular,
+                dropped_generated,
+            };
             assert_eq!(
-                (actual_renamed, actual_dropped),
-                (renamed, dropped),
+                match_names(&local_columns, &remote_columns, true),
+                expected,
                 "seed {seed}, case {case}\nlocal:  {local_sql}\nremote: {remote_sql}"
             );
+            // Without a drop of a regular column, the remote changes no rows.
+            if expected.dropped_regular.is_empty() {
+                assert_eq!(
+                    match_names(&local_columns, &remote_columns, false),
+                    expected,
+                    "seed {seed}, case {case}, no rows changed\nlocal:  {local_sql}\nremote: {remote_sql}"
+                );
+            }
         }
     }
 
@@ -1681,24 +1949,35 @@ mod tests {
                 _ => Change::Keep,
             })
             .collect::<Vec<_>>();
-        // A drop right before a rename gives the remote table of a rename of
-        // the dropped column, so the column after one or more drops keeps its
-        // name.
-        let mut after_drop = false;
-        for change in &mut changes {
-            if after_drop && *change == Change::Rename {
+        // The match pairs the regular columns and the generated columns apart,
+        // each by position. A drop of a column right before a rename of the
+        // next column of the same kind gives the remote table of a rename of
+        // the dropped column, so that column keeps its name.
+        let mut after_drop = [false, false];
+        for (column, change) in local[1..].iter().zip(&mut changes) {
+            let after_drop = &mut after_drop[usize::from(column.generated)];
+            if *after_drop && *change == Change::Rename {
                 *change = Change::Keep;
             }
-            after_drop = *change == Change::Drop;
+            *after_drop = *change == Change::Drop;
         }
-        // A drop of the last column and an added column give the remote table
-        // of a rename of the last column.
-        let added_columns: usize = if changes.last() == Some(&Change::Drop) {
+        // A drop of the last column of a kind and an added column of that
+        // kind give the remote table of a rename of that last column.
+        let last_dropped = |generated: bool| {
+            local[1..]
+                .iter()
+                .zip(&changes)
+                .rev()
+                .find(|(column, _)| column.generated == generated)
+                .is_some_and(|(_, change)| *change == Change::Drop)
+        };
+        let (last_regular_dropped, last_generated_dropped) =
+            (last_dropped(false), last_dropped(true));
+        let added_columns: usize = if last_regular_dropped && last_generated_dropped {
             0
         } else {
             rng.random_range(0..3)
         };
-
         let mut remote = vec![local[0].clone()];
         let mut renamed = Vec::new();
         let mut dropped = Vec::new();
@@ -1726,7 +2005,13 @@ mod tests {
         for index in 0..added_columns {
             remote.push(FuzzColumn {
                 name: format!("a{index}"),
-                generated: rng.random_bool(0.4),
+                generated: if last_regular_dropped {
+                    true
+                } else if last_generated_dropped {
+                    false
+                } else {
+                    rng.random_bool(0.4)
+                },
             });
         }
         (remote, renamed, dropped)

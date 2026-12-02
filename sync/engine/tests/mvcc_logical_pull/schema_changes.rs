@@ -80,11 +80,11 @@ fn open_new_replica(remote: &Arc<Remote>, checkpoint: Arc<Remote>) -> Result<Rep
 }
 
 /// The remote renames `wand` to `wand_wood`, and then `house` to `wand`. The
-/// replica matches the columns by position, so it takes `house` as dropped,
-/// and `motto`, which uses `house`, as renamed to `wand_wood`.
+/// remote changes no rows, so the replica renames the regular columns by
+/// position.
 #[test]
 fn rename_chain_beside_generated_column_keeps_values() -> Result<()> {
-    assert_pulls_keep_values(
+    assert_pulls_succeed_and_keep_values(
         r#"CREATE TABLE "muggles-in-london" (
             id TEXT PRIMARY KEY,
             house TEXT,
@@ -99,12 +99,11 @@ fn rename_chain_beside_generated_column_keeps_values() -> Result<()> {
 }
 
 /// The remote renames `wand` to `wand_key`, which was a generated column, and
-/// then `house` to `wand`. The replica matches the columns by position, so it
-/// takes `house` as dropped and keeps the generated `wand_key` where the
-/// remote has the regular `wand_key`.
+/// then `house` to `wand`. A drop of a generated column changes no rows, so
+/// the replica renames the regular columns by position.
 #[test]
 fn rename_chain_onto_generated_column_keeps_values() -> Result<()> {
-    assert_pulls_keep_values(
+    assert_pulls_succeed_and_keep_values(
         r#"CREATE TABLE "muggles-in-london" (
             id TEXT PRIMARY KEY,
             house TEXT,
@@ -191,6 +190,15 @@ fn rename_used_column_to_dropped_name_keeps_values() -> Result<()> {
 /// A pull can fail, but after a pull that succeeds the replica must have the
 /// schema and the values of the remote.
 fn assert_pulls_keep_values(create_table: &str, transaction: &[&str]) -> Result<()> {
+    run_pulls(create_table, transaction, false)
+}
+
+/// Like `assert_pulls_keep_values`, but each pull must succeed.
+fn assert_pulls_succeed_and_keep_values(create_table: &str, transaction: &[&str]) -> Result<()> {
+    run_pulls(create_table, transaction, true)
+}
+
+fn run_pulls(create_table: &str, transaction: &[&str], pulls_must_succeed: bool) -> Result<()> {
     let remote = Remote::new(&[
         create_table,
         r#"INSERT INTO "muggles-in-london" (id, house, wand) VALUES ('a', 'Gryffindor', 'Holly')"#,
@@ -198,11 +206,19 @@ fn assert_pulls_keep_values(create_table: &str, transaction: &[&str]) -> Result<
     let replica = remote.bootstrap_replica()?;
 
     remote.execute_transaction(transaction)?;
-    if replica.pull().is_ok() {
+    let pulled = match replica.pull() {
+        Err(err) if pulls_must_succeed => return Err(err),
+        pull => pull.is_ok(),
+    };
+    if pulled {
         assert_eq!(replica.snapshot()?, remote.snapshot()?);
     }
     remote.execute_transaction(&[r#"INSERT INTO "muggles-in-london" (id) VALUES ('b')"#])?;
-    if replica.pull().is_ok() {
+    let pulled = match replica.pull() {
+        Err(err) if pulls_must_succeed => return Err(err),
+        pull => pull.is_ok(),
+    };
+    if pulled {
         assert_eq!(replica.snapshot()?, remote.snapshot()?);
     }
     Ok(())

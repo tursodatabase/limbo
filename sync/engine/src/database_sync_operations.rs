@@ -290,6 +290,12 @@ fn logical_op_to_tape_operations(
                         kind: schema_kind,
                         name: op.schema_name,
                         sql: op.sql,
+                        // A placeholder. One op does not show if the
+                        // transaction changes rows of the table.
+                        // `logical_txn_to_tape_operations_with_table_map` sets
+                        // the real value after it converts all ops. `true`
+                        // keeps the matcher that can drop columns.
+                        rows_changed: true,
                     })
                 }
                 LogicalSchemaAction::Alter => {
@@ -514,6 +520,7 @@ fn logical_txn_to_tape_operations_with_table_map(
     table_map: &mut LogicalReplayTableMap,
 ) -> Result<Vec<DatabaseTapeOperation>> {
     let mut operations = Vec::new();
+    let mut tables_with_row_changes = std::collections::HashSet::new();
     for op in txn.ops.iter().cloned() {
         let op_type = LogicalOpType::try_from(op.op_type).map_err(|_| {
             Error::DatabaseSyncEngineError(format!("unknown logical op type: {}", op.op_type))
@@ -529,6 +536,7 @@ fn logical_txn_to_tape_operations_with_table_map(
                 if !is_logically_replayable_table(&table_name) {
                     continue;
                 }
+                tables_with_row_changes.insert(table_name.to_ascii_lowercase());
                 let mut op = op;
                 op.table_name = table_name;
                 operations.extend(logical_op_to_tape_operations(op, txn.commit_ts)?);
@@ -565,6 +573,18 @@ fn logical_txn_to_tape_operations_with_table_map(
             LogicalOpType::UpdateHeader => {
                 operations.extend(logical_op_to_tape_operations(op, txn.commit_ts)?);
             }
+        }
+    }
+    // The row changes of a transaction come after its schema changes, so the
+    // refreshes get the flag after all ops are converted.
+    for operation in &mut operations {
+        if let DatabaseTapeOperation::SchemaReplay(DatabaseSchemaReplay::Refresh {
+            name,
+            rows_changed,
+            ..
+        }) = operation
+        {
+            *rows_changed = tables_with_row_changes.contains(&name.to_ascii_lowercase());
         }
     }
     Ok(operations)
