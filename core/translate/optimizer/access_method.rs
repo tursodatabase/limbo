@@ -425,77 +425,6 @@ pub(super) fn choose_best_btree_candidate(
             Some(&analyze_ctx),
         );
 
-        // Residual filter output adjustment (mirrors SQLite's whereLoopOutputAdjust).
-        //
-        // When two indexes have the same seek cost, the one whose seek
-        // prerequisites already cover more residual WHERE constraints will
-        // produce fewer output rows (because those residual filters can be
-        // accounted for). This breaks ties correctly: a join-driven seek
-        // like fromId=e1.toId (prereqs={e1}) can claim credit for the
-        // constant residual label='requires', but a constant seek like
-        // label='requires' (prereqs={}) cannot claim credit for the
-        // join-dependent residual fromId=e1.toId.
-        let loop_prereq_mask = {
-            let mut mask = TableMask::default();
-            for ucref in usable_constraint_refs.iter() {
-                for idx in [
-                    ucref.eq.as_ref().map(|e| e.constraint_pos),
-                    ucref.lower_bound,
-                    ucref.upper_bound,
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    mask.union_with(&rhs_constraints.constraints[idx].lhs_mask)?;
-                }
-            }
-            mask
-        };
-        // Tables whose constraints this loop can account for: the loop's own
-        // prerequisite tables plus the current table itself.
-        let mut allowed_mask = loop_prereq_mask;
-        allowed_mask.union_with(&rhs_table_mask)?;
-
-        // Collect which constraint positions are consumed by the index seek.
-        let consumed: SmallVec<[usize; 8]> = usable_constraint_refs
-            .iter()
-            .flat_map(|ucref| {
-                [
-                    ucref.eq.as_ref().map(|e| e.constraint_pos),
-                    ucref.lower_bound,
-                    ucref.upper_bound,
-                ]
-                .into_iter()
-                .flatten()
-            })
-            .collect();
-
-        // Multiply selectivities of residual constraints whose prerequisites
-        // are within the allowed mask (i.e. already satisfied by this loop).
-        let residual_selectivity: f64 = rhs_constraints
-            .constraints
-            .iter()
-            .enumerate()
-            .filter(|(i, c)| {
-                !consumed.contains(i)
-                    && c.usable
-                    && c.outer_join_compatible
-                    && allowed_mask.contains_all_set_bits_of(&c.lhs_mask)
-                    && matches!(
-                        c.operator,
-                        ConstraintOperator::AstNativeOperator(ast::Operator::Equals)
-                            | ConstraintOperator::AstNativeOperator(ast::Operator::Greater)
-                            | ConstraintOperator::AstNativeOperator(ast::Operator::GreaterEquals)
-                            | ConstraintOperator::AstNativeOperator(ast::Operator::Less)
-                            | ConstraintOperator::AstNativeOperator(ast::Operator::LessEquals)
-                    )
-            })
-            .map(|(_, c)| c.selectivity)
-            .product();
-
-        // Adjusted output: lower means the loop delivers fewer rows downstream.
-        let adjusted_output = residual_selectivity;
-
         // Only apply the order bonus when this candidate satisfies order but
         // the current best does not. When both satisfy order, switching saves
         // no additional sort cost.
@@ -505,8 +434,18 @@ pub(super) fn choose_best_btree_candidate(
             Cost(0.0)
         };
         let adjusted_best = best_cost + effective_bonus;
+        let is_cheaper = cost < adjusted_best;
         let costs_equal = (cost.0 - adjusted_best.0).abs() < 1e-9;
-        if cost < adjusted_best || (costs_equal && adjusted_output < best_adjusted_output - 1e-12) {
+        // The adjusted output only breaks a tie of costs, or becomes the value
+        // that a later tie compares with. Most candidates cost more than the
+        // best one, and they do not need it.
+        if !is_cheaper && !costs_equal {
+            continue;
+        }
+        // Adjusted output: lower means the loop delivers fewer rows downstream.
+        let adjusted_output =
+            residual_selectivity(rhs_constraints, &usable_constraint_refs, &rhs_table_mask)?;
+        if is_cheaper || adjusted_output < best_adjusted_output - 1e-12 {
             best_cost = cost;
             best_adjusted_output = adjusted_output;
             best_is_ordered = is_index_ordered;
@@ -529,6 +468,80 @@ pub(super) fn choose_best_btree_candidate(
         return Ok(None);
     }
     Ok(Some(best_choice))
+}
+
+/// Residual filter output adjustment (mirrors SQLite's whereLoopOutputAdjust).
+///
+/// When two indexes have the same seek cost, the one whose seek
+/// prerequisites already cover more residual WHERE constraints will
+/// produce fewer output rows (because those residual filters can be
+/// accounted for). This breaks ties correctly: a join-driven seek
+/// like fromId=e1.toId (prereqs={e1}) can claim credit for the
+/// constant residual label='requires', but a constant seek like
+/// label='requires' (prereqs={}) cannot claim credit for the
+/// join-dependent residual fromId=e1.toId.
+fn residual_selectivity(
+    rhs_constraints: &TableConstraints,
+    usable_constraint_refs: &[RangeConstraintRef],
+    rhs_table_mask: &TableMask,
+) -> Result<f64> {
+    let loop_prereq_mask = {
+        let mut mask = TableMask::default();
+        for ucref in usable_constraint_refs.iter() {
+            for idx in [
+                ucref.eq.as_ref().map(|e| e.constraint_pos),
+                ucref.lower_bound,
+                ucref.upper_bound,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                mask.union_with(&rhs_constraints.constraints[idx].lhs_mask)?;
+            }
+        }
+        mask
+    };
+    // Tables whose constraints this loop can account for: the loop's own
+    // prerequisite tables plus the current table itself.
+    let mut allowed_mask = loop_prereq_mask;
+    allowed_mask.union_with(rhs_table_mask)?;
+
+    // Collect which constraint positions are consumed by the index seek.
+    let consumed: SmallVec<[usize; 8]> = usable_constraint_refs
+        .iter()
+        .flat_map(|ucref| {
+            [
+                ucref.eq.as_ref().map(|e| e.constraint_pos),
+                ucref.lower_bound,
+                ucref.upper_bound,
+            ]
+            .into_iter()
+            .flatten()
+        })
+        .collect();
+
+    // Multiply selectivities of residual constraints whose prerequisites
+    // are within the allowed mask (i.e. already satisfied by this loop).
+    Ok(rhs_constraints
+        .constraints
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| {
+            !consumed.contains(i)
+                && c.usable
+                && c.outer_join_compatible
+                && allowed_mask.contains_all_set_bits_of(&c.lhs_mask)
+                && matches!(
+                    c.operator,
+                    ConstraintOperator::AstNativeOperator(ast::Operator::Equals)
+                        | ConstraintOperator::AstNativeOperator(ast::Operator::Greater)
+                        | ConstraintOperator::AstNativeOperator(ast::Operator::GreaterEquals)
+                        | ConstraintOperator::AstNativeOperator(ast::Operator::Less)
+                        | ConstraintOperator::AstNativeOperator(ast::Operator::LessEquals)
+                )
+        })
+        .map(|(_, c)| c.selectivity)
+        .product())
 }
 
 fn consumed_where_terms_from_constraint_refs(
