@@ -133,10 +133,11 @@ on what it drops.
 operators `=`, `<>`, `<`, `<=`, `>`, `>=`, `+`, `-`, `*`, `/`, `%`, `&`, `|`,
 `<<`, `>>`, `~`, `!~`, `~*`, `!~*` and `||` whose operand and result types are
 all among boolean, smallint, integer, bigint, real, double precision, numeric,
-text, bytea, date, timestamp, timestamptz and uuid: 233 of PostgreSQL's 799 rows. It
+text, bytea, date, timestamp, timestamptz and uuid, and for the six comparisons
+of jsonb: 239 of PostgreSQL's 799 rows. It
 leaves out the comparisons of two different types among date, timestamp and
-timestamptz, which fail with 0A000, every operator of another type, such as
-time, interval, json, jsonb, inet and the array types, and every other
+timestamptz, which fail with 0A000, every other operator of jsonb, every operator of another type, such as
+time, interval, json, inet and the array types, and every other
 operator name, such as `^` and `@`, and `~~` and `!~~` of any type but text and bytea. `oprcode`, `oprrest` and `oprjoin`
 are 0, because `pg_proc` does not have PostgreSQL's functions under their oids.
 `pg_proc` has the rows of PostgreSQL 18, with PostgreSQL's oids, for 67 functions:
@@ -165,8 +166,10 @@ run where PostgreSQL has no such operator. A value of type text may be a
 uuid, json, jsonb or inet value that a cast or a function returned, so only
 the comparisons of text are checked: `text_column + 1` runs, and
 `uuid_column = text_column` is compared. An operand of a type without rows
-(time, json, jsonb, inet, arrays, domains over them, enums) is not
-checked. Neither is an operand that is a subquery, or that reads a column of
+(time, inet, arrays, domains over them, enums) is not
+checked. For a json or jsonb operand only the comparisons are checked: `jsonb_column = 1` and
+`json_column -> 'a' < 1` fail with 42883, and so does `json_column = json_column`,
+because PostgreSQL has no comparison of json. Neither is an operand that is a subquery, or that reads a column of
 a subquery, a CTE, a view or a catalog table, unless the column has one of the
 types boolean, smallint, bigint, numeric, varchar, date, timestamp,
 timestamptz or uuid: `text_column = (SELECT 1)` is compared. A string literal next to a value of a number type is read as that type when
