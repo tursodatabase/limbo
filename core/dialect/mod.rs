@@ -17,6 +17,7 @@
 //! `sqlite_schema`, is SQLite syntax in every database. Core parses it with
 //! [`Dialect::parse_internal`] of the database's dialect.
 
+pub mod binding_rules;
 #[cfg(test)]
 pub(crate) mod cannot_parse;
 pub mod catalog;
@@ -25,6 +26,11 @@ pub use crate::functions::builtin::{
     call_builtin_scalar, resolve_builtin_function, SQLITE_VERSION, SQLITE_VERSION_NUMBER,
 };
 pub use crate::translate::schema::SqliteCatalog;
+pub use binding_rules::{
+    BindingRules, ClauseKind, ClauseScopes, CteBodyScope, ExistsResultAggregates, IndexTermColumns,
+    JoinConditionScope, QualifiedColumnSearch, ResultAliases, SortTermMatching, StoredObjectNames,
+    TableFunctionArgumentScope, UnknownQualifierError, Visibility,
+};
 pub use catalog::{
     AccessStatement, AddColumn, AlterColumn, AutomaticIndex, Catalog, CatalogApply, CatalogCmd,
     CmdContext, CmdOrigin, CreateIndex, CreateMaterializedView, CreateSchema, CreateSequence,
@@ -339,49 +345,10 @@ pub trait Dialect: Send + Sync + 'static {
         false
     }
 
-    /// Whether `t.c` reads only the nearest query that has a table named `t`.
-    ///
-    /// SQLite keeps searching outer queries when that table has no column
-    /// `c`. PostgreSQL stops there and reports that the column does not
-    /// exist.
-    fn qualified_column_uses_nearest_table_only(&self) -> bool {
-        false
-    }
-
-    /// Whether the arguments of a table function can only name columns of the
-    /// tables listed before it in FROM.
-    ///
-    /// SQLite looks in every table of the query, so `json_each(value)` reads
-    /// `json_each.value` and `json_each(t.x), t` is accepted. PostgreSQL only
-    /// lets a function in FROM read the tables to its left.
-    fn table_function_arguments_read_only_earlier_tables(&self) -> bool {
-        false
-    }
-
-    /// Whether the ON, USING or NATURAL condition of a join can only name the
-    /// tables listed since the last comma in FROM.
-    ///
-    /// In SQLite a comma is one more join operator, so the condition of
-    /// `a, b JOIN c ON ...` sees `a`. In PostgreSQL JOIN binds tighter than a
-    /// comma: the condition only sees `b` and `c`.
-    fn join_condition_reads_only_tables_since_comma(&self) -> bool {
-        false
-    }
-
-    /// Whether a qualified name such as `x.y`, where no table in scope is
-    /// named `x`, is reported as a missing table instead of a missing column.
-    ///
-    /// SQLite reports "no such column: x.y" (lookupName). PostgreSQL reports
-    /// a missing FROM-clause entry for `x`, which is an undefined table.
-    fn unknown_qualifier_is_missing_table(&self) -> bool {
-        false
-    }
-
-    /// Whether a sequence named without a schema in an expression stored in
-    /// the schema is bound to the schema it is found in when the expression
-    /// is created.
-    fn binds_names_at_create(&self) -> bool {
-        false
+    /// The rules that decide which names a statement can read and where
+    /// they bind. See [BindingRules].
+    fn binding_rules(&self) -> &'static BindingRules {
+        &BindingRules::SQLITE
     }
 
     /// The name that a message gives the relation `name` of `namespace`.
@@ -580,59 +547,6 @@ pub trait Dialect: Send + Sync + 'static {
         false
     }
 
-    /// Which names a clause of a SELECT can read besides the tables of its
-    /// own FROM clause.
-    ///
-    /// SQLite (resolve.c, resolveSelectStep) binds WHERE, ON and HAVING with
-    /// the result aliases (NC_UEList), and GROUP BY and ORDER BY with them in
-    /// resolveOrderGroupBy. A subquery in such a clause reads the aliases too.
-    /// SQLite binds GROUP BY and ORDER BY without the enclosing queries: "The
-    /// ORDER BY and GROUP BY clauses may not refer to terms in outer queries".
-    /// The tables on the left of a LATERAL subquery, which SQLite does not
-    /// have, are not an enclosing query, so every clause of the subquery
-    /// reads them, as in PostgreSQL.
-    ///
-    /// PostgreSQL finds a result alias only in a GROUP BY or ORDER BY term
-    /// that is only a name (parse_clause.c, findTargetlistEntrySQL92), and
-    /// every clause reads the enclosing queries.
-    fn clause_scope(&self, clause: ClauseKind) -> Visibility {
-        Visibility {
-            result_aliases: ResultAliases::AnyName,
-            enclosing_queries: !matches!(clause, ClauseKind::GroupBy | ClauseKind::OrderBy),
-        }
-    }
-
-    /// Whether the body of a CTE can name the columns of the queries around
-    /// the FROM clause that uses the CTE.
-    ///
-    /// SQLite binds the body where a FROM clause names the CTE (select.c,
-    /// resolveFromTermToCte), so in
-    /// `WITH c AS (SELECT a) SELECT (SELECT a FROM c) FROM t` the body reads
-    /// `t.a`. PostgreSQL binds the body where the WITH clause is: it sees
-    /// only the queries around the query that has the WITH clause, and
-    /// PostgreSQL 18 reports that `a` does not exist (42703).
-    fn cte_body_sees_queries_around_its_use(&self) -> bool {
-        true
-    }
-
-    /// Whether an aggregate in the result columns or the ORDER BY of an
-    /// EXISTS subquery is checked as if EXISTS evaluated it.
-    ///
-    /// SQLite reports a misused aggregate when it generates the code that
-    /// reads it (expr.c, TK_AGG_FUNCTION), and EXISTS generates no code for
-    /// its result columns or its ORDER BY (select.c, SRT_Exists). So
-    /// `SELECT a FROM t WHERE EXISTS (SELECT sum(t.a))` returns rows.
-    /// PostgreSQL checks every aggregate when it analyzes the query, and
-    /// PostgreSQL 18 reports 42803 for it.
-    fn exists_checks_aggregates_of_its_result_columns(&self) -> bool {
-        false
-    }
-
-    /// How an ORDER BY or DISTINCT ON term is matched to the output columns.
-    fn sort_term_matching(&self) -> SortTermMatching {
-        SortTermMatching::Sqlite
-    }
-
     /// Whether integer division by zero raises an error.
     ///
     /// PostgreSQL raises SQLSTATE 22012. SQLite returns NULL.
@@ -686,14 +600,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// PostgreSQL rewrites the table and computes the default for each
     /// existing row. SQLite raises an error unless the table is empty.
     fn add_column_computes_default_for_existing_rows(&self) -> bool {
-        false
-    }
-
-    /// Whether `CREATE INDEX` accepts qualified column names such as `t.a`
-    /// in its indexed terms.
-    ///
-    /// PostgreSQL accepts them. SQLite raises an error.
-    fn allows_qualified_columns_in_index_terms(&self) -> bool {
         false
     }
 
@@ -1005,53 +911,6 @@ pub enum CastDecision {
     Applied(ast::Expr),
     /// The dialect leaves the cast to the rules of the engine.
     EngineRules,
-}
-
-/// A clause of a SELECT whose names `Dialect::clause_scope` describes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ClauseKind {
-    Where,
-    On,
-    GroupBy,
-    Having,
-    /// ORDER BY and DISTINCT ON.
-    OrderBy,
-}
-
-/// The names that a clause of a SELECT can read besides its own FROM clause.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Visibility {
-    /// Where the clause can name the aliases of the result columns.
-    pub result_aliases: ResultAliases,
-    /// Whether the clause can name the columns of the enclosing queries, and
-    /// the result aliases that the enclosing clause can name. The tables on
-    /// the left of a LATERAL subquery are not an enclosing query.
-    pub enclosing_queries: bool,
-}
-
-/// Where a clause can name the aliases of the result columns.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ResultAliases {
-    /// Nowhere.
-    None,
-    /// Only as a term that is only a name. A subquery in the clause cannot
-    /// name them.
-    WholeTerm,
-    /// Anywhere in the clause, the subqueries in it included.
-    AnyName,
-}
-
-/// How an ORDER BY or DISTINCT ON term is matched to the output columns.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SortTermMatching {
-    /// A name anywhere in the term can be an output column name, and the first output
-    /// column with that name is used. A term that is only a name is an output column
-    /// name before it is a table column; in other terms a table column comes first.
-    Sqlite,
-    /// Only a term that is a bare name can be an output column name, and it is an error
-    /// when output columns with different expressions share that name. Every ORDER BY
-    /// term of a SELECT DISTINCT must be an output column.
-    Sql92,
 }
 
 /// Refuses table SQL stored by the PostgreSQL frontend. The SQL comment that

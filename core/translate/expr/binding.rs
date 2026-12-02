@@ -364,8 +364,7 @@ pub(crate) fn bind_self_reference(
     let place = match kind {
         SelfReference::IndexExpression
             if !resolver
-                .catalog
-                .dialect
+                .binding_rules()
                 .allows_qualified_columns_in_index_terms() =>
         {
             Some("index expressions")
@@ -616,8 +615,7 @@ fn bind_names(
                             return Ok(WalkControl::Continue);
                         }
                         if resolver
-                            .catalog
-                            .dialect
+                            .binding_rules()
                             .unknown_qualifier_is_missing_table()
                         {
                             crate::bail_parse_error!("no such table: {}", normalized_table_name);
@@ -1292,8 +1290,7 @@ fn add_aggregate_of_query<'s>(
         }
         evaluated &= !current.never_evaluated
             || resolver
-                .catalog
-                .dialect
+                .binding_rules()
                 .exists_checks_aggregates_of_its_result_columns();
         clause = current.parent;
     }
@@ -1888,8 +1885,7 @@ fn resolve_qualified_name(
 ) -> Result<QualifiedNameMatch> {
     let excluded = scope.hidden_tables;
     let use_nearest_table_only = resolver
-        .catalog
-        .dialect
+        .binding_rules()
         .qualified_column_uses_nearest_table_only();
     let mut table_found = false;
     let mut found = None;

@@ -394,6 +394,11 @@ impl Resolver<'static> {
 }
 
 impl<'a> Resolver<'a> {
+    /// The rules of the dialect that decide which names a statement can read.
+    pub(crate) fn binding_rules(&self) -> &'static crate::dialect::BindingRules {
+        self.catalog.dialect.binding_rules()
+    }
+
     /// Compiles `f` as for the superuser, so neither privileges nor
     /// row-level security limit anything, and then restores the role.
     pub(crate) fn as_superuser<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {

@@ -620,7 +620,7 @@ pub fn parse_where(
 /// Binds the names of the ON terms in `where_terms`. They can name the tables
 /// that [TableReferences::tables_hidden_from_term] does not hide, and in
 /// SQLite also the tables to the right of their join. They can name the
-/// `aliases` that [crate::dialect::Dialect::clause_scope] allows. `scope`
+/// `aliases` that [crate::dialect::BindingRules::clauses] allows. `scope`
 /// is the scope of the SELECT core without its aliases.
 ///
 /// Like SQLite, a term of an outer join, or of any join in a FROM clause that
@@ -635,8 +635,7 @@ pub(crate) fn bind_join_conditions(
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
     let reads_only_tables_since_comma = resolver
-        .catalog
-        .dialect
+        .binding_rules()
         .join_condition_reads_only_tables_since_comma();
     let has_right_or_full_join = table_references.joined_tables().iter().any(|table| {
         table
@@ -1109,8 +1108,7 @@ pub(crate) fn append_vtab_predicates_to_where_clause(
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
     let reads_only_earlier_tables = resolver
-        .catalog
-        .dialect
+        .binding_rules()
         .table_function_arguments_read_only_earlier_tables();
     for mut expr in vtab_predicates.drain(..) {
         let table_function = vtab_predicate_table_id(&expr)
