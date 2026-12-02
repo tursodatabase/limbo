@@ -1677,9 +1677,23 @@ impl Jsonb {
         input: &[u8],
         value_start: usize,
         pos: usize,
-        base_depth: usize,
         info: &mut ParseInfo,
     ) -> PResult<usize> {
+        enum Container {
+            Array {
+                header_pos: usize,
+            },
+            Object {
+                header_pos: usize,
+            },
+            /// Parses a malformed non-string object key (or value where `:` was
+            /// expected) only to report an inner syntax/depth error first, then
+            /// fails with `err_msg` at `err_pos` if the value itself was valid.
+            ErrorProbe {
+                err_msg: &'static str,
+                err_pos: usize,
+            },
+        }
         enum State {
             Value { value_start: usize },
             ArrayElem { first: bool },
@@ -1687,19 +1701,15 @@ impl Jsonb {
             AfterValue,
         }
 
-        if base_depth > MAX_JSON_DEPTH {
-            return Err(parse_error("Too deep", pos));
-        }
-
-        let mut containers: Vec<(ElementType, usize)> = Vec::new();
+        let mut containers: Vec<Container> = Vec::new();
+        let mut container_depth: usize = 0;
         let mut pos = pos;
         let mut state = State::Value { value_start };
 
         loop {
             match state {
                 State::Value { value_start } => {
-                    let depth = base_depth + containers.len();
-                    if depth > MAX_JSON_DEPTH {
+                    if container_depth > MAX_JSON_DEPTH {
                         return Err(parse_error("Too deep", pos));
                     }
 
@@ -1709,7 +1719,7 @@ impl Jsonb {
 
                     match input[pos] {
                         b'{' => {
-                            if depth >= MAX_JSON_DEPTH {
+                            if container_depth >= MAX_JSON_DEPTH {
                                 return Err(parse_error("Too deep", pos));
                             }
                             pos += 1; // consume '{'
@@ -1722,18 +1732,20 @@ impl Jsonb {
                             let header_pos = self
                                 .start_container(ElementType::OBJECT, input.len() - pos)
                                 .map_err(|_| parse_error("Failed to write header", pos))?;
-                            containers.push((ElementType::OBJECT, header_pos));
+                            containers.push(Container::Object { header_pos });
+                            container_depth += 1;
                             state = State::ObjectKey { first: true };
                         }
                         b'[' => {
-                            if depth >= MAX_JSON_DEPTH {
+                            if container_depth >= MAX_JSON_DEPTH {
                                 return Err(parse_error("Too deep", pos));
                             }
                             pos += 1; // consume '['
                             let header_pos = self
                                 .start_container(ElementType::ARRAY, input.len() - pos)
                                 .map_err(|_| parse_error("Failed to write header", pos))?;
-                            containers.push((ElementType::ARRAY, header_pos));
+                            containers.push(Container::Array { header_pos });
+                            container_depth += 1;
                             state = State::ArrayElem { first: true };
                         }
                         b't' => {
@@ -1765,7 +1777,7 @@ impl Jsonb {
                             pos = self.deserialize_number(input, pos, info)?;
                             state = State::AfterValue;
                         }
-                        b'}' | b']' | b',' | b':' if depth > 0 => {
+                        b'}' | b']' | b',' | b':' if container_depth > 0 => {
                             return Err(parse_error("Missing value", value_start));
                         }
                         _ => {
@@ -1781,7 +1793,10 @@ impl Jsonb {
                             info.has_json5 = true;
                         }
                         pos += 1; // consume ']'
-                        let (_, header_pos) = containers.pop().expect("array container");
+                        let Some(Container::Array { header_pos }) = containers.pop() else {
+                            unreachable!();
+                        };
+                        container_depth -= 1;
                         self.finish_container(header_pos, ElementType::ARRAY)
                             .map_err(|_| parse_error("Failed to write header", pos))?;
                         state = State::AfterValue;
@@ -1803,7 +1818,10 @@ impl Jsonb {
                             info.has_json5 = true;
                         }
                         pos += 1; // consume '}'
-                        let (_, header_pos) = containers.pop().expect("object container");
+                        let Some(Container::Object { header_pos }) = containers.pop() else {
+                            unreachable!();
+                        };
+                        container_depth -= 1;
                         self.finish_container(header_pos, ElementType::OBJECT)
                             .map_err(|_| parse_error("Failed to write header", pos))?;
                         state = State::AfterValue;
@@ -1816,16 +1834,24 @@ impl Jsonb {
                     } else if matches!(c, b']' | b',' | b':') {
                         return Err(parse_error("Missing object key", pos));
                     } else {
-                        let depth = base_depth + containers.len();
-                        self.deserialize_value(input, key_start, pos, depth, info)?;
-                        return Err(parse_error("Object key must be a string", key_start));
+                        containers.push(Container::ErrorProbe {
+                            err_msg: "Object key must be a string",
+                            err_pos: key_start,
+                        });
+                        state = State::Value {
+                            value_start: key_start,
+                        };
+                        continue;
                     }
 
                     pos = skip_whitespace_tracking(input, pos, info);
                     if pos >= input.len() || input[pos] != b':' {
-                        let depth = base_depth + containers.len();
-                        self.deserialize_value(input, pos, pos, depth, info)?;
-                        return Err(parse_error("Expected : after object key", pos));
+                        containers.push(Container::ErrorProbe {
+                            err_msg: "Expected : after object key",
+                            err_pos: pos,
+                        });
+                        state = State::Value { value_start: pos };
+                        continue;
                     }
                     pos += 1; // consume ':'
 
@@ -1834,22 +1860,28 @@ impl Jsonb {
                     state = State::Value { value_start };
                 }
                 State::AfterValue => {
-                    let Some(&(kind, _)) = containers.last() else {
+                    let Some(top) = containers.last() else {
                         return Ok(pos);
                     };
+                    if let Container::ErrorProbe { err_msg, err_pos } = *top {
+                        return Err(parse_error(err_msg, err_pos));
+                    }
                     pos = skip_whitespace_tracking(input, pos, info);
                     if pos >= input.len() {
                         return Err(parse_error("Unexpected end of input", pos));
                     }
-                    match kind {
-                        ElementType::ARRAY => match input[pos] {
+                    match top {
+                        Container::Array { .. } => match input[pos] {
                             b',' => {
                                 pos += 1;
                                 state = State::ArrayElem { first: false };
                             }
                             b']' => {
                                 pos += 1; // consume ']'
-                                let (_, header_pos) = containers.pop().expect("array container");
+                                let Some(Container::Array { header_pos }) = containers.pop() else {
+                                    unreachable!();
+                                };
+                                container_depth -= 1;
                                 self.finish_container(header_pos, ElementType::ARRAY)
                                     .map_err(|_| parse_error("Failed to write header", pos))?;
                             }
@@ -1857,14 +1889,18 @@ impl Jsonb {
                                 return Err(parse_error("Should be , or ]", pos));
                             }
                         },
-                        ElementType::OBJECT => match input[pos] {
+                        Container::Object { .. } => match input[pos] {
                             b',' => {
                                 pos += 1;
                                 state = State::ObjectKey { first: false };
                             }
                             b'}' => {
                                 pos += 1; // consume '}'
-                                let (_, header_pos) = containers.pop().expect("object container");
+                                let Some(Container::Object { header_pos }) = containers.pop()
+                                else {
+                                    unreachable!();
+                                };
+                                container_depth -= 1;
                                 self.finish_container(header_pos, ElementType::OBJECT)
                                     .map_err(|_| parse_error("Failed to write header", pos))?;
                             }
@@ -1872,7 +1908,7 @@ impl Jsonb {
                                 return Err(parse_error("Should be , or }", pos));
                             }
                         },
-                        _ => unreachable!(),
+                        Container::ErrorProbe { .. } => unreachable!(),
                     }
                 }
             }
@@ -2622,7 +2658,7 @@ impl Jsonb {
 
         // Parse the first complete JSON value
         let pos = skip_whitespace_tracking(input, 0, &mut info);
-        let mut pos = self.deserialize_value(input, 0, pos, 0, &mut info)?;
+        let mut pos = self.deserialize_value(input, 0, pos, &mut info)?;
 
         // Skip any trailing whitespace
         pos = skip_whitespace_tracking(input, pos, &mut info);

@@ -84,3 +84,22 @@ test json5-valid-array-1000-and-1001-deep {
 expect {
     1|0
 }
+
+test json-valid-1000-unclosed-braces-does-not-overflow {
+    SELECT
+        json_valid(printf('%.1000c', char(123))),
+        json_valid(printf('%.1001c', char(123))),
+        json_error_position(printf('%.1001c', char(123)));
+}
+expect {
+    0|0|1001
+}
+
+test jsonb-valid-999-nested-arrays-does-not-overflow {
+    SELECT
+        json_valid(jsonb(printf('%.999c0%.999c', '[', ']')), 4),
+        json_valid(jsonb(printf('%.999c0%.999c', '[', ']')), 8);
+}
+expect {
+    1|1
+}
