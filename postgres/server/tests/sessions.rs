@@ -195,6 +195,19 @@ fn slow_statement_does_not_stall_other_clients() {
     assert_eq!(slow_thread.join().unwrap(), vec!["1000000"]);
 }
 
+#[test]
+fn current_thread_runtime_serves_queries() {
+    // An embedder can run the server on a current-thread runtime, where
+    // tokio::task::block_in_place panics.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let server = TestServer::start_on(runtime);
+    let mut client = server.connect();
+    assert_eq!(query(&mut client, "SELECT 1"), vec!["1"]);
+}
+
 struct TestServer {
     port: u16,
     _dir: TempDir,

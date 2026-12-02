@@ -119,7 +119,7 @@ impl TursoPgServer {
                                 if let Err(e) = process_socket(socket, None, factory).await {
                                     error!("Error processing connection from {}: {}", addr, e);
                                 }
-                                if let Err(e) = tokio::task::block_in_place(|| session.close()) {
+                                if let Err(e) = run_blocking(|| session.close()) {
                                     error!("Error closing the session of {}: {}", addr, e);
                                 }
                             });
@@ -304,16 +304,12 @@ impl SimpleQueryHandler for TursoPgHandler {
             let mut stmt = conn.prepare(sql).map_err(pg_error)?;
             let parsed = parse_statement(sql)?;
 
-            // The statement runs synchronously. block_in_place lets tokio move
-            // the other tasks of this worker to a different thread meanwhile.
-            let response = tokio::task::block_in_place(|| {
-                if stmt.result_kind() != StatementResultKind::Rows {
-                    execute_non_query(&mut stmt, &parsed)
-                } else {
-                    let header = Arc::new(build_field_info(&stmt, &Format::UnifiedText)?);
-                    execute_query(&mut stmt, header)
-                }
-            })?;
+            let response = if stmt.result_kind() != StatementResultKind::Rows {
+                execute_non_query(&mut stmt, &parsed)?
+            } else {
+                let header = Arc::new(build_field_info(&stmt, &Format::UnifiedText)?);
+                execute_query(&mut stmt, header)?
+            };
             responses.push(response);
         }
 
@@ -379,17 +375,7 @@ where
     PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
 {
     let mut stmt = conn.prepare_copy_to_stdout(copy).map_err(pg_error)?;
-    // Each step runs synchronously. block_in_place lets tokio move the other
-    // tasks of this worker to a different thread meanwhile.
-    let mut has_row = tokio::task::block_in_place(|| {
-        turso_macros::funnel_bypass!(
-            id = "pg-nonblocking-step",
-            reason = "runs inside tokio::task::block_in_place",
-            stmt.run_one_step_blocking(|| Ok(()), || Ok(()))
-        )
-    })
-    .map_err(pg_error)?
-    .is_some();
+    let mut has_row = step_statement(&mut stmt).map_err(pg_error)?;
     let encoder = turso_pg::CopyTextEncoder::new(&stmt);
     let column_count = i16::try_from(stmt.num_columns())
         .map_err(|error| PgWireError::UserError(Box::new(error_info(&error.to_string()))))?;
@@ -408,15 +394,7 @@ where
             .send(PgWireBackendMessage::CopyData(CopyData::new(data.into())))
             .await?;
         row_count += 1;
-        has_row = tokio::task::block_in_place(|| {
-            turso_macros::funnel_bypass!(
-                id = "pg-nonblocking-step",
-                reason = "runs inside tokio::task::block_in_place",
-                stmt.run_one_step_blocking(|| Ok(()), || Ok(()))
-            )
-        })
-        .map_err(pg_error)?
-        .is_some();
+        has_row = step_statement(&mut stmt).map_err(pg_error)?;
     }
     client
         .send(PgWireBackendMessage::CopyDone(CopyDone::new()))
@@ -518,17 +496,13 @@ impl ExtendedQueryHandler for TursoPgHandler {
         bind_portal_parameters(&mut stmt, portal)?;
 
         let parsed = parse_statement(query)?;
-        // The statement runs synchronously. block_in_place lets tokio move the
-        // other tasks of this worker to a different thread meanwhile.
-        tokio::task::block_in_place(|| {
-            if stmt.result_kind() != StatementResultKind::Rows {
-                return execute_non_query(&mut stmt, &parsed)
-                    .map(|response| with_transaction_state(conn, response));
-            }
+        if stmt.result_kind() != StatementResultKind::Rows {
+            return execute_non_query(&mut stmt, &parsed)
+                .map(|response| with_transaction_state(conn, response));
+        }
 
-            let header = Arc::new(build_field_info(&stmt, &portal.result_column_format)?);
-            execute_query(&mut stmt, header)
-        })
+        let header = Arc::new(build_field_info(&stmt, &portal.result_column_format)?);
+        execute_query(&mut stmt, header)
     }
 
     async fn do_describe_statement<C>(
@@ -911,11 +885,7 @@ fn execute_query(
         rows.push(encoder.finish());
         Ok(())
     };
-    let result = turso_macros::funnel_bypass!(
-        id = "pg-nonblocking-step",
-        reason = "the async caller runs this inside tokio::task::block_in_place",
-        stmt.run_with_row_callback(on_row)
-    );
+    let result = run_statement(stmt, on_row);
     if encode_failed {
         stop_statement(stmt)?;
     }
@@ -930,11 +900,7 @@ fn execute_query(
 /// that an autocommit `INSERT ... RETURNING` has already written.
 fn stop_statement(stmt: &mut turso_pg::Statement) -> PgWireResult<()> {
     stmt.interrupt();
-    let result = turso_macros::funnel_bypass!(
-        id = "pg-nonblocking-step",
-        reason = "the async caller runs this inside tokio::task::block_in_place",
-        stmt.run_ignore_rows()
-    );
+    let result = run_statement(stmt, |_| Ok(()));
     match result {
         Err(error) if matches!(error.core_error(), turso_core::LimboError::Interrupt) => Ok(()),
         Err(error) => Err(pg_error(error)),
@@ -947,12 +913,7 @@ fn execute_non_query(
     stmt: &mut turso_pg::Statement,
     parsed: &ParseResult,
 ) -> PgWireResult<Response> {
-    turso_macros::funnel_bypass!(
-        id = "pg-nonblocking-step",
-        reason = "the async caller runs this inside tokio::task::block_in_place",
-        stmt.run_ignore_rows()
-    )
-    .map_err(pg_error)?;
+    run_statement(stmt, |_| Ok(())).map_err(pg_error)?;
 
     let affected = stmt.n_change() as usize;
     // A COMMIT that ended an aborted block performed a rollback; its tag
@@ -962,6 +923,26 @@ fn execute_non_query(
         None => wire_tag(CommandTag::of(parsed), affected),
     };
     Ok(Response::Execution(tag))
+}
+
+/// Runs `stmt` to its end and gives each row to `on_row`. The run can block on
+/// I/O, so it runs inside run_blocking.
+#[turso_macros::funnel(id = "pg-nonblocking-step")]
+fn run_statement(
+    stmt: &mut turso_pg::Statement,
+    on_row: impl FnMut(&turso_core::Row) -> turso_pg::Result<()>,
+) -> turso_pg::Result<()> {
+    run_blocking(|| stmt.run_with_row_callback(on_row))
+}
+
+/// Runs `stmt` until its next row and returns true if it returned a row. The
+/// run can block on I/O, so it runs inside run_blocking.
+#[turso_macros::funnel(id = "pg-nonblocking-step")]
+fn step_statement(stmt: &mut turso_pg::Statement) -> turso_pg::Result<bool> {
+    run_blocking(|| {
+        stmt.run_one_step_blocking(|| Ok(()), || Ok(()))
+            .map(|row| row.is_some())
+    })
 }
 
 fn wire_tag(tag: CommandTag, affected_rows: usize) -> Tag {
@@ -1329,6 +1310,18 @@ where
     }
     client.flush().await?;
     Ok(())
+}
+
+/// Runs synchronous work, such as a statement, from an async handler. On a
+/// multi-thread runtime, block_in_place lets tokio move the other tasks of
+/// this worker to a different thread meanwhile. block_in_place panics on a
+/// current-thread runtime, so there the work runs in place.
+fn run_blocking<R>(work: impl FnOnce() -> R) -> R {
+    let flavor = tokio::runtime::Handle::try_current().map(|handle| handle.runtime_flavor());
+    match flavor {
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(work),
+        _ => work(),
+    }
 }
 
 #[cfg(test)]
