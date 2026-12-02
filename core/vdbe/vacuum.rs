@@ -555,21 +555,16 @@ pub(crate) enum VacuumTargetBuildPhase {
     Init,
     /// Step through schema query to collect rows
     CollectSchemaRows { schema_stmt: Box<crate::Statement> },
+    /// Step through a statement on the target that returns no rows, then
+    /// continue with `next`.
+    RunOnTarget {
+        stmt: Box<crate::Statement>,
+        next: Box<VacuumTargetBuildPhase>,
+    },
     /// Prepare CREATE TABLE statement on the target (idx into tables_to_create)
     PrepareCreateTable { idx: usize },
-    /// Step through CREATE TABLE statement on the target (async)
-    StepCreateTable {
-        target_schema_stmt: Box<crate::Statement>,
-        idx: usize,
-    },
     /// Start copying a table's data
     StartCopyTable { table_idx: usize },
-    /// Delete the rows that the earlier table copies wrote into an
-    /// AUTOINCREMENT counter table on the target.
-    ClearCounterTable {
-        delete_stmt: Box<crate::Statement>,
-        table_idx: usize,
-    },
     /// Prepare the SELECT on the source and the INSERT on the target.
     PrepareCopyRows { table_idx: usize },
     /// Select rows from source table and insert into the target.
@@ -586,18 +581,8 @@ pub(crate) enum VacuumTargetBuildPhase {
     },
     /// Prepare CREATE INDEX statement on the target (idx into indexes_to_create)
     PrepareCreateIndex { idx: usize },
-    /// Step through CREATE INDEX statement on the target.
-    StepCreateIndex {
-        target_schema_stmt: Box<crate::Statement>,
-        idx: usize,
-    },
     /// Prepare post-data schema objects (triggers, views, rootpage = 0 entries)
     PreparePostData { idx: usize },
-    /// Step through post-data CREATE statement on the target.
-    StepPostData {
-        target_schema_stmt: Box<crate::Statement>,
-        idx: usize,
-    },
     /// Finalize database header metadata before committing the target database.
     FinalizeTargetHeader,
     /// Operation complete
@@ -706,16 +691,13 @@ pub(crate) fn vacuum_target_build_step(
             }
 
             VacuumTargetBuildPhase::CollectSchemaRows { mut schema_stmt } => {
-                match schema_stmt.step()? {
-                    crate::StepResult::Row => {
-                        let row = schema_stmt
-                            .row()
-                            .expect("StepResult::Row but row() returned None");
+                match step_build_stmt(&mut schema_stmt)? {
+                    IOResult::Done(Some(row)) => {
                         state.schema_entries.push(SchemaEntry::from_row(row)?);
                         state.phase = VacuumTargetBuildPhase::CollectSchemaRows { schema_stmt };
                         continue;
                     }
-                    crate::StepResult::Done => {
+                    IOResult::Done(None) => {
                         // Classify schema entries into replay phases using rootpage.
                         let (tables_create, tables_copy, indexes_create, post_data) =
                             classify_schema_entries(&state.schema_entries);
@@ -748,17 +730,25 @@ pub(crate) fn vacuum_target_build_step(
                         state.phase = VacuumTargetBuildPhase::PrepareCreateTable { idx: 0 };
                         continue;
                     }
-                    crate::StepResult::IO
-                    | crate::StepResult::Yield
-                    | crate::StepResult::Sleep { .. } => {
-                        let io = schema_stmt
-                            .take_io_completions()
-                            .unwrap_or_else(|| IOCompletions(Completion::new_yield()));
+                    IOResult::IO(io) => {
                         state.phase = VacuumTargetBuildPhase::CollectSchemaRows { schema_stmt };
-                        return Ok(crate::IOResult::IO(io));
+                        return Ok(IOResult::IO(io));
                     }
-                    crate::StepResult::Busy | crate::StepResult::Interrupt => {
-                        return Err(LimboError::Busy.into());
+                }
+            }
+
+            VacuumTargetBuildPhase::RunOnTarget { mut stmt, next } => {
+                match step_build_stmt(&mut stmt)? {
+                    IOResult::Done(Some(_)) => {
+                        unreachable!("VACUUM statement on the target unexpectedly returned a row");
+                    }
+                    IOResult::Done(None) => {
+                        state.phase = *next;
+                        continue;
+                    }
+                    IOResult::IO(io) => {
+                        state.phase = VacuumTargetBuildPhase::RunOnTarget { stmt, next };
+                        return Ok(IOResult::IO(io));
                     }
                 }
             }
@@ -809,40 +799,12 @@ pub(crate) fn vacuum_target_build_step(
                 let target_stmt = state.target_conn.prepare(&sql);
                 state.target_conn.end_nested();
                 let target_stmt = target_stmt?;
-                state.phase = VacuumTargetBuildPhase::StepCreateTable {
-                    target_schema_stmt: Box::new(target_stmt),
-                    idx,
+                state.phase = VacuumTargetBuildPhase::RunOnTarget {
+                    stmt: Box::new(target_stmt),
+                    next: Box::new(VacuumTargetBuildPhase::PrepareCreateTable { idx: idx + 1 }),
                 };
                 continue;
             }
-
-            VacuumTargetBuildPhase::StepCreateTable {
-                mut target_schema_stmt,
-                idx,
-            } => match target_schema_stmt.step()? {
-                crate::StepResult::Row => {
-                    unreachable!("CREATE TABLE statement unexpectedly returned a row");
-                }
-                crate::StepResult::Done => {
-                    state.phase = VacuumTargetBuildPhase::PrepareCreateTable { idx: idx + 1 };
-                    continue;
-                }
-                crate::StepResult::IO
-                | crate::StepResult::Yield
-                | crate::StepResult::Sleep { .. } => {
-                    let io = target_schema_stmt
-                        .take_io_completions()
-                        .unwrap_or_else(|| IOCompletions(Completion::new_yield()));
-                    state.phase = VacuumTargetBuildPhase::StepCreateTable {
-                        target_schema_stmt,
-                        idx,
-                    };
-                    return Ok(crate::IOResult::IO(io));
-                }
-                crate::StepResult::Busy | crate::StepResult::Interrupt => {
-                    return Err(LimboError::Busy.into());
-                }
-            },
 
             // Phase 2: Copy data for all storage-backed tables.
             // Column lists are derived from BTreeTable.columns in the schema,
@@ -890,9 +852,9 @@ pub(crate) fn vacuum_target_build_step(
                     let delete_sql = format!("DELETE FROM \"{escaped_table_name}\"");
                     let delete_stmt =
                         prepare_on_target(&state.target_conn, table_name, &delete_sql)?;
-                    state.phase = VacuumTargetBuildPhase::ClearCounterTable {
-                        delete_stmt: Box::new(delete_stmt),
-                        table_idx,
+                    state.phase = VacuumTargetBuildPhase::RunOnTarget {
+                        stmt: Box::new(delete_stmt),
+                        next: Box::new(VacuumTargetBuildPhase::PrepareCopyRows { table_idx }),
                     };
                     continue;
                 }
@@ -900,34 +862,6 @@ pub(crate) fn vacuum_target_build_step(
                 state.phase = VacuumTargetBuildPhase::PrepareCopyRows { table_idx };
                 continue;
             }
-
-            VacuumTargetBuildPhase::ClearCounterTable {
-                mut delete_stmt,
-                table_idx,
-            } => match delete_stmt.step()? {
-                crate::StepResult::Row => {
-                    unreachable!("DELETE statement unexpectedly returned a row");
-                }
-                crate::StepResult::Done => {
-                    state.phase = VacuumTargetBuildPhase::PrepareCopyRows { table_idx };
-                    continue;
-                }
-                crate::StepResult::IO
-                | crate::StepResult::Yield
-                | crate::StepResult::Sleep { .. } => {
-                    let io = delete_stmt
-                        .take_io_completions()
-                        .unwrap_or_else(|| IOCompletions(Completion::new_yield()));
-                    state.phase = VacuumTargetBuildPhase::ClearCounterTable {
-                        delete_stmt,
-                        table_idx,
-                    };
-                    return Ok(crate::IOResult::IO(io));
-                }
-                crate::StepResult::Busy | crate::StepResult::Interrupt => {
-                    return Err(LimboError::Busy.into());
-                }
-            },
 
             VacuumTargetBuildPhase::PrepareCopyRows { table_idx } => {
                 let entry_ordinal = state.tables_to_copy[table_idx];
@@ -1097,40 +1031,12 @@ pub(crate) fn vacuum_target_build_step(
                 let target_stmt = state.target_conn.prepare(&entry.sql);
                 state.target_conn.end_nested();
                 let target_stmt = target_stmt?;
-                state.phase = VacuumTargetBuildPhase::StepCreateIndex {
-                    target_schema_stmt: Box::new(target_stmt),
-                    idx,
+                state.phase = VacuumTargetBuildPhase::RunOnTarget {
+                    stmt: Box::new(target_stmt),
+                    next: Box::new(VacuumTargetBuildPhase::PrepareCreateIndex { idx: idx + 1 }),
                 };
                 continue;
             }
-
-            VacuumTargetBuildPhase::StepCreateIndex {
-                mut target_schema_stmt,
-                idx,
-            } => match target_schema_stmt.step()? {
-                crate::StepResult::Row => {
-                    unreachable!("CREATE INDEX statement unexpectedly returned a row");
-                }
-                crate::StepResult::Done => {
-                    state.phase = VacuumTargetBuildPhase::PrepareCreateIndex { idx: idx + 1 };
-                    continue;
-                }
-                crate::StepResult::IO
-                | crate::StepResult::Yield
-                | crate::StepResult::Sleep { .. } => {
-                    let io = target_schema_stmt
-                        .take_io_completions()
-                        .unwrap_or_else(|| IOCompletions(Completion::new_yield()));
-                    state.phase = VacuumTargetBuildPhase::StepCreateIndex {
-                        target_schema_stmt,
-                        idx,
-                    };
-                    return Ok(crate::IOResult::IO(io));
-                }
-                crate::StepResult::Busy | crate::StepResult::Interrupt => {
-                    return Err(LimboError::Busy.into());
-                }
-            },
 
             // Phase 4: Create triggers, views, and rootpage=0 schema objects.
             VacuumTargetBuildPhase::PreparePostData { idx } => {
@@ -1143,40 +1049,12 @@ pub(crate) fn vacuum_target_build_step(
                 let entry_ordinal = state.post_data_entries[idx];
                 let entry = &state.schema_entries[entry_ordinal];
                 let target_stmt = prepare_on_target(&state.target_conn, &entry.name, &entry.sql)?;
-                state.phase = VacuumTargetBuildPhase::StepPostData {
-                    target_schema_stmt: Box::new(target_stmt),
-                    idx,
+                state.phase = VacuumTargetBuildPhase::RunOnTarget {
+                    stmt: Box::new(target_stmt),
+                    next: Box::new(VacuumTargetBuildPhase::PreparePostData { idx: idx + 1 }),
                 };
                 continue;
             }
-
-            VacuumTargetBuildPhase::StepPostData {
-                mut target_schema_stmt,
-                idx,
-            } => match target_schema_stmt.step()? {
-                crate::StepResult::Row => {
-                    unreachable!("CREATE statement unexpectedly returned a row");
-                }
-                crate::StepResult::Done => {
-                    state.phase = VacuumTargetBuildPhase::PreparePostData { idx: idx + 1 };
-                    continue;
-                }
-                crate::StepResult::IO
-                | crate::StepResult::Yield
-                | crate::StepResult::Sleep { .. } => {
-                    let io = target_schema_stmt
-                        .take_io_completions()
-                        .unwrap_or_else(|| IOCompletions(Completion::new_yield()));
-                    state.phase = VacuumTargetBuildPhase::StepPostData {
-                        target_schema_stmt,
-                        idx,
-                    };
-                    return Ok(crate::IOResult::IO(io));
-                }
-                crate::StepResult::Busy | crate::StepResult::Interrupt => {
-                    return Err(LimboError::Busy.into());
-                }
-            },
 
             VacuumTargetBuildPhase::FinalizeTargetHeader => {
                 match finalize_vacuum_target_header(&state.target_conn, &config.header_meta)? {
@@ -1198,6 +1076,25 @@ pub(crate) fn vacuum_target_build_step(
                 return Ok(crate::IOResult::Done(()));
             }
         }
+    }
+}
+
+/// Steps `stmt` once. Returns the row it produced, `None` when it is done, or
+/// the completions to wait for before stepping it again.
+fn step_build_stmt(stmt: &mut crate::Statement) -> IOResultOr<Option<&Row>> {
+    match stmt.step()? {
+        crate::StepResult::Row => {
+            let row = stmt.row().expect("StepResult::Row but row() returned None");
+            Ok(IOResult::Done(Some(row)))
+        }
+        crate::StepResult::Done => Ok(IOResult::Done(None)),
+        crate::StepResult::IO | crate::StepResult::Yield | crate::StepResult::Sleep { .. } => {
+            let io = stmt
+                .take_io_completions()
+                .unwrap_or_else(|| IOCompletions(Completion::new_yield()));
+            Ok(IOResult::IO(io))
+        }
+        crate::StepResult::Busy | crate::StepResult::Interrupt => Err(LimboError::Busy.into()),
     }
 }
 
