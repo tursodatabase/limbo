@@ -2235,3 +2235,20 @@ expect {
     2
     2
 }
+
+@requires strict "uses STRICT tables"
+test cmp-case-compares-stored-values {
+    CREATE TYPE lossy_ci(value text) BASE text ENCODE value DECODE lower(value);
+    CREATE TABLE t(id INTEGER PRIMARY KEY, c lossy_ci, d lossy_ci) STRICT;
+    INSERT INTO t VALUES (1, 'A', 'a'), (2, 'a', 'a'), (3, 'b', 'a');
+    SELECT id, CASE c WHEN 'a' THEN 'x' WHEN 'b' THEN 'y' ELSE 'z' END FROM t ORDER BY id;
+    SELECT id, CASE c WHEN d THEN 'same' ELSE 'other' END FROM t ORDER BY id;
+}
+expect {
+    1|z
+    2|x
+    3|y
+    1|other
+    2|same
+    3|other
+}

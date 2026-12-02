@@ -437,39 +437,58 @@ pub(crate) fn translate_in_lhs_for_element(
 }
 
 /// The form in which the left side of the IN list `lhs IN (elements)` and the
-/// elements are compared. A value of a type with a DECODE is compared stored
-/// when it is compared with a string literal, a parameter or another value of
-/// its type in every element, because one register holds it for all of them.
-/// A row value is compared as DECODE returns it.
+/// elements are compared, and the type that `lhs` is stored as when it is
+/// compared stored. A row value is compared as DECODE returns it.
 pub(crate) fn in_list_form(
     lhs: &ast::Expr,
     elements: &[Box<ast::Expr>],
     referenced_tables: Option<&TableReferences>,
     resolver: &Resolver,
 ) -> Result<(ComparedForm, Option<ResolvedType>)> {
-    let decoded = Ok((ComparedForm::Decoded, None));
     if row_value_len(lhs)? > 1 || resolver.schema().type_registry.is_empty() {
-        return decoded;
+        return Ok((ComparedForm::Decoded, None));
     }
     let env = TypeEnv::new(referenced_tables, resolver);
     if !matches!(type_of(lhs, &env), ExprType::Custom { .. }) {
         return Ok((ComparedForm::Stored, None));
     }
+    let common = stored_common_type(
+        lhs,
+        elements.iter().map(|element| element.as_ref()),
+        referenced_tables,
+        resolver,
+    )?;
+    let form = match common {
+        Some(_) => ComparedForm::Stored,
+        None => ComparedForm::Decoded,
+    };
+    Ok((form, common))
+}
+
+/// The type that `value`, a value of a custom type, and each of `others` are
+/// compared as stored, one register holding `value` for all of them. None when
+/// one of the comparisons is not of stored values, or when they differ in type.
+pub(crate) fn stored_common_type<'e>(
+    value: &ast::Expr,
+    others: impl Iterator<Item = &'e ast::Expr>,
+    referenced_tables: Option<&TableReferences>,
+    resolver: &Resolver,
+) -> Result<Option<ResolvedType>> {
     let mut common: Option<ResolvedType> = None;
-    for element in elements {
-        let Some(resolved) = stored_comparison_type(lhs, element, referenced_tables, resolver)?
+    for other in others {
+        let Some(resolved) = stored_comparison_type(value, other, referenced_tables, resolver)?
         else {
-            return decoded;
+            return Ok(None);
         };
         if common
             .as_ref()
             .is_some_and(|seen| seen.leaf().name != resolved.leaf().name)
         {
-            return decoded;
+            return Ok(None);
         }
         common = Some(resolved);
     }
-    Ok((ComparedForm::Stored, common))
+    Ok(common)
 }
 
 /// Translates the arguments of a scalar min or max into `start_reg..`. Their

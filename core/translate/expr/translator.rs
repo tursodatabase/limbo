@@ -759,14 +759,35 @@ fn translate_case_expr(
         referenced_tables,
         resolver,
     )?;
-    if let Some(base_expr) = base {
-        translate_expr(
-            program,
-            referenced_tables,
+    let stored_type = match base {
+        Some(base_expr) => stored_common_type(
             base_expr,
-            base_reg.unwrap(),
+            when_then_pairs.iter().map(|(when, _)| when.as_ref()),
+            referenced_tables,
             resolver,
-        )?;
+        )?,
+        None => None,
+    };
+    if let Some(base_expr) = base {
+        match &stored_type {
+            Some(resolved) => translate_compared_stored(
+                program,
+                referenced_tables,
+                base_expr,
+                resolved,
+                base_reg.unwrap(),
+                resolver,
+            )?,
+            None => {
+                translate_expr(
+                    program,
+                    referenced_tables,
+                    base_expr,
+                    base_reg.unwrap(),
+                    resolver,
+                )?;
+            }
+        }
     };
     for (when_expr, then_expr) in when_then_pairs {
         let when_type = match base {
@@ -777,26 +798,39 @@ fn translate_case_expr(
         };
         // A WHEN value read as a value of the base's type gets its own
         // register, so its conversion is computed once.
-        let when_reg = match when_type {
-            Some(resolved) => {
-                let reg = program.alloc_register();
-                translate_untyped_operand_as(
-                    program,
-                    referenced_tables,
-                    when_expr,
-                    &resolved,
-                    reg,
-                    resolver,
-                )?
-            }
-            None => translate_expr_no_constant_opt(
+        let when_reg = if let Some(resolved) = &stored_type {
+            let reg = program.alloc_register();
+            translate_compared_stored(
                 program,
                 referenced_tables,
                 when_expr,
-                expr_reg,
+                resolved,
+                reg,
                 resolver,
-                NoConstantOptReason::RegisterReuse,
-            )?,
+            )?;
+            reg
+        } else {
+            match when_type {
+                Some(resolved) => {
+                    let reg = program.alloc_register();
+                    translate_untyped_operand_as(
+                        program,
+                        referenced_tables,
+                        when_expr,
+                        &resolved,
+                        reg,
+                        resolver,
+                    )?
+                }
+                None => translate_expr_no_constant_opt(
+                    program,
+                    referenced_tables,
+                    when_expr,
+                    expr_reg,
+                    resolver,
+                    NoConstantOptReason::RegisterReuse,
+                )?,
+            }
         };
         match base_reg {
             // CASE 1 WHEN 0 THEN 0 ELSE 1 becomes 1==0, Ne branch to next clause
