@@ -761,7 +761,7 @@ test fk-child-column-unknown-keeps-spelling {
     CREATE TABLE c(a, FOREIGN KEY("ZZ") REFERENCES p(id));
 }
 expect error {
-    unknown column "ZZ" in foreign key definition
+    (?-i)unknown column "ZZ" in foreign key definition
 }
 
 test fk-child-column-unknown-in-composite-key {
@@ -6239,5 +6239,89 @@ test fk-defer-pragma-cascade-update-keeps-earlier-violation {
 }
 expect error {
     FOREIGN KEY constraint failed
+}
+
+# DROP COLUMN drops a REFERENCES clause of the column with the column.
+test fk-drop-column-drops-its-references-clause {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(a PRIMARY KEY);
+    CREATE TABLE c(a REFERENCES p(a), b);
+    ALTER TABLE c DROP COLUMN a;
+    INSERT INTO c VALUES(5);
+    SELECT b FROM c;
+    PRAGMA foreign_key_list(c);
+}
+expect {
+    5
+}
+
+test fk-drop-column-drops-its-references-clause-in-other-case {
+    CREATE TABLE p(a PRIMARY KEY);
+    CREATE TABLE c(A REFERENCES p(a), b);
+    ALTER TABLE c DROP COLUMN a;
+    PRAGMA foreign_keys=ON;
+    INSERT INTO c VALUES(6);
+    SELECT b FROM c;
+    PRAGMA foreign_key_list(c);
+}
+expect {
+    6
+}
+
+test fk-drop-column-keeps-references-clause-of-other-column {
+    CREATE TABLE p(a PRIMARY KEY);
+    CREATE TABLE c(a REFERENCES p(a), b CONSTRAINT fk_b REFERENCES p(a) ON DELETE CASCADE, x);
+    ALTER TABLE c DROP COLUMN a;
+    SELECT sql LIKE '%(b CONSTRAINT fk_b REFERENCES p(a) ON DELETE CASCADE, x)' FROM sqlite_schema WHERE name = 'c';
+}
+expect {
+    1
+}
+
+test fk-drop-column-refuses-table-constraint {
+    CREATE TABLE p(a PRIMARY KEY);
+    CREATE TABLE c(a, b, FOREIGN KEY(a) REFERENCES p(a));
+    ALTER TABLE c DROP COLUMN A;
+}
+expect error {
+    error in table c after drop column: unknown column "a" in foreign key definition
+}
+
+test fk-drop-column-error-spells-column-as-foreign-key-does {
+    CREATE TABLE p(a PRIMARY KEY);
+    CREATE TABLE c(x, Ab, FOREIGN KEY(aB) REFERENCES p(a));
+    ALTER TABLE c DROP COLUMN AB;
+}
+expect error {
+    (?-i)error in table c after drop column: unknown column "aB" in foreign key definition
+}
+
+test fk-alter-table-keeps-foreign-key-spelling-in-stored-sql {
+    CREATE TABLE p(a PRIMARY KEY);
+    CREATE TABLE c(x, Ab, FOREIGN KEY(aB) REFERENCES p(a));
+    ALTER TABLE c ADD COLUMN z;
+    SELECT instr(sql, 'FOREIGN KEY(aB)') > 0 OR instr(sql, 'FOREIGN KEY (aB)') > 0 FROM sqlite_schema WHERE name = 'c';
+}
+expect {
+    1
+}
+
+test fk-pragma-foreign-key-list-spells-child-column-as-defined {
+    CREATE TABLE p(a PRIMARY KEY);
+    CREATE TABLE c(x, Ab, FOREIGN KEY(aB) REFERENCES p(a));
+    SELECT "from" FROM pragma_foreign_key_list('c');
+}
+expect {
+    Ab
+}
+
+test fk-drop-column-keeps-named-table-constraint {
+    CREATE TABLE p(a PRIMARY KEY);
+    CREATE TABLE c(a, b, CONSTRAINT fk_a FOREIGN KEY(a) REFERENCES p(a));
+    ALTER TABLE c DROP COLUMN b;
+    SELECT sql LIKE '%CONSTRAINT%fk_a%FOREIGN KEY%REFERENCES p(a))' FROM sqlite_schema WHERE name = 'c';
+}
+expect {
+    1
 }
 

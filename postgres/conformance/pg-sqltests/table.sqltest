@@ -1298,6 +1298,39 @@ expect @tursopg error {
     unknown column "nosuch" in foreign key definition
 }
 
+test drop-column-drops-its-references-clause {
+    CREATE TABLE fk_drop_parent (a int PRIMARY KEY);
+    CREATE TABLE fk_drop_child (a int REFERENCES fk_drop_parent (a), b int);
+    ALTER TABLE fk_drop_child DROP COLUMN a;
+    INSERT INTO fk_drop_child VALUES (5);
+    SELECT * FROM fk_drop_child;
+}
+expect {
+    5
+}
+
+test drop-column-drops-its-foreign-key-table-constraint {
+    CREATE TABLE fk_drop_tparent (a int PRIMARY KEY);
+    CREATE TABLE fk_drop_tchild (a int, b int, FOREIGN KEY (a) REFERENCES fk_drop_tparent (a));
+    ALTER TABLE fk_drop_tchild DROP COLUMN a;
+    INSERT INTO fk_drop_tchild VALUES (5);
+    SELECT b, (SELECT count(*) FROM pg_constraint WHERE conname = 'fk_drop_tchild_a_fkey') FROM fk_drop_tchild;
+}
+expect {
+    5|0
+}
+
+test drop-column-drops-a-two-column-foreign-key {
+    CREATE TABLE fk_drop_mparent (a int, b int, PRIMARY KEY (a, b));
+    CREATE TABLE fk_drop_mchild (a int, b int, FOREIGN KEY (a, b) REFERENCES fk_drop_mparent (a, b));
+    ALTER TABLE fk_drop_mchild DROP COLUMN a;
+    INSERT INTO fk_drop_mchild VALUES (5);
+    SELECT b, (SELECT count(*) FROM pg_constraint WHERE conname = 'fk_drop_mchild_a_b_fkey') FROM fk_drop_mchild;
+}
+expect {
+    5|0
+}
+
 test drop-table-refuses-when-a-view-reads-it {
     CREATE TABLE dv_t (id int, a int);
     CREATE VIEW dv_v AS SELECT a FROM dv_t;

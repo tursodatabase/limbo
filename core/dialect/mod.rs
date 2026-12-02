@@ -756,6 +756,12 @@ pub trait Dialect: Send + Sync + 'static {
         LimboError::ParseError(undefined_operator_message(op, operand_types))
     }
 
+    /// What ALTER TABLE DROP COLUMN does with a `FOREIGN KEY (...)` table
+    /// constraint that names the dropped column.
+    fn drop_column_in_table_foreign_key(&self) -> DropColumnInTableForeignKey {
+        DropColumnInTableForeignKey::Refuse
+    }
+
     /// Decides a cast of `operand` to the type `target`, as written. `source`
     /// gives the type of the operand, and is only called by a dialect that
     /// needs it.
@@ -960,6 +966,17 @@ pub enum SortTermMatching {
     /// when output columns with different expressions share that name. Every ORDER BY
     /// term of a SELECT DISTINCT must be an output column.
     Sql92,
+}
+
+/// What ALTER TABLE DROP COLUMN does with a `FOREIGN KEY (...)` table
+/// constraint that names the dropped column. A `REFERENCES` clause in the
+/// definition of the column always goes away with the column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropColumnInTableForeignKey {
+    /// The statement fails, as in SQLite.
+    Refuse,
+    /// The constraint goes away with the column, as in PostgreSQL.
+    DropConstraint,
 }
 
 /// Refuses table SQL stored by the PostgreSQL frontend. The SQL comment that
