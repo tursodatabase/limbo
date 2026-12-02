@@ -1292,8 +1292,8 @@ fn translate_function_call_expr(
                 }
                 program.emit_insn(Insn::Function {
                     constant_mask: 0,
-                    start_reg,
-                    dest: target_register,
+                    start_reg: crate::vdbe::insn::to_u32(start_reg),
+                    dest: crate::vdbe::insn::to_u32(target_register),
                     func: func_ctx,
                 });
                 Ok(target_register)
@@ -1340,8 +1340,8 @@ fn translate_function_call_expr(
                     let start_reg = program.alloc_register();
                     program.emit_insn(Insn::Function {
                         constant_mask: 0,
-                        start_reg,
-                        dest: target_register,
+                        start_reg: crate::vdbe::insn::to_u32(start_reg),
+                        dest: crate::vdbe::insn::to_u32(target_register),
                         func: func_ctx,
                     });
                     Ok(target_register)
@@ -1381,8 +1381,8 @@ fn translate_function_call_expr(
                     let regs = program.alloc_register();
                     program.emit_insn(Insn::Function {
                         constant_mask: 0,
-                        start_reg: regs,
-                        dest: target_register,
+                        start_reg: crate::vdbe::insn::to_u32(regs),
+                        dest: crate::vdbe::insn::to_u32(target_register),
                         func: func_ctx,
                     });
                     Ok(target_register)
@@ -1416,8 +1416,8 @@ fn translate_function_call_expr(
                     }
                     program.emit_insn(Insn::Function {
                         constant_mask: 0,
-                        start_reg: temp_register + 1,
-                        dest: temp_register,
+                        start_reg: crate::vdbe::insn::to_u32(temp_register + 1),
+                        dest: crate::vdbe::insn::to_u32(temp_register),
                         func: func_ctx,
                     });
 
@@ -1580,8 +1580,8 @@ fn translate_function_call_expr(
                     let regs = program.alloc_register();
                     program.emit_insn(Insn::Function {
                         constant_mask: 0,
-                        start_reg: regs,
-                        dest: target_register,
+                        start_reg: crate::vdbe::insn::to_u32(regs),
+                        dest: crate::vdbe::insn::to_u32(target_register),
                         func: func_ctx,
                     });
                     Ok(target_register)
@@ -1594,8 +1594,8 @@ fn translate_function_call_expr(
                     let regs = program.alloc_register();
                     program.emit_insn(Insn::Function {
                         constant_mask: 0,
-                        start_reg: regs,
-                        dest: target_register,
+                        start_reg: crate::vdbe::insn::to_u32(regs),
+                        dest: crate::vdbe::insn::to_u32(target_register),
                         func: func_ctx,
                     });
                     Ok(target_register)
@@ -1613,8 +1613,8 @@ fn translate_function_call_expr(
                     }
                     program.emit_insn(Insn::Function {
                         constant_mask: 0,
-                        start_reg,
-                        dest: target_register,
+                        start_reg: crate::vdbe::insn::to_u32(start_reg),
+                        dest: crate::vdbe::insn::to_u32(target_register),
                         func: func_ctx,
                     });
                     Ok(target_register)
@@ -1639,8 +1639,8 @@ fn translate_function_call_expr(
                     }
                     program.emit_insn(Insn::Function {
                         constant_mask: 0,
-                        start_reg: str_reg,
-                        dest: target_register,
+                        start_reg: crate::vdbe::insn::to_u32(str_reg),
+                        dest: crate::vdbe::insn::to_u32(target_register),
                         func: func_ctx,
                     });
                     Ok(target_register)
@@ -1672,8 +1672,8 @@ fn translate_function_call_expr(
 
                     program.emit_insn(Insn::Function {
                         constant_mask: 0,
-                        start_reg,
-                        dest: target_register,
+                        start_reg: crate::vdbe::insn::to_u32(start_reg),
+                        dest: crate::vdbe::insn::to_u32(target_register),
                         func: func_ctx,
                     });
                     Ok(target_register)
@@ -1706,8 +1706,8 @@ fn translate_function_call_expr(
                     }
                     program.emit_insn(Insn::Function {
                         constant_mask: 0,
-                        start_reg: first_reg,
-                        dest: target_register,
+                        start_reg: crate::vdbe::insn::to_u32(first_reg),
+                        dest: crate::vdbe::insn::to_u32(target_register),
                         func: func_ctx,
                     });
 
@@ -1723,8 +1723,8 @@ fn translate_function_call_expr(
                     let output_register = program.alloc_register();
                     program.emit_insn(Insn::Function {
                         constant_mask: 0,
-                        start_reg: output_register,
-                        dest: output_register,
+                        start_reg: crate::vdbe::insn::to_u32(output_register),
+                        dest: crate::vdbe::insn::to_u32(output_register),
                         func: func_ctx,
                     });
 
@@ -1764,8 +1764,8 @@ fn translate_function_call_expr(
                     )?;
                     program.emit_insn(Insn::Function {
                         constant_mask: 0,
-                        start_reg: str_reg,
-                        dest: target_register,
+                        start_reg: crate::vdbe::insn::to_u32(str_reg),
+                        dest: crate::vdbe::insn::to_u32(target_register),
                         func: func_ctx,
                     });
                     Ok(target_register)
@@ -2049,7 +2049,7 @@ fn translate_function_call_expr(
                 program.emit_insn(Insn::Function {
                     constant_mask: 0,
                     start_reg: 0,
-                    dest: target_register,
+                    dest: crate::vdbe::insn::to_u32(target_register),
                     func: func_ctx,
                 });
                 Ok(target_register)
@@ -3014,7 +3014,7 @@ fn translate_raise_expr(
                             err_code,
                             description: String::new(),
                             on_error: Some(*resolve_type),
-                            description_reg: Some(reg),
+                            description_reg: Some(crate::vdbe::insn::to_u32(reg)),
                         });
                     }
                 },

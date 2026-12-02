@@ -2276,9 +2276,7 @@ impl ExplainState {
 #[derive(Debug, Clone)]
 pub struct PreparedProgram {
     pub max_registers: usize,
-    // we store original indices because we don't want to create new vec from
-    // ProgramBuilder
-    pub insns: Vec<(Insn, usize)>,
+    pub insns: Vec<Insn>,
     pub cursor_ref: Vec<(Option<CursorKey>, CursorType)>,
     pub explain: ExplainInfo,
     pub parameters: crate::parameters::Parameters,
@@ -2542,7 +2540,7 @@ impl Program {
         // Explain the current instruction from the active program.
         // We collect subprograms separately to avoid borrow conflicts with explain_state.
         let (row, subprogram) = if let Some(ref current) = explain_state.current {
-            let (insn, _) = &current.insns[pc];
+            let insn = &current.insns[pc];
             let sub = if let Insn::Program {
                 program: subprogram,
                 ..
@@ -2555,7 +2553,7 @@ impl Program {
             let comment = current.explain.comment_at(state.pc);
             (insn_to_row_with_comment(current, insn, comment), sub)
         } else {
-            let (insn, _) = &self.insns[pc];
+            let insn = &self.insns[pc];
             let sub = if let Insn::Program {
                 program: subprogram,
                 ..
@@ -2622,7 +2620,7 @@ impl Program {
                 return Ok(StepResult::Done);
             }
 
-            let Insn::Explain { p1, p2, detail } = &self.insns[state.pc as usize].0 else {
+            let Insn::Explain { p1, p2, detail } = &self.insns[state.pc as usize] else {
                 state.pc += 1;
                 continue;
             };
@@ -2850,7 +2848,7 @@ impl Program {
                         state.countdown_synced = state.countdown_synced.wrapping_add(1);
                     }
 
-                    let (insn, _) = &insns[state.pc as usize];
+                    let insn = &insns[state.pc as usize];
                     if TRACE {
                         program.trace_step(state, insn, enable_tracing, vdbe_trace);
                     }

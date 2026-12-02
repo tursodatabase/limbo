@@ -321,8 +321,8 @@ pub struct ProgramBuilder {
     /// What `Statement::get_column_type_info` reports for each result column. Only
     /// filled in when custom types are enabled.
     pub result_column_types: Vec<Option<crate::statement::ColumnTypeInfo>>,
-    /// Instruction, the function to execute it with, and its original index in the vector.
-    pub insns: Vec<(Insn, usize)>,
+    /// Bytecode instructions emitted so far.
+    pub insns: Vec<Insn>,
     /// Registry of materialized CTEs, keyed by cte_id.
     /// Used to share materialized data across multiple CTE references via OpenDup.
     materialized_ctes: HashMap<usize, MaterializedCteInfo>,
@@ -1233,7 +1233,7 @@ impl ProgramBuilder {
     pub fn has_emitted_program_call(&self) -> bool {
         self.insns
             .iter()
-            .any(|(insn, _)| matches!(insn, Insn::Program { .. }))
+            .any(|insn| matches!(insn, Insn::Program { .. }))
     }
 
     pub fn extend(&mut self, opts: &ProgramBuilderOpts) {
@@ -1616,7 +1616,7 @@ impl ProgramBuilder {
             self.emit_column_maybe_fused(cursor_id, column, dest, default);
             return;
         }
-        self.insns.push((insn, self.insns.len()));
+        self.insns.push(insn);
     }
 
     /// Whether a Halt or HaltIfNull with these operands raises an error that
@@ -1678,7 +1678,7 @@ impl ProgramBuilder {
         default: Option<Value>,
     ) {
         if self.column_run_fusable(cursor_id) && !self.label_targets_next_insn() {
-            if let Some((prev_insn, _)) = self.insns.last_mut() {
+            if let Some(prev_insn) = self.insns.last_mut() {
                 match prev_insn {
                     Insn::Column {
                         cursor_id: prev_cursor,
@@ -1715,15 +1715,12 @@ impl ProgramBuilder {
             }
         }
 
-        self.insns.push((
-            Insn::Column {
-                cursor_id,
-                column,
-                dest,
-                default,
-            },
-            self.insns.len(),
-        ));
+        self.insns.push(Insn::Column {
+            cursor_id,
+            column,
+            dest,
+            default,
+        });
     }
 
     fn column_run_fusable(&self, cursor_id: CursorID) -> bool {
@@ -1869,7 +1866,7 @@ impl ProgramBuilder {
         self.pop_current_parent_explain();
         if let (Some(cte_id), true) = (cte_id, self.mode.is_explain_query_plan()) {
             let node_ids: Vec<usize> = (insns_start..self.insns.len())
-                .filter(|&i| matches!(self.insns[i].0, Insn::Explain { .. }))
+                .filter(|&i| matches!(self.insns[i], Insn::Explain { .. }))
                 .collect();
             if !node_ids.is_empty() {
                 self.explain
@@ -1892,7 +1889,7 @@ impl ProgramBuilder {
         else {
             return;
         };
-        let (Insn::Explain { p2, .. }, _) = &self.insns[current] else {
+        let Insn::Explain { p2, .. } = &self.insns[current] else {
             unreachable!("current_parent_idx must point to an Explain insn");
         };
         let grandparent = *p2;
@@ -1944,16 +1941,31 @@ impl ProgramBuilder {
             .sum::<usize>()
             .min(len);
         let mut constant = Vec::with_capacity(num_constant);
+        let mut old_to_new = vec![0usize; len];
         let spans = &self.constant_spans;
         let mut span_idx = 0;
-        constant.extend(self.insns.extract_if(.., |&mut (_, idx)| {
+        let mut old_idx = 0;
+        let mut non_const_pos = 0;
+        let mut const_offset = 0;
+        constant.extend(self.insns.extract_if(.., |_| {
+            let idx = old_idx;
+            old_idx += 1;
             // Advance past spans we've completely passed
             while span_idx < spans.len() && spans[span_idx].1 < idx {
                 span_idx += 1;
             }
 
             // Check if current span contains this index
-            span_idx < spans.len() && spans[span_idx].0 <= idx
+            let is_constant = span_idx < spans.len() && spans[span_idx].0 <= idx;
+            if is_constant {
+                // Tag constant indices from the top of usize until non_const_pos is final.
+                old_to_new[idx] = usize::MAX - const_offset;
+                const_offset += 1;
+            } else {
+                old_to_new[idx] = non_const_pos;
+                non_const_pos += 1;
+            }
+            is_constant
         }));
 
         // One more slot for the `Goto` that `epilogue` emits after the constant
@@ -1961,10 +1973,14 @@ impl ProgramBuilder {
         self.insns.reserve_exact(constant.len() + 1);
         self.insns.extend(constant);
 
-        // Build old index -> new position mapping
-        let mut old_to_new = vec![0usize; self.insns.len()];
-        for (new_pos, (_, old_idx)) in self.insns.iter().enumerate() {
-            old_to_new[*old_idx] = new_pos;
+        crate::turso_debug_assert!(
+            non_const_pos + const_offset == len,
+            "constant partition must account for every instruction"
+        );
+        for slot in &mut old_to_new {
+            if *slot >= len {
+                *slot = non_const_pos + (usize::MAX - *slot);
+            }
         }
 
         // A remapped anchor can be smaller than before, so the largest anchor
@@ -1981,13 +1997,13 @@ impl ProgramBuilder {
 
         if self.mode.is_explain_query_plan() {
             for i in 0..self.insns.len() {
-                let (Insn::Explain { p2, .. }, _) = &self.insns[i] else {
+                let Insn::Explain { p2, .. } = &self.insns[i] else {
                     continue;
                 };
 
                 let new_p2 = p2.map(|old| old_to_new[old]);
 
-                let (Insn::Explain { p1, p2, .. }, _) = &mut self.insns[i] else {
+                let Insn::Explain { p1, p2, .. } = &mut self.insns[i] else {
                     unreachable!();
                 };
 
@@ -2079,7 +2095,7 @@ impl ProgramBuilder {
             }
             Ok(())
         };
-        for (insn, _) in self.insns.iter_mut() {
+        for insn in self.insns.iter_mut() {
             match insn {
                 Insn::Init { target_pc } => {
                     resolve(target_pc, "Init")?;
@@ -2812,7 +2828,7 @@ impl ProgramBuilder {
         self.resolve_labels()?;
 
         // Fill in the is_index field on Next and Prev, now that we know all cursor types
-        for (insn, _) in self.insns.iter_mut() {
+        for insn in self.insns.iter_mut() {
             if let Insn::Next {
                 cursor_id,
                 is_index,
@@ -2834,9 +2850,10 @@ impl ProgramBuilder {
         self.parameters.list.dedup();
 
         self.explain.build_ephemeral_cursors(&self.insns);
-        let destroys_btree = self.insns.iter().any(|(insn, _)| {
-            matches!(insn, Insn::Destroy { .. } | Insn::IndexMethodDestroy { .. })
-        });
+        let destroys_btree = self
+            .insns
+            .iter()
+            .any(|insn| matches!(insn, Insn::Destroy { .. } | Insn::IndexMethodDestroy { .. }));
 
         // Mirrors SQLite's: usesStmtJournal = isMultiWrite && mayAbort
         // Statement journals are only needed when a statement writes multiple rows AND could

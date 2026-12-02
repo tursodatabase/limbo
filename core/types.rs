@@ -1227,7 +1227,9 @@ pub enum AggContext {
     /// The layout depends on the aggregate function (see init_agg_payload).
     Builtin(Vec<Value>),
     /// External (extension) aggregates need FFI state that can't be serialized.
-    External(ExternalAggState),
+    /// Boxed because `ExternalAggState` is 56 bytes and rare; keeping it inline
+    /// would inflate every `Register` in the register file.
+    External(Box<ExternalAggState>),
     Native(crate::native_ext::AggregateState),
 }
 

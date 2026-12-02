@@ -772,8 +772,8 @@ pub(super) fn emit_binary_insn(
 
             program.emit_insn(Insn::Function {
                 constant_mask: 0,
-                start_reg: start,
-                dest: target_register,
+                start_reg: crate::vdbe::insn::to_u32(start),
+                dest: crate::vdbe::insn::to_u32(target_register),
                 func: FuncCtx {
                     func: Func::Json(json_func),
                     arg_count: 2,
@@ -803,8 +803,8 @@ pub(super) fn emit_binary_insn(
             let start = contiguous_operands(program, lhs, rhs);
             program.emit_insn(Insn::Function {
                 constant_mask: 0,
-                start_reg: start,
-                dest: target_register,
+                start_reg: crate::vdbe::insn::to_u32(start),
+                dest: crate::vdbe::insn::to_u32(target_register),
                 func: FuncCtx {
                     func,
                     arg_count: 2,
@@ -1072,8 +1072,8 @@ pub(super) fn emit_binary_condition_insn(
 
             program.emit_insn(Insn::Function {
                 constant_mask: 0,
-                start_reg: start,
-                dest: target_register,
+                start_reg: crate::vdbe::insn::to_u32(start),
+                dest: crate::vdbe::insn::to_u32(target_register),
                 func: FuncCtx {
                     func: Func::Json(json_func),
                     arg_count: 2,
@@ -1105,8 +1105,8 @@ pub(super) fn emit_binary_condition_insn(
             let start = contiguous_operands(program, lhs, rhs);
             program.emit_insn(Insn::Function {
                 constant_mask: 0,
-                start_reg: start,
-                dest: target_register,
+                start_reg: crate::vdbe::insn::to_u32(start),
+                dest: crate::vdbe::insn::to_u32(target_register),
                 func: FuncCtx {
                     func,
                     arg_count: 2,

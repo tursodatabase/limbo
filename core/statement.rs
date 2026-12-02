@@ -399,7 +399,7 @@ impl Statement {
     #[cfg(feature = "test_helper")]
     pub fn set_hash_build_mem_budget(&mut self, bytes: usize) -> usize {
         let mut hash_builds = 0;
-        for (insn, _) in &mut Arc::make_mut(&mut self.program.prepared).insns {
+        for insn in &mut Arc::make_mut(&mut self.program.prepared).insns {
             if let vdbe::insn::Insn::HashBuild { data } = insn {
                 data.mem_budget = bytes;
                 hash_builds += 1;
@@ -420,12 +420,12 @@ impl Statement {
         let instructions = program
             .insns
             .iter()
-            .filter(|(insn, _)| match insn {
+            .filter(|insn| match insn {
                 Insn::Function { func, .. } => func.func.needs_collation(),
                 Insn::AggStep { data } => data.func.compares_values(),
                 _ => true,
             })
-            .flat_map(|(insn, _)| {
+            .flat_map(|insn| {
                 insn.collations()
                     .into_iter()
                     .map(move |collation| (format!("{insn:?}"), collation))

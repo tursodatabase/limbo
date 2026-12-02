@@ -1583,7 +1583,7 @@ pub fn emit_cdc_insns(
     program.emit_insn(Insn::Function {
         constant_mask: 0,
         start_reg: 0,
-        dest: turso_cdc_registers + 1,
+        dest: crate::vdbe::insn::to_u32(turso_cdc_registers + 1),
         func: unixepoch_fn_ctx,
     });
 
@@ -1602,8 +1602,8 @@ pub fn emit_cdc_insns(
         };
         program.emit_insn(Insn::Function {
             constant_mask: 0,
-            start_reg: candidate_reg,
-            dest: turso_cdc_registers + 2,
+            start_reg: crate::vdbe::insn::to_u32(candidate_reg),
+            dest: crate::vdbe::insn::to_u32(turso_cdc_registers + 2),
             func: conn_txn_id_fn_ctx,
         });
         change_id_reg = Some(candidate_reg);
@@ -1707,7 +1707,7 @@ pub fn emit_cdc_commit_insns(
     program.emit_insn(Insn::Function {
         constant_mask: 0,
         start_reg: 0,
-        dest: regs + 1,
+        dest: crate::vdbe::insn::to_u32(regs + 1),
         func: unixepoch_fn_ctx,
     });
 
@@ -1722,8 +1722,8 @@ pub fn emit_cdc_commit_insns(
     };
     program.emit_insn(Insn::Function {
         constant_mask: 0,
-        start_reg: minus_one_reg,
-        dest: regs + 2,
+        start_reg: crate::vdbe::insn::to_u32(minus_one_reg),
+        dest: crate::vdbe::insn::to_u32(regs + 2),
         func: conn_txn_id_fn_ctx,
     });
 
@@ -1793,7 +1793,7 @@ pub fn emit_cdc_autocommit_commit(
     program.emit_insn(Insn::Function {
         constant_mask: 0,
         start_reg: 0,
-        dest: autocommit_reg,
+        dest: crate::vdbe::insn::to_u32(autocommit_reg),
         func: is_autocommit_fn_ctx,
     });
 
@@ -1815,8 +1815,8 @@ pub fn emit_cdc_autocommit_commit(
             let txn_id_reg = program.alloc_register();
             program.emit_insn(Insn::Function {
                 constant_mask: 0,
-                start_reg: minus_one_reg,
-                dest: txn_id_reg,
+                start_reg: crate::vdbe::insn::to_u32(minus_one_reg),
+                dest: crate::vdbe::insn::to_u32(txn_id_reg),
                 func: crate::function::FuncCtx {
                     func: Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
                     arg_count: 1,
@@ -1870,8 +1870,8 @@ pub fn emit_cdc_explicit_commit_insns(
     let txn_id_reg = program.alloc_register();
     program.emit_insn(Insn::Function {
         constant_mask: 0,
-        start_reg: minus_one_reg,
-        dest: txn_id_reg,
+        start_reg: crate::vdbe::insn::to_u32(minus_one_reg),
+        dest: crate::vdbe::insn::to_u32(txn_id_reg),
         func: crate::function::FuncCtx {
             func: Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
             arg_count: 1,

@@ -3064,7 +3064,7 @@ mod tests {
         emit_key_change_check(&mut program, 1, 2, &[CollationSeq::BINARY], skip, changed);
 
         assert!(
-            program.insns.iter().any(|(insn, _)| matches!(
+            program.insns.iter().any(|insn| matches!(
                 insn,
                 Insn::Eq {
                     lhs: 1,

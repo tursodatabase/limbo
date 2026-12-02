@@ -247,7 +247,7 @@ impl ExtFunc {
             else {
                 unreachable!("C aggregate requires C callbacks");
             };
-            *accumulator = Register::Aggregate(AggContext::External(ExternalAggState {
+            *accumulator = Register::Aggregate(AggContext::External(Box::new(ExternalAggState {
                 context: *context,
                 state: unsafe { init(*context) },
                 argc: (*argc).max(0) as usize,
@@ -255,7 +255,7 @@ impl ExtFunc {
                 finalize_fn: *finalize,
                 aggregate_destructor: *aggregate_destructor,
                 value_destructor: *value_destructor,
-            }));
+            })));
         }
         let Register::Aggregate(AggContext::External(aggregate)) = accumulator else {
             unreachable!("C aggregate requires C accumulator state");
