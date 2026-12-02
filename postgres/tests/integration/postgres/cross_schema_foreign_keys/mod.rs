@@ -9,17 +9,20 @@
 //! Each test has three parts. `GIVEN` is the state before the statement under
 //! test, `WHEN` is that statement, and `THEN` is its result.
 //!
-//! A test asserts the PostgreSQL 18 result. A test of an open gap has
-//! `tursopg_returns_wrong_result` in its name and asserts the current wrong
-//! tursopg result. A comment above it gives the PostgreSQL result. When you
-//! fix a gap, its test fails: change the assert to the PostgreSQL result and
-//! remove `tursopg_returns_wrong_result` from the name. See
+//! A test asserts the PostgreSQL 18 result. A test of an open gap is named
+//! `gap_<id>_tursopg_returns_wrong_result_<short_title>` and asserts the
+//! current wrong tursopg result. The comment above it gives the gap ID with a
+//! title, and then the PostgreSQL result. When you fix a gap, its test fails:
+//! change the assert to the PostgreSQL result and remove
+//! `tursopg_returns_wrong_result` from the name. See
 //! postgres/CONTRIBUTING.md.
 //!
 //! For some foreign key errors, tursopg gives the PostgreSQL SQLSTATE with
-//! the message of SQLite. `child_writes.rs` and `parent_writes.rs` have the
-//! gap tests of those messages. The other tests assert only the SQLSTATE of
-//! such an error.
+//! the message of SQLite. That is not a gap, because the SQLSTATE decides.
+//! Four tests in `child_writes.rs` and `parent_writes.rs` assert the message
+//! of tursopg, with the PostgreSQL message in a comment above them. When
+//! tursopg gives the PostgreSQL message, these tests fail: change their
+//! asserts. The other tests assert only the SQLSTATE of such an error.
 //!
 //! Run the tests with
 //! `cargo test -p turso_pg_tests --test integration_tests cross_schema_foreign_keys::`.

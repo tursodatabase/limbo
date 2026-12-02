@@ -10,13 +10,13 @@
 use super::{connect_to_users_and_profiles, connect_with_foreign_keys, rows};
 use crate::common::TempDatabase;
 
-// tursopg: SQLSTATE 23503 with the message of SQLite and no DETAIL.
-// PostgreSQL: SQLSTATE 23503 with the message
+// Not a gap: tursopg gives the PostgreSQL SQLSTATE. It gives the message of
+// SQLite and no DETAIL. PostgreSQL gives the message
 // update or delete on table "users" violates foreign key constraint "profiles_user_id_fkey" on table "profiles"
 // and the DETAIL
 // Key (id)=(1) is still referenced from table "profiles".
 #[turso_macros::test]
-fn tursopg_returns_wrong_result_delete_of_a_row_that_another_schema_references(db: TempDatabase) {
+fn delete_of_a_row_that_another_schema_references_fails(db: TempDatabase) {
     // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
     let conn = connect_to_users_and_profiles(&db);
 
@@ -101,13 +101,13 @@ fn delete_of_a_parent_is_accepted_after_truncate_of_the_child_table(db: TempData
     assert_eq!(rows(&conn, "SELECT id FROM auth.users"), "2");
 }
 
-// tursopg: SQLSTATE 23503 with the message of SQLite and no DETAIL.
-// PostgreSQL: SQLSTATE 23503 with the message
+// Not a gap: tursopg gives the PostgreSQL SQLSTATE. It gives the message of
+// SQLite and no DETAIL. PostgreSQL gives the message
 // update or delete on table "users" violates foreign key constraint "profiles_user_id_fkey" on table "profiles"
 // and the DETAIL
 // Key (id)=(1) is still referenced from table "profiles".
 #[turso_macros::test]
-fn tursopg_returns_wrong_result_update_of_a_key_that_another_schema_references(db: TempDatabase) {
+fn update_of_a_key_that_another_schema_references_fails(db: TempDatabase) {
     // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
     let conn = connect_to_users_and_profiles(&db);
 
@@ -181,13 +181,14 @@ fn upsert_of_a_referenced_row_that_keeps_its_key_is_accepted(db: TempDatabase) {
     assert_eq!(rows(&conn, "SELECT id, user_id FROM profiles"), "10|1");
 }
 
+// D-51: delete of a row referenced with ON DELETE RESTRICT
 // tursopg: SQLSTATE 23503 with the message of SQLite and no DETAIL.
 // PostgreSQL: SQLSTATE 23001 with the message
 // update or delete on table "users" violates RESTRICT setting of foreign key constraint "profiles_user_id_fkey" on table "profiles"
 // and the DETAIL
 // Key (id)=(1) is referenced from table "profiles".
 #[turso_macros::test]
-fn tursopg_returns_wrong_result_delete_of_a_row_referenced_with_on_delete_restrict(
+fn gap_d_51_tursopg_returns_wrong_result_delete_of_a_row_referenced_with_on_delete_restrict(
     db: TempDatabase,
 ) {
     // GIVEN: a profile in `public` that references user 1 in `auth` with
@@ -216,6 +217,7 @@ fn tursopg_returns_wrong_result_delete_of_a_row_referenced_with_on_delete_restri
     assert_eq!(rows(&conn, "SELECT id FROM auth.users"), "1");
 }
 
+// D-52: TRUNCATE of a table that a foreign key references
 // tursopg: SQLSTATE 23503 with the message of SQLite.
 // PostgreSQL: SQLSTATE 0A000 with the message
 // cannot truncate a table referenced in a foreign key constraint
@@ -224,7 +226,7 @@ fn tursopg_returns_wrong_result_delete_of_a_row_referenced_with_on_delete_restri
 // and the HINT
 // Truncate table "profiles" at the same time, or use TRUNCATE ... CASCADE.
 #[turso_macros::test]
-fn tursopg_returns_wrong_result_truncate_of_a_table_that_another_schema_references(
+fn gap_d_52_tursopg_returns_wrong_result_truncate_of_a_table_that_another_schema_references(
     db: TempDatabase,
 ) {
     // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.

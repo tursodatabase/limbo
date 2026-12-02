@@ -135,11 +135,14 @@ fn rollback_restores_the_rows_that_a_cascade_deleted_in_another_schema(db: TempD
     assert_eq!(rows(&conn, "SELECT id, user_id FROM profiles"), "10|1");
 }
 
+// E-115: DEFERRABLE foreign key
 // tursopg: SQLSTATE 0A000, a DEFERRABLE constraint is not supported.
 // PostgreSQL: creates the table. A transaction can then insert a profile
 // before its user, and COMMIT checks the foreign key.
 #[turso_macros::test]
-fn tursopg_returns_wrong_result_deferrable_foreign_key_to_another_schema(db: TempDatabase) {
+fn gap_e_115_tursopg_returns_wrong_result_deferrable_foreign_key_to_another_schema(
+    db: TempDatabase,
+) {
     // GIVEN: a `users` table in `auth`.
     let conn = connect_with_foreign_keys(&db);
     conn.execute(

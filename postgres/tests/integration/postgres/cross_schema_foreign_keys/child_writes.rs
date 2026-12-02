@@ -97,13 +97,13 @@ fn update_of_a_foreign_key_to_a_missing_parent_fails(db: TempDatabase) {
     assert_eq!(rows(&conn, "SELECT id, user_id FROM profiles"), "10|1");
 }
 
-// tursopg: SQLSTATE 23503 with the message of SQLite and no DETAIL.
-// PostgreSQL: SQLSTATE 23503 with the message
+// Not a gap: tursopg gives the PostgreSQL SQLSTATE. It gives the message of
+// SQLite and no DETAIL. PostgreSQL gives the message
 // insert or update on table "profiles" violates foreign key constraint "profiles_user_id_fkey"
 // and the DETAIL
 // Key (user_id)=(99) is not present in table "users".
 #[turso_macros::test]
-fn tursopg_returns_wrong_result_insert_of_several_rows_with_one_missing_parent(db: TempDatabase) {
+fn insert_of_several_rows_with_one_missing_parent_stores_none(db: TempDatabase) {
     // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
     let conn = connect_to_users_and_profiles(&db);
 
@@ -121,13 +121,13 @@ fn tursopg_returns_wrong_result_insert_of_several_rows_with_one_missing_parent(d
     assert_eq!(rows(&conn, "SELECT id, user_id FROM profiles"), "10|1");
 }
 
-// tursopg: SQLSTATE 23503 with the message of SQLite and no DETAIL.
-// PostgreSQL: SQLSTATE 23503 with the message
+// Not a gap: tursopg gives the PostgreSQL SQLSTATE. It gives the message of
+// SQLite and no DETAIL. PostgreSQL gives the message
 // insert or update on table "profiles" violates foreign key constraint "profiles_user_id_fkey"
 // and the DETAIL
 // Key (user_id)=(99) is not present in table "users".
 #[turso_macros::test]
-fn tursopg_returns_wrong_result_insert_from_a_query_with_one_missing_parent(db: TempDatabase) {
+fn insert_from_a_query_with_one_missing_parent_stores_none(db: TempDatabase) {
     // GIVEN: users 1 and 2 in `auth`, and a staging table with a profile of
     // user 2 and a profile of user 99, who does not exist.
     let conn = connect_to_users_and_profiles(&db);
