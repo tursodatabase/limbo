@@ -244,7 +244,7 @@ fn check_gap_test(
                         .to_string(),
                 );
             }
-            Some(SkipCondition::Mvcc | SkipCondition::Sqlite | SkipCondition::Debug) => {}
+            Some(SkipCondition::Mvcc | SkipCondition::Sqlite) => {}
         }
     }
     // The postgres and tursopg backends have no capabilities, so a requirement
