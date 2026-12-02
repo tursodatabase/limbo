@@ -33,3 +33,61 @@ test drop-column-named-by-table-check-and-foreign-key {
 expect error {
     error in table t after drop column: unknown column "a" in foreign key definition
 }
+
+# A CHECK constraint can name a column called rowid, oid or _rowid_. When the
+# table has a rowid, this name refers to the rowid after the column is dropped,
+# so SQLite allows the drop and keeps the CHECK constraint.
+
+@cross-check-integrity
+test drop-column-named-rowid-used-by-table-check {
+    CREATE TABLE t(rowid, b, CHECK(b > rowid));
+    INSERT INTO t VALUES(0, 5);
+    ALTER TABLE t DROP COLUMN rowid;
+    INSERT INTO t VALUES(5);
+    SELECT rowid, * FROM t;
+}
+expect {
+    1|5
+    2|5
+}
+
+@cross-check-integrity
+test drop-column-named-rowid-check-uses-rowid-after-drop {
+    CREATE TABLE t(rowid, b, CHECK(b > rowid));
+    ALTER TABLE t DROP COLUMN rowid;
+    INSERT INTO t(rowid, b) VALUES(10, 5);
+}
+expect error {
+    CHECK constraint failed
+}
+
+@cross-check-integrity
+test drop-column-named-oid-in-other-case-used-by-table-check {
+    CREATE TABLE t(OID, b, CHECK(b > oid));
+    ALTER TABLE t DROP COLUMN oid;
+    INSERT INTO t VALUES(5);
+    SELECT oid, * FROM t;
+}
+expect {
+    1|5
+}
+
+@cross-check-integrity
+test drop-column-named-oid-next-to-column-named-rowid {
+    CREATE TABLE t(rowid, oid, b, CHECK(b > oid));
+    ALTER TABLE t DROP COLUMN oid;
+    INSERT INTO t VALUES(1, 5);
+    SELECT * FROM t;
+}
+expect {
+    1|5
+}
+
+@cross-check-integrity
+test drop-column-named-rowid-of-without-rowid-table-used-by-check {
+    CREATE TABLE t(rowid, b, c PRIMARY KEY, CHECK(b > rowid)) WITHOUT ROWID;
+    ALTER TABLE t DROP COLUMN rowid;
+}
+expect error {
+    error in table t after drop column: no such column: rowid
+}
