@@ -32,6 +32,51 @@ expect {
     0
 }
 
+test drop-type-quoted-name {
+    CREATE TYPE "cents"(value integer) BASE integer ENCODE value * 100 DECODE value / 100;
+    DROP TYPE "cents";
+    CREATE TYPE "Cents2"(value integer) BASE integer ENCODE value * 100 DECODE value / 100;
+    DROP TYPE cents2;
+    CREATE TYPE [br] AS STRUCT(x INT);
+    DROP TYPE `BR`;
+    SELECT count(*) FROM __turso_internal_types;
+}
+expect {
+    0
+}
+
+@requires strict "uses STRICT tables"
+test create-type-quoted-name-with-space {
+    CREATE TYPE "my type"(value text) BASE text ENCODE value || '!' DECODE value;
+    CREATE TABLE t(a "my type") STRICT;
+    INSERT INTO t VALUES ('ab');
+    SELECT a FROM t;
+}
+expect {
+    ab!
+}
+
+test create-type-quoted-builtin-name {
+    CREATE TYPE "Blob" AS STRUCT(x INT);
+}
+expect error {
+    cannot create type "blob": name is a built-in type
+}
+
+test create-type-empty-quoted-name {
+    CREATE TYPE "" BASE integer ENCODE value*10 DECODE value/10;
+}
+expect error {
+    type name cannot be empty
+}
+
+test create-type-empty-single-quoted-name {
+    CREATE TYPE '' AS STRUCT(x INT);
+}
+expect error {
+    type name cannot be empty
+}
+
 @requires strict "uses STRICT tables"
 test drop-type-if-exists {
     DROP TYPE IF EXISTS nonexistent;

@@ -767,7 +767,7 @@ fn translate_other_statement(
                 bail_parse_error!("Custom types require --experimental-custom-types flag");
             }
             schema::translate_create_type(
-                &type_name,
+                type_name.as_str(),
                 &body,
                 if_not_exists,
                 resolver,
@@ -787,7 +787,7 @@ fn translate_other_statement(
                 bail_parse_error!("Custom types require --experimental-custom-types flag");
             }
             schema::translate_create_domain(
-                &domain_name,
+                domain_name.as_str(),
                 &base_type,
                 not_null,
                 &constraints,
@@ -806,7 +806,12 @@ fn translate_other_statement(
                 bail_parse_error!("Custom types require --experimental-custom-types flag");
             }
             schema::translate_drop_type(
-                &type_name, if_exists, false, resolver, connection, program,
+                type_name.as_str(),
+                if_exists,
+                false,
+                resolver,
+                connection,
+                program,
             )?
         }
         ast::Stmt::DropDomain {
@@ -817,7 +822,7 @@ fn translate_other_statement(
                 bail_parse_error!("Custom types require --experimental-custom-types flag");
             }
             schema::translate_drop_type(
-                &domain_name,
+                domain_name.as_str(),
                 if_exists,
                 true,
                 resolver,

@@ -2901,6 +2901,11 @@ pub fn translate_create_type(
     if is_base_type {
         bail_parse_error!("cannot create type \"{normalized_name}\": name is a built-in type");
     }
+    // A column with no declared type has the empty type name, so a type
+    // with that name would apply to all such columns.
+    if normalized_name.is_empty() {
+        bail_parse_error!("type name cannot be empty");
+    }
 
     // Check if type already exists
     if resolver
@@ -3281,6 +3286,11 @@ pub fn translate_create_domain(
     if is_base_type {
         bail_parse_error!("cannot create domain \"{normalized_name}\": name is a built-in type");
     }
+    // A column with no declared type has the empty type name, so a domain
+    // with that name would apply to all such columns.
+    if normalized_name.is_empty() {
+        bail_parse_error!("domain name cannot be empty");
+    }
 
     // Check if type/domain already exists
     if resolver
@@ -3339,7 +3349,10 @@ pub fn translate_create_domain(
 
     // Build the CREATE DOMAIN SQL for persistence
     let sql = {
-        let mut s = format!("CREATE DOMAIN {normalized_name} AS {base_type}");
+        let mut s = format!(
+            "CREATE DOMAIN {} AS {base_type}",
+            crate::util::quote_identifier(&normalized_name)
+        );
         if let Some(ref def) = default {
             s.push_str(&format!(" DEFAULT {def}"));
         }

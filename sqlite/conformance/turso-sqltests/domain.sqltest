@@ -384,6 +384,61 @@ expect error {
 }
 
 @requires custom_types "uses CREATE DOMAIN"
+test domain-drop-quoted-name {
+    CREATE DOMAIN "pos" AS integer CHECK (value > 0);
+    DROP DOMAIN pos;
+    CREATE DOMAIN pos AS text;
+    DROP DOMAIN "POS";
+    SELECT count(*) FROM __turso_internal_types;
+}
+expect {
+    0
+}
+
+@requires custom_types "uses CREATE DOMAIN"
+test domain-quoted-builtin-name {
+    CREATE TABLE old(a INT) STRICT;
+    CREATE DOMAIN "INT" AS text CHECK (value LIKE 'x%');
+}
+expect error {
+    cannot create domain "int": name is a built-in type
+}
+
+@requires custom_types "uses CREATE DOMAIN"
+test domain-quoted-builtin-name-mixed-case {
+    CREATE DOMAIN "Integer" AS integer;
+}
+expect error {
+    cannot create domain "integer": name is a built-in type
+}
+
+@requires custom_types "uses CREATE DOMAIN"
+test domain-empty-quoted-name {
+    CREATE DOMAIN "" AS integer CHECK (value > 0);
+}
+expect error {
+    domain name cannot be empty
+}
+
+@requires custom_types "uses CREATE DOMAIN"
+test domain-empty-backquoted-name {
+    CREATE DOMAIN `` AS integer;
+}
+expect error {
+    domain name cannot be empty
+}
+
+@requires custom_types "uses CREATE DOMAIN"
+test domain-quoted-constraint-name {
+    CREATE DOMAIN posint AS integer CONSTRAINT "must be positive" CHECK (value > 0);
+    CREATE TABLE t1(x posint) STRICT;
+    INSERT INTO t1 VALUES (-1);
+}
+expect error {
+    CHECK constraint failed: must be positive
+}
+
+@requires custom_types "uses CREATE DOMAIN"
 test domain-drop-table-dep-ok {
     CREATE DOMAIN drop_d AS integer;
     CREATE TABLE t1(x drop_d) STRICT;

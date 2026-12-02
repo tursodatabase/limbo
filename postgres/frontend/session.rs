@@ -1769,7 +1769,7 @@ fn creates_type_with_free_name(conn: &Connection, stmt: &ast::Stmt) -> bool {
         return false;
     };
     conn.current_schema()
-        .get_type_def_unchecked(type_name)
+        .get_type_def_unchecked(type_name.as_str())
         .is_none()
 }
 

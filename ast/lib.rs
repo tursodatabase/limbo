@@ -213,7 +213,7 @@ pub enum Stmt {
         /// `IF NOT EXISTS`
         if_not_exists: bool,
         /// type name
-        type_name: String,
+        type_name: Name,
         /// type body
         body: CreateTypeBody,
     },
@@ -240,7 +240,7 @@ pub enum Stmt {
         /// `IF NOT EXISTS`
         if_not_exists: bool,
         /// domain name
-        domain_name: String,
+        domain_name: Name,
         /// base type (primitive or another domain/custom type)
         base_type: String,
         /// default expression
@@ -311,14 +311,14 @@ pub enum Stmt {
         /// `IF EXISTS`
         if_exists: bool,
         /// type name
-        type_name: String,
+        type_name: Name,
     },
     /// `DROP DOMAIN`
     DropDomain {
         /// `IF EXISTS`
         if_exists: bool,
         /// domain name
-        domain_name: String,
+        domain_name: Name,
     },
     /// `INSERT`
     Insert {
@@ -1825,7 +1825,7 @@ pub struct TypeParam {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DomainConstraint {
     /// CONSTRAINT name (optional)
-    pub name: Option<String>,
+    pub name: Option<Name>,
     /// CHECK expression using `value` placeholder
     pub check: Box<Expr>,
 }

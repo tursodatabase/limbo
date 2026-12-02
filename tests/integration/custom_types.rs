@@ -607,6 +607,53 @@ mod tests {
         assert_eq!(rows, vec![("neg".to_string(),)]);
     }
 
+    /// Quoted type and domain names are stored without their quotes, so the
+    /// stored SQL loads again after reopening and a DROP that spells the name
+    /// differently removes the stored row.
+    #[test]
+    fn test_quoted_type_names_persist_across_reopen() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("quoted_type_names_reopen.db");
+        let opts = turso_core::DatabaseOpts::new().with_custom_types(true);
+
+        {
+            let db = TempDatabase::new_with_existent_with_opts(&path, opts);
+            let conn = db.connect_limbo();
+            conn.execute(
+                "CREATE DOMAIN \"my dom\" AS integer CONSTRAINT \"is pos\" CHECK (value > 0)",
+            )
+            .unwrap();
+            conn.execute(
+                "CREATE TYPE \"My Cents\" BASE integer ENCODE value * 100 DECODE value / 100",
+            )
+            .unwrap();
+            conn.execute("CREATE DOMAIN \"pos\" AS integer CHECK (value > 0)")
+                .unwrap();
+            conn.execute("CREATE TABLE t(a \"my dom\", b \"my cents\") STRICT")
+                .unwrap();
+            conn.execute("DROP DOMAIN pos").unwrap();
+            conn.close().unwrap();
+        }
+
+        let db = TempDatabase::new_with_existent_with_opts(&path, opts);
+        let conn = db.connect_limbo();
+        let names: Vec<(String,)> =
+            conn.exec_rows("SELECT name FROM __turso_internal_types ORDER BY name");
+        assert_eq!(
+            names,
+            vec![("my cents".to_string(),), ("my dom".to_string(),)]
+        );
+        let err = conn.execute("INSERT INTO t VALUES (-1, 1)").unwrap_err();
+        assert!(
+            err.to_string().contains("CHECK constraint failed: is pos"),
+            "{err}"
+        );
+        conn.execute("INSERT INTO t VALUES (1, 42)").unwrap();
+        let rows: Vec<(i64, i64)> = conn.exec_rows("SELECT a, b FROM t");
+        assert_eq!(rows, vec![(1, 42)]);
+        conn.execute("CREATE DOMAIN pos AS text").unwrap();
+    }
+
     /// Indexes on custom-type columns must keep their order after reopening:
     /// the stored-value order of a user type, and numeric's own order, both for
     /// column indexes and for expression indexes.

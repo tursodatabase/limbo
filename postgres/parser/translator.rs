@@ -1838,11 +1838,11 @@ impl PostgreSQLTranslator {
             }),
             ObjectType::ObjectType => Ok(ast::Stmt::DropType {
                 if_exists: drop.missing_ok,
-                type_name: qualified_name.name.as_str().to_string(),
+                type_name: qualified_name.name,
             }),
             ObjectType::ObjectDomain => Ok(ast::Stmt::DropDomain {
                 if_exists: drop.missing_ok,
-                domain_name: qualified_name.name.as_str().to_string(),
+                domain_name: qualified_name.name,
             }),
             ObjectType::ObjectSequence => Ok(ast::Stmt::DropSequence {
                 if_exists: drop.missing_ok,
@@ -6196,7 +6196,7 @@ impl PostgreSQLTranslator {
                         let name = if constraint.conname.is_empty() {
                             None
                         } else {
-                            Some(constraint.conname.clone())
+                            Some(exact_name(constraint.conname.clone()))
                         };
                         constraints.push(ast::DomainConstraint {
                             name,
@@ -6219,7 +6219,7 @@ impl PostgreSQLTranslator {
 
         Ok(ast::Stmt::CreateDomain {
             if_not_exists: false,
-            domain_name,
+            domain_name: exact_name(domain_name),
             base_type,
             default,
             not_null,
@@ -7913,7 +7913,7 @@ fn translate_create_enum(
 
     Ok(ast::Stmt::CreateType {
         if_not_exists: false,
-        type_name,
+        type_name: exact_name(type_name),
         body: ast::CreateTypeBody::Enum {
             labels,
             identity: None,

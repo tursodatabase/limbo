@@ -208,10 +208,10 @@ pub fn check_statement_privileges(
             PermissionDenied::owner(Action::Alter, Object::Type(type_name.to_string()))
         }
         ast::Stmt::DropType { type_name, .. } => {
-            PermissionDenied::owner(Action::Drop, Object::Type(type_name.to_string()))
+            PermissionDenied::owner(Action::Drop, Object::Type(type_name.as_str().to_string()))
         }
         ast::Stmt::DropDomain { domain_name, .. } => {
-            PermissionDenied::owner(Action::Drop, Object::Type(domain_name.to_string()))
+            PermissionDenied::owner(Action::Drop, Object::Type(domain_name.as_str().to_string()))
         }
         ast::Stmt::DropSequence { seq_name, .. } => {
             let namespace = crate::translate::sequence::sequence_namespace(seq_name, resolver)
