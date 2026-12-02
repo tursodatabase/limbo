@@ -26,20 +26,26 @@ pub fn index_expression_position(
     expr: &ast::Expr,
     table_reference: &JoinedTable,
 ) -> Option<usize> {
-    (0..index.columns.len())
-        .position(|pos| schema_expr_is(index.index_column_expr(pos), expr, table_reference))
+    (0..index.columns.len()).position(|pos| {
+        let key = index.index_column_expr(pos);
+        schema_expr_is(
+            key.expect("the planner reads only a usable index"),
+            expr,
+            table_reference,
+        )
+    })
 }
 
 /// Whether `schema_expr`, a stored bound expression of `table_reference`'s
-/// schema, is the bound expression `expr` of the statement. An expression
-/// that does not bind is no expression of a statement.
+/// schema, is the bound expression `expr` of the statement.
 pub fn schema_expr_is(
-    schema_expr: Result<Option<&ast::Expr>>,
+    schema_expr: Option<&ast::Expr>,
     expr: &ast::Expr,
     table_reference: &JoinedTable,
 ) -> bool {
-    matches!(schema_expr, Ok(Some(schema_expr))
-        if schema_expr_is_equivalent(schema_expr, table_reference.internal_id, expr))
+    schema_expr.is_some_and(|schema_expr| {
+        schema_expr_is_equivalent(schema_expr, table_reference.internal_id, expr)
+    })
 }
 
 /// Determine whether an expression references columns from exactly one table

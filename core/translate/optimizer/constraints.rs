@@ -1834,13 +1834,9 @@ pub(super) fn partial_index_predicate_terms(
     table_reference: &JoinedTable,
     query_where_clause: &[WhereTerm],
 ) -> Option<SmallVec<[usize; 4]>> {
-    // A WHERE clause that does not bind makes the index not usable. A
-    // statement that writes the table returns the error. Before the schema
-    // stored bound expressions, each statement bound the clause and handled the
-    // error so.
     let index_where = index
         .bound_where_clause()
-        .ok()?
+        .expect("the planner reads only a usable index")
         .expect("partial_index_predicate_terms requires a partial index");
     let usable_terms = || {
         query_where_clause
@@ -1919,19 +1915,13 @@ pub fn estimate_partial_index_where_selectivity(
     schema: &Schema,
     available_indexes: &AvailableIndexes,
     params: &CostModelParams,
-) -> Option<f64> {
+) -> f64 {
     let where_expr = index
         .bound_where_clause()
-        .ok()?
+        .expect("the planner reads only a usable index")
         .expect("estimate_partial_index_where_selectivity requires a partial index");
     let bound = bound_to_table(where_expr, table_reference.internal_id);
-    Some(estimate_bound_expr_selectivity(
-        &bound,
-        table_reference,
-        schema,
-        available_indexes,
-        params,
-    ))
+    estimate_bound_expr_selectivity(&bound, table_reference, schema, available_indexes, params)
 }
 
 fn estimate_bound_expr_selectivity(
