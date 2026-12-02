@@ -3240,6 +3240,10 @@ impl BTreeCursor {
     /// Insert a record into the btree.
     /// If the insert operation overflows the page, it will be split and the btree will be balanced.
     #[cfg_attr(debug_assertions, instrument(skip_all, level = Level::DEBUG))]
+    #[spec(
+        requires: !matches!(self.state, CursorState::None) || self.index_insert_slot_fits(bkey),
+        ensures: |out| !matches!(out, Ok(IOResult::Done(_))) || self.index_insert_landed(bkey),
+    )]
     fn insert_into_page(&mut self, bkey: &BTreeKey) -> IOResultOr<()> {
         let record = bkey
             .get_record()
@@ -3465,6 +3469,86 @@ impl BTreeCursor {
             self.state = CursorState::None;
         }
         ret
+    }
+
+    /// The loaded index page at the top of the stack, the key info of the index, and the cell
+    /// index of the cursor. Returns None for a table B-tree or when the top page is not loaded.
+    /// Only the specs use this function.
+    #[cfg(anodized_panic)]
+    fn spec_top_index_page(&self) -> Option<(&PageContent, &[crate::types::KeyInfo], i32)> {
+        let key_info = &self.index_info.as_ref()?.key_info;
+        let level = usize::try_from(self.stack.current_page).ok()?;
+        let page = self.stack.stack[level].as_ref()?;
+        if !page.is_loaded() || !page.is_index().ok()? {
+            return None;
+        }
+        Some((
+            page.get_contents(),
+            key_info,
+            self.stack.node_states[level].cell_idx,
+        ))
+    }
+
+    /// Returns true when an index key can go into the slot of the cursor: the cell before the
+    /// slot is less than the key and the cell at the slot is not less than the key. The insert
+    /// code puts the new cell at the slot and does not seek, so the slot must be correct.
+    /// A cell with overflow pages is not compared. Only the specs use this function.
+    #[cfg(anodized_panic)]
+    fn index_insert_slot_fits(&self, bkey: &BTreeKey) -> bool {
+        let (BTreeKey::IndexKey(record), Some((page, key_info, cell_idx))) =
+            (bkey, self.spec_top_index_page())
+        else {
+            return true;
+        };
+        let usable_space = self.usable_space();
+        let key = record.get_payload();
+        let slot = cell_idx.max(0) as usize;
+        let cmp_at = |idx: usize| {
+            index_cell_local_payload(page, idx, usable_space)
+                .and_then(|cell| cmp_index_payloads(key, cell, key_info))
+        };
+        slot <= page.cell_count()
+            && (slot == 0 || cmp_at(slot - 1).is_none_or(|ord| ord == Ordering::Greater))
+            && (slot == page.cell_count()
+                || cmp_at(slot).is_none_or(|ord| ord != Ordering::Greater))
+    }
+
+    /// Returns true when, after an index insert, the cursor points at a cell equal to the key
+    /// and the cells of its page are in strictly increasing key order. A cell with overflow
+    /// pages is not compared. Only the specs use this function.
+    ///
+    /// The function does not check uniqueness: the VDBE checks it before the insert, and an
+    /// MVCC checkpoint writes index rows in key order, so it can insert a key of a unique index
+    /// before it deletes the old row with the same key columns.
+    #[cfg(anodized_panic)]
+    fn index_insert_landed(&self, bkey: &BTreeKey) -> bool {
+        let BTreeKey::IndexKey(record) = bkey else {
+            return true;
+        };
+        let Some((page, key_info, cell_idx)) = self.spec_top_index_page() else {
+            return true;
+        };
+        let usable_space = self.usable_space();
+        let key = record.get_payload();
+        let Ok(idx) = usize::try_from(cell_idx) else {
+            return false;
+        };
+        if idx >= page.cell_count() {
+            return false;
+        }
+        let cells: Vec<Option<&[u8]>> = (0..page.cell_count())
+            .map(|i| index_cell_local_payload(page, i, usable_space))
+            .collect();
+        let sorted = cells.windows(2).all(|pair| match (pair[0], pair[1]) {
+            (Some(a), Some(b)) => {
+                cmp_index_payloads(a, b, key_info).is_none_or(|ord| ord == Ordering::Less)
+            }
+            _ => true,
+        });
+        let at_key = cells[idx]
+            .and_then(|cell| cmp_index_payloads(key, cell, key_info))
+            .is_none_or(|ord| ord == Ordering::Equal);
+        sorted && at_key
     }
 
     /// Balance a leaf page.
@@ -11223,6 +11307,34 @@ fn page_cells_match(
             len == cell.len().max(MINIMUM_CELL_SIZE)
                 && page.as_ptr().get(start..start + cell.len()) == Some(cell.as_slice())
         })
+}
+
+/// The local payload of index cell `idx` of `page`. Returns None if the cell is not an index
+/// cell, cannot be parsed, or has overflow pages. Only the specs use this function.
+#[cfg(anodized_panic)]
+fn index_cell_local_payload(page: &PageContent, idx: usize, usable_space: usize) -> Option<&[u8]> {
+    match page.cell_get(idx, usable_space).ok()? {
+        BTreeCell::IndexLeafCell(crate::storage::sqlite3_ondisk::IndexLeafCell {
+            payload,
+            first_overflow_page: None,
+            ..
+        })
+        | BTreeCell::IndexInteriorCell(IndexInteriorCell {
+            payload,
+            first_overflow_page: None,
+            ..
+        }) => Some(payload),
+        _ => None,
+    }
+}
+
+/// Compares two index record payloads column by column with `key_info`. Returns None if a
+/// payload cannot be parsed. Only the specs use this function.
+#[cfg(anodized_panic)]
+fn cmp_index_payloads(a: &[u8], b: &[u8], key_info: &[crate::types::KeyInfo]) -> Option<Ordering> {
+    let a = crate::types::ValueIterator::new(a).ok()?;
+    let b = crate::types::ValueIterator::new(b).ok()?;
+    compare_immutable_iter(a, b, key_info).ok()
 }
 
 /// Shift pointers to the left once starting from a cell position
