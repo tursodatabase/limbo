@@ -514,7 +514,29 @@ impl JoinN {
     }
 }
 
-/// Join n-1 tables with the n'th table.
+/// The inputs of one join order search. The search does not change them, so
+/// the search functions read them from here.
+#[derive(Clone, Copy)]
+struct JoinSearch<'a, 'p, 'w> {
+    joined_tables: &'a [JoinedTable],
+    initial_input_cardinality: f64,
+    planning_context: JoinPlanningContext<'p>,
+    /// The constraints of each table, in the order of `joined_tables`.
+    constraints: &'a [TableConstraints],
+    base_table_rows: &'a [RowCountEstimate],
+    where_clause: &'w [WhereTerm],
+    multi_index_work: &'a [MultiIndexTableWork<'w>],
+    where_terms: &'a WhereTermsInfo,
+    subqueries: &'a [NonFromClauseSubquery],
+    index_method_candidates: &'a [IndexMethodCandidate],
+    params: &'a CostModelParams,
+    analyze_stats: &'a AnalyzeStats,
+    available_indexes: &'a AvailableIndexes,
+    table_references: &'a TableReferences,
+    schema: &'a Schema,
+}
+
+/// Join n-1 tables with the n'th table, which is the last table of `join_order`.
 /// Returns None if the plan is worse than the provided cost upper bound or if no valid access method is found.
 ///
 /// Hash-joins:
@@ -524,36 +546,38 @@ impl JoinN {
 ///   via materialized build rowids.
 /// - Probe->build chaining is only allowed when the build input is materialized from the
 ///   join prefix; rebuilding from the full table would ignore prior join filters.
-#[allow(clippy::too_many_arguments)]
-fn join_lhs_and_rhs<'a, 'w>(
+fn join_lhs_and_rhs(
+    search: &JoinSearch,
     lhs: Option<&JoinN>,
-    initial_input_cardinality: f64,
-    rhs_table_reference: &JoinedTable,
-    rhs_constraints: &'a TableConstraints,
-    all_constraints: &'a [TableConstraints],
-    base_table_rows: &[RowCountEstimate],
     join_order: &[JoinOrderMember],
-    planning_context: JoinPlanningContext<'_>,
-    access_methods_arena: &'a mut Vec<AccessMethod>,
+    access_methods_arena: &mut Vec<AccessMethod>,
     cost_upper_bound: Cost,
-    joined_tables: &[JoinedTable],
-    where_clause: &'w [WhereTerm],
-    multi_index_work: &[MultiIndexTableWork<'w>],
-    where_terms: &WhereTermsInfo,
-    subqueries: &[NonFromClauseSubquery],
-    index_method_candidates: &[IndexMethodCandidate],
-    params: &CostModelParams,
-    analyze_stats: &AnalyzeStats,
-    available_indexes: &AvailableIndexes,
-    table_references: &TableReferences,
-    schema: &Schema,
 ) -> Result<Option<JoinN>> {
+    let JoinSearch {
+        joined_tables,
+        initial_input_cardinality,
+        planning_context,
+        constraints: all_constraints,
+        base_table_rows,
+        where_clause,
+        multi_index_work,
+        where_terms,
+        subqueries,
+        index_method_candidates,
+        params,
+        analyze_stats,
+        available_indexes,
+        table_references,
+        schema,
+    } = *search;
     // The input cardinality for this join is the output cardinality of the previous join.
     // For example, in a 2-way join, if the left table has 1000 rows, and the right table will return 2 rows for each of the left table's rows,
     // then the output cardinality of the join will be 2000.
     let input_cardinality = lhs.map_or(initial_input_cardinality, |l| l.output_cardinality);
 
     let rhs_table_number = join_order.last().unwrap().original_idx;
+    let rhs_table_reference = &joined_tables[rhs_table_number];
+    let rhs_constraints = &all_constraints[rhs_table_number];
     let rhs_base_rows = base_table_rows
         .get(rhs_table_number)
         .copied()
@@ -573,7 +597,7 @@ fn join_lhs_and_rhs<'a, 'w>(
     );
 
     turso_assert_eq!(
-        joined_tables[rhs_table_number].internal_id,
+        join_order.last().unwrap().table_id,
         rhs_table_reference.internal_id
     );
     let Some(method) = find_best_access_method_for_join_order(
@@ -1402,25 +1426,25 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
         planning_context.resolver,
         num_tables,
     )?;
+    let search = JoinSearch {
+        joined_tables,
+        initial_input_cardinality,
+        planning_context,
+        constraints,
+        base_table_rows,
+        where_clause,
+        multi_index_work: &multi_index_work,
+        where_terms: &where_terms,
+        subqueries,
+        index_method_candidates,
+        params,
+        analyze_stats,
+        available_indexes,
+        table_references,
+        schema,
+    };
     if num_tables > GREEDY_JOIN_THRESHOLD {
-        return compute_greedy_join_order(
-            joined_tables,
-            initial_input_cardinality,
-            planning_context,
-            constraints,
-            base_table_rows,
-            access_methods_arena,
-            where_clause,
-            &multi_index_work,
-            &where_terms,
-            subqueries,
-            index_method_candidates,
-            params,
-            analyze_stats,
-            available_indexes,
-            table_references,
-            schema,
-        );
+        return compute_greedy_join_order(&search, access_methods_arena);
     }
 
     // Each plan that the search keeps adds its access method to the arena.
@@ -1432,24 +1456,7 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
     access_methods_arena.reserve(4 << num_tables);
 
     // Compute naive left-to-right plan to use as pruning threshold
-    let naive_plan = compute_naive_left_deep_plan(
-        joined_tables,
-        initial_input_cardinality,
-        planning_context,
-        base_table_rows,
-        access_methods_arena,
-        constraints,
-        where_clause,
-        &multi_index_work,
-        &where_terms,
-        subqueries,
-        index_method_candidates,
-        params,
-        analyze_stats,
-        available_indexes,
-        table_references,
-        schema,
-    )?;
+    let naive_plan = compute_naive_left_deep_plan(&search, access_methods_arena)?;
 
     // Keep track of both 1. the best plan overall (not considering sorting), and 2. the best ordered plan (which might not be the same).
     // We assign Some Cost (tm) to any required sort operation, so the best ordered plan may end up being
@@ -1513,10 +1520,9 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
 
     // Dynamic programming base case: calculate the best way to access each single table, as if
     // there were no other tables.
-    for i in 0..num_tables {
+    for (i, table_ref) in joined_tables.iter().enumerate() {
         let mut mask = TableMask::default();
         mask.set(i)?;
-        let table_ref = &joined_tables[i];
         join_order[0] = JoinOrderMember {
             table_id: table_ref.internal_id,
             original_idx: i,
@@ -1524,27 +1530,11 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
         };
         turso_assert_eq!(join_order.len(), 1);
         let rel = join_lhs_and_rhs(
+            &search,
             None,
-            initial_input_cardinality,
-            table_ref,
-            &constraints[i],
-            constraints,
-            base_table_rows,
             &join_order,
-            planning_context,
             access_methods_arena,
             cost_upper_bound,
-            joined_tables,
-            where_clause,
-            &multi_index_work,
-            &where_terms,
-            subqueries,
-            index_method_candidates,
-            params,
-            analyze_stats,
-            available_indexes,
-            table_references,
-            schema,
         )?;
         if let Some(rel) = rel {
             best_plan_memo.entry(mask).or_default().insert(i, rel);
@@ -1671,27 +1661,11 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
                     // Calculate the best way to join LHS with RHS.
                     let arena_len = access_methods_arena.len();
                     let rel = join_lhs_and_rhs(
+                        &search,
                         Some(lhs),
-                        initial_input_cardinality,
-                        &joined_tables[rhs_idx],
-                        &constraints[rhs_idx],
-                        constraints,
-                        base_table_rows,
                         &join_order,
-                        planning_context,
                         access_methods_arena,
                         cost_upper_bound,
-                        joined_tables,
-                        where_clause,
-                        &multi_index_work,
-                        &where_terms,
-                        subqueries,
-                        index_method_candidates,
-                        params,
-                        analyze_stats,
-                        available_indexes,
-                        table_references,
-                        schema,
                     )?;
                     join_order.clear();
 
@@ -1847,25 +1821,19 @@ pub const GREEDY_JOIN_THRESHOLD: usize = 12;
 /// 2. Greedily adding the remaining table with lowest marginal cost
 ///
 /// Respects outer join ordering constraints.
-#[allow(clippy::too_many_arguments)]
-fn compute_greedy_join_order<'a, 'w>(
-    joined_tables: &[JoinedTable],
-    initial_input_cardinality: f64,
-    planning_context: JoinPlanningContext<'_>,
-    constraints: &'a [TableConstraints],
-    base_table_rows: &[RowCountEstimate],
-    access_methods_arena: &'a mut Vec<AccessMethod>,
-    where_clause: &'w [WhereTerm],
-    multi_index_work: &[MultiIndexTableWork<'w>],
-    where_terms: &WhereTermsInfo,
-    subqueries: &[NonFromClauseSubquery],
-    index_method_candidates: &[IndexMethodCandidate],
-    params: &CostModelParams,
-    analyze_stats: &AnalyzeStats,
-    available_indexes: &AvailableIndexes,
-    table_references: &TableReferences,
-    schema: &Schema,
+fn compute_greedy_join_order(
+    search: &JoinSearch,
+    access_methods_arena: &mut Vec<AccessMethod>,
 ) -> Result<Option<BestJoinOrderResult>> {
+    let JoinSearch {
+        joined_tables,
+        constraints,
+        base_table_rows,
+        where_terms,
+        params,
+        analyze_stats,
+        ..
+    } = *search;
     let num_tables = joined_tables.len();
     if num_tables == 0 {
         return Ok(None);
@@ -1900,27 +1868,11 @@ fn compute_greedy_join_order<'a, 'w>(
     remaining.clear(first_idx);
 
     let mut current_plan: Option<JoinN> = join_lhs_and_rhs(
+        search,
         None,
-        initial_input_cardinality,
-        first_table,
-        &constraints[first_idx],
-        constraints,
-        base_table_rows,
         &join_order,
-        planning_context,
         access_methods_arena,
         Cost(f64::MAX),
-        joined_tables,
-        where_clause,
-        multi_index_work,
-        where_terms,
-        subqueries,
-        index_method_candidates,
-        params,
-        analyze_stats,
-        available_indexes,
-        table_references,
-        schema,
     )?;
 
     if current_plan.is_none() {
@@ -1961,27 +1913,11 @@ fn compute_greedy_join_order<'a, 'w>(
             last.is_outer = table.join_info.as_ref().is_some_and(|ji| ji.is_outer());
 
             if let Some(plan) = join_lhs_and_rhs(
+                search,
                 current_plan.as_ref(),
-                initial_input_cardinality,
-                table,
-                &constraints[idx],
-                constraints,
-                base_table_rows,
                 &join_order,
-                planning_context,
                 access_methods_arena,
                 Cost(f64::MAX),
-                joined_tables,
-                where_clause,
-                multi_index_work,
-                where_terms,
-                subqueries,
-                index_method_candidates,
-                params,
-                analyze_stats,
-                available_indexes,
-                table_references,
-                schema,
             )? {
                 if best.as_ref().is_none_or(|(_, b)| plan.cost < b.cost) {
                     best = Some((idx, plan));
@@ -2318,25 +2254,11 @@ fn get_best_seek_score(
 /// Specialized version of [compute_best_join_order] that just joins tables in the order they are given
 /// in the SQL query. This is used as an upper bound for any other plans -- we can give up enumerating
 /// permutations if they exceed this cost during enumeration.
-#[allow(clippy::too_many_arguments)]
-fn compute_naive_left_deep_plan<'a, 'w>(
-    joined_tables: &[JoinedTable],
-    initial_input_cardinality: f64,
-    planning_context: JoinPlanningContext<'_>,
-    base_table_rows: &[RowCountEstimate],
-    access_methods_arena: &'a mut Vec<AccessMethod>,
-    constraints: &'a [TableConstraints],
-    where_clause: &'w [WhereTerm],
-    multi_index_work: &[MultiIndexTableWork<'w>],
-    where_terms: &WhereTermsInfo,
-    subqueries: &[NonFromClauseSubquery],
-    index_method_candidates: &[IndexMethodCandidate],
-    params: &CostModelParams,
-    analyze_stats: &AnalyzeStats,
-    available_indexes: &AvailableIndexes,
-    table_references: &TableReferences,
-    schema: &Schema,
+fn compute_naive_left_deep_plan(
+    search: &JoinSearch,
+    access_methods_arena: &mut Vec<AccessMethod>,
 ) -> Result<Option<JoinN>> {
+    let joined_tables = search.joined_tables;
     let n = joined_tables.len();
     turso_assert_greater_than!(n, 0);
 
@@ -2352,27 +2274,11 @@ fn compute_naive_left_deep_plan<'a, 'w>(
 
     // Start with first table
     let mut best_plan = join_lhs_and_rhs(
+        search,
         None,
-        initial_input_cardinality,
-        &joined_tables[0],
-        &constraints[0],
-        constraints,
-        base_table_rows,
         &join_order[..1],
-        planning_context,
         access_methods_arena,
         Cost(f64::MAX),
-        joined_tables,
-        where_clause,
-        multi_index_work,
-        where_terms,
-        subqueries,
-        index_method_candidates,
-        params,
-        analyze_stats,
-        available_indexes,
-        table_references,
-        schema,
     )?;
     if best_plan.is_none() {
         return Ok(None);
@@ -2381,27 +2287,11 @@ fn compute_naive_left_deep_plan<'a, 'w>(
     // Add remaining tables one at a time from left to right
     for i in 1..n {
         best_plan = join_lhs_and_rhs(
+            search,
             best_plan.as_ref(),
-            initial_input_cardinality,
-            &joined_tables[i],
-            &constraints[i],
-            constraints,
-            base_table_rows,
             &join_order[..=i],
-            planning_context,
             access_methods_arena,
             Cost(f64::MAX),
-            joined_tables,
-            where_clause,
-            multi_index_work,
-            where_terms,
-            subqueries,
-            index_method_candidates,
-            params,
-            analyze_stats,
-            available_indexes,
-            table_references,
-            schema,
         )?;
         if best_plan.is_none() {
             return Ok(None);
