@@ -2,14 +2,13 @@
 //! integer, a REAL, text (which may be NaN or an infinity) or a stored numeric,
 //! and give a stored numeric.
 
-use turso_core::dialect::ScalarFuncContext;
-use turso_core::native_ext::{
-    Aggregate, AggregateFunction, FunctionArity, ScalarCall, ScalarFunction,
-};
+use super::operator_function::{operator_arity, register_functions, Step};
+use std::sync::Arc;
+use turso_core::native_ext::{Aggregate, AggregateFunction, FunctionArity};
 use turso_core::types::IOResultOr;
 use turso_core::{
     numeric_arithmetic, numeric_function, ExternalFunc, IOResult, NumericFunction, NumericOperator,
-    OpenOptions, Register, Result, Value,
+    OpenOptions, Result, Value,
 };
 
 const FUNCTIONS: [(&str, NumericOperator); 6] = [
@@ -20,30 +19,6 @@ const FUNCTIONS: [(&str, NumericOperator); 6] = [
     ("pg_numeric_mod", NumericOperator::Remainder),
     ("pg_numeric_neg", NumericOperator::Negate),
 ];
-
-#[derive(Debug, Clone, Copy)]
-struct ArithmeticFunction(NumericOperator);
-
-impl ScalarFunction for ArithmeticFunction {
-    type Call = Self;
-
-    fn create_call(&self) -> Result<Self::Call> {
-        Ok(*self)
-    }
-}
-
-impl ScalarCall for ArithmeticFunction {
-    type Output = Value;
-
-    fn step(&mut self, _context: &ScalarFuncContext<'_>, args: &[Register]) -> IOResultOr<Value> {
-        let result = match args {
-            [operand] => numeric_arithmetic(self.0, operand.get_value(), None),
-            [left, right] => numeric_arithmetic(self.0, left.get_value(), Some(right.get_value())),
-            _ => unreachable!("an operator has one or two operands"),
-        };
-        Ok(IOResult::Done(result?))
-    }
-}
 
 /// The functions of one numeric, such as `round(numeric, integer)`, named
 /// `pg_numeric_` and the name of the function they replace.
@@ -62,30 +37,6 @@ const ROUNDING_FUNCTIONS: [(&str, NumericFunction); 7] = [
 pub(crate) fn numeric_function_name(name: &str) -> Option<String> {
     let known = ROUNDING_FUNCTIONS.iter().any(|(known, _)| *known == name);
     (known || name == "mod").then(|| format!("pg_numeric_{name}"))
-}
-
-#[derive(Debug, Clone, Copy)]
-struct RoundingFunction(NumericFunction);
-
-impl ScalarFunction for RoundingFunction {
-    type Call = Self;
-
-    fn create_call(&self) -> Result<Self::Call> {
-        Ok(*self)
-    }
-}
-
-impl ScalarCall for RoundingFunction {
-    type Output = Value;
-
-    fn step(&mut self, _context: &ScalarFuncContext<'_>, args: &[Register]) -> IOResultOr<Value> {
-        let result = match args {
-            [value] => numeric_function(self.0, value.get_value(), None),
-            [value, scale] => numeric_function(self.0, value.get_value(), Some(scale.get_value())),
-            _ => unreachable!("a rounding function takes one or two arguments"),
-        };
-        Ok(IOResult::Done(result?))
-    }
 }
 
 pub(crate) const NUMERIC_SUM: &str = "pg_numeric_sum";
@@ -150,40 +101,40 @@ impl Aggregate for NumericTotal {
     }
 }
 
-pub(crate) fn register_numeric_operator_functions(mut options: OpenOptions) -> OpenOptions {
-    for (name, function) in ROUNDING_FUNCTIONS {
+pub(crate) fn register_numeric_operator_functions(options: OpenOptions) -> OpenOptions {
+    let rounding = ROUNDING_FUNCTIONS.into_iter().map(|(name, function)| {
         let arity = match function {
             NumericFunction::Truncate | NumericFunction::Round => FunctionArity::OneOf(&[1, 2]),
             _ => FunctionArity::Exact(1),
         };
-        let function = ExternalFunc::new_native_scalar(
-            format!("pg_numeric_{name}"),
-            arity,
-            true,
-            RoundingFunction(function),
+        let step: Step<Value> = Arc::new(move |args| match args {
+            [value] => numeric_function(function, value.get_value(), None),
+            [value, scale] => {
+                numeric_function(function, value.get_value(), Some(scale.get_value()))
+            }
+            _ => unreachable!("a rounding function takes one or two arguments"),
+        });
+        (format!("pg_numeric_{name}"), arity, step)
+    });
+    let arithmetic = FUNCTIONS.into_iter().map(|(name, operator)| {
+        let step: Step<Value> = Arc::new(move |args| match args {
+            [operand] => numeric_arithmetic(operator, operand.get_value(), None),
+            [left, right] => {
+                numeric_arithmetic(operator, left.get_value(), Some(right.get_value()))
+            }
+            _ => unreachable!("an operator has one or two operands"),
+        });
+        (
+            name.to_string(),
+            operator_arity(operator != NumericOperator::Negate),
+            step,
         )
-        .expect("a rounding function takes one or two arguments");
-        options = options.extension_function(function);
-    }
+    });
+    let mut options = register_functions(options, rounding.chain(arithmetic));
     for (name, average) in [(NUMERIC_SUM, false), (NUMERIC_AVG, true)] {
         let function =
             ExternalFunc::new_native_aggregate(name.to_string(), 1, NumericAggregate { average })
                 .expect("sum and avg take one argument");
-        options = options.extension_function(function);
-    }
-    for (name, operator) in FUNCTIONS {
-        let arity = if operator == NumericOperator::Negate {
-            1
-        } else {
-            2
-        };
-        let function = ExternalFunc::new_native_scalar(
-            name.to_string(),
-            FunctionArity::Exact(arity),
-            true,
-            ArithmeticFunction(operator),
-        )
-        .expect("an operator function takes one or two arguments");
         options = options.extension_function(function);
     }
     options
