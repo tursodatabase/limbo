@@ -129,9 +129,61 @@ def hashInfo (ts : Array Tree) : HashInfo := Id.run do
     | _ => pure ()
   return hi
 
+/-- The triples `(pc, cursor_id, content_reg)` of each `OpenPseudo` of the
+instructions `ts`, in pc order. Only `OpenPseudo` makes a pseudo cursor
+(execute.rs op_open_pseudo), and the cursors of a program are in its own
+`ProgramState`, so a pseudo cursor reads a content register from this list. -/
+def pseudoRegs (ts : Array Tree) : List (Nat × Nat × Nat) :=
+  (ts.toList.zip (List.range ts.size)).filterMap fun (t, pc) =>
+    match t with
+    | .struct "OpenPseudo" fs =>
+      match (do pure (pc, ← nat fs "cursor_id", ← nat fs "content_reg") : Except String (Nat × Nat × Nat)) with
+      | .ok p => some p
+      | .error _ => none
+    | _ => none
+
+/-- The content registers that a column read on cursor `c` at `pc` can read.
+A program can open the same cursor id as a pseudo cursor more than once, with
+a different content register each time (for example, two subqueries that read
+the same recursive CTE). The translator emits the `OpenPseudo` of a cursor
+before the instructions that read it, so the last `OpenPseudo` before `pc`
+gives the register. With no `OpenPseudo` before `pc`, each one is a
+candidate. -/
+def pseudoReads (pseudo : List (Nat × Nat × Nat)) (pc c : Nat) : List Nat :=
+  let cands := pseudo.filter fun (_, p, _) => p == c
+  match (cands.filter fun (q, _, _) => q < pc).getLast? with
+  | some (_, _, r) => [r]
+  | none => cands.map fun (_, _, r) => r
+
+/-- The `err_code` values for which execute.rs halt calls
+build_constraint_violation_error: PRIMARYKEY, UNIQUE, CHECK, NOTNULL,
+FOREIGNKEY and TRIGGER (error.rs). -/
+def constraintCodes : List Nat := [1555, 2067, 275, 1299, 787, 1811]
+
+/-- The `violation_regs` of the `constraint_info` field. A `None` field gives no
+registers. -/
+def violationRegs (fs : Fields) : Except String (List Nat) := do
+  match ← asOpt (← fld fs "constraint_info") with
+  | none => pure []
+  | some t => (← asList (← fld (← asRec t) "violation_regs")).toList.mapM asNat
+
+/-- The registers that execute.rs halt reads for its error: with
+`on_error = Some(Ignore)` it returns before the error. For an `err_code` in
+`constraintCodes`, build_constraint_violation_error reads each register of
+`violation_regs` when `program.hides_constraint_values` is false. The dump does
+not give that flag, so the model reads the registers. -/
+def haltReads (fs : Fields) (errCode : Nat) : Except String (List Op) := do
+  let ign := match ← fld fs "on_error" with
+    | .tup "Some" #[.atom "Ignore"] => true
+    | _ => false
+  if ign || !constraintCodes.contains errCode then pure []
+  else pure ((← violationRegs fs).map read)
+
 /-- Decodes one instruction at `pc`. The error text starts with the opcode name.
-`noRowid` holds the cursors on a WITHOUT ROWID table (see `noRowidCursors`). -/
-def insn (hi : HashInfo) (noRowid : List Nat) (pc : Nat) (t : Tree) : Except String (Array Branch) := do
+`noRowid` holds the cursors on a WITHOUT ROWID table (see `noRowidCursors`).
+`pseudo` holds the content register of each pseudo cursor (see `pseudoRegs`). -/
+def insn (hi : HashInfo) (noRowid : List Nat) (pseudo : List (Nat × Nat × Nat)) (pc : Nat) (t : Tree) :
+    Except String (Array Branch) := do
   let (name, fs) ← match t with
     | .struct n fs => pure (n, fs)
     | .atom n => pure (n, #[])
@@ -173,14 +225,18 @@ def insn (hi : HashInfo) (noRowid : List Nat) (pc : Nat) (t : Tree) : Except Str
   | "EndCoroutine" => do
     let r ← nat fs "yield_reg"
     pure #[always [read r, .set (.ended r) (some (.int 1))] (.dyn r (-1))]
-  -- execute.rs op_halt: reads description_reg.
+  -- execute.rs op_halt: reads description_reg, then halt reads the
+  -- registers of `haltReads`.
   | "Halt" => do
     let d ← optNat fs "description_reg"
-    pure #[always (match d with | some x => [read x] | none => []) .halt]
-  -- HaltIfNull: r(target_reg); halts on NULL, else falls through.
+    let v ← haltReads fs (← nat fs "err_code")
+    pure #[always ((match d with | some x => [read x] | none => []) ++ v) .halt]
+  -- execute.rs op_halt_if_null: reads target_reg. On NULL it calls halt,
+  -- which reads the registers of `haltReads`, else it falls through.
   | "HaltIfNull" => do
     let r ← nat fs "target_reg"
-    pure #[always [read r] .halt, always [read r] next]
+    let v ← haltReads fs (← nat fs "err_code")
+    pure #[always ([read r] ++ v) .halt, always [read r] next]
   -- RowSecurityViolation: stop.
   | "RowSecurityViolation" => pure #[always [] .halt]
   -- execute.rs op_once.
@@ -258,19 +314,23 @@ def insn (hi : HashInfo) (noRowid : List Nat) (pc : Nat) (t : Tree) : Except Str
     match ← asOpt (← fld fs "target_pc") with
     | some t => ff (g.jump (← asOff t))
     | none => ff g
-  -- IsType: jump; r(reg) when column is None.
-  | "IsType" => do
-    let g := f.jump (← off fs "target_pc")
-    match ← asOpt (← fld fs "column") with
-    | some _ => ff g
-    | none => ff (g.r (← nat fs "reg"))
+  -- IsType: r(reg) jump. execute.rs op_is_type reads reg when column is
+  -- None, and also with a column when the record is missing or short.
+  | "IsType" => do ff ((f.r (← nat fs "reg")).jump (← off fs "target_pc"))
   -- Compare: rn(a, count) rn(b, count).
   | "Compare" => do
     let n ← nat fs "count"
     ff ((f.rn (← nat fs "start_reg_a") n).rn (← nat fs "start_reg_b") n)
-  -- FkIfZero: jump. FkCounter | FkCheck: none.
+  -- FkIfZero: jump. FkCheck: none.
   | "FkIfZero" => do ff (f.jump (← off fs "target_pc"))
-  | "FkCounter" | "FkCheck" => ff f
+  | "FkCheck" => ff f
+  -- execute.rs op_fk_counter: with deferred = false and increment_value > 0
+  -- it can call build_constraint_violation_error, which reads violation_regs
+  -- (see `haltReads`).
+  | "FkCounter" => do
+    if !(← bool fs "deferred") && (← int fs "increment_value") > 0 then
+      ff { f with ops := ((← violationRegs fs).map read).toArray }
+    else ff f
   -- Real..JournalMode: w(dest).
   | "Real" | "String8" | "Blob" | "Variable" | "ChangeCount" | "PageCount" | "ReadCookie"
   | "MaxPgcnt" | "JournalMode" => do ff (f.w (← nat fs "dest"))
@@ -281,11 +341,13 @@ def insn (hi : HashInfo) (noRowid : List Nat) (pc : Nat) (t : Tree) : Except Str
   -- Add..Or: derive(dest, [lhs, rhs]).
   | "Add" | "Subtract" | "Multiply" | "BitAnd" | "BitOr" | "ShiftRight" | "ShiftLeft"
   | "And" | "Or" => do ff (f.derive (← nat fs "dest") [← nat fs "lhs", ← nat fs "rhs"])
-  -- execute.rs op_zero_or_null: dest := NULL or 0.
+  -- execute.rs op_zero_or_null: reads rg1, and rg2 when rg1 is not NULL;
+  -- dest := NULL or 0.
   | "ZeroOrNull" => do
     let d ← nat fs "dest"
-    pure #[always [.set (.reg d) (some .null)] next,
-           always [.set (.reg d) (some (.int 0))] next]
+    let rd := [read (← nat fs "rg1"), read (← nat fs "rg2")]
+    pure #[always (rd ++ [.set (.reg d) (some .null)]) next,
+           always (rd ++ [.set (.reg d) (some (.int 0))]) next]
   -- Divide | Remainder | Concat | ArrayConcat: r(lhs) r(rhs) w(dest).
   | "Divide" | "Remainder" | "Concat" | "ArrayConcat" => do
     ff (((f.r (← nat fs "lhs")).r (← nat fs "rhs")).w (← nat fs "dest"))
@@ -391,10 +453,17 @@ def insn (hi : HashInfo) (noRowid : List Nat) (pc : Nat) (t : Tree) : Except Str
     | .tup "Register" #[x] => ff (f.r (← asNat x))
     | .tup "Literal" _ => ff f
     | _ => throw "bad root_page"
-  -- Column | RowId | RowData | IdxRowId | VColumn: w(dest).
-  | "Column" | "RowId" | "RowData" | "IdxRowId" | "VColumn" => do ff (f.w (← nat fs "dest"))
-  -- ColumnRange: wn(dest, defaults.len()).
-  | "ColumnRange" => do ff (f.wn (← nat fs "dest") (← asList (← fld fs "defaults")).size)
+  -- RowId | RowData | IdxRowId | VColumn: w(dest).
+  | "RowId" | "RowData" | "IdxRowId" | "VColumn" => do ff (f.w (← nat fs "dest"))
+  -- Column: w(dest). ColumnRange: wn(dest, defaults.len()). On a pseudo cursor
+  -- both read content_reg (execute.rs op_column_fetch_pseudo,
+  -- op_column_range_fetch_other), so the content registers that
+  -- `pseudoReads` gives are read first.
+  | "Column" | "ColumnRange" => do
+    let c ← nat fs "cursor_id"
+    let g : Foot := { ops := ((pseudoReads pseudo pc c).map read).toArray }
+    if name == "Column" then ff (g.w (← nat fs "dest"))
+    else ff (g.wn (← nat fs "dest") (← asList (← fld fs "defaults")).size)
   -- execute.rs op_if_null_row: sets dest to NULL and jumps when the
   -- null flag is set, else goes to the next insn and does not write dest.
   | "IfNullRow" => do
@@ -457,19 +526,47 @@ def insn (hi : HashInfo) (noRowid : List Nat) (pc : Nat) (t : Tree) : Except Str
     ff ((f.r (← nat fs "sorted_record_reg")).jump (← off fs "pc_when_nonequal"))
   -- SorterData: w(dest_reg).
   | "SorterData" => do ff (f.w (← nat fs "dest_reg"))
-  -- AggStep: w(acc_reg), w(minmax_keeps_best_reg) when set.
-  -- execute.rs nth_value converts col + 1 to an integer in place.
+  -- AggStep: rw(acc_reg), w(minmax_keeps_best_reg) when set, and the argument
+  -- reads of the function. execute.rs op_agg_step, op_agg_step_slow and
+  -- op_window_step read acc_reg for each function.
+  -- An `Agg` function other than Count0 reads col (op_agg_step,
+  -- op_agg_step_min_max, update_agg_payload). GroupConcat, StringAgg,
+  -- JsonGroupObject, JsonbGroupObject, PercentileCont and PercentileDisc also
+  -- read delimiter (op_agg_step_slow arg2_reg). External reads
+  -- col..col + argc (ext/function.rs step_aggregate).
+  -- op_window_step: FirstValue, LastValue and Ntile read col. NthValue reads
+  -- col + 1, converts it to an integer in place, and reads col.
   | "AggStep" => do
     let d ← sub fs "data"
-    let g := f.w (← nat d "acc_reg")
+    let acc ← nat d "acc_reg"
+    let col ← nat d "col"
+    let g := f.r acc
     let g ← match ← fld d "func" with
-      | .tup "Window" #[.atom "NthValue"] => pure (g.keep ((← nat d "col") + 1))
-      | _ => pure g
+      | .tup "Agg" #[.atom "Count0"] => pure g
+      | .tup "Agg" #[.atom a] =>
+        if ["GroupConcat", "StringAgg", "JsonGroupObject", "JsonbGroupObject", "PercentileCont",
+            "PercentileDisc"].contains a then pure ((g.r col).r (← nat d "delimiter"))
+        else pure (g.r col)
+      | .tup "Agg" #[.tup "External" #[.struct _ efs]] => pure (g.rn col (← int efs "argc").toNat)
+      | .tup "Window" #[.atom "NthValue"] => pure (((g.r (col + 1)).keep (col + 1)).r col)
+      | .tup "Window" #[.atom w] =>
+        pure (if ["FirstValue", "LastValue", "Ntile"].contains w then g.r col else g)
+      | _ => throw "unknown func"
+    let g := g.w acc
     match ← optNat d "minmax_keeps_best_reg" with
     | some x => ff (g.w x)
     | none => ff g
-  -- AggInverse: rw(acc_reg). AggFinal: rw(register). AggValue: r(acc_reg) w(dest_reg).
-  | "AggInverse" => do ff (f.rw (← nat fs "acc_reg"))
+  -- AggInverse: rw(acc_reg), and r(col) for an `Agg` function other than
+  -- Count0: execute.rs op_agg_inverse copies col before it calls
+  -- inverse_agg_payload. Count0 does not use the copy. op_window_inverse
+  -- does not read col.
+  | "AggInverse" => do
+    let g := f.rw (← nat fs "acc_reg")
+    match ← fld fs "func" with
+    | .tup "Agg" #[.atom "Count0"] => ff g
+    | .tup "Agg" _ => ff (g.r (← nat fs "col"))
+    | _ => ff g
+  -- AggFinal: rw(register). AggValue: r(acc_reg) w(dest_reg).
   | "AggFinal" => do ff (f.rw (← nat fs "register"))
   | "AggValue" => do ff ((f.r (← nat fs "acc_reg")).w (← nat fs "dest_reg"))
   -- RowSetAdd: w(rowset_reg) r(value_reg). execute.rs op_rowset_add

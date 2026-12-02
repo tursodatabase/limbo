@@ -338,8 +338,10 @@ def curFlags0 (tr : Tracked) (pc : Nat) (t : Tree) (bs : Array Branch) :
   -- execute.rs op_row_id calls the same `rowid`. With a pending deferred
   -- seek it reads only the null row flag, and a `NullRow` placeholder gives
   -- NULL; both change nothing.
-  | "IdxRowId" | "RowId" => do
-    let c ← nat fs "cursor_id"
+  -- execute.rs op_hash_build calls the same `rowid` on `data.cursor_id` and
+  -- uses no other cursor; another cursor kind is an error.
+  | "IdxRowId" | "RowId" | "HashBuild" => do
+    let c ← if name == "HashBuild" then nat (← sub fs "data") "cursor_id" else nat fs "cursor_id"
     if tr.quiet.contains c then pure bs
     else if isU c then
       pure (bs.flatMap fun b =>
