@@ -1987,34 +1987,42 @@ fn translate_function_call_expr(
                     });
                     Ok(target_register)
                 }
-                ScalarFunc::Min => {
+                ScalarFunc::Min | ScalarFunc::Max => {
                     if args.is_empty() {
                         crate::bail_parse_error!("min function with no arguments");
                     }
                     let start_reg = program.alloc_registers(args.len());
-                    translate_compared_args(program, referenced_tables, args, start_reg, resolver)?;
-
+                    let stored_type = stored_values_type(args, referenced_tables, resolver)?;
+                    match &stored_type {
+                        Some(resolved) => {
+                            for (i, arg) in args.iter().enumerate() {
+                                translate_compared_stored(
+                                    program,
+                                    referenced_tables,
+                                    arg,
+                                    resolved,
+                                    start_reg + i,
+                                    resolver,
+                                )?;
+                            }
+                        }
+                        None => translate_compared_args(
+                            program,
+                            referenced_tables,
+                            args,
+                            start_reg,
+                            resolver,
+                        )?,
+                    }
                     program.emit_insn(Insn::Function {
                         constant_mask: 0,
                         start_reg,
                         dest: target_register,
                         func: func_ctx,
                     });
-                    Ok(target_register)
-                }
-                ScalarFunc::Max => {
-                    if args.is_empty() {
-                        crate::bail_parse_error!("min function with no arguments");
+                    if let Some(resolved) = &stored_type {
+                        emit_decode(program, resolved, target_register, resolver)?;
                     }
-                    let start_reg = program.alloc_registers(args.len());
-                    translate_compared_args(program, referenced_tables, args, start_reg, resolver)?;
-
-                    program.emit_insn(Insn::Function {
-                        constant_mask: 0,
-                        start_reg,
-                        dest: target_register,
-                        func: func_ctx,
-                    });
                     Ok(target_register)
                 }
                 ScalarFunc::Nullif | ScalarFunc::Instr => {
@@ -2029,13 +2037,22 @@ fn translate_function_call_expr(
                     // since translate_expr may allocate internal registers.
                     let first_reg = program.alloc_register();
                     let second_reg = program.alloc_register();
+                    let stored_type = if matches!(srf, ScalarFunc::Nullif) {
+                        stored_comparison_type(&args[0], &args[1], referenced_tables, resolver)?
+                    } else {
+                        None
+                    };
                     if matches!(srf, ScalarFunc::Nullif) {
+                        let form = match stored_type {
+                            Some(_) => ComparedForm::Stored,
+                            None => ComparedForm::Decoded,
+                        };
                         translate_compared_pair(
                             program,
                             referenced_tables,
                             &args[0],
                             &args[1],
-                            ComparedForm::Decoded,
+                            form,
                             first_reg,
                             second_reg,
                             resolver,
@@ -2050,6 +2067,9 @@ fn translate_function_call_expr(
                         dest: target_register,
                         func: func_ctx,
                     });
+                    if let Some(resolved) = &stored_type {
+                        emit_decode(program, resolved, target_register, resolver)?;
+                    }
 
                     Ok(target_register)
                 }

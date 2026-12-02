@@ -194,7 +194,7 @@ pub(crate) fn resolve_compared_value(
 /// the other is a string literal or parameter. Any other value of the type
 /// is the value DECODE returned, which ENCODE does not always turn back into
 /// the stored value, so it is compared as DECODE returns it.
-fn stored_comparison_type(
+pub(crate) fn stored_comparison_type(
     operand: &ast::Expr,
     other: &ast::Expr,
     referenced_tables: Option<&TableReferences>,
@@ -516,6 +516,37 @@ pub(crate) fn stored_common_type<'e>(
         common = Some(resolved);
     }
     Ok(common)
+}
+
+/// The type whose stored values the arguments of a scalar min or max are
+/// compared as: some argument is a column of a custom type with a DECODE, and
+/// each other argument is a string literal, a parameter or a column of that
+/// type. The function returns one of them, as stored.
+pub(crate) fn stored_values_type(
+    values: &[Box<ast::Expr>],
+    referenced_tables: Option<&TableReferences>,
+    resolver: &Resolver,
+) -> Result<Option<ResolvedType>> {
+    if resolver.schema().type_registry.is_empty() {
+        return Ok(None);
+    }
+    let env = TypeEnv::new(referenced_tables, resolver);
+    let Some(position) = values
+        .iter()
+        .position(|value| matches!(type_of(value, &env), ExprType::Custom { .. }))
+    else {
+        return Ok(None);
+    };
+    stored_common_type(
+        &values[position],
+        values
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != position)
+            .map(|(_, value)| value.as_ref()),
+        referenced_tables,
+        resolver,
+    )
 }
 
 /// Translates the arguments of a scalar min or max into `start_reg..`. Their

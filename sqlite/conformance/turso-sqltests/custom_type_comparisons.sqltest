@@ -2275,3 +2275,24 @@ expect {
     1|30
     2|30
 }
+
+@requires strict "uses STRICT tables"
+test cmp-min-max-nullif-compare-stored-values-and-return-decoded {
+    CREATE TYPE lossy_ci(value text) BASE text ENCODE value DECODE lower(value);
+    CREATE TABLE t(id INTEGER PRIMARY KEY, c lossy_ci) STRICT;
+    INSERT INTO t VALUES (1, 'A'), (2, 'a'), (3, 'b');
+    SELECT id, min(c, 'B') FROM t ORDER BY id;
+    SELECT id, max(c, 'B') FROM t ORDER BY id;
+    SELECT id, nullif(c, 'A') FROM t ORDER BY id;
+}
+expect {
+    1|a
+    2|b
+    3|b
+    1|b
+    2|a
+    3|b
+    1|
+    2|a
+    3|b
+}
