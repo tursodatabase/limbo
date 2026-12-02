@@ -610,7 +610,11 @@ pub(super) fn choose_best_in_seek_candidate(
             .and_then(|idx| idx.columns.first().map(|c| c.pos_in_table));
 
         let rowid_only = matches!(read_mode, BranchReadMode::RowIdOnly);
-        let index_info = match candidate.index.as_ref() {
+        // Most candidates have no IN constraint on their first column, so the
+        // index info is made only for the first constraint that can drive
+        // the seek of the candidate.
+        let mut index_info = None;
+        let make_index_info = || match candidate.index.as_ref() {
             Some(index) => IndexInfo {
                 unique: index.unique,
                 covering: rowid_only || rhs_table.index_is_covering(index),
@@ -681,6 +685,7 @@ pub(super) fn choose_best_in_seek_candidate(
                 }
             }
 
+            let index_info = *index_info.get_or_insert_with(make_index_info);
             let rows_per_seek = if (index_info.unique && index_info.column_count == 1)
                 || candidate.index.is_none()
             {
