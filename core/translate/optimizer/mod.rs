@@ -1862,7 +1862,7 @@ fn update_write_set_reason(
     Ok(reason)
 }
 
-fn collect_subquery_ids_from_exprs<'a>(
+pub(crate) fn collect_subquery_ids_from_exprs<'a>(
     exprs: impl IntoIterator<Item = &'a ast::Expr>,
 ) -> Result<BitSet<crate::ast::TableInternalId>> {
     use crate::translate::expr::walk_expr;
@@ -2039,6 +2039,7 @@ fn build_update_write_set_plan(
             ephemeral_subs
         },
         simple_aggregate: None,
+        codegen_error: None,
     };
 
     plan.write_set_plan = Some(WriteSetPlan {
@@ -4420,7 +4421,7 @@ impl Optimizable for ast::Expr {
             }
             Expr::Variable(..) => false,
             Expr::Register { .. } => false, // Register values can be null
-            Expr::AggregateOfEnclosingQuery(_) => false,
+            Expr::AggregateOfEnclosingQuery { .. } => false,
             Expr::Default => false,
             Expr::Array { .. } | Expr::Subscript { .. } => {
                 unreachable!("Array and Subscript are desugared into function calls by the parser")
@@ -4520,7 +4521,7 @@ impl Optimizable for ast::Expr {
             Expr::Subquery(_) => false,
             Expr::Unary(_, expr) => expr.is_constant(resolver),
             Expr::Variable(_) => true,
-            Expr::Register { .. } | Expr::AggregateOfEnclosingQuery(_) => false,
+            Expr::Register { .. } | Expr::AggregateOfEnclosingQuery { .. } => false,
             Expr::Default => true,
             Expr::Array { .. } | Expr::Subscript { .. } => {
                 unreachable!("Array and Subscript are desugared into function calls by the parser")

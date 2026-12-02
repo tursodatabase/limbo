@@ -69,17 +69,6 @@ pub fn emit_select_result(
 
     let start_reg = reg_result_cols_start;
 
-    // For EXISTS subqueries, we usually only need to determine whether any row exists, not
-    // the row's column values. The result is simply writing `1` to the result register.
-    //
-    // Important: SELECT DISTINCT deduplication reads the result registers as its key. So for
-    // EXISTS(SELECT DISTINCT ...), we must still evaluate the result expressions; otherwise the
-    // dedup key is uninitialized and EXISTS can incorrectly evaluate to false.
-    let skip_column_eval = matches!(
-        plan.query_destination,
-        QueryDestination::ExistsSubqueryResult { .. }
-    ) && !matches!(plan.distinctness, Distinctness::Distinct { .. });
-
     // For compound selects (UNION, UNION ALL, etc.), multiple subselects may share the same
     // result column registers. If constants are moved to the init section, they can be
     // overwritten by subsequent subselects before being used.
@@ -97,51 +86,58 @@ pub fn emit_select_result(
             | QueryDestination::RecursiveCteQueue { .. }
     );
 
-    if !skip_column_eval {
-        for (i, rc) in plan.result_columns.iter().enumerate().filter(|(_, rc)| {
-            // For aggregate queries, we handle columns differently; example: select id, first_name, sum(age) from users limit 1;
-            // 1. Columns with aggregates (e.g., sum(age)) are computed in each iteration of aggregation
-            // 2. Non-aggregate columns (e.g., id, first_name) are only computed once in the first iteration
-            // This filter ensures we only emit expressions for non aggregate columns once,
-            // preserving previously calculated values while updating aggregate results
-            // For all other queries where reg_nonagg_emit_once_flag is none we do nothing.
-            reg_nonagg_emit_once_flag.is_some() && rc.contains_aggregates
-                || reg_nonagg_emit_once_flag.is_none()
-        }) {
-            let reg = start_reg + i;
-            if disable_constant_opt {
-                translate_expr_no_constant_opt(
-                    program,
-                    Some(&plan.table_references),
-                    &rc.expr,
-                    reg,
-                    resolver,
-                    NoConstantOptReason::RegisterReuse,
-                )?;
-            } else {
-                translate_expr(
-                    program,
-                    Some(&plan.table_references),
-                    &rc.expr,
-                    reg,
-                    resolver,
-                )?;
-            }
+    // The binder makes each EXISTS result column NULL unless it holds a window
+    // call. SQLite codes no column for SRT_Exists, so do not code these NULLs.
+    // A DISTINCT key reads every column register, so it keeps them.
+    let skip_null_columns = !has_distinct
+        && matches!(
+            plan.query_destination,
+            QueryDestination::ExistsSubqueryResult { .. }
+        );
+    for (i, rc) in plan.result_columns.iter().enumerate().filter(|(_, rc)| {
+        if skip_null_columns && matches!(rc.expr, ast::Expr::Literal(ast::Literal::Null)) {
+            return false;
+        }
+        // For aggregate queries, we handle columns differently; example: select id, first_name, sum(age) from users limit 1;
+        // 1. Columns with aggregates (e.g., sum(age)) are computed in each iteration of aggregation
+        // 2. Non-aggregate columns (e.g., id, first_name) are only computed once in the first iteration
+        // This filter ensures we only emit expressions for non aggregate columns once,
+        // preserving previously calculated values while updating aggregate results
+        // For all other queries where reg_nonagg_emit_once_flag is none we do nothing.
+        reg_nonagg_emit_once_flag.is_some() && rc.contains_aggregates
+            || reg_nonagg_emit_once_flag.is_none()
+    }) {
+        let reg = start_reg + i;
+        if disable_constant_opt {
+            translate_expr_no_constant_opt(
+                program,
+                Some(&plan.table_references),
+                &rc.expr,
+                reg,
+                resolver,
+                NoConstantOptReason::RegisterReuse,
+            )?;
+        } else {
+            translate_expr(
+                program,
+                Some(&plan.table_references),
+                &rc.expr,
+                reg,
+                resolver,
+            )?;
         }
     }
 
     // Emit ArrayDecode for result columns that produce array blobs.
     // Array values are stored as record-format blobs internally; decode
     // them to JSON text for user-facing display.
-    if !skip_column_eval {
-        emit_array_decode_for_results(
-            program,
-            &plan.result_columns,
-            &plan.table_references,
-            start_reg,
-            resolver,
-        )?;
-    }
+    emit_array_decode_for_results(
+        program,
+        &plan.result_columns,
+        &plan.table_references,
+        start_reg,
+        resolver,
+    )?;
 
     // Handle SELECT DISTINCT deduplication
     if let Distinctness::Distinct { ctx, .. } = &plan.distinctness {

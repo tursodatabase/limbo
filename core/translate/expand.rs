@@ -93,6 +93,7 @@ pub(super) fn expand_select(
 
     let from_scope = BindScope {
         ctes: scope.ctes,
+        nested_from_clause: true,
         ..scope.parent.copied().unwrap_or_default()
     };
     parse_from(

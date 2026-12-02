@@ -1186,6 +1186,9 @@ pub struct SelectPlan {
     /// When set, this query is a simple aggregate (COUNT(*), MIN, or MAX)
     /// that can be satisfied without a full table scan.
     pub simple_aggregate: Option<SimpleAggregate>,
+    /// The error that coding this query reports, which binding held (see
+    /// [crate::translate::expr::BindScope::codegen_error]).
+    pub(crate) codegen_error: Option<crate::LimboError>,
 }
 
 impl SelectPlan {
@@ -4293,33 +4296,55 @@ impl Window {
         // spawns its own subquery layer, and only the layer that owns a
         // function's rewrite pass populates `WindowFunction::rewritten` —
         // a duplicate layer would emit against un-rewritten expressions.
-        if &self.frame != frame {
-            return false;
-        }
+        self.has_definition(
+            frame,
+            ast.partition_by.iter().map(AsRef::as_ref),
+            ast.order_by.iter().map(|column| {
+                (
+                    column.expr.as_ref(),
+                    column.order.unwrap_or(Self::DEFAULT_SORT_ORDER),
+                    column.nulls,
+                )
+            }),
+        )
+    }
 
-        if self.partition_by.len() != ast.partition_by.len() {
-            return false;
-        }
-        if !self
-            .partition_by
-            .iter()
-            .zip(&ast.partition_by)
-            .all(|(a, b)| exprs_are_equivalent(a, b))
-        {
-            return false;
-        }
+    /// Whether `other` has the same PARTITION BY, ORDER BY and frame, as
+    /// SQLite's sqlite3WindowCompare. A named window and an inline window can
+    /// have the same definition.
+    pub fn has_same_definition(&self, other: &Window) -> bool {
+        self.has_definition(
+            &other.frame,
+            other.partition_by.iter(),
+            other
+                .order_by
+                .iter()
+                .map(|(expr, order, nulls)| (expr, *order, *nulls)),
+        )
+    }
 
-        if self.order_by.len() != ast.order_by.len() {
-            return false;
-        }
-        self.order_by
-            .iter()
-            .zip(&ast.order_by)
-            .all(|((expr_a, order_a, nulls_a), col_b)| {
-                exprs_are_equivalent(expr_a, &col_b.expr)
-                    && *order_a == col_b.order.unwrap_or(Self::DEFAULT_SORT_ORDER)
-                    && *nulls_a == col_b.nulls
-            })
+    /// Whether this window has the given frame, PARTITION BY and ORDER BY.
+    fn has_definition<'a>(
+        &self,
+        frame: &Frame,
+        partition_by: impl ExactSizeIterator<Item = &'a Expr>,
+        order_by: impl ExactSizeIterator<Item = (&'a Expr, SortOrder, Option<ast::NullsOrder>)>,
+    ) -> bool {
+        &self.frame == frame
+            && self.partition_by.len() == partition_by.len()
+            && self
+                .partition_by
+                .iter()
+                .zip(partition_by)
+                .all(|(a, b)| exprs_are_equivalent(a, b))
+            && self.order_by.len() == order_by.len()
+            && self.order_by.iter().zip(order_by).all(
+                |((expr_a, order_a, nulls_a), (expr_b, order_b, nulls_b))| {
+                    exprs_are_equivalent(expr_a, expr_b)
+                        && *order_a == order_b
+                        && *nulls_a == nulls_b
+                },
+            )
     }
 }
 
@@ -4410,6 +4435,9 @@ pub struct NamedWindowDef {
     /// They live here, rather than inside the frame, so taking them
     /// doesn't disturb `user_frame_clause`.
     pub bound: Option<NamedWindowBound>,
+    /// The names in `bound` are bound. The first window function call that
+    /// uses the window binds them (see `bind_named_window`).
+    pub names_bound: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -4544,9 +4572,6 @@ pub struct NonFromClauseSubquery {
     /// Run after this table, either because a later loop needs fewer calls or
     /// because this table's hash join loads columns the subquery reads.
     pub preferred_eval_after_table: Option<TableInternalId>,
-    /// The subquery is in a clause that is never evaluated (see
-    /// `BindScope::never_evaluated`), so it is never planned or emitted.
-    pub never_evaluated: bool,
 }
 
 impl NonFromClauseSubquery {

@@ -3251,6 +3251,19 @@ test error-distinct-order-by-aggregate-outside-the-select-list {
 @sqlstate 42P10
 expect error {}
 
+# In PostgreSQL an aggregate in ORDER BY makes the query an aggregate query.
+# tursopg does not compute an aggregate that only ORDER BY calls.
+@setup distinct_rows
+@compat-gap "syntax:order-by"
+test order-by-aggregate-makes-an-aggregate-query {
+    SELECT 1 FROM distinct_rows ORDER BY max(a);
+}
+expect {
+    1
+}
+@sqlstate 42803
+expect @tursopg error {}
+
 @setup distinct_rows
 test error-distinct-in-a-subquery-order-by-column-outside-the-select-list {
     SELECT * FROM (SELECT DISTINCT a FROM distinct_rows ORDER BY b) AS s;

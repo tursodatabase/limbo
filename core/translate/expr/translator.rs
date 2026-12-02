@@ -296,8 +296,8 @@ fn translate_expr_by_kind(
         // The value that the enclosing query computed for the aggregate. Like
         // SQLite (expr.c:5487, TK_AGG_FUNCTION), an aggregate whose query
         // computes no value for it here is misused.
-        ast::Expr::AggregateOfEnclosingQuery(call) => {
-            let Some(cached) = resolver.resolve_cached_expr_reg(call) else {
+        ast::Expr::AggregateOfEnclosingQuery { call, queries_out } => {
+            let Some(cached) = resolver.resolve_aggregate_of_query_reg(call, *queries_out) else {
                 let (ast::Expr::FunctionCall { name, .. }
                 | ast::Expr::FunctionCallStar { name, .. }) = call.as_ref()
                 else {
@@ -1233,16 +1233,13 @@ fn translate_function_call_expr(
     };
 
     match &func_ctx.func {
+        // An aggregate that no query computes, as SQLite's TK_AGG_FUNCTION
+        // with no AggInfo (expr.c).
+        func if func.is_aggregate() && filter_over.over_clause.is_none() => {
+            crate::bail_parse_error!("misuse of aggregate: {}()", name.as_str())
+        }
         func if func.is_aggregate() => {
-            crate::bail_parse_error!(
-                "misuse of {} function {}()",
-                if filter_over.over_clause.is_some() {
-                    "window"
-                } else {
-                    "aggregate"
-                },
-                name.as_str()
-            )
+            crate::bail_parse_error!("misuse of window function {}()", name.as_str())
         }
         Func::Agg(_) => unreachable!("is_aggregate() is true for every built-in aggregate"),
         Func::Window(_) => {
@@ -1842,21 +1839,6 @@ fn translate_function_call_expr(
                         );
                     }
 
-                    // SQLite accepts only a floating point literal here, not an integer
-                    // (exprProbability in resolve.c).
-                    let is_probability = match unwrap_parens(&args[1])? {
-                        ast::Expr::Literal(ast::Literal::Numeric(value)) => matches!(
-                            parse_numeric_literal(value),
-                            Ok(Value::Numeric(Numeric::Float(probability)))
-                                if (0.0..=1.0).contains(&f64::from(probability))
-                        ),
-                        _ => false,
-                    };
-                    if !is_probability {
-                        crate::bail_parse_error!(
-                            "second argument to likelihood() must be a constant between 0.0 and 1.0",
-                        );
-                    }
                     translate_expr(
                         program,
                         referenced_tables,
@@ -2165,16 +2147,11 @@ fn translate_function_call_star_expr(
 
     // Check if this function supports the (*) syntax by verifying it can be called with 0 args
     let args = match &func {
+        Func::Agg(_) if filter_over.over_clause.is_none() => {
+            crate::bail_parse_error!("misuse of aggregate: {}()", name.as_str())
+        }
         Func::Agg(_) => {
-            crate::bail_parse_error!(
-                "misuse of {} function {}(*)",
-                if filter_over.over_clause.is_some() {
-                    "window"
-                } else {
-                    "aggregate"
-                },
-                name.as_str()
-            )
+            crate::bail_parse_error!("misuse of window function {}(*)", name.as_str())
         }
         Func::Window(_) => {
             crate::bail_parse_error!("misuse of window function {}()", name.as_str())
