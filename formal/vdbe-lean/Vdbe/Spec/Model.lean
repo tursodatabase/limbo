@@ -1,0 +1,214 @@
+/-!
+# The VDBE model
+
+A program is an array of instructions. Each instruction is a list of branches.
+A branch has a condition on the state before the instruction, a list of
+register operations, and a target. The database is an oracle: register writes
+that read the database (`Op.write`) can store any defined value, and the
+footprint opcodes can jump to each of their targets.
+
+The state is a program counter and a store. The store maps a location to
+`none` (undefined) or to a value. A location is a register, the flag "this
+coroutine has ended" (`state.ended_coroutine`), the flag "this `Once` ran"
+(`state.once`), or a flag of a cursor (`CurFlag`). A flag is set when it holds `some _` and clear when it holds
+`none`.
+
+`Safe p` says that no reachable state reads an undefined register in a sink.
+-/
+
+namespace Vdbe
+
+/-- A defined value. `other` is each value that is not an integer or NULL. -/
+inductive Val where
+  | int (k : Int)
+  | null
+  | other
+  deriving DecidableEq, Hashable, Repr, Inhabited
+
+/-- A fact about one cursor or register that the decoder tracks. -/
+inductive CurFlag where
+  /-- `Next` and `Prev` on the cursor do not jump: the null row flag is set
+  (execute.rs op_null_row; btree.rs next_row and
+  prev_row return Empty and clear it), or the cursor kind panics in `Next`
+  (execute.rs op_next). -/
+  | nullRow
+  /-- The b-tree of the cursor has no rows, so `Rewind` and `Last` jump
+  (execute.rs op_open_ephemeral, op_open_dup). -/
+  | empty
+  /-- The b-tree of the cursor has a row, so `Rewind` and `Last` do not jump
+  (execute.rs op_rewind and op_last jump only when the b-tree is
+  empty). -/
+  | nonEmpty
+  /-- Register `c` (not a cursor) holds NULL from `Null` (execute.rs op_null).
+  Then `AggStep` for MIN or MAX with accumulator `c` stores 0 in
+  `minmax_keeps_best_reg` (execute.rs). -/
+  | nullAcc
+  /-- Hash table `c` (not a cursor) has no entries or does not exist, so
+  `HashDistinct` on it does not jump (execute.rs op_hash_distinct creates a
+  missing table, and `insert_distinct` returns false only for a duplicate,
+  hash_table.rs). `HashClear` empties the table (execute.rs,
+  hash_table.rs). -/
+  | hashEmpty
+  /-- The b-tree cursor has no saved position, no record and no `skip_advance`.
+  `OpenRead` makes a new cursor in this state (execute.rs;
+  btree.rs). A write through a peer cursor saves nothing in
+  this state (btree.rs), and `invalidate_btree_cache` keeps it
+  (btree.rs). So `rowid` reads only the null row flag and changes
+  nothing (btree.rs; mvcc/cursor.rs). -/
+  | unpos
+  deriving DecidableEq, Hashable, Repr, Inhabited
+
+inductive Loc where
+  | reg (r : Nat)
+  /-- `r` is in `state.ended_coroutine` (execute.rs, op_end_coroutine). -/
+  | ended (r : Nat)
+  /-- `p` is in `state.once` (execute.rs, op_once). -/
+  | once (p : Nat)
+  /-- Flag `k` of cursor `c`, or of register `c` for `nullAcc`. -/
+  | cur (k : CurFlag) (c : Nat)
+  deriving DecidableEq, Hashable, Repr, Inhabited
+
+inductive Op where
+  /-- Reads register `r`. An undefined `r` is a bug. -/
+  | sink (r : Nat)
+  /-- Stores any defined value in `r`. -/
+  | write (r : Nat)
+  /-- Stores any defined value in `dst` when all `srcs` are defined, else any
+  value or `none`. -/
+  | derive (dst : Nat) (srcs : List Nat)
+  /-- Stores the constant `c` in `l`. -/
+  | set (l : Loc) (c : Option Val)
+  /-- Stores the contents of register `src` in register `dst`. -/
+  | copy (dst src : Nat)
+  /-- Clears each once flag `p` with `lo < p < hi` (execute.rs, op_reset_once). -/
+  | clearOnce (lo hi : Nat)
+  deriving Repr, BEq, Inhabited
+
+inductive Cond where
+  | always
+  /-- The jump of `If` (`neg = false`) or `IfNot` (`neg = true`), value.rs exec_if. -/
+  | ifJump (r : Nat) (neg jin : Bool)
+  /-- The fall-through of `If` / `IfNot`. -/
+  | ifFall (r : Nat) (neg jin : Bool)
+  | flagSet (l : Loc)
+  | flagUnset (l : Loc)
+  | isInt (r : Nat)
+  | notInt (r : Nat)
+  /-- Register `r` holds NULL: the jump of `IsNull` (execute.rs) and the
+  fall-through of `NotNull` (execute.rs). -/
+  | null (r : Nat)
+  /-- Register `r` holds a value that is not NULL. -/
+  | notNull (r : Nat)
+  deriving Repr, BEq, Inhabited
+
+inductive Target where
+  | pc (n : Nat)
+  /-- Goes to `k + off` when register `r` holds the integer `k`. -/
+  | dyn (r : Nat) (off : Int)
+  | halt
+  deriving Repr, BEq, Inhabited
+
+structure Branch where
+  cond : Cond
+  ops : List Op
+  tgt : Target
+  deriving Repr, Inhabited
+
+structure Program where
+  /-- The number of registers. The decoder rejects a program that uses a
+  register at or above it. The model does not read it. -/
+  nregs : Nat
+  code : Array (Array Branch)
+  deriving Repr
+
+abbrev Store := Loc → Option Val
+
+structure State where
+  pc : Nat
+  st : Store
+
+def Store.upd (s : Store) (l : Loc) (v : Option Val) : Store :=
+  fun l' => if l' = l then v else s l'
+
+/-- The location that a condition reads. -/
+def Cond.loc : Cond → Option Loc
+  | .always => none
+  | .ifJump r _ _ | .ifFall r _ _ | .isInt r | .notInt r
+  | .null r | .notNull r => some (.reg r)
+  | .flagSet l | .flagUnset l => some l
+
+/-- Whether condition `c` can hold when its location holds `v`. A value of
+kind `other` can be true or false, so both `If` branches can hold. -/
+def Cond.on (c : Cond) (v : Option Val) : Bool :=
+  match c, v with
+  | .always, _ => true
+  | .ifJump _ neg _, some (.int k) => (k != 0) != neg
+  | .ifJump _ _ jin, some .null => jin
+  | .ifJump _ _ _, _ => true
+  | .ifFall _ neg _, some (.int k) => (k != 0) == neg
+  | .ifFall _ _ jin, some .null => !jin
+  | .ifFall _ _ _, _ => true
+  | .flagSet _, v => v.isSome
+  | .flagUnset _, v => v.isNone
+  | .isInt _, some (.int _) => true
+  | .isInt _, _ => false
+  | .notInt _, some (.int _) => false
+  | .notInt _, _ => true
+  | .null _, some .null => true
+  | .null _, some _ => false
+  | .notNull _, some .null => false
+  | .notNull _, some _ => true
+  | .null _, none | .notNull _, none => true
+
+def Cond.holds (c : Cond) (s : Store) : Bool :=
+  match c.loc with
+  | none => true
+  | some l => c.on (s l)
+
+inductive OpStep : Op → Store → Store → Prop
+  | sink : OpStep (.sink r) s s
+  | write (v : Val) : OpStep (.write r) s (s.upd (.reg r) (some v))
+  | deriveDef (v : Val) : (∀ x ∈ srcs, s (.reg x) ≠ none) →
+      OpStep (.derive d srcs) s (s.upd (.reg d) (some v))
+  | deriveAny (v : Option Val) : (∃ x ∈ srcs, s (.reg x) = none) →
+      OpStep (.derive d srcs) s (s.upd (.reg d) v)
+  | set : OpStep (.set l c) s (s.upd l c)
+  | copy : OpStep (.copy d x) s (s.upd (.reg d) (s (.reg x)))
+  | clearOnce : OpStep (.clearOnce lo hi) s
+      (fun l => match l with
+        | .once p => if lo < p ∧ p < hi then none else s l
+        | _ => s l)
+
+inductive OpsStep : List Op → Store → Store → Prop
+  | nil : OpsStep [] s s
+  | cons : OpStep o s t → OpsStep os t u → OpsStep (o :: os) s u
+
+/-- Some run of the operations reaches a sink on an undefined register. -/
+inductive OpsBad : List Op → Store → Prop
+  | here : s (.reg r) = none → OpsBad (.sink r :: os) s
+  | later : OpStep o s t → OpsBad os t → OpsBad (o :: os) s
+
+inductive TargetOf : Target → Store → Nat → Prop
+  | pc : TargetOf (.pc n) s n
+  | dyn {n : Nat} : s (.reg r) = some (.int k) → k + off = (n : Int) → TargetOf (.dyn r off) s n
+
+def Program.branches (p : Program) (pc : Nat) : List Branch :=
+  (p.code[pc]?.getD #[]).toList
+
+inductive Step (p : Program) : State → State → Prop
+  | mk {s : State} {b : Branch} {t : Store} {n : Nat} :
+      b ∈ p.branches s.pc → b.cond.holds s.st = true →
+      OpsStep b.ops s.st t → TargetOf b.tgt s.st n → Step p s ⟨n, t⟩
+
+def State.init : State := ⟨0, fun _ => none⟩
+
+inductive Reachable (p : Program) : State → Prop
+  | init : Reachable p .init
+  | step : Reachable p s → Step p s t → Reachable p t
+
+def Bad (p : Program) (s : State) : Prop :=
+  ∃ b ∈ p.branches s.pc, b.cond.holds s.st = true ∧ OpsBad b.ops s.st
+
+def Safe (p : Program) : Prop := ∀ s, Reachable p s → ¬ Bad p s
+
+end Vdbe

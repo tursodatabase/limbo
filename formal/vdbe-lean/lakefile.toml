@@ -1,0 +1,10 @@
+name = "vdbe"
+version = "0.1.0"
+defaultTargets = ["vdbe-check"]
+
+[[lean_lib]]
+name = "Vdbe"
+
+[[lean_exe]]
+name = "vdbe-check"
+root = "Main"
