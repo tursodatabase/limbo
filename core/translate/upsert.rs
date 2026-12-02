@@ -663,12 +663,14 @@ pub fn emit_upsert(
                 if !converts_values_before_not_null || col.is_rowid_alias() {
                     emit_set_value_notnull_check(
                         program,
-                        table,
-                        col,
+                        resolver,
+                        ctx,
+                        *col_idx,
                         set_value_reg,
                         key_may_be_generated,
                         constraint_on_error,
-                    );
+                        (new_start, &layout),
+                    )?;
                 }
                 if col.is_rowid_alias() {
                     // Must be integer; remember the NEW rowid value
@@ -719,12 +721,14 @@ pub fn emit_upsert(
             let set_value_reg = layout.to_register(new_start, *col_idx);
             emit_set_value_notnull_check(
                 program,
-                table,
-                col,
+                resolver,
+                ctx,
+                *col_idx,
                 set_value_reg,
                 key_may_be_generated,
                 constraint_on_error,
-            );
+                (new_start, &layout),
+            )?;
         }
     }
 
@@ -750,12 +754,13 @@ pub fn emit_upsert(
     });
     emit_generated_column_notnull_checks(
         program,
+        resolver,
         ctx,
         new_start,
         &layout,
         constraint_on_error,
         |_| !computes_generated_columns_after_encode,
-    );
+    )?;
 
     if let Some(bt) = table.btree() {
         if bt.is_strict {
@@ -803,12 +808,13 @@ pub fn emit_upsert(
             if computes_generated_columns_after_encode {
                 emit_generated_column_notnull_checks(
                     program,
+                    resolver,
                     ctx,
                     new_start,
                     &layout,
                     constraint_on_error,
                     Column::is_generated,
-                );
+                )?;
             }
         }
 
@@ -955,12 +961,13 @@ pub fn emit_upsert(
             )?;
             emit_generated_column_notnull_checks(
                 program,
+                resolver,
                 ctx,
                 new_start,
                 &layout,
                 constraint_on_error,
                 |_| true,
-            );
+            )?;
 
             let has_relevant_after_triggers = has_triggers_including_temp(
                 resolver,
@@ -1111,19 +1118,21 @@ pub fn emit_upsert(
             rowid_reg: rnew,
             target_pc: ok,
         });
+        let rowid_column_name = table
+            .columns()
+            .iter()
+            .find(|c| c.is_rowid_alias())
+            .and_then(|c| c.name.as_deref())
+            .unwrap_or("rowid");
         program.emit_insn(Insn::Halt {
-            constraint_info: None,
+            constraint_info: Some(Box::new(ConstraintInfo::primary_key(
+                ctx.table.name.as_str(),
+                ctx.table.primary_key_constraint_name.clone(),
+                vec![rowid_column_name.to_string()],
+                vec![rnew],
+            ))),
             err_code: SQLITE_CONSTRAINT_PRIMARYKEY,
-            description: format!(
-                "{}.{}",
-                table.name(),
-                table
-                    .columns()
-                    .iter()
-                    .find(|c| c.is_rowid_alias())
-                    .and_then(|c| c.name.as_deref())
-                    .unwrap_or("rowid")
-            ),
+            description: format!("{}.{}", table.name(), rowid_column_name),
             on_error: constraint_on_error,
             description_reg: None,
         });
@@ -1719,23 +1728,88 @@ fn do_update_constraint_on_error(program: &ProgramBuilder) -> Option<ast::Resolv
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_set_value_notnull_check(
     program: &mut ProgramBuilder,
-    table: &Table,
-    column: &Column,
+    resolver: &Resolver,
+    ctx: &InsertEmitCtx,
+    col_idx: usize,
     set_value_reg: usize,
     key_may_be_generated: bool,
     on_error: Option<ast::ResolveType>,
-) {
+    (new_start, layout): (usize, &ColumnLayout),
+) -> crate::Result<()> {
+    let column = &ctx.table.columns()[col_idx];
     if column.notnull() && (!column.is_rowid_alias() || !key_may_be_generated) {
-        program.emit_insn(Insn::HaltIfNull {
-            constraint_info: None,
-            target_reg: set_value_reg,
-            err_code: SQLITE_CONSTRAINT_NOTNULL,
-            description: table.name().to_string() + "." + column.name.as_ref().unwrap(),
+        emit_new_row_not_null_halt(
+            program,
+            resolver,
+            ctx,
+            col_idx,
+            set_value_reg,
+            (new_start, layout),
             on_error,
-        });
+        )?;
     }
+    Ok(())
+}
+
+/// Emits the HaltIfNull of a NOT NULL column of the NEW row. The constraint
+/// info lets a dialect report the full NEW row, as the INSERT path does.
+#[allow(clippy::too_many_arguments)]
+fn emit_new_row_not_null_halt(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    ctx: &InsertEmitCtx,
+    col_idx: usize,
+    check_reg: usize,
+    (new_start, layout): (usize, &ColumnLayout),
+    on_error: Option<ast::ResolveType>,
+) -> crate::Result<()> {
+    let column_name = |column: &Column| column.name.clone().expect("table columns have names");
+    let (row_col_names, violation_regs) = ctx
+        .table
+        .columns()
+        .iter()
+        .enumerate()
+        .filter(|(_, column)| !column.is_virtual_generated())
+        .map(|(idx, column)| (column_name(column), layout.to_register(new_start, idx)))
+        .unzip();
+    let column = &ctx.table.columns()[col_idx];
+    let mut constraint_info = ConstraintInfo {
+        kind: crate::ConstraintKind::NotNull,
+        constraint_name: None,
+        index_name: None,
+        table_name: ctx.table.name.as_str().to_string(),
+        column_names: vec![column_name(column)],
+        violation_regs,
+        row_col_names,
+        parent_table: None,
+    };
+    // HaltIfNull runs for every row, so jump over the OUTPUT of the reported
+    // row unless the value is NULL.
+    let value_not_null = program.allocate_label();
+    let table_has_custom_type = ctx.table.columns().iter().any(|column| {
+        resolver
+            .schema()
+            .column_has_custom_type(column, ctx.table.is_strict)
+    });
+    if table_has_custom_type && resolver.catalog.dialect.constraint_errors_show_values() {
+        program.emit_insn(Insn::NotNull {
+            reg: check_reg,
+            target_pc: value_not_null,
+        });
+        emit_constraint_values_output(program, resolver, ctx.table, &mut constraint_info)?;
+    }
+    program.emit_insn(Insn::HaltIfNull {
+        constraint_info: Some(Box::new(constraint_info)),
+        target_reg: check_reg,
+        err_code: SQLITE_CONSTRAINT_NOTNULL,
+        description: format!("{}.{}", ctx.table.name.as_str(), column_name(column)),
+        on_error,
+    });
+    program.preassign_label_to_next_insn(value_not_null);
+    Ok(())
 }
 
 fn compute_new_row_generated_columns(
@@ -1766,30 +1840,31 @@ fn compute_new_row_generated_columns(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_generated_column_notnull_checks(
     program: &mut ProgramBuilder,
+    resolver: &Resolver,
     ctx: &InsertEmitCtx,
     new_start: usize,
     layout: &ColumnLayout,
     on_error: Option<ast::ResolveType>,
     include_column: impl Fn(&Column) -> bool,
-) {
+) -> crate::Result<()> {
     for (idx, column) in ctx.table.columns().iter().enumerate() {
         if !column.is_generated() || !column.notnull() || !include_column(column) {
             continue;
         }
-        program.emit_insn(Insn::HaltIfNull {
-            constraint_info: None,
-            target_reg: layout.to_register(new_start, idx),
-            err_code: SQLITE_CONSTRAINT_NOTNULL,
-            description: format!(
-                "{}.{}",
-                ctx.table.name.as_str(),
-                column.name.as_deref().expect("table columns have names")
-            ),
+        emit_new_row_not_null_halt(
+            program,
+            resolver,
+            ctx,
+            idx,
+            layout.to_register(new_start, idx),
+            (new_start, layout),
             on_error,
-        });
+        )?;
     }
+    Ok(())
 }
 
 /// Normalize the `SET` clause into `(column_index, Expr)` pairs using table layout.

@@ -2213,3 +2213,49 @@ fn not_null_details_show_stored_generated_values() {
         );
     }
 }
+
+/// The DO UPDATE arm of an UPSERT reports its NOT NULL and primary key
+/// errors in the PostgreSQL form. Before the fix, these errors had the SQLite
+/// text, for example "NOT NULL constraint failed: t.a".
+#[test]
+fn upsert_do_update_errors_have_postgres_form() {
+    let (_io, conn) = pg_connection();
+    for sql in [
+        "CREATE TABLE t (id int PRIMARY KEY, a int NOT NULL, b numeric(5,2), c boolean)",
+        "INSERT INTO t VALUES (1, 1, 2.5, true)",
+        "CREATE TABLE u (id int PRIMARY KEY, b text UNIQUE)",
+        "INSERT INTO u VALUES (1, 'x'), (2, 'y')",
+        "CREATE TABLE g (id int PRIMARY KEY, a int, \
+         s int GENERATED ALWAYS AS (a * 2) STORED NOT NULL)",
+        "INSERT INTO g (id, a) VALUES (1, 1)",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    // The errors are the ones that PostgreSQL 18 gives.
+    for (sql, sqlstate, message, detail) in [
+        (
+            "INSERT INTO t VALUES (1, 5, 1, false) ON CONFLICT (id) DO UPDATE SET a = NULL",
+            "23502",
+            "null value in column \"a\" of relation \"t\" violates not-null constraint",
+            "Failing row contains (1, null, 2.50, t).",
+        ),
+        (
+            "INSERT INTO u VALUES (3, 'y') ON CONFLICT (b) DO UPDATE SET id = 1",
+            "23505",
+            "duplicate key value violates unique constraint \"u_pkey\"",
+            "Key (id)=(1) already exists.",
+        ),
+        (
+            "INSERT INTO g (id, a) VALUES (1, 5) ON CONFLICT (id) DO UPDATE SET a = NULL",
+            "23502",
+            "null value in column \"s\" of relation \"g\" violates not-null constraint",
+            "Failing row contains (1, null, null).",
+        ),
+    ] {
+        let e = exec_err(&conn, sql);
+        let report = constraint_violation(&e);
+        assert_eq!(report.sqlstate, sqlstate, "{sql}");
+        assert_eq!(report.message, message, "{sql}");
+        assert_eq!(report.detail.as_deref(), Some(detail), "{sql}");
+    }
+}
