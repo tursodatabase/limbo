@@ -314,21 +314,24 @@ and 22012 errors. An integer, or a number written in the statement, next to a
 float is cast to the type of the row that PostgreSQL picks, so `x + 1` is a
 float8 for a float4 and for a float8, and `real + real` is a real. Still
 different from PostgreSQL: two operands with no registered float, such as
-`1.5 + 2`, run as the engine runs them. The result of a function of a float, and
-of `coalesce`, `greatest`, `CASE` and `sum`, has no registered type and is
-written as a plain REAL (`abs('-Infinity'::float8)` is `inf`, and a float4 in
-`coalesce(x, 1)` prints with the digits of a float8), and an overflow in a
-function gives an infinity where PostgreSQL fails with 22003. `sqrt` of a negative
-number is NaN where PostgreSQL fails with 2201F, and `round` rounds half away
-from zero. `sum` and `avg` return a REAL, not a float8. A float in an array is
-written as the engine writes a REAL (`{inf,0.0}`, and a float4 with the digits
-of a float8), because the text of an array does not use the output of the
-element type yet. For the same reason `||`, `concat`, `format` and the DETAIL
-of a unique violation write a float as the engine writes a REAL
-(`0.1::float4 || ''` is `0.100000001490116`, `1e20::float8 || ''` is
-`1.0e+20`). A float cast to numeric keeps its value, where PostgreSQL keeps 6
-digits of a float4 and 15 of a float8 (`0.1::float4::numeric` is
-`0.10000000149011612`).
+`1.5 + 2`, run as the engine runs them. `choose_function` gives `coalesce`,
+`ifnull`, `greatest`, `least`, `sum`, `min`, `max` and `avg` of a float the type
+that PostgreSQL gives them: a float4 with numbers written in the statement is a
+float4, any float8 makes a float8, and `avg` is a float8. `||` with a text, `concat`,
+`concat_ws` and `format` write a float with the output of its type. Still
+different from PostgreSQL: the result of `CASE`, of a UNION and of other
+functions of a float has no registered type and is written as a plain REAL
+(`abs('-Infinity'::float8)` is `inf`, and a float4 in a `CASE` prints with the
+digits of a float8), an IN list of a float4 and decimals compares each decimal
+as a float8, and an overflow in a function gives an infinity where PostgreSQL
+fails with 22003. `sqrt` of a negative number is NaN where PostgreSQL fails with
+2201F, and `round` rounds half away from zero. A float in an array is written
+as the engine writes a REAL (`{inf,0.0}`, and a float4 with the digits of a
+float8), because the text of an array does not use the output of the element
+type yet. For the same reason the DETAIL of a unique violation writes a float as
+the engine writes a REAL. A float cast to numeric keeps its value, where
+PostgreSQL keeps 6 digits of a float4 and 15 of a float8
+(`0.1::float4::numeric` is `0.10000000149011612`).
 
 A comparison, `AND`, `OR`, `NOT`, `IS` tests, `IN`, `BETWEEN`, `LIKE`, `EXISTS`,
 the regular expression operators, `= ANY(array)`, `@>`, `<@`, `&&` and the

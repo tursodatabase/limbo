@@ -88,30 +88,6 @@ expect @tursopg {
     NaN
 }
 
-# `||`, concat and format write a float by its engine kind, not with the
-# output of its type.
-@compat-gap "type:float4"
-test float4-in-a-text-expression-is-written-as-postgres-writes-it {
-    SELECT 0.1::float4 || '', concat(0.1::float4), format('%s', 0.1::float4);
-}
-expect {
-    0.1|0.1|0.1
-}
-expect @tursopg {
-    0.100000001490116|0.100000001490116|0.100000001490116
-}
-
-@compat-gap "type:float8"
-test float8-in-a-text-expression-is-written-as-postgres-writes-it {
-    SELECT 1e20::float8 || '', concat('Infinity'::float8), format('%s', 1e20::float8);
-}
-expect {
-    1e+20|Infinity|1e+20
-}
-expect @tursopg {
-    1.0e+20|Inf|1.0e+20
-}
-
 # pg_cast has the rows of these casts, but their functions float4_numeric and
 # float8_numeric, which keep 6 and 15 digits, need the numeric type.
 @compat-gap "cast:float4 -> numeric"

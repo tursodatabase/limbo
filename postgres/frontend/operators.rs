@@ -65,6 +65,11 @@ pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<Oper
     let Some(types) = checked_operand_types(operands) else {
         return Ok(OperatorChoice::LeftToTheEngine);
     };
+    if op == "||" {
+        if let Some(choice) = concatenate_float(operands) {
+            return Ok(choice);
+        }
+    }
     // FIXME(pg-catalog): `OPERATORS` has the row of `||` for text and bytea only, and none for `@>`, where PostgreSQL has rows for arrays, jsonb and a text next to any non-array type. Until it has them all, the engine runs these operators when no operand is bytea.
     if matches!(op, "||" | "@>") && !has_bytea(&types) {
         return Ok(OperatorChoice::LeftToTheEngine);
@@ -162,6 +167,47 @@ fn check_enum_operands(op: &str, operands: &[OperandType]) -> Result<()> {
     let names: Vec<String> = operands.iter().map(operand_type_name).collect();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     Err(undefined_operator_of(op, &names))
+}
+
+/// FIXME(pg-catalog): PostgreSQL's `||` takes text and any other type (`anynonarray`), and writes the other operand with its output function. This casts a float operand to text when the other operand is a text, and leaves the other operands to the engine. The rows of `||` in pg_operator for `text` with `anynonarray`, and the cast to text of pg_cast, replace this.
+/// The choice of `||` when an operand is a float4 or a float8 next to a text:
+/// the float is written as text with the output function of its type.
+fn concatenate_float(operands: &[OperandType]) -> Option<OperatorChoice> {
+    let [left, right] = operands else {
+        return None;
+    };
+    let is_text = |operand: &OperandType| {
+        matches!(
+            operand,
+            OperandType::StringLiteral(_)
+                | OperandType::Untyped
+                | OperandType::Engine {
+                    ty: EngineType::Text,
+                    array_dimensions: 0,
+                }
+        )
+    };
+    let casts =
+        [left, right].map(|operand| crate::function_choice::registered_float(operand).is_some());
+    let float_next_to_text = match casts {
+        [true, false] => is_text(right),
+        [false, true] => is_text(left),
+        _ => false,
+    };
+    if !float_next_to_text {
+        return None;
+    }
+    let text = ast::Type {
+        name: "text".to_string(),
+        size: None,
+        array_dimensions: 0,
+    };
+    Some(OperatorChoice::Chosen(ChosenOperator {
+        id: TEXT_CONCATENATION,
+        operands: vec![text.clone(), text],
+        cast_operands: casts.to_vec(),
+        function: None,
+    }))
 }
 
 /// The choice of `~~`, which is `LIKE`. The engine's own LIKE ignores case and
@@ -1089,6 +1135,7 @@ const INT2: i64 = 21;
 const INT4: i64 = 23;
 const NAME: i64 = 19;
 const TEXT: i64 = 25;
+const TEXT_CONCATENATION: i64 = 654;
 const OID: i64 = 26;
 const JSON: i64 = 114;
 const REGCLASS: i64 = 2205;
