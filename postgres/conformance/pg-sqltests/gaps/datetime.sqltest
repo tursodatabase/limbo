@@ -56,15 +56,11 @@ expect @tursopg {
     {"2026-01-31 10:00:00"}
 }
 
-@compat-gap "function:format"
 test format-timestamptz-output {
     SELECT format('%s', timestamptz '2026-01-31 10:00Z');
 }
 expect {
     2026-01-31 10:00:00+00
-}
-expect @tursopg {
-    2026-01-31 10:00:00
 }
 
 test concat-timestamptz-output {
