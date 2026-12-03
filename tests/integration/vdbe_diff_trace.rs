@@ -133,3 +133,49 @@ fn native_extension_tests_pass_with_trace() {
         String::from_utf8_lossy(&output.stdout)
     );
 }
+
+const NOT_NULL_CHILD: &str = "vdbe_diff_trace::not_null_with_generated_column_child";
+
+/// SQLite computes the stored generated columns after the NOT NULL checks of
+/// the other columns. The error of such a check must not read the registers
+/// of the generated columns, because no instruction wrote them yet.
+#[test]
+fn not_null_error_reads_only_written_registers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("trace.jsonl");
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([NOT_NULL_CHILD, "--exact", "--test-threads=1"])
+        .env("TURSO_VDBE_DIFF_TRACE", &path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn not_null_with_generated_column_child() {
+    if std::env::var_os("TURSO_VDBE_DIFF_TRACE").is_none() {
+        return;
+    }
+    let db = TempDatabase::new_empty();
+    let conn = db.connect_limbo();
+    limbo_exec_rows(
+        &conn,
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b NOT NULL, c AS (a+1) STORED)",
+    );
+    limbo_exec_rows(&conn, "INSERT INTO t(a, b) VALUES (1, 1)");
+    for sql in [
+        "INSERT INTO t(a, b) VALUES (2, NULL)",
+        "INSERT INTO t(a, b) VALUES (1, 1) ON CONFLICT(a) DO UPDATE SET b = NULL",
+        "UPDATE t SET b = NULL",
+    ] {
+        let err = conn.execute(sql).unwrap_err().to_string();
+        assert!(
+            err.contains("NOT NULL constraint failed: t.b"),
+            "{sql}: {err}"
+        );
+    }
+}

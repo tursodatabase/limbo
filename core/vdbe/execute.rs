@@ -4113,6 +4113,7 @@ fn build_constraint_violation_error(
         violation.constraint_name.clone_from(&info.constraint_name);
         violation.index_name.clone_from(&info.index_name);
         violation.column_names.clone_from(&info.column_names);
+        super::diff_trace::assert_written(state, &info.violation_regs);
         if !program.hides_constraint_values {
             violation.values = info
                 .violation_regs

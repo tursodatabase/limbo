@@ -119,6 +119,22 @@ pub(crate) fn fill_undefined(registers: &mut Registers) {
     }
 }
 
+/// Panics when one of `regs` holds the sentinel, so that a test with the
+/// trace fails when a constraint error reads a register that no instruction
+/// wrote.
+pub(crate) fn assert_written(state: &ProgramState, regs: &[usize]) {
+    if matches!(state.diff_trace, DiffTrace::Off) {
+        return;
+    }
+    for &reg in regs {
+        assert!(
+            abs(&state.registers[reg]) != Abs::Undefined,
+            "the constraint error at pc {} reads r{reg}, which no instruction wrote",
+            state.pc
+        );
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Abs {
     Undefined,

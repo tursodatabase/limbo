@@ -2008,15 +2008,23 @@ fn emit_notnulls(
                 target_pc: ctx.loop_labels.row_done,
             });
         } else {
+            // SQLite checks NOT NULL before it computes the stored generated
+            // columns, so no instruction wrote their registers yet, and the
+            // error must not read them. A dialect that shows the values in the
+            // error message computes the generated columns first.
+            let shows_values = resolver.catalog.dialect.constraint_errors_show_values();
+            let in_row = |column: &Column| {
+                !column.is_virtual_generated() && (shows_values || !column.is_stored_generated())
+            };
             let all_regs: Vec<usize> = insertion
                 .row_registers()
-                .filter(|(column, _)| !column.is_virtual_generated())
+                .filter(|(column, _)| in_row(column))
                 .map(|(_, reg)| reg)
                 .collect();
             let all_names: Vec<String> = insertion
                 .col_mappings
                 .iter()
-                .filter(|m| !m.column.is_virtual_generated())
+                .filter(|m| in_row(m.column))
                 .filter_map(|m| m.column.name.clone())
                 .collect();
             let col_name = column_mapping
