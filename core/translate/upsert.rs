@@ -12,7 +12,7 @@ use super::emitter::gencol::{
 };
 use super::emitter::new_values::{emit_input_conversion, StatementValues};
 use super::insert::column_default_expr;
-use crate::alloc::{TryClone, TursoIteratorExt};
+use crate::alloc::{TryClone, TursoFromIterator, TursoIteratorExt};
 use crate::error::{SQLITE_CONSTRAINT_PRIMARYKEY, SQLITE_ERROR};
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{
@@ -35,6 +35,7 @@ use crate::translate::trigger_exec::{
     fire_trigger, get_triggers_including_temp, has_triggers_including_temp, TriggerContext,
 };
 use crate::translate::update::{rowid_name_column_index, split_update_set_values};
+use crate::vdbe::affinity::Affinity;
 use crate::vdbe::insn::{to_u32, CmpInsFlags, ConstraintInfo};
 use crate::Connection;
 use crate::{
@@ -543,6 +544,17 @@ pub fn emit_upsert(
     let num_cols = ctx.table.columns().len();
     let layout = ctx.table.column_layout()?;
 
+    // A conflict on the rowid starts DO UPDATE before the new values get their
+    // column affinities, but SQLite still turns an integer in a REAL column
+    // into a real for excluded.x (sqlite3UpsertDoUpdate in upsert.c).
+    for (idx, column) in ctx.table.columns().iter().enumerate() {
+        if column.affinity() == Affinity::Real && !column.is_rowid_alias() {
+            program.emit_insn(Insn::RealAffinity {
+                register: layout.to_register(insertion.first_col_register(), idx),
+            });
+        }
+    }
+
     let table_ref_id = table_references
         .joined_tables()
         .first()
@@ -617,6 +629,50 @@ pub fn emit_upsert(
                 dst_reg: decoded_excluded,
                 extra_amount: num_cols - 1,
             });
+            // A rowid conflict can start this DO UPDATE before the values are
+            // converted and encoded. Convert, type check and encode the values
+            // of the columns with a custom type in the copy then, as the INSERT
+            // would, so that excluded.column is the decoded encoded value
+            // whichever conflict starts the DO UPDATE.
+            if let Some(row_encoded_reg) = ctx.row_encoded_reg {
+                let encoded = program.allocate_label();
+                program.emit_insn(Insn::If {
+                    reg: row_encoded_reg,
+                    target_pc: encoded,
+                    jump_if_null: false,
+                });
+                let custom_type_columns = ColumnMask::try_from_iter(
+                    bt.columns()
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, column)| {
+                            !column.is_generated()
+                                && resolver
+                                    .schema()
+                                    .column_has_custom_type(column, bt.is_strict)
+                        })
+                        .map(|(i, _)| i),
+                )?;
+                emit_input_conversion(
+                    program,
+                    resolver,
+                    &bt,
+                    decoded_excluded,
+                    &layout,
+                    StatementValues::Only(&custom_type_columns),
+                    &[],
+                )?;
+                crate::translate::expr::emit_custom_type_encode_columns(
+                    program,
+                    resolver,
+                    bt.columns(),
+                    decoded_excluded,
+                    Some(&custom_type_columns),
+                    &bt.name.to_ascii_lowercase(),
+                    &layout,
+                )?;
+                program.preassign_label_to_next_insn(encoded);
+            }
             crate::translate::expr::emit_custom_type_decode_columns(
                 program,
                 resolver,

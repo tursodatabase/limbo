@@ -5575,3 +5575,114 @@ fn test_or_rollback_restores_temp_schema() {
         assert_eq!(rows.len(), 2, "[{label}] main table after OR ROLLBACK");
     }
 }
+
+/// Runs `setup`, then `failing` inside BEGIN...COMMIT, and checks that
+/// `failing` fails with `error` and that each query in `expected` returns its
+/// rows (each row as its values joined with `|`). Then checks the integrity of
+/// the database.
+fn check_failed_statement_undone_in_transaction(
+    label: &str,
+    setup: &[&str],
+    failing: &str,
+    error: &str,
+    expected: &[(&str, &[&str])],
+) {
+    let db = TempDatabase::builder()
+        .with_db_name(format!("{label}.db"))
+        .build();
+    let conn = db.connect_limbo();
+    for sql in setup {
+        conn.execute(sql).unwrap();
+    }
+    conn.execute("BEGIN").unwrap();
+    let err = conn.execute(failing).expect_err("the statement must fail");
+    assert!(
+        err.to_string().contains(error),
+        "[{label}] unexpected error: {err}"
+    );
+    conn.execute("COMMIT").unwrap();
+    for (query, rows) in expected {
+        let actual: Vec<String> = limbo_exec_rows(&conn, query)
+            .into_iter()
+            .map(|row| {
+                row.iter()
+                    .map(|value| match value {
+                        rusqlite::types::Value::Null => String::new(),
+                        rusqlite::types::Value::Integer(i) => i.to_string(),
+                        rusqlite::types::Value::Real(r) => r.to_string(),
+                        rusqlite::types::Value::Text(t) => t.clone(),
+                        rusqlite::types::Value::Blob(b) => format!("{b:?}"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
+            .collect();
+        assert_eq!(actual, *rows, "[{label}] {query}");
+    }
+    let db_path = db.path.clone();
+    drop(conn);
+    drop(db);
+    let ic = sqlite_integrity_check(&db_path);
+    assert_eq!(ic, "ok", "[{label}] integrity_check: {ic}");
+}
+
+/// A STRICT table type checks the new row after the rowid uniqueness check.
+/// When that check deletes the conflicting row (REPLACE), the type check can
+/// fail after the delete, and the failed statement must undo the delete, also
+/// inside a transaction.
+#[turso_macros::test]
+fn test_strict_type_error_after_rowid_replace_undoes_delete(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    drop(tmp_db);
+    check_failed_statement_undone_in_transaction(
+        "strict_or_replace",
+        &[
+            "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT) STRICT",
+            "INSERT INTO t VALUES (1, 'x')",
+        ],
+        "INSERT OR REPLACE INTO t VALUES (1, X'00')",
+        "cannot store BLOB value in TEXT column t.b",
+        &[("SELECT * FROM t", &["1|x"])],
+    );
+    check_failed_statement_undone_in_transaction(
+        "strict_pk_on_conflict_replace",
+        &[
+            "CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT REPLACE, b TEXT) STRICT",
+            "INSERT INTO t VALUES (1, 'x')",
+        ],
+        "INSERT INTO t VALUES (1, X'00')",
+        "cannot store BLOB value in TEXT column t.b",
+        &[("SELECT * FROM t", &["1|x"])],
+    );
+    // SQLite 3.50 leaves the index without the entry of row 1 here; 3.54
+    // undoes the statement.
+    check_failed_statement_undone_in_transaction(
+        "strict_or_replace_with_index",
+        &[
+            "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT, c INT) STRICT",
+            "CREATE INDEX t_b ON t(b)",
+            "INSERT INTO t VALUES (1, 'x', 1)",
+        ],
+        "INSERT OR REPLACE INTO t VALUES (2, 'q', 2), (1, 'y', 'bad')",
+        "cannot store TEXT value in INT column t.c",
+        &[
+            ("SELECT * FROM t", &["1|x|1"]),
+            ("SELECT b FROM t INDEXED BY t_b WHERE b > ''", &["x"]),
+        ],
+    );
+    check_failed_statement_undone_in_transaction(
+        "strict_or_replace_cascade",
+        &[
+            "PRAGMA foreign_keys = ON",
+            "CREATE TABLE p(a INTEGER PRIMARY KEY, b TEXT) STRICT",
+            "CREATE TABLE c(x INTEGER REFERENCES p(a) ON DELETE CASCADE)",
+            "INSERT INTO p VALUES (1, 'x')",
+            "INSERT INTO c VALUES (1)",
+        ],
+        "INSERT OR REPLACE INTO p VALUES (1, X'00')",
+        "cannot store BLOB value in TEXT column p.b",
+        &[("SELECT * FROM p", &["1|x"]), ("SELECT * FROM c", &["1"])],
+    );
+    Ok(())
+}

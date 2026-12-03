@@ -1181,7 +1181,8 @@ impl ProgramBuilder {
     }
 
     /// Record that code emitted into this program may raise an ABORT: a call
-    /// to a trigger subprogram whose body may abort. `emit_insn` records the
+    /// to a trigger subprogram whose body may abort, or a type check of an
+    /// INSERT row that follows a REPLACE delete. `emit_insn` records the
     /// halts that raise an error by itself (see [`Self::halt_may_abort`]).
     /// Mirrors the sqlite3MayAbort() calls that SQLite makes while it codes
     /// these, which set the flag on the top-level statement.

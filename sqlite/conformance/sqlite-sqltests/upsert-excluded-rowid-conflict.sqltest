@@ -1,0 +1,91 @@
+@database :memory:
+
+# SQLite gives the new values their column affinities just before the first
+# CHECK constraint or UNIQUE index check. A DO UPDATE that a rowid conflict
+# starts before those reads excluded.* without the affinities.
+
+test upsert-rowid-conflict-excluded-has-no-affinity {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, d NUMERIC, b TEXT);
+    INSERT INTO t VALUES (0, 1, 'x');
+    INSERT INTO t VALUES (0, '-7e8', 'y') ON CONFLICT(a) DO UPDATE SET b = typeof(excluded.d);
+    SELECT * FROM t;
+}
+expect {
+    0|1|text
+}
+
+test upsert-rowid-conflict-excluded-compared-without-affinity {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, d NUMERIC, b TEXT);
+    INSERT INTO t VALUES (0, 1, 'x');
+    INSERT INTO t VALUES (0, '5', 'y') ON CONFLICT(a) DO UPDATE SET b = 'updated' WHERE excluded.d > 10;
+    SELECT * FROM t;
+}
+expect {
+    0|1|updated
+}
+
+# The rowid check of a DO UPDATE without a conflict target runs first. The
+# UNIQUE index check after it gives the values their affinities.
+test upsert-catch-all-excluded-affinity-depends-on-conflict {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, d NUMERIC, b TEXT UNIQUE);
+    INSERT INTO t VALUES (0, 1, 'x');
+    INSERT INTO t VALUES (0, '-7e8', 'y') ON CONFLICT DO UPDATE SET b = typeof(excluded.d);
+    INSERT INTO t VALUES (5, '8', 'text') ON CONFLICT DO UPDATE SET b = b || ',' || typeof(excluded.d);
+    SELECT * FROM t;
+}
+expect {
+    0|1|text,integer
+}
+
+test upsert-rowid-conflict-after-check-constraint-excluded-has-affinity {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, d NUMERIC, b TEXT CHECK(b IS NOT NULL));
+    INSERT INTO t VALUES (0, 1, 'x');
+    INSERT INTO t VALUES (0, '-7e8', 'y') ON CONFLICT(a) DO UPDATE SET b = typeof(excluded.d);
+    SELECT * FROM t;
+}
+expect {
+    0|1|integer
+}
+
+test upsert-rowid-conflict-with-generated-column-excluded-has-affinity {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, d NUMERIC, b TEXT, g AS (d + 1));
+    INSERT INTO t VALUES (0, 1, 'x');
+    INSERT INTO t VALUES (0, '-7e8', 'y') ON CONFLICT(a) DO UPDATE SET b = typeof(excluded.d);
+    SELECT * FROM t;
+}
+expect {
+    0|1|integer|2
+}
+
+test upsert-index-conflict-excluded-has-affinity {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, d NUMERIC UNIQUE, b TEXT);
+    INSERT INTO t VALUES (0, 5, 'x');
+    INSERT INTO t VALUES (1, '5', 'y') ON CONFLICT(d) DO UPDATE SET b = typeof(excluded.d);
+    SELECT * FROM t;
+}
+expect {
+    0|5|integer
+}
+
+# The new row stores the values with their affinities.
+test upsert-rowid-no-conflict-stores-values-with-affinity {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, d NUMERIC, b TEXT);
+    INSERT INTO t VALUES (0, '-7e8', 'y') ON CONFLICT(a) DO UPDATE SET b = typeof(excluded.d);
+    SELECT a, d, typeof(d), b FROM t;
+}
+expect {
+    0|-700000000|integer|y
+}
+
+@requires strict "uses STRICT tables"
+test upsert-strict-rowid-conflict-excluded-real-column-holds-real {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b REAL, c ANY) STRICT;
+    INSERT INTO t VALUES (0, 2, 'x'), (1, 2, 'x');
+    INSERT INTO t VALUES (0, 3, 'y') ON CONFLICT(a) DO UPDATE SET c = typeof(excluded.b) || ',' || excluded.b;
+    INSERT INTO t VALUES (1, '3', 'y') ON CONFLICT(a) DO UPDATE SET c = typeof(excluded.b) || ',' || excluded.b;
+    SELECT * FROM t;
+}
+expect {
+    0|2.0|real,3.0
+    1|2.0|text,3
+}

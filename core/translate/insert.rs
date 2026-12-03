@@ -191,6 +191,10 @@ pub struct InsertEmitCtx<'a> {
     pub written_rowids_cursor_id: Option<usize>,
     /// The source type of each value of a row, in the order of the values.
     pub value_sources: Vec<crate::dialect::CastSource>,
+    /// A register that holds 1 once the values of the row are encoded, and 0 before. It exists
+    /// when the row is encoded after the rowid uniqueness check and a DO UPDATE can read the
+    /// values of a column with a custom type.
+    pub row_encoded_reg: Option<usize>,
 }
 
 impl<'a> InsertEmitCtx<'a> {
@@ -248,6 +252,7 @@ impl<'a> InsertEmitCtx<'a> {
             returning_buffer: None,
             written_rowids_cursor_id: None,
             value_sources: Vec::new(),
+            row_encoded_reg: None,
         })
     }
 }
@@ -715,12 +720,8 @@ pub fn translate_insert(
     // SQLite checks NOT NULL before the STRICT types, unless the table has generated columns:
     // then the row is type checked first, before computing the generated columns. Columns with
     // a custom type are always checked for NOT NULL after encoding, because their NOT NULL
-    // check looks at the decoded value.
-    //TODO building the type-check table is expensive, we should cache it somehow.
-    let maybe_type_check_table = ctx
-        .table
-        .is_strict
-        .then(|| BTreeTable::type_check_table_ref(ctx.table, resolver.schema()));
+    // check looks at the decoded value. When the row is converted after the rowid uniqueness
+    // check, they are also checked before it.
     let has_custom_type = |column: &Column| {
         resolver
             .schema()
@@ -728,48 +729,30 @@ pub fn translate_insert(
     };
     let types_checked_first = insertion.has_generated_columns()
         || resolver.catalog.dialect.converts_values_before_not_null();
+    // Without generated columns or CHECK constraints, SQLite converts the row to the column
+    // types after the rowid uniqueness check and before the first index uniqueness check. A row
+    // that a rowid conflict skips (OR IGNORE, DO NOTHING) is then not type checked.
+    let converts_after_rowid_check = !types_checked_first
+        && (ctx.table.check_constraints.is_empty() || connection.check_constraints_ignored());
     if !types_checked_first {
+        // NOT NULL comes before the rowid uniqueness check also for a column with a custom
+        // type. ENCODE keeps NULL as NULL, so the value before ENCODE is checked here, and the
+        // decoded value is checked again after the conversion.
         emit_notnulls(program, &ctx, &insertion, resolver, false, |column| {
-            !column.is_generated() && !has_custom_type(column)
+            !column.is_generated() && (converts_after_rowid_check || !has_custom_type(column))
         })?;
     }
-    let value_sources = match ctx.table.is_strict {
-        true => insert_value_sources(&insertion, &ctx.value_sources, resolver),
-        false => Vec::new(),
-    };
-    emit_input_conversion(
-        program,
-        resolver,
-        ctx.table,
-        insertion.first_col_register(),
-        &ctx.table.column_layout()?,
-        StatementValues::of_insert(program),
-        &value_sources,
-    )?;
-    if let Some(type_check_table) = &maybe_type_check_table {
-        if !program.flags.writes_stored_values() {
-            // Encode values for columns with custom types.
-            emit_custom_type_encode(
-                program,
-                resolver,
-                &insertion,
-                &ctx.table.name.to_ascii_lowercase(),
-            )?;
-        }
-
-        // Post-encode TypeCheck: validate that encode produced the correct storage type (BASE).
-        // We don't check generated columns in this initial pass because their dependencies could
-        // still be REPLACEd.
-        program.emit_insn(Insn::TypeCheck {
-            start_reg: insertion.first_col_register(),
-            count: insertion.num_non_virtual_cols,
-            check_generated: false,
-            table_reference: Arc::clone(type_check_table),
-        });
+    if !converts_after_rowid_check {
+        emit_row_conversion(program, &ctx, &insertion, resolver, types_checked_first)?;
     }
-    emit_notnulls(program, &ctx, &insertion, resolver, true, |column| {
-        !column.is_generated() && (types_checked_first || has_custom_type(column))
-    })?;
+    // A DO UPDATE that a rowid conflict starts gets the values before ENCODE, and one that an
+    // index conflict starts gets them after ENCODE, so it decodes them only in the second case.
+    if converts_after_rowid_check
+        && updates_on_conflict
+        && ctx.table.columns().iter().any(has_custom_type)
+    {
+        ctx.row_encoded_reg = Some(program.alloc_register());
+    }
 
     if insertion.has_generated_columns() {
         compute_generated_columns(
@@ -780,14 +763,14 @@ pub fn translate_insert(
             &btree_table,
         )?;
 
-        if let Some(type_check_table) = maybe_type_check_table {
+        if ctx.table.is_strict {
             program.emit_insn(Insn::TypeCheck {
                 start_reg: insertion.first_col_register(),
                 count: ctx.table.columns().len(),
                 //TODO here we could eventually type-check only virtual columns and the stored
                 // columns that have NOT NULL REPLACE.
                 check_generated: true,
-                table_reference: type_check_table,
+                table_reference: BTreeTable::type_check_table_ref(ctx.table, resolver.schema()),
             });
         }
 
@@ -888,6 +871,12 @@ pub fn translate_insert(
         });
         reg
     });
+    if let Some(reg) = ctx.row_encoded_reg {
+        program.emit_insn(Insn::Integer {
+            value: 0,
+            dest: reg,
+        });
+    }
     let mut preflight_ctx = PreflightCtx {
         upsert_actions: &upsert_actions,
         on_replace,
@@ -895,6 +884,7 @@ pub fn translate_insert(
         recheck_after_replace_reg,
         connection,
         table_references: &mut table_references,
+        converts_row: converts_after_rowid_check,
     };
 
     // Populate register-to-affinity map so partial index WHERE clauses get
@@ -2028,7 +2018,8 @@ fn emit_notnulls(
         // and check the *decoded* value. This prevents "ghost NULLs" where
         // ENCODE produces a non-NULL value but DECODE returns NULL. An array's
         // DECODE runs on its elements, so it never makes the array NULL.
-        let has_decode = !column_mapping.column.is_array()
+        let has_decode = row_is_encoded
+            && !column_mapping.column.is_array()
             && resolver
                 .schema()
                 .column_has_decode(column_mapping.column, ctx.table.is_strict);
@@ -3504,6 +3495,16 @@ fn emit_preflight_constraint_checks(
         // An UPSERT clause that handles the constraint takes precedence over REPLACE.
         let on_replace = effective == ResolveType::Replace
             && position.or(constraints.upsert_catch_all_position).is_none();
+        if let ResolvedUpsertTarget::Index(_) = constraint {
+            emit_pending_row_conversion(
+                program,
+                ctx,
+                resolver,
+                insertion,
+                preflight,
+                seen_replace,
+            )?;
+        }
         // REPLACE constraints must sort after all non-REPLACE ones
         // (schema.rs:add_index, IPK deferral and UPSERT targets sorting first ensure this).
         if on_replace {
@@ -3544,6 +3545,7 @@ fn emit_preflight_constraint_checks(
             ResolvedUpsertTarget::CatchAll => unreachable!(),
         }
     }
+    emit_pending_row_conversion(program, ctx, resolver, insertion, preflight, seen_replace)?;
     // Foreign key actions run by a REPLACE delete can insert a row that
     // conflicts with the new row again. When any REPLACE delete ran, check the
     // rowid and every UNIQUE index once more, failing with ABORT on a conflict
@@ -3568,6 +3570,89 @@ fn emit_preflight_constraint_checks(
         program.preassign_label_to_next_insn(recheck_done);
     }
     Ok(())
+}
+
+/// Converts the row to the column types if the preflight has not converted it yet.
+/// `after_replace` is true when a REPLACE check comes before the conversion.
+fn emit_pending_row_conversion(
+    program: &mut ProgramBuilder,
+    ctx: &InsertEmitCtx,
+    resolver: &Resolver,
+    insertion: &Insertion,
+    preflight: &mut PreflightCtx,
+    after_replace: bool,
+) -> Result<()> {
+    if std::mem::take(&mut preflight.converts_row) {
+        // The REPLACE may have deleted a row, and the type check of a STRICT table can fail
+        // after that delete. A failed statement must undo the delete, so the statement needs a
+        // statement journal. The conversion of a table that is not STRICT cannot fail.
+        if after_replace && ctx.table.is_strict {
+            program.mark_may_abort();
+        }
+        emit_row_conversion(program, ctx, insertion, resolver, false)?;
+        if let Some(reg) = ctx.row_encoded_reg {
+            program.emit_insn(Insn::Integer {
+                value: 1,
+                dest: reg,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Converts the values of the row in `insertion` to the types of their columns, encodes the
+/// values of columns with a custom type and type checks the encoded row of a STRICT table. Then
+/// checks NOT NULL for the columns that are checked after the conversion: the columns with a
+/// custom type, or every stored column when `types_checked_first`.
+fn emit_row_conversion(
+    program: &mut ProgramBuilder,
+    ctx: &InsertEmitCtx,
+    insertion: &Insertion,
+    resolver: &Resolver,
+    types_checked_first: bool,
+) -> Result<()> {
+    let value_sources = match ctx.table.is_strict {
+        true => insert_value_sources(insertion, &ctx.value_sources, resolver),
+        false => Vec::new(),
+    };
+    emit_input_conversion(
+        program,
+        resolver,
+        ctx.table,
+        insertion.first_col_register(),
+        &ctx.table.column_layout()?,
+        StatementValues::of_insert(program),
+        &value_sources,
+    )?;
+    if ctx.table.is_strict {
+        if !program.flags.writes_stored_values() {
+            // Encode values for columns with custom types.
+            emit_custom_type_encode(
+                program,
+                resolver,
+                insertion,
+                &ctx.table.name.to_ascii_lowercase(),
+            )?;
+        }
+
+        // Post-encode TypeCheck: validate that encode produced the correct storage type (BASE).
+        // We don't check generated columns in this initial pass because their dependencies could
+        // still be REPLACEd.
+        //TODO building the type-check table is expensive, we should cache it somehow.
+        program.emit_insn(Insn::TypeCheck {
+            start_reg: insertion.first_col_register(),
+            count: insertion.num_non_virtual_cols,
+            check_generated: false,
+            table_reference: BTreeTable::type_check_table_ref(ctx.table, resolver.schema()),
+        });
+    }
+    emit_notnulls(program, ctx, insertion, resolver, true, |column| {
+        !column.is_generated()
+            && (types_checked_first
+                || resolver
+                    .schema()
+                    .column_has_custom_type(column, ctx.table.is_strict))
+    })
 }
 
 /// Translates an INSERT into a virtual table. Each row is passed to the module's
@@ -4193,6 +4278,10 @@ struct PreflightCtx<'a, 'b> {
     connection: &'a Arc<Connection>,
     /// Table references for expression evaluation
     table_references: &'b mut TableReferences,
+    /// Whether the row still has to be converted to the column types (see
+    /// [emit_row_conversion]). The preflight converts it after the rowid uniqueness check,
+    /// before the first index uniqueness check, as SQLite does.
+    converts_row: bool,
 }
 
 #[allow(clippy::too_many_arguments)]

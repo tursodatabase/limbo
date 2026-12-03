@@ -1,0 +1,154 @@
+@database :memory:
+@requires-file custom_types "uses custom types"
+
+# A STRICT table with a custom type column type checks a row after the rowid uniqueness check,
+# like a table without one.
+@requires strict "uses STRICT tables"
+test custom-type-strict-insert-or-ignore-rowid-conflict-before-type-check {
+    CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100;
+    CREATE TABLE t1(a INTEGER PRIMARY KEY, b INT, c cents) STRICT;
+    INSERT INTO t1 VALUES (1, 1, 5);
+    INSERT OR IGNORE INTO t1 VALUES (1, 'x', 6);
+    SELECT * FROM t1;
+}
+expect {
+    1|1|5
+}
+
+@requires strict "uses STRICT tables"
+test custom-type-strict-do-nothing-rowid-conflict-before-type-check {
+    CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100;
+    CREATE TABLE t2(a INTEGER PRIMARY KEY, b INT, c cents) STRICT;
+    INSERT INTO t2 VALUES (1, 1, 5);
+    INSERT INTO t2 VALUES (1, 'x', 6) ON CONFLICT DO NOTHING;
+    INSERT INTO t2 VALUES (1, 'x', 6) ON CONFLICT(a) DO NOTHING;
+    SELECT * FROM t2;
+}
+expect {
+    1|1|5
+}
+
+@requires strict "uses STRICT tables"
+test custom-type-strict-insert-rowid-conflict-error-before-type-error {
+    CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100;
+    CREATE TABLE t3(a INTEGER PRIMARY KEY, b INT, c cents) STRICT;
+    INSERT INTO t3 VALUES (1, 1, 5);
+    INSERT INTO t3 VALUES (1, 'x', 6);
+}
+expect error {
+    UNIQUE constraint failed: t3.a
+}
+
+@requires strict "uses STRICT tables"
+test custom-type-strict-do-update-decodes-excluded-value {
+    CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100;
+    CREATE TABLE t4(a INTEGER PRIMARY KEY, b INT, c cents) STRICT;
+    INSERT INTO t4 VALUES (1, 1, 5);
+    INSERT INTO t4 VALUES (1, 2, 6) ON CONFLICT(a) DO UPDATE SET c = excluded.c, b = b + 10;
+    SELECT * FROM t4;
+}
+expect {
+    1|11|6
+}
+
+# A DO UPDATE that a rowid conflict starts runs before the type check.
+@requires strict "uses STRICT tables"
+test custom-type-strict-do-update-rowid-conflict-before-type-check {
+    CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100;
+    CREATE TABLE t5(a INTEGER PRIMARY KEY, b INT, c cents) STRICT;
+    INSERT INTO t5 VALUES (1, 1, 5);
+    INSERT INTO t5 VALUES (1, 'x', 6) ON CONFLICT(a) DO UPDATE SET b = b + 10;
+    SELECT * FROM t5;
+}
+expect {
+    1|11|5
+}
+
+# A DO UPDATE without a conflict target starts before ENCODE when the rowid conflicts, and after
+# ENCODE when a UNIQUE index conflicts. excluded.c is the decoded encoded value in both cases.
+@requires strict "uses STRICT tables"
+test custom-type-strict-do-update-excluded-value-rowid-and-index-conflict {
+    CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100;
+    CREATE TABLE t6(a INTEGER PRIMARY KEY, b INT UNIQUE, c cents) STRICT;
+    INSERT INTO t6 VALUES (1, 1, 5);
+    INSERT INTO t6 VALUES (1, 'x', 6) ON CONFLICT DO UPDATE SET c = excluded.c;
+    SELECT a, b, c FROM t6;
+    INSERT INTO t6 VALUES (2, 1, 8) ON CONFLICT DO UPDATE SET c = excluded.c;
+    SELECT a, b, c FROM t6;
+}
+expect {
+    1|1|6
+    1|1|8
+}
+
+# NOT NULL of a column with a custom type or a domain is checked before the rowid uniqueness
+# check, as for a column of a built-in type.
+@requires strict "uses STRICT tables"
+test custom-type-strict-not-null-before-rowid-conflict {
+    CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100;
+    CREATE TABLE t7(a INTEGER PRIMARY KEY, c cents NOT NULL) STRICT;
+    INSERT INTO t7 VALUES (1, 5);
+    INSERT INTO t7 VALUES (1, NULL) ON CONFLICT DO NOTHING;
+}
+expect error {
+    NOT NULL constraint failed: t7.c
+}
+
+@requires strict "uses STRICT tables"
+test custom-type-strict-not-null-before-rowid-conflict-do-update {
+    CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100;
+    CREATE TABLE t8(a INTEGER PRIMARY KEY, c cents NOT NULL) STRICT;
+    INSERT INTO t8 VALUES (1, 5);
+    INSERT INTO t8 VALUES (1, NULL) ON CONFLICT DO UPDATE SET c = 7;
+}
+expect error {
+    NOT NULL constraint failed: t8.c
+}
+
+@requires strict "uses STRICT tables"
+test domain-strict-not-null-before-rowid-conflict {
+    CREATE DOMAIN nn AS integer NOT NULL;
+    CREATE TABLE t9(a INTEGER PRIMARY KEY, c nn) STRICT;
+    INSERT INTO t9 VALUES (1, 5);
+    INSERT INTO t9 VALUES (1, NULL);
+}
+expect error {
+    NOT NULL constraint failed: t9.c
+}
+
+# A NULL replaced by the DEFAULT of a column with a custom type is encoded like any other value.
+@requires strict "uses STRICT tables"
+test custom-type-strict-not-null-replace-default-is-encoded {
+    CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100;
+    CREATE TABLE t10(a INTEGER PRIMARY KEY, c cents NOT NULL ON CONFLICT REPLACE DEFAULT 4) STRICT;
+    INSERT INTO t10 VALUES (1, NULL);
+    SELECT a, c FROM t10;
+}
+expect {
+    1|4
+}
+
+# A DO UPDATE that a rowid conflict starts type checks the excluded value that SET writes, as an
+# UPDATE does.
+@requires strict "uses STRICT tables"
+test custom-type-strict-do-update-rowid-conflict-type-checks-excluded {
+    CREATE TYPE money BASE real ENCODE value * 100 DECODE value / 100;
+    CREATE TABLE t11(a INTEGER PRIMARY KEY, b INT, m money, d INT) STRICT;
+    INSERT INTO t11 VALUES (1, 1, 5, 3);
+    INSERT INTO t11 VALUES (1, 9, 'x', 3) ON CONFLICT DO UPDATE SET m = excluded.m;
+}
+expect error {
+    cannot store TEXT value in REAL column t11.m
+}
+
+@requires strict "uses STRICT tables"
+test custom-type-strict-do-update-rowid-conflict-excluded-real-value {
+    CREATE TYPE money BASE real ENCODE value * 100 DECODE value / 100;
+    CREATE TABLE t12(a INTEGER PRIMARY KEY, b INT, m money, d INT) STRICT;
+    INSERT INTO t12 VALUES (1, 1, 5, 3);
+    INSERT INTO t12 VALUES (1, 9, 7, 3) ON CONFLICT DO UPDATE SET m = excluded.m;
+    SELECT a, b, m, typeof(m) FROM t12;
+}
+expect {
+    1|1|7.0|real
+}
