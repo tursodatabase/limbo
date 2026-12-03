@@ -19,10 +19,9 @@ use crate::{
     sync::Arc,
     translate::{
         emitter::{
-            check_expr_references_columns, delete::emit_fk_child_decrement_on_delete,
-            emit_cdc_autocommit_commit, emit_cdc_delete, emit_cdc_full_record, emit_cdc_insns,
-            emit_cdc_patch_record, emit_check_constraints, emit_index_column_value_new_image,
-            emit_index_column_value_old_image, emit_make_record,
+            check_expr_references_columns, emit_cdc_autocommit_commit, emit_cdc_delete,
+            emit_cdc_full_record, emit_cdc_insns, emit_cdc_patch_record, emit_check_constraints,
+            emit_index_column_value_new_image, emit_index_column_value_old_image, emit_make_record,
             emit_partial_index_where_old_image, emit_program_for_select, OperationMode, Resolver,
             UpdateRowSource,
         },
@@ -35,8 +34,7 @@ use crate::{
         },
         fkeys::{
             affected_parent_fks_for_update, emit_fk_child_update_counters,
-            emit_fk_parent_deferred_new_key_probes, emit_fk_update_parent_actions,
-            fire_fk_update_actions, ForeignKeyActions, ParentKeyNewProbeMode,
+            emit_fk_update_parent_actions, fire_fk_update_actions, ForeignKeyActions,
         },
         insert::format_unique_violation_desc,
         main_loop::{CloseLoop, InitLoop, OpenLoop},
@@ -785,10 +783,8 @@ fn update_trigger_context(
 /// it removes every index entry belonging to the conflicting row from
 /// `all_index_cursors`, deletes the btree row itself, and — when foreign
 /// keys are enabled — prepares and fires the appropriate FK actions and
-/// child-FK counter decrements. `new_row_registers`, when provided, lets
-/// FK action emission see the incoming NEW image so it can distinguish a
-/// cascading REPLACE from an unrelated delete. `recheck_after_replace_reg`,
-/// when provided, is set to 1 after the delete.
+/// child-FK counter decrements. `recheck_after_replace_reg`, when provided,
+/// is set to 1 after the delete.
 #[allow(clippy::too_many_arguments)]
 fn emit_replace_delete<'a>(
     program: &mut ProgramBuilder,
@@ -798,7 +794,6 @@ fn emit_replace_delete<'a>(
     target_table_cursor_id: usize,
     all_index_cursors: &[(Arc<Index>, usize)],
     conflicting_rowid_reg: usize,
-    new_row_registers: Option<(usize, usize)>,
     recheck_after_replace_reg: Option<usize>,
     update_namespace: NamespaceRef,
     t_ctx: &mut TranslateCtx<'a>,
@@ -807,38 +802,14 @@ fn emit_replace_delete<'a>(
     let table_name = target_table.table.legacy_name();
     let internal_id = target_table.internal_id;
     let prepared_fk_actions = if connection.foreign_keys_enabled() {
-        let prepared = if t_ctx.resolver.with_schema(update_database_id, |s| {
-            s.any_resolved_fks_referencing(update_namespace.id, &table_name)
-        }) {
-            ForeignKeyActions::prepare_fk_delete_actions(
-                program,
-                &mut t_ctx.resolver,
-                &table_name,
-                target_table_cursor_id,
-                conflicting_rowid_reg,
-                new_row_registers,
-                update_namespace,
-            )?
-        } else {
-            ForeignKeyActions::default()
-        };
-        if t_ctx.resolver.with_schema(update_database_id, |s| {
-            s.has_child_fks(update_namespace.id, &table_name)
-        }) {
-            emit_fk_child_decrement_on_delete(
-                program,
-                &target_table
-                    .table
-                    .btree()
-                    .expect("UPDATE target must be a BTree table"),
-                &table_name,
-                target_table_cursor_id,
-                conflicting_rowid_reg,
-                update_namespace,
-                &t_ctx.resolver,
-            )?;
-        }
-        prepared
+        ForeignKeyActions::prepare_fk_delete_actions(
+            program,
+            &mut t_ctx.resolver,
+            &table_name,
+            target_table_cursor_id,
+            conflicting_rowid_reg,
+            update_namespace,
+        )?
     } else {
         ForeignKeyActions::default()
     };
@@ -2069,7 +2040,7 @@ fn emit_update_insns<'a>(
         }
     }
 
-    let deferred_new_key_plans = emit_update_index_and_fk_checks(
+    emit_update_index_and_fk_checks(
         connection,
         program,
         t_ctx,
@@ -2094,7 +2065,6 @@ fn emit_update_insns<'a>(
         &table_name,
         update_namespace,
         update_database_id,
-        &updated_column_indices,
         &affected_columns,
         &affected_parent_fks,
         has_parent_fk_checks,
@@ -2315,15 +2285,6 @@ fn emit_update_insns<'a>(
                 )?;
             }
 
-            if connection.foreign_keys_enabled() {
-                emit_fk_parent_deferred_new_key_probes(
-                    program,
-                    &deferred_new_key_plans,
-                    update_database_id,
-                    &t_ctx.resolver,
-                )?;
-            }
-
             // Fire FK CASCADE/SET NULL actions AFTER the parent row is updated
             // This ensures the new parent key exists when cascade actions update child rows
             if has_parent_fk_actions {
@@ -2479,8 +2440,7 @@ fn emit_update_insns<'a>(
 
 /// Emits the index updates and the foreign key checks of one row of an UPDATE,
 /// for [emit_update_insns]: the three phases of the index update, and the checks
-/// of the parent and child keys. It returns the plans of the deferred probes of
-/// the new parent keys.
+/// of the parent and child keys.
 ///
 /// This function is not inlined, so that its values are not in the stack frame
 /// of [emit_update_insns], which is on the recursive path of nested programs
@@ -2512,11 +2472,10 @@ fn emit_update_index_and_fk_checks(
     table_name: &str,
     update_namespace: NamespaceRef,
     update_database_id: usize,
-    updated_column_indices: &ColumnMask,
     affected_columns: &ColumnMask,
     affected_parent_fks: &[crate::schema::ResolvedFkRef],
     has_parent_fk_checks: bool,
-) -> Result<Vec<crate::translate::fkeys::DeferredNewKeyProbePlan>> {
+) -> Result<()> {
     // =========================================================================
     // Three-phase index update — matches SQLite's separated architecture.
     // Phase 1: Evaluate partial WHERE predicates, build new index keys,
@@ -2583,7 +2542,6 @@ fn emit_update_index_and_fk_checks(
             beg,
             check_rowid_not_exists_label
                 .expect("check_rowid_not_exists_label must be set when rowid is updated"),
-            (start, effective_rowid_reg),
             recheck_after_replace_reg,
             update_namespace,
             t_ctx,
@@ -2790,7 +2748,6 @@ fn emit_update_index_and_fk_checks(
                         target_table_cursor_id,
                         all_index_cursors,
                         idx_rowid_reg,
-                        Some((start, effective_rowid_reg)),
                         recheck_after_replace_reg,
                         update_namespace,
                         t_ctx,
@@ -2852,7 +2809,6 @@ fn emit_update_index_and_fk_checks(
             beg,
             check_rowid_not_exists_label
                 .expect("check_rowid_not_exists_label must be set when rowid is updated"),
-            (start, effective_rowid_reg),
             recheck_after_replace_reg,
             update_namespace,
             t_ctx,
@@ -2953,50 +2909,20 @@ fn emit_update_index_and_fk_checks(
     //   check fails, the statement can stop without leaving partial mutations
     //   behind.
     //
-    // Both parent-side and child-side FK checks below run against the
+    // Both child-side and parent-side FK checks below run against the
     // pre-rewrite table image. Self-referential rows therefore need explicit
     // handling: table scans see OLD values, while the NEW parent/child keys
     // live in registers until the rewrite.
-    let mut deferred_new_key_plans = Vec::new();
-    if connection.foreign_keys_enabled() {
-        let rowid_new_reg = effective_rowid_reg;
-        if let Some(table_btree) = target_table.table.btree() {
-            // Parent-side checks scan child rows that point at the OLD parent
-            // key. Each match means this update may create a new violation:
-            // RESTRICT halts immediately, while NO ACTION increments the FK
-            // counter so the statement/transaction can fail later if nothing
-            // fixes it.
-            if has_parent_fk_checks {
-                let new_key_probe_mode = if any_replace {
-                    ParentKeyNewProbeMode::AfterReplace
-                } else {
-                    ParentKeyNewProbeMode::BeforeWrite
-                };
-                deferred_new_key_plans = emit_fk_update_parent_actions(
-                    program,
-                    &table_btree,
-                    affected_parent_fks,
-                    indexes_to_update.iter(),
-                    target_table_cursor_id,
-                    beg,
-                    start,
-                    rowid_new_reg,
-                    rowid_set_clause_reg,
-                    updated_column_indices,
-                    new_key_probe_mode,
-                    update_database_id,
-                    &t_ctx.resolver,
-                )?;
-            }
-        }
-    }
-
-    // Child-side checks answer the opposite question: does the row's NEW child
-    // key have a parent? They also have to run after no-op conflict paths and
-    // before the physical rewrite, for the same counter and rollback reasons as
-    // the parent-side checks above.
+    //
+    // The child-side checks come first, as in SQLite's `sqlite3FkCheck`: the
+    // row cancels the violations of its OLD child keys before the parent-side
+    // checks count the child rows that it leaves without a parent. A row that
+    // was missing its parent before the statement then cannot cancel a
+    // violation that its own update counts.
     if connection.foreign_keys_enabled() {
         if let Some(table_btree) = target_table.table.btree() {
+            // Child-side checks: was the parent of the row's OLD child key
+            // missing, and does its NEW child key have a parent?
             if t_ctx.resolver.with_schema(update_database_id, |s| {
                 s.has_child_fks(update_namespace.id, table_name)
             }) {
@@ -3012,6 +2938,30 @@ fn emit_update_index_and_fk_checks(
                     update_namespace,
                     &t_ctx.resolver,
                     layout,
+                )?;
+            }
+
+            // Parent-side checks scan child rows that point at the OLD parent
+            // key. Each match means this update may create a new violation:
+            // RESTRICT halts immediately, while NO ACTION increments the FK
+            // counter so the statement/transaction can fail later if nothing
+            // fixes it. They also scan child rows that point at the NEW
+            // parent key: each match is a counted violation that this row
+            // repairs. A REPLACE delete has already counted the child rows of
+            // the row that it removed, so REPLACE needs no special case.
+            if has_parent_fk_checks {
+                emit_fk_update_parent_actions(
+                    program,
+                    &table_btree,
+                    affected_parent_fks,
+                    indexes_to_update.iter(),
+                    target_table_cursor_id,
+                    beg,
+                    start,
+                    effective_rowid_reg,
+                    rowid_set_clause_reg,
+                    update_database_id,
+                    &t_ctx.resolver,
                 )?;
             }
         }
@@ -3086,7 +3036,7 @@ fn emit_update_index_and_fk_checks(
         }
     }
 
-    Ok(deferred_new_key_plans)
+    Ok(())
 }
 
 /// Delete the row that holds the new rowid, if it is not the row under update,
@@ -3102,7 +3052,6 @@ fn emit_rowid_replace<'a>(
     new_rowid_reg: usize,
     old_rowid_reg: usize,
     row_not_found_label: BranchOffset,
-    new_row_registers: (usize, usize),
     recheck_after_replace_reg: Option<usize>,
     update_namespace: NamespaceRef,
     t_ctx: &mut TranslateCtx<'a>,
@@ -3128,7 +3077,6 @@ fn emit_rowid_replace<'a>(
         target_table_cursor_id,
         all_index_cursors,
         new_rowid_reg,
-        Some(new_row_registers),
         recheck_after_replace_reg,
         update_namespace,
         t_ctx,

@@ -24,9 +24,9 @@ use crate::{
     sync::Arc,
     translate::{
         emitter::{
-            delete::emit_fk_child_decrement_on_delete, emit_cdc_autocommit_commit, emit_cdc_delete,
-            emit_cdc_insns, emit_cdc_patch_record, emit_check_constraints, emit_make_record,
-            prepare_cdc_if_necessary, OperationMode, Resolver,
+            emit_cdc_autocommit_commit, emit_cdc_delete, emit_cdc_insns, emit_cdc_patch_record,
+            emit_check_constraints, emit_make_record, prepare_cdc_if_necessary, OperationMode,
+            Resolver,
         },
         expand::{collect_subquery_table_refs_in_expr, plan_ctes_as_outer_refs},
         expr::{
@@ -40,7 +40,7 @@ use crate::{
             build_index_affinity_string, child_index_for_fk, emit_fk_restrict_halt,
             emit_fk_violation, emit_guarded_fk_decrement, emit_skip_if_any_null,
             fk_constraint_info, index_probe, index_scan_match_any, open_read_index,
-            open_read_table, table_scan_match_any, ForeignKeyActions, SkipChildRowid,
+            open_read_table, table_scan_match_any, ForeignKeyActions,
         },
         plan::{
             ColumnMask, ColumnUsedMask, EvalAt, JoinedTable, NonFromClauseSubquery, Operation,
@@ -935,12 +935,31 @@ pub fn translate_insert(
         insertion.record_register(),
     );
 
+    // The AFTER INSERT triggers fire after the row is written, but the foreign
+    // key checks below need to know whether there are any.
+    let relevant_after_triggers = get_triggers_including_temp(
+        resolver,
+        namespace,
+        TriggerEvent::Insert,
+        TriggerTime::After,
+        None,
+        &btree_table,
+        connection,
+    );
+    let has_after_triggers = !relevant_after_triggers.is_empty();
+
     if has_fks {
-        // Child-side FK check must run before any writes (IdxInsert / Insert).
-        // A single-row insert of an immediate FK halts here, so no index entry is
-        // written when the parent is missing — matching SQLite's bytecode order.
-        // A multi-row insert counts the violation instead, because a later row may
-        // insert the parent; the count is checked when the statement ends.
+        // The FK checks run before any writes (IdxInsert / Insert), in the
+        // order of SQLite's sqlite3FkCheck: first the parent of the new row,
+        // then the child rows that the new row repairs.
+        //
+        // A single-row insert of an immediate FK halts when the parent is
+        // missing, so no index entry is written. Like SQLite, it counts the
+        // violation instead when something can still insert the parent: a
+        // later row, an AFTER trigger of this row, or, when this INSERT runs
+        // in a trigger, the rest of the statement that fired the trigger.
+        // The count is checked when the statement ends.
+        let runs_in_trigger = program.flags.is_subprogram();
         let fk_layout = btree_table.column_layout()?;
         emit_fk_child_insert_checks(
             program,
@@ -948,9 +967,28 @@ pub fn translate_insert(
             insertion.first_col_register(),
             insertion.key_register(),
             inserting_multiple_rows,
+            has_after_triggers || runs_in_trigger,
             resolver,
             namespace,
             &fk_layout,
+        )?;
+        // The new row repairs the violations of the child rows that reference
+        // its key. A violation of an immediate FK is only counted before this
+        // point by a REPLACE delete, an earlier row, a trigger, or the
+        // statement that fired this trigger. The scan comes before the AFTER
+        // triggers, so it does not find the child rows that they insert: those
+        // rows found their parent and counted no violation.
+        emit_parent_side_fk_decrement_on_insert(
+            program,
+            &btree_table,
+            &insertion,
+            on_replace
+                || inserting_multiple_rows
+                || has_before_triggers
+                || has_after_triggers
+                || runs_in_trigger,
+            resolver,
+            namespace,
         )?;
     }
 
@@ -1016,16 +1054,6 @@ pub fn translate_insert(
     )?;
 
     // Fire AFTER INSERT triggers
-    let relevant_after_triggers = get_triggers_including_temp(
-        resolver,
-        namespace,
-        TriggerEvent::Insert,
-        TriggerTime::After,
-        None,
-        &btree_table,
-        connection,
-    );
-    let has_after_triggers = !relevant_after_triggers.is_empty();
     if has_after_triggers {
         // Build raw NEW registers for AFTER triggers. Values are encoded at this point;
         // fire_trigger will decode them via decode_trigger_registers.
@@ -1072,20 +1100,6 @@ pub fn translate_insert(
             )?;
         }
         program.preassign_label_to_next_insn(after_trigger_done);
-    }
-
-    if has_fks {
-        // After the row is actually present, repair deferred counters for children referencing this NEW parent key.
-        // For REPLACE: delete increments counters above; the insert path should try to repay
-        // them, even for immediate/self-ref FKs.
-        emit_parent_side_fk_decrement_on_insert(
-            program,
-            &btree_table,
-            &insertion,
-            on_replace,
-            resolver,
-            namespace,
-        )?;
     }
 
     program.emit_insn(Insn::Goto {
@@ -4379,32 +4393,18 @@ fn emit_replace_delete_conflicting_row(
         target_pc: ctx.halt_label,
     });
 
-    // Phase 1: Before Delete - build parent key registers and handle NoAction/Restrict.
+    // Phase 1: Before Delete - cancel the violations of the row's own child
+    // keys, build parent key registers and handle NoAction/Restrict.
     // CASCADE/SetNull/SetDefault actions are prepared but deferred until after Delete.
     let prepared_fk_actions = if connection.foreign_keys_enabled() {
-        let prepared = ForeignKeyActions::prepare_fk_delete_actions(
+        ForeignKeyActions::prepare_fk_delete_actions(
             program,
             resolver,
             &ctx.table.name.to_ascii_lowercase(),
             ctx.cursor_id,
             ctx.conflict_rowid_reg,
-            None,
             ctx.namespace,
-        )?;
-        if resolver.with_schema(ctx.namespace.database_id, |s| {
-            s.has_child_fks(ctx.namespace.id, ctx.table.name.as_str())
-        }) {
-            emit_fk_child_decrement_on_delete(
-                program,
-                ctx.table.as_ref(),
-                ctx.table.name.as_str(),
-                ctx.cursor_id,
-                ctx.conflict_rowid_reg,
-                ctx.namespace,
-                resolver,
-            )?;
-        }
-        prepared
+        )?
     } else {
         ForeignKeyActions::default()
     };
@@ -4507,6 +4507,11 @@ fn emit_replace_delete_conflicting_row(
 /// Child-side FK checks for one inserted row:
 /// For each outgoing FK on `child_tbl`, if the NEW tuple's FK columns are all non-NULL,
 /// verify that the referenced parent key exists.
+///
+/// A missing parent of a deferred FK or of a multi-row insert counts a
+/// violation. For a single-row insert of an immediate FK, it halts, or, when
+/// `parent_may_come_later`, counts a violation that keeps the error info of
+/// the halt.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_fk_child_insert_checks(
     program: &mut ProgramBuilder,
@@ -4514,6 +4519,7 @@ pub fn emit_fk_child_insert_checks(
     new_start_reg: usize,
     new_rowid_reg: usize,
     inserting_multiple_rows: bool,
+    parent_may_come_later: bool,
     resolver: &Resolver,
     namespace: NamespaceRef,
     layout: &ColumnLayout,
@@ -4527,6 +4533,36 @@ pub fn emit_fk_child_insert_checks(
                 .name
                 .eq_ignore_ascii_case(fk_ref.fk.parent_table.as_str());
         let is_deferred = resolver.fk_is_deferred(&fk_ref.fk);
+        let emit_missing_parent = |p: &mut ProgramBuilder| -> crate::Result<()> {
+            if is_deferred || inserting_multiple_rows {
+                return emit_fk_violation(p, is_deferred, None);
+            }
+            let fk_col_regs: Vec<usize> = fk_ref
+                .fk
+                .child_columns
+                .iter()
+                .map(|col_name| {
+                    let (i, col) = child_tbl.get_column(col_name).unwrap();
+                    if col.is_rowid_alias() {
+                        new_rowid_reg
+                    } else {
+                        layout.to_register(new_start_reg, i)
+                    }
+                })
+                .collect();
+            let constraint_info = Box::new(fk_constraint_info(
+                p,
+                resolver,
+                child_tbl,
+                &fk_ref.fk,
+                fk_col_regs,
+            )?);
+            if parent_may_come_later {
+                emit_fk_violation(p, false, Some(constraint_info))
+            } else {
+                emit_fk_restrict_halt(p, Some(constraint_info))
+            }
+        };
 
         // Short-circuit if any NEW component is NULL
         let fk_ok = program.allocate_label();
@@ -4591,29 +4627,10 @@ pub fn emit_fk_child_insert_checks(
             program.emit_insn(Insn::Close { cursor_id: pcur });
             program.emit_insn(Insn::Goto { target_pc: fk_ok });
 
-            // Missing parent: counted for a deferred FK or a multi-row insert, otherwise Halt before Insert
+            // Missing parent: counted, or Halt before Insert
             program.preassign_label_to_next_insn(violation);
             program.emit_insn(Insn::Close { cursor_id: pcur });
-            if is_deferred || inserting_multiple_rows {
-                emit_fk_violation(program, is_deferred, None)?;
-            } else {
-                let fk_col_regs: Vec<usize> = fk_ref
-                    .fk
-                    .child_columns
-                    .iter()
-                    .map(|col_name| {
-                        let (i, col) = child_tbl.get_column(col_name).unwrap();
-                        if col.is_rowid_alias() {
-                            new_rowid_reg
-                        } else {
-                            layout.to_register(new_start_reg, i)
-                        }
-                    })
-                    .collect();
-                let constraint_info =
-                    fk_constraint_info(program, resolver, child_tbl, &fk_ref.fk, fk_col_regs)?;
-                emit_fk_restrict_halt(program, Some(Box::new(constraint_info)))?;
-            }
+            emit_missing_parent(program)?;
             program.preassign_label_to_next_insn(fk_ok);
         } else {
             let idx = fk_ref
@@ -4707,30 +4724,8 @@ pub fn emit_fk_child_insert_checks(
                 ncols,
                 // on_found: parent exists, FK satisfied
                 |_p| Ok(()),
-                // on_not_found: counted for a deferred FK or a multi-row insert, otherwise Halt
-                |p| {
-                    if is_deferred || inserting_multiple_rows {
-                        emit_fk_violation(p, is_deferred, None)?;
-                    } else {
-                        let fk_col_regs: Vec<usize> = fk_ref
-                            .fk
-                            .child_columns
-                            .iter()
-                            .map(|col_name| {
-                                let (i, col) = child_tbl.get_column(col_name).unwrap();
-                                if col.is_rowid_alias() {
-                                    new_rowid_reg
-                                } else {
-                                    layout.to_register(new_start_reg, i)
-                                }
-                            })
-                            .collect();
-                        let constraint_info =
-                            fk_constraint_info(p, resolver, child_tbl, &fk_ref.fk, fk_col_regs)?;
-                        emit_fk_restrict_halt(p, Some(Box::new(constraint_info)))?;
-                    }
-                    Ok(())
-                },
+                // on_not_found: counted, or Halt
+                &emit_missing_parent,
             )?;
             program.emit_insn(Insn::Goto { target_pc: fk_ok });
             program.preassign_label_to_next_insn(fk_ok);
@@ -4801,14 +4796,18 @@ fn build_parent_key_image_for_insert(
 
 /// Parent-side: when inserting into the parent, decrement the counter
 /// if any child rows reference the NEW parent key.
-/// We *always* do this for deferred FKs, and we *also* do it for
-/// self-referential FKs (even if immediate) because the insert can
-/// “repair” a prior child-insert count recorded earlier in the same statement.
+/// We *always* do this for deferred FKs. For an immediate FK, SQLite skips
+/// the scan in a statement that cannot have counted a violation before this
+/// row, and so does this function unless `immediate_violations_possible`.
+///
+/// The scan runs before the row is inserted, as in SQLite, so a
+/// self-referencing row does not find itself as its own child. Whether it
+/// references itself was checked when its child key was checked.
 pub fn emit_parent_side_fk_decrement_on_insert(
     program: &mut ProgramBuilder,
     parent_table: &BTreeTable,
     insertion: &Insertion,
-    force_immediate: bool,
+    immediate_violations_possible: bool,
     resolver: &Resolver,
     namespace: NamespaceRef,
 ) -> crate::Result<()> {
@@ -4816,14 +4815,8 @@ pub fn emit_parent_side_fk_decrement_on_insert(
     for pref in resolver.with_schema(database_id, |s| {
         s.resolved_fks_referencing(namespace.id, parent_table.name.as_str())
     })? {
-        let is_self_ref = pref.child_namespace == namespace.id
-            && pref
-                .child_table
-                .name
-                .eq_ignore_ascii_case(parent_table.name.as_str());
         let is_deferred = resolver.fk_is_deferred(&pref.fk);
-        // Skip only when it cannot repair anything: non-deferred and not self-referencing
-        if !force_immediate && !is_deferred && !is_self_ref {
+        if !is_deferred && !immediate_violations_possible {
             continue;
         }
         // Nothing to do if the parent counter is 0
@@ -4840,11 +4833,6 @@ pub fn emit_parent_side_fk_decrement_on_insert(
         // never matches any child row (SQL NULL semantics)
         emit_skip_if_any_null(program, new_pk_start, n_cols, skip_fk);
 
-        // The new row is already in the table, but SQLite looks for child rows
-        // before inserting it, so a self-referencing row does not count as
-        // its own child here. Whether it references itself was checked when
-        // its child key was checked.
-        let new_row_rowid = is_self_ref.then(|| insertion.key_register());
         let child_tbl = &pref.child_table;
         if let Some(ix) = child_index_for_fk(resolver, database_id, &pref) {
             let icur = open_read_index(program, &ix, database_id);
@@ -4866,7 +4854,7 @@ pub fn emit_parent_side_fk_decrement_on_insert(
             }
 
             // Decrement once per matching child row
-            index_scan_match_any(program, icur, probe_start, n_cols, new_row_rowid, |p| {
+            index_scan_match_any(program, icur, probe_start, n_cols, None, |p| {
                 let next = p.allocate_label();
                 emit_guarded_fk_decrement(p, next, is_deferred);
                 p.preassign_label_to_next_insn(next);
@@ -4877,7 +4865,7 @@ pub fn emit_parent_side_fk_decrement_on_insert(
                 program,
                 &pref,
                 new_pk_start,
-                new_row_rowid.map(SkipChildRowid::Equal),
+                None,
                 database_id,
                 resolver,
                 |p| {
