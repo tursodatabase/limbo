@@ -14,6 +14,7 @@
 use std::sync::Arc;
 
 use crate::ast;
+use crate::translate::catalog::AggregateClauses;
 
 use crate::{
     bail_parse_error,
@@ -482,6 +483,10 @@ fn bind_policy_expr(
     resolver: &Resolver,
     program: &mut ProgramBuilder,
 ) -> Result<ast::Expr> {
+    // The policy stores the call, not the body, and the function can have
+    // been replaced since CREATE POLICY, or created with the name of a
+    // built-in function that the policy calls.
+    check_policy_calls(expr, resolver)?;
     let mut policy_table = table.clone();
     policy_table.identifier = btree.name.to_ascii_lowercase();
     policy_table.has_alias = false;
@@ -793,6 +798,7 @@ fn prepare_policy_expr(
     resolver: &Resolver,
 ) -> Result<()> {
     let table_name = table.name.to_ascii_lowercase();
+    check_policy_calls(expr, resolver)?;
     walk_expr_mut(expr, &mut |expr: &mut ast::Expr| {
         match expr {
             ast::Expr::Subquery(select) => {
@@ -832,21 +838,33 @@ fn prepare_policy_expr(
             ast::Expr::FunctionCall {
                 name,
                 args,
-                distinctness: _distinctness,
+                distinctness,
                 order_by,
-                within_group: _within_group,
+                within_group,
                 filter_over,
             } => {
-                check_policy_function(name.as_str(), args.len(), resolver)?;
-                // Reject FILTER, OVER and ORDER BY on a scalar function now. Otherwise
-                // CREATE POLICY succeeds and every later statement on the table fails.
-                validate_function_tail(
-                    name.as_str(),
-                    args.len(),
-                    filter_over,
-                    !order_by.is_empty(),
-                    &resolver.catalog,
-                )?;
+                let clauses =
+                    AggregateClauses::new(distinctness, order_by, within_group, filter_over);
+                // check_policy_calls checked a function that the dialect
+                // expands. The policy keeps the call: a statement that
+                // applies the policy expands it with the function's
+                // definition at that time, as in PostgreSQL.
+                let expands = resolver
+                    .catalog
+                    .expand_function_call(name.as_str(), args, clauses)?
+                    .is_some();
+                if !expands {
+                    check_policy_function(name.as_str(), args.len(), resolver)?;
+                    // Reject FILTER, OVER and ORDER BY on a scalar function now. Otherwise
+                    // CREATE POLICY succeeds and every later statement on the table fails.
+                    validate_function_tail(
+                        name.as_str(),
+                        args.len(),
+                        filter_over,
+                        !order_by.is_empty(),
+                        &resolver.catalog,
+                    )?;
+                }
             }
             ast::Expr::FunctionCallStar {
                 name,
@@ -855,6 +873,34 @@ fn prepare_policy_expr(
                 check_policy_function(name.as_str(), 0, resolver)?;
             }
             _ => {}
+        }
+        Ok(WalkControl::Continue)
+    })?;
+    Ok(())
+}
+
+/// Checks each call in policy condition `expr`, also in its `(SELECT
+/// <expr>)`, that the dialect expands into an expression: the expression is
+/// computed for each row as the condition is, so it may not have a subquery.
+/// A subquery could read the table again, which PostgreSQL reports as
+/// infinite recursion, and the engine compiles the condition without
+/// planning subqueries.
+fn check_policy_calls(expr: &ast::Expr, resolver: &Resolver) -> Result<()> {
+    crate::util::walk_expr_with_subqueries(expr, &mut |expr: &ast::Expr| {
+        if let ast::Expr::FunctionCall { name, args, .. } = expr {
+            let clauses = AggregateClauses::of(expr);
+            let expansion = resolver
+                .catalog
+                .expand_function_call(name.as_str(), args, clauses)?;
+            if expansion
+                .as_ref()
+                .is_some_and(crate::translate::insert::expr_contains_subquery)
+            {
+                return Err(LimboError::NotSupported(format!(
+                    "a call of function {}, whose body has a subquery, is not supported in a policy",
+                    name.as_str()
+                )));
+            }
         }
         Ok(WalkControl::Continue)
     })?;

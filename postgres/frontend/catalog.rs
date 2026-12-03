@@ -6,7 +6,7 @@ use crate::pg_type::{
 use crate::roles::{connection_roles, schema_roles, Role, RoleCatalog};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::borrow::Cow;
-use std::fmt::{self, Debug, Display, Formatter};
+use std::fmt::{self, Debug, Display, Formatter, Write as _};
 use std::marker::PhantomData;
 use std::sync::Arc;
 use turso_core::ast::{self, RefAct, SortOrder};
@@ -286,6 +286,24 @@ impl Dialect for PostgresDialect {
             return Ok(None);
         }
         turso_core::dialect::resolve_builtin_function(name, arg_count)
+    }
+
+    fn expand_function_call(
+        &self,
+        scope: &turso_core::FunctionScope<'_>,
+        name: &str,
+        args: &[Box<ast::Expr>],
+    ) -> Result<Option<ast::Expr>> {
+        crate::sql_functions::expand_call(scope, name, args)
+    }
+
+    fn stored_function_name(
+        &self,
+        scope: &turso_core::FunctionScope<'_>,
+        name: &str,
+        argument_count: usize,
+    ) -> Result<Option<String>> {
+        crate::sql_functions::stored_call_name(scope, name, argument_count)
     }
 
     fn call_scalar(
@@ -2193,9 +2211,9 @@ impl SnapshotRows for PgProcTable {
     const ESTIMATED_COST: f64 = 100.0;
     const ESTIMATED_ROWS: u32 = 100;
 
-    fn load_rows(_conn: &Connection) -> Vec<Vec<Value>> {
+    fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
         const INTERNAL_LANGUAGE: i64 = 12;
-        crate::procs::PROCS
+        let mut rows: Vec<Vec<Value>> = crate::procs::PROCS
             .iter()
             .map(|proc| {
                 vec![
@@ -2230,8 +2248,86 @@ impl SnapshotRows for PgProcTable {
                     Value::Null,
                 ]
             })
-            .collect()
+            .collect();
+        rows.extend(sql_function_rows(conn));
+        rows
     }
+}
+
+/// PostgreSQL's oid of the `sql` language in `pg_language`.
+const SQL_LANGUAGE_OID: i64 = 14;
+
+/// The `pg_proc` rows of the functions that users defined with CREATE
+/// FUNCTION.
+fn sql_function_rows(conn: &Connection) -> Vec<Vec<Value>> {
+    let schema = conn.current_schema();
+    let Some(state) = crate::schema_state::schema_state(&schema) else {
+        return Vec::new();
+    };
+    state
+        .functions
+        .iter()
+        .filter_map(|function| {
+            // A function whose stored statement cannot be read cannot be
+            // called either, and is left out.
+            let definition = function.definition().ok()?;
+            let argument_types = definition
+                .parameters
+                .iter()
+                .map(|parameter| sqlite_type_to_pg_oid(&parameter.type_name).to_string())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let has_argument_names = definition
+                .parameters
+                .iter()
+                .any(|parameter| parameter.name.is_some());
+            let argument_names = if has_argument_names {
+                // PostgreSQL stores an empty name for a parameter without
+                // one when another parameter has a name.
+                let names: Vec<&str> = definition
+                    .parameters
+                    .iter()
+                    .map(|parameter| parameter.name.as_deref().unwrap_or_default())
+                    .collect();
+                let mut text = String::new();
+                turso_pg_catalog::push_array(&names, &mut text);
+                Value::build_text(text)
+            } else {
+                Value::Null
+            };
+            Some(vec![
+                Value::from_i64(function.oid),                                   // oid
+                Value::build_text(function.name.clone()),                        // proname
+                Value::from_i64(namespace_oid(&schema, function.namespace)),     // pronamespace
+                Value::from_i64(role_oid(function.owner)),                       // proowner
+                Value::from_i64(SQL_LANGUAGE_OID),                               // prolang
+                Value::from_f64(definition.hints.cost),                          // procost
+                Value::from_f64(0.0),                                            // prorows
+                Value::from_i64(0),                                              // provariadic
+                Value::build_text("f"),                                          // prokind
+                Value::from_i64(0),                                              // prosecdef
+                Value::from_i64(definition.hints.leakproof.into()),              // proleakproof
+                Value::from_i64(definition.hints.strict.into()),                 // proisstrict
+                Value::from_i64(0),                                              // proretset
+                Value::build_text(definition.volatility.letter()),               // provolatile
+                Value::build_text(definition.hints.parallel.to_string()),        // proparallel
+                Value::from_i64(function.argument_count as i64),                 // pronargs
+                Value::from_i64(0),                                              // pronargdefaults
+                Value::from_i64(sqlite_type_to_pg_oid(&definition.return_type)), // prorettype
+                Value::build_text(argument_types),                               // proargtypes
+                Value::Null,                                                     // proallargtypes
+                Value::Null,                                                     // proargmodes
+                argument_names,                                                  // proargnames
+                Value::Null,                                                     // proargdefaults
+                Value::Null,                                                     // protrftypes
+                Value::build_text(definition.source.clone()),                    // prosrc
+                Value::Null,                                                     // probin
+                Value::Null,                                                     // prosqlbody
+                Value::Null,                                                     // proconfig
+                Value::Null,                                                     // proacl
+            ])
+        })
+        .collect()
 }
 
 /// Virtual table implementation for pg_catalog.pg_database
@@ -3873,25 +3969,31 @@ impl SnapshotRows for PgLanguageTable {
     ) STRICT";
     const TABLE_OID: Option<i64> = Some(Self::CATALOG_OID);
     const ESTIMATED_COST: f64 = 1.0;
-    const ESTIMATED_ROWS: u32 = 2;
+    const ESTIMATED_ROWS: u32 = 3;
 
     fn load_rows(_conn: &Connection) -> Vec<Vec<Value>> {
-        [(12, "internal"), (13, "c")]
-            .into_iter()
-            .map(|(oid, name)| {
-                vec![
-                    Value::from_i64(oid),
-                    Value::build_text(name),
-                    Value::from_i64(10),
-                    Value::from_i64(0),
-                    Value::from_i64(0),
-                    Value::from_i64(0),
-                    Value::from_i64(0),
-                    Value::from_i64(0),
-                    Value::Null,
-                ]
-            })
-            .collect()
+        // The languages and whether each is trusted, as in pg_language.dat.
+        // CREATE FUNCTION makes functions in `sql`.
+        [
+            (12, "internal", false),
+            (13, "c", false),
+            (SQL_LANGUAGE_OID, "sql", true),
+        ]
+        .into_iter()
+        .map(|(oid, name, trusted)| {
+            vec![
+                Value::from_i64(oid),
+                Value::build_text(name),
+                Value::from_i64(10),
+                Value::from_i64(0),
+                Value::from_i64(trusted as i64),
+                Value::from_i64(0),
+                Value::from_i64(0),
+                Value::from_i64(0),
+                Value::Null,
+            ]
+        })
+        .collect()
     }
 }
 
@@ -5383,7 +5485,89 @@ fn render_expr(conn: &Connection, expr: &ast::Expr) -> String {
         Ok(WalkControl::Continue)
     })
     .expect("rewriting role functions and collations does not fail");
-    expr.to_string()
+    let mut sql = String::new();
+    let mut writer = SchemaFunctionCallWriter {
+        sql: &mut sql,
+        held: None,
+    };
+    write!(writer, "{expr}")
+        .and_then(|()| writer.finish())
+        .expect("writing to a string does not fail");
+    sql
+}
+
+/// Writes the SQL text of an expression as the engine's printer writes it,
+/// except for the call of a function of a schema. Its name is the schema and
+/// the function in one name, which the engine prints as one quoted
+/// identifier: `"auth.uid" ()`. PostgreSQL prints `auth.uid()`. The printer
+/// writes each token with its own call, so a quoted identifier is held until
+/// the next token shows whether it names a function, followed by `(`, or
+/// something else.
+// FIXME(pg-function-schema): ast::Expr::FunctionCall has no schema, so the
+// translator joins the schema and the function into one name. A schema in
+// FunctionCall, which the printer writes as `schema.function`, would
+// replace this writer.
+struct SchemaFunctionCallWriter<'a> {
+    sql: &'a mut String,
+    /// The quoted name of a function of a schema that the printer wrote
+    /// last, as it wrote it, and whether a space came after it.
+    held: Option<(String, bool)>,
+}
+
+impl fmt::Write for SchemaFunctionCallWriter<'_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        if let Some((held, space)) = self.held.take() {
+            match text {
+                " " if !space => {
+                    self.held = Some((held, true));
+                    return Ok(());
+                }
+                "(" => {
+                    let name = ast::Name::from_string(&held);
+                    let (schema, function) =
+                        turso_pg_parser::translator::split_function_name(name.as_str());
+                    let schema = schema.expect("only a name with a schema is held");
+                    self.sql.push_str(&quote_identifier(schema));
+                    self.sql.push('.');
+                    self.sql.push_str(&quote_identifier(function));
+                    self.sql.push('(');
+                    return Ok(());
+                }
+                _ => self.write_held(&held, space),
+            }
+        }
+        if text.starts_with('"') {
+            let name = ast::Name::from_string(text);
+            if turso_pg_parser::translator::split_function_name(name.as_str())
+                .0
+                .is_some()
+            {
+                self.held = Some((text.to_string(), false));
+                return Ok(());
+            }
+        }
+        self.sql.push_str(text);
+        Ok(())
+    }
+}
+
+impl SchemaFunctionCallWriter<'_> {
+    /// Writes the name that the expression may end with.
+    fn finish(&mut self) -> fmt::Result {
+        if let Some((held, space)) = self.held.take() {
+            self.write_held(&held, space);
+        }
+        Ok(())
+    }
+
+    /// Writes a held name that turned out not to name a function, as the
+    /// printer wrote it.
+    fn write_held(&mut self, held: &str, space: bool) {
+        self.sql.push_str(held);
+        if space {
+            self.sql.push(' ');
+        }
+    }
 }
 
 /// Look up an index by OID and return its definition (CREATE INDEX ...).

@@ -467,6 +467,8 @@ impl RecursiveRefCounter<'_> {
                 }
                 count
             }
+            // A closed subquery sees no WITH query of the queries around it.
+            ast::SelectTable::Select { closed: true, .. } => 0,
             ast::SelectTable::Select {
                 select: subselect, ..
             } => self.count_select(subselect, scope),
@@ -1130,12 +1132,17 @@ fn parse_subquery_table(
     let ast::SelectTable::Select {
         alias: maybe_alias,
         lateral,
+        closed,
         ..
     } = &mut *table
     else {
         unreachable!("the table is a subquery");
     };
     let maybe_alias = maybe_alias.take();
+    turso_assert!(
+        !(*lateral && *closed),
+        "a closed subquery cannot be LATERAL: it sees no table around it"
+    );
     let lateral = *lateral && !table_references.joined_tables().is_empty();
     let subplan = prepare_subquery_plan(
         table,
@@ -1163,7 +1170,9 @@ fn prepare_subquery_plan(
     connection: &Arc<crate::Connection>,
 ) -> Result<Plan> {
     let ast::SelectTable::Select {
-        select: subselect, ..
+        select: subselect,
+        closed,
+        ..
     } = *table
     else {
         unreachable!("the table is a subquery");
@@ -1175,6 +1184,18 @@ fn prepare_subquery_plan(
             program,
             table_references,
             from_scope,
+            connection,
+        )
+    } else if closed {
+        // A closed subquery sees no table, alias or WITH query of the queries
+        // around it.
+        prepare_select_plan(
+            subselect,
+            resolver,
+            program,
+            &[],
+            None,
+            QueryDestination::placeholder_for_subquery(),
             connection,
         )
     } else {

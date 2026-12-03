@@ -49,6 +49,7 @@ pub(crate) mod trigger;
 pub(crate) mod trigger_exec;
 pub(crate) mod update;
 pub(crate) mod upsert;
+pub(crate) mod user_function;
 pub(crate) mod vacuum;
 mod values;
 pub(crate) mod view;
@@ -305,6 +306,8 @@ fn translate_statement(
             | ast::Stmt::CreateRole { .. }
             | ast::Stmt::DropRole { .. }
             | ast::Stmt::Grant(_)
+            | ast::Stmt::CreateFunction { .. }
+            | ast::Stmt::DropFunction { .. }
             | ast::Stmt::Delete { .. }
             | ast::Stmt::DropIndex { .. }
             | ast::Stmt::DropTable { .. }
@@ -371,8 +374,8 @@ fn translate_statement(
         None
     };
 
-    let bound_sequence_names = resolver.catalog.dialect.binds_names_at_create()
-        && sequence::bind_sequence_names_in_stored_expressions(&mut stmt, resolver)?;
+    let bound_names = resolver.catalog.dialect.binds_names_at_create()
+        && sequence::bind_names_in_stored_expressions(&mut stmt, resolver)?;
     if resolver.catalog.dialect.binds_names_at_create() {
         if let ast::Stmt::CreateView { select, .. } = &mut *stmt {
             view::bind_table_names(select, resolver);
@@ -404,14 +407,7 @@ fn translate_statement(
         } => translate_insert_statement(stmt, resolver, program, connection)?,
         ast::Stmt::Update(_) => translate_update_statement(stmt, resolver, program, connection)?,
         ast::Stmt::Select(_) => translate_select_statement(stmt, resolver, program, connection)?,
-        _ => translate_other_statement(
-            stmt,
-            resolver,
-            program,
-            connection,
-            input,
-            bound_sequence_names,
-        )?,
+        _ => translate_other_statement(stmt, resolver, program, connection, input, bound_names)?,
     };
 
     if is_write {
@@ -619,7 +615,7 @@ fn translate_other_statement(
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
     input: &str,
-    bound_sequence_names: bool,
+    bound_names: bool,
 ) -> Result<()> {
     match *stmt {
         ast::Stmt::AlterTable(alter) => {
@@ -667,7 +663,7 @@ fn translate_other_statement(
             program,
             connection,
             input,
-            bound_sequence_names,
+            bound_names,
         )?,
         ast::Stmt::CreateTrigger {
             temporary,
@@ -758,6 +754,26 @@ fn translate_other_statement(
             roles::translate_drop_role(if_exists, roles, resolver, program, connection)?
         }
         ast::Stmt::Grant(grant) => roles::translate_grant(&grant, resolver, program, connection)?,
+        ast::Stmt::CreateFunction {
+            or_replace,
+            name,
+            argument_count,
+            sql,
+        } => user_function::translate_create_function(
+            or_replace,
+            &name,
+            argument_count,
+            &sql,
+            resolver,
+            program,
+            connection,
+        )?,
+        ast::Stmt::DropFunction {
+            if_exists,
+            functions,
+        } => user_function::translate_drop_function(
+            if_exists, &functions, resolver, program, connection,
+        )?,
         ast::Stmt::CreateType {
             if_not_exists,
             type_name,
@@ -934,6 +950,8 @@ fn stmt_kind(stmt: &ast::Stmt) -> &'static str {
         ast::Stmt::CreateRole { .. } => "create_role",
         ast::Stmt::DropRole { .. } => "drop_role",
         ast::Stmt::Grant(_) => "grant",
+        ast::Stmt::CreateFunction { .. } => "create_function",
+        ast::Stmt::DropFunction { .. } => "drop_function",
         ast::Stmt::Delete { .. } => "delete",
         ast::Stmt::Detach { .. } => "detach",
         ast::Stmt::DropIndex { .. } => "drop_index",
