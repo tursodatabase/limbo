@@ -9,6 +9,7 @@ use turso_ext::{ConstraintInfo, ConstraintUsage, ResultCode};
 
 use crate::alloc::{TursoIteratorExt, TursoTryWithCapacityExt, TursoVecExt};
 use crate::schema::Schema;
+use crate::stats::AnalyzeStats;
 use crate::translate::collate::comparison_collation;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::{
@@ -238,6 +239,7 @@ pub(super) fn choose_best_btree_candidate(
     maybe_order_target: Option<&OrderTarget>,
     schema: &Schema,
     available_indexes: &AvailableIndexes,
+    analyze_stats: &AnalyzeStats,
     input_cardinality: f64,
     base_row_count: RowCountEstimate,
     params: &CostModelParams,
@@ -388,7 +390,7 @@ pub(super) fn choose_best_btree_candidate(
         let analyze_ctx = AnalyzeCtx {
             rhs_table,
             index: candidate.index.as_ref(),
-            stats: &schema.analyze_stats,
+            stats: analyze_stats,
         };
         // For partial indexes, the index physically contains only the rows whose
         // values pass the index's WHERE clause. Discount the row count estimate
@@ -827,6 +829,7 @@ pub fn find_best_access_method_for_join_order<'a>(
     table_references: &TableReferences,
     subqueries: &[NonFromClauseSubquery],
     schema: &Schema,
+    analyze_stats: &AnalyzeStats,
     input_cardinality: f64,
     base_row_count: RowCountEstimate,
     params: &CostModelParams,
@@ -846,6 +849,7 @@ pub fn find_best_access_method_for_join_order<'a>(
             table_references,
             subqueries,
             schema,
+            analyze_stats,
             input_cardinality,
             base_row_count,
             params,
@@ -908,6 +912,7 @@ fn find_best_access_method_for_btree<'a>(
     table_references: &TableReferences,
     subqueries: &[NonFromClauseSubquery],
     schema: &Schema,
+    analyze_stats: &AnalyzeStats,
     input_cardinality: f64,
     base_row_count: RowCountEstimate,
     params: &CostModelParams,
@@ -923,6 +928,7 @@ fn find_best_access_method_for_btree<'a>(
         maybe_order_target,
         schema,
         available_indexes,
+        analyze_stats,
         input_cardinality,
         base_row_count,
         params,
@@ -956,7 +962,7 @@ fn find_best_access_method_for_btree<'a>(
         let analyze_ctx = AnalyzeCtx {
             rhs_table,
             index: best.index.as_ref(),
-            stats: &schema.analyze_stats,
+            stats: analyze_stats,
         };
         estimate_rows_per_seek(
             index_info,
@@ -1144,6 +1150,7 @@ fn find_best_access_method_for_btree<'a>(
             available_indexes,
             subqueries,
             schema,
+            analyze_stats,
             params,
             resolver,
             input_cardinality,

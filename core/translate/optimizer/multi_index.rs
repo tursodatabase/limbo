@@ -9,6 +9,7 @@
 use crate::alloc::{TryClone, TursoIteratorExt};
 use crate::ast;
 use crate::schema::{Index, Schema};
+use crate::stats::AnalyzeStats;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::expr_references_any_subquery;
 use crate::translate::optimizer::access_method::{
@@ -327,6 +328,7 @@ pub(crate) struct MultiIndexSearch<'a, 'w> {
     pub available_indexes: &'a AvailableIndexes,
     pub subqueries: &'a [NonFromClauseSubquery],
     pub schema: &'a Schema,
+    pub analyze_stats: &'a AnalyzeStats,
     pub params: &'a CostModelParams,
     pub resolver: &'a Resolver<'a>,
     pub input_cardinality: f64,
@@ -408,7 +410,7 @@ impl<'w> MultiIndexSearch<'_, 'w> {
             params,
             ..
         } = *self;
-        let analyze_stats = &self.schema.analyze_stats;
+        let analyze_stats = self.analyze_stats;
         // A branch needs an index seek or an IN seek. Without a constraint that
         // an index can use, and without an IN constraint, it has neither.
         if table_constraints
@@ -427,6 +429,7 @@ impl<'w> MultiIndexSearch<'_, 'w> {
             None,
             self.schema,
             self.available_indexes,
+            analyze_stats,
             1.0,
             base_row_count,
             params,
@@ -1090,7 +1093,7 @@ impl<'w> MultiIndexSearch<'_, 'w> {
             params,
             ..
         } = *self;
-        let analyze_stats = &self.schema.analyze_stats;
+        let analyze_stats = self.analyze_stats;
         let analyze = || self.analyze_and_terms_for_multi_index();
         let computed_decomposition;
         let decomposition = match self.work {
@@ -1182,7 +1185,7 @@ impl<'w> MultiIndexSearch<'_, 'w> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MultiIndexBranchParams, MultiIndexSearch};
+    use super::{AnalyzeStats, MultiIndexBranchParams, MultiIndexSearch};
     use crate::alloc::TursoIteratorExt;
     use crate::alloc::TursoSliceExt;
     use crate::ast::{self, Expr, Operator, TableInternalId};
@@ -1476,6 +1479,7 @@ mod tests {
             available_indexes: &available_indexes,
             subqueries: &[],
             schema: &empty_schema(),
+            analyze_stats: &AnalyzeStats::default(),
             params: &DEFAULT_PARAMS,
             resolver: &Resolver::empty_for_tests(),
             input_cardinality: 1.0,
@@ -1564,6 +1568,7 @@ mod tests {
             available_indexes: &available_indexes,
             subqueries: &[],
             schema: &empty_schema(),
+            analyze_stats: &AnalyzeStats::default(),
             params: &DEFAULT_PARAMS,
             resolver: &Resolver::empty_for_tests(),
             input_cardinality: 1.0,
@@ -1740,6 +1745,7 @@ mod tests {
             available_indexes: &available_indexes,
             subqueries: &[],
             schema: &empty_schema(),
+            analyze_stats: &AnalyzeStats::default(),
             params: &DEFAULT_PARAMS,
             resolver: &Resolver::empty_for_tests(),
             input_cardinality: 1.0,
@@ -1880,6 +1886,7 @@ mod tests {
             available_indexes: &available_indexes,
             subqueries: &[],
             schema: &empty_schema(),
+            analyze_stats: &AnalyzeStats::default(),
             params: &DEFAULT_PARAMS,
             resolver: &Resolver::empty_for_tests(),
             input_cardinality: 1.0,
@@ -1898,6 +1905,7 @@ mod tests {
             available_indexes: &available_indexes,
             subqueries: &[],
             schema: &empty_schema(),
+            analyze_stats: &AnalyzeStats::default(),
             params: &DEFAULT_PARAMS,
             resolver: &Resolver::empty_for_tests(),
             input_cardinality: 1.0,
