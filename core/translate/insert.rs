@@ -28,6 +28,7 @@ use crate::{
             emit_cdc_insns, emit_cdc_patch_record, emit_check_constraints, emit_make_record,
             prepare_cdc_if_necessary, OperationMode, Resolver,
         },
+        expand::{collect_subquery_table_refs_in_expr, plan_ctes_as_outer_refs},
         expr::{
             bind_and_rewrite_expr, emit_constraint_values_decode, emit_returning_results,
             emit_returning_scan_back, process_returning_clause,
@@ -45,7 +46,7 @@ use crate::{
             ColumnMask, ColumnUsedMask, EvalAt, JoinedTable, NonFromClauseSubquery, Operation,
             QueryDestination, ResultSetColumn, TableReferences,
         },
-        planner::{collect_subquery_table_refs_in_expr, plan_ctes_as_outer_refs, ROWID_STRS},
+        planner::ROWID_STRS,
         select::translate_insert_source_select,
         stmt_journal::{any_index_or_ipk_has_replace, set_insert_stmt_journal_flags},
         subquery::{
