@@ -1232,6 +1232,10 @@ pub struct ProgramState {
     /// Number of trigger and foreign key action programs that execute this
     /// program, one inside the other. It is 0 for the program of a statement.
     pub(crate) subprogram_depth: usize,
+    /// The triggers whose programs execute this program, one inside the
+    /// other, and the trigger of this program. A trigger in this list does
+    /// not fire again (see `op_program`).
+    pub(crate) trigger_frames: Vec<Arc<Trigger>>,
     /// RowSet objects stored by register index
     rowsets: FxHashMap<usize, RowSet>,
     // Cache of unused allocated Vecs
@@ -1391,6 +1395,7 @@ impl ProgramState {
             pending_cdc_info: None,
             subprogram_stmt_cache: FxHashMap::default(),
             subprogram_depth: 0,
+            trigger_frames: Vec::new(),
             mv_store_cache: None,
             pending_fresh_tx: None,
         }

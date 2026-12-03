@@ -6200,6 +6200,22 @@ pub fn op_program(
     loop {
         match std::mem::take(state.active_op_state.program()) {
             OpProgramState::Start => {
+                // A trigger does not fire while its own program executes. SQLite
+                // does the same when recursive triggers are off (the P5 operand of
+                // OP_Program). The compiler skips a trigger that fires inside its
+                // own compilation. But a foreign key action program that calls
+                // itself can call the trigger again when it executes.
+                if let Some(trigger) = &subprogram.trigger {
+                    if state
+                        .trigger_frames
+                        .iter()
+                        .any(|frame| Arc::ptr_eq(frame, trigger))
+                    {
+                        state.pc += 1;
+                        state.active_op_state.clear();
+                        return Ok(InsnFunctionStepResult::Step);
+                    }
+                }
                 // The compiler stops at the same depth. But a foreign key action
                 // that cascades to its own table executes one program for each
                 // level of the cascade, with no compilation.
@@ -6220,6 +6236,7 @@ pub fn op_program(
                         new_subprogram_statement(&subprogram, connection, pager)?
                     };
                 statement.set_subprogram_depth(state.subprogram_depth + 1);
+                statement.set_trigger_frames(&state.trigger_frames);
 
                 // Check if this is a trigger subprogram - if so, track execution
                 // and save last_insert_rowid so it can be restored after the trigger finishes.
