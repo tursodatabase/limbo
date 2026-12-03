@@ -828,6 +828,29 @@ fn update_trigger_sets_custom_type_column() {
     assert_eq!(rows(&conn, "SELECT a, price FROM t"), ["2|6"]);
 }
 
+/// The DO UPDATE of an upsert reads the row again after the BEFORE UPDATE
+/// triggers, which can change it in the table, and checks the row after
+/// that. The table stores the value of a column with a custom type in its
+/// encoded form.
+#[test]
+fn upsert_reads_custom_type_column_that_before_trigger_changes() {
+    let db = TempDatabase::builder()
+        .with_dialect(Arc::new(AssignDialect { custom_types: true }))
+        .build();
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100;
+         CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER, price cents CHECK (price < 10)) STRICT;
+         INSERT INTO t VALUES (1, 1, 5);
+         CREATE TRIGGER tr BEFORE UPDATE OF b ON t BEGIN
+           UPDATE t SET price = 7 WHERE a = NEW.a;
+         END;
+         INSERT INTO t VALUES (1, 2, 9) ON CONFLICT (a) DO UPDATE SET b = 10;",
+    )
+    .unwrap();
+    assert_eq!(rows(&conn, "SELECT a, b, price FROM t"), ["1|10|7"]);
+}
+
 /// The DO UPDATE of an upsert refuses a BEFORE UPDATE trigger that sets a
 /// column of NEW, because it does not write such a column yet.
 #[test]
