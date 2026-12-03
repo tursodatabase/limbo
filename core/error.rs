@@ -74,6 +74,14 @@ pub struct DialectError {
     pub hint: Option<String>,
 }
 
+/// A text that is not a label of an enum type. `type_name` is the name of
+/// the type without quotes.
+#[derive(Debug, Clone)]
+pub struct InvalidEnumLabel {
+    pub type_name: String,
+    pub label: String,
+}
+
 /// A DROP that was refused because other objects depend on what it drops.
 #[derive(Debug, Clone)]
 pub struct DependentObjects {
@@ -190,6 +198,9 @@ pub enum LimboError {
     DivisionByZero,
     #[error("invalid input syntax for type numeric: \"{0}\"")]
     InvalidTextRepresentation(String),
+    /// A text that is not a label of an enum type.
+    #[error("invalid input value for enum {}: \"{}\"", crate::util::quote_identifier(&.0.type_name), .0.label)]
+    InvalidEnumLabel(Box<InvalidEnumLabel>),
     /// A number does not fit its type, such as a numeric with too many digits.
     #[error("{0}")]
     NumberOutOfRange(String),

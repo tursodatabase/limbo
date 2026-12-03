@@ -113,6 +113,15 @@ pub(crate) fn emit_catalog(code: &mut String, table: &Table) -> Result<(), Strin
     };
     let create_sql = &table.sql.create_sql;
     let index_sql = &table.sql.index_sql;
+    let name_columns: Vec<&str> = fields
+        .iter()
+        .filter(|field| field.bki_type == "name")
+        .map(|field| field.name)
+        .collect();
+    let name_columns_doc = format!(
+        " The columns of `{name}` that have the type `name` in `postgres.bki`. \
+         `CREATE_SQL` declares them TEXT."
+    );
     let lookup = key.map(|key| {
         let key_name = key.ident();
         let lookup = format_ident!("by_{key_name}");
@@ -134,6 +143,8 @@ pub(crate) fn emit_catalog(code: &mut String, table: &Table) -> Result<(), Strin
             pub const CREATE_SQL: &'static str = #create_sql;
             #[doc = #index_doc]
             pub const INDEX_SQL: &'static [&'static str] = &[#(#index_sql),*];
+            #[doc = #name_columns_doc]
+            pub const NAME_COLUMNS: &'static [&'static str] = &[#(#name_columns),*];
             #lookup
         }
     }));
@@ -211,6 +222,7 @@ impl CatalogTable for {struct_name} {{
     const OID: Oid = {catalog_oid};
     const CREATE_SQL: &'static str = {struct_name}::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = {struct_name}::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = {struct_name}::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = {table_name}_CATALOG.rows;
 }}
 ",
@@ -380,6 +392,19 @@ declare unique index pg_namespace_oid_index 2685 on pg_namespace using btree(oid
         let second = code.find("dictname: \"a\"").unwrap();
         assert!(first < second);
         assert!(code.contains("None, &[], None,"), "{code}");
+    }
+
+    #[test]
+    fn the_columns_of_type_name_are_listed() {
+        let bki = "create pg_ts_dict 3600\n (\n dictname = name ,\n dictowner = oid\n )\n\
+                   open pg_ts_dict\nclose pg_ts_dict\n";
+        let catalogs = parse(bki).unwrap();
+        let mut code = String::new();
+        emit_catalog(&mut code, &catalogs[0]).unwrap();
+        assert!(
+            code.contains("NAME_COLUMNS: &'static [&'static str] = &[\"dictname\"]"),
+            "{code}"
+        );
     }
 
     #[test]

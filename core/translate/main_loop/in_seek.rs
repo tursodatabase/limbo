@@ -148,7 +148,7 @@ pub(super) fn open_in_seek_source_cursor(
             let collation = index
                 .as_ref()
                 .and_then(|idx| idx.columns.first())
-                .map_or(CollationSeq::BINARY, |c| c.collation);
+                .map_or(CollationSeq::BINARY, |c| c.collation.clone());
             let ephemeral_index = Arc::new(Index {
                 name: Ident::new(String::new()),
                 table_name: String::new(),

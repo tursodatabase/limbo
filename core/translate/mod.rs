@@ -17,6 +17,7 @@ pub(crate) mod delete;
 pub(crate) mod display;
 pub(crate) mod emitter;
 pub mod eqp;
+pub(crate) mod expand;
 pub(crate) mod expr;
 pub(crate) mod expr_context;
 pub(crate) mod expression_index;
@@ -291,6 +292,7 @@ fn translate_statement(
     let is_write = matches!(
         *stmt,
         ast::Stmt::AlterTable { .. }
+            | ast::Stmt::AlterType { .. }
             | ast::Stmt::Analyze { .. }
             | ast::Stmt::CreateIndex { .. }
             | ast::Stmt::CreateTable { .. }
@@ -623,6 +625,12 @@ fn translate_other_statement(
         ast::Stmt::AlterTable(alter) => {
             translate_alter_table(alter, resolver, program, connection, input)?;
         }
+        ast::Stmt::AlterType { type_name, body } => {
+            if !connection.experimental_custom_types_enabled() {
+                bail_parse_error!("Custom types require --experimental-custom-types flag");
+            }
+            schema::translate_alter_type(&type_name, &body, resolver, connection, program)?
+        }
         ast::Stmt::Analyze { name } => translate_analyze(name, resolver, program)?,
         ast::Stmt::Attach { expr, db_name, key } => {
             crate::attach::translate_attach(
@@ -910,6 +918,7 @@ fn translate_other_statement(
 fn stmt_kind(stmt: &ast::Stmt) -> &'static str {
     match stmt {
         ast::Stmt::AlterTable(_) => "alter_table",
+        ast::Stmt::AlterType { .. } => "alter_type",
         ast::Stmt::Analyze { .. } => "analyze",
         ast::Stmt::Attach { .. } => "attach",
         ast::Stmt::Begin { .. } => "begin",

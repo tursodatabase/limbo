@@ -262,7 +262,7 @@ fn emit_loop_source<'a>(
                         col: expr_reg,
                         delimiter: 0,
                         func: crate::function::AccumulatorFunc::Agg(min_max.func.clone()),
-                        collation: min_max.collation,
+                        collation: min_max.collation.clone(),
                         minmax_keeps_best_reg: None,
                     }),
                 });

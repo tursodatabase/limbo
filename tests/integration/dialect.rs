@@ -16,8 +16,9 @@ use turso_core::security::roles::SessionRole;
 use turso_core::storage::database::DatabaseFile;
 use turso_core::sync::atomic::AtomicUsize;
 use turso_core::sync::atomic::Ordering;
-use turso_core::type_ordering::{OrderingDef, TypeOrdering};
+use turso_core::type_ordering::{EnumRanks, OrderingDef, RankSource, TypeOrdering};
 use turso_core::types::Conversion;
+use turso_core::types::EnumValue;
 use turso_core::types::IOResultOr;
 use turso_core::types::Type;
 use turso_core::vdbe::Register;
@@ -807,12 +808,19 @@ impl Dialect for NoMinusForTextDialect {
             .iter()
             .map(|operand| match operand {
                 OperandType::Registered(ty) => ty.name.to_ascii_lowercase(),
+                OperandType::Enum(ty) => format!("enum {}", ty.name.to_ascii_lowercase()),
                 OperandType::Engine { ty, .. } => ty.sql_name().to_ascii_lowercase(),
                 OperandType::StringLiteral(_) => "literal".to_string(),
                 OperandType::Untyped => "untyped".to_string(),
                 OperandType::Unnamed => "unnamed".to_string(),
             })
             .collect();
+        if op == "=" && type_names.iter().any(|name| name.starts_with("enum ")) {
+            return Err(LimboError::ParseError(format!(
+                "no operator = for {}",
+                type_names.join(" and ")
+            )));
+        }
         if matches!(op, "-" | "<") && type_names.iter().any(|name| name == "text") {
             return Err(LimboError::ParseError(format!(
                 "no operator {op} for {}",
@@ -871,6 +879,29 @@ fn dialect_chooses_the_values_of_an_in_list_that_read_no_column_together() {
         assert!(error(sql).is_none(), "{sql}");
     }
     conn.close().unwrap();
+}
+
+#[test]
+fn dialect_is_told_that_an_operand_is_an_enum() {
+    let options = OpenOptions::new(Arc::new(NoMinusForTextDialect))
+        .db_opts(DatabaseOpts::new().with_custom_types(true));
+    let db = Database::open(Arc::new(MemoryIO::new()), ":memory:", options).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TYPE mood AS ENUM ('sad', 'ok')")
+        .unwrap();
+    conn.execute("CREATE TABLE t (m mood, n INTEGER) STRICT")
+        .unwrap();
+
+    let error = conn.prepare("SELECT m FROM t WHERE m = 'sad'").err();
+    assert!(
+        error.as_ref().is_some_and(|error| error
+            .to_string()
+            .contains("no operator = for enum mood and literal")),
+        "{error:?}"
+    );
+    conn.prepare("SELECT n FROM t WHERE n = 1").unwrap();
 }
 
 #[test]
@@ -2126,10 +2157,14 @@ impl turso_core::Catalog for NotesCommands {
                     .push(format!("create virtual table {}", table.name));
             }
             turso_core::CatalogCmd::CreateType(ty) => {
+                let sql = match ty.sql {
+                    turso_core::TypeText::Literal(sql) => sql.to_string(),
+                    turso_core::TypeText::Register(reg) => format!("built in r[{reg}]"),
+                };
                 self.commands
                     .lock()
                     .unwrap()
-                    .push(format!("create type {}: {}", ty.name, ty.sql));
+                    .push(format!("create type {}: {sql}", ty.name));
             }
             turso_core::CatalogCmd::DropType(ty) => {
                 self.commands
@@ -2578,6 +2613,226 @@ fn an_index_on_a_type_with_its_own_order_keeps_that_order() {
     assert_eq!(
         integers(&conn, "SELECT n FROM u ORDER BY n DESC"),
         vec![vec![-7], vec![-3], vec![1]]
+    );
+    conn.close().unwrap();
+}
+
+const LABEL_IDS: [(&str, i64); 3] = [("a", 30), ("b", 10), ("c", 20)];
+
+/// A type that stores the id of a label and sorts by the order of a
+/// definition that lists some of the labels `a`, `b` and `c`.
+#[derive(Debug)]
+struct Labelled(TypeOrdering);
+
+impl Type for Labelled {
+    fn name(&self) -> &str {
+        "labelled"
+    }
+
+    fn params(&self) -> Vec<turso_core::ast::TypeParam> {
+        vec![value_param("text")]
+    }
+
+    fn base(&self) -> &str {
+        "integer"
+    }
+
+    fn encode(&self) -> Option<Conversion> {
+        Some(Conversion::Function(|value, _params| {
+            let id = LABEL_IDS
+                .iter()
+                .find(|(label, _)| value.to_string() == *label)
+                .map(|(_, id)| *id);
+            id.map(Value::from_i64)
+                .ok_or_else(|| LimboError::Constraint(format!("{value} is not a label")))
+        }))
+    }
+
+    fn decode(&self) -> Option<Conversion> {
+        Some(Conversion::Function(|value, _params| match value {
+            Value::Numeric(Numeric::Integer(id)) => LABEL_IDS
+                .iter()
+                .find(|(_, label_id)| label_id == id)
+                .map(|(label, _)| Value::build_text(*label))
+                .ok_or_else(|| LimboError::Constraint(format!("{id} is not a label id"))),
+            other => Ok(other.clone()),
+        }))
+    }
+
+    fn reads_as(&self) -> Option<turso_core::types::StorageClass> {
+        Some(turso_core::types::StorageClass::Text)
+    }
+
+    fn ordering(&self) -> Option<TypeOrdering> {
+        Some(self.0.clone())
+    }
+}
+
+/// A dialect with the type `labelled`, whose order is that of `ordering`.
+struct LabelledDialect(TypeOrdering);
+
+impl Dialect for LabelledDialect {
+    fn name(&self) -> &'static str {
+        "labelled"
+    }
+
+    fn parse_internal(
+        &self,
+        sql: &str,
+    ) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {
+        SqliteDialect.parse_internal(sql)
+    }
+
+    fn parse_internal_column_definition(
+        &self,
+        sql: &str,
+    ) -> turso_core::Result<turso_core::ast::ColumnDefinition> {
+        SqliteDialect.parse_internal_column_definition(sql)
+    }
+
+    fn parameter_marker_ranges(
+        &self,
+        sql: &str,
+    ) -> turso_core::Result<Vec<std::ops::Range<usize>>> {
+        SqliteDialect.parameter_marker_ranges(sql)
+    }
+
+    fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
+        Arc::new(SqliteDialect)
+    }
+
+    fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
+        SqliteDialect.parse_internal(sql)
+    }
+
+    fn requires_custom_types(&self) -> bool {
+        true
+    }
+
+    fn schema_builder(
+        &self,
+        enable_custom_types: bool,
+    ) -> Result<turso_core::schema::SchemaBuilder> {
+        turso_core::schema::builtin::schema_builder(enable_custom_types)?
+            .builtin_type(&Labelled(self.0.clone()))
+    }
+}
+
+fn labelled_order(ranks: &turso_core::type_ordering::EnumRanks, labels: &[&str]) -> TypeOrdering {
+    let values: Vec<EnumValue> = LABEL_IDS
+        .iter()
+        .filter(|(label, _)| labels.contains(label))
+        .map(|(label, id)| EnumValue {
+            id: *id,
+            label: label.to_string(),
+        })
+        .collect();
+    ranks.order(1, &values, RankSource::Added).unwrap()
+}
+
+fn labels(conn: &Arc<Connection>, sql: &str) -> Vec<String> {
+    first_column(conn, sql)
+        .iter()
+        .map(|value| value.to_string())
+        .collect()
+}
+
+#[test]
+fn a_ranked_order_sorts_and_compares_by_position_and_survives_a_new_label() {
+    let ranks = EnumRanks::default();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ranked.db");
+    let open = |order: TypeOrdering| {
+        crate::common::TempDatabase::builder()
+            .with_db_path(&path)
+            .with_dialect(Arc::new(LabelledDialect(order)))
+            .build()
+    };
+
+    {
+        let db = open(labelled_order(&ranks, &["a", "c"]));
+        let conn = db.connect_limbo();
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v labelled) STRICT")
+            .unwrap();
+        conn.execute("CREATE INDEX t_v ON t (v)").unwrap();
+        conn.execute("CREATE TABLE u (v labelled) STRICT").unwrap();
+        conn.execute("CREATE UNIQUE INDEX u_v ON u (v)").unwrap();
+        conn.execute("INSERT INTO t VALUES (1, 'c'), (2, 'a'), (3, 'c'), (4, 'a'), (5, NULL)")
+            .unwrap();
+        conn.execute("INSERT INTO u VALUES ('c'), ('a')").unwrap();
+        assert_eq!(
+            labels(&conn, "SELECT v FROM t INDEXED BY t_v ORDER BY v, id"),
+            ["", "a", "a", "c", "c"]
+        );
+        conn.close().unwrap();
+    }
+
+    let db = open(labelled_order(&ranks, &["a", "b", "c"]));
+    let conn = db.connect_limbo();
+    conn.execute("INSERT INTO t VALUES (6, 'b'), (7, 'b')")
+        .unwrap();
+    conn.execute("INSERT INTO u VALUES ('b')").unwrap();
+    assert!(conn
+        .execute("INSERT INTO u VALUES ('b')")
+        .unwrap_err()
+        .to_string()
+        .contains("UNIQUE"));
+
+    assert_eq!(
+        labels(&conn, "SELECT v FROM t ORDER BY v, id"),
+        ["", "a", "a", "b", "b", "c", "c"]
+    );
+    assert_eq!(
+        labels(&conn, "SELECT v FROM t INDEXED BY t_v ORDER BY v DESC, id"),
+        ["c", "c", "b", "b", "a", "a", ""]
+    );
+    assert_eq!(
+        labels(&conn, "SELECT v FROM u INDEXED BY u_v ORDER BY v"),
+        ["a", "b", "c"]
+    );
+    for (condition, expected) in [
+        ("v = 'b'", vec![6, 7]),
+        ("v < 'b'", vec![2, 4]),
+        ("v >= 'b'", vec![1, 3, 6, 7]),
+        ("v BETWEEN 'a' AND 'b'", vec![2, 4, 6, 7]),
+        ("v IN ('a', 'c')", vec![1, 2, 3, 4]),
+    ] {
+        let expected: Vec<Vec<i64>> = expected.into_iter().map(|id| vec![id]).collect();
+        assert_eq!(
+            integers(
+                &conn,
+                &format!("SELECT id FROM t WHERE {condition} ORDER BY id")
+            ),
+            expected,
+            "{condition}"
+        );
+        assert_eq!(
+            integers(
+                &conn,
+                &format!("SELECT id FROM t INDEXED BY t_v WHERE {condition} ORDER BY id")
+            ),
+            expected,
+            "{condition} through the index"
+        );
+    }
+    assert_eq!(
+        labels(&conn, "SELECT v FROM t GROUP BY v ORDER BY v"),
+        ["", "a", "b", "c"]
+    );
+    assert_eq!(
+        integers(&conn, "SELECT count(*) FROM (SELECT DISTINCT v FROM t)"),
+        vec![vec![4]]
+    );
+    assert_eq!(
+        integers(
+            &conn,
+            "SELECT t.id FROM t JOIN u ON t.v = u.v WHERE u.v = 'b' ORDER BY t.id"
+        ),
+        vec![vec![6], vec![7]]
+    );
+    assert_eq!(
+        first_column(&conn, "PRAGMA integrity_check"),
+        [Value::build_text("ok")]
     );
     conn.close().unwrap();
 }

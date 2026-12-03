@@ -715,8 +715,7 @@ impl Connection {
         // new_schema only fails if built-in type SQL is malformed (programmer bug).
         let mut schema = self
             .db
-            .dialect()
-            .new_schema(self.db.experimental_custom_types_enabled())
+            .new_schema()
             .expect("built-in type definitions are malformed");
         schema.copy_table_valued_functions(&self.db.clone_schema());
         Arc::new(schema)

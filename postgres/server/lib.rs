@@ -923,7 +923,11 @@ fn execute_non_query(
     // cannot come from the statement text.
     let tag = match stmt.command_tag_override() {
         Some(tag) => Tag::new(tag),
-        None => wire_tag(CommandTag::of(parsed), affected),
+        None => wire_tag(
+            stmt.executed_command_tag()
+                .unwrap_or_else(|| CommandTag::of(parsed)),
+            affected,
+        ),
     };
     Ok(Response::Execution(tag))
 }
@@ -1217,7 +1221,8 @@ fn sqlite_type_to_pg_type(type_str: &str) -> Type {
         "BIGINT" | "INT8" | "BIGSERIAL" => Type::INT8,
         "REAL" | "FLOAT" | "FLOAT4" | "FLOAT8" | "DOUBLE" | "DOUBLE PRECISION" | "NUMERIC"
         | "DECIMAL" => Type::FLOAT8,
-        "TEXT" | "VARCHAR" | "CHAR" | "CHARACTER VARYING" | "CHARACTER" | "NAME" => Type::TEXT,
+        "TEXT" | "VARCHAR" | "CHAR" | "CHARACTER VARYING" | "CHARACTER" => Type::TEXT,
+        "NAME" => Type::NAME,
         "BLOB" | "BYTEA" => Type::BYTEA,
         "BOOLEAN" | "BOOL" => Type::BOOL,
         "REGCLASS" => Type::REGCLASS,

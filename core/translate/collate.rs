@@ -31,7 +31,7 @@ use crate::{
 };
 
 /// How two values compare.
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub enum CollationSeq {
     /// SQLite's comparison: values of different kinds order as NULL, numbers,
     /// text, blobs; numbers compare numerically, blobs byte by byte, and two
@@ -92,7 +92,7 @@ impl CollationSeq {
     }
 
     #[inline]
-    pub const fn is_custom(self) -> bool {
+    pub const fn is_custom(&self) -> bool {
         matches!(self, Self::Text(TextCollation::Custom(_)))
     }
 
@@ -100,11 +100,11 @@ impl CollationSeq {
     /// get the same hash. A custom collation is an arbitrary callback, so
     /// queries that compare with one must not use a hash table.
     #[inline]
-    pub const fn can_hash(self) -> bool {
+    pub const fn can_hash(&self) -> bool {
         !self.is_custom()
     }
 
-    pub fn name(self) -> String {
+    pub fn name(&self) -> String {
         match self {
             Self::Text(collation) => collation.name(),
             Self::Type(ordering) => ordering.name().to_string(),
@@ -115,7 +115,7 @@ impl CollationSeq {
     /// Otherwise values of different kinds order as NULL, numbers, text,
     /// blobs, and two texts compare with the text collation.
     #[inline(always)]
-    pub fn compare(self, lhs: ValueRef, rhs: ValueRef) -> Ordering {
+    pub fn compare(&self, lhs: ValueRef, rhs: ValueRef) -> Ordering {
         match (self, lhs, rhs) {
             (Self::Type(ordering), _, _) => ordering.compare(lhs, rhs),
             (Self::Text(collation), ValueRef::Text(lhs), ValueRef::Text(rhs)) => {
@@ -127,7 +127,7 @@ impl CollationSeq {
 
     /// Fails for a stored value that the order of its type cannot read.
     #[inline(always)]
-    pub fn check_stored(self, value: ValueRef) -> Result<()> {
+    pub fn check_stored(&self, value: ValueRef) -> Result<()> {
         match self {
             Self::Type(ordering) => ordering.check_stored(value),
             Self::Text(_) => Ok(()),
@@ -137,7 +137,7 @@ impl CollationSeq {
     /// [Self::compare] for the two sides of a comparison operator, which
     /// fails where the type's [TypeOrdering::compare_operands] does.
     #[inline(always)]
-    pub fn compare_operands(self, lhs: ValueRef, rhs: ValueRef) -> Result<Ordering> {
+    pub fn compare_operands(&self, lhs: ValueRef, rhs: ValueRef) -> Result<Ordering> {
         match self {
             Self::Type(ordering) => ordering.compare_operands(lhs, rhs),
             Self::Text(_) => Ok(self.compare(lhs, rhs)),
@@ -147,7 +147,7 @@ impl CollationSeq {
     /// Feeds `value` to `hasher` so that values that [Self::compare] calls
     /// equal hash the same. Integers hash like the equal REAL, so 10 and 10.0
     /// land in the same bucket.
-    pub fn hash_value(self, value: ValueRef, hasher: &mut impl Hasher) {
+    pub fn hash_value(&self, value: ValueRef, hasher: &mut impl Hasher) {
         let collation = match self {
             Self::Type(ordering) => return ordering.hash(value, hasher),
             Self::Text(collation) => collation,
@@ -725,9 +725,9 @@ fn common_ordering(
         }
     }
     match (found, array_of_unknown_elements) {
-        (None, Some(_)) => Ok(Some(TypeOrdering::ARRAY)),
+        (None, Some(_)) => Ok(Some(TypeOrdering::array())),
         (Some((other, other_ty)), Some(array_ty))
-            if ![TypeOrdering::ARRAY, TypeOrdering::TEXT_ARRAY].contains(&other) =>
+            if ![TypeOrdering::array(), TypeOrdering::text_array()].contains(&other) =>
         {
             Err(cannot_compare(other_ty, array_ty))
         }
@@ -1199,7 +1199,7 @@ fn cannot_compare(a: &ExprType, b: &ExprType) -> LimboError {
 }
 
 /// The order a value brings to a comparison with other values.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum OperandOrder {
     /// The value's type has no order.
     None,

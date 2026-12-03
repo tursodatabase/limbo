@@ -1363,7 +1363,15 @@ fn query_pragma(
                             // SQLite shows the name as the REFERENCES clause wrote it.
                             program
                                 .emit_string8(fk.parent_table.as_str().to_string(), base_reg + 2);
-                            program.emit_string8(child_column.clone(), base_reg + 3);
+                            // SQLite shows the child column as its definition
+                            // spells it. A database from an older Turso can
+                            // name a column that does not exist; it shows the
+                            // name as the foreign key wrote it.
+                            let from = table
+                                .get_column(child_column)
+                                .and_then(|(_, column)| column.name.as_deref())
+                                .unwrap_or(child_column);
+                            program.emit_string8(from.to_owned(), base_reg + 3);
                             // A foreign key that names no parent column refers to the
                             // primary key of the parent. SQLite reports NULL in "to" for it.
                             match fk.parent_columns.get(idx) {

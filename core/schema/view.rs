@@ -2,10 +2,10 @@ use crate::alloc::TursoIteratorExt;
 use crate::ast;
 use crate::namespace::NamespaceId;
 use crate::schema::ColDef;
+use crate::translate::expand::star_column_uses_merged_value;
 use crate::translate::expr::WalkControl;
 use crate::translate::plan::{
-    left_using_column_sources, star_column_uses_merged_value, unqualified_column_sources,
-    ColumnLookup, JoinInfo, JoinType,
+    left_using_column_sources, unqualified_column_sources, ColumnLookup, JoinInfo, JoinType,
 };
 use crate::util::{
     extract_column_name_from_expr, normalize_ident, type_from_name, visit_select, AstVisitor,

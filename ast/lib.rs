@@ -299,6 +299,13 @@ pub enum Stmt {
         /// view name
         view_name: QualifiedName,
     },
+    /// `ALTER TYPE`
+    AlterType {
+        /// type name
+        type_name: String,
+        /// what changes
+        body: AlterTypeBody,
+    },
     /// `DROP TYPE`
     DropType {
         /// `IF EXISTS`
@@ -1859,6 +1866,30 @@ pub enum CreateTypeBody {
         /// have to give one.
         identity: Option<u64>,
     },
+}
+
+/// What `ALTER TYPE` changes in an enum type.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum AlterTypeBody {
+    /// `ADD VALUE [IF NOT EXISTS] 'label' [BEFORE 'other' | AFTER 'other']`.
+    /// Without a position the label is the last one.
+    AddValue {
+        label: String,
+        if_not_exists: bool,
+        position: Option<EnumPosition>,
+    },
+    /// `RENAME VALUE 'from' TO 'to'`
+    RenameValue { from: String, to: String },
+}
+
+/// Where `ALTER TYPE ... ADD VALUE` puts the new label, next to an
+/// existing one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum EnumPosition {
+    Before(String),
+    After(String),
 }
 
 /// A label of an enum type, as `'ok' = 5` in `ENUM ('sad' = 3, 'ok' = 5)`.

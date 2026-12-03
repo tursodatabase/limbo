@@ -328,7 +328,7 @@ pub(super) fn emit_binary_expr_row_valued(
                     rhs,
                     target_pc: next_cmp_label,
                     flags: CmpInsFlags::default().with_affinity(aff),
-                    collation,
+                    collation: collation.clone(),
                 });
                 let true_label = program.allocate_label();
                 match order_op {
