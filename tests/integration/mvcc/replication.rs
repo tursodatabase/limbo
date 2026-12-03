@@ -605,6 +605,85 @@ fn receipt_waits_for_a_pending_write_statement() {
 }
 
 #[test]
+fn vacuum_upgrades_a_legacy_blob_receipt_in_a_strict_metadata_table() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source_path = dir.path().join("legacy.db");
+    let backup = dir.path().join("backup.db");
+    // The old writer bypassed SQL type checks and could put a BLOB in the
+    // STRICT integer column. Build the same file without bypassing the new API.
+    let legacy = rusqlite::Connection::open(&source_path)?;
+    legacy.execute_batch(
+        "
+        CREATE TABLE __turso_internal_mvcc_meta(k TEXT, v INTEGER NOT NULL);
+        INSERT INTO __turso_internal_mvcc_meta(rowid,k,v)
+            VALUES (1,'persistent_tx_ts_max',0),
+                   (-9223372036854775808,'commit_receipt',X'17171717171717171717171717171717');
+        PRAGMA writable_schema=ON;
+        UPDATE sqlite_schema SET sql = sql || ' STRICT' WHERE name = '__turso_internal_mvcc_meta';
+    ",
+    )?;
+    drop(legacy);
+
+    let open = |path: &std::path::Path| {
+        Database::open_file(
+            Arc::new(turso_core::io::PlatformIO::new()?),
+            path.to_str().unwrap(),
+            Arc::new(SqliteDialect),
+        )?
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+    };
+    let source = open(&source_path)?;
+    assert_eq!(source.latest_mvcc_commit_receipt()?, Some((1, [0x17; 16])));
+    source.execute(format!("VACUUM INTO '{}'", backup.display()))?;
+    let copy = open(&backup)?;
+    assert_eq!(copy.mvcc_commit_receipt(1)?, Some([0x17; 16]));
+    let check: Vec<(String,)> = copy.exec_rows("PRAGMA integrity_check");
+    assert_eq!(check, [("ok".into(),)]);
+    copy.execute("PRAGMA journal_mode=mvcc")?;
+    copy.execute("BEGIN")?;
+    copy.stage_mvcc_commit_receipt(2, [0x23; 16])?;
+    copy.execute("COMMIT")?;
+    assert_eq!(copy.latest_mvcc_commit_receipt()?, Some((2, [0x23; 16])));
+    Ok(())
+}
+
+#[test]
+fn duplicate_receipts_leave_application_changes_and_cdc_untouched() -> Result<()> {
+    let (_db, conn, _, _) = replication_fixture("mvcc-duplicate-receipts.db");
+    conn.execute("PRAGMA capture_data_changes_conn('full')")?;
+    conn.execute("BEGIN")?;
+    conn.execute("INSERT INTO t VALUES(41), (42)")?;
+    let changes = (
+        conn.last_insert_rowid(),
+        conn.changes(),
+        conn.total_changes(),
+    );
+    let cdc_count = || -> Vec<(i64,)> { conn.exec_rows("SELECT count(*) FROM turso_cdc") };
+    let before = cdc_count();
+    conn.stage_mvcc_commit_receipt(7, [7; 16])?;
+    assert!(matches!(
+        conn.stage_mvcc_commit_receipt(7, [8; 16]),
+        Err(turso_core::LimboError::InvalidArgument(_))
+    ));
+    assert_eq!(
+        (
+            conn.last_insert_rowid(),
+            conn.changes(),
+            conn.total_changes()
+        ),
+        changes
+    );
+    assert_eq!(cdc_count(), before);
+    conn.execute("COMMIT")?;
+    assert_eq!(conn.mvcc_commit_receipt(7)?, Some([7; 16]));
+
+    conn.execute("BEGIN")?;
+    assert!(conn.stage_mvcc_commit_receipt(7, [9; 16]).is_err());
+    conn.execute("ROLLBACK")?;
+    Ok(())
+}
+
+#[test]
 fn mvcc_commit_receipt_for_a_conflicting_writer_leaves_no_gap() {
     let (db, first, _, _) = replication_fixture("mvcc-receipt-conflict.db");
     let second = db
@@ -630,6 +709,27 @@ fn mvcc_commit_receipt_for_a_conflicting_writer_leaves_no_gap() {
         first.latest_mvcc_commit_receipt().unwrap(),
         Some((2, [2; 16]))
     );
+}
+
+#[test]
+fn two_mvcc_writers_cannot_commit_the_same_receipt_revision() -> Result<()> {
+    let (db, first, _, _) = replication_fixture("mvcc-same-revision.db");
+    let second = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    first.execute("BEGIN CONCURRENT")?;
+    second.execute("BEGIN CONCURRENT")?;
+    assert_eq!(second.mvcc_commit_receipt(1)?, None);
+    first.stage_mvcc_commit_receipt(1, [1; 16])?;
+    first.execute("COMMIT")?;
+    assert_eq!(second.mvcc_commit_receipt(1)?, None);
+    let result = second
+        .stage_mvcc_commit_receipt(1, [2; 16])
+        .and_then(|()| second.execute("COMMIT"));
+    assert!(matches!(
+        result,
+        Err(turso_core::LimboError::WriteWriteConflict)
+    ));
+    assert_eq!(first.mvcc_commit_receipt(1)?, Some([1; 16]));
+    Ok(())
 }
 
 #[test]
@@ -716,6 +816,9 @@ fn mvcc_replication_requires_a_new_snapshot_after_vacuum_and_reopen() {
     writer
         .execute("CREATE TABLE t(pk INTEGER PRIMARY KEY)")
         .unwrap();
+    writer.execute("BEGIN").unwrap();
+    writer.stage_mvcc_commit_receipt(1, [19; 16]).unwrap();
+    writer.execute("COMMIT").unwrap();
     writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
     let before = writer
         .with_mvcc_replication_snapshot(|c| Ok(c.clone()))
@@ -726,6 +829,7 @@ fn mvcc_replication_requires_a_new_snapshot_after_vacuum_and_reopen() {
 
     let db = crate::common::TempDatabase::new_with_existent_with_opts(&path, opts);
     let writer = db.connect_limbo();
+    assert_eq!(writer.mvcc_commit_receipt(1).unwrap(), Some([19; 16]));
     writer.execute("PRAGMA fullfsync=1").unwrap();
     let after = writer
         .with_mvcc_replication_snapshot(|cursor| Ok(cursor.clone()))

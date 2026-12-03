@@ -918,12 +918,11 @@ pub(crate) fn vacuum_target_build_step(
                 )?;
 
                 let is_mvcc_metadata = table_name == crate::mvcc::database::MVCC_META_TABLE_NAME;
-                if is_mvcc_metadata && config.target_mvcc_enabled {
-                    // MVCC bootstrap already seeded this target's checkpoint row.
-                    select_sql.push_str(&format!(
-                        " WHERE k = '{}'",
-                        crate::mvcc::receipts::RECEIPT_KEY
-                    ));
+                if is_mvcc_metadata {
+                    select_sql = crate::mvcc::receipts::metadata_copy_select(
+                        &escaped_schema_name,
+                        config.target_mvcc_enabled,
+                    );
                 }
                 let select_stmt = config.source_conn.prepare_internal(&select_sql)?;
                 let target_insert_stmt = if is_mvcc_metadata {

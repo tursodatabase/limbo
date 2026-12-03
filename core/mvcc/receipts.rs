@@ -1,13 +1,30 @@
-use super::database::{Row, RowID, RowKey, MVCC_META_TABLE_NAME};
-use crate::namespace::NamespaceId;
+use super::database::MVCC_META_TABLE_NAME;
 use crate::security::permission::Action;
 use crate::sync::atomic::Ordering;
 use crate::sync::Arc;
-use crate::translate::emitter::TransactionMode;
-use crate::types::ImmutableRecord;
 use crate::{Connection, LimboError, Result, Value, MAIN_DB_ID};
+use std::num::NonZeroUsize;
 
-pub(crate) const RECEIPT_KEY: &str = "commit_receipt";
+const LEGACY_KEY: &str = "commit_receipt";
+const KEY_PREFIX: &str = "commit_receipt:";
+const FORMAT_VERSION: i64 = 1;
+const RECEIPT_FILTER: &str = "(k = 'commit_receipt' OR k GLOB 'commit_receipt:*')";
+
+/// Older sources stored the identifier as a blob in the integer value column.
+/// Rewrite those rows when copying so a STRICT metadata table can accept them.
+pub(crate) fn metadata_copy_select(schema: &str, receipts_only: bool) -> String {
+    let legacy_blob = format!("k = '{LEGACY_KEY}' AND typeof(v) = 'blob' AND length(v) = 16");
+    let mut sql = format!(
+        "SELECT rowid, CASE WHEN {legacy_blob} THEN '{KEY_PREFIX}' || hex(v) ELSE k END,
+                CASE WHEN {legacy_blob} THEN {FORMAT_VERSION} ELSE v END
+         FROM \"{schema}\".{MVCC_META_TABLE_NAME}"
+    );
+    if receipts_only {
+        sql.push_str(" WHERE ");
+        sql.push_str(RECEIPT_FILTER);
+    }
+    sql
+}
 
 impl Connection {
     pub fn stage_mvcc_commit_receipt(self: &Arc<Self>, revision: u64, id: [u8; 16]) -> Result<()> {
@@ -26,55 +43,27 @@ impl Connection {
             ));
         }
         self.require_mvcc_replication_role(Action::Write)?;
+        if !self.mvcc_enabled() {
+            return Err(LimboError::InvalidArgument(
+                "commit receipts require MVCC journaling".into(),
+            ));
+        }
         let rowid = receipt_rowid(revision)?;
-        if self.mvcc_commit_receipt(revision)?.is_some() {
+        let mut stmt = self.prepare_engine_schema_statement(&format!(
+            "INSERT OR IGNORE INTO main.{MVCC_META_TABLE_NAME}(rowid, k, v) VALUES (?1, ?2, {FORMAT_VERSION})"
+        ))?;
+        stmt.bind_at(NonZeroUsize::MIN, Value::from_i64(rowid))?;
+        stmt.bind_at(
+            NonZeroUsize::new(2).unwrap(),
+            Value::build_text(format!("{KEY_PREFIX}{}", hex::encode_upper(id))),
+        )?;
+        stmt.run_ignore_rows()?;
+        if stmt.n_change() == 0 {
             return Err(LimboError::InvalidArgument(
                 "commit receipt revision already exists".into(),
             ));
         }
-        let store = self.mv_store();
-        let store = store.as_ref().ok_or_else(|| {
-            LimboError::InvalidArgument("commit receipts require MVCC journaling".into())
-        })?;
-        let (tx_id, mode) = self.get_mv_tx().ok_or_else(|| {
-            LimboError::InvalidArgument(
-                "a commit receipt requires an active MVCC transaction".into(),
-            )
-        })?;
-        if matches!(mode, TransactionMode::Read | TransactionMode::None) {
-            crate::vdbe::execute::upgrade_mv_tx_to_exclusive(
-                self,
-                &self.get_pager(),
-                store,
-                MAIN_DB_ID,
-                tx_id,
-            )?;
-            self.set_tx_state(crate::connection::TransactionState::Write {
-                schema_did_change: false,
-            });
-        }
-        let table = self
-            .schema
-            .read()
-            .get_btree_table(NamespaceId::ROOT, MVCC_META_TABLE_NAME)
-            .ok_or_else(|| {
-                LimboError::InvalidArgument(
-                    "commit receipts require persistent MVCC metadata".into(),
-                )
-            })?;
-        let table_id = store
-            .try_get_table_id_from_root_page_at(table.root_page, store.read_snapshot_ts(tx_id))
-            .ok_or(LimboError::SchemaUpdated)?;
-        let record = ImmutableRecord::from_values(
-            &[Value::build_text(RECEIPT_KEY), Value::from_slice(&id)?],
-            2,
-        )?;
-        let row = Row::new_table_row_in(
-            RowID::new(table_id, RowKey::Int(rowid)),
-            record.get_payload(),
-            store.allocator(),
-        )?;
-        store.insert(tx_id, row)
+        Ok(())
     }
 
     pub fn mvcc_commit_receipt(self: &Arc<Self>, revision: u64) -> Result<Option<[u8; 16]>> {
@@ -83,15 +72,12 @@ impl Connection {
             return Ok(None);
         }
         let mut stmt = self.prepare_engine_metadata_read(&format!(
-            "SELECT v FROM main.{MVCC_META_TABLE_NAME} WHERE rowid = ?1 AND k = '{RECEIPT_KEY}'"
+            "SELECT k, v FROM main.{MVCC_META_TABLE_NAME} WHERE rowid = ?1 AND {RECEIPT_FILTER}"
         ))?;
-        stmt.bind_at(
-            std::num::NonZeroUsize::MIN,
-            Value::from_i64(receipt_rowid(revision)?),
-        )?;
+        stmt.bind_at(NonZeroUsize::MIN, Value::from_i64(receipt_rowid(revision)?))?;
         let mut receipt = None;
         stmt.run_with_row_callback(|row| {
-            receipt = Some(receipt_id(row.get(0)?)?);
+            receipt = Some(receipt_id(row.get(0)?, row.get(1)?)?);
             Ok(())
         })?;
         Ok(receipt)
@@ -100,21 +86,32 @@ impl Connection {
     pub fn latest_mvcc_commit_receipt(self: &Arc<Self>) -> Result<Option<(u64, [u8; 16])>> {
         self.require_mvcc_replication_role(Action::Read)?;
         let mut stmt = self.prepare_engine_metadata_read(&format!(
-            "SELECT rowid, v FROM main.{MVCC_META_TABLE_NAME} WHERE k = '{RECEIPT_KEY}' ORDER BY rowid DESC LIMIT 1"
+            "SELECT rowid, k, v FROM main.{MVCC_META_TABLE_NAME} WHERE {RECEIPT_FILTER} ORDER BY rowid DESC LIMIT 1"
         ))?;
         let mut receipt = None;
         stmt.run_with_row_callback(|row| {
             let rowid = row.get::<i64>(0)?;
-            receipt = Some((receipt_revision(rowid)?, receipt_id(row.get(1)?)?));
+            receipt = Some((
+                receipt_revision(rowid)?,
+                receipt_id(row.get(1)?, row.get(2)?)?,
+            ));
             Ok(())
         })?;
         Ok(receipt)
     }
 }
 
-fn receipt_id(value: &Value) -> Result<[u8; 16]> {
-    if let Value::Blob(id) = value {
-        if let Ok(id) = id.as_slice().try_into() {
+fn receipt_id(key: &str, value: &Value) -> Result<[u8; 16]> {
+    if key == LEGACY_KEY {
+        if let Value::Blob(id) = value {
+            if let Ok(id) = id.as_slice().try_into() {
+                return Ok(id);
+            }
+        }
+    } else if let Some(encoded) = key.strip_prefix(KEY_PREFIX) {
+        let mut id = [0; 16];
+        if value.as_int() == Some(FORMAT_VERSION) && hex::decode_to_slice(encoded, &mut id).is_ok()
+        {
             return Ok(id);
         }
     }

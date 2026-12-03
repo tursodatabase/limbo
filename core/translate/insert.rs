@@ -76,6 +76,14 @@ use gencol::compute_generated_columns;
 use std::num::NonZeroUsize;
 use turso_macros::turso_assert;
 
+pub(super) fn is_mvcc_metadata_insert(
+    origin: crate::statement::StatementOrigin,
+    table_name: &str,
+) -> bool {
+    origin == crate::statement::StatementOrigin::EngineSchemaWrite
+        && table_name.eq_ignore_ascii_case(crate::mvcc::database::MVCC_META_TABLE_NAME)
+}
+
 /// Validate anything with this insert statement that should throw an early parse error
 fn validate(
     table_name: &str,
@@ -1001,7 +1009,10 @@ pub fn translate_insert(
 
     resolver.register_columns.clear();
 
-    let mut insert_flags = InsertFlags::new().set_last_rowid();
+    let mut insert_flags = InsertFlags::new();
+    if !is_mvcc_metadata_insert(resolver.origin, btree_table.name.as_str()) {
+        insert_flags = insert_flags.set_last_rowid();
+    }
 
     // For REPLACE (statement-level or constraint-level), we need to force a seek on the
     // insert, as we may have already deleted the conflicting row and the cursor is not

@@ -16103,7 +16103,7 @@ pub fn op_set_cookie(
 /// instead of failing the statement. The upgrade returns Busy if another
 /// transaction committed after this one began (the snapshot is stale) or if
 /// another transaction holds the exclusive slot.
-pub(crate) fn upgrade_mv_tx_to_exclusive(
+fn upgrade_mv_tx_to_exclusive(
     connection: &Arc<Connection>,
     pager: &Arc<Pager>,
     mv_store: &MvStore,

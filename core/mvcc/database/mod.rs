@@ -5221,6 +5221,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         loop {
             match st {
                 InitMetadataTableState::Start => {
+                    // Every insert into this table needs an explicit rowid. Row 1
+                    // stores the checkpoint timestamp. Receipts use every other
+                    // signed rowid, including i64::MAX.
                     let stmt = connection.prepare(format!(
                         "CREATE TABLE IF NOT EXISTS {MVCC_META_TABLE_NAME}(k TEXT, v INTEGER NOT NULL)"
                     ))?;
