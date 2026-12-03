@@ -216,7 +216,7 @@ fn native_scalar_borrows_the_same_registers_across_io() {
         io: &io,
         clock: &io,
         statement_times: &statement_times,
-        collation: CollationSeq::BINARY,
+        collation: &CollationSeq::BINARY,
     };
     let value = finish(&queue, || {
         function.func.call_scalar(&mut state, &context, &args)

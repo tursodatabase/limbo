@@ -22,6 +22,8 @@ CREATE TYPE [IF NOT EXISTS] type-name [(parameters)]
     [DECODE decode-expr]
     [OPERATOR '<']
     [DEFAULT default-expr];
+
+CREATE TYPE [IF NOT EXISTS] type-name AS ENUM ('label' [= id], ...);
 ```
 
 ## Description
@@ -542,6 +544,44 @@ CREATE TABLE t(data STRUCT(x INT, y INT)) STRICT;
 CREATE TYPE point AS STRUCT(x INT, y INT);
 CREATE TABLE t(data point) STRICT;
 ```
+
+## Enum Types
+
+An enum type has a fixed list of labels. A column of the type stores one integer for each label and reads the label back. The labels sort in the order they are listed, not in alphabetical order or in the order of their ids.
+
+```sql
+CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+CREATE TABLE t (id INTEGER PRIMARY KEY, m mood) STRICT;
+INSERT INTO t VALUES (1, 'happy'), (2, 'sad'), (3, 'ok');
+
+SELECT m FROM t ORDER BY m;
+-- sad
+-- ok
+-- happy
+
+SELECT id FROM t WHERE m > 'sad';
+-- 1
+-- 3
+```
+
+A label can give the integer a column stores for it: `'sad' = 30`. A label without an id gets the id after the one before it, and the first label gets 1. The statement is stored with all the ids. No two labels have the same text or the same id, and a list can be empty.
+
+### ALTER TYPE
+
+`ALTER TYPE` adds a label to an enum or renames one. The rows do not change: a column stores the id of a label, so a new label gets a new id and a renamed label keeps its id.
+
+```sql
+ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok';
+ALTER TYPE mood ADD VALUE IF NOT EXISTS 'great' AFTER 'happy';
+ALTER TYPE mood ADD VALUE 'awful';
+ALTER TYPE mood RENAME VALUE 'sad' TO 'blue';
+```
+
+Without `BEFORE` or `AFTER` the new label is the last one. A new label sorts between its neighbors, and an index on a column of the type stays in order. `ADD VALUE IF NOT EXISTS` does nothing when the label exists. Adding a label that exists, naming a label that does not exist, and renaming a label to one that exists are errors. After a rename, the old label is no longer a label, and it can be added again later. A rename is refused when a stored object keeps the text of the label: a default, a CHECK constraint, a view, a trigger or an index WHERE clause that names it, any expression index or generated column on a table that has a column of the type, an index key or generated column that casts to the type, and the default or a CHECK constraint of an array column of the type that names the label. The error says which object depends on it.
+
+The stored `CREATE TYPE` statement of an enum ends with `IDENTITY n`, a number that the schema picks when the type is created. It tells the type from every other enum type, and it stays the same when the labels change.
+
+A text that is not a label is an error: `invalid input value for enum mood: "angry"`. ORDER BY, comparisons, `min`, `max`, GROUP BY, DISTINCT, joins and indexes all use the order of the labels. An array of an enum type can be a column, but not an index, PRIMARY KEY or UNIQUE key. An index on an expression of an enum type is refused, because the index would keep the texts of the labels and not their ids. An expression of text that is made from an enum, such as `m || 'z'`, can be indexed.
 
 ## Array Types
 

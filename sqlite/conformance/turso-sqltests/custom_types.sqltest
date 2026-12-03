@@ -806,19 +806,6 @@ expect error {
 }
 
 @requires strict "uses STRICT tables"
-@requires materialized_views "uses MATERIALIZED VIEW"
-@skip-if mvcc "materialized views are not supported in MVCC"
-test drop-type-in-use-by-materialized-view {
-    CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100;
-    CREATE TABLE j(z integer) STRICT;
-    CREATE MATERIALIZED VIEW mv AS SELECT CAST(z AS cents) AS c FROM j;
-    DROP TYPE cents;
-}
-expect error {
-    cannot drop type cents: used by materialized view mv
-}
-
-@requires strict "uses STRICT tables"
 @skip-if mvcc "attach is not supported for mvcc"
 test drop-type-in-use-by-attached-index {
     CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100;

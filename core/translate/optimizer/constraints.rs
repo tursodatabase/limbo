@@ -248,6 +248,7 @@ impl Constraint {
             unreachable!("constraint table_col_pos {pos} out of bounds for {columns:?}")
         });
         self.collation
+            .clone()
             .is_none_or(|collation| collation == col.collation())
             && self.satisfies_index_affinity(col.comparison_affinity())
     }
@@ -257,6 +258,7 @@ impl Constraint {
     /// compares with (SQLite's `azColl` check in `whereScanNext`).
     pub fn index_column_can_serve(&self, index_column: &IndexColumn) -> bool {
         self.collation
+            .clone()
             .is_none_or(|collation| collation == index_column.collation)
     }
 }
@@ -999,7 +1001,7 @@ pub fn table_constraints_from_where_clause(
                     is_rowid,
                     comparison_affinity: cmp_aff,
                     null_matching: null_matching(constraining),
-                    collation: cmp_collation,
+                    collation: cmp_collation.clone(),
                     constraining_expr_changes_within_statement: changes_within_statement(
                         constraining,
                     )?,
@@ -1296,11 +1298,11 @@ fn decide_once(
     slot: &mut Option<CollationSeq>,
     decide: impl FnOnce() -> Result<CollationSeq>,
 ) -> Result<CollationSeq> {
-    if let Some(collation) = *slot {
+    if let Some(collation) = slot.clone() {
         return Ok(collation);
     }
     let collation = decide()?;
-    *slot = Some(collation);
+    *slot = Some(collation.clone());
     Ok(collation)
 }
 
@@ -1313,7 +1315,9 @@ fn in_subquery_collation(subquery: &NonFromClauseSubquery) -> Result<CollationSe
         ));
     };
     match plan.select_query_destination() {
-        Some(QueryDestination::EphemeralIndex { index, .. }) => Ok(index.columns[0].collation),
+        Some(QueryDestination::EphemeralIndex { index, .. }) => {
+            Ok(index.columns[0].collation.clone())
+        }
         _ => Err(crate::LimboError::InternalError(
             "an IN subquery must write to an ephemeral index".into(),
         )),
@@ -1664,11 +1668,17 @@ fn null_test(expr: &ast::Expr) -> Option<(&ast::Expr, bool)> {
 /// Port of SQLite's `sqlite3ExprIsIIF` (expr.c).
 fn iif_condition(expr: &ast::Expr) -> Option<&ast::Expr> {
     let (condition, otherwise) = match unwrap_parens(expr).unwrap_or(expr) {
-        ast::Expr::FunctionCall { name, args, .. }
-            if matches!(
-                Func::resolve_function(name.as_str(), args.len()),
-                Ok(Some(Func::Scalar(ScalarFunc::Iif)))
-            ) =>
+        ast::Expr::FunctionCall {
+            name,
+            args,
+            distinctness: _distinctness,
+            order_by: _order_by,
+            within_group: _within_group,
+            filter_over: _filter_over,
+        } if matches!(
+            Func::resolve_function(name.as_str(), args.len()),
+            Ok(Some(Func::Scalar(ScalarFunc::Iif)))
+        ) =>
         {
             match args.as_slice() {
                 [condition, _] => (condition, None),
@@ -1729,7 +1739,11 @@ fn expr_implies_not_null(expr: &ast::Expr, operand: &ast::Expr, when_not_null: b
     match expr {
         // `x IN (...)` and `x NOT IN (...)` are NULL for a NULL x, unless the
         // list is empty.
-        ast::Expr::InList { lhs, rhs, .. } => !rhs.is_empty() && implies(lhs, true),
+        ast::Expr::InList {
+            lhs,
+            rhs,
+            not: _not,
+        } => !rhs.is_empty() && implies(lhs, true),
 
         // A subquery can return no rows. `x IN (...)` is then FALSE for a
         // NULL x, and `x NOT IN (...)` is TRUE.
@@ -1737,7 +1751,7 @@ fn expr_implies_not_null(expr: &ast::Expr, operand: &ast::Expr, when_not_null: b
             lhs: Some(lhs),
             not_in: false,
             query_type: ast::SubqueryType::In { .. },
-            ..
+            subquery_id: _subquery_id,
         } => !when_not_null && implies(lhs, true),
 
         // `x BETWEEN y AND z` can be FALSE when one of its inputs is NULL.
@@ -2423,7 +2437,7 @@ pub(crate) fn analyze_binary_term_for_index(
     let (best_index, constraint_refs) = find_best_index_for_constraint(
         table_col_pos,
         operator,
-        comparison_collation,
+        comparison_collation.clone(),
         indexes,
         rowid_alias_column,
         is_rowid,

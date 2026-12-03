@@ -1409,6 +1409,7 @@ pub(crate) fn bind_sequence_names_in_stored_expressions(
         | ast::Stmt::DropTable { .. }
         | ast::Stmt::DropTrigger { .. }
         | ast::Stmt::DropView { .. }
+        | ast::Stmt::AlterType { .. }
         | ast::Stmt::DropType { .. }
         | ast::Stmt::DropDomain { .. }
         | ast::Stmt::Insert { .. }

@@ -28,6 +28,7 @@ use crate::{
             emit_cdc_insns, emit_cdc_patch_record, emit_check_constraints, emit_make_record,
             prepare_cdc_if_necessary, OperationMode, Resolver,
         },
+        expand::{collect_subquery_table_refs_in_expr, plan_ctes_as_outer_refs},
         expr::{
             bind_and_rewrite_expr, emit_constraint_values_decode, emit_returning_results,
             emit_returning_scan_back, process_returning_clause,
@@ -45,7 +46,7 @@ use crate::{
             ColumnMask, ColumnUsedMask, EvalAt, JoinedTable, NonFromClauseSubquery, Operation,
             QueryDestination, ResultSetColumn, TableReferences,
         },
-        planner::{collect_subquery_table_refs_in_expr, plan_ctes_as_outer_refs, ROWID_STRS},
+        planner::ROWID_STRS,
         select::translate_insert_source_select,
         stmt_journal::{any_index_or_ipk_has_replace, set_insert_stmt_journal_flags},
         subquery::{
@@ -1926,10 +1927,11 @@ fn emit_notnulls(
     row_is_encoded: bool,
     include_column: impl Fn(&Column) -> bool,
 ) -> Result<()> {
-    for column_mapping in insertion
+    for (column_index, column_mapping) in insertion
         .col_mappings
         .iter()
-        .filter(|m| m.column.notnull() && include_column(m.column))
+        .enumerate()
+        .filter(|(_, m)| m.column.notnull() && include_column(m.column))
     {
         let is_key = column_mapping.column.is_rowid_alias();
         if is_key && insertion.generates_integer_primary_keys {
@@ -1960,15 +1962,33 @@ fn emit_notnulls(
                     target_pc: skip_label,
                 });
 
-                // Evaluate default expression into the column register.
-                translate_expr_no_constant_opt(
-                    program,
-                    None,
-                    default_expr,
-                    column_mapping.register,
-                    resolver,
-                    NoConstantOptReason::RegisterReuse,
-                )?;
+                if row_is_encoded && ctx.table.is_strict {
+                    // The input conversion, its type check and ENCODE
+                    // already ran on the original (NULL) value, so the
+                    // default must go through them here, as a value that the
+                    // statement gives does.
+                    crate::translate::expr::emit_encoded_default(
+                        program,
+                        column_mapping.column,
+                        default_expr,
+                        &ctx.table.name.to_ascii_lowercase(),
+                        crate::translate::expr::DefaultTarget::Row {
+                            table: ctx.table,
+                            start_reg: insertion.first_col_register(),
+                            column_index,
+                        },
+                        resolver,
+                    )?;
+                } else {
+                    translate_expr_no_constant_opt(
+                        program,
+                        None,
+                        default_expr,
+                        column_mapping.register,
+                        resolver,
+                        NoConstantOptReason::RegisterReuse,
+                    )?;
+                }
 
                 // The statement-level Affinity insn already ran on the
                 // original (NULL) value, so the substituted default needs the
@@ -2923,12 +2943,16 @@ fn translate_rows_multiple<'short, 'long: 'short>(
     let translate_value_fn =
         |prg: &mut ProgramBuilder, value_index: usize, column_register: usize| {
             if let Some(temp_table_ctx) = temp_table_ctx {
-                prg.emit_insn(Insn::Column {
-                    cursor_id: temp_table_ctx.cursor_id,
-                    column: value_index,
-                    dest: column_register,
-                    default: None,
-                });
+                turso_macros::funnel_bypass!(
+                    id = "table-column-read",
+                    reason = "reads the ephemeral table of the VALUES rows, not a table column",
+                    prg.emit_insn(Insn::Column {
+                        cursor_id: temp_table_ctx.cursor_id,
+                        column: value_index,
+                        dest: column_register,
+                        default: None,
+                    })
+                );
             } else {
                 prg.emit_insn(Insn::Copy {
                     src_reg: yield_reg + value_index,

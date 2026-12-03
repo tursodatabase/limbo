@@ -23,7 +23,7 @@ use crate::{
     },
     Connection, LimboError, Result,
 };
-use std::{cell::RefCell, num::NonZero, num::NonZeroUsize, rc::Rc};
+use std::{cell::RefCell, num::NonZeroUsize, rc::Rc};
 
 /// Tracks foreign-key action programs that are currently being compiled.
 ///
@@ -595,7 +595,7 @@ where
             rhs: parent_key_start + i,
             target_pc: cont,
             flags: CmpInsFlags::default().with_affinity(fk_ref.key_affinities[i]),
-            collation: fk_ref.parent_collations[i],
+            collation: fk_ref.parent_collations[i].clone(),
         });
         program.emit_insn(Insn::Goto {
             target_pc: next_row,
@@ -1327,7 +1327,7 @@ pub fn emit_fk_child_update_counters(
                     rhs: parent_reg,
                     target_pc: self_mismatch,
                     flags: CmpInsFlags::default().jump_if_null(),
-                    collation: fk_ref.parent_collations[idx],
+                    collation: fk_ref.parent_collations[idx].clone(),
                 });
             }
             program.emit_insn(Insn::Goto { target_pc: fk_ok });
@@ -1717,33 +1717,6 @@ impl FkActionContext {
     }
 }
 
-/// Context for compiling FK action subprograms - maps parameter indices to column values
-#[derive(Debug)]
-struct FkSubprogramContext {
-    /// Map from column index to parameter index (1-indexed) for OLD key values
-    old_param_start: usize,
-    /// Map from column index to parameter index (1-indexed) for NEW key values (UPDATE only)
-    new_param_start: Option<usize>,
-}
-
-impl FkSubprogramContext {
-    fn new(num_cols: usize, has_new: bool) -> Self {
-        Self {
-            old_param_start: 1,
-            new_param_start: if has_new { Some(num_cols + 1) } else { None },
-        }
-    }
-
-    fn old_param_index(&self, col_idx: usize) -> NonZero<usize> {
-        NonZero::new(self.old_param_start + col_idx).expect("param index should be non-zero")
-    }
-
-    fn new_param_index(&self, col_idx: usize) -> Option<NonZero<usize>> {
-        self.new_param_start
-            .map(|start| NonZero::new(start + col_idx).expect("param index should be non-zero"))
-    }
-}
-
 /// Decode FK key registers in-place for custom type columns.
 /// FK action subprograms are compiled as normal SQL (via translate_inner), which
 /// means column reads in the WHERE clause apply decode automatically. Therefore,
@@ -1811,7 +1784,7 @@ fn emit_key_change_check(
     changed_label: BranchOffset,
 ) {
     let ncols = collations.len();
-    for (i, &collation) in collations.iter().enumerate() {
+    for (i, collation) in collations.iter().enumerate() {
         let next = if i + 1 == ncols {
             None
         } else {
@@ -1822,7 +1795,7 @@ fn emit_key_change_check(
             rhs: new_key_start + i,
             target_pc: next.unwrap_or(skip_label),
             flags: CmpInsFlags::default().null_eq(),
-            collation,
+            collation: collation.clone(),
         });
         program.emit_insn(Insn::Goto {
             target_pc: changed_label,
@@ -1938,171 +1911,90 @@ fn qualified_table_name(table_name: &str, db_name: Option<&str>) -> QualifiedNam
     }
 }
 
-/// Generate a DELETE statement AST for CASCADE DELETE:
-/// DELETE FROM child_table WHERE fk_col1 = ?1 AND fk_col2 = ?2 ...
+/// Generate the statement of the action that `fk_ref` takes when its parent
+/// row is deleted or its parent key is updated (`parent_change`):
+///
+/// ```text
+/// CASCADE on delete:  DELETE FROM child WHERE fk_col1 = ?1 AND ...
+/// CASCADE on update:  UPDATE child SET fk_col1 = ?new1, ... WHERE fk_col1 = ?1 AND ...
+/// SET NULL:           UPDATE child SET fk_col1 = NULL, ... WHERE fk_col1 = ?1 AND ...
+/// SET DEFAULT:        UPDATE child SET fk_col1 = default1, ... WHERE fk_col1 = ?1 AND ...
+/// ```
+///
+/// Parameters `?1..?n` hold the old parent key, and `?n+1..?2n` the new
+/// parent key. A column without a default gets NULL for SET DEFAULT. Also
+/// returns the description of the action program.
 ///
 /// It returns the statement in a [Box] and it is not inlined, so that the frames
 /// on the recursive path of nested programs keep only the [Box] (see
 /// [translate_inner]).
 #[inline(never)]
-fn generate_cascade_delete_stmt(
-    child_table: &str,
-    child_cols: &[String],
-    parent_collations: &[CollationSeq],
-    parent_is_rowid: &[bool],
-    ctx: &FkSubprogramContext,
+fn generate_fk_action_stmt(
+    fk_ref: &ResolvedFkRef,
+    action: RefAct,
+    parent_change: FkActionParentChange,
     db_name: Option<&str>,
-) -> Box<ast::Stmt> {
-    Box::new(ast::Stmt::Delete {
-        with: None,
-        tbl_name: qualified_table_name(child_table, db_name),
-        indexed: None,
-        where_clause: Some(Box::new(build_fk_match_where_clause(
-            child_cols,
-            parent_collations,
-            parent_is_rowid,
-            ctx,
-        ))),
-        returning: vec![],
-        truncate: false,
-    })
-}
-
-/// Generate an UPDATE statement AST for SET NULL:
-/// UPDATE child_table SET fk_col1 = NULL, fk_col2 = NULL ... WHERE fk_col1 = ?1 AND fk_col2 = ?2 ...
-///
-/// It returns the statement in a [Box] and it is not inlined, so that the frames
-/// on the recursive path of nested programs keep only the [Box] (see
-/// [translate_inner]).
-#[inline(never)]
-fn generate_set_null_stmt(
-    child_table: &str,
-    child_cols: &[String],
-    parent_collations: &[CollationSeq],
-    parent_is_rowid: &[bool],
-    ctx: &FkSubprogramContext,
-    db_name: Option<&str>,
-) -> Box<ast::Stmt> {
-    // Build SET clause: fk_col1 = NULL, fk_col2 = NULL ...
-    let sets: Vec<ast::Set> = child_cols
-        .iter()
-        .map(|col| ast::Set {
-            col_names: vec![Name::from_string(col)],
-            expr: Box::new(Expr::Literal(Literal::Null)),
-        })
-        .collect();
-    Box::new(ast::Stmt::Update(ast::Update {
-        with: None,
-        or_conflict: None,
-        tbl_name: qualified_table_name(child_table, db_name),
-        indexed: None,
-        sets,
-        from: None,
-        where_clause: Some(Box::new(build_fk_match_where_clause(
-            child_cols,
-            parent_collations,
-            parent_is_rowid,
-            ctx,
-        ))),
-        returning: vec![],
-    }))
-}
-
-/// Generate an UPDATE statement AST for SET DEFAULT:
-/// UPDATE child_table SET fk_col1 = default1, fk_col2 = default2 ... WHERE fk_col1 = ?old1 AND fk_col2 = ?old2 ...
-///
-/// It returns the statement in a [Box] and it is not inlined, so that the frames
-/// on the recursive path of nested programs keep only the [Box] (see
-/// [translate_inner]).
-#[inline(never)]
-fn generate_set_default_stmt(
-    child_table: &BTreeTable,
-    child_cols: &[String],
-    parent_collations: &[CollationSeq],
-    parent_is_rowid: &[bool],
-    ctx: &FkSubprogramContext,
-    db_name: Option<&str>,
-) -> Box<ast::Stmt> {
-    // Build SET clause: if no default is defined for a column, we use NULL
-    let sets: Vec<ast::Set> = child_cols
-        .iter()
-        .map(|col| {
-            let default_expr = child_table
-                .get_column(col)
-                .and_then(|(_, c)| c.default.as_ref())
-                .map(|d| (**d).clone())
-                .unwrap_or(Expr::Literal(Literal::Null));
-            ast::Set {
-                col_names: vec![Name::from_string(col)],
-                expr: Box::new(default_expr),
-            }
-        })
-        .collect();
-
-    Box::new(ast::Stmt::Update(ast::Update {
-        with: None,
-        or_conflict: None,
-        tbl_name: qualified_table_name(&child_table.name.to_ascii_lowercase(), db_name),
-        indexed: None,
-        sets,
-        from: None,
-        where_clause: Some(Box::new(build_fk_match_where_clause(
-            child_cols,
-            parent_collations,
-            parent_is_rowid,
-            ctx,
-        ))),
-        returning: vec![],
-    }))
-}
-
-/// Generate an UPDATE statement AST for CASCADE UPDATE:
-/// UPDATE child_table SET fk_col1 = ?new1, fk_col2 = ?new2 ... WHERE fk_col1 = ?old1 AND fk_col2 = ?old2 ...
-///
-/// It returns the statement in a [Box] and it is not inlined, so that the frames
-/// on the recursive path of nested programs keep only the [Box] (see
-/// [translate_inner]).
-#[inline(never)]
-fn generate_cascade_update_stmt(
-    child_table: &str,
-    child_cols: &[String],
-    parent_collations: &[CollationSeq],
-    parent_is_rowid: &[bool],
-    ctx: &FkSubprogramContext,
-    db_name: Option<&str>,
-) -> Box<ast::Stmt> {
-    // Build SET clause
-    let sets: Vec<ast::Set> = child_cols
+) -> (Box<ast::Stmt>, &'static str) {
+    let child_cols = &fk_ref.fk.child_columns;
+    let tbl_name = qualified_table_name(&fk_ref.child_table.name.to_ascii_lowercase(), db_name);
+    let where_clause = Some(Box::new(build_fk_match_where_clause(
+        child_cols,
+        &fk_ref.parent_collations,
+        &fk_ref.parent_is_rowid,
+    )));
+    let description = match (action, parent_change) {
+        (RefAct::Cascade, FkActionParentChange::Delete) => {
+            let stmt = ast::Stmt::Delete {
+                with: None,
+                tbl_name,
+                indexed: None,
+                where_clause,
+                returning: vec![],
+                truncate: false,
+            };
+            return (Box::new(stmt), "fk cascade delete");
+        }
+        (RefAct::Cascade, FkActionParentChange::Update) => "fk cascade update",
+        (RefAct::SetNull, _) => "fk set null",
+        (RefAct::SetDefault, _) => "fk set default",
+        (RefAct::NoAction | RefAct::Restrict, _) => {
+            unreachable!("NO ACTION and RESTRICT foreign keys have no action program")
+        }
+    };
+    let sets = child_cols
         .iter()
         .enumerate()
         .map(|(i, col)| {
-            let param_idx = ctx
-                .new_param_index(i)
-                .expect("new params required for cascade update");
+            let value = match action {
+                RefAct::Cascade => {
+                    Expr::Variable(ast::Variable::indexed(fk_param(child_cols.len() + i + 1)))
+                }
+                RefAct::SetDefault => fk_ref
+                    .child_table
+                    .get_column(col)
+                    .and_then(|(_, c)| c.default.as_ref())
+                    .map(|d| (**d).clone())
+                    .unwrap_or(Expr::Literal(Literal::Null)),
+                RefAct::SetNull => Expr::Literal(Literal::Null),
+                RefAct::NoAction | RefAct::Restrict => unreachable!("rejected above"),
+            };
             ast::Set {
                 col_names: vec![Name::from_string(col)],
-                expr: Box::new(Expr::Variable(ast::Variable::indexed(
-                    u32::try_from(param_idx.get())
-                        .ok()
-                        .and_then(std::num::NonZeroU32::new)
-                        .expect("fk parameter index must fit into NonZeroU32"),
-                ))),
+                expr: Box::new(value),
             }
         })
         .collect();
-
-    let where_clause =
-        build_fk_match_where_clause(child_cols, parent_collations, parent_is_rowid, ctx);
-    Box::new(ast::Stmt::Update(ast::Update {
+    let stmt = ast::Stmt::Update(ast::Update {
         with: None,
         or_conflict: None,
-        tbl_name: qualified_table_name(child_table, db_name),
+        tbl_name,
         indexed: None,
         sets,
         from: None,
-        where_clause: Some(Box::new(where_clause)),
+        where_clause,
         returning: vec![],
-    }))
+    });
+    (Box::new(stmt), description)
 }
 
 /// Build a WHERE clause that matches FK columns to parameter values:
@@ -2115,18 +2007,13 @@ fn build_fk_match_where_clause(
     child_cols: &[String],
     parent_collations: &[CollationSeq],
     parent_is_rowid: &[bool],
-    ctx: &FkSubprogramContext,
 ) -> Expr {
     turso_assert!(child_cols.len() == parent_collations.len());
     let mut conditions: Vec<Expr> = Vec::with_capacity(child_cols.len());
 
     for (i, (col, collation)) in child_cols.iter().zip(parent_collations).enumerate() {
-        let param_idx = ctx.old_param_index(i);
         let parent_key = ast::Variable::for_column(
-            u32::try_from(param_idx.get())
-                .ok()
-                .and_then(std::num::NonZeroU32::new)
-                .expect("fk parameter index must fit into NonZeroU32"),
+            fk_param(i + 1),
             None,
             Some(&collation.name()),
             parent_is_rowid[i],
@@ -2150,6 +2037,14 @@ fn build_fk_match_where_clause(
     }
 }
 
+/// The parameter with 1-based number `index` of an FK action program.
+fn fk_param(index: usize) -> std::num::NonZeroU32 {
+    u32::try_from(index)
+        .ok()
+        .and_then(std::num::NonZeroU32::new)
+        .expect("fk parameter index must fit into NonZeroU32")
+}
+
 /// The name of the child table's namespace, to qualify the child table of
 /// `fk_ref` with in the SQL of an FK action.
 fn child_namespace_name(
@@ -2163,9 +2058,10 @@ fn child_namespace_name(
     })
 }
 
-/// Compile and emit an FK CASCADE DELETE action as a sub-program.
-/// This creates a sub-program that deletes all child rows matching the parent key.
-fn fire_fk_cascade_delete(
+/// Compile and emit the action of `fk_ref` as a sub-program: its ON DELETE
+/// action when `ctx` is for a deleted parent row, its ON UPDATE action when
+/// `ctx` is for an updated parent key.
+fn fire_fk_action(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
     fk_ref: &ResolvedFkRef,
@@ -2173,17 +2069,14 @@ fn fire_fk_cascade_delete(
     ctx: &FkActionContext,
     database_id: usize,
 ) -> Result<()> {
+    let parent_change = ctx.parent_change();
+    let action = match parent_change {
+        FkActionParentChange::Delete => fk_ref.fk.on_delete,
+        FkActionParentChange::Update => fk_ref.fk.on_update,
+    };
     let db_name = child_namespace_name(resolver, fk_ref, database_id);
-    let child_cols = &fk_ref.fk.child_columns;
-    let subprog_ctx = FkSubprogramContext::new(child_cols.len(), false);
-    let stmt = generate_cascade_delete_stmt(
-        &fk_ref.child_table.name.to_ascii_lowercase(),
-        child_cols,
-        &fk_ref.parent_collations,
-        &fk_ref.parent_is_rowid,
-        &subprog_ctx,
-        db_name.as_deref(),
-    );
+    let (stmt, description) =
+        generate_fk_action_stmt(fk_ref, action, parent_change, db_name.as_deref());
     emit_fk_action_subprogram(
         program,
         resolver,
@@ -2191,104 +2084,7 @@ fn fire_fk_cascade_delete(
         stmt,
         ctx,
         fk_ref.fk.clone(),
-        "fk cascade delete",
-    )
-}
-
-/// Compile and emit an FK SET NULL action as a sub-program.
-/// This creates a sub-program that sets FK columns to NULL for all matching child rows.
-fn fire_fk_set_null(
-    program: &mut ProgramBuilder,
-    resolver: &mut Resolver,
-    fk_ref: &ResolvedFkRef,
-    connection: &Arc<Connection>,
-    ctx: &FkActionContext,
-    database_id: usize,
-) -> Result<()> {
-    let db_name = child_namespace_name(resolver, fk_ref, database_id);
-    let child_cols = &fk_ref.fk.child_columns;
-    let subprog_ctx = FkSubprogramContext::new(child_cols.len(), false);
-    let stmt = generate_set_null_stmt(
-        &fk_ref.child_table.name.to_ascii_lowercase(),
-        child_cols,
-        &fk_ref.parent_collations,
-        &fk_ref.parent_is_rowid,
-        &subprog_ctx,
-        db_name.as_deref(),
-    );
-    emit_fk_action_subprogram(
-        program,
-        resolver,
-        connection,
-        stmt,
-        ctx,
-        fk_ref.fk.clone(),
-        "fk set null",
-    )
-}
-
-/// Compile and emit an FK SET DEFAULT action as a sub-program.
-/// This creates a sub-program that sets FK columns to their default values for all matching child rows.
-fn fire_fk_set_default(
-    program: &mut ProgramBuilder,
-    resolver: &mut Resolver,
-    fk_ref: &ResolvedFkRef,
-    connection: &Arc<Connection>,
-    ctx: &FkActionContext,
-    database_id: usize,
-) -> Result<()> {
-    let db_name = child_namespace_name(resolver, fk_ref, database_id);
-    let child_cols = &fk_ref.fk.child_columns;
-    let subprog_ctx = FkSubprogramContext::new(child_cols.len(), false);
-    let stmt = generate_set_default_stmt(
-        &fk_ref.child_table,
-        child_cols,
-        &fk_ref.parent_collations,
-        &fk_ref.parent_is_rowid,
-        &subprog_ctx,
-        db_name.as_deref(),
-    );
-    emit_fk_action_subprogram(
-        program,
-        resolver,
-        connection,
-        stmt,
-        ctx,
-        fk_ref.fk.clone(),
-        "fk set default",
-    )
-}
-
-/// Compile and emit an FK CASCADE UPDATE action as a sub-program.
-/// This creates a sub-program that updates FK columns to new values for all matching child rows.
-fn fire_fk_cascade_update(
-    program: &mut ProgramBuilder,
-    resolver: &mut Resolver,
-    fk_ref: &ResolvedFkRef,
-    connection: &Arc<Connection>,
-    ctx: &FkActionContext,
-    database_id: usize,
-) -> Result<()> {
-    let db_name = child_namespace_name(resolver, fk_ref, database_id);
-    let child_cols = &fk_ref.fk.child_columns;
-    // CASCADE UPDATE needs new params for the SET clause
-    let subprog_ctx = FkSubprogramContext::new(child_cols.len(), true);
-    let stmt = generate_cascade_update_stmt(
-        &fk_ref.child_table.name.to_ascii_lowercase(),
-        child_cols,
-        &fk_ref.parent_collations,
-        &fk_ref.parent_is_rowid,
-        &subprog_ctx,
-        db_name.as_deref(),
-    );
-    emit_fk_action_subprogram(
-        program,
-        resolver,
-        connection,
-        stmt,
-        ctx,
-        fk_ref.fk.clone(),
-        "fk cascade update",
+        description,
     )
 }
 
@@ -2435,39 +2231,14 @@ impl ForeignKeyActions<PreparedFkDeleteAction> {
         // this frame, which is on the recursive path of nested programs (see
         // translate_inner).
         for action in &prepared {
-            match action.fk_ref.fk.on_delete {
-                RefAct::Cascade => {
-                    fire_fk_cascade_delete(
-                        program,
-                        resolver,
-                        &action.fk_ref,
-                        connection,
-                        &action.ctx,
-                        database_id,
-                    )?;
-                }
-                RefAct::SetNull => {
-                    fire_fk_set_null(
-                        program,
-                        resolver,
-                        &action.fk_ref,
-                        connection,
-                        &action.ctx,
-                        database_id,
-                    )?;
-                }
-                RefAct::SetDefault => {
-                    fire_fk_set_default(
-                        program,
-                        resolver,
-                        &action.fk_ref,
-                        connection,
-                        &action.ctx,
-                        database_id,
-                    )?;
-                }
-                _ => unreachable!(),
-            }
+            fire_fk_action(
+                program,
+                resolver,
+                &action.fk_ref,
+                connection,
+                &action.ctx,
+                database_id,
+            )?;
         }
 
         Ok(())
@@ -2656,20 +2427,7 @@ pub fn fire_fk_update_actions(
             new_key_is_stored,
         );
 
-        match fk_ref.fk.on_update {
-            RefAct::Cascade => {
-                fire_fk_cascade_update(program, resolver, fk_ref, connection, &ctx, database_id)?;
-            }
-            RefAct::SetNull => {
-                fire_fk_set_null(program, resolver, fk_ref, connection, &ctx, database_id)?;
-            }
-            RefAct::SetDefault => {
-                fire_fk_set_default(program, resolver, fk_ref, connection, &ctx, database_id)?;
-            }
-            RefAct::NoAction | RefAct::Restrict => unreachable!(
-                "NO ACTION and RESTRICT foreign keys were skipped before emitting actions"
-            ),
-        }
+        fire_fk_action(program, resolver, fk_ref, connection, &ctx, database_id)?;
 
         program.preassign_label_to_next_insn(skip_action);
     }
@@ -2879,20 +2637,7 @@ pub fn emit_fk_drop_table_check(
         let old_key_registers: Vec<usize> = (key_regs_start..key_regs_start + ncols).collect();
         let ctx = FkActionContext::new_for_delete(old_key_registers);
 
-        match fk_ref.fk.on_delete {
-            RefAct::Cascade => {
-                fire_fk_cascade_delete(program, resolver, fk_ref, connection, &ctx, database_id)?;
-            }
-            RefAct::SetNull => {
-                fire_fk_set_null(program, resolver, fk_ref, connection, &ctx, database_id)?;
-            }
-            RefAct::SetDefault => {
-                fire_fk_set_default(program, resolver, fk_ref, connection, &ctx, database_id)?;
-            }
-            RefAct::NoAction | RefAct::Restrict => {
-                // These are handled below in the check_fk_refs loop
-            }
-        }
+        fire_fk_action(program, resolver, fk_ref, connection, &ctx, database_id)?;
     }
 
     // For RESTRICT/NO ACTION FKs, scan child table for matching rows and count violations

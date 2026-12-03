@@ -281,6 +281,7 @@ impl PostgreSQLTranslator {
             NodeRef::ViewStmt(view) => self.translate_create_view(view)?,
             NodeRef::CreateTableAsStmt(ctas) => self.translate_create_table_as(ctas)?,
             NodeRef::CreateEnumStmt(enum_stmt) => translate_create_enum(enum_stmt)?,
+            NodeRef::AlterEnumStmt(alter) => translate_alter_enum(alter)?,
             NodeRef::CreateDomainStmt(domain) => self.translate_create_domain(domain)?,
             NodeRef::CreateRoleStmt(role) => translate_create_role(role)?,
             NodeRef::CreatePolicyStmt(policy) => self.translate_create_policy(policy)?,
@@ -7577,7 +7578,7 @@ pub fn map_pg_type(pg_type: &str, params: &[i64]) -> Option<PgTypeMapping> {
 
         // Base types (no Turso custom type needed)
         "REAL" | "FLOAT4" | "DOUBLE PRECISION" | "FLOAT8" => "REAL".into(),
-        "TEXT" | "BPCHAR" | "NAME" => "TEXT".into(),
+        "TEXT" | "BPCHAR" => "TEXT".into(),
         "BLOB" => "BLOB".into(),
 
         // Network types → custom types for proper PG wire OIDs
@@ -7589,6 +7590,7 @@ pub fn map_pg_type(pg_type: &str, params: &[i64]) -> Option<PgTypeMapping> {
         "MONEY" => "REAL".into(),
         "BIT" | "VARBIT" => "TEXT".into(),
         "OID" => "oid".into(),
+        "NAME" => "name".into(),
         "REGCLASS" => "regclass".into(),
         "REGTYPE" => "regtype".into(),
         "REGPROC" | "REGPROCEDURE" | "REGOPER" | "REGOPERATOR" | "REGCONFIG" | "REGDICTIONARY"
@@ -7885,8 +7887,8 @@ fn role_list(
         .collect()
 }
 
-/// Translate `CREATE TYPE <name> AS ENUM (...)` to a Turso `CREATE TYPE` with
-/// an ENCODE expression that validates values against the enum labels.
+/// Translate `CREATE TYPE <name> AS ENUM (...)` to a Turso `CREATE TYPE ... AS
+/// ENUM`, which keeps the labels in the order they are given.
 fn translate_create_enum(
     enum_stmt: &pg_query::protobuf::CreateEnumStmt,
 ) -> Result<ast::Stmt, ParseError> {
@@ -7896,77 +7898,100 @@ fn translate_create_enum(
 
     // check_enum_labels checks the labels once the type's name is known to be
     // free, as PostgreSQL does.
-    let mut labels: Vec<&str> = Vec::new();
+    let mut labels = Vec::with_capacity(enum_stmt.vals.len());
     for val_node in &enum_stmt.vals {
         let Some(Node::String(s)) = &val_node.node else {
             return Err(ParseError::internal_error(
                 "ENUM label must be a string literal",
             ));
         };
-        labels.push(&s.sval);
+        labels.push(ast::EnumLabel {
+            label: s.sval.clone(),
+            id: None,
+        });
     }
-
-    // Build: CASE WHEN value IN ('a','b','c') THEN value
-    //        ELSE RAISE(ABORT, 'invalid input value for enum <name>: "' || value || '"') END
-    // An enum with no labels gets an empty IN list, which matches no value.
-    let string = |text: &str| {
-        Box::new(ast::Expr::Literal(ast::Literal::String(format!(
-            "'{}'",
-            text.replace('\'', "''")
-        ))))
-    };
-    let in_list: Vec<Box<ast::Expr>> = labels.iter().map(|label| string(label)).collect();
-
-    let value = || Box::new(ast::Expr::Id(exact_name("value")));
-    let error_msg = ast::Expr::Binary(
-        Box::new(ast::Expr::Binary(
-            string(&format!(
-                "invalid input value for enum {}: \"",
-                crate::quote_identifier(&type_name)
-            )),
-            ast::Operator::Concat,
-            value(),
-        )),
-        ast::Operator::Concat,
-        string("\""),
-    );
-    let encode = ast::Expr::Case {
-        base: None,
-        when_then_pairs: vec![(
-            Box::new(ast::Expr::InList {
-                lhs: value(),
-                not: false,
-                rhs: in_list,
-            }),
-            value(),
-        )],
-        else_expr: Some(Box::new(ast::Expr::Raise(
-            ast::ResolveType::Abort,
-            Some(Box::new(error_msg)),
-        ))),
-    };
-
-    let decode = ast::Expr::Id(exact_name("value"));
 
     Ok(ast::Stmt::CreateType {
         if_not_exists: false,
         type_name,
-        body: ast::CreateTypeBody::CustomType {
-            params: vec![ast::TypeParam {
-                name: "value".into(),
-                ty: Some("text".into()),
-            }],
-            base: "text".into(),
-            encode: Some(Box::new(encode)),
-            coerce: None,
-            decode: Some(Box::new(decode)),
-            operators: vec![ast::TypeOperator {
-                op: "<".into(),
-                func_name: None,
-            }],
-            default: None,
+        body: ast::CreateTypeBody::Enum {
+            labels,
+            identity: None,
         },
     })
+}
+
+/// The reason that `sql`, which is `ALTER TYPE ... ADD VALUE` or `ALTER TYPE
+/// ... RENAME VALUE`, cannot be run, when its parse tree cannot tell what it
+/// says: the parse tree holds no difference between an empty label and none,
+/// so `RENAME VALUE '' TO 'x'` is the one of `ADD VALUE 'x'`, and so is `ADD
+/// VALUE 'x' BEFORE ''`. `has_position` says whether the parse tree has a
+/// label that the new one goes before or after.
+pub fn unsupported_alter_enum(sql: &str, has_position: bool) -> Option<&'static str> {
+    use pg_query::protobuf::Token;
+    let tokens = pg_query::scan_tokens(sql).ok()?;
+    let tokens: Vec<_> = tokens
+        .into_iter()
+        .filter(|token| {
+            token.token != Token::CComment as i32 && token.token != Token::SqlComment as i32
+        })
+        .collect();
+    if tokens
+        .windows(2)
+        .any(|pair| pair[0].token == Token::Rename as i32 && pair[1].token == Token::ValueP as i32)
+    {
+        return Some("ALTER TYPE ... RENAME VALUE of an empty label is not supported");
+    }
+    let is_string = |token: &pg_query::protobuf::ScanToken| {
+        token.token == Token::Sconst as i32 || token.token == Token::Usconst as i32
+    };
+    if !has_position
+        && tokens.windows(2).any(|pair| {
+            (pair[0].token == Token::Before as i32 || pair[0].token == Token::After as i32)
+                && is_string(&pair[1])
+        })
+    {
+        return Some("ALTER TYPE ... ADD VALUE next to an empty label is not supported");
+    }
+    None
+}
+
+/// Translate `ALTER TYPE <name> ADD VALUE ...` and `ALTER TYPE <name> RENAME
+/// VALUE ... TO ...`.
+fn translate_alter_enum(
+    alter: &pg_query::protobuf::AlterEnumStmt,
+) -> Result<ast::Stmt, ParseError> {
+    let type_name = object_name(&alter.type_name, is_default_schema, "type")?;
+    let check_label = |label: &str| {
+        if label.len() > MAX_IDENTIFIER_BYTES {
+            return Err(ParseError::sqlstate(
+                SQLSTATE_INVALID_NAME,
+                format!("invalid enum label \"{label}\""),
+            ));
+        }
+        Ok(())
+    };
+    check_label(&alter.new_val)?;
+    let body = if alter.old_val.is_empty() {
+        let position = if alter.new_val_neighbor.is_empty() {
+            None
+        } else if alter.new_val_is_after {
+            Some(ast::EnumPosition::After(alter.new_val_neighbor.clone()))
+        } else {
+            Some(ast::EnumPosition::Before(alter.new_val_neighbor.clone()))
+        };
+        ast::AlterTypeBody::AddValue {
+            label: alter.new_val.clone(),
+            if_not_exists: alter.skip_if_new_val_exists,
+            position,
+        }
+    } else {
+        ast::AlterTypeBody::RenameValue {
+            from: alter.old_val.clone(),
+            to: alter.new_val.clone(),
+        }
+    };
+    Ok(ast::Stmt::AlterType { type_name, body })
 }
 
 #[allow(clippy::vec_box)]
@@ -8199,6 +8224,7 @@ fn pg_type_name_to_ast_type(
         ("TEXT", false) => "text",
         ("UUID", false) => "uuid",
         ("OID", false) => "oid",
+        ("NAME", _) => "name",
         ("REGCLASS", false) => "regclass",
         ("REGTYPE", false) => "regtype",
         ("SERIAL" | "SMALLSERIAL" | "OID" | "REGCLASS" | "REGTYPE", _) => "INTEGER",
@@ -8224,8 +8250,8 @@ fn pg_type_name_to_ast_type(
         ("JSONB", false) => "jsonb",
         // For CAST expressions, map all text-like PG types to TEXT.
         (
-            "TEXT" | "VARCHAR" | "CHAR" | "BPCHAR" | "NAME" | "UUID" | "INET" | "JSON" | "JSONB"
-            | "XML" | "CIDR" | "MACADDR" | "BIT" | "VARBIT" | "TSVECTOR" | "TSQUERY",
+            "TEXT" | "VARCHAR" | "CHAR" | "BPCHAR" | "UUID" | "INET" | "JSON" | "JSONB" | "XML"
+            | "CIDR" | "MACADDR" | "BIT" | "VARBIT" | "TSVECTOR" | "TSQUERY",
             _,
         ) => "TEXT",
         ("BYTEA", false) => "bytea",
@@ -9470,6 +9496,11 @@ pub fn unnamed_index_name<E>(
 /// identifier, and refuses an enum label longer than that.
 const MAX_IDENTIFIER_BYTES: usize = 63;
 
+/// `s` cut to the longest identifier, at the end of a character.
+pub fn clip_to_identifier_length(s: &str) -> &str {
+    char_boundary_prefix(s, MAX_IDENTIFIER_BYTES)
+}
+
 /// Chooses a generated relation name, adding a suffix until the namespace
 /// accepts it. Rebuild each candidate so the suffix fits in the identifier limit.
 pub fn available_object_name<E>(
@@ -10445,6 +10476,8 @@ pub enum FrontendStmt {
     Grant(PgGrantStmt),
     CopyFrom(PgCopyFromStmt),
     CopyTo(crate::copy::CopyToStdout),
+    Prepare(crate::prepared::PgPrepareStmt),
+    Deallocate(crate::prepared::PgDeallocateStmt),
 }
 
 /// The statement of `parse_result` if the frontend runs it itself, `None` if
@@ -10457,6 +10490,12 @@ pub fn frontend_stmt(
         parse_result.protobuf.nodes().first().map(|(node, ..)| node)
     {
         return Err(crate::create_function::reject_create_function(sql, stmt));
+    }
+    if let Some(stmt) = crate::prepared::try_extract_prepare(parse_result)? {
+        return Ok(Some(FrontendStmt::Prepare(stmt)));
+    }
+    if let Some(stmt) = crate::prepared::try_extract_deallocate(parse_result) {
+        return Ok(Some(FrontendStmt::Deallocate(stmt)));
     }
     if let Some(stmt) = try_extract_set(parse_result) {
         return Ok(Some(FrontendStmt::Set(stmt)));
@@ -11275,6 +11314,8 @@ mod tests {
                 FrontendStmt::Grant(_) => "grant",
                 FrontendStmt::CopyFrom(_) => "copy from",
                 FrontendStmt::CopyTo(_) => "copy to",
+                FrontendStmt::Prepare(_) => "prepare",
+                FrontendStmt::Deallocate(_) => "deallocate",
             })
         };
         for (sql, want) in [

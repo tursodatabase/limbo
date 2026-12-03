@@ -6,6 +6,7 @@ pub mod functions;
 mod identifier_list;
 mod names;
 mod policy_condition;
+pub mod prepared;
 use pg_query::NodeEnum;
 pub use pg_query::ParseResult;
 use thiserror::Error;

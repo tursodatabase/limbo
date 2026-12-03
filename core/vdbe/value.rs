@@ -134,7 +134,7 @@ impl ComparisonOp {
         &self,
         lhs: V1,
         rhs: V2,
-        collation: CollationSeq,
+        collation: &CollationSeq,
     ) -> crate::Result<bool> {
         let order = collation.compare_operands(lhs.as_value_ref(), rhs.as_value_ref())?;
         Ok(match self {

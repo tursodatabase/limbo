@@ -589,7 +589,7 @@ fn emit_index_stats(
             rhs: reg_prev_base + i,
             target_pc: *lbl,
             flags: CmpInsFlags::default().null_eq(),
-            collation: index.columns[i].collation,
+            collation: index.columns[i].collation.clone(),
         });
         // If columns match, increment chng and continue to next column
         if i < n_cols - 1 {

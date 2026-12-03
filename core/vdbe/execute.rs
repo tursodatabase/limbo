@@ -55,7 +55,7 @@ use crate::vdbe::affinity::{
 use crate::vdbe::hash_table::{
     HashEntry, HashInsertResult, HashTable, HashTableConfig, PendingHashInsert, DEFAULT_MEM_BUDGET,
 };
-use crate::vdbe::insn::{AlterColumnData, ConstraintInfo, InsertFlags};
+use crate::vdbe::insn::{AlterColumnData, ConstraintInfo, InsertFlags, TypeText};
 use crate::vdbe::metrics::HashJoinMetrics;
 use crate::vdbe::vacuum::VacuumInPlaceOpContext;
 use crate::vdbe::value::ComparisonOp;
@@ -175,12 +175,11 @@ use crate::vdbe::vacuum::{
 use crate::{
     function::JsonFunc, json, json::append_dbtype_as_jsonb, json::ensure_blob_arg_is_jsonb,
     json::get_json, json::is_json_valid, json::json_array, json::json_array_length,
-    json::json_arrow_extract, json::json_arrow_shift_extract, json::json_error_position,
-    json::json_extract, json::json_from_raw_bytes_agg, json::json_insert, json::json_object,
-    json::json_patch, json::json_quote, json::json_remove, json::json_replace, json::json_set,
-    json::json_type, json::jsonb, json::jsonb_array, json::jsonb_extract, json::jsonb_insert,
-    json::jsonb_object, json::jsonb_patch, json::jsonb_remove, json::jsonb_replace,
-    json::jsonb_set, json::raw_jsonb_element_len, json::Conv, vdbe::value::sqlite_text_prefix,
+    json::json_arrow_extract, json::json_arrow_shift_extract, json::json_edit,
+    json::json_error_position, json::json_extract, json::json_from_raw_bytes_agg,
+    json::json_object, json::json_patch, json::json_quote, json::json_remove, json::json_type,
+    json::jsonb, json::raw_jsonb_element_len, json::Conv, json::OutputVariant,
+    json::PathOperationMode, vdbe::value::sqlite_text_prefix,
 };
 
 use super::{Program, ProgramState, Register};
@@ -1046,7 +1045,7 @@ macro_rules! comparison_opcode {
                 Register::Value(rhs_value @ Value::Text(r)),
             ) = (&state.registers[*lhs], &state.registers[*rhs])
             {
-                if texts_compare_as_bytes(lhs_value, rhs_value, *flags, *collation) {
+                if texts_compare_as_bytes(lhs_value, rhs_value, *flags, collation) {
                     state.pc = if comparison_matches_order($op, l.as_str().cmp(r.as_str())) {
                         target_pc
                     } else {
@@ -1076,7 +1075,7 @@ macro_rules! comparison_opcode {
                     return Ok(InsnFunctionStepResult::Step);
                 }
             }
-            op_comparison_slow(state, *lhs, *rhs, target_pc, *flags, *collation, $op)
+            op_comparison_slow(state, *lhs, *rhs, target_pc, *flags, collation, $op)
         }
     };
 }
@@ -1101,9 +1100,9 @@ fn texts_compare_as_bytes(
     lhs: &Value,
     rhs: &Value,
     flags: crate::vdbe::insn::CmpInsFlags,
-    collation: CollationSeq,
+    collation: &CollationSeq,
 ) -> bool {
-    if collation != CollationSeq::BINARY {
+    if *collation != CollationSeq::BINARY {
         return false;
     }
     !flags.get_affinity().is_numeric()
@@ -1138,7 +1137,7 @@ fn op_comparison_slow(
     rhs: usize,
     target_pc: crate::vdbe::InsnReference,
     flags: crate::vdbe::insn::CmpInsFlags,
-    collation: CollationSeq,
+    collation: &CollationSeq,
     op: ComparisonOp,
 ) -> InsnResult {
     let null_eq = flags.has_nulleq();
@@ -1192,10 +1191,18 @@ fn op_comparison_slow(
     // converted values are only compared, and the registers keep their values:
     // other instructions read them too, such as the other uses of a constant,
     // or the record of a row that a CHECK constraint compares a column of.
-    let (new_lhs, new_rhs) = (
-        affinity.convert_for_compare(lhs_value),
-        affinity.convert_for_compare(rhs_value),
+    let converts_operands = !matches!(
+        collation,
+        CollationSeq::Type(ordering) if ordering.compares_operands_unconverted()
     );
+    let (new_lhs, new_rhs) = if converts_operands {
+        (
+            affinity.convert_for_compare(lhs_value),
+            affinity.convert_for_compare(rhs_value),
+        )
+    } else {
+        (None, None)
+    };
 
     let lhs_for_compare = new_lhs
         .as_ref()
@@ -3079,6 +3086,7 @@ pub fn op_array_element(
             array_reg,
             index_reg,
             dest,
+            subscript: type_subscript,
         },
         insn
     );
@@ -3111,6 +3119,9 @@ pub fn op_array_element(
             },
             Err(_) => Value::Null,
         },
+        Value::Text(text) => (*type_subscript)
+            .and_then(|element_of| element_of(text.as_str(), *subscript))
+            .map_or(Value::Null, Value::build_text),
         _ => Value::Null,
     };
 
@@ -7754,7 +7765,7 @@ fn update_agg_payload(
     arg: &Value,                // first argument
     maybe_arg2: Option<&Value>, // for GroupConcat/StringAgg, JsonGroupObject/JsonbGroupObject,
     payload: &mut crate::alloc::Vec<Value>,
-    collation: CollationSeq,
+    collation: &CollationSeq,
     counts_infinite_inputs: bool,
 ) -> Result<()> {
     match func {
@@ -8455,7 +8466,7 @@ fn finalize_agg_payload(
     func: &AggFunc,
     payload: &mut [Value],
     take_first: bool,
-    collation: Option<CollationSeq>,
+    collation: Option<&CollationSeq>,
 ) -> Result<Value> {
     let val = match func {
         AggFunc::Count | AggFunc::Count0 => payload[0].clone(),
@@ -8650,13 +8661,16 @@ fn first_payload_value(payload: &mut [Value], take: bool) -> Value {
 /// Most frequent value of an ordered set (`mode() WITHIN GROUP (ORDER BY x)`).
 /// Ties are broken by the smallest value, matching PostgreSQL (the first value the
 /// ascending ordering would return).
-fn ordered_set_collation(func: &AggFunc, collation: Option<CollationSeq>) -> Result<CollationSeq> {
+fn ordered_set_collation<'a>(
+    func: &AggFunc,
+    collation: Option<&'a CollationSeq>,
+) -> Result<&'a CollationSeq> {
     collation.ok_or_else(|| {
         LimboError::InternalError(format!("{func}() was finalized without a collation"))
     })
 }
 
-fn ordered_set_mode(values: &[Value], collation: CollationSeq) -> Value {
+fn ordered_set_mode(values: &[Value], collation: &CollationSeq) -> Value {
     // NULLs were already dropped at step time.
     let mut sorted: Vec<Value> = values.to_vec();
     sorted.sort_by(|a, b| collation.compare(a.as_value_ref(), b.as_value_ref()));
@@ -8714,7 +8728,7 @@ fn ordered_set_percentile_cont(values: &[Value], fraction: f64) -> Value {
 /// Discrete percentile of an ordered set: returns the actual element (in its original
 /// type) at the position PostgreSQL would select — the smallest value whose cumulative
 /// distribution (`row / n`) is at least `fraction`.
-fn ordered_set_percentile_disc(values: &[Value], fraction: f64, collation: CollationSeq) -> Value {
+fn ordered_set_percentile_disc(values: &[Value], fraction: f64, collation: &CollationSeq) -> Value {
     let mut sorted: Vec<Value> = values.to_vec();
     sorted.sort_by(|a, b| collation.compare(a.as_value_ref(), b.as_value_ref()));
     let n = sorted.len();
@@ -9858,7 +9872,7 @@ fn op_agg_step_min_max(
 ) -> InsnResult {
     let keeps_best = match state.registers.read_and_aggregate(data.col, data.acc_reg) {
         Some((Register::Value(arg), AggContext::Builtin(payload))) => match payload.first_mut() {
-            Some(best) => Some(step_min_max(is_max, arg, best, data.collation)?),
+            Some(best) => Some(step_min_max(is_max, arg, best, &data.collation)?),
             None => None,
         },
         _ => None,
@@ -9887,7 +9901,7 @@ fn step_min_max(
     is_max: bool,
     arg: &Value,
     best: &mut Value,
-    collation: CollationSeq,
+    collation: &CollationSeq,
 ) -> Result<bool> {
     // Two integers under a text collation compare as integers, and the copy
     // of an integer does not allocate.
@@ -9981,8 +9995,6 @@ fn op_agg_step_slow(
         *state.registers.write(*acc_reg) = Register::Aggregate(AggContext::Builtin(payload));
     }
 
-    let collation = *collation;
-
     // Step the aggregate
     match func {
         AggFunc::External(_) => {
@@ -10055,7 +10067,7 @@ fn step_builtin_agg(
     acc_slot: &mut Register,
     acc_reg: usize,
     arg2: Option<&Value>,
-    collation: CollationSeq,
+    collation: &CollationSeq,
     connection: &Connection,
 ) -> Result<()> {
     let arg = arg_reg.get_value();
@@ -10100,13 +10112,13 @@ pub fn op_agg_final(
             register,
             func,
             collation,
-        } => (*register, *register, func, *collation),
+        } => (*register, *register, func, collation),
         Insn::AggValue {
             acc_reg,
             dest_reg,
             func,
             collation,
-        } => (*acc_reg, *dest_reg, func, *collation),
+        } => (*acc_reg, *dest_reg, func, collation),
         _ => unreachable!("unexpected Insn {:?}", insn),
     };
 
@@ -10142,7 +10154,12 @@ pub fn op_agg_final(
                     }
                     // A result that replaces the accumulator can take the
                     // first payload value: the payload is not used again.
-                    _ => finalize_agg_payload(func, payload, acc_reg == dest_reg, collation)?,
+                    _ => finalize_agg_payload(
+                        func,
+                        payload,
+                        acc_reg == dest_reg,
+                        collation.as_ref(),
+                    )?,
                 },
             };
             value.check_length_limit()?;
@@ -10251,7 +10268,7 @@ pub fn op_sorter_open(
     for (ord, coll, nulls) in order_collations_nulls.iter() {
         // Preallocated for every ORDER BY term above, so these pushes cannot grow the vectors.
         order.push(*ord);
-        collations.push(*coll);
+        collations.push(coll.clone());
         nulls_orders.push(*nulls);
     }
     let temp_store = connection.get_temp_store();
@@ -10685,39 +10702,24 @@ pub fn op_function(
                 let reg_values =
                     registers_to_ref_values(&state.registers[*start_reg..*start_reg + arg_count]);
 
-                let json_func = match json_func {
-                    JsonFunc::JsonArray => json_array,
-                    JsonFunc::JsonObject => json_object,
-                    JsonFunc::JsonbArray => jsonb_array,
-                    JsonFunc::JsonbObject => jsonb_object,
+                let json_result = match json_func {
+                    JsonFunc::JsonArray => json_array(reg_values, OutputVariant::ElementType),
+                    JsonFunc::JsonObject => json_object(reg_values, OutputVariant::String),
+                    JsonFunc::JsonbArray => json_array(reg_values, OutputVariant::Binary),
+                    JsonFunc::JsonbObject => json_object(reg_values, OutputVariant::Binary),
                     _ => unreachable!(),
                 };
-                let json_result = json_func(reg_values);
 
                 match json_result {
                     Ok(json) => state.registers.set_value(*dest, json),
                     Err(e) => return Err(e.into()),
                 }
             }
-            JsonFunc::JsonExtract => {
-                let result = match arg_count {
-                    0 => Ok(Value::Null),
-                    _ => {
-                        let val = &state.registers[*start_reg];
-                        let reg_values = registers_to_ref_values(
-                            &state.registers[*start_reg + 1..*start_reg + arg_count],
-                        );
-
-                        json_extract(val.get_value(), reg_values, &state.json_cache)
-                    }
+            JsonFunc::JsonExtract | JsonFunc::JsonbExtract => {
+                let container_output = match json_func {
+                    JsonFunc::JsonbExtract => OutputVariant::Binary,
+                    _ => OutputVariant::ElementType,
                 };
-
-                match result {
-                    Ok(json) => state.registers.set_value(*dest, json),
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            JsonFunc::JsonbExtract => {
                 let result = match arg_count {
                     0 => Ok(Value::Null),
                     _ => {
@@ -10726,7 +10728,12 @@ pub fn op_function(
                             &state.registers[*start_reg + 1..*start_reg + arg_count],
                         );
 
-                        jsonb_extract(val.get_value(), reg_values, &state.json_cache)
+                        json_extract(
+                            val.get_value(),
+                            reg_values,
+                            &state.json_cache,
+                            container_output,
+                        )
                     }
                 };
 
@@ -10797,89 +10804,65 @@ pub fn op_function(
                     .registers
                     .set_value(*dest, is_json_valid(json_value.get_value(), flags_value)?);
             }
-            JsonFunc::JsonPatch => {
+            JsonFunc::JsonPatch | JsonFunc::JsonbPatch => {
                 assert_eq!(arg_count, 2);
                 assert!(*start_reg + 1 < state.registers.len());
+                let output = match json_func {
+                    JsonFunc::JsonbPatch => OutputVariant::Binary,
+                    _ => OutputVariant::String,
+                };
                 let target = &state.registers[*start_reg];
                 let patch = &state.registers[*start_reg + 1];
                 state.registers.set_value(
                     *dest,
-                    json_patch(target.get_value(), patch.get_value(), &state.json_cache)?,
+                    json_patch(
+                        target.get_value(),
+                        patch.get_value(),
+                        &state.json_cache,
+                        output,
+                    )?,
                 );
             }
-            JsonFunc::JsonbPatch => {
-                assert_eq!(arg_count, 2);
-                assert!(*start_reg + 1 < state.registers.len());
-                let target = &state.registers[*start_reg];
-                let patch = &state.registers[*start_reg + 1];
-                state.registers.set_value(
-                    *dest,
-                    jsonb_patch(target.get_value(), patch.get_value(), &state.json_cache)?,
-                );
-            }
-            JsonFunc::JsonRemove => {
+            JsonFunc::JsonRemove | JsonFunc::JsonbRemove => {
+                let output = match json_func {
+                    JsonFunc::JsonbRemove => OutputVariant::Binary,
+                    _ => OutputVariant::String,
+                };
                 let json = json_remove(
                     registers_to_ref_values(&state.registers[*start_reg..*start_reg + arg_count]),
                     &state.json_cache,
+                    output,
                 )?;
                 state.registers.set_value(*dest, json);
             }
-            JsonFunc::JsonbRemove => {
-                let json = jsonb_remove(
-                    registers_to_ref_values(&state.registers[*start_reg..*start_reg + arg_count]),
-                    &state.json_cache,
-                )?;
-                state.registers.set_value(*dest, json);
-            }
-            JsonFunc::JsonReplace => {
+            JsonFunc::JsonSet
+            | JsonFunc::JsonbSet
+            | JsonFunc::JsonReplace
+            | JsonFunc::JsonbReplace
+            | JsonFunc::JsonInsert
+            | JsonFunc::JsonbInsert => {
+                use OutputVariant::{Binary, String};
+                use PathOperationMode::{InsertNew, ReplaceExisting, Upsert};
+                let (name, mode, output) = match json_func {
+                    JsonFunc::JsonSet => ("json_set", Upsert, String),
+                    JsonFunc::JsonbSet => ("json_set", Upsert, Binary),
+                    JsonFunc::JsonReplace => ("json_replace", ReplaceExisting, String),
+                    JsonFunc::JsonbReplace => ("json_replace", ReplaceExisting, Binary),
+                    JsonFunc::JsonInsert => ("json_insert", InsertNew, String),
+                    JsonFunc::JsonbInsert => ("json_insert", InsertNew, Binary),
+                    _ => unreachable!(),
+                };
                 if arg_count % 2 == 0 {
-                    return Err(LimboError::SqlError(
-                        "json_replace() needs an odd number of arguments".to_string(),
-                    )
+                    return Err(LimboError::SqlError(format!(
+                        "{name}() needs an odd number of arguments"
+                    ))
                     .into());
                 }
-                let json = json_replace(
+                let json = json_edit(
                     registers_to_ref_values(&state.registers[*start_reg..*start_reg + arg_count]),
                     &state.json_cache,
-                )?;
-                state.registers.set_value(*dest, json);
-            }
-            JsonFunc::JsonbReplace => {
-                if arg_count % 2 == 0 {
-                    return Err(LimboError::SqlError(
-                        "json_replace() needs an odd number of arguments".to_string(),
-                    )
-                    .into());
-                }
-                let json = jsonb_replace(
-                    registers_to_ref_values(&state.registers[*start_reg..*start_reg + arg_count]),
-                    &state.json_cache,
-                )?;
-                state.registers.set_value(*dest, json);
-            }
-            JsonFunc::JsonInsert => {
-                if arg_count % 2 == 0 {
-                    return Err(LimboError::SqlError(
-                        "json_insert() needs an odd number of arguments".to_string(),
-                    )
-                    .into());
-                }
-                let json = json_insert(
-                    registers_to_ref_values(&state.registers[*start_reg..*start_reg + arg_count]),
-                    &state.json_cache,
-                )?;
-                state.registers.set_value(*dest, json);
-            }
-            JsonFunc::JsonbInsert => {
-                if arg_count % 2 == 0 {
-                    return Err(LimboError::SqlError(
-                        "json_insert() needs an odd number of arguments".to_string(),
-                    )
-                    .into());
-                }
-                let json = jsonb_insert(
-                    registers_to_ref_values(&state.registers[*start_reg..*start_reg + arg_count]),
-                    &state.json_cache,
+                    mode,
+                    output,
                 )?;
                 state.registers.set_value(*dest, json);
             }
@@ -10909,40 +10892,6 @@ pub fn op_function(
 
                 let json_str = get_json(json_value.get_value(), Some(indent))?;
                 state.registers.set_value(*dest, json_str);
-            }
-            JsonFunc::JsonSet => {
-                if arg_count % 2 == 0 {
-                    return Err(LimboError::SqlError(
-                        "json_set() needs an odd number of arguments".to_string(),
-                    )
-                    .into());
-                }
-                let reg_values =
-                    registers_to_ref_values(&state.registers[*start_reg..*start_reg + arg_count]);
-
-                let json_result = json_set(reg_values, &state.json_cache);
-
-                match json_result {
-                    Ok(json) => state.registers.set_value(*dest, json),
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            JsonFunc::JsonbSet => {
-                if arg_count % 2 == 0 {
-                    return Err(LimboError::SqlError(
-                        "json_set() needs an odd number of arguments".to_string(),
-                    )
-                    .into());
-                }
-                let reg_values =
-                    registers_to_ref_values(&state.registers[*start_reg..*start_reg + arg_count]);
-
-                let json_result = jsonb_set(reg_values, &state.json_cache);
-
-                match json_result {
-                    Ok(json) => state.registers.set_value(*dest, json),
-                    Err(e) => return Err(e.into()),
-                }
             }
             JsonFunc::JsonQuote => {
                 let json_value = &state.registers[*start_reg];
@@ -11039,7 +10988,7 @@ pub fn op_function(
                 io: pager.io.as_ref(),
                 clock: &clock,
                 statement_times: Cell::from_mut(&mut state.statement_times),
-                collation: func.collation,
+                collation: &func.collation,
             };
             let value = connection.dialect_ref().call_scalar(
                 &context,
@@ -11112,7 +11061,7 @@ pub fn op_function(
                 io: pager.io.as_ref(),
                 clock: &clock,
                 statement_times: Cell::from_mut(&mut state.statement_times),
-                collation: func.collation,
+                collation: &func.collation,
             };
             let value = return_if_io!(
                 state,
@@ -14652,10 +14601,22 @@ pub fn op_add_type(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(AddType { db, sql }, insn);
+    let sql = match sql {
+        TypeText::Literal(sql) => sql.clone(),
+        TypeText::Register(reg) => match state.registers[*reg].get_value() {
+            Value::Text(text) => text.as_str().to_string(),
+            other => {
+                return Err(LimboError::InternalError(format!(
+                    "the text of a type is not text: {other:?}"
+                ))
+                .into())
+            }
+        },
+    };
     let conn = connection.clone();
     let syms = conn.syms.read();
     conn.with_database_schema_mut(*db, |schema| {
-        schema.add_type_from_sql(conn.dialect().as_ref(), sql, &syms)
+        schema.add_type_from_sql(conn.dialect().as_ref(), &sql, &syms)
     })??;
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
@@ -17604,6 +17565,7 @@ pub fn op_drop_column(
                 .as_ref()
                 .is_none_or(|col| normalize_ident(col) != normalize_ident(&col_name))
         });
+        btree.drop_foreign_keys_of_column(&column_name);
 
         btree.shift_generated_column_indices_after_drop(*column_index)?;
         Ok(())
@@ -20943,7 +20905,7 @@ mod tests {
             &Value::Null,
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();
@@ -20958,7 +20920,7 @@ mod tests {
             &Value::from_i64(42),
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();
@@ -20981,7 +20943,7 @@ mod tests {
             &Value::from_i64(10),
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();
@@ -20992,7 +20954,7 @@ mod tests {
             &Value::from_i64(5),
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();
@@ -21015,7 +20977,7 @@ mod tests {
             &Value::Null,
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();
@@ -21031,7 +20993,7 @@ mod tests {
             &Value::from_i64(5),
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();
@@ -21043,7 +21005,7 @@ mod tests {
             &Value::from_i64(3),
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();
@@ -21055,7 +21017,7 @@ mod tests {
             &Value::from_i64(10),
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();
@@ -21077,7 +21039,7 @@ mod tests {
             &Value::from_i64(10),
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();
@@ -21089,7 +21051,7 @@ mod tests {
             &Value::from_i64(20),
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();
@@ -21147,7 +21109,7 @@ mod tests {
             &Value::from_i64(9007199254740994),
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();
@@ -21156,7 +21118,7 @@ mod tests {
             &Value::from_i64(-9007199254740993),
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();

@@ -1,8 +1,9 @@
 use crate::alloc::TursoIteratorExt;
 use crate::ast::{self, TableInternalId};
 use crate::dialect::{
-    AccessStatement, AddColumn, AlterColumn, CatalogCmd, CmdContext, DropColumn, NewOwner,
-    RenameColumn, RenameTable, RewrittenTrigger, RewrittenView, TempTriggerOfRenamedTable,
+    AccessStatement, AddColumn, AlterColumn, CatalogCmd, CmdContext, DropColumn,
+    DropColumnInTableForeignKey, NewOwner, RenameColumn, RenameTable, RewrittenTrigger,
+    RewrittenView, TempTriggerOfRenamedTable,
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::RelationKind;
@@ -322,7 +323,7 @@ fn emit_add_column_custom_type_default_check(
                 column,
                 default_expr,
                 &original_btree.name.to_ascii_lowercase(),
-                default_reg,
+                crate::translate::expr::DefaultTarget::Register(default_reg),
                 resolver,
             )
         })?;
@@ -739,7 +740,7 @@ pub fn translate_alter_table(
             // The column is referenced in an expression index.
             // The column is named in the WHERE clause of a partial index.
             // The column is named in a table or column CHECK constraint not associated with the column being dropped.
-            // The column is used in a foreign key constraint.
+            // The column is named in a table-level foreign key constraint.
             // The column is used in the expression of a generated column.
             // The column appears in a trigger or view.
 
@@ -849,16 +850,29 @@ pub fn translate_alter_table(
             // replaces the earlier ones. Thus "must have at least one non-generated
             // column" replaces the errors for CHECK constraints and generated columns.
 
-            // Check if column is used in a foreign key constraint (child side)
-            // SQLite does not allow dropping a column that is part of a FK constraint
-            let column_name_norm = normalize_ident(column_name);
-            for fk in &btree.foreign_keys {
-                if fk.child_columns.contains(&column_name_norm) {
-                    return Err(LimboError::ParseError(format!(
-                        "error in table {table_name} after drop column: unknown column \"{column_name}\" in foreign key definition"
-                    )));
+            // A REFERENCES clause of the dropped column goes away with the
+            // column. A FOREIGN KEY table constraint on it refuses the drop or
+            // goes away too, as the dialect says.
+            match resolver.catalog.dialect.drop_column_in_table_foreign_key() {
+                DropColumnInTableForeignKey::Refuse => {
+                    if let Some(child) = btree
+                        .foreign_keys
+                        .iter()
+                        .filter(|fk| fk.placement == ConstraintPlacement::Table)
+                        .find_map(|fk| {
+                            fk.child_columns
+                                .iter()
+                                .find(|c| c.eq_ignore_ascii_case(column_name))
+                        })
+                    {
+                        return Err(LimboError::UndefinedColumn(format!(
+                            "error in table {table_name} after drop column: unknown column \"{child}\" in foreign key definition"
+                        )));
+                    }
                 }
+                DropColumnInTableForeignKey::DropConstraint => {}
             }
+            btree.drop_foreign_keys_of_column(column_name);
 
             // Must have at least one non-generated column after the drop
             {
@@ -1003,7 +1017,7 @@ pub fn translate_alter_table(
                     resolver.schema(),
                     namespace.id,
                     &table_name_norm,
-                    Some(&column_name_norm),
+                    Some(&col_normalized),
                 )
             } else {
                 Vec::new()
@@ -1015,12 +1029,12 @@ pub fn translate_alter_table(
                 &owned_sequences,
                 schema::DroppedWithSequences::Column {
                     table: &table_name_norm,
-                    column: &column_name_norm,
+                    column: &col_normalized,
                 },
             )? {
                 return Err(LimboError::dependent_objects(
                     format!(
-                        "column {column_name_norm} of table {}",
+                        "column {col_normalized} of table {}",
                         resolver.with_schema(database_id, |schema| {
                             connection.dialect().relation_name_in_messages(
                                 connection,

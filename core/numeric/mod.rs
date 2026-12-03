@@ -856,6 +856,9 @@ enum FloatParts {
     },
 }
 
+// Inlined, so that the rounding arguments that `format_float` passes to
+// `decode_float` are constants there.
+#[inline(always)]
 fn decompose_float(v: f64, precision: usize) -> FloatParts {
     if v.is_nan() {
         return FloatParts::Special("NaN".to_string());
@@ -869,10 +872,29 @@ fn decompose_float(v: f64, precision: usize) -> FloatParts {
         return FloatParts::Special("0.0".to_string());
     }
 
-    let negative = v < 0.0;
-    let mut d = DoubleDouble(v.abs(), 0.0);
+    let (digits, decimal_pos) = decode_float(v.abs(), precision as i32, precision);
+    FloatParts::Normal {
+        negative: v < 0.0,
+        digits,
+        exp: decimal_pos - 1,
+    }
+}
+
+/// The decimal digits of the positive finite float `v`, and the number of
+/// digits before the decimal point, as SQLite's `sqlite3FpDecode` computes
+/// them. The digits are rounded to `i_round` significant digits, or for
+/// `i_round <= 0` to `-i_round` digits after the point, and to at most
+/// `max_round` significant digits. Trailing zeros are removed, except for a
+/// single digit.
+// Inlined: a call here made `format_float` and printf('%e') slower.
+#[inline(always)]
+pub(crate) fn decode_float(v: f64, i_round: i32, max_round: usize) -> (DecimalDigits, i32) {
+    turso_debug_assert!(v > 0.0 && v.is_finite());
+    turso_debug_assert!(max_round > 0);
+    let mut d = DoubleDouble(v, 0.0);
     let mut exp = 0;
 
+    // Scale `d` to the range of a u64 with 19 digits.
     if d.0 > 9.223_372_036_854_775e18 {
         while d.0 > 9.223_372_036_854_774e118 {
             exp += 100;
@@ -904,41 +926,49 @@ fn decompose_float(v: f64, precision: usize) -> FloatParts {
     let mut digits = DecimalDigits::new(u64::from(d));
     let mut decimal_pos = digits.len() as i32 + exp;
 
-    'out: {
-        if digits.len() > precision {
-            let round_up = digits[precision] >= b'5';
-            digits.truncate(precision);
-
-            if round_up {
-                for i in (0..precision).rev() {
-                    if digits[i] < b'9' {
-                        digits[i] += 1;
-                        break 'out;
-                    }
-                    digits[i] = b'0';
+    let mut i_round = i_round;
+    if i_round <= 0 {
+        i_round = decimal_pos - i_round;
+        if i_round == 0 && digits[0] >= b'5' {
+            digits.push_carry(b'0');
+            decimal_pos += 1;
+            i_round = 1;
+        }
+    }
+    let keep = (i_round.max(0) as usize).min(max_round);
+    if keep > 0 && digits.len() > keep {
+        let round_up = digits[keep] >= b'5';
+        digits.truncate(keep);
+        if round_up {
+            let kept: &mut [u8] = &mut digits;
+            match kept.iter().rposition(|&digit| digit < b'9') {
+                Some(i) => {
+                    kept[i] += 1;
+                    kept[i + 1..].fill(b'0');
                 }
-
-                digits.push_carry(b'1');
-                decimal_pos += 1;
+                None => {
+                    kept.fill(b'0');
+                    digits.push_carry(b'1');
+                    decimal_pos += 1;
+                }
             }
         }
     }
 
-    while digits.len() > 1 && digits[digits.len() - 1] == b'0' {
-        digits.pop();
-    }
+    let trailing_zeros = digits[1..]
+        .iter()
+        .rev()
+        .take_while(|&&digit| digit == b'0')
+        .count();
+    digits.truncate(digits.len() - trailing_zeros);
 
-    FloatParts::Normal {
-        negative,
-        digits,
-        exp: decimal_pos - 1,
-    }
+    (digits, decimal_pos)
 }
 
 /// The decimal digits of a float as ASCII bytes, in `buf[start..end]`. A
 /// `u64` has at most 20 digits, which go after the first byte of `buf`. The
 /// first byte stays free for the carry digit of a rounding.
-struct DecimalDigits {
+pub(crate) struct DecimalDigits {
     buf: [u8; 21],
     start: usize,
     end: usize,
@@ -946,7 +976,7 @@ struct DecimalDigits {
 
 impl DecimalDigits {
     /// The decimal digits of `n`, with no leading zeros.
-    fn new(n: u64) -> Self {
+    pub(crate) fn new(n: u64) -> Self {
         let mut buf = [0u8; 21];
         let after_carry: &mut [u8; 20] = (&mut buf[1..])
             .try_into()
@@ -968,11 +998,6 @@ impl DecimalDigits {
         turso_debug_assert!(self.start > 0, "a rounding adds only one carry digit");
         self.start -= 1;
         self.buf[self.start] = digit;
-    }
-
-    fn pop(&mut self) {
-        turso_debug_assert!(self.end > self.start);
-        self.end -= 1;
     }
 }
 

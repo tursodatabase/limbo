@@ -726,9 +726,10 @@ impl CursorType {
                                 SortOrder::Asc => "",
                                 SortOrder::Desc => "-",
                             };
-                            match col.collation {
-                                CollationSeq::BINARY => format!("{sign}B"),
-                                coll => format!("{sign}{coll}"),
+                            if col.collation == CollationSeq::BINARY {
+                                format!("{sign}B")
+                            } else {
+                                format!("{sign}{}", col.collation)
                             }
                         })
                         .collect::<Vec<_>>()

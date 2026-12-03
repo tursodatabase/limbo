@@ -853,6 +853,40 @@ fn syntax_error_aborts_transaction() {
 }
 
 #[test]
+fn execute_in_an_aborted_transaction_fails_with_25p02() {
+    let (_io, conn) = pg_connection();
+    conn.execute("BEGIN").unwrap();
+    assert!(conn.prepare("SELCT 1").is_err());
+    let e = exec_err(&conn, "EXECUTE nothing");
+    assert_eq!(e.sqlstate, "25P02");
+    conn.execute("ROLLBACK").unwrap();
+}
+
+#[test]
+fn execute_reports_the_command_tag_of_the_prepared_statement() {
+    let (_io, conn) = pg_connection();
+    conn.execute("CREATE TABLE t (id INT)").unwrap();
+    conn.execute("PREPARE ins AS INSERT INTO t VALUES (1)")
+        .unwrap();
+    let stmt = conn.prepare("EXECUTE ins").unwrap();
+    assert_eq!(
+        stmt.executed_command_tag(),
+        Some(turso_pg_parser::cmdtag::CommandTag::Insert)
+    );
+}
+
+#[test]
+fn prepare_of_a_write_in_a_read_only_transaction_fails_at_execute() {
+    let (_io, conn) = pg_connection();
+    conn.execute("CREATE TABLE t (id INT)").unwrap();
+    conn.execute("BEGIN READ ONLY").unwrap();
+    conn.execute("PREPARE p AS INSERT INTO t VALUES (1)")
+        .unwrap();
+    assert!(conn.prepare("EXECUTE p").is_err());
+    conn.execute("ROLLBACK").unwrap();
+}
+
+#[test]
 fn unknown_table_error_at_prepare_aborts_transaction() {
     let (_io, conn) = pg_connection();
     conn.execute("BEGIN").unwrap();

@@ -564,7 +564,9 @@ fn emit_group_aggregate_rows(
         let multiset = multisets[i]
             .as_ref()
             .expect("DAG validation guarantees one multiset per multiset aggregate");
-        let value_key = multiset_keys[i].expect("a multiset aggregate has a value key");
+        let value_key = multiset_keys[i]
+            .clone()
+            .expect("a multiset aggregate has a value key");
         program.emit_insn(Insn::IsNull {
             reg: col_reg,
             target_pc: aggregate_done_label,
@@ -786,7 +788,9 @@ fn emit_group_aggregate_rows(
                 let multiset = multisets[i]
                     .as_ref()
                     .expect("MIN/MAX aggregates own a multiset table");
-                let value_key = multiset_keys[i].expect("MIN/MAX aggregates have a value key");
+                let value_key = multiset_keys[i]
+                    .clone()
+                    .expect("MIN/MAX aggregates have a value key");
                 let empty_label = program.allocate_label();
                 let have_label = program.allocate_label();
                 program.emit_insn(Insn::Copy {
