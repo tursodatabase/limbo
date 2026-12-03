@@ -323,15 +323,18 @@ expect {
     2|2
 }
 
-@compat-gap "operator:uuid ~~ unknown"
 test uuid-has-no-like-operator {
     SELECT 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid LIKE 'a0%';
 }
 @sqlstate 42883
 expect error {}
-expect @tursopg {
-    f
+
+test uuid-column-has-no-like-operator {
+    CREATE TABLE t (u uuid);
+    SELECT u LIKE 'a0%' FROM t;
 }
+@sqlstate 42883
+expect error {}
 
 @compat-gap "function:max(uuid)"
 test uuid-has-no-max-aggregate {
@@ -343,18 +346,12 @@ expect @tursopg {
     a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11
 }
 
-@compat-gap "operator:uuid = jsonb"
 test uuid-does-not-compare-with-jsonb {
     CREATE TABLE t (u uuid, j jsonb);
     SELECT u = j FROM t;
 }
 @sqlstate 42883
 expect error {}
-@sqlstate 0A000
-expect @tursopg error {
-    cannot compare type uuid with type jsonb
-}
-
 
 test uuid-computes-with-its-bytes-and-writes-text-where-shown {
     SELECT concat('x', 'A0EEBC999C0B4EF8BB6D6BB9BD380A11'::uuid), 'x' || 'A0EEBC999C0B4EF8BB6D6BB9BD380A11'::uuid, format('%s', 'A0EEBC999C0B4EF8BB6D6BB9BD380A11'::uuid), array_to_string(ARRAY['A0EEBC999C0B4EF8BB6D6BB9BD380A11'::uuid], ',');

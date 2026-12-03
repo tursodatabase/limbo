@@ -1438,6 +1438,7 @@ fn fits(operand: Option<i64>, expected: i64) -> bool {
     if operand.is_some_and(|operand| operand == OID || is_oid_alias(operand)) || expected == OID {
         return fits_oid(operand, expected);
     }
+    let expected_oid = expected;
     let expected = pg_type_category(expected);
     match operand {
         None => true,
@@ -1445,6 +1446,8 @@ fn fits(operand: Option<i64>, expected: i64) -> bool {
         // json, so a json operand takes no row.
         Some(JSON) => false,
         Some(TEXT) => matches!(expected, Some("S" | "I" | "U")),
+        // The types of category U have no implicit casts between them.
+        Some(operand) if expected == Some("U") => operand == expected_oid,
         Some(operand) => pg_type_category(operand) == expected,
     }
 }
