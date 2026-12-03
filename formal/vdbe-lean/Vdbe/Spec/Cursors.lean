@@ -37,6 +37,8 @@ def opFields : Tree → Fields
 
 /-- Opcodes that use only registers and control flow. They keep each flag.
 `Function` (execute.rs op_function) does not use `state.cursors`.
+`TypeConversion` (execute.rs op_type_conversion) calls a `ConversionFn`
+(types/custom_type.rs), which gets only a value and the parameters.
 The hash opcodes other than `HashBuild` use only `state.hash_tables` and
 registers (execute.rs). -/
 def regOnlyOps : List String :=
@@ -51,9 +53,9 @@ def regOnlyOps : List String :=
    "MustBeInt", "Ne", "Noop", "Not", "NotNull", "Null", "Once", "OffsetLimit", "Or",
    "Real", "RealAffinity", "Remainder", "ResetOnce", "ResultRow", "Return", "RowSetAdd",
    "RowSetRead", "RowSetTest", "SetSubtype", "ShiftLeft", "ShiftRight", "SoftNull",
-   "String8", "StructField", "Subtract", "TypeCheck", "UnionExtract", "UnionPack",
-   "UnionTag", "Variable", "Yield", "ZeroOrNull", "HashDistinct", "HashBuildFinalize",
-   "HashProbe", "HashNext", "HashClose", "HashClear", "HashProbeInit", "HashMarkMatched",
+   "String8", "StructField", "Subtract", "TypeCheck", "TypeConversion", "UnionExtract",
+   "UnionPack", "UnionTag", "Variable", "Yield", "ZeroOrNull", "HashDistinct",
+   "HashBuildFinalize", "HashProbe", "HashNext", "HashClose", "HashClear", "HashProbeInit", "HashMarkMatched",
    "HashScanUnmatched", "HashNextUnmatched", "HashGraceInit", "HashGraceLoadPartition",
    "HashGraceNextProbe", "HashGraceAdvancePartition"]
 
