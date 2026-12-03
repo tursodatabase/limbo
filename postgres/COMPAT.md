@@ -322,8 +322,7 @@ float4, any float8 makes a float8, and `avg` is a float8. `||` with a text, `con
 different from PostgreSQL: the result of `CASE`, of a UNION and of other
 functions of a float has no registered type and is written as a plain REAL
 (`abs('-Infinity'::float8)` is `inf`, and a float4 in a `CASE` prints with the
-digits of a float8), an IN list of a float4 and decimals compares each decimal
-as a float8, and an overflow in a function gives an infinity where PostgreSQL
+digits of a float8), and an overflow in a function gives an infinity where PostgreSQL
 fails with 22003. `sqrt` of a negative number is NaN where PostgreSQL fails with
 2201F, and `round` rounds half away from zero. A float in an array is written
 as the engine writes a REAL (`{inf,0.0}`, and a float4 with the digits of a

@@ -720,7 +720,14 @@ pub(crate) fn choose_list_operator(
             _ => None,
         })
         .collect();
-    let mut left_to_the_engine = literals.is_empty();
+    // The numbers of the list that have no registered type are cast to the
+    // common type when it is a float, so `a IN (0.1, 0.2)` for a float4 `a`
+    // compares float4 values, as PostgreSQL does.
+    let casts_to_float: Vec<bool> = types
+        .iter()
+        .map(|operand| casts_to_float(operand.as_ref(), common))
+        .collect();
+    let mut left_to_the_engine = literals.is_empty() && !casts_to_float.contains(&true);
     for literal in literals.iter().filter(|_| is_number) {
         if is_oid_alias(common) {
             continue;
@@ -739,7 +746,8 @@ pub(crate) fn choose_list_operator(
         operands: vec![ty.cast_to.clone(); operands.len()],
         cast_operands: types
             .iter()
-            .map(|operand| casts_wrapping(operand.as_ref(), common))
+            .zip(&casts_to_float)
+            .map(|(operand, to_float)| *to_float || casts_wrapping(operand.as_ref(), common))
             .collect(),
         function: None,
     })))
