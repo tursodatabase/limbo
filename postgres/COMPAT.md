@@ -318,11 +318,12 @@ different from PostgreSQL: two operands with no registered float, such as
 `ifnull`, `greatest`, `least`, `sum`, `min`, `max` and `avg` of a float the type
 that PostgreSQL gives them: a float4 with numbers written in the statement is a
 float4, any float8 makes a float8, and `avg` is a float8. `||` with a text, `concat`,
-`concat_ws` and `format` write a float with the output of its type. Still
-different from PostgreSQL: the result of `CASE`, of a UNION and of other
-functions of a float has no registered type and is written as a plain REAL
-(`abs('-Infinity'::float8)` is `inf`, and a float4 in a `CASE` prints with the
-digits of a float8), and an overflow in a function gives an infinity where PostgreSQL
+`concat_ws` and `format` write a float with the output of its type, and a `CASE`
+gives its results their common type. Still different from PostgreSQL: the
+result of other functions of a float has no registered type and is written as
+a plain REAL (`abs('-Infinity'::float8)` is `inf`), a column of a UNION has the
+type of its first SELECT (a UNION of a float4 and a float8 keeps the digits of
+the float4), and an overflow in a function gives an infinity where PostgreSQL
 fails with 22003. `sqrt` of a negative number is NaN where PostgreSQL fails with
 2201F, and `round` rounds half away from zero. A float in an array is written
 as the engine writes a REAL (`{inf,0.0}`, and a float4 with the digits of a

@@ -4,7 +4,7 @@
 //! FIXME(pg-catalog): The rules here hand-code which functions of pg_proc take a float, and what PostgreSQL does with such an argument. A lookup of the argument types in pg_proc, with the implicit casts of pg_cast, replaces them.
 
 use turso_core::ast;
-use turso_core::dialect::{ChosenFunction, EngineType, FunctionChoice, OperandType};
+use turso_core::dialect::{ChosenFunction, FunctionChoice, OperandType};
 use turso_core::Result;
 
 pub(crate) fn choose_function(
@@ -45,14 +45,6 @@ pub(crate) fn registered_float(arg: &OperandType) -> Option<&'static str> {
         "float8" => Some("float8"),
         _ => None,
     }
-}
-
-fn is_integer(ty: &ast::Type) -> bool {
-    ty.array_dimensions == 0
-        && matches!(
-            ty.name.to_ascii_lowercase().as_str(),
-            "smallint" | "int2" | "integer" | "int4" | "bigint" | "int8"
-        )
 }
 
 fn type_named(name: &str) -> ast::Type {
@@ -99,41 +91,9 @@ fn aggregate_of_floats(args: Vec<OperandType>, result: Option<&str>) -> Function
 }
 
 /// `coalesce`, `ifnull`, `greatest` and `least` give the common type of their
-/// arguments, as PostgreSQL's `select_common_type` finds it. A float4 with
-/// numbers that have no registered type is a float4, and any float8 makes it
-/// a float8.
-///
-/// FIXME(pg-catalog): This hand-codes `select_common_type` for registered
-/// floats mixed with numbers. A REAL of the engine is taken to be a float8,
-/// and a decimal written in the statement to be a numeric, which casts to
-/// float4. The implicit casts of pg_cast and the categories of pg_type decide
-/// it for every type.
+/// arguments, which the call is cast to.
 fn common_float_type(args: Vec<OperandType>) -> FunctionChoice {
-    let mut common: Option<&str> = None;
-    for arg in &args {
-        let float = match arg {
-            OperandType::Registered(ty) if is_integer(ty) => None,
-            OperandType::Registered(_) => match registered_float(arg) {
-                Some(float) => Some(float),
-                None => return FunctionChoice::LeftToTheEngine,
-            },
-            OperandType::Engine {
-                ty: EngineType::Real,
-                array_dimensions: 0,
-            } => Some("float8"),
-            OperandType::Engine {
-                ty: EngineType::Integer | EngineType::Decimal | EngineType::Number,
-                array_dimensions: 0,
-            }
-            | OperandType::StringLiteral(_) => None,
-            _ => return FunctionChoice::LeftToTheEngine,
-        };
-        common = match (common, float) {
-            (Some("float8"), _) | (_, Some("float8")) => Some("float8"),
-            (found, float) => found.or(float),
-        };
-    }
-    match common {
+    match crate::operators::common_float_type(&args) {
         Some(float) => cast_result(float),
         None => FunctionChoice::LeftToTheEngine,
     }

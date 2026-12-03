@@ -313,6 +313,19 @@ impl Dialect for PostgresDialect {
         crate::operators::choose_operator(op, &operands())
     }
 
+    fn choose_common_type(
+        &self,
+        results: &dyn Fn() -> Vec<turso_core::dialect::OperandType>,
+    ) -> Result<Option<turso_core::ast::Type>> {
+        Ok(
+            crate::operators::common_float_type(&results()).map(|float| turso_core::ast::Type {
+                name: float.to_string(),
+                size: None,
+                array_dimensions: 0,
+            }),
+        )
+    }
+
     fn choose_function(
         &self,
         name: &str,

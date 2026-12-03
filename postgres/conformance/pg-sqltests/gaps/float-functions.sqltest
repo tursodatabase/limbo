@@ -100,3 +100,21 @@ expect {
 expect @tursopg {
     0.10000000149011612|312985.125|0.3333333333333333
 }
+
+# PostgreSQL gives the columns of a UNION their common type, which is a float8
+# for a float4 and a float8. Core gives the column the type of its first
+# SELECT, so a float4 keeps its digits in the whole column.
+@compat-gap "type:float4"
+test union-of-a-float4-and-a-float8-is-a-float8 {
+    CREATE TABLE m (r float4, d float8);
+    INSERT INTO m VALUES (0.1, 0.1);
+    SELECT r FROM m UNION ALL SELECT d FROM m;
+}
+expect {
+    0.10000000149011612
+    0.1
+}
+expect @tursopg {
+    0.1
+    0.1
+}

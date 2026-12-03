@@ -162,3 +162,23 @@ expect {
     real
     real
 }
+
+test case-of-a-float4-and-numbers-is-a-float4 {
+    CREATE TABLE m (r float4, n int4);
+    INSERT INTO m VALUES (0.1, 3);
+    SELECT CASE WHEN false THEN 0.5 ELSE r END, CASE WHEN true THEN r ELSE 1 END, CASE WHEN true THEN r ELSE n END FROM m;
+    SELECT CASE WHEN true THEN r END, CASE WHEN true THEN r ELSE NULL END, CASE n WHEN 3 THEN r ELSE 2 END FROM m;
+}
+expect {
+    0.1|0.1|0.1
+    0.1|0.1|0.1
+}
+
+test case-of-a-float4-and-a-float8-is-a-float8 {
+    CREATE TABLE m (r float4, d float8);
+    INSERT INTO m VALUES (0.1, 0.1);
+    SELECT CASE WHEN true THEN r ELSE d END, CASE WHEN false THEN r ELSE d END FROM m;
+}
+expect {
+    0.10000000149011612|0.1
+}

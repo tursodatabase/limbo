@@ -787,6 +787,31 @@ fn common_type(types: &[Option<i64>]) -> Option<i64> {
     all_cast.then_some(chosen)
 }
 
+/// FIXME(pg-catalog): This finds the common type only when it is a float4 or a float8 and an operand is of a registered float type. The common type of any other operands is left to the engine. The implicit casts of pg_cast and the categories of pg_type decide it for every type.
+/// The common type of operands that include a registered float, when it is a
+/// float4 or a float8, as `select_common_type` finds it: a float4 with
+/// integers and decimals is a float4, and any float8 makes a float8. A REAL of
+/// the engine is taken to be a float8, and a decimal to be a numeric.
+pub(crate) fn common_float_type(operands: &[OperandType]) -> Option<&'static str> {
+    let types = checked_operand_types(operands)?;
+    if !types
+        .iter()
+        .flatten()
+        .any(|ty| ty.engine.is_none() && float_type(ty.oid).is_some())
+    {
+        return None;
+    }
+    let oids: Vec<Option<i64>> = types
+        .iter()
+        .map(|ty| ty.as_ref().map(|ty| ty.oid))
+        .collect();
+    match common_type(&oids)? {
+        FLOAT4 => Some("float4"),
+        FLOAT8 => Some("float8"),
+        _ => None,
+    }
+}
+
 fn casts_implicitly(from: i64, to: i64) -> bool {
     IMPLICIT_CASTS.contains(&(from, to))
 }
