@@ -21,7 +21,7 @@ use crate::{
     ast::Limit,
     function::Func,
     util::{exprs_are_equivalent, normalize_ident},
-    Result,
+    AggregateClause, LimboError, Result,
 };
 use crate::{
     function::{AccumulatorFunc, AggFunc, WindowFunc},
@@ -196,10 +196,10 @@ pub fn resolve_window_and_aggregate_functions(
                     {
                         crate::bail_parse_error!("no such function: {}", name.as_str());
                     }
-                    crate::bail_parse_error!(
-                        "ORDER BY may not be used with non-aggregate {}()",
-                        name.as_str()
-                    );
+                    return Err(LimboError::InvalidFunctionType {
+                        name: name.as_str().to_string(),
+                        clause: AggregateClause::OrderBy,
+                    });
                 }
             }
             Expr::FunctionCallStar { name, filter_over } => {

@@ -10,6 +10,7 @@ use crate::translate::plan::{
     is_schema_table, merge_columns, resolve_unqualified_column_except, unqualified_column_sources,
     ColumnLookup, ColumnUsedMask, OuterQueryReference, ResolvedColumn,
 };
+use crate::AggregateClause;
 
 /// What the names of one clause of a SELECT can name besides the tables of the
 /// SELECT: the aliases of its result columns, the CTEs of the WITH clauses
@@ -719,14 +720,15 @@ pub(crate) fn validate_function_tail(
     }
     // SQLite refuses ORDER BY together with OVER when it parses the call. In
     // the other calls it reports OVER first, then FILTER, then ORDER BY.
-    let error = || {
-        LimboError::ParseError(if has_over && !has_order_by {
-            format!("{name}() may not be used as a window function")
+    let error = || LimboError::InvalidFunctionType {
+        name: name.to_string(),
+        clause: if has_over && !has_order_by {
+            AggregateClause::Over
         } else if has_filter && !has_over {
-            format!("FILTER may not be used with non-aggregate {name}()")
+            AggregateClause::Filter
         } else {
-            format!("ORDER BY may not be used with non-aggregate {name}()")
-        })
+            AggregateClause::OrderBy
+        },
     };
     let func = match resolver.resolve_function(name, arg_count) {
         Ok(func) => func,
