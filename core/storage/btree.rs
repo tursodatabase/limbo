@@ -4207,13 +4207,17 @@ impl BTreeCursor {
                         let max_local = payload_overflow_threshold_max(page_type, usable_space);
                         let min_local = payload_overflow_threshold_min(page_type, usable_space);
                         let cell_count = old_page_contents.cell_count();
+                        let cell_pointer_array_offset =
+                            old_page_contents.cell_pointer_array_offset();
                         debug_validate_cells!(&old_page_contents, usable_space);
                         for cell_idx in 0..cell_count {
+                            let cell_pointer = old_page_contents.read_u16_no_offset(
+                                cell_pointer_array_offset + cell_idx * CELL_PTR_SIZE_BYTES,
+                            );
                             let (cell_start, cell_len, _) = old_page_contents
-                                ._cell_get_raw_region_faster(
-                                    cell_idx,
+                                .cell_get_raw_region_at(
+                                    cell_pointer as usize,
                                     usable_space,
-                                    cell_count,
                                     max_local,
                                     min_local,
                                     page_type,
@@ -10535,16 +10539,14 @@ fn defragment_page(page: &PageContent, usable_space: usize, max_frag_bytes: isiz
 
     let mut cells = SmallVec::<[CellInfo; MAX_STACK_CELLS]>::with_capacity(cell_count);
     for i in 0..cell_count {
-        // The start of the region is the cell pointer, read from the page.
-        let (start, size, _) = page._cell_get_raw_region_faster(
-            i,
+        let pc = page.read_u16_no_offset(cell_offset + (i * 2));
+        let (_, size, _) = page.cell_get_raw_region_at(
+            pc as usize,
             usable_space,
-            cell_count,
             max_local,
             min_local,
             page_type,
         )?;
-        let pc = start as u16;
 
         if pc > last_offset {
             is_physically_sorted = false;
