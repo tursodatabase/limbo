@@ -12,11 +12,22 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::task::Waker;
-use turso_sdk_kit::rsapi::TursoStatusCode;
+use std::task::{Context, Poll, Waker};
+use turso_sdk_kit::rsapi::{TursoStatement, TursoStatusCode};
 pub type Result<T> = std::result::Result<T, Error>;
 
-const EXCLUSIVE_OPERATION: usize = usize::MAX;
+// Low bits count active statements, including open Rows. Deferred cleanup can
+// run alongside those statements, but only one cleanup may run at a time.
+// A batch reserves the entire word, so it requires an idle connection.
+const CLEANUP_BIT: usize = 1 << (usize::BITS - 1);
+
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum Operation {
+    Statement = 1,
+    TransactionCleanup = CLEANUP_BIT,
+    Batch = usize::MAX,
+}
 
 pub(crate) struct ConnectionOperationGate {
     state: AtomicUsize,
@@ -24,7 +35,7 @@ pub(crate) struct ConnectionOperationGate {
 
 pub(crate) struct ConnectionOperationGuard {
     gate: Arc<ConnectionOperationGate>,
-    exclusive: bool,
+    operation: Operation,
 }
 
 // A database connection.
@@ -74,14 +85,14 @@ impl Connection {
 
     pub(crate) async fn maybe_handle_dangling_tx(&self) -> Result<()> {
         if self.has_dangling_tx() {
-            let _operation = self.acquire_exclusive_operation()?;
+            let _operation = self.operation_gate.acquire(Operation::TransactionCleanup)?;
             self.maybe_handle_dangling_tx_without_operation_guard()
                 .await?;
         }
         Ok(())
     }
 
-    pub(crate) fn has_dangling_tx(&self) -> bool {
+    fn has_dangling_tx(&self) -> bool {
         self.inner
             .as_ref()
             .is_some_and(|conn| !conn.get_auto_commit())
@@ -100,23 +111,32 @@ impl Connection {
     pub(crate) async fn transaction_control(&self, sql: &str, owner: Option<u64>) -> Result<u64> {
         self.maybe_handle_dangling_tx().await?;
         let _operation = self.acquire_shared_operation()?;
+        self.step_transaction_control(sql, owner).await
+    }
+
+    async fn step_transaction_control(&self, sql: &str, owner: Option<u64>) -> Result<u64> {
         let mut stmt = self.get_inner_connection()?.prepare_single(sql)?;
         std::future::poll_fn(|cx| {
-            use std::task::Poll;
             let (status, generation) = stmt.step_transaction_control(owner, Some(cx.waker()))?;
             match status {
                 TursoStatusCode::Done => Poll::Ready(Ok(generation)),
-                TursoStatusCode::Io => {
-                    stmt.run_io()?;
-                    if let Some(extra_io) = &self.extra_io {
-                        extra_io(cx.waker().clone())?;
-                    }
-                    Poll::Pending
-                }
+                TursoStatusCode::Io => self.poll_statement_io(&stmt, cx),
                 TursoStatusCode::Row => unreachable!("transaction control does not return rows"),
             }
         })
         .await
+    }
+
+    pub(crate) fn poll_statement_io<T>(
+        &self,
+        stmt: &TursoStatement,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<T>> {
+        stmt.run_io()?;
+        if let Some(extra_io) = &self.extra_io {
+            extra_io(cx.waker().clone())?;
+        }
+        Poll::Pending
     }
 
     /// Query the database with SQL.
@@ -400,38 +420,35 @@ impl Connection {
     }
 
     pub(crate) fn acquire_shared_operation(&self) -> Result<ConnectionOperationGuard> {
-        self.operation_gate.acquire_shared()
+        self.operation_gate.acquire(Operation::Statement)
     }
 
     fn acquire_exclusive_operation(&self) -> Result<ConnectionOperationGuard> {
-        self.operation_gate.acquire_exclusive()
+        self.operation_gate.acquire(Operation::Batch)
     }
 
     async fn maybe_handle_dangling_tx_without_operation_guard(&self) -> Result<()> {
-        if let Some(sql) = self.dropped_transaction_sql()? {
-            self.execute_without_operation_guard(sql, ()).await?;
-            *self.dangling_tx.lock().unwrap() = None;
-        }
-        Ok(())
-    }
-
-    fn dropped_transaction_sql(&self) -> Result<Option<&'static str>> {
-        let mut pending = self.dangling_tx.lock().unwrap();
-        let Some((generation, behavior)) = *pending else {
-            return Ok(None);
+        let pending = *self.dangling_tx.lock().unwrap();
+        let Some((generation, behavior)) = pending else {
+            return Ok(());
         };
         let conn = self.get_inner_connection()?;
-        if conn.get_auto_commit() || conn.explicit_transaction_generation() != generation {
-            *pending = None;
-            return Ok(None);
+        if !conn.get_auto_commit() && conn.explicit_transaction_generation() == generation {
+            let sql = match behavior {
+                DropBehavior::Rollback => "ROLLBACK",
+                DropBehavior::Commit => "COMMIT",
+                DropBehavior::Ignore => {
+                    unreachable!("ignore does not schedule transaction cleanup")
+                }
+                DropBehavior::Panic => panic!("Transaction dropped unexpectedly."),
+            };
+            self.step_transaction_control(sql, Some(generation)).await?;
         }
-        drop(pending);
-        Ok(match behavior {
-            DropBehavior::Rollback => Some("ROLLBACK"),
-            DropBehavior::Commit => Some("COMMIT"),
-            DropBehavior::Ignore => None,
-            DropBehavior::Panic => panic!("Transaction dropped unexpectedly."),
-        })
+        let mut current = self.dangling_tx.lock().unwrap();
+        if *current == pending {
+            *current = None;
+        }
+        Ok(())
     }
 
     async fn execute_without_operation_guard(
@@ -585,51 +602,33 @@ impl ConnectionOperationGate {
         }
     }
 
-    fn acquire_shared(self: &Arc<Self>) -> Result<ConnectionOperationGuard> {
-        let mut state = self.state.load(Ordering::Acquire);
-        loop {
-            if state == EXCLUSIVE_OPERATION {
-                return Err(Error::Misuse(
-                    "connection is busy with another operation".to_string(),
-                ));
-            }
-            match self.state.compare_exchange_weak(
-                state,
-                state + 1,
+    fn acquire(self: &Arc<Self>, operation: Operation) -> Result<ConnectionOperationGuard> {
+        self.state
+            .fetch_update(
                 Ordering::AcqRel,
                 Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    return Ok(ConnectionOperationGuard {
-                        gate: self.clone(),
-                        exclusive: false,
-                    });
-                }
-                Err(current) => state = current,
-            }
-        }
-    }
-
-    fn acquire_exclusive(self: &Arc<Self>) -> Result<ConnectionOperationGuard> {
-        self.state
-            .compare_exchange(0, EXCLUSIVE_OPERATION, Ordering::AcqRel, Ordering::Acquire)
+                |state| match operation {
+                    Operation::Batch if state == 0 => Some(usize::MAX),
+                    Operation::TransactionCleanup if state < CLEANUP_BIT - 1 => {
+                        Some(state | CLEANUP_BIT)
+                    }
+                    Operation::Statement if state < CLEANUP_BIT - 1 => Some(state + 1),
+                    _ => None,
+                },
+            )
             .map_err(|_| Error::Misuse("connection is busy with another operation".to_string()))?;
         Ok(ConnectionOperationGuard {
             gate: self.clone(),
-            exclusive: true,
+            operation,
         })
     }
 }
 
 impl Drop for ConnectionOperationGuard {
     fn drop(&mut self) {
-        if self.exclusive {
-            let previous = self.gate.state.swap(0, Ordering::Release);
-            debug_assert_eq!(previous, EXCLUSIVE_OPERATION);
-        } else {
-            let previous = self.gate.state.fetch_sub(1, Ordering::Release);
-            debug_assert!(previous > 0 && previous != EXCLUSIVE_OPERATION);
-        }
+        let reservation = self.operation as usize;
+        let previous = self.gate.state.fetch_sub(reservation, Ordering::Release);
+        debug_assert!(previous >= reservation);
     }
 }
 
@@ -637,6 +636,19 @@ impl Drop for ConnectionOperationGuard {
 mod tests {
     use super::*;
     use crate::Builder;
+
+    #[test]
+    fn one_cleanup_can_run_with_existing_statements() {
+        let gate = Arc::new(ConnectionOperationGate::new());
+        let reader = gate.acquire(Operation::Statement).unwrap();
+        let cleanup = gate.acquire(Operation::TransactionCleanup).unwrap();
+        assert!(gate.acquire(Operation::TransactionCleanup).is_err());
+        assert!(gate.acquire(Operation::Statement).is_err());
+        drop(reader);
+        assert!(gate.acquire(Operation::Batch).is_err());
+        drop(cleanup);
+        assert!(gate.acquire(Operation::Batch).is_ok());
+    }
 
     #[tokio::test]
     async fn rollback_batch_preserves_both_errors() {

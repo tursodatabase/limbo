@@ -962,6 +962,70 @@ async fn test_dropped_transaction_on_clones_and_prepared_statements() -> turso::
 }
 
 #[tokio::test]
+async fn test_dropped_transaction_with_held_rows() -> turso::Result<()> {
+    let db = Builder::new_local(":memory:").build().await?;
+    let conn = db.connect()?;
+    let other = conn.clone();
+    conn.execute("CREATE TABLE t(x INTEGER)", ()).await?;
+    conn.execute("INSERT INTO t VALUES (100), (101)", ())
+        .await?;
+    let mut held = conn.query("SELECT x FROM t", ()).await?;
+    assert_eq!(held.next().await?.unwrap().get::<i64>(0)?, 100);
+
+    let tx = conn.unchecked_transaction().await?;
+    tx.execute("INSERT INTO t VALUES (1)", ()).await?;
+    drop(tx);
+    assert_eq!(other.execute("INSERT INTO t VALUES (7)", ()).await?, 1);
+    let count = other
+        .prepare("SELECT count(*) FROM t")
+        .await?
+        .query_row(())
+        .await?;
+    assert_eq!(count.get::<i64>(0)?, 3);
+    assert!(other
+        .execute_batch("INSERT INTO t VALUES (8)")
+        .await
+        .is_err());
+    assert_eq!(held.next().await?.unwrap().get::<i64>(0)?, 101);
+    drop(held);
+    other.execute_batch("INSERT INTO t VALUES (8)").await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_dropped_transaction_retries_cleanup_after_active_write() -> turso::Result<()> {
+    let db = Builder::new_local(":memory:").build().await?;
+    let conn = db.connect()?;
+    conn.execute("CREATE TABLE t(x INTEGER)", ()).await?;
+    for drain_rows in [true, false] {
+        conn.execute("DELETE FROM t", ()).await?;
+        let tx = conn.unchecked_transaction().await?;
+        let mut rows = tx
+            .query("INSERT INTO t VALUES (1), (2) RETURNING x", ())
+            .await?;
+        assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 1);
+        drop(tx);
+        let err = conn
+            .execute("INSERT INTO t VALUES (3)", ())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("statements in progress"), "{err}");
+        if drain_rows {
+            while rows.next().await?.is_some() {}
+        }
+        drop(rows);
+        assert_eq!(conn.execute("INSERT INTO t VALUES (3)", ()).await?, 1);
+        let count = conn
+            .prepare("SELECT count(*) FROM t")
+            .await?
+            .query_row(())
+            .await?;
+        assert_eq!(count.get::<i64>(0)?, 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_dropped_transaction_cannot_end_a_new_transaction() -> turso::Result<()> {
     let db = Builder::new_local(":memory:").build().await?;
     let mut conn = db.connect()?;

@@ -436,13 +436,7 @@ impl Statement {
                 Poll::Ready(Ok(Some(Row { values })))
             }
             turso_sdk_kit::rsapi::TursoStatusCode::Done => Poll::Ready(Ok(None)),
-            turso_sdk_kit::rsapi::TursoStatusCode::Io => {
-                stmt.run_io()?;
-                if let Some(extra_io) = &self.conn.extra_io {
-                    extra_io(cx.waker().clone())?;
-                }
-                Poll::Pending
-            }
+            turso_sdk_kit::rsapi::TursoStatusCode::Io => self.conn.poll_statement_io(&stmt, cx),
         }
     }
     /// Query the database with this prepared statement.

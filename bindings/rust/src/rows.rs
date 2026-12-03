@@ -50,13 +50,7 @@ impl Rows {
         // query() binds parameters. The transaction can be dropped before this
         // first call actually executes the SQL, including a prepared COMMIT.
         if self.first_step {
-            if self.inner.conn.has_dangling_tx() {
-                self._operation_guard.take();
-                self.inner.conn.maybe_handle_dangling_tx().await?;
-            }
-            if self._operation_guard.is_none() {
-                self._operation_guard = Some(self.inner.conn.acquire_shared_operation()?);
-            }
+            self.inner.conn.maybe_handle_dangling_tx().await?;
             self.first_step = false;
         }
         struct Next {
