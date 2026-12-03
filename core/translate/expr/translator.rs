@@ -1185,7 +1185,12 @@ fn translate_function_call_expr(
     // written as `%`.
     if filter_over.filter_clause.is_none() && filter_over.over_clause.is_none() {
         let arg_types = || [0, 1].map(|index| type_of(&args[index], &env));
-        if let Some(remainder) = mod_as_remainder(&func, args, &env, arg_types) {
+        if let Some(mut remainder) = mod_as_remainder(&func, args, &env, arg_types) {
+            // Binding reads the string literal operands of operators as the
+            // type of the operator, so `i % '2'` is `i % '2'::int4`. The `%`
+            // that mod is written as did not exist then, so its literals are
+            // read here.
+            read_literal_operands(&mut remainder, referenced_tables, resolver)?;
             return translate_expr(
                 program,
                 referenced_tables,
