@@ -2199,7 +2199,12 @@ fn op_column_fetch_pseudo(
             "Column: pseudo-cursor content register {content_reg} and destination register {dest} must be distinct"
         )).into());
     }
-    if matches!(state.registers[content_reg], Register::Record(_)) {
+    // A recursive CTE queue keeps each row as a record in one column, so
+    // Column reads that record from the queue as a blob.
+    if matches!(
+        state.registers[content_reg],
+        Register::Record(_) | Register::Value(Value::Blob(_))
+    ) {
         if !state
             .registers
             .decode_record_column(content_reg, column, dest)?
