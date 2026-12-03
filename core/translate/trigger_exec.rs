@@ -466,18 +466,19 @@ fn execute_trigger_commands(
 
     impl Drop for TriggerCompilationGuard {
         fn drop(&mut self) {
-            self.connection.end_trigger_compilation();
+            self.connection.compiling_triggers.pop();
         }
     }
 
-    if connection.trigger_is_compiling(trigger) {
+    if connection.compiling_triggers.contains(trigger) {
         // Do not recursively compile the same trigger
+        tracing::debug!("Trigger is already compiling: {}", trigger.name);
         return Ok(false);
     }
     let Some(depth) = program.nested_subprogram_depth() else {
         return Ok(true);
     };
-    connection.start_trigger_compilation(trigger.clone());
+    connection.compiling_triggers.push(trigger.clone());
     let _trigger_compilation_guard = TriggerCompilationGuard {
         connection: connection.clone(),
     };

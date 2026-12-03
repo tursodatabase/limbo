@@ -3950,7 +3950,7 @@ impl Program {
         // was already ended by op_program; calling end again would pop the wrong
         // entry from the executing_triggers stack.
         if self.is_trigger_subprogram() && state.execution_state.is_running() {
-            connection.end_trigger_execution();
+            connection.executing_triggers.pop();
         }
         // Roll back any in-flight autonomous sequence inner-tx and restore
         // the connection's `mv_tx` slot to the saved outer tx BEFORE the

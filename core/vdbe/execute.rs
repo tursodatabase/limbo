@@ -6129,9 +6129,9 @@ fn finish_subprogram(
     }
 
     // Only end trigger execution for normal completion. Error paths
-    // already called end_trigger_execution() via abort() in the subprogram.
+    // already called `executing_triggers.pop()` via abort() in the subprogram.
     if is_trigger && !subprogram_aborted {
-        connection.end_trigger_execution();
+        connection.executing_triggers.pop();
     }
 
     // Restore last_insert_rowid after trigger execution, per SQLite semantics:
@@ -6225,7 +6225,7 @@ pub fn op_program(
                 // and save last_insert_rowid so it can be restored after the trigger finishes.
                 let (is_trigger, saved_last_insert_rowid, saved_last_changes_value) =
                     if let Some(ref trigger) = statement.get_trigger() {
-                        connection.start_trigger_execution(trigger.clone());
+                        connection.executing_triggers.push(trigger.clone());
                         (
                             true,
                             Some(connection.last_insert_rowid()),
@@ -6264,7 +6264,7 @@ pub fn op_program(
             } => {
                 let mut raise_ignore = false;
                 // Track whether the subprogram aborted with an error. When abort()
-                // runs inside the subprogram, it already calls end_trigger_execution(),
+                // runs inside the subprogram, it already calls `executing_triggers.pop()`,
                 // so we must not call it again after the loop.
                 let mut subprogram_aborted = false;
                 loop {
