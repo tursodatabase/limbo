@@ -1359,16 +1359,22 @@ impl WalCoordination for InProcessWalCoordination {
     // below the high-water mark: after another process truncates the WAL,
     // the high-water mark of this process is stale, and the body drops the
     // stale mappings.
-    // The postcondition checks only the list of `page_id`: the body only
-    // removes frames from the ends of the other lists, which keeps them
-    // ordered. A check of the full frame cache after each frame makes a
-    // transaction with many frames quadratic. The postcondition of `rollback`
-    // checks the full frame cache.
+    // An append of a new frame checks only the list of `page_id`. A check of
+    // the full frame cache after each frame makes a transaction with many
+    // frames quadratic. A reuse of a frame slot can leave a stale mapping in
+    // any list, so it checks the full frame cache.
     #[spec(
         #[cfg(not(test))]
         requires: frame_id > Self::snapshot_of(&self.shared.read()).max_frame,
+        captures: [
+            self.shared.read().runtime.frame_cache_high_water.load(Ordering::Acquire) as old_high_water
+        ],
         ensures: [
-            |_out| page_frames_end_at(&self.shared.read(), page_id, frame_id)
+            |_out| {
+                let shared = self.shared.read();
+                page_frames_end_at(&shared, page_id, frame_id)
+                    && (frame_id > old_high_water || frame_cache_is_ordered(&shared))
+            }
         ],
     )]
     fn cache_frame(&self, page_id: u64, frame_id: u64) {
