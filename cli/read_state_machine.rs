@@ -1,7 +1,3 @@
-use std::ops::ControlFlow;
-
-use itertools::Itertools;
-
 /// State machine for determining if a SQL statement is complete.
 /// Based on SQLite's `sqlite3_complete()` from src/complete.c
 ///
@@ -44,76 +40,97 @@ enum Token {
 }
 
 struct Tokenizer<'a> {
-    chars: std::iter::Peekable<std::str::Chars<'a>>,
+    buf: &'a [u8],
+    pos: usize,
 }
 
 impl<'a> Tokenizer<'a> {
-    fn new(chars: std::iter::Peekable<std::str::Chars<'a>>) -> Self {
-        Self { chars }
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.buf.get(self.pos).copied()
     }
 
     /// Read an identifier/keyword and classify it
-    fn read_keyword(&mut self, first: char) -> Token {
-        let word: String = std::iter::once(first)
-            .chain(
-                self.chars
-                    .peeking_take_while(|c| c.is_ascii_alphanumeric() || *c == '_'),
-            )
-            .collect();
+    fn read_keyword(&mut self) -> Token {
+        let start = self.pos - 1;
+        while matches!(self.peek(), Some(c) if c.is_ascii_alphanumeric() || c == b'_') {
+            self.pos += 1;
+        }
+        let word = &self.buf[start..self.pos];
 
-        match word.to_ascii_uppercase().as_str() {
-            "EXPLAIN" => Token::TkExplain,
-            "CREATE" => Token::TkCreate,
-            "TEMP" | "TEMPORARY" => Token::TkTemp,
-            "TRIGGER" => Token::TkTrigger,
-            "END" => Token::TkEnd,
-            _ => Token::TkOther,
+        if word.eq_ignore_ascii_case(b"EXPLAIN") {
+            Token::TkExplain
+        } else if word.eq_ignore_ascii_case(b"CREATE") {
+            Token::TkCreate
+        } else if word.eq_ignore_ascii_case(b"TEMP") || word.eq_ignore_ascii_case(b"TEMPORARY") {
+            Token::TkTemp
+        } else if word.eq_ignore_ascii_case(b"TRIGGER") {
+            Token::TkTrigger
+        } else if word.eq_ignore_ascii_case(b"END") {
+            Token::TkEnd
+        } else {
+            Token::TkOther
         }
     }
 }
 
 impl<'a> Iterator for Tokenizer<'a> {
-    type Item = Token;
+    type Item = (Token, usize);
 
-    fn next(&mut self) -> Option<Token> {
+    fn next(&mut self) -> Option<Self::Item> {
         loop {
-            let c = self.chars.next()?;
+            if self.pos >= self.buf.len() {
+                return None;
+            }
+            let start = self.pos;
+            let c = self.buf[self.pos];
+            self.pos += 1;
 
             let token = match c {
-                '\'' | '"' | '`' | '[' => {
-                    let end_char = if c == '[' { ']' } else { c };
+                b'\'' | b'"' | b'`' | b'[' => {
+                    let end_char = if c == b'[' { b']' } else { c };
                     // Consumes all tokens between the delimeters
-                    self.chars
-                        .by_ref()
-                        .take_while_inclusive(|&ch| ch != end_char)
-                        .for_each(drop);
+                    while self.pos < self.buf.len() {
+                        let ch = self.buf[self.pos];
+                        self.pos += 1;
+                        if ch == end_char {
+                            break;
+                        }
+                    }
                     continue;
                 }
                 // Handle Comments
-                '-' if self.chars.peek() == Some(&'-') => {
-                    self.chars.next(); // Consume second `-`
-                                       // Consume until you find a new line
-                    self.chars.by_ref().find(|&ch| ch == '\n');
+                b'-' if self.peek() == Some(b'-') => {
+                    self.pos += 1; // Consume second `-`
+                                   // Consume until you find a new line
+                    while self.pos < self.buf.len() && self.buf[self.pos] != b'\n' {
+                        self.pos += 1;
+                    }
                     continue;
                 }
-                '/' if self.chars.peek() == Some(&'*') => {
+                b'/' if self.peek() == Some(b'*') => {
                     // Consumes until you find a `*/`
-                    let _ = self.chars.by_ref().try_fold(false, |saw_star, c| {
-                        if saw_star && c == '/' {
-                            ControlFlow::Break(())
-                        } else {
-                            ControlFlow::Continue(c == '*')
+                    let mut saw_star = false;
+                    while self.pos < self.buf.len() {
+                        let ch = self.buf[self.pos];
+                        self.pos += 1;
+                        if saw_star && ch == b'/' {
+                            break;
                         }
-                    });
+                        saw_star = ch == b'*';
+                    }
                     continue;
                 }
-                ';' => Token::TkSemi,
+                b';' => Token::TkSemi,
                 c if c.is_ascii_whitespace() => Token::TkWhitespace,
-                c if c.is_ascii_alphabetic() || c == '_' => self.read_keyword(c),
+                c if c.is_ascii_alphabetic() || c == b'_' => self.read_keyword(),
                 _ => Token::TkOther,
             };
 
-            break Some(token);
+            break Some((token, start));
         }
     }
 }
@@ -199,10 +216,27 @@ impl ReadState {
     /// Process a SQL string and update the state.
     /// Returns the new state after processing all input.
     pub fn process(&mut self, sql: &str) {
-        let chars = sql.chars().peekable();
-
-        *self = Tokenizer::new(chars).fold(*self, |state, token| state.transition(token));
+        for (token, _) in Tokenizer::new(sql.as_bytes()) {
+            let next = self.transition(token);
+            *self = next;
+        }
     }
+}
+
+/// Find the end of the first complete SQL statement in `sql`.
+/// Returns the byte index just past the `;` that completes the statement,
+/// or None if the buffer does not yet contain a complete statement.
+pub fn find_stmt_end(sql: &[u8]) -> Option<usize> {
+    let mut state = ReadState::default();
+    for (token, start) in Tokenizer::new(sql) {
+        let prev = state;
+        let next = state.transition(token);
+        state = next;
+        if state == ReadState::Start && prev != ReadState::Start && prev != ReadState::Invalid {
+            return Some(start + 1);
+        }
+    }
+    None
 }
 
 #[cfg(test)]

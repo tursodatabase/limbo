@@ -233,37 +233,11 @@ impl<'a> ApplyWriter<'a> {
         }
     }
 
-    // Find the next statement terminator ;\n or ;\r\n in a byte buffer.
-    // Returns (end_idx_inclusive, drain_len), where drain_len includes the newline(s).
-    fn find_stmt_end(buf: &[u8]) -> Option<(usize, usize)> {
-        let mut i = 0;
-        while i < buf.len() {
-            match buf[i] {
-                b'\'' | b'"' | b'`' => i = skip_quoted(buf, i, buf[i]),
-                b'[' => i = skip_quoted(buf, i, b']'),
-                b'-' if buf.get(i + 1) == Some(&b'-') => i = skip_line_comment(buf, i + 2),
-                b'/' if buf.get(i + 1) == Some(&b'*') => i = skip_block_comment(buf, i + 2),
-                b';' => {
-                    if buf.get(i + 1) == Some(&b'\n') {
-                        return Some((i, 2));
-                    }
-                    if buf.get(i + 1) == Some(&b'\r') && buf.get(i + 2) == Some(&b'\n') {
-                        return Some((i, 3));
-                    }
-                    i += 1;
-                }
-                _ => i += 1,
-            }
-        }
-        None
-    }
-
     pub fn flush_complete_statements(&mut self) -> io::Result<()> {
-        while let Some((end_inclusive, drain_len)) = Self::find_stmt_end(&self.buf) {
-            // Copy stmt bytes [0..=end_inclusive]
-            let stmt_bytes = self.buf[..=end_inclusive].to_vec();
-            // Drain including the trailing newline(s)
-            self.buf.drain(..end_inclusive + drain_len);
+        while let Some(end) = crate::read_state_machine::find_stmt_end(&self.buf) {
+            // Copy stmt bytes [0..end], end is just past the terminating ';'
+            let stmt_bytes = self.buf[..end].to_vec();
+            self.buf.drain(..end);
             self.exec_stmt_bytes(&stmt_bytes)?;
         }
         Ok(())
@@ -305,41 +279,6 @@ impl<'a> ApplyWriter<'a> {
         }
         Ok(())
     }
-}
-
-fn skip_quoted(buf: &[u8], start: usize, close: u8) -> usize {
-    let doubled_escape = buf[start] == close;
-    let mut i = start + 1;
-    while i < buf.len() {
-        if buf[i] == close {
-            if doubled_escape && buf.get(i + 1) == Some(&close) {
-                i += 2;
-            } else {
-                return i + 1;
-            }
-        } else {
-            i += 1;
-        }
-    }
-    buf.len()
-}
-
-fn skip_line_comment(buf: &[u8], start: usize) -> usize {
-    match buf[start..].iter().position(|&b| b == b'\n') {
-        Some(pos) => start + pos,
-        None => buf.len(),
-    }
-}
-
-fn skip_block_comment(buf: &[u8], start: usize) -> usize {
-    let mut i = start;
-    while i + 1 < buf.len() {
-        if buf[i] == b'*' && buf[i + 1] == b'/' {
-            return i + 2;
-        }
-        i += 1;
-    }
-    buf.len()
 }
 
 impl<'a> Write for ApplyWriter<'a> {
@@ -445,48 +384,54 @@ Note:
 
 #[cfg(test)]
 mod stmt_end_tests {
-    use super::ApplyWriter;
+    use crate::read_state_machine::find_stmt_end;
 
-    fn end(buf: &[u8]) -> Option<(usize, usize)> {
-        ApplyWriter::find_stmt_end(buf)
+    fn end(buf: &[u8]) -> Option<usize> {
+        find_stmt_end(buf)
     }
 
     #[test]
     fn plain_statement_end() {
         let buf = b"SELECT 1;\nSELECT 2;\n";
-        assert_eq!(end(buf), Some((8, 2)));
+        assert_eq!(end(buf), Some(9));
     }
 
     #[test]
     fn semicolon_newline_inside_string_is_not_a_boundary() {
         let buf = b"INSERT INTO t VALUES('x;\ny');\n";
-        assert_eq!(end(buf), Some((28, 2)));
+        assert_eq!(end(buf), Some(29));
     }
 
     #[test]
     fn escaped_quote_inside_string() {
         let buf = b"INSERT INTO t VALUES('it''s;\nfine');\n";
-        assert_eq!(end(buf), Some((35, 2)));
+        assert_eq!(end(buf), Some(36));
     }
 
     #[test]
     fn semicolon_newline_inside_quoted_identifier() {
         let buf = b"SELECT \"a;\nb\" FROM t;\n";
-        assert_eq!(end(buf), Some((20, 2)));
+        assert_eq!(end(buf), Some(21));
     }
 
     #[test]
     fn semicolon_newline_inside_comments() {
         let buf = b"SELECT 1 -- a;\nb\n;\n";
-        assert_eq!(end(buf), Some((17, 2)));
+        assert_eq!(end(buf), Some(18));
         let buf = b"SELECT /* ;\n */ 1;\n";
-        assert_eq!(end(buf), Some((17, 2)));
+        assert_eq!(end(buf), Some(18));
     }
 
     #[test]
     fn crlf_terminator() {
         let buf = b"SELECT 1;\r\n";
-        assert_eq!(end(buf), Some((8, 3)));
+        assert_eq!(end(buf), Some(9));
+    }
+
+    #[test]
+    fn semicolon_terminates_without_newline() {
+        let buf = b"SELECT 1;";
+        assert_eq!(end(buf), Some(9));
     }
 
     #[test]
@@ -496,8 +441,19 @@ mod stmt_end_tests {
     }
 
     #[test]
-    fn semicolon_without_newline_is_not_a_boundary() {
-        let buf = b"SELECT 1;";
-        assert_eq!(end(buf), None);
+    fn semicolons_inside_trigger_body_are_not_boundaries() {
+        let buf =
+            b"CREATE TRIGGER trg AFTER INSERT ON t BEGIN\nINSERT INTO log VALUES(1);\nEND;\nSELECT 1;\n";
+        let end = end(buf).expect("trigger should complete at END;");
+        assert!(buf[..end].ends_with(b"END;"));
+        assert!(!buf[..end].windows(8).any(|w| w == b"SELECT 1"));
+    }
+
+    #[test]
+    fn create_temp_trigger_is_not_a_boundary_either() {
+        let buf =
+            b"create temp trigger trg after insert on t begin\ninsert into log values(1);\nend;\n";
+        let end = end(buf).expect("trigger should complete at end;");
+        assert!(buf[..end].ends_with(b"end;"));
     }
 }
