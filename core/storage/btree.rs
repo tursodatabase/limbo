@@ -10433,19 +10433,45 @@ fn defragment_page(page: &PageContent, usable_space: usize, max_frag_bytes: isiz
         }
     }
 
-    // A small struct to hold cell metadata for sorting.
-    // Size: 2 + 2 + 8 = 12 bytes, with alignment likely 16 bytes.
+    /// The old offset, the size and the cell pointer index of a cell, in one
+    /// u64: bits 32..48 hold the old offset, bits 16..32 the size and bits
+    /// 0..16 the index. The order of two values is the order of their old
+    /// offsets, because two cells never have the same offset, so the sort
+    /// compares plain integers. A cell count is a u16 in the page header, so
+    /// each index fits in 16 bits.
     #[derive(Clone, Copy)]
-    struct CellInfo {
-        old_offset: u16,
-        size: u16,
-        pointer_index: usize,
+    struct CellInfo(u64);
+
+    impl CellInfo {
+        #[inline(always)]
+        fn new(old_offset: u16, size: u16, pointer_index: usize) -> Self {
+            Self(
+                (u64::from(old_offset) << 32)
+                    | (u64::from(size) << 16)
+                    | (pointer_index as u64 & 0xFFFF),
+            )
+        }
+
+        #[inline(always)]
+        fn old_offset(self) -> u16 {
+            (self.0 >> 32) as u16
+        }
+
+        #[inline(always)]
+        fn size(self) -> u16 {
+            (self.0 >> 16) as u16
+        }
+
+        #[inline(always)]
+        fn pointer_index(self) -> usize {
+            usize::from(self.0 as u16)
+        }
     }
 
-    // Use stack allocation for the common case (most pages have <256 cells).
+    // Use stack allocation for the common case (most pages have <512 cells).
     // This avoids heap allocation in the hot path.
-    // MAX_STACK_CELLS * 16 bytes = 4KB of stack space.
-    const MAX_STACK_CELLS: usize = 256;
+    // MAX_STACK_CELLS * 8 bytes = 4KB of stack space.
+    const MAX_STACK_CELLS: usize = 512;
 
     // Helper function to process cells and defragment the page.
     // This is generic over the slice type to work with both stack and heap storage.
@@ -10459,27 +10485,28 @@ fn defragment_page(page: &PageContent, usable_space: usize, max_frag_bytes: isiz
 
         // Move data and update pointers.
         let mut cbrk = usable_space;
-        for cell in cells.iter() {
-            cbrk -= cell.size as usize;
+        for &cell in cells.iter() {
+            let size = cell.size() as usize;
+            cbrk -= size;
             let new_offset = cbrk;
-            let old_offset = cell.old_offset as usize;
+            let old_offset = cell.old_offset() as usize;
 
             // Basic corruption check
             turso_assert!(
-                new_offset >= first_cell_content_byte && old_offset + cell.size as usize <= usable_space,
+                new_offset >= first_cell_content_byte && old_offset + size <= usable_space,
                 "corrupt page detected during defragmentation",
-                { "new_offset": new_offset, "first_cell_content_byte": first_cell_content_byte, "old_offset": old_offset, "cell_size": cell.size, "usable_space": usable_space }
+                { "new_offset": new_offset, "first_cell_content_byte": first_cell_content_byte, "old_offset": old_offset, "cell_size": size, "usable_space": usable_space }
             );
 
             // Move the cell data. `copy_within` is the idiomatic and safe
             // way to perform a `memmove` operation on a slice.
             if new_offset != old_offset {
-                let src_range = old_offset..(old_offset + cell.size as usize);
+                let src_range = old_offset..(old_offset + size);
                 buffer.copy_within(src_range, new_offset);
             }
 
             // Update the pointer in the cell pointer array to the new offset.
-            let pointer_location = cell_pointer_area_offset + (cell.pointer_index * 2);
+            let pointer_location = cell_pointer_area_offset + (cell.pointer_index() * 2);
             turso_assert!(
                 new_offset < PageSize::MAX as usize,
                 "new_offset exceeds PageSize::MAX",
@@ -10508,8 +10535,8 @@ fn defragment_page(page: &PageContent, usable_space: usize, max_frag_bytes: isiz
 
     let mut cells = SmallVec::<[CellInfo; MAX_STACK_CELLS]>::with_capacity(cell_count);
     for i in 0..cell_count {
-        let pc = page.read_u16_no_offset(cell_offset + (i * 2));
-        let (_, size, _) = page._cell_get_raw_region_faster(
+        // The start of the region is the cell pointer, read from the page.
+        let (start, size, _) = page._cell_get_raw_region_faster(
             i,
             usable_space,
             cell_count,
@@ -10517,24 +10544,21 @@ fn defragment_page(page: &PageContent, usable_space: usize, max_frag_bytes: isiz
             min_local,
             page_type,
         )?;
+        let pc = start as u16;
 
         if pc > last_offset {
             is_physically_sorted = false;
         }
         last_offset = pc;
 
-        cells.push(CellInfo {
-            old_offset: pc,
-            size: size as u16,
-            pointer_index: i,
-        });
+        cells.push(CellInfo::new(pc, size as u16, i));
     }
 
     // Sort once, descending by old physical offset — the order the copy
     // loop in `process_cells` needs. Using unstable sort is fine as the
     // original order doesn't matter.
     if !is_physically_sorted {
-        cells.sort_unstable_by(|a, b| b.old_offset.cmp(&a.old_offset));
+        cells.sort_unstable_by(|a, b| b.0.cmp(&a.0));
     }
 
     // Cells below the pointer array or overlapping each other mean the
@@ -10546,14 +10570,14 @@ fn defragment_page(page: &PageContent, usable_space: usize, max_frag_bytes: isiz
     // in reverse checks the regions in ascending offset order.
     let first_allowed_cell_offset = cell_offset + 2 * cell_count;
     let mut previous_end = first_allowed_cell_offset;
-    for cell in cells.iter().rev() {
-        if (cell.old_offset as usize) < previous_end {
+    for &cell in cells.iter().rev() {
+        let old_offset = cell.old_offset() as usize;
+        if old_offset < previous_end {
             return Err(LimboError::Corrupt(format!(
-                "page has overlapping or misplaced cells at offset {}",
-                cell.old_offset
+                "page has overlapping or misplaced cells at offset {old_offset}"
             )));
         }
-        previous_end = cell.old_offset as usize + cell.size as usize;
+        previous_end = old_offset + cell.size() as usize;
     }
 
     process_cells(page, usable_space, &cells)?;
