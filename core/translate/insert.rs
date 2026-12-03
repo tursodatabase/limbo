@@ -2039,7 +2039,7 @@ fn emit_notnulls(
                 .column_has_decode(column_mapping.column, ctx.table.is_strict);
         let check_reg = if has_decode {
             let decoded_reg = program.alloc_register();
-            crate::translate::expr::emit_user_facing_column_value(
+            crate::translate::expr::emit_column_expression_form(
                 program,
                 column_mapping.register,
                 decoded_reg,

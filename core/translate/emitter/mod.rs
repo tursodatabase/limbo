@@ -9,9 +9,9 @@ use super::{
         update::emit_program_for_update,
     },
     expr::{
-        bind_and_rewrite_expr, emit_constraint_values_decode, emit_stored_column,
-        emit_table_column, emit_user_facing_column_value, translate_expr_no_constant_opt,
-        walk_expr, BindScope, NoConstantOptReason, WalkControl,
+        bind_and_rewrite_expr, emit_column_expression_form, emit_constraint_values_decode,
+        emit_stored_column, emit_table_column, translate_expr_no_constant_opt, walk_expr,
+        BindScope, NoConstantOptReason, WalkControl,
     },
     group_by::GroupByMetadata,
     main_loop::{LeftJoinMetadata, LoopLabels, RightJoinMetadata, SemiAntiJoinMetadata},
@@ -2551,7 +2551,7 @@ pub(crate) fn with_columns_in_registers<'a>(
         let register =
             if resolver.schema().column_has_decode(column, table.is_strict) && is_read(col_name) {
                 let decoded_reg = program.alloc_register();
-                emit_user_facing_column_value(
+                emit_column_expression_form(
                     program,
                     stored_reg,
                     decoded_reg,

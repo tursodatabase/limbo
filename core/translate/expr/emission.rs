@@ -426,7 +426,7 @@ pub(crate) fn seed_returning_row_image_in_cache<'a>(
         // user-facing value in a fresh register so RETURNING shows decoded
         // results — this is a no-op for regular columns.
         let decoded_reg = program.alloc_register();
-        emit_user_facing_column_value(
+        emit_column_expression_form(
             program,
             raw_reg,
             decoded_reg,

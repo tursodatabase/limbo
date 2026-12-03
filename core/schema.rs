@@ -431,6 +431,15 @@ impl ResolvedType {
             && self.decode_returns_value_unchanged()
     }
 
+    /// The form of a value of the type that expressions compute with: that
+    /// of the type, or of the type a domain is based on.
+    pub fn representation(&self) -> crate::types::Representation {
+        self.base_type()
+            .map_or(crate::types::Representation::Decoded, |type_def| {
+                type_def.representation
+            })
+    }
+
     /// Whether every type in the chain has no DECODE, or `DECODE value`.
     pub fn decode_returns_value_unchanged(&self) -> bool {
         self.chain
@@ -506,6 +515,9 @@ pub struct TypeDef {
     /// OUTPUT of the type (see `Type::output`). None for a domain, a user
     /// type and a STRUCT or UNION.
     pub output: Option<crate::types::TextOutput>,
+    /// The form of a value of the type that expressions compute with (see
+    /// `Type::representation`). A domain takes that of its base type.
+    pub representation: crate::types::Representation,
     /// The subscripts of the type (see `Type::subscript`). None for a domain,
     /// a user type and a STRUCT or UNION.
     pub subscript: Option<crate::types::Subscript>,
@@ -696,10 +708,12 @@ impl TypeDef {
     /// Whether ORDER BY and CREATE INDEX accept values of the type. A type
     /// with its own order sorts in it. Otherwise values sort by their stored
     /// value, which only keeps the order of the decoded values when the type
-    /// says so with OPERATOR '<' (or has no DECODE, so the two are the same).
+    /// says so with OPERATOR '<', or has no DECODE and computes with decoded
+    /// values, so the two are the same.
     pub fn is_sortable(&self) -> bool {
         self.ordering().is_some()
-            || self.decode().is_none()
+            || (self.decode().is_none()
+                && self.representation == crate::types::Representation::Decoded)
             || self.operators().iter().any(|op| op.op == "<")
     }
 
@@ -804,6 +818,12 @@ impl TypeDef {
             }
             (None, _) => stored,
         };
+        if ty.representation() == crate::types::Representation::Encoded && ty.decode().is_some() {
+            return Err(crate::LimboError::InternalError(format!(
+                "built-in type {} computes with stored values, so it must have no DECODE",
+                ty.name()
+            )));
+        }
         if ty.can_be_rowid_alias()
             && !(stored == BuiltinType::Integer && ty.encode().is_none() && ty.decode().is_none())
         {
@@ -890,6 +910,7 @@ impl TypeDef {
                     is_type_of_conditions: false,
                     casts_to_numbers_and_booleans: false,
                     output: None,
+                    representation: crate::types::Representation::Decoded,
                     subscript: None,
                     can_be_rowid_alias: false,
                     array_element: None,
@@ -931,6 +952,7 @@ impl TypeDef {
                     is_type_of_conditions: false,
                     casts_to_numbers_and_booleans: false,
                     output: None,
+                    representation: crate::types::Representation::Decoded,
                     subscript: None,
                     can_be_rowid_alias: false,
                     array_element: None,
@@ -966,6 +988,7 @@ impl TypeDef {
             is_type_of_conditions: ty.is_type_of_conditions(),
             casts_to_numbers_and_booleans: ty.casts_to_numbers_and_booleans(),
             output: ty.output(),
+            representation: ty.representation(),
             subscript: ty.subscript(),
             can_be_rowid_alias: ty.can_be_rowid_alias(),
             array_element: ty.array_element().map(str::to_string),
@@ -1010,6 +1033,7 @@ impl TypeDef {
             is_type_of_conditions: false,
             casts_to_numbers_and_booleans: false,
             output: None,
+            representation: crate::types::Representation::Decoded,
             subscript: None,
             can_be_rowid_alias: false,
             array_element: None,
@@ -2288,6 +2312,21 @@ impl Schema {
         self.resolve_type_unchecked(&type_def.name)
             .ok()??
             .ordering()
+    }
+
+    /// Whether ORDER BY and CREATE INDEX accept values of `type_def`. A domain
+    /// over a type that computes with stored values is as sortable as that
+    /// type.
+    pub fn type_is_sortable(&self, type_def: &TypeDef) -> bool {
+        if !type_def.is_domain {
+            return type_def.is_sortable();
+        }
+        self.resolve_type_unchecked(&type_def.name)
+            .ok()
+            .flatten()
+            .and_then(|resolved| resolved.base_type().cloned())
+            .filter(|base| base.representation == crate::types::Representation::Encoded)
+            .map_or_else(|| type_def.is_sortable(), |base| base.is_sortable())
     }
 
     /// Whether `type_def` is an enum type, or a domain over one.
@@ -9681,6 +9720,73 @@ impl Index {
 mod tests {
     use super::*;
     use crate::dialect::cannot_parse::DialectThatCannotParse;
+
+    #[derive(Debug)]
+    struct EncodedWithDecode;
+
+    impl crate::types::Type for EncodedWithDecode {
+        fn name(&self) -> &str {
+            "encoded_with_decode"
+        }
+
+        fn params(&self) -> std::vec::Vec<ast::TypeParam> {
+            std::vec![ast::TypeParam {
+                name: "value".to_string(),
+                ty: Some("any".to_string()),
+            }]
+        }
+
+        fn base(&self) -> &str {
+            "integer"
+        }
+
+        fn decode(&self) -> Option<crate::types::Conversion> {
+            Some(crate::types::Conversion::Unchanged)
+        }
+
+        fn representation(&self) -> crate::types::Representation {
+            crate::types::Representation::Encoded
+        }
+    }
+
+    #[derive(Debug)]
+    struct EncodedWithoutOrder;
+
+    impl crate::types::Type for EncodedWithoutOrder {
+        fn name(&self) -> &str {
+            "encoded_without_order"
+        }
+
+        fn params(&self) -> std::vec::Vec<ast::TypeParam> {
+            std::vec![ast::TypeParam {
+                name: "value".to_string(),
+                ty: Some("any".to_string()),
+            }]
+        }
+
+        fn base(&self) -> &str {
+            "text"
+        }
+
+        fn representation(&self) -> crate::types::Representation {
+            crate::types::Representation::Encoded
+        }
+    }
+
+    #[test]
+    fn a_type_that_computes_with_stored_values_is_sorted_only_if_it_says_so() {
+        let type_def = TypeDef::builtin(&EncodedWithoutOrder).unwrap();
+        assert!(!type_def.is_sortable());
+    }
+
+    #[test]
+    fn a_type_that_computes_with_stored_values_cannot_have_a_decode() {
+        let error = TypeDef::builtin(&EncodedWithDecode).unwrap_err();
+        assert!(
+            error.to_string().contains("must have no DECODE"),
+            "unexpected error: {error}"
+        );
+    }
 
     #[test]
     #[should_panic(expected = "kinds of type price were read before they were worked out")]

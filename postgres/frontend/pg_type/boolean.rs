@@ -4,7 +4,7 @@ use super::{FormatName, RegisteredType};
 use crate::error::sqlstate_error;
 use crate::functions::parse_pg_bool;
 use turso_core::ast;
-use turso_core::types::{Conversion, StorageClass, TextInput, TextOutput, Type};
+use turso_core::types::{Conversion, Representation, StorageClass, TextInput, TextOutput, Type};
 use turso_core::{Numeric, Result, Value};
 use turso_pg_parser::sqlstate::{SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_INVALID_TEXT_REPRESENTATION};
 
@@ -46,8 +46,8 @@ impl Type for Boolean {
         Some(Conversion::Function(bool_encode))
     }
 
-    fn decode(&self) -> Option<Conversion> {
-        Some(Conversion::Function(bool_decode))
+    fn representation(&self) -> Representation {
+        Representation::Encoded
     }
 
     fn cast(&self) -> Option<Conversion> {
@@ -125,14 +125,20 @@ fn bool_cast(value: &Value, _params: &[Value]) -> Result<Value> {
     }
 }
 
-/// 1 for a stored value that is true as a condition and 0 for another, as
-/// the boolean of core reads it.
-fn bool_decode(value: &Value, _params: &[Value]) -> Result<Value> {
-    Ok(Value::from_i64(i64::from(value.exec_if(false, false))))
-}
-
 impl RegisteredType for Boolean {
     fn format_name(&self) -> FormatName {
         FormatName::Plain("boolean")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boolean_computes_with_its_stored_value() {
+        assert_eq!(Boolean.representation(), Representation::Encoded);
+        assert!(Boolean.decode().is_none());
+        assert!(Boolean.output().is_some());
     }
 }

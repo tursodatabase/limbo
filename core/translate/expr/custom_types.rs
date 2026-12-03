@@ -1,6 +1,6 @@
 use super::*;
 use crate::schema::{ResolvedType, TypeDefKind};
-use crate::types::{Conversion, StorageClass, StrictType};
+use crate::types::{Conversion, Representation, StorageClass, StrictType};
 
 /// FIXME(pg-catalog): This types literals by the rules of SQLite: TRUE and FALSE are integer and 1.5 is real, where PostgreSQL types them boolean and numeric. The type decides whether an operator of a custom type encodes the literal to that type. A typed expression tree that gives literals the types of the dialect replaces this.
 /// Get the effective type name of a literal expression.
@@ -408,7 +408,7 @@ pub(crate) fn translate_untyped_operand_as(
     let constant_span = (!program.constant_span_is_open()).then(|| program.constant_span_start());
     translate_expr(program, referenced_tables, operand, reg, resolver)?;
     emit_untyped_operand_store(program, resolved, reg, resolver)?;
-    emit_decode(program, resolved, reg, resolver)?;
+    emit_expression_form(program, resolved, reg, resolver)?;
     if let Some(span) = constant_span {
         program.constant_span_end(span);
     }
@@ -574,18 +574,14 @@ pub(crate) fn emit_dml_expr_index_value(
     Ok(())
 }
 
-/// Emit bytecode that transforms a stored column value into its user-facing
-/// representation.
+/// Emit bytecode that turns a stored column value into the form expressions
+/// compute with.
 ///
 /// For regular columns this is a simple copy (or no-op when source == dest).
-/// For custom type columns with a DECODE function the decode expression is
-/// applied, converting the internal storage form back to the value the user
-/// expects to see.
-///
-/// Every code path that surfaces a stored column value to the user — SELECT,
-/// RETURNING, trigger OLD/NEW — should go through this function so decode
-/// logic lives in one place.
-pub(crate) fn emit_user_facing_column_value(
+/// A type that computes with decoded values has its DECODE applied. A type
+/// that computes with stored values keeps the stored value, and its OUTPUT
+/// writes the value where it is shown.
+pub(crate) fn emit_column_expression_form(
     program: &mut ProgramBuilder,
     source_reg: usize,
     dest_reg: usize,
@@ -606,7 +602,22 @@ pub(crate) fn emit_user_facing_column_value(
         return emit_array_decode(program, dest_reg, column, resolver);
     }
     if let Ok(Some(resolved)) = resolver.schema().resolve_type(&column.ty_str, is_strict) {
-        emit_decode(program, &resolved, dest_reg, resolver)?;
+        emit_expression_form(program, &resolved, dest_reg, resolver)?;
+    }
+    Ok(())
+}
+
+/// Emits the form of the value in `reg` that expressions compute with. A type
+/// that computes with stored values keeps the stored value. NULL is left as it
+/// is.
+pub(crate) fn emit_expression_form(
+    program: &mut ProgramBuilder,
+    resolved: &ResolvedType,
+    reg: usize,
+    resolver: &Resolver,
+) -> Result<()> {
+    if resolved.representation() == Representation::Decoded {
+        emit_decode_chain(program, resolved, reg, resolver)?;
     }
     Ok(())
 }
@@ -614,7 +625,7 @@ pub(crate) fn emit_user_facing_column_value(
 /// Emits the DECODE of each of `resolved`'s types on the stored value in
 /// `reg`, which turns it into the value a column of the type reads back. NULL
 /// is left as it is.
-pub(crate) fn emit_decode(
+fn emit_decode_chain(
     program: &mut ProgramBuilder,
     resolved: &ResolvedType,
     reg: usize,
@@ -1023,7 +1034,7 @@ pub(crate) fn emit_trigger_decode_registers(
                 return Ok(source_regs(i));
             }
             let decoded_reg = program.alloc_register();
-            emit_user_facing_column_value(
+            emit_column_expression_form(
                 program,
                 source_regs(i),
                 decoded_reg,
@@ -1069,7 +1080,7 @@ pub(crate) fn emit_constraint_values_decode(
             continue;
         }
         let decoded_reg = program.alloc_register();
-        emit_user_facing_column_value(
+        emit_column_expression_form(
             program,
             info.violation_regs[i],
             decoded_reg,
