@@ -13287,6 +13287,44 @@ fn test_switch_from_mvcc_to_wal_survives_power_loss() {
 }
 
 #[test]
+fn first_mvcc_switch_recovers_at_each_fsync() {
+    let path = "first-mvcc-switch.db";
+    let disk = Arc::new(UnreliableIo::new());
+    let io = Arc::new(QueuedIo::new_with_io(disk.clone()));
+    let db = Database::open_file(io.clone(), path, Arc::new(SqliteDialect)).unwrap();
+    let owner = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    owner.execute("CREATE TABLE t(v TEXT)").unwrap();
+    owner.execute("INSERT INTO t VALUES('w1')").unwrap();
+    let mut switch = owner.prepare("PRAGMA journal_mode=mvcc").unwrap();
+    let mut syncs = 0;
+    let mut modes = HashSet::default();
+    loop {
+        match switch.step().unwrap() {
+            StepResult::IO => {
+                let Some(event) = io.step_one().unwrap() else {
+                    continue;
+                };
+                if event.kind == QueuedIoOpKind::Sync {
+                    syncs += 1;
+                    let (_dir, conn) = disk.crash_now_and_recover(path).unwrap_or_else(|e| {
+                        panic!("reopen after sync {syncs} of {}: {e}", event.path)
+                    });
+                    assert_eq!(get_rows(&conn, "SELECT v FROM t")[0][0].to_string(), "w1");
+                    modes.insert(get_rows(&conn, "PRAGMA journal_mode")[0][0].to_string());
+                    assert_integrity_ok(&conn);
+                }
+            }
+            StepResult::Row => {}
+            StepResult::Done => break,
+            other => panic!("unexpected journal_mode outcome: {other:?}"),
+        }
+    }
+    assert!(modes.contains("wal") && modes.contains("mvcc"));
+}
+
+#[test]
 fn journal_mode_switch_back_to_mvcc_survives_power_loss() {
     let path = "switch-back-to-mvcc-power-loss.db";
     let io = Arc::new(UnreliableIo::new());
