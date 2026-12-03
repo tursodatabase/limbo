@@ -930,7 +930,7 @@ impl<A: alloc::ConcurrentAllocator, F: alloc::ConcurrentAllocator> Drop for Data
 }
 
 const CUSTOM_TYPES_REMOVED: &str =
-    "custom types were removed from SQLite mode, so the custom types flag is not accepted";
+    "the custom types flag is no longer supported: custom types were removed from SQLite mode. Remove the flag";
 
 impl Database {
     /// Returns true if this database is backed by MemoryIO.
