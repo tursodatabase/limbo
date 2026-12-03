@@ -1004,6 +1004,7 @@ pub(crate) fn plan_view(
         QueryDestination::ResultRows,
         connection,
     )?;
+    refuse_custom_types(&relational_plan, resolver.schema())?;
     unnest_correlated_subqueries(&mut relational_plan, resolver)?;
     // Lower the same optimized plan regular execution runs. Maintenance does
     // not depend on its access paths: no operator state depends on the order
@@ -1024,6 +1025,73 @@ pub(crate) fn plan_view(
         output_arity,
         version_marker,
     })
+}
+
+/// Fails when the view reads a column whose type was made by CREATE TYPE or
+/// CREATE DOMAIN, or casts to such a type. The maintenance of a view works on
+/// the values that a query reads, and those are not the values that a column
+/// of such a type stores or compares by.
+fn refuse_custom_types(plan: &Plan, schema: &crate::schema::Schema) -> Result<()> {
+    match plan {
+        Plan::Select(select) => refuse_custom_types_in_select(select, schema),
+        Plan::CompoundSelect {
+            left, right_most, ..
+        } => {
+            for (branch, _) in left {
+                refuse_custom_types_in_select(branch, schema)?;
+            }
+            refuse_custom_types_in_select(right_most, schema)
+        }
+        Plan::Delete(_) | Plan::Update(_) | Plan::RecursiveCte(_) => Ok(()),
+    }
+}
+
+fn refuse_custom_types_in_select(plan: &SelectPlan, schema: &crate::schema::Schema) -> Result<()> {
+    let is_custom = |type_name: &str, is_strict: bool| {
+        schema
+            .get_type_def(type_name, is_strict)
+            .is_some_and(|type_def| !type_def.is_builtin)
+    };
+    for table in plan.table_references.joined_tables() {
+        match &table.table {
+            crate::schema::Table::BTree(btree) => {
+                if let Some(column) = btree
+                    .columns()
+                    .iter()
+                    .find(|column| is_custom(&column.ty_str, btree.is_strict))
+                {
+                    return Err(LimboError::ParseError(format!(
+                        "materialized views over custom types are not supported: column {} of {} has type {}",
+                        column.name.as_deref().unwrap_or("?"),
+                        btree.name.as_str(),
+                        column.ty_str
+                    )));
+                }
+            }
+            crate::schema::Table::FromClauseSubquery(subquery) => {
+                refuse_custom_types(&subquery.plan, schema)?;
+            }
+            _ => {}
+        }
+    }
+    for column in &plan.result_columns {
+        walk_expr_with_subqueries(&column.expr, &mut |expr| {
+            if let ast::Expr::Cast {
+                type_name: Some(type_name),
+                ..
+            } = expr
+            {
+                if is_custom(&type_name.name, true) {
+                    return Err(LimboError::ParseError(format!(
+                        "materialized views over custom types are not supported: a cast to {}",
+                        type_name.name
+                    )));
+                }
+            }
+            Ok(WalkControl::Continue)
+        })?;
+    }
+    Ok(())
 }
 
 /// Turn every correlated subquery the regular planner can rewrite into a join
