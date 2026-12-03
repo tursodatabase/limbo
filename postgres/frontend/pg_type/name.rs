@@ -45,6 +45,10 @@ impl Type for Name {
     fn reads_as(&self) -> Option<StorageClass> {
         Some(StorageClass::Text)
     }
+
+    fn accepts_collate(&self) -> bool {
+        true
+    }
 }
 
 /// The name that `text` is, as `namein` reads it: the text cut before the

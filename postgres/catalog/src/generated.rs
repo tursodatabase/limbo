@@ -207,6 +207,8 @@ impl PgAggregate {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_aggregate_fnoid_index ON pg_aggregate(aggfnoid)",
     ];
+    /// The columns of `pg_aggregate` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &[];
     /// The built-in row whose `aggfnoid` is `aggfnoid`.
     pub fn by_aggfnoid(aggfnoid: Oid) -> Option<&'static PgAggregate> {
         let position = PG_AGGREGATE
@@ -236,6 +238,7 @@ impl CatalogTable for PgAggregate {
     const OID: Oid = 2600;
     const CREATE_SQL: &'static str = PgAggregate::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgAggregate::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgAggregate::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_AGGREGATE_CATALOG.rows;
 }
 
@@ -266,6 +269,8 @@ impl PgAm {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_am_name_index ON pg_am(amname)",
     ];
+    /// The columns of `pg_am` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &["amname"];
     /// The built-in row whose `oid` is `oid`.
     pub fn by_oid(oid: Oid) -> Option<&'static PgAm> {
         let position = PG_AM.binary_search_by_key(&oid, |row| row.oid).ok()?;
@@ -293,6 +298,7 @@ impl CatalogTable for PgAm {
     const OID: Oid = 2601;
     const CREATE_SQL: &'static str = PgAm::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgAm::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgAm::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_AM_CATALOG.rows;
 }
 
@@ -1267,6 +1273,8 @@ impl PgAmop {
         "CREATE UNIQUE INDEX pg_amop_fam_strat_index ON pg_amop(amopfamily, amoplefttype, amoprighttype, amopstrategy)",
         "CREATE UNIQUE INDEX pg_amop_opr_fam_index ON pg_amop(amopopr, amoppurpose, amopfamily)",
     ];
+    /// The columns of `pg_amop` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &[];
     /// The built-in row whose `oid` is `oid`.
     pub fn by_oid(oid: Oid) -> Option<&'static PgAmop> {
         let position = PG_AMOP.binary_search_by_key(&oid, |row| row.oid).ok()?;
@@ -1294,6 +1302,7 @@ impl CatalogTable for PgAmop {
     const OID: Oid = 2602;
     const CREATE_SQL: &'static str = PgAmop::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgAmop::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgAmop::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_AMOP_CATALOG.rows;
 }
 
@@ -2033,6 +2042,8 @@ impl PgAmproc {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_amproc_fam_proc_index ON pg_amproc(amprocfamily, amproclefttype, amprocrighttype, amprocnum)",
     ];
+    /// The columns of `pg_amproc` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &[];
     /// The built-in row whose `oid` is `oid`.
     pub fn by_oid(oid: Oid) -> Option<&'static PgAmproc> {
         let position = PG_AMPROC.binary_search_by_key(&oid, |row| row.oid).ok()?;
@@ -2060,6 +2071,7 @@ impl CatalogTable for PgAmproc {
     const OID: Oid = 2603;
     const CREATE_SQL: &'static str = PgAmproc::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgAmproc::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgAmproc::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_AMPROC_CATALOG.rows;
 }
 
@@ -2083,6 +2095,8 @@ impl PgAttrdef {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_attrdef_adrelid_adnum_index ON pg_attrdef(adrelid, adnum)",
     ];
+    /// The columns of `pg_attrdef` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &[];
     /// The built-in row whose `oid` is `oid`.
     pub fn by_oid(oid: Oid) -> Option<&'static PgAttrdef> {
         let position = PG_ATTRDEF.binary_search_by_key(&oid, |row| row.oid).ok()?;
@@ -2110,6 +2124,7 @@ impl CatalogTable for PgAttrdef {
     const OID: Oid = 2604;
     const CREATE_SQL: &'static str = PgAttrdef::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgAttrdef::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgAttrdef::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_ATTRDEF_CATALOG.rows;
 }
 
@@ -2155,6 +2170,8 @@ impl PgAttribute {
         "CREATE UNIQUE INDEX pg_attribute_relid_attnam_index ON pg_attribute(attrelid, attname)",
         "CREATE UNIQUE INDEX pg_attribute_relid_attnum_index ON pg_attribute(attrelid, attnum)",
     ];
+    /// The columns of `pg_attribute` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &["attname"];
 }
 
 impl CatalogRow for PgAttribute {
@@ -2177,6 +2194,7 @@ impl CatalogTable for PgAttribute {
     const OID: Oid = 1249;
     const CREATE_SQL: &'static str = PgAttribute::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgAttribute::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgAttribute::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_ATTRIBUTE_CATALOG.rows;
 }
 
@@ -2205,6 +2223,8 @@ impl PgAuthMembers {
         "CREATE UNIQUE INDEX pg_auth_members_member_role_index ON pg_auth_members(member, roleid, grantor)",
         "CREATE INDEX pg_auth_members_grantor_index ON pg_auth_members(grantor)",
     ];
+    /// The columns of `pg_auth_members` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &[];
     /// The built-in row whose `oid` is `oid`.
     pub fn by_oid(oid: Oid) -> Option<&'static PgAuthMembers> {
         let position = PG_AUTH_MEMBERS.binary_search_by_key(&oid, |row| row.oid).ok()?;
@@ -2232,6 +2252,7 @@ impl CatalogTable for PgAuthMembers {
     const OID: Oid = 1261;
     const CREATE_SQL: &'static str = PgAuthMembers::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgAuthMembers::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgAuthMembers::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_AUTH_MEMBERS_CATALOG.rows;
 }
 
@@ -2280,6 +2301,8 @@ impl PgAuthid {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_authid_rolname_index ON pg_authid(rolname)",
     ];
+    /// The columns of `pg_authid` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &["rolname"];
     /// The built-in row whose `oid` is `oid`.
     pub fn by_oid(oid: Oid) -> Option<&'static PgAuthid> {
         let position = PG_AUTHID.binary_search_by_key(&oid, |row| row.oid).ok()?;
@@ -2307,6 +2330,7 @@ impl CatalogTable for PgAuthid {
     const OID: Oid = 1260;
     const CREATE_SQL: &'static str = PgAuthid::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgAuthid::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgAuthid::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_AUTHID_CATALOG.rows;
 }
 
@@ -2567,6 +2591,8 @@ impl PgCast {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_cast_source_target_index ON pg_cast(castsource, casttarget)",
     ];
+    /// The columns of `pg_cast` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &[];
     /// The built-in row whose `oid` is `oid`.
     pub fn by_oid(oid: Oid) -> Option<&'static PgCast> {
         let position = PG_CAST.binary_search_by_key(&oid, |row| row.oid).ok()?;
@@ -2594,6 +2620,7 @@ impl CatalogTable for PgCast {
     const OID: Oid = 2605;
     const CREATE_SQL: &'static str = PgCast::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgCast::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgCast::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_CAST_CATALOG.rows;
 }
 
@@ -2648,6 +2675,8 @@ impl PgClass {
         "CREATE UNIQUE INDEX pg_class_relname_nsp_index ON pg_class(relname, relnamespace)",
         "CREATE INDEX pg_class_tblspc_relfilenode_index ON pg_class(reltablespace, relfilenode)",
     ];
+    /// The columns of `pg_class` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &["relname"];
     /// The built-in row whose `oid` is `oid`.
     pub fn by_oid(oid: Oid) -> Option<&'static PgClass> {
         let position = PG_CLASS.binary_search_by_key(&oid, |row| row.oid).ok()?;
@@ -2675,6 +2704,7 @@ impl CatalogTable for PgClass {
     const OID: Oid = 1259;
     const CREATE_SQL: &'static str = PgClass::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgClass::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgClass::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_CLASS_CATALOG.rows;
 }
 
@@ -2713,6 +2743,8 @@ impl PgCollation {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_collation_name_enc_nsp_index ON pg_collation(collname, collencoding, collnamespace)",
     ];
+    /// The columns of `pg_collation` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &["collname"];
     /// The built-in row whose `oid` is `oid`.
     pub fn by_oid(oid: Oid) -> Option<&'static PgCollation> {
         let position = PG_COLLATION.binary_search_by_key(&oid, |row| row.oid).ok()?;
@@ -2740,6 +2772,7 @@ impl CatalogTable for PgCollation {
     const OID: Oid = 3456;
     const CREATE_SQL: &'static str = PgCollation::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgCollation::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgCollation::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_COLLATION_CATALOG.rows;
 }
 
@@ -2790,6 +2823,8 @@ impl PgConstraint {
         "CREATE INDEX pg_constraint_contypid_index ON pg_constraint(contypid)",
         "CREATE INDEX pg_constraint_conparentid_index ON pg_constraint(conparentid)",
     ];
+    /// The columns of `pg_constraint` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &["conname"];
     /// The built-in row whose `oid` is `oid`.
     pub fn by_oid(oid: Oid) -> Option<&'static PgConstraint> {
         let position = PG_CONSTRAINT.binary_search_by_key(&oid, |row| row.oid).ok()?;
@@ -2817,6 +2852,7 @@ impl CatalogTable for PgConstraint {
     const OID: Oid = 2606;
     const CREATE_SQL: &'static str = PgConstraint::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgConstraint::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgConstraint::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_CONSTRAINT_CATALOG.rows;
 }
 
@@ -2973,6 +3009,8 @@ impl PgConversion {
         "CREATE UNIQUE INDEX pg_conversion_default_index ON pg_conversion(connamespace, conforencoding, contoencoding, oid)",
         "CREATE UNIQUE INDEX pg_conversion_name_nsp_index ON pg_conversion(conname, connamespace)",
     ];
+    /// The columns of `pg_conversion` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &["conname"];
     /// The built-in row whose `oid` is `oid`.
     pub fn by_oid(oid: Oid) -> Option<&'static PgConversion> {
         let position = PG_CONVERSION.binary_search_by_key(&oid, |row| row.oid).ok()?;
@@ -3000,6 +3038,7 @@ impl CatalogTable for PgConversion {
     const OID: Oid = 2607;
     const CREATE_SQL: &'static str = PgConversion::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgConversion::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgConversion::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_CONVERSION_CATALOG.rows;
 }
 
@@ -3037,6 +3076,8 @@ impl PgDatabase {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_database_datname_index ON pg_database(datname)",
     ];
+    /// The columns of `pg_database` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &["datname"];
     /// The built-in row whose `oid` is `oid`.
     pub fn by_oid(oid: Oid) -> Option<&'static PgDatabase> {
         let position = PG_DATABASE.binary_search_by_key(&oid, |row| row.oid).ok()?;
@@ -3064,6 +3105,7 @@ impl CatalogTable for PgDatabase {
     const OID: Oid = 1262;
     const CREATE_SQL: &'static str = PgDatabase::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgDatabase::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgDatabase::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_DATABASE_CATALOG.rows;
 }
 
@@ -3086,6 +3128,8 @@ impl PgDbRoleSetting {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_db_role_setting_databaseid_rol_index ON pg_db_role_setting(setdatabase, setrole)",
     ];
+    /// The columns of `pg_db_role_setting` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &[];
 }
 
 impl CatalogRow for PgDbRoleSetting {
@@ -3108,6 +3152,7 @@ impl CatalogTable for PgDbRoleSetting {
     const OID: Oid = 2964;
     const CREATE_SQL: &'static str = PgDbRoleSetting::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgDbRoleSetting::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgDbRoleSetting::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_DB_ROLE_SETTING_CATALOG.rows;
 }
 
@@ -3132,6 +3177,8 @@ impl PgDefaultAcl {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_default_acl_role_nsp_obj_index ON pg_default_acl(defaclrole, defaclnamespace, defaclobjtype)",
     ];
+    /// The columns of `pg_default_acl` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &[];
     /// The built-in row whose `oid` is `oid`.
     pub fn by_oid(oid: Oid) -> Option<&'static PgDefaultAcl> {
         let position = PG_DEFAULT_ACL.binary_search_by_key(&oid, |row| row.oid).ok()?;
@@ -3159,6 +3206,7 @@ impl CatalogTable for PgDefaultAcl {
     const OID: Oid = 826;
     const CREATE_SQL: &'static str = PgDefaultAcl::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgDefaultAcl::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgDefaultAcl::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_DEFAULT_ACL_CATALOG.rows;
 }
 
@@ -3186,6 +3234,8 @@ impl PgDepend {
         "CREATE INDEX pg_depend_depender_index ON pg_depend(classid, objid, objsubid)",
         "CREATE INDEX pg_depend_reference_index ON pg_depend(refclassid, refobjid, refobjsubid)",
     ];
+    /// The columns of `pg_depend` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &[];
 }
 
 impl CatalogRow for PgDepend {
@@ -3208,6 +3258,7 @@ impl CatalogTable for PgDepend {
     const OID: Oid = 2608;
     const CREATE_SQL: &'static str = PgDepend::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgDepend::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgDepend::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_DEPEND_CATALOG.rows;
 }
 
@@ -6906,6 +6957,8 @@ impl PgDescription {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_description_o_c_o_index ON pg_description(objoid, classoid, objsubid)",
     ];
+    /// The columns of `pg_description` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &[];
 }
 
 impl CatalogRow for PgDescription {
@@ -6928,6 +6981,7 @@ impl CatalogTable for PgDescription {
     const OID: Oid = 2609;
     const CREATE_SQL: &'static str = PgDescription::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgDescription::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgDescription::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_DESCRIPTION_CATALOG.rows;
 }
 
@@ -6952,6 +7006,8 @@ impl PgEnum {
         "CREATE UNIQUE INDEX pg_enum_typid_label_index ON pg_enum(enumtypid, enumlabel)",
         "CREATE UNIQUE INDEX pg_enum_typid_sortorder_index ON pg_enum(enumtypid, enumsortorder)",
     ];
+    /// The columns of `pg_enum` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &["enumlabel"];
     /// The built-in row whose `oid` is `oid`.
     pub fn by_oid(oid: Oid) -> Option<&'static PgEnum> {
         let position = PG_ENUM.binary_search_by_key(&oid, |row| row.oid).ok()?;
@@ -6979,6 +7035,7 @@ impl CatalogTable for PgEnum {
     const OID: Oid = 3501;
     const CREATE_SQL: &'static str = PgEnum::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgEnum::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgEnum::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_ENUM_CATALOG.rows;
 }
 
@@ -7005,6 +7062,8 @@ impl PgEventTrigger {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_event_trigger_evtname_index ON pg_event_trigger(evtname)",
     ];
+    /// The columns of `pg_event_trigger` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &["evtname", "evtevent"];
     /// The built-in row whose `oid` is `oid`.
     pub fn by_oid(oid: Oid) -> Option<&'static PgEventTrigger> {
         let position = PG_EVENT_TRIGGER.binary_search_by_key(&oid, |row| row.oid).ok()?;
@@ -7032,6 +7091,7 @@ impl CatalogTable for PgEventTrigger {
     const OID: Oid = 3466;
     const CREATE_SQL: &'static str = PgEventTrigger::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgEventTrigger::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgEventTrigger::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_EVENT_TRIGGER_CATALOG.rows;
 }
 
@@ -7059,6 +7119,8 @@ impl PgExtension {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_extension_name_index ON pg_extension(extname)",
     ];
+    /// The columns of `pg_extension` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &["extname"];
     /// The built-in row whose `oid` is `oid`.
     pub fn by_oid(oid: Oid) -> Option<&'static PgExtension> {
         let position = PG_EXTENSION.binary_search_by_key(&oid, |row| row.oid).ok()?;
@@ -7086,6 +7148,7 @@ impl CatalogTable for PgExtension {
     const OID: Oid = 3079;
     const CREATE_SQL: &'static str = PgExtension::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgExtension::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgExtension::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_EXTENSION_CATALOG.rows;
 }
 
@@ -7112,6 +7175,8 @@ impl PgForeignDataWrapper {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_foreign_data_wrapper_name_index ON pg_foreign_data_wrapper(fdwname)",
     ];
+    /// The columns of `pg_foreign_data_wrapper` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &["fdwname"];
     /// The built-in row whose `oid` is `oid`.
     pub fn by_oid(oid: Oid) -> Option<&'static PgForeignDataWrapper> {
         let position = PG_FOREIGN_DATA_WRAPPER
@@ -7141,6 +7206,7 @@ impl CatalogTable for PgForeignDataWrapper {
     const OID: Oid = 2328;
     const CREATE_SQL: &'static str = PgForeignDataWrapper::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgForeignDataWrapper::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgForeignDataWrapper::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_FOREIGN_DATA_WRAPPER_CATALOG.rows;
 }
 
@@ -7168,6 +7234,8 @@ impl PgForeignServer {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_foreign_server_name_index ON pg_foreign_server(srvname)",
     ];
+    /// The columns of `pg_foreign_server` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &["srvname"];
     /// The built-in row whose `oid` is `oid`.
     pub fn by_oid(oid: Oid) -> Option<&'static PgForeignServer> {
         let position = PG_FOREIGN_SERVER.binary_search_by_key(&oid, |row| row.oid).ok()?;
@@ -7195,6 +7263,7 @@ impl CatalogTable for PgForeignServer {
     const OID: Oid = 1417;
     const CREATE_SQL: &'static str = PgForeignServer::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgForeignServer::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgForeignServer::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_FOREIGN_SERVER_CATALOG.rows;
 }
 
@@ -7217,6 +7286,8 @@ impl PgForeignTable {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_foreign_table_relid_index ON pg_foreign_table(ftrelid)",
     ];
+    /// The columns of `pg_foreign_table` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &[];
     /// The built-in row whose `ftrelid` is `ftrelid`.
     pub fn by_ftrelid(ftrelid: Oid) -> Option<&'static PgForeignTable> {
         let position = PG_FOREIGN_TABLE
@@ -7246,6 +7317,7 @@ impl CatalogTable for PgForeignTable {
     const OID: Oid = 3118;
     const CREATE_SQL: &'static str = PgForeignTable::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgForeignTable::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgForeignTable::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_FOREIGN_TABLE_CATALOG.rows;
 }
 
@@ -7287,6 +7359,8 @@ impl PgIndex {
         "CREATE INDEX pg_index_indrelid_index ON pg_index(indrelid)",
         "CREATE UNIQUE INDEX pg_index_indexrelid_index ON pg_index(indexrelid)",
     ];
+    /// The columns of `pg_index` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &[];
     /// The built-in row whose `indexrelid` is `indexrelid`.
     pub fn by_indexrelid(indexrelid: Oid) -> Option<&'static PgIndex> {
         let position = PG_INDEX
@@ -7316,6 +7390,7 @@ impl CatalogTable for PgIndex {
     const OID: Oid = 2610;
     const CREATE_SQL: &'static str = PgIndex::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgIndex::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgIndex::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_INDEX_CATALOG.rows;
 }
 
@@ -7340,6 +7415,8 @@ impl PgInherits {
         "CREATE UNIQUE INDEX pg_inherits_relid_seqno_index ON pg_inherits(inhrelid, inhseqno)",
         "CREATE INDEX pg_inherits_parent_index ON pg_inherits(inhparent)",
     ];
+    /// The columns of `pg_inherits` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &[];
 }
 
 impl CatalogRow for PgInherits {
@@ -7362,6 +7439,7 @@ impl CatalogTable for PgInherits {
     const OID: Oid = 2611;
     const CREATE_SQL: &'static str = PgInherits::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgInherits::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgInherits::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_INHERITS_CATALOG.rows;
 }
 
@@ -7386,6 +7464,8 @@ impl PgInitPrivs {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_init_privs_o_c_o_index ON pg_init_privs(objoid, classoid, objsubid)",
     ];
+    /// The columns of `pg_init_privs` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &[];
 }
 
 impl CatalogRow for PgInitPrivs {
@@ -7408,6 +7488,7 @@ impl CatalogTable for PgInitPrivs {
     const OID: Oid = 3394;
     const CREATE_SQL: &'static str = PgInitPrivs::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgInitPrivs::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgInitPrivs::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_INIT_PRIVS_CATALOG.rows;
 }
 
@@ -7439,6 +7520,8 @@ impl PgLanguage {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_language_name_index ON pg_language(lanname)",
     ];
+    /// The columns of `pg_language` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &["lanname"];
     /// The built-in row whose `oid` is `oid`.
     pub fn by_oid(oid: Oid) -> Option<&'static PgLanguage> {
         let position = PG_LANGUAGE.binary_search_by_key(&oid, |row| row.oid).ok()?;
@@ -7466,6 +7549,7 @@ impl CatalogTable for PgLanguage {
     const OID: Oid = 2612;
     const CREATE_SQL: &'static str = PgLanguage::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgLanguage::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgLanguage::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_LANGUAGE_CATALOG.rows;
 }
 
@@ -7488,6 +7572,8 @@ impl PgLargeobject {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_largeobject_loid_pn_index ON pg_largeobject(loid, pageno)",
     ];
+    /// The columns of `pg_largeobject` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &[];
 }
 
 impl CatalogRow for PgLargeobject {
@@ -7510,6 +7596,7 @@ impl CatalogTable for PgLargeobject {
     const OID: Oid = 2613;
     const CREATE_SQL: &'static str = PgLargeobject::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgLargeobject::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgLargeobject::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_LARGEOBJECT_CATALOG.rows;
 }
 
@@ -7530,6 +7617,8 @@ impl PgLargeobjectMetadata {
     pub const CREATE_SQL: &'static str = "CREATE TABLE pg_largeobject_metadata(oid INTEGER PRIMARY KEY, lomowner INTEGER NOT NULL, lomacl TEXT)";
     /// The `CREATE INDEX` statements of `pg_largeobject_metadata` in SQLite syntax: one for each index of `postgres.bki`, except the unique index on `oid`, which the `INTEGER PRIMARY KEY` replaces.
     pub const INDEX_SQL: &'static [&'static str] = &[];
+    /// The columns of `pg_largeobject_metadata` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &[];
     /// The built-in row whose `oid` is `oid`.
     pub fn by_oid(oid: Oid) -> Option<&'static PgLargeobjectMetadata> {
         let position = PG_LARGEOBJECT_METADATA
@@ -7559,6 +7648,7 @@ impl CatalogTable for PgLargeobjectMetadata {
     const OID: Oid = 2995;
     const CREATE_SQL: &'static str = PgLargeobjectMetadata::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgLargeobjectMetadata::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgLargeobjectMetadata::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_LARGEOBJECT_METADATA_CATALOG.rows;
 }
 
@@ -7585,6 +7675,8 @@ impl PgNamespace {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_namespace_nspname_index ON pg_namespace(nspname)",
     ];
+    /// The columns of `pg_namespace` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &["nspname"];
     /// The built-in row whose `oid` is `oid`.
     pub fn by_oid(oid: Oid) -> Option<&'static PgNamespace> {
         let position = PG_NAMESPACE.binary_search_by_key(&oid, |row| row.oid).ok()?;
@@ -7612,6 +7704,7 @@ impl CatalogTable for PgNamespace {
     const OID: Oid = 2615;
     const CREATE_SQL: &'static str = PgNamespace::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgNamespace::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgNamespace::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_NAMESPACE_CATALOG.rows;
 }
 
@@ -7817,6 +7910,8 @@ impl PgOpclass {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_opclass_am_name_nsp_index ON pg_opclass(opcmethod, opcname, opcnamespace)",
     ];
+    /// The columns of `pg_opclass` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &["opcname"];
     /// The built-in row whose `oid` is `oid`.
     pub fn by_oid(oid: Oid) -> Option<&'static PgOpclass> {
         let position = PG_OPCLASS.binary_search_by_key(&oid, |row| row.oid).ok()?;
@@ -7844,6 +7939,7 @@ impl CatalogTable for PgOpclass {
     const OID: Oid = 2616;
     const CREATE_SQL: &'static str = PgOpclass::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgOpclass::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgOpclass::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_OPCLASS_CATALOG.rows;
 }
 
@@ -8677,6 +8773,8 @@ impl PgOperator {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_operator_oprname_l_r_n_index ON pg_operator(oprname, oprleft, oprright, oprnamespace)",
     ];
+    /// The columns of `pg_operator` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &["oprname"];
     /// The built-in row whose `oid` is `oid`.
     pub fn by_oid(oid: Oid) -> Option<&'static PgOperator> {
         let position = PG_OPERATOR.binary_search_by_key(&oid, |row| row.oid).ok()?;
@@ -8704,6 +8802,7 @@ impl CatalogTable for PgOperator {
     const OID: Oid = 2617;
     const CREATE_SQL: &'static str = PgOperator::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgOperator::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgOperator::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_OPERATOR_CATALOG.rows;
 }
 
@@ -8874,6 +8973,8 @@ impl PgOpfamily {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_opfamily_am_name_nsp_index ON pg_opfamily(opfmethod, opfname, opfnamespace)",
     ];
+    /// The columns of `pg_opfamily` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &["opfname"];
     /// The built-in row whose `oid` is `oid`.
     pub fn by_oid(oid: Oid) -> Option<&'static PgOpfamily> {
         let position = PG_OPFAMILY.binary_search_by_key(&oid, |row| row.oid).ok()?;
@@ -8901,6 +9002,7 @@ impl CatalogTable for PgOpfamily {
     const OID: Oid = 2753;
     const CREATE_SQL: &'static str = PgOpfamily::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgOpfamily::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgOpfamily::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_OPFAMILY_CATALOG.rows;
 }
 
@@ -8923,6 +9025,8 @@ impl PgParameterAcl {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_parameter_acl_parname_index ON pg_parameter_acl(parname)",
     ];
+    /// The columns of `pg_parameter_acl` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &[];
     /// The built-in row whose `oid` is `oid`.
     pub fn by_oid(oid: Oid) -> Option<&'static PgParameterAcl> {
         let position = PG_PARAMETER_ACL.binary_search_by_key(&oid, |row| row.oid).ok()?;
@@ -8950,6 +9054,7 @@ impl CatalogTable for PgParameterAcl {
     const OID: Oid = 6243;
     const CREATE_SQL: &'static str = PgParameterAcl::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgParameterAcl::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgParameterAcl::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_PARAMETER_ACL_CATALOG.rows;
 }
 
@@ -8977,6 +9082,8 @@ impl PgPartitionedTable {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_partitioned_table_partrelid_index ON pg_partitioned_table(partrelid)",
     ];
+    /// The columns of `pg_partitioned_table` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &[];
     /// The built-in row whose `partrelid` is `partrelid`.
     pub fn by_partrelid(partrelid: Oid) -> Option<&'static PgPartitionedTable> {
         let position = PG_PARTITIONED_TABLE
@@ -9006,6 +9113,7 @@ impl CatalogTable for PgPartitionedTable {
     const OID: Oid = 3350;
     const CREATE_SQL: &'static str = PgPartitionedTable::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgPartitionedTable::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgPartitionedTable::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_PARTITIONED_TABLE_CATALOG.rows;
 }
 
@@ -9033,6 +9141,8 @@ impl PgPolicy {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_policy_polrelid_polname_index ON pg_policy(polrelid, polname)",
     ];
+    /// The columns of `pg_policy` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &["polname"];
     /// The built-in row whose `oid` is `oid`.
     pub fn by_oid(oid: Oid) -> Option<&'static PgPolicy> {
         let position = PG_POLICY.binary_search_by_key(&oid, |row| row.oid).ok()?;
@@ -9060,6 +9170,7 @@ impl CatalogTable for PgPolicy {
     const OID: Oid = 3256;
     const CREATE_SQL: &'static str = PgPolicy::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgPolicy::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgPolicy::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_POLICY_CATALOG.rows;
 }
 
@@ -12506,6 +12617,8 @@ impl PgProc {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_proc_proname_args_nsp_index ON pg_proc(proname, proargtypes, pronamespace)",
     ];
+    /// The columns of `pg_proc` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &["proname"];
     /// The built-in row whose `oid` is `oid`.
     pub fn by_oid(oid: Oid) -> Option<&'static PgProc> {
         let position = PG_PROC.binary_search_by_key(&oid, |row| row.oid).ok()?;
@@ -12533,6 +12646,7 @@ impl CatalogTable for PgProc {
     const OID: Oid = 1255;
     const CREATE_SQL: &'static str = PgProc::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgProc::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgProc::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_PROC_CATALOG.rows;
 }
 
@@ -12562,6 +12676,8 @@ impl PgPublication {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_publication_pubname_index ON pg_publication(pubname)",
     ];
+    /// The columns of `pg_publication` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &["pubname"];
     /// The built-in row whose `oid` is `oid`.
     pub fn by_oid(oid: Oid) -> Option<&'static PgPublication> {
         let position = PG_PUBLICATION.binary_search_by_key(&oid, |row| row.oid).ok()?;
@@ -12589,6 +12705,7 @@ impl CatalogTable for PgPublication {
     const OID: Oid = 6104;
     const CREATE_SQL: &'static str = PgPublication::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgPublication::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgPublication::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_PUBLICATION_CATALOG.rows;
 }
 
@@ -12611,6 +12728,8 @@ impl PgPublicationNamespace {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_publication_namespace_pnnspid_pnpubid_index ON pg_publication_namespace(pnnspid, pnpubid)",
     ];
+    /// The columns of `pg_publication_namespace` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &[];
     /// The built-in row whose `oid` is `oid`.
     pub fn by_oid(oid: Oid) -> Option<&'static PgPublicationNamespace> {
         let position = PG_PUBLICATION_NAMESPACE
@@ -12640,6 +12759,7 @@ impl CatalogTable for PgPublicationNamespace {
     const OID: Oid = 6237;
     const CREATE_SQL: &'static str = PgPublicationNamespace::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgPublicationNamespace::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgPublicationNamespace::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_PUBLICATION_NAMESPACE_CATALOG.rows;
 }
 
@@ -12665,6 +12785,8 @@ impl PgPublicationRel {
         "CREATE UNIQUE INDEX pg_publication_rel_prrelid_prpubid_index ON pg_publication_rel(prrelid, prpubid)",
         "CREATE INDEX pg_publication_rel_prpubid_index ON pg_publication_rel(prpubid)",
     ];
+    /// The columns of `pg_publication_rel` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &[];
     /// The built-in row whose `oid` is `oid`.
     pub fn by_oid(oid: Oid) -> Option<&'static PgPublicationRel> {
         let position = PG_PUBLICATION_REL
@@ -12694,6 +12816,7 @@ impl CatalogTable for PgPublicationRel {
     const OID: Oid = 6106;
     const CREATE_SQL: &'static str = PgPublicationRel::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgPublicationRel::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgPublicationRel::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_PUBLICATION_REL_CATALOG.rows;
 }
 
@@ -12727,6 +12850,8 @@ impl PgRange {
         "CREATE UNIQUE INDEX pg_range_rngtypid_index ON pg_range(rngtypid)",
         "CREATE UNIQUE INDEX pg_range_rngmultitypid_index ON pg_range(rngmultitypid)",
     ];
+    /// The columns of `pg_range` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &[];
     /// The built-in row whose `rngtypid` is `rngtypid`.
     pub fn by_rngtypid(rngtypid: Oid) -> Option<&'static PgRange> {
         let position = PG_RANGE
@@ -12756,6 +12881,7 @@ impl CatalogTable for PgRange {
     const OID: Oid = 3541;
     const CREATE_SQL: &'static str = PgRange::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgRange::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgRange::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_RANGE_CATALOG.rows;
 }
 
@@ -12778,6 +12904,8 @@ impl PgReplicationOrigin {
         "CREATE UNIQUE INDEX pg_replication_origin_roiident_index ON pg_replication_origin(roident)",
         "CREATE UNIQUE INDEX pg_replication_origin_roname_index ON pg_replication_origin(roname)",
     ];
+    /// The columns of `pg_replication_origin` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &[];
     /// The built-in row whose `roident` is `roident`.
     pub fn by_roident(roident: Oid) -> Option<&'static PgReplicationOrigin> {
         let position = PG_REPLICATION_ORIGIN
@@ -12807,6 +12935,7 @@ impl CatalogTable for PgReplicationOrigin {
     const OID: Oid = 6000;
     const CREATE_SQL: &'static str = PgReplicationOrigin::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgReplicationOrigin::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgReplicationOrigin::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_REPLICATION_ORIGIN_CATALOG.rows;
 }
 
@@ -12834,6 +12963,8 @@ impl PgRewrite {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_rewrite_rel_rulename_index ON pg_rewrite(ev_class, rulename)",
     ];
+    /// The columns of `pg_rewrite` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &["rulename"];
     /// The built-in row whose `oid` is `oid`.
     pub fn by_oid(oid: Oid) -> Option<&'static PgRewrite> {
         let position = PG_REWRITE.binary_search_by_key(&oid, |row| row.oid).ok()?;
@@ -12861,6 +12992,7 @@ impl CatalogTable for PgRewrite {
     const OID: Oid = 2618;
     const CREATE_SQL: &'static str = PgRewrite::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgRewrite::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgRewrite::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_REWRITE_CATALOG.rows;
 }
 
@@ -12885,6 +13017,8 @@ impl PgSeclabel {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_seclabel_object_index ON pg_seclabel(objoid, classoid, objsubid, provider)",
     ];
+    /// The columns of `pg_seclabel` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &[];
 }
 
 impl CatalogRow for PgSeclabel {
@@ -12907,6 +13041,7 @@ impl CatalogTable for PgSeclabel {
     const OID: Oid = 3596;
     const CREATE_SQL: &'static str = PgSeclabel::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgSeclabel::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgSeclabel::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_SECLABEL_CATALOG.rows;
 }
 
@@ -12934,6 +13069,8 @@ impl PgSequence {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_sequence_seqrelid_index ON pg_sequence(seqrelid)",
     ];
+    /// The columns of `pg_sequence` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &[];
     /// The built-in row whose `seqrelid` is `seqrelid`.
     pub fn by_seqrelid(seqrelid: Oid) -> Option<&'static PgSequence> {
         let position = PG_SEQUENCE
@@ -12963,6 +13100,7 @@ impl CatalogTable for PgSequence {
     const OID: Oid = 2224;
     const CREATE_SQL: &'static str = PgSequence::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgSequence::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgSequence::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_SEQUENCE_CATALOG.rows;
 }
 
@@ -12990,6 +13128,8 @@ impl PgShdepend {
         "CREATE INDEX pg_shdepend_depender_index ON pg_shdepend(dbid, classid, objid, objsubid)",
         "CREATE INDEX pg_shdepend_reference_index ON pg_shdepend(refclassid, refobjid)",
     ];
+    /// The columns of `pg_shdepend` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &[];
 }
 
 impl CatalogRow for PgShdepend {
@@ -13012,6 +13152,7 @@ impl CatalogTable for PgShdepend {
     const OID: Oid = 1214;
     const CREATE_SQL: &'static str = PgShdepend::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgShdepend::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgShdepend::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_SHDEPEND_CATALOG.rows;
 }
 
@@ -13035,6 +13176,8 @@ impl PgShdescription {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_shdescription_o_c_index ON pg_shdescription(objoid, classoid)",
     ];
+    /// The columns of `pg_shdescription` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &[];
 }
 
 impl CatalogRow for PgShdescription {
@@ -13057,6 +13200,7 @@ impl CatalogTable for PgShdescription {
     const OID: Oid = 2396;
     const CREATE_SQL: &'static str = PgShdescription::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgShdescription::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgShdescription::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_SHDESCRIPTION_CATALOG.rows;
 }
 
@@ -13080,6 +13224,8 @@ impl PgShseclabel {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_shseclabel_object_index ON pg_shseclabel(objoid, classoid, provider)",
     ];
+    /// The columns of `pg_shseclabel` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &[];
 }
 
 impl CatalogRow for PgShseclabel {
@@ -13102,6 +13248,7 @@ impl CatalogTable for PgShseclabel {
     const OID: Oid = 3592;
     const CREATE_SQL: &'static str = PgShseclabel::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgShseclabel::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgShseclabel::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_SHSECLABEL_CATALOG.rows;
 }
 
@@ -13152,6 +13299,8 @@ impl PgStatistic {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_statistic_relid_att_inh_index ON pg_statistic(starelid, staattnum, stainherit)",
     ];
+    /// The columns of `pg_statistic` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &[];
 }
 
 impl CatalogRow for PgStatistic {
@@ -13174,6 +13323,7 @@ impl CatalogTable for PgStatistic {
     const OID: Oid = 2619;
     const CREATE_SQL: &'static str = PgStatistic::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgStatistic::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgStatistic::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_STATISTIC_CATALOG.rows;
 }
 
@@ -13203,6 +13353,8 @@ impl PgStatisticExt {
         "CREATE UNIQUE INDEX pg_statistic_ext_name_index ON pg_statistic_ext(stxname, stxnamespace)",
         "CREATE INDEX pg_statistic_ext_relid_index ON pg_statistic_ext(stxrelid)",
     ];
+    /// The columns of `pg_statistic_ext` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &["stxname"];
     /// The built-in row whose `oid` is `oid`.
     pub fn by_oid(oid: Oid) -> Option<&'static PgStatisticExt> {
         let position = PG_STATISTIC_EXT.binary_search_by_key(&oid, |row| row.oid).ok()?;
@@ -13230,6 +13382,7 @@ impl CatalogTable for PgStatisticExt {
     const OID: Oid = 3381;
     const CREATE_SQL: &'static str = PgStatisticExt::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgStatisticExt::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgStatisticExt::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_STATISTIC_EXT_CATALOG.rows;
 }
 
@@ -13255,6 +13408,8 @@ impl PgStatisticExtData {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_statistic_ext_data_stxoid_inh_index ON pg_statistic_ext_data(stxoid, stxdinherit)",
     ];
+    /// The columns of `pg_statistic_ext_data` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &[];
 }
 
 impl CatalogRow for PgStatisticExtData {
@@ -13277,6 +13432,7 @@ impl CatalogTable for PgStatisticExtData {
     const OID: Oid = 3429;
     const CREATE_SQL: &'static str = PgStatisticExtData::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgStatisticExtData::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgStatisticExtData::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_STATISTIC_EXT_DATA_CATALOG.rows;
 }
 
@@ -13314,6 +13470,8 @@ impl PgSubscription {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_subscription_subname_index ON pg_subscription(subdbid, subname)",
     ];
+    /// The columns of `pg_subscription` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &["subname", "subslotname"];
     /// The built-in row whose `oid` is `oid`.
     pub fn by_oid(oid: Oid) -> Option<&'static PgSubscription> {
         let position = PG_SUBSCRIPTION.binary_search_by_key(&oid, |row| row.oid).ok()?;
@@ -13341,6 +13499,7 @@ impl CatalogTable for PgSubscription {
     const OID: Oid = 6100;
     const CREATE_SQL: &'static str = PgSubscription::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgSubscription::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgSubscription::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_SUBSCRIPTION_CATALOG.rows;
 }
 
@@ -13364,6 +13523,8 @@ impl PgSubscriptionRel {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_subscription_rel_srrelid_srsubid_index ON pg_subscription_rel(srrelid, srsubid)",
     ];
+    /// The columns of `pg_subscription_rel` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &[];
 }
 
 impl CatalogRow for PgSubscriptionRel {
@@ -13386,6 +13547,7 @@ impl CatalogTable for PgSubscriptionRel {
     const OID: Oid = 6102;
     const CREATE_SQL: &'static str = PgSubscriptionRel::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgSubscriptionRel::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgSubscriptionRel::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_SUBSCRIPTION_REL_CATALOG.rows;
 }
 
@@ -13412,6 +13574,8 @@ impl PgTablespace {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_tablespace_spcname_index ON pg_tablespace(spcname)",
     ];
+    /// The columns of `pg_tablespace` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &["spcname"];
     /// The built-in row whose `oid` is `oid`.
     pub fn by_oid(oid: Oid) -> Option<&'static PgTablespace> {
         let position = PG_TABLESPACE.binary_search_by_key(&oid, |row| row.oid).ok()?;
@@ -13439,6 +13603,7 @@ impl CatalogTable for PgTablespace {
     const OID: Oid = 1213;
     const CREATE_SQL: &'static str = PgTablespace::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgTablespace::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgTablespace::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_TABLESPACE_CATALOG.rows;
 }
 
@@ -13463,6 +13628,8 @@ impl PgTransform {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_transform_type_lang_index ON pg_transform(trftype, trflang)",
     ];
+    /// The columns of `pg_transform` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &[];
     /// The built-in row whose `oid` is `oid`.
     pub fn by_oid(oid: Oid) -> Option<&'static PgTransform> {
         let position = PG_TRANSFORM.binary_search_by_key(&oid, |row| row.oid).ok()?;
@@ -13490,6 +13657,7 @@ impl CatalogTable for PgTransform {
     const OID: Oid = 3576;
     const CREATE_SQL: &'static str = PgTransform::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgTransform::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgTransform::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_TRANSFORM_CATALOG.rows;
 }
 
@@ -13529,6 +13697,12 @@ impl PgTrigger {
         "CREATE INDEX pg_trigger_tgconstraint_index ON pg_trigger(tgconstraint)",
         "CREATE UNIQUE INDEX pg_trigger_tgrelid_tgname_index ON pg_trigger(tgrelid, tgname)",
     ];
+    /// The columns of `pg_trigger` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &[
+        "tgname",
+        "tgoldtable",
+        "tgnewtable",
+    ];
     /// The built-in row whose `oid` is `oid`.
     pub fn by_oid(oid: Oid) -> Option<&'static PgTrigger> {
         let position = PG_TRIGGER.binary_search_by_key(&oid, |row| row.oid).ok()?;
@@ -13556,6 +13730,7 @@ impl CatalogTable for PgTrigger {
     const OID: Oid = 2620;
     const CREATE_SQL: &'static str = PgTrigger::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgTrigger::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgTrigger::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_TRIGGER_CATALOG.rows;
 }
 
@@ -13581,6 +13756,8 @@ impl PgTsConfig {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_ts_config_cfgname_index ON pg_ts_config(cfgname, cfgnamespace)",
     ];
+    /// The columns of `pg_ts_config` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &["cfgname"];
     /// The built-in row whose `oid` is `oid`.
     pub fn by_oid(oid: Oid) -> Option<&'static PgTsConfig> {
         let position = PG_TS_CONFIG.binary_search_by_key(&oid, |row| row.oid).ok()?;
@@ -13608,6 +13785,7 @@ impl CatalogTable for PgTsConfig {
     const OID: Oid = 3602;
     const CREATE_SQL: &'static str = PgTsConfig::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgTsConfig::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgTsConfig::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_TS_CONFIG_CATALOG.rows;
 }
 
@@ -13650,6 +13828,8 @@ impl PgTsConfigMap {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_ts_config_map_index ON pg_ts_config_map(mapcfg, maptokentype, mapseqno)",
     ];
+    /// The columns of `pg_ts_config_map` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &[];
 }
 
 impl CatalogRow for PgTsConfigMap {
@@ -13672,6 +13852,7 @@ impl CatalogTable for PgTsConfigMap {
     const OID: Oid = 3603;
     const CREATE_SQL: &'static str = PgTsConfigMap::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgTsConfigMap::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgTsConfigMap::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_TS_CONFIG_MAP_CATALOG.rows;
 }
 
@@ -13698,6 +13879,8 @@ impl PgTsDict {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_ts_dict_dictname_index ON pg_ts_dict(dictname, dictnamespace)",
     ];
+    /// The columns of `pg_ts_dict` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &["dictname"];
     /// The built-in row whose `oid` is `oid`.
     pub fn by_oid(oid: Oid) -> Option<&'static PgTsDict> {
         let position = PG_TS_DICT.binary_search_by_key(&oid, |row| row.oid).ok()?;
@@ -13725,6 +13908,7 @@ impl CatalogTable for PgTsDict {
     const OID: Oid = 3600;
     const CREATE_SQL: &'static str = PgTsDict::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgTsDict::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgTsDict::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_TS_DICT_CATALOG.rows;
 }
 
@@ -13753,6 +13937,8 @@ impl PgTsParser {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_ts_parser_prsname_index ON pg_ts_parser(prsname, prsnamespace)",
     ];
+    /// The columns of `pg_ts_parser` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &["prsname"];
     /// The built-in row whose `oid` is `oid`.
     pub fn by_oid(oid: Oid) -> Option<&'static PgTsParser> {
         let position = PG_TS_PARSER.binary_search_by_key(&oid, |row| row.oid).ok()?;
@@ -13780,6 +13966,7 @@ impl CatalogTable for PgTsParser {
     const OID: Oid = 3601;
     const CREATE_SQL: &'static str = PgTsParser::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgTsParser::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgTsParser::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_TS_PARSER_CATALOG.rows;
 }
 
@@ -13808,6 +13995,8 @@ impl PgTsTemplate {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_ts_template_tmplname_index ON pg_ts_template(tmplname, tmplnamespace)",
     ];
+    /// The columns of `pg_ts_template` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &["tmplname"];
     /// The built-in row whose `oid` is `oid`.
     pub fn by_oid(oid: Oid) -> Option<&'static PgTsTemplate> {
         let position = PG_TS_TEMPLATE.binary_search_by_key(&oid, |row| row.oid).ok()?;
@@ -13835,6 +14024,7 @@ impl CatalogTable for PgTsTemplate {
     const OID: Oid = 3764;
     const CREATE_SQL: &'static str = PgTsTemplate::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgTsTemplate::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgTsTemplate::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_TS_TEMPLATE_CATALOG.rows;
 }
 
@@ -14079,6 +14269,8 @@ impl PgType {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_type_typname_nsp_index ON pg_type(typname, typnamespace)",
     ];
+    /// The columns of `pg_type` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &["typname"];
     /// The built-in row whose `oid` is `oid`.
     pub fn by_oid(oid: Oid) -> Option<&'static PgType> {
         let position = PG_TYPE.binary_search_by_key(&oid, |row| row.oid).ok()?;
@@ -14106,6 +14298,7 @@ impl CatalogTable for PgType {
     const OID: Oid = 1247;
     const CREATE_SQL: &'static str = PgType::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgType::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgType::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_TYPE_CATALOG.rows;
 }
 
@@ -14129,6 +14322,8 @@ impl PgUserMapping {
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_user_mapping_user_server_index ON pg_user_mapping(umuser, umserver)",
     ];
+    /// The columns of `pg_user_mapping` that have the type `name` in `postgres.bki`. `CREATE_SQL` declares them TEXT.
+    pub const NAME_COLUMNS: &'static [&'static str] = &[];
     /// The built-in row whose `oid` is `oid`.
     pub fn by_oid(oid: Oid) -> Option<&'static PgUserMapping> {
         let position = PG_USER_MAPPING.binary_search_by_key(&oid, |row| row.oid).ok()?;
@@ -14156,6 +14351,7 @@ impl CatalogTable for PgUserMapping {
     const OID: Oid = 1418;
     const CREATE_SQL: &'static str = PgUserMapping::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgUserMapping::INDEX_SQL;
+    const NAME_COLUMNS: &'static [&'static str] = PgUserMapping::NAME_COLUMNS;
     const ROWS: &'static dyn BuiltinRows = PG_USER_MAPPING_CATALOG.rows;
 }
 
