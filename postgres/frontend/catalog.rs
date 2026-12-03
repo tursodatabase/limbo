@@ -24,9 +24,9 @@ use turso_core::{
     },
     security::policy::RowPolicy,
     security::roles::RoleId,
-    text_array_literal, walk_expr_mut, Connection, Dialect, Func, IOResult, LimboError,
-    NamespaceId, NamespaceRef, OpenOptions, Register, Result, ScalarFunc, Statement, Value,
-    WalkControl, MAIN_DB_ID,
+    text_array_literal, walk_expr_mut, Connection, Dialect, DialectChecks, Func, IOResult,
+    LimboError, NamespaceId, NamespaceRef, OpenOptions, Register, Result, ScalarFunc, Statement,
+    Value, WalkControl, MAIN_DB_ID,
 };
 use turso_core::{Dependent, DependentObject};
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
@@ -122,14 +122,6 @@ impl Dialect for PostgresDialect {
 
     fn parameter_marker_ranges(&self, sql: &str) -> Result<Vec<std::ops::Range<usize>>> {
         turso_sqlite::SqliteDialect.parameter_marker_ranges(sql)
-    }
-
-    fn validate_attach(&self) -> Result<()> {
-        Err(sqlstate_error(
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
-            "ATTACH and DETACH are not supported by the PostgreSQL frontend",
-            None,
-        ))
     }
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
@@ -342,17 +334,6 @@ impl Dialect for PostgresDialect {
         crate::operators::choose_list_operator(op, &operands())
     }
 
-    // FIXME(registered-types): PostgreSQL reads the literal as the type. Here the statement is not analyzed before this expression is compiled, so nothing read it, and it is refused. A typed expression tree that every context analyzes once reads it.
-    fn check_string_literal_comparison(&self, type_name: &str) -> Result<()> {
-        Err(crate::error::sqlstate_error_with_hint(
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
-            format!(
-                "a string literal compared with a value of type {type_name} is not supported here"
-            ),
-            format!("Write the literal as '...'::{type_name}."),
-        ))
-    }
-
     fn undefined_operator_error(&self, op: &str, operand_types: &[String]) -> LimboError {
         let names: Vec<String> = operand_types
             .iter()
@@ -375,15 +356,6 @@ impl Dialect for PostgresDialect {
         context: turso_core::dialect::CastContext,
     ) -> Result<turso_core::dialect::CastDecision> {
         crate::cast_planning::apply_cast(operand, source, target, context)
-    }
-
-    fn check_column_default(
-        &self,
-        column_name: &str,
-        source: &dyn Fn() -> turso_core::dialect::CastSource,
-        column_type: &turso_core::dialect::TypeRef,
-    ) -> Result<()> {
-        crate::cast_planning::check_column_default(column_name, source, column_type)
     }
 
     fn requires_custom_types(&self) -> bool {
@@ -604,27 +576,6 @@ impl Dialect for PostgresDialect {
     fn ctas_declares_registered_types(&self) -> bool {
         true
     }
-
-    fn check_ctas_column_type(&self, column: &str, type_name: Option<&str>) -> Result<()> {
-        let sqlstate = turso_pg_parser::sqlstate::SQLSTATE_FEATURE_NOT_SUPPORTED;
-        Err(match type_name {
-            Some(type_name) => crate::error::sqlstate_error_with_hint(
-                sqlstate,
-                format!(
-                    "CREATE TABLE AS with a column of type {type_name} is not supported (column \"{column}\")"
-                ),
-                "Create the table with CREATE TABLE, then fill it with INSERT ... SELECT.",
-            ),
-            None => crate::error::sqlstate_error(
-                sqlstate,
-                format!(
-                    "CREATE TABLE AS with a column whose type cannot be determined is not supported (column \"{column}\")"
-                ),
-                None,
-            ),
-        })
-    }
-
     fn drop_column_in_table_foreign_key(&self) -> DropColumnInTableForeignKey {
         DropColumnInTableForeignKey::DropConstraint
     }
@@ -659,6 +610,60 @@ impl Dialect for PostgresDialect {
 
     fn json_contains_function(&self) -> Option<&'static str> {
         Some("jsonb_contains")
+    }
+
+    fn checks(&self) -> &dyn DialectChecks {
+        self
+    }
+}
+
+impl DialectChecks for PostgresDialect {
+    fn validate_attach(&self) -> Result<()> {
+        Err(sqlstate_error(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            "ATTACH and DETACH are not supported by the PostgreSQL frontend",
+            None,
+        ))
+    }
+
+    fn check_ctas_column_type(&self, column: &str, type_name: Option<&str>) -> Result<()> {
+        let sqlstate = turso_pg_parser::sqlstate::SQLSTATE_FEATURE_NOT_SUPPORTED;
+        Err(match type_name {
+            Some(type_name) => crate::error::sqlstate_error_with_hint(
+                sqlstate,
+                format!(
+                    "CREATE TABLE AS with a column of type {type_name} is not supported (column \"{column}\")"
+                ),
+                "Create the table with CREATE TABLE, then fill it with INSERT ... SELECT.",
+            ),
+            None => crate::error::sqlstate_error(
+                sqlstate,
+                format!(
+                    "CREATE TABLE AS with a column whose type cannot be determined is not supported (column \"{column}\")"
+                ),
+                None,
+            ),
+        })
+    }
+
+    // FIXME(registered-types): PostgreSQL reads the literal as the type. Here the statement is not analyzed before this expression is compiled, so nothing read it, and it is refused. A typed expression tree that every context analyzes once reads it.
+    fn check_string_literal_comparison(&self, type_name: &str) -> Result<()> {
+        Err(crate::error::sqlstate_error_with_hint(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            format!(
+                "a string literal compared with a value of type {type_name} is not supported here"
+            ),
+            format!("Write the literal as '...'::{type_name}."),
+        ))
+    }
+
+    fn check_column_default(
+        &self,
+        column_name: &str,
+        source: &dyn Fn() -> turso_core::dialect::CastSource,
+        column_type: &turso_core::dialect::TypeRef,
+    ) -> Result<()> {
+        crate::cast_planning::check_column_default(column_name, source, column_type)
     }
 }
 

@@ -1013,6 +1013,7 @@ fn check_ctas_column_types(
     connection: &Arc<Connection>,
 ) -> Result<()> {
     let dialect = connection.dialect();
+    let checks = dialect.checks();
     for (column_index, name) in names.iter().enumerate() {
         let ty = query_column_type(plan, column_index, resolver);
         let element = match &ty {
@@ -1023,18 +1024,18 @@ fn check_ctas_column_types(
             ExprType::Custom { type_def, .. }
                 if type_def.is_domain || type_def.changes_stored_value() =>
             {
-                dialect.check_ctas_column_type(name, Some(&type_def.name))?
+                checks.check_ctas_column_type(name, Some(&type_def.name))?
             }
             ExprType::Builtin(BuiltinType::Boolean) => {
                 if let Some(type_def) = resolver.schema().type_of_conditions() {
                     if type_def.changes_stored_value() {
-                        dialect.check_ctas_column_type(name, Some(&type_def.name))?
+                        checks.check_ctas_column_type(name, Some(&type_def.name))?
                     }
                 }
             }
             // An expression that cannot be typed here, such as DEFAULT, could
             // be a custom type.
-            ExprType::NotKnownYet => dialect.check_ctas_column_type(name, None)?,
+            ExprType::NotKnownYet => checks.check_ctas_column_type(name, None)?,
             _ => {}
         }
     }
@@ -1653,7 +1654,7 @@ pub(crate) fn check_default_type(column: &Column, resolver: &Resolver) -> Result
         column.array_dimensions(),
         resolver.schema(),
     );
-    resolver.catalog.dialect.check_column_default(
+    resolver.catalog.dialect.checks().check_column_default(
         column.name.as_deref().unwrap_or_default(),
         &source,
         &column_type,

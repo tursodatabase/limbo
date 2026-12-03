@@ -9760,6 +9760,10 @@ mod tests {
         fn get_internal_dialect(&self) -> Arc<dyn crate::dialect::Dialect> {
             Arc::new(DialectThatCannotParse)
         }
+
+        fn checks(&self) -> &dyn crate::dialect::DialectChecks {
+            &DialectThatCannotParse
+        }
     }
 
     #[test]

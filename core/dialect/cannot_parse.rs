@@ -5,7 +5,7 @@
 //! accident fails with the SQL it was asked to parse.
 
 use crate::ast;
-use crate::dialect::Dialect;
+use crate::dialect::{CastSource, Dialect, DialectChecks, TypeRef};
 use crate::sync::Arc;
 use crate::{LimboError, Result};
 use std::ops::Range;
@@ -35,6 +35,36 @@ impl Dialect for DialectThatCannotParse {
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
         Arc::new(DialectThatCannotParse)
+    }
+
+    fn checks(&self) -> &dyn DialectChecks {
+        self
+    }
+}
+
+/// Unit tests attach databases through the API, so ATTACH is permitted. This
+/// dialect parses no statement that reaches the other checks, so they accept,
+/// as in SQLite.
+impl DialectChecks for DialectThatCannotParse {
+    fn validate_attach(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_ctas_column_type(&self, _column: &str, _type_name: Option<&str>) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_string_literal_comparison(&self, _type_name: &str) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_column_default(
+        &self,
+        _column_name: &str,
+        _source: &dyn Fn() -> CastSource,
+        _column_type: &TypeRef,
+    ) -> Result<()> {
+        Ok(())
     }
 }
 
