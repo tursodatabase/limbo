@@ -3143,13 +3143,7 @@ fn build_create_type_sql(name: &str, body: &ast::CreateTypeBody) -> Result<Strin
         ast::CreateTypeBody::Struct(fields) => {
             let field_strs: Vec<String> = fields
                 .iter()
-                .map(|f| {
-                    format!(
-                        "{} {}",
-                        quote_ident(f.name.as_str()),
-                        quote_ident(&f.field_type.name)
-                    )
-                })
+                .map(|f| format!("{} {}", quote_ident(f.name.as_str()), f.field_type))
                 .collect();
             format!(
                 "CREATE TYPE {} AS STRUCT({})",
@@ -3173,13 +3167,7 @@ fn build_create_type_sql(name: &str, body: &ast::CreateTypeBody) -> Result<Strin
         ast::CreateTypeBody::Union(fields) => {
             let variant_strs: Vec<String> = fields
                 .iter()
-                .map(|f| {
-                    format!(
-                        "{} {}",
-                        quote_ident(f.name.as_str()),
-                        quote_ident(&f.field_type.name)
-                    )
-                })
+                .map(|f| format!("{} {}", quote_ident(f.name.as_str()), f.field_type))
                 .collect();
             format!(
                 "CREATE TYPE {} AS UNION({})",

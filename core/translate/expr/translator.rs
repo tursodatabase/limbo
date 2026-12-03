@@ -2003,7 +2003,7 @@ fn translate_function_call_expr(
                 ScalarFunc::UnionTagFunc => {
                     // union_tag(col): resolve col's union type for index→name lookup.
                     let args = expect_arguments_exact!(args, 1, srf);
-                    let td = resolve_union_from_column(&args[0], referenced_tables, resolver);
+                    let td = resolve_union_from_expr(&args[0], referenced_tables, resolver);
                     let tag_names = td
                         .as_ref()
                         .and_then(|td| td.union_def())
@@ -2017,7 +2017,7 @@ fn translate_function_call_expr(
                     let args = expect_arguments_exact!(args, 2, srf);
                     let tag_name = extract_string_literal(&args[1])?;
                     // union_extract(col, 'tag'): resolve col's union type for name→index.
-                    let td = resolve_union_from_column(&args[0], referenced_tables, resolver);
+                    let td = resolve_union_from_expr(&args[0], referenced_tables, resolver);
                     let tag_index = td
                         .as_ref()
                         .and_then(|td| td.resolve_union_tag_index(&tag_name))

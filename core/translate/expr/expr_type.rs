@@ -746,26 +746,27 @@ fn field_type(
     let ExprType::Custom { type_def, .. } = base else {
         return ExprType::Unknown;
     };
-    let type_name = match resolution {
+    let declared = match resolution {
         ast::FieldAccessResolution::StructField { field_index } => type_def
             .struct_def()
             .and_then(|def| def.fields.get(*field_index))
-            .map(|field| &field.type_name),
+            .map(|field| (&field.type_name, field.array_dimensions)),
         ast::FieldAccessResolution::UnionVariant { tag_index } => type_def
             .union_def()
             .and_then(|def| def.variants.iter().find(|v| v.tag_index == *tag_index))
-            .map(|variant| &variant.type_name),
+            .map(|variant| (&variant.type_name, variant.array_dimensions)),
     };
-    match type_name {
-        Some(name) => match schema.get_type_def(name, true) {
-            Some(type_def) => ExprType::Custom {
-                type_def: Arc::clone(type_def),
-                params: Vec::new(),
-            },
-            None => ExprType::Builtin(builtin_type_of_affinity(Affinity::affinity(name))),
+    let Some((name, array_dimensions)) = declared else {
+        return ExprType::Unknown;
+    };
+    let scalar = match schema.get_type_def(name, true) {
+        Some(type_def) => ExprType::Custom {
+            type_def: Arc::clone(type_def),
+            params: Vec::new(),
         },
-        None => ExprType::Unknown,
-    }
+        None => ExprType::Builtin(builtin_type_of_affinity(Affinity::affinity(name))),
+    };
+    ExprType::array(scalar, array_dimensions)
 }
 
 /// The order values of this type compare in, if the type has its own: an
@@ -1182,6 +1183,32 @@ fn function_type(name: &ast::Name, args: &[Box<ast::Expr>], env: &TypeEnv) -> Ex
                 .map_or(ExprType::Builtin(BuiltinType::Any), |arg| type_of(arg, env)),
             1,
         ),
+        // `struct_extract(s, 'f')` and `union_extract(u, 'v')` give what `s.f`
+        // and `u.v` give.
+        Func::Scalar(func @ (ScalarFunc::StructExtractFunc | ScalarFunc::UnionExtractFunc)) => {
+            let [base, name] = args else {
+                return ExprType::Builtin(BuiltinType::Any);
+            };
+            let base = type_of(base, env);
+            let (ExprType::Custom { type_def, .. }, Ok(name)) =
+                (&base, super::binding::extract_string_literal(name))
+            else {
+                return ExprType::Builtin(BuiltinType::Any);
+            };
+            let resolution = if func == ScalarFunc::StructExtractFunc {
+                type_def
+                    .find_struct_field(&name)
+                    .map(|(field_index, _)| ast::FieldAccessResolution::StructField { field_index })
+            } else {
+                type_def
+                    .find_union_variant(&name)
+                    .map(|(tag_index, _)| ast::FieldAccessResolution::UnionVariant { tag_index })
+            };
+            match resolution {
+                Some(resolution) => field_type(&base, &resolution, env.schema()),
+                None => ExprType::Builtin(BuiltinType::Any),
+            }
+        }
         Func::Window(WindowFunc::FirstValue | WindowFunc::LastValue | WindowFunc::NthValue) => args
             .first()
             .map_or(ExprType::Builtin(BuiltinType::Any), |arg| type_of(arg, env)),

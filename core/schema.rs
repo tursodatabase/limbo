@@ -232,7 +232,10 @@ pub fn rewrite_value_to_column(expr: &ast::Expr, col_name: &str) -> Box<ast::Exp
 pub struct StructFieldDef {
     pub name: String,
     pub base_affinity: Affinity,
+    /// The declared type, or the element type when the field is an array.
     pub type_name: String,
+    /// 0 for a scalar field, 1 for `type[]`, 2 for `type[][]`, and so on.
+    pub array_dimensions: u32,
 }
 
 /// Definition for a STRUCT composite type.
@@ -247,7 +250,10 @@ pub struct UnionVariantDef {
     pub tag_name: String,
     pub tag_index: u8,
     pub base_affinity: Affinity,
+    /// The declared type, or the element type when the variant is an array.
     pub type_name: String,
+    /// 0 for a scalar variant, 1 for `type[]`, 2 for `type[][]`, and so on.
+    pub array_dimensions: u32,
 }
 
 /// Definition for a UNION discriminated union type.
@@ -876,6 +882,7 @@ impl TypeDef {
                             name: f.name.to_string(),
                             base_affinity: Affinity::affinity(&type_name),
                             type_name,
+                            array_dimensions: f.field_type.array_dimensions,
                         }
                     })
                     .try_collect()?;
@@ -917,6 +924,7 @@ impl TypeDef {
                             tag_index: i as u8,
                             base_affinity: Affinity::affinity(&type_name),
                             type_name,
+                            array_dimensions: f.field_type.array_dimensions,
                         }
                     })
                     .try_collect()?;
