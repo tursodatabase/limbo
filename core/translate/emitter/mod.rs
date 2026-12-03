@@ -12,7 +12,7 @@ use super::{
         bound_to_table, emit_column_expression_form, emit_constraint_values_decode,
         emit_schema_condition_flag, emit_stored_column, emit_table_column,
         translate_check_constraint_jumps, translate_expr_no_constant_opt, walk_expr,
-        NoConstantOptReason, SelfReference, WalkControl,
+        NoConstantOptReason, WalkControl,
     },
     group_by::GroupByMetadata,
     main_loop::{LeftJoinMetadata, LoopLabels, RightJoinMetadata, SemiAntiJoinMetadata},
@@ -2172,16 +2172,14 @@ pub(crate) fn emit_index_column_value_old_image(
             referenced_tables: table_references.clone(),
         };
         resolver.with_self_table_context(program, Some(&self_table_context), |program, _| {
-            program.with_pure_calls(SelfReference::IndexExpression, |program| {
-                translate_expr_no_constant_opt(
-                    program,
-                    Some(table_references),
-                    &expr,
-                    dest_reg,
-                    resolver,
-                    NoConstantOptReason::RegisterReuse,
-                )
-            })?;
+            translate_expr_no_constant_opt(
+                program,
+                Some(table_references),
+                &expr,
+                dest_reg,
+                resolver,
+                NoConstantOptReason::RegisterReuse,
+            )?;
             Ok(())
         })?;
     } else if let Some(generated_column) = generated_column(program, table_cursor_id, idx_col) {
@@ -2227,15 +2225,13 @@ pub(crate) fn emit_partial_index_where_old_image(
     let result_reg = program.alloc_register();
     let table_cursor = [(CursorKey::table(table_internal_id), table_cursor_id)];
     program.with_cursor_overrides(&table_cursor, |program| {
-        program.with_pure_calls(SelfReference::PartialIndexWhere, |program| {
-            emit_schema_condition_flag(
-                program,
-                table_references,
-                &where_clause,
-                result_reg,
-                resolver,
-            )
-        })
+        emit_schema_condition_flag(
+            program,
+            table_references,
+            &where_clause,
+            result_reg,
+            resolver,
+        )
     })?;
     Ok(Some(result_reg))
 }
@@ -2333,15 +2329,13 @@ fn emit_check_constraint_bytecode(
 ) -> Result<()> {
     for (check_constraint, bound_expr) in check_constraints {
         let constraint_passed_label = program.allocate_label();
-        program.with_pure_calls(SelfReference::Check, |program| {
-            translate_check_constraint_jumps(
-                program,
-                referenced_tables,
-                bound_expr,
-                constraint_passed_label,
-                resolver,
-            )
-        })?;
+        translate_check_constraint_jumps(
+            program,
+            referenced_tables,
+            bound_expr,
+            constraint_passed_label,
+            resolver,
+        )?;
 
         // SQLite reports a failed CHECK by its constraint name, or by the
         // expression's source text exactly as the user wrote it.

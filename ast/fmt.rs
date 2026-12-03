@@ -1081,6 +1081,7 @@ impl WriteSql for Expr {
                 order_by,
                 within_group,
                 filter_over,
+                schema_expr: _,
             } => {
                 name.write_sql(s, context)?;
                 s.punct("(")?;
@@ -1108,7 +1109,11 @@ impl WriteSql for Expr {
                 filter_over.write_sql(s, context)?;
                 Ok(())
             }
-            Self::FunctionCallStar { name, filter_over } => {
+            Self::FunctionCallStar {
+                name,
+                filter_over,
+                schema_expr: _,
+            } => {
                 name.write_sql(s, context)?;
                 s.punct("(")?;
                 s.punct("*")?;

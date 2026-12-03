@@ -3,7 +3,7 @@ use crate::ast::{self, TableInternalId};
 use crate::namespace::NamespaceRef;
 use crate::schema::Column;
 use crate::translate::collate::CollationSeq;
-use crate::translate::expr::{emit_stored_column, emit_table_column, SelfReference};
+use crate::translate::expr::{emit_stored_column, emit_table_column};
 use crate::vdbe::builder::SelfTableContext;
 use crate::{
     schema::{BTreeTable, Index, Schema, Table},
@@ -409,15 +409,13 @@ fn translate_integrity_check_for_schema(
             let check_ok = program.allocate_label();
             // A CHECK constraint passes when it is TRUE or NULL. Only FALSE
             // is a violation.
-            program.with_pure_calls(SelfReference::Check, |program| {
-                translate_check_constraint_jumps(
-                    program,
-                    &table_references,
-                    check_expr,
-                    check_ok,
-                    resolver,
-                )
-            })?;
+            translate_check_constraint_jumps(
+                program,
+                &table_references,
+                check_expr,
+                check_ok,
+                resolver,
+            )?;
             program.emit_string8(
                 format!(
                     "CHECK constraint failed in {}",
@@ -435,22 +433,20 @@ fn translate_integrity_check_for_schema(
             if let Some(where_expr) = bound_index.where_expr.as_ref() {
                 let where_failed = skip_current_index;
                 let where_true_fallthrough = program.allocate_label();
-                program.with_pure_calls(SelfReference::PartialIndexWhere, |program| {
-                    translate_condition_expr(
-                        program,
-                        &table_references,
-                        where_expr,
-                        ConditionMetadata {
-                            // For partial indexes, rows that evaluate predicate to FALSE/NULL
-                            // are not part of the index and must be skipped.
-                            jump_if_condition_is_true: false,
-                            jump_target_when_true: where_true_fallthrough,
-                            jump_target_when_false: where_failed,
-                            jump_target_when_null: where_failed,
-                        },
-                        resolver,
-                    )
-                })?;
+                translate_condition_expr(
+                    program,
+                    &table_references,
+                    where_expr,
+                    ConditionMetadata {
+                        // For partial indexes, rows that evaluate predicate to FALSE/NULL
+                        // are not part of the index and must be skipped.
+                        jump_if_condition_is_true: false,
+                        jump_target_when_true: where_true_fallthrough,
+                        jump_target_when_false: where_failed,
+                        jump_target_when_null: where_failed,
+                    },
+                    resolver,
+                )?;
                 program.preassign_label_to_next_insn(where_true_fallthrough);
             }
 
@@ -490,18 +486,13 @@ fn translate_integrity_check_for_schema(
                             program,
                             self_table_context.as_ref(),
                             |program, _| {
-                                program.with_pure_calls(
-                                    SelfReference::IndexExpression,
-                                    |program| {
-                                        translate_expr_no_constant_opt(
-                                            program,
-                                            Some(&table_references),
-                                            expr,
-                                            target,
-                                            resolver,
-                                            NoConstantOptReason::RegisterReuse,
-                                        )
-                                    },
+                                translate_expr_no_constant_opt(
+                                    program,
+                                    Some(&table_references),
+                                    expr,
+                                    target,
+                                    resolver,
+                                    NoConstantOptReason::RegisterReuse,
                                 )?;
                                 Ok(())
                             },

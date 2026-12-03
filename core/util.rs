@@ -318,6 +318,7 @@ pub fn try_substitute_parameters(
             order_by,
             within_group,
             filter_over,
+            schema_expr,
         } => {
             let mut substituted = Vec::new();
             for arg in args {
@@ -330,6 +331,7 @@ pub fn try_substitute_parameters(
                 order_by: order_by.clone(),
                 within_group: within_group.clone(),
                 filter_over: filter_over.clone(),
+                schema_expr: *schema_expr,
             }))
         }
         Expr::Variable(var) => {
@@ -358,6 +360,7 @@ pub fn try_capture_parameters(pattern: &Expr, query: &Expr) -> Option<HashMap<i3
                 order_by: order1,
                 within_group: within1,
                 filter_over: filter1,
+                schema_expr: _,
             },
             Expr::FunctionCall {
                 name: name2,
@@ -366,6 +369,7 @@ pub fn try_capture_parameters(pattern: &Expr, query: &Expr) -> Option<HashMap<i3
                 order_by: order2,
                 within_group: within2,
                 filter_over: filter2,
+                schema_expr: _,
             },
         ) => {
             if !name1.as_str().eq_ignore_ascii_case(name2.as_str()) {
@@ -468,6 +472,7 @@ pub fn try_capture_parameters_column_agnostic(
             order_by: pattern_order,
             within_group: pattern_within,
             filter_over: pattern_filter,
+            schema_expr: _,
         },
         Expr::FunctionCall {
             name: query_name,
@@ -476,6 +481,7 @@ pub fn try_capture_parameters_column_agnostic(
             order_by: query_order,
             within_group: query_within,
             filter_over: query_filter,
+            schema_expr: _,
         },
     ) = (pattern, query)
     else {
@@ -679,6 +685,7 @@ fn exprs_match(
                 order_by: order1,
                 within_group: within1,
                 filter_over: filter1,
+                schema_expr: _,
             },
             Expr::FunctionCall {
                 name: name2,
@@ -687,6 +694,7 @@ fn exprs_match(
                 order_by: order2,
                 within_group: within2,
                 filter_over: filter2,
+                schema_expr: _,
             },
         ) => {
             let sorted_columns_match =
@@ -714,10 +722,12 @@ fn exprs_match(
             Expr::FunctionCallStar {
                 name: name1,
                 filter_over: filter1,
+                schema_expr: _,
             },
             Expr::FunctionCallStar {
                 name: name2,
                 filter_over: filter2,
+                schema_expr: _,
             },
         ) => {
             name1.as_str().eq_ignore_ascii_case(name2.as_str())
@@ -2455,6 +2465,7 @@ pub mod tests {
                 filter_clause: None,
                 over_clause: None,
             },
+            schema_expr: Default::default(),
         };
         let func2 = Expr::FunctionCall {
             name: Name::exact("sum".to_string()),
@@ -2466,6 +2477,7 @@ pub mod tests {
                 filter_clause: None,
                 over_clause: None,
             },
+            schema_expr: Default::default(),
         };
         assert!(exprs_are_equivalent(&func1, &func2));
 
@@ -2479,6 +2491,7 @@ pub mod tests {
                 filter_clause: None,
                 over_clause: None,
             },
+            schema_expr: Default::default(),
         };
         assert!(!exprs_are_equivalent(&func1, &func3));
     }
@@ -2495,6 +2508,7 @@ pub mod tests {
                 filter_clause: None,
                 over_clause: None,
             },
+            schema_expr: Default::default(),
         };
         let sum_distinct = Expr::FunctionCall {
             name: Name::exact("SUM".to_string()),
@@ -2506,6 +2520,7 @@ pub mod tests {
                 filter_clause: None,
                 over_clause: None,
             },
+            schema_expr: Default::default(),
         };
         assert!(!exprs_are_equivalent(&sum, &sum_distinct));
     }
@@ -2677,6 +2692,7 @@ pub mod tests {
                         filter_clause: None,
                         over_clause: None,
                     },
+                    schema_expr: Default::default(),
                 },
                 Expr::Case {
                     base: Some(b(col(1))),

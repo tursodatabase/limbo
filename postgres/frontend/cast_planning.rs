@@ -339,6 +339,7 @@ fn conversion_call(operand: &ast::Expr, source: CastType, target: CastType) -> a
             filter_clause: None,
             over_clause: None,
         },
+        schema_expr: Default::default(),
     }
 }
 

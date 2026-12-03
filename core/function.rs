@@ -8,7 +8,6 @@ use turso_ext::{
 };
 
 use crate::translate::collate::{CollationSeq, TextCollation};
-use crate::translate::expr::SelfReference;
 use crate::LimboError;
 
 pub type ContextCollationFunction = unsafe extern "C" fn(
@@ -1999,7 +1998,7 @@ pub struct FuncCtx {
     /// The schema expression that holds the call, where SQLite emits
     /// OP_PureFunc in place of OP_Function. A date and time function then
     /// fails when it reads the clock or the local time zone.
-    pub(crate) pure_call: Option<SelfReference>,
+    pub(crate) pure_call: Option<crate::ast::SchemaExprKind>,
 }
 
 impl FuncCtx {

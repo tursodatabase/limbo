@@ -1671,8 +1671,13 @@ pub(crate) fn aggregate_call_name<'a>(expr: &'a ast::Expr, resolver: &Resolver) 
             distinctness: _distinctness,
             order_by: _order_by,
             within_group,
+            schema_expr: _schema_expr,
         } => (name, args.len(), filter_over, within_group.as_slice()),
-        ast::Expr::FunctionCallStar { name, filter_over } => (name, 0, filter_over, &[][..]),
+        ast::Expr::FunctionCallStar {
+            name,
+            filter_over,
+            schema_expr: _schema_expr,
+        } => (name, 0, filter_over, &[][..]),
         _ => return None,
     };
     if filter_over.over_clause.is_some() {

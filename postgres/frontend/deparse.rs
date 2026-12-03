@@ -386,6 +386,7 @@ impl Printer<'_> {
                 order_by,
                 within_group,
                 filter_over,
+                schema_expr: _,
             } if order_by.is_empty()
                 && within_group.is_empty()
                 && filter_over.filter_clause.is_none()

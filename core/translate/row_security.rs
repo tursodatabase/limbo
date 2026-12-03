@@ -853,6 +853,7 @@ fn prepare_policy_expr(
                 order_by,
                 within_group: _within_group,
                 filter_over,
+                schema_expr: _schema_expr,
             } => {
                 check_policy_function(name.as_str(), args.len(), resolver)?;
                 // Reject FILTER, OVER and ORDER BY on a scalar function now. Otherwise
@@ -868,6 +869,7 @@ fn prepare_policy_expr(
             ast::Expr::FunctionCallStar {
                 name,
                 filter_over: _filter_over,
+                schema_expr: _schema_expr,
             } => {
                 check_policy_function(name.as_str(), 0, resolver)?;
             }

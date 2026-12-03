@@ -51,6 +51,7 @@ pub(crate) fn add_aggregate(
             filter_over,
             order_by,
             within_group,
+            schema_expr: _schema_expr,
         } => (
             name,
             args.as_slice(),
@@ -59,9 +60,11 @@ pub(crate) fn add_aggregate(
             order_by.as_slice(),
             within_group.as_slice(),
         ),
-        Expr::FunctionCallStar { name, filter_over } => {
-            (name, &[][..], None, filter_over, &[][..], &[][..])
-        }
+        Expr::FunctionCallStar {
+            name,
+            filter_over,
+            schema_expr: _schema_expr,
+        } => (name, &[][..], None, filter_over, &[][..], &[][..]),
         _ => unreachable!("an aggregate call is a function call"),
     };
     let filter_expr = filter_over.filter_clause.as_deref().cloned();
@@ -118,6 +121,7 @@ pub(crate) fn link_window_function(
             filter_over,
             order_by,
             within_group,
+            schema_expr: _schema_expr,
         } => (
             name,
             args.len(),
@@ -126,9 +130,11 @@ pub(crate) fn link_window_function(
             order_by.as_slice(),
             within_group.as_slice(),
         ),
-        Expr::FunctionCallStar { name, filter_over } => {
-            (name, 0, None, filter_over, &[][..], &[][..])
-        }
+        Expr::FunctionCallStar {
+            name,
+            filter_over,
+            schema_expr: _schema_expr,
+        } => (name, 0, None, filter_over, &[][..], &[][..]),
         _ => return Ok(()),
     };
     if !within_group.is_empty() {

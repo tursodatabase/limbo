@@ -157,6 +157,16 @@ impl QueryBindContext {
     }
 }
 
+/// How SQLite's sqlite3NotPureFunc names `kind`, the place of a call that
+/// reads the clock or the local time zone.
+pub(crate) fn pure_call_place(kind: ast::SchemaExprKind) -> &'static str {
+    match kind {
+        ast::SchemaExprKind::Check => "a CHECK constraint",
+        ast::SchemaExprKind::GeneratedColumn => "a generated column",
+        ast::SchemaExprKind::IndexExpression | ast::SchemaExprKind::PartialIndexWhere => "an index",
+    }
+}
+
 /// The kind of schema expression that [bind_self_reference] binds. It is the
 /// `type` of SQLite's sqlite3ResolveSelfReference, and decides what the
 /// expression cannot have (resolve.c notValidImpl).
@@ -172,14 +182,15 @@ pub(crate) enum SelfReference {
 }
 
 impl SelfReference {
-    /// How SQLite's sqlite3NotPureFunc names the place of a call that reads
-    /// the clock or the local time zone.
-    pub(crate) fn pure_call_place(self) -> &'static str {
+    /// The kind that a function call in the expression records. A row
+    /// security policy has none: PostgreSQL decides what a policy can call.
+    fn schema_expr_kind(self) -> Option<ast::SchemaExprKind> {
         match self {
-            Self::Check => "a CHECK constraint",
-            Self::GeneratedColumn => "a generated column",
-            Self::IndexExpression | Self::PartialIndexWhere => "an index",
-            Self::RowSecurityPolicy => unreachable!("a row security policy has no pure calls"),
+            Self::Check => Some(ast::SchemaExprKind::Check),
+            Self::PartialIndexWhere => Some(ast::SchemaExprKind::PartialIndexWhere),
+            Self::IndexExpression => Some(ast::SchemaExprKind::IndexExpression),
+            Self::GeneratedColumn => Some(ast::SchemaExprKind::GeneratedColumn),
+            Self::RowSecurityPolicy => None,
         }
     }
 
@@ -460,8 +471,13 @@ fn drop_ignored_clauses(expr: &mut ast::Expr, resolver: &Resolver<'_>) {
                 order_by,
                 within_group: _within_group,
                 filter_over,
+                schema_expr: _schema_expr,
             } => (name, args.len(), filter_over, Some(order_by)),
-            Expr::FunctionCallStar { name, filter_over } => (name, 0, filter_over, None),
+            Expr::FunctionCallStar {
+                name,
+                filter_over,
+                schema_expr: _schema_expr,
+            } => (name, 0, filter_over, None),
             _ => return Ok(WalkControl::Continue),
         };
         // Older Turso versions also stored calls with a wrong argument
@@ -695,6 +711,19 @@ fn bind_call(
     }
     if error.is_none() {
         error = expand_star_arguments(expr, &mut binding.tables, resolver).err();
+    }
+    // SQLite's resolveExprStep records the kind in op2 of a TK_FUNCTION node
+    // (NC_SelfRef). Translation reads it, so each emitter of a schema
+    // expression does not have to say the kind again.
+    if let Some(kind) = scope
+        .self_reference
+        .and_then(SelfReference::schema_expr_kind)
+    {
+        if let Expr::FunctionCall { schema_expr, .. } | Expr::FunctionCallStar { schema_expr, .. } =
+            expr
+        {
+            *schema_expr = ast::SchemaExprCall(Some(kind));
+        }
     }
     let window = error.is_none() && is_window_function_call(expr, resolver);
     let aggregate = match error {
@@ -1472,7 +1501,12 @@ fn expand_star_arguments(
     referenced_tables: &mut Option<&mut TableReferences>,
     resolver: &Resolver<'_>,
 ) -> Result<()> {
-    let Expr::FunctionCallStar { name, filter_over } = expr else {
+    let Expr::FunctionCallStar {
+        name,
+        filter_over,
+        schema_expr,
+    } = expr
+    else {
         return Ok(());
     };
     // For functions that need star expansion (json_object, jsonb_object),
@@ -1511,6 +1545,7 @@ fn expand_star_arguments(
                         filter_over: filter_over.clone(),
                         order_by: vec![],
                         within_group: vec![],
+                        schema_expr: *schema_expr,
                     };
                 }
             }
@@ -1534,6 +1569,7 @@ fn function_call_error(expr: &Expr, resolver: &Resolver<'_>) -> Option<LimboErro
             order_by,
             within_group,
             distinctness: _distinctness,
+            schema_expr: _schema_expr,
         } => (
             name,
             args.as_slice(),
@@ -1541,7 +1577,11 @@ fn function_call_error(expr: &Expr, resolver: &Resolver<'_>) -> Option<LimboErro
             !order_by.is_empty(),
             !within_group.is_empty(),
         ),
-        Expr::FunctionCallStar { name, filter_over } => (name, &[][..], filter_over, false, false),
+        Expr::FunctionCallStar {
+            name,
+            filter_over,
+            schema_expr: _schema_expr,
+        } => (name, &[][..], filter_over, false, false),
         _ => return None,
     };
     if let Err(error) = validate_function_tail(
@@ -1671,8 +1711,13 @@ fn refuse_clauses_of_non_aggregate(
             args: _args,
             distinctness: _distinctness,
             within_group: _within_group,
+            schema_expr: _schema_expr,
         } => (name, filter_over, !order_by.is_empty()),
-        Expr::FunctionCallStar { name, filter_over } => (name, filter_over, false),
+        Expr::FunctionCallStar {
+            name,
+            filter_over,
+            schema_expr: _schema_expr,
+        } => (name, filter_over, false),
         _ => return Ok(()),
     };
     if func.is_some_and(|func| func.is_aggregate() || matches!(func, Func::Window(_))) {
@@ -1732,10 +1777,12 @@ fn not_valid_in_schema(
             order_by: _order_by,
             within_group: _within_group,
             filter_over: _filter_over,
+            schema_expr: _schema_expr,
         } => (name, args.as_slice()),
         Expr::FunctionCallStar {
             name,
             filter_over: _filter_over,
+            schema_expr: _schema_expr,
         } => (name, &[][..]),
         _ => return Ok(()),
     };
@@ -1768,6 +1815,7 @@ fn is_window_function_call(expr: &Expr, resolver: &Resolver<'_>) -> bool {
             distinctness: _distinctness,
             order_by: _order_by,
             within_group: _within_group,
+            schema_expr: _schema_expr,
         } => {
             filter_over.over_clause.is_some()
                 || matches!(
@@ -1775,7 +1823,11 @@ fn is_window_function_call(expr: &Expr, resolver: &Resolver<'_>) -> bool {
                     Ok(Some(Func::Window(_)))
                 )
         }
-        Expr::FunctionCallStar { name, filter_over } => {
+        Expr::FunctionCallStar {
+            name,
+            filter_over,
+            schema_expr: _schema_expr,
+        } => {
             filter_over.over_clause.is_some()
                 || matches!(
                     resolver.resolve_function(name.as_str(), 0),
@@ -1806,6 +1858,7 @@ fn function_call_parts(expr: &mut Expr) -> (CallParts<'_>, Option<&mut ast::Over
             within_group,
             name: _name,
             distinctness: _distinctness,
+            schema_expr: _schema_expr,
         } => (
             args.as_mut_slice(),
             filter_over,
@@ -1815,6 +1868,7 @@ fn function_call_parts(expr: &mut Expr) -> (CallParts<'_>, Option<&mut ast::Over
         Expr::FunctionCallStar {
             filter_over,
             name: _name,
+            schema_expr: _schema_expr,
         } => (&mut [][..], filter_over, &mut [][..], &mut [][..]),
         _ => unreachable!("not a function call: {expr:?}"),
     };
@@ -2910,6 +2964,7 @@ pub(super) fn resolve_struct_from_expr(
             order_by: _order_by,
             within_group: _within_group,
             filter_over: _filter_over,
+            schema_expr: _schema_expr,
         } => {
             let normalized = crate::util::normalize_ident(name.as_str());
             match normalized.as_str() {

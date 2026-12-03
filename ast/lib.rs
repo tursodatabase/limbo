@@ -586,6 +586,9 @@ pub enum Expr {
         within_group: Vec<SortedColumn>,
         /// `FILTER`
         filter_over: FunctionTail,
+        /// The schema expression that holds the call. Name binding sets it.
+        #[cfg_attr(feature = "serde", serde(default))]
+        schema_expr: SchemaExprCall,
     },
     /// Function call expression with '*' as arg
     FunctionCallStar {
@@ -593,6 +596,9 @@ pub enum Expr {
         name: Name,
         /// `FILTER`
         filter_over: FunctionTail,
+        /// The schema expression that holds the call. Name binding sets it.
+        #[cfg_attr(feature = "serde", serde(default))]
+        schema_expr: SchemaExprCall,
     },
     /// The value of an unqualified USING column that more than one table can supply.
     ///
@@ -2728,6 +2734,36 @@ pub enum UpsertDo {
     /// `NOTHING`
     Nothing,
 }
+
+/// The kind of schema expression that holds a function call: a CHECK
+/// constraint, an index or a generated column. Name binding records it, as
+/// SQLite's resolveExprStep records the NC_SelfRef flags in `op2` of a
+/// TK_FUNCTION node. A date and time function in the call then fails when it
+/// reads the clock or the local time zone, as SQLite's OP_PureFunc does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum SchemaExprKind {
+    Check,
+    PartialIndexWhere,
+    IndexExpression,
+    GeneratedColumn,
+}
+
+/// The [SchemaExprKind] of a function call, or None for a call that is not in
+/// a schema expression. Two calls that differ only here are equal, as
+/// SQLite's sqlite3ExprCompare does not compare `op2` of a function, so an
+/// index expression still matches the same call in a query.
+#[derive(Clone, Copy, Debug, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SchemaExprCall(pub Option<SchemaExprKind>);
+
+impl PartialEq for SchemaExprCall {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for SchemaExprCall {}
 
 /// Function call tail
 #[derive(Clone, Debug, PartialEq, Eq)]

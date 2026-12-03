@@ -741,6 +741,7 @@ fn compose_update_set_clause(existing: &mut UpdateSetClause, expr: Box<Expr>) {
                     filter_clause: None,
                     over_clause: None,
                 },
+                schema_expr: Default::default(),
             });
             return;
         }

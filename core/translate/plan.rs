@@ -4180,6 +4180,7 @@ impl Aggregate {
                 args: _args,
                 within_group: _within_group,
                 filter_over: _filter_over,
+                schema_expr: _schema_expr,
             } => order_by,
             _ => &[],
         }

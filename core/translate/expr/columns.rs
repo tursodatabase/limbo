@@ -62,20 +62,16 @@ pub(super) fn do_emit_table_column(
             };
             resolver.with_self_table_context(program, Some(self_table_context), |program, _| {
                 if end_column_emission.is_some() {
-                    program.with_pure_calls(SelfReference::GeneratedColumn, |program| {
-                        translate_expr_no_constant_opt(
-                            program,
-                            referenced_tables,
-                            expr,
-                            target_register,
-                            resolver,
-                            NoConstantOptReason::RegisterReuse,
-                        )
-                    })?;
+                    translate_expr_no_constant_opt(
+                        program,
+                        referenced_tables,
+                        expr,
+                        target_register,
+                        resolver,
+                        NoConstantOptReason::RegisterReuse,
+                    )?;
                 } else {
-                    program.with_pure_calls(SelfReference::GeneratedColumn, |program| {
-                        translate_expr(program, referenced_tables, expr, target_register, resolver)
-                    })?;
+                    translate_expr(program, referenced_tables, expr, target_register, resolver)?;
                 }
                 Ok(())
             })?;

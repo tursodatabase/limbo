@@ -88,6 +88,7 @@ fn score_result_uses_the_fields_selected_by_the_query() {
             filter_clause: None,
             over_clause: None,
         },
+        schema_expr: Default::default(),
     };
 
     for (fields, expected_columns) in [("1", &[1][..]), ("0", &[0][..]), ("0,1", &[0, 1][..])] {

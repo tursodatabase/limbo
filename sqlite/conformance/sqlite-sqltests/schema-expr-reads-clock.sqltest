@@ -218,3 +218,30 @@ expect {
     ok
 }
 
+# date(*) is date() with no arguments, which reads the clock. Binding records
+# the kind of schema expression on the call with '*' too.
+test index-key-date-star {
+    CREATE TABLE t40(a);
+    CREATE INDEX i40 ON t40(date(*));
+    INSERT INTO t40 VALUES(1);
+}
+expect error {
+    ^non-deterministic use of date\(\) in an index$
+}
+
+test check-date-star {
+    CREATE TABLE t41(a, CHECK(date(*) IS NOT NULL));
+    INSERT INTO t41 VALUES(1);
+}
+expect error {
+    ^non-deterministic use of date\(\) in a CHECK constraint$
+}
+
+test virtual-column-date-star {
+    CREATE TABLE t42(a, b AS (date(*)));
+    INSERT INTO t42(a) VALUES(1);
+    SELECT b FROM t42;
+}
+expect error {
+    ^non-deterministic use of date\(\) in a generated column$
+}
