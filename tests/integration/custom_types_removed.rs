@@ -9,6 +9,14 @@ use turso_sqlite::SqliteDialect;
 struct CustomTypesDialect;
 
 impl Dialect for CustomTypesDialect {
+    fn type_of(
+        &self,
+        expr: &turso_core::ast::Expr,
+        typer: &turso_core::dialect::ExprTyper,
+    ) -> turso_core::dialect::ExprType {
+        turso_sqlite::sqlite_type_of(expr, typer)
+    }
+
     fn name(&self) -> &'static str {
         "custom-types"
     }

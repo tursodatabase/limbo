@@ -1039,7 +1039,7 @@ fn test_errors_on_zero_divisor_dialect() {
             expr: &turso_core::ast::Expr,
             typer: &turso_core::dialect::ExprTyper,
         ) -> turso_core::dialect::ExprType {
-            turso_core::dialect::sqlite_type_of(expr, typer)
+            turso_sqlite::sqlite_type_of(expr, typer)
         }
 
         fn name(&self) -> &'static str {

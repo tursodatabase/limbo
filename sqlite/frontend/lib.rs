@@ -4,6 +4,8 @@
 //! SQL and `sqlite_schema` rows are canonical SQLite text, parsed with the
 //! SQLite parser.
 
+mod typing;
+
 use std::{ops::Range, sync::Arc};
 use turso_core::dialect::{CastSource, TypeRef};
 use turso_core::schema::ForeignKeyTargetProblem;
@@ -11,6 +13,7 @@ use turso_core::{ast, Dialect, DialectChecks, Result};
 use turso_parser::{lexer::Lexer, parser::Parser, token::TokenType};
 
 pub use turso_core::dialect::{SQLITE_VERSION, SQLITE_VERSION_NUMBER};
+pub use typing::type_of as sqlite_type_of;
 
 /// The SQLite dialect.
 pub struct SqliteDialect;
@@ -21,7 +24,7 @@ impl Dialect for SqliteDialect {
         expr: &turso_core::ast::Expr,
         typer: &turso_core::dialect::ExprTyper,
     ) -> turso_core::dialect::ExprType {
-        turso_core::dialect::sqlite_type_of(expr, typer)
+        typing::type_of(expr, typer)
     }
 
     fn name(&self) -> &'static str {

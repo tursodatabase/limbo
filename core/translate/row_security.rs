@@ -986,7 +986,7 @@ mod tests {
             expr: &crate::ast::Expr,
             typer: &crate::dialect::ExprTyper,
         ) -> crate::dialect::ExprType {
-            crate::dialect::sqlite_type_of(expr, typer)
+            crate::translate::expr::expr_type::type_of_for_tests(expr, typer)
         }
 
         fn name(&self) -> &'static str {

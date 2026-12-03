@@ -30,6 +30,7 @@ mod settings;
 mod statement;
 mod text;
 mod text_functions;
+mod typing;
 mod unnest;
 
 pub use catalog::PostgresDialect;

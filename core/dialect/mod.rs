@@ -1025,7 +1025,11 @@ pub struct OperatorFunction {
     pub result: ast::Type,
 }
 
-pub use crate::translate::expr::expr_type::{sqlite_type_of, BuiltinType, ExprType, ExprTyper};
+pub use crate::translate::alter::literal_default_value;
+pub use crate::translate::expr::expr_type::{
+    array_valued_type, cast_type, field_type, first_and_third_arguments, iif_values, is_domain,
+    same_type_def, without_domain, BuiltinType, ExprType, ExprTyper,
+};
 
 /// What a dialect decided for the call of a function.
 #[derive(Debug, Clone)]
