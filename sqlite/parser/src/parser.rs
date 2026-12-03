@@ -4633,8 +4633,7 @@ impl<'a> Parser<'a> {
     /// ...`, after ALTER.
     fn parse_alter_type(&mut self) -> Result<Stmt> {
         eat_assert!(self, TK_TYPE);
-        let name_tok = eat_expect!(self, TK_ID);
-        let type_name = from_bytes(name_tok.as_bytes());
+        let type_name = self.parse_nm()?;
         let tok = eat_expect!(self, TK_ADD, TK_RENAME);
         let value = eat_expect!(self, TK_ID);
         if !from_bytes_as_str(value.as_bytes()).eq_ignore_ascii_case("VALUE") {
@@ -13920,7 +13919,7 @@ mod tests {
             let Cmd::Stmt(Stmt::AlterType { type_name, body }) = &cmd else {
                 panic!("expected AlterType for {sql}");
             };
-            assert_eq!(type_name, "mood");
+            assert_eq!(type_name.as_str(), "mood");
             assert_eq!(*body, expected, "{sql}");
             let again = Parser::new(cmd.to_string().as_bytes())
                 .next()

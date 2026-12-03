@@ -388,6 +388,24 @@ expect {
     sad
 }
 
+# A quoted type name is the same name without its quotes, as in CREATE
+# TYPE and DROP TYPE.
+test alter-type-quoted-name {
+    CREATE TYPE "My Mood" AS ENUM ('sad', 'ok');
+    ALTER TYPE "My Mood" ADD VALUE 'happy';
+    ALTER TYPE [my mood] RENAME VALUE 'sad' TO 'blue';
+    ALTER TYPE `MY MOOD` ADD VALUE 'meh' BEFORE 'ok';
+    CREATE TABLE q (m "my mood") STRICT;
+    INSERT INTO q VALUES ('happy'), ('ok'), ('meh'), ('blue');
+    SELECT m FROM q ORDER BY m;
+}
+expect {
+    blue
+    meh
+    ok
+    happy
+}
+
 @requires strict "uses STRICT tables"
 @setup moods
 test alter-type-add-value-before-and-after-keeps-an-index-in-order {

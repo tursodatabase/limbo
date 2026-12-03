@@ -827,7 +827,7 @@ impl WriteSql for Stmt {
             Self::AlterType { type_name, body } => {
                 s.keyword("ALTER")?;
                 s.keyword("TYPE")?;
-                s.text(type_name)?;
+                type_name.write_sql(s, context)?;
                 let quote = |text: &str| format!("'{}'", text.replace('\'', "''"));
                 match body {
                     AlterTypeBody::AddValue {

@@ -302,7 +302,7 @@ pub enum Stmt {
     /// `ALTER TYPE`
     AlterType {
         /// type name
-        type_name: String,
+        type_name: Name,
         /// what changes
         body: AlterTypeBody,
     },

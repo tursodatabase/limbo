@@ -7988,7 +7988,10 @@ fn translate_alter_enum(
             to: alter.new_val.clone(),
         }
     };
-    Ok(ast::Stmt::AlterType { type_name, body })
+    Ok(ast::Stmt::AlterType {
+        type_name: exact_name(type_name),
+        body,
+    })
 }
 
 #[allow(clippy::vec_box)]

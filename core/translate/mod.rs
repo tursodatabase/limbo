@@ -629,7 +629,7 @@ fn translate_other_statement(
             if !connection.experimental_custom_types_enabled() {
                 bail_parse_error!("Custom types require --experimental-custom-types flag");
             }
-            schema::translate_alter_type(&type_name, &body, resolver, connection, program)?
+            schema::translate_alter_type(type_name.as_str(), &body, resolver, connection, program)?
         }
         ast::Stmt::Analyze { name } => translate_analyze(name, resolver, program)?,
         ast::Stmt::Attach { expr, db_name, key } => {
