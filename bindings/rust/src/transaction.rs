@@ -289,7 +289,6 @@ impl Connection {
         &mut self,
         behavior: TransactionBehavior,
     ) -> Result<Transaction<'_>> {
-        self.maybe_handle_dangling_tx().await?;
         Transaction::new(self, behavior).await
     }
 

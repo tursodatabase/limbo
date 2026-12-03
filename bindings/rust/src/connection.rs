@@ -82,13 +82,13 @@ impl Connection {
         connection
     }
 
-    pub(crate) async fn maybe_handle_dangling_tx(&self) -> Result<()> {
+    pub(crate) async fn start_statement(&self) -> Result<ConnectionOperationGuard> {
         if self.has_dangling_tx() {
             let _operation = self.operation_gate.acquire(Operation::TransactionCleanup)?;
             self.maybe_handle_dangling_tx_without_operation_guard()
                 .await?;
         }
-        Ok(())
+        self.operation_gate.acquire(Operation::Statement)
     }
 
     fn has_dangling_tx(&self) -> bool {
@@ -108,8 +108,7 @@ impl Connection {
     }
 
     pub(crate) async fn transaction_control(&self, sql: &str, owner: Option<u64>) -> Result<u64> {
-        self.maybe_handle_dangling_tx().await?;
-        let _operation = self.acquire_shared_operation()?;
+        let _operation = self.start_statement().await?;
         self.step_transaction_control(sql, owner).await
     }
 
@@ -140,16 +139,16 @@ impl Connection {
 
     /// Query the database with SQL.
     pub async fn query(&self, sql: impl AsRef<str>, params: impl IntoParams) -> Result<Rows> {
-        self.maybe_handle_dangling_tx().await?;
+        let operation = self.start_statement().await?;
         let mut stmt = self.prepare(sql).await?;
-        stmt.query(params).await
+        stmt.query_with_operation_guard(params, Some(operation))
+            .await
     }
 
     /// Execute SQL statement on the database.
     pub async fn execute(&self, sql: impl AsRef<str>, params: impl IntoParams) -> Result<u64> {
-        self.maybe_handle_dangling_tx().await?;
-        let mut stmt = self.prepare(sql).await?;
-        stmt.execute(params).await
+        let _operation = self.start_statement().await?;
+        self.execute_without_operation_guard(sql, params).await
     }
 
     /// get the inner connection
@@ -416,10 +415,6 @@ impl Connection {
                 rollback_error: Box::new(rollback_error),
             }),
         }
-    }
-
-    pub(crate) fn acquire_shared_operation(&self) -> Result<ConnectionOperationGuard> {
-        self.operation_gate.acquire(Operation::Statement)
     }
 
     fn acquire_exclusive_operation(&self) -> Result<ConnectionOperationGuard> {

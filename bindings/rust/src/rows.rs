@@ -49,8 +49,9 @@ impl Rows {
     pub async fn next(&mut self) -> Result<Option<Row>> {
         // query() binds parameters. The transaction can be dropped before this
         // first call actually executes the SQL, including a prepared COMMIT.
+        // Keep the original guard while a clone finishes any pending cleanup.
         if self.first_step {
-            self.inner.conn.maybe_handle_dangling_tx().await?;
+            self._operation_guard = Some(self.inner.conn.start_statement().await?);
             self.first_step = false;
         }
         struct Next {

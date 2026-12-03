@@ -441,8 +441,7 @@ impl Statement {
     }
     /// Query the database with this prepared statement.
     pub async fn query(&mut self, params: impl IntoParams) -> Result<Rows> {
-        self.conn.maybe_handle_dangling_tx().await?;
-        let operation_guard = self.conn.acquire_shared_operation()?;
+        let operation_guard = self.conn.start_statement().await?;
         self.query_with_operation_guard(params, Some(operation_guard))
             .await
     }
@@ -483,8 +482,7 @@ impl Statement {
 
     /// Execute this prepared statement.
     pub async fn execute(&mut self, params: impl IntoParams) -> Result<u64> {
-        self.conn.maybe_handle_dangling_tx().await?;
-        let operation_guard = self.conn.acquire_shared_operation()?;
+        let operation_guard = self.conn.start_statement().await?;
         self.execute_with_operation_guard(params, Some(operation_guard))
             .await
     }

@@ -1063,6 +1063,49 @@ async fn test_dropped_commit_rolls_back_after_deferred_constraint() -> turso::Re
     Ok(())
 }
 
+#[cfg(feature = "io_memory_yield")]
+#[tokio::test]
+async fn test_clone_retries_while_dropped_commit_waits_for_io() -> turso::Result<()> {
+    use std::future::Future;
+    use std::task::{Context, Waker};
+
+    let db = Builder::new_local("cleanup.db")
+        .with_io("memory_yield")
+        .build()
+        .await?;
+    let conn = db.connect()?;
+    let other = conn.clone();
+    conn.execute("CREATE TABLE t(x INTEGER)", ()).await?;
+    let mut tx = conn.unchecked_transaction().await?;
+    tx.execute("INSERT INTO t VALUES (1)", ()).await?;
+    let mut held = other.query("SELECT x FROM t", ()).await?;
+    tx.set_drop_behavior(turso::transaction::DropBehavior::Commit);
+    drop(tx);
+
+    // SELECT 1 needs no I/O. This poll suspends in the deferred COMMIT.
+    let mut cleanup = std::pin::pin!(conn.execute("SELECT 1", ()));
+    assert!(cleanup
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+        .is_pending());
+    for error in [
+        other
+            .execute("INSERT INTO t VALUES (2)", ())
+            .await
+            .unwrap_err(),
+        held.next().await.unwrap_err(),
+    ] {
+        assert!(
+            matches!(&error, Error::Misuse(msg) if msg == "connection is busy with another operation"),
+            "{error}"
+        );
+    }
+    cleanup.await?;
+    assert_eq!(held.next().await?.unwrap().get::<i64>(0)?, 1);
+    assert_eq!(other.execute("INSERT INTO t VALUES (2)", ()).await?, 1);
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_dropped_transaction_cannot_end_a_new_transaction() -> turso::Result<()> {
     let db = Builder::new_local(":memory:").build().await?;
