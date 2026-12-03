@@ -143,46 +143,6 @@ pub fn emit_guarded_fk_decrement(
     });
 }
 
-/// Chooses when the parent-side NEW-key probe runs.
-///
-/// Parent-side FK checks are counter maintenance for child rows that reference
-/// the parent table:
-///
-/// * the OLD-key probe finds children that would become orphans and increments
-///   the FK counter, or halts immediately for RESTRICT;
-/// * the NEW-key probe finds children that this update repairs and decrements
-///   the deferred counter.
-///
-/// Because deferred checks share one aggregate counter, a NEW-key decrement is
-/// only correct if it corresponds to a real unresolved violation.
-///
-/// `BeforeWrite` is correct for plain `UPDATE` and `UPSERT .. DO UPDATE`:
-/// if a child row matches the NEW key, that child is genuinely missing its
-/// parent until this statement creates it.
-///
-/// `AfterReplace` is required for REPLACE-style updates: before the write, a
-/// child row may still be valid only because some other parent row still owns
-/// the NEW key. Counting that child too early can clear the wrong deferred FK
-/// violation.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum ParentKeyNewProbeMode {
-    BeforeWrite,
-    AfterReplace,
-}
-
-/// A NEW-key probe that must wait until after a REPLACE-style write.
-///
-/// The guard register is set only when OLD != NEW, so no-op statements like
-/// `UPDATE OR REPLACE p SET id = 10 WHERE id = 10` do not clear unrelated
-/// deferred violations. The register range points at the already-built NEW key
-/// so the post-write path does not need to rebuild it.
-pub struct DeferredNewKeyProbePlan {
-    guard_reg: usize,
-    incoming: Vec<ResolvedFkRef>,
-    new_key_start: usize,
-    new_key_len: usize,
-}
-
 pub fn affected_parent_fks_for_update(
     resolver: &Resolver,
     table_btree: &BTreeTable,
@@ -208,9 +168,6 @@ pub fn affected_parent_fks_for_update(
 }
 
 /// Emit parent-side OLD/NEW key probes when a parent key actually changes.
-///
-/// In `AfterReplace` mode this returns the deferred NEW-key probe needed after
-/// the write. In `BeforeWrite` mode the NEW-key probe is emitted inline here.
 #[expect(clippy::too_many_arguments)]
 fn emit_parent_key_change_probes(
     program: &mut ProgramBuilder,
@@ -221,39 +178,11 @@ fn emit_parent_key_change_probes(
     current_rowid_reg: usize,
     parent_table: &BTreeTable,
     updated_positions: &ColumnMask,
-    new_key_probe_mode: ParentKeyNewProbeMode,
     database_id: usize,
     resolver: &Resolver,
-) -> Result<Option<DeferredNewKeyProbePlan>> {
+) -> Result<()> {
     let skip = program.allocate_label();
     let changed = program.allocate_label();
-    let deferred_new_key_probe =
-        if matches!(new_key_probe_mode, ParentKeyNewProbeMode::AfterReplace) {
-            let deferred_fks: Vec<_> = incoming
-                .iter()
-                .copied()
-                .filter(|fk_ref| resolver.fk_is_deferred(&fk_ref.fk))
-                .cloned()
-                .collect();
-            if deferred_fks.is_empty() {
-                None
-            } else {
-                let guard_reg = program.alloc_register();
-                program.emit_insn(Insn::Integer {
-                    value: 0,
-                    dest: guard_reg,
-                });
-                Some(DeferredNewKeyProbePlan {
-                    guard_reg,
-                    incoming: deferred_fks,
-                    new_key_start,
-                    new_key_len: n_cols,
-                })
-            }
-        } else {
-            None
-        };
-
     let key_collations = &incoming
         .first()
         .expect("parent key change probes need a foreign key")
@@ -275,12 +204,6 @@ fn emit_parent_key_change_probes(
     );
 
     program.preassign_label_to_next_insn(changed);
-    if let Some(ref plan) = deferred_new_key_probe {
-        program.emit_insn(Insn::Integer {
-            value: 1,
-            dest: plan.guard_reg,
-        });
-    }
     emit_fk_parent_pk_change_counters(
         program,
         incoming,
@@ -290,12 +213,11 @@ fn emit_parent_key_change_probes(
         current_rowid_reg,
         parent_table,
         updated_positions,
-        new_key_probe_mode,
         database_id,
         resolver,
     )?;
     program.preassign_label_to_next_insn(skip);
-    Ok(deferred_new_key_probe)
+    Ok(())
 }
 
 /// Open a read cursor on an index and return its cursor id.
@@ -696,10 +618,9 @@ pub fn emit_rowid_pk_change_check(
     new_rowid_reg: usize,
     parent_table: &BTreeTable,
     updated_positions: &ColumnMask,
-    new_key_probe_mode: ParentKeyNewProbeMode,
     database_id: usize,
     resolver: &Resolver,
-) -> Result<Option<DeferredNewKeyProbePlan>> {
+) -> Result<()> {
     emit_parent_key_change_probes(
         program,
         incoming,
@@ -709,7 +630,6 @@ pub fn emit_rowid_pk_change_check(
         old_rowid_reg,
         parent_table,
         updated_positions,
-        new_key_probe_mode,
         database_id,
         resolver,
     )
@@ -727,10 +647,9 @@ pub fn emit_parent_index_key_change_checks(
     table_btree: &BTreeTable,
     index: &Index,
     updated_positions: &ColumnMask,
-    new_key_probe_mode: ParentKeyNewProbeMode,
     database_id: usize,
     resolver: &Resolver,
-) -> Result<Option<DeferredNewKeyProbePlan>> {
+) -> Result<()> {
     // Only process FKs that reference this specific index.
     let matching_fks: Vec<_> = incoming
         .iter()
@@ -744,7 +663,7 @@ pub fn emit_parent_index_key_change_checks(
         .collect();
 
     if matching_fks.is_empty() {
-        return Ok(None);
+        return Ok(());
     }
 
     let idx_len = index.columns.len();
@@ -810,16 +729,12 @@ pub fn emit_parent_index_key_change_checks(
         old_rowid_reg,
         table_btree,
         updated_positions,
-        new_key_probe_mode,
         database_id,
         resolver,
     )
 }
 
-/// Emits OLD-key probe (always) and NEW-key probe (only in `BeforeWrite` mode).
-///
-/// In `AfterReplace` mode the NEW-key probe is handled later by
-/// `emit_fk_parent_deferred_new_key_probes` once the REPLACE write is done.
+/// Emits the OLD-key probe and the NEW-key probe of each foreign key.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_fk_parent_pk_change_counters(
     program: &mut ProgramBuilder,
@@ -830,7 +745,6 @@ pub fn emit_fk_parent_pk_change_counters(
     current_rowid_reg: usize,
     parent_table: &BTreeTable,
     updated_positions: &ColumnMask,
-    new_key_probe_mode: ParentKeyNewProbeMode,
     database_id: usize,
     resolver: &Resolver,
 ) -> Result<()> {
@@ -880,64 +794,17 @@ pub fn emit_fk_parent_pk_change_counters(
             resolver,
         )?;
 
-        if matches!(new_key_probe_mode, ParentKeyNewProbeMode::BeforeWrite) {
-            emit_fk_parent_key_probe(
-                program,
-                fk_ref,
-                new_pk_start,
-                n_cols,
-                ParentProbePass::New,
-                None,
-                database_id,
-                resolver,
-            )?;
-        }
+        emit_fk_parent_key_probe(
+            program,
+            fk_ref,
+            new_pk_start,
+            n_cols,
+            ParentProbePass::New,
+            None,
+            database_id,
+            resolver,
+        )?;
     }
-    Ok(())
-}
-
-/// Run deferred NEW-key probes after the row write completes.
-///
-/// Each plan carries the register range where the NEW key was built during
-/// the check phase, so no key reconstruction is needed here.
-pub fn emit_fk_parent_deferred_new_key_probes(
-    program: &mut ProgramBuilder,
-    deferred_new_key_plans: &[DeferredNewKeyProbePlan],
-    database_id: usize,
-    resolver: &Resolver,
-) -> Result<()> {
-    if deferred_new_key_plans.is_empty() {
-        return Ok(());
-    }
-    let skip_all = program.allocate_label();
-    program.emit_insn(Insn::FkIfZero {
-        deferred: true,
-        target_pc: skip_all,
-    });
-
-    for plan in deferred_new_key_plans {
-        let skip_plan = program.allocate_label();
-        program.emit_insn(Insn::IfNot {
-            reg: plan.guard_reg,
-            target_pc: skip_plan,
-            jump_if_null: true,
-        });
-        for fk_ref in &plan.incoming {
-            emit_fk_parent_key_probe(
-                program,
-                fk_ref,
-                plan.new_key_start,
-                plan.new_key_len,
-                ParentProbePass::New,
-                None,
-                database_id,
-                resolver,
-            )?;
-        }
-        program.preassign_label_to_next_insn(skip_plan);
-    }
-
-    program.preassign_label_to_next_insn(skip_all);
     Ok(())
 }
 
@@ -950,6 +817,7 @@ enum ParentProbePass {
 /// Probe the child side for a given parent key
 /// For RESTRICT on OLD pass: emits immediate HALT
 /// For NO ACTION on OLD pass: increments FK violation counter
+/// On NEW pass: decrements the FK violation counter
 #[allow(clippy::too_many_arguments)]
 fn emit_fk_parent_key_probe(
     program: &mut ProgramBuilder,
@@ -965,13 +833,22 @@ fn emit_fk_parent_key_probe(
     let is_deferred = resolver.fk_is_deferred(&fk_ref.fk);
     let is_restrict = resolver.fk_action_is_restrict(fk_ref.fk.on_update);
     let skip_probe = program.allocate_label();
+    if matches!(pass, ParentProbePass::New) {
+        // A NEW key can only repair a violation that is already counted, so
+        // skip the scan of the child rows when there is none, like SQLite's
+        // `fkScanChildren`.
+        program.emit_insn(Insn::FkIfZero {
+            deferred: is_deferred,
+            target_pc: skip_probe,
+        });
+    }
     emit_skip_if_any_null(program, parent_key_start, n_cols, skip_probe);
 
     let on_match = |p: &mut ProgramBuilder| -> Result<()> {
-        match (is_deferred, pass) {
+        match pass {
             // OLD key referenced by a child: removing/changing this parent key
-            // creates a violation unless a later statement repairs it.
-            (_, ParentProbePass::Old) => {
+            // creates a violation unless a later row or statement repairs it.
+            ParentProbePass::Old => {
                 if is_restrict {
                     // RESTRICT: immediate halt
                     emit_fk_restrict_halt(p, None)?;
@@ -981,16 +858,15 @@ fn emit_fk_parent_key_probe(
                 }
             }
 
-            // NEW key referenced by a child: this parent key may repair a
-            // deferred orphan. The decrement is guarded because the aggregate
-            // counter does not know which key originally incremented it.
-            (true, ParentProbePass::New) => {
+            // NEW key referenced by a child: this parent key repairs a
+            // violation that an earlier row or statement counted. The
+            // decrement is guarded because the aggregate counter does not
+            // know which key originally incremented it.
+            ParentProbePass::New => {
                 let skip = p.allocate_label();
                 emit_guarded_fk_decrement(p, skip, is_deferred);
                 p.preassign_label_to_next_insn(skip);
             }
-            // Immediate FK on NEW pass: nothing to cancel; do nothing.
-            (false, ParentProbePass::New) => {}
         }
         Ok(())
     };
@@ -1598,10 +1474,6 @@ fn emit_fk_delete_parent_existence_check_single(
 /// Each child row that the action updates subtracts one from the counter; any
 /// child row that the action does not update (for example due to affinity
 /// mismatch or a BEFORE trigger calling RAISE(IGNORE)) leaves a violation.
-///
-/// Returns deferred NEW-key probes when `new_key_probe_mode` is `AfterReplace`,
-/// so the caller can run them only after the REPLACE write has established the
-/// final parent row at the NEW key.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_fk_update_parent_actions(
     program: &mut ProgramBuilder,
@@ -1614,14 +1486,12 @@ pub fn emit_fk_update_parent_actions(
     rowid_new_reg: usize,
     rowid_set_clause_reg: Option<usize>,
     updated_positions: &ColumnMask,
-    new_key_probe_mode: ParentKeyNewProbeMode,
     database_id: usize,
     resolver: &Resolver,
-) -> Result<Vec<DeferredNewKeyProbePlan>> {
-    let mut deferred_new_key_plans = Vec::new();
+) -> Result<()> {
     let check_fks: Vec<_> = affected_parent_fks.iter().collect();
     if check_fks.is_empty() {
-        return Ok(deferred_new_key_plans);
+        return Ok(());
     }
 
     let primary_key_is_rowid_alias = table_btree.get_rowid_alias_column().is_some();
@@ -1632,24 +1502,21 @@ pub fn emit_fk_update_parent_actions(
             .filter(|fk| fk.parent_uses_rowid)
             .collect();
         if !rowid_fks.is_empty() {
-            if let Some(plan) = emit_rowid_pk_change_check(
+            emit_rowid_pk_change_check(
                 program,
                 &rowid_fks,
                 old_rowid_reg,
                 rowid_set_clause_reg.unwrap_or(old_rowid_reg),
                 table_btree,
                 updated_positions,
-                new_key_probe_mode,
                 database_id,
                 resolver,
-            )? {
-                deferred_new_key_plans.push(plan);
-            }
+            )?;
         }
     }
 
     for index in indexes_to_update {
-        if let Some(plan) = emit_parent_index_key_change_checks(
+        emit_parent_index_key_change_checks(
             program,
             cursor_id,
             start,
@@ -1659,15 +1526,12 @@ pub fn emit_fk_update_parent_actions(
             table_btree,
             index.as_ref(),
             updated_positions,
-            new_key_probe_mode,
             database_id,
             resolver,
-        )? {
-            deferred_new_key_plans.push(plan);
-        }
+        )?;
     }
 
-    Ok(deferred_new_key_plans)
+    Ok(())
 }
 
 /// Context for FK action execution: holds register info for OLD/NEW parent key values
@@ -2110,18 +1974,12 @@ impl ForeignKeyActions<PreparedFkDeleteAction> {
     /// NoAction/Restrict checks. Returns prepared actions for CASCADE/SetNull/
     /// SetDefault that must be fired AFTER the parent row is deleted (step 4 per
     /// SQLite docs: delete parent row first, then perform FK cascade actions).
-    ///
-    /// `replace_new_parent_regs` is only needed for REPLACE-style updates.
-    /// When present, an immediate `ON DELETE NO ACTION` check is skipped if the
-    /// row being inserted right after the implicit delete restores the same
-    /// parent key, because that delete cannot leave any child orphaned.
     pub fn prepare_fk_delete_actions(
         program: &mut ProgramBuilder,
         resolver: &mut Resolver,
         parent_table_name: &str,
         parent_cursor_id: usize,
         parent_rowid_reg: usize,
-        replace_new_parent_regs: Option<(usize, usize)>,
         namespace: NamespaceRef,
     ) -> Result<ForeignKeyActions<PreparedFkDeleteAction>> {
         let database_id = namespace.database_id;
@@ -2150,51 +2008,26 @@ impl ForeignKeyActions<PreparedFkDeleteAction> {
                 resolver,
             )?;
 
+            // Count the child rows that reference the old parent key, for
+            // every action, like SQLite's fkScanChildren. RESTRICT fails at
+            // once. A CASCADE, SET NULL or SET DEFAULT action subtracts one
+            // for each child row that it deletes or updates. A child row that
+            // the action does not change (for example due to an affinity
+            // mismatch or RAISE(IGNORE)) leaves a count that fails the
+            // statement.
+            emit_fk_delete_parent_existence_check_single(
+                program,
+                &fk_ref,
+                &parent_bt,
+                parent_table_name,
+                parent_cursor_id,
+                parent_rowid_reg,
+                database_id,
+                resolver,
+            )?;
             match fk_ref.fk.on_delete {
-                RefAct::NoAction => {
-                    emit_fk_delete_parent_check_for_replace_or_delete(
-                        program,
-                        &fk_ref,
-                        &parent_bt,
-                        parent_table_name,
-                        parent_cursor_id,
-                        parent_rowid_reg,
-                        key_regs_start,
-                        replace_new_parent_regs,
-                        database_id,
-                        resolver,
-                    )?;
-                }
-                RefAct::Restrict => {
-                    emit_fk_delete_parent_existence_check_single(
-                        program,
-                        &fk_ref,
-                        &parent_bt,
-                        parent_table_name,
-                        parent_cursor_id,
-                        parent_rowid_reg,
-                        database_id,
-                        resolver,
-                    )?;
-                }
+                RefAct::NoAction | RefAct::Restrict => {}
                 RefAct::Cascade | RefAct::SetNull | RefAct::SetDefault => {
-                    // Count child rows referencing the old parent key even for
-                    // immediate actions, like SQLite's fkScanChildren. If the
-                    // action does not delete or update every matching child
-                    // (for example due to affinity mismatch or RAISE(IGNORE)),
-                    // the remaining count fails the statement.
-                    emit_fk_delete_parent_check_for_replace_or_delete(
-                        program,
-                        &fk_ref,
-                        &parent_bt,
-                        parent_table_name,
-                        parent_cursor_id,
-                        parent_rowid_reg,
-                        key_regs_start,
-                        replace_new_parent_regs,
-                        database_id,
-                        resolver,
-                    )?;
                     // Decode encoded values so they match the subprogram's decoded column reads
                     decode_fk_key_registers(
                         program,
@@ -2243,73 +2076,6 @@ impl ForeignKeyActions<PreparedFkDeleteAction> {
 
         Ok(())
     }
-}
-
-/// Counts child rows referencing the deleted parent key, skipping the check
-/// for an immediate foreign key during a REPLACE when the replacement row
-/// restores the same parent key.
-#[allow(clippy::too_many_arguments)]
-fn emit_fk_delete_parent_check_for_replace_or_delete(
-    program: &mut ProgramBuilder,
-    fk_ref: &ResolvedFkRef,
-    parent_bt: &Arc<BTreeTable>,
-    parent_table_name: &str,
-    parent_cursor_id: usize,
-    parent_rowid_reg: usize,
-    old_key_regs_start: usize,
-    replace_new_parent_regs: Option<(usize, usize)>,
-    database_id: usize,
-    resolver: &Resolver,
-) -> Result<()> {
-    let parent_cols: &[String] = &fk_ref.parent_cols;
-    let ncols = parent_cols.len();
-    if !resolver.fk_is_deferred(&fk_ref.fk) {
-        if let Some((replace_values_start, replace_rowid_reg)) = replace_new_parent_regs {
-            let skip = program.allocate_label();
-            let changed = program.allocate_label();
-            let new_key_start = program.alloc_registers(ncols);
-            copy_key_from_values(
-                program,
-                parent_bt,
-                parent_cols,
-                replace_values_start,
-                &ColumnLayout::from_btree(parent_bt)?,
-                replace_rowid_reg,
-                new_key_start,
-            )?;
-            emit_key_change_check(
-                program,
-                old_key_regs_start,
-                new_key_start,
-                &fk_ref.parent_collations,
-                skip,
-                changed,
-            );
-            program.preassign_label_to_next_insn(changed);
-            emit_fk_delete_parent_existence_check_single(
-                program,
-                fk_ref,
-                parent_bt,
-                parent_table_name,
-                parent_cursor_id,
-                parent_rowid_reg,
-                database_id,
-                resolver,
-            )?;
-            program.preassign_label_to_next_insn(skip);
-            return Ok(());
-        }
-    }
-    emit_fk_delete_parent_existence_check_single(
-        program,
-        fk_ref,
-        parent_bt,
-        parent_table_name,
-        parent_cursor_id,
-        parent_rowid_reg,
-        database_id,
-        resolver,
-    )
 }
 
 /// Fire FK actions for UPDATE on parent table using Program opcode.

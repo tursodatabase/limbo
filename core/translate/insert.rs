@@ -4388,7 +4388,6 @@ fn emit_replace_delete_conflicting_row(
             &ctx.table.name.to_ascii_lowercase(),
             ctx.cursor_id,
             ctx.conflict_rowid_reg,
-            None,
             ctx.namespace,
         )?;
         if resolver.with_schema(ctx.namespace.database_id, |s| {

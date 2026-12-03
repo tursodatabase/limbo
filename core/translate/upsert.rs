@@ -22,7 +22,7 @@ use crate::translate::emitter::{emit_check_constraints, emit_make_record, Update
 use crate::translate::expr::{walk_expr, WalkControl};
 use crate::translate::fkeys::{
     affected_parent_fks_for_update, emit_fk_child_update_counters, emit_fk_update_parent_actions,
-    fire_fk_update_actions, ParentKeyNewProbeMode,
+    fire_fk_update_actions,
 };
 use crate::translate::insert::{
     emit_remember_written_rowid, emit_returning_subqueries, expr_contains_subquery,
@@ -1218,7 +1218,7 @@ pub fn emit_upsert(
                 })
                 .collect::<crate::Result<_>>()?;
             if has_parent_fk_checks {
-                let _ = emit_fk_update_parent_actions(
+                emit_fk_update_parent_actions(
                     program,
                     &bt,
                     &affected_parent_fks,
@@ -1229,7 +1229,6 @@ pub fn emit_upsert(
                     new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg),
                     rowid_set_clause_reg,
                     &updated_positions,
-                    ParentKeyNewProbeMode::BeforeWrite,
                     upsert_database_id,
                     resolver,
                 )?;
