@@ -1843,13 +1843,24 @@ pub struct CommitStateMachine<Clock: LogicalClock, A: ConcurrentAllocator = Turs
     /// only after `on_log_write_complete` succeeds.
     pending_log_append_bytes: Option<u64>,
     group_batch: Option<GroupBatch>,
-    /// This state machine issued at least one `log_tx` (leader or exclusive).
-    wrote_logical_log: bool,
+    /// Whether the commit runs the auto-checkpoint when it finishes.
+    auto_checkpoint: AutoCheckpoint,
     /// The synchronous mode for fsync operations. When set to Off, fsync is skipped.
     sync_mode: SyncMode,
-    /// Set by `skip_auto_checkpoint`: the commit finishes without its auto-checkpoint.
-    skip_auto_checkpoint: bool,
     _phantom: PhantomData<Clock>,
+}
+
+/// Whether a commit runs the auto-checkpoint when it finishes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AutoCheckpoint {
+    /// The state machine issued no `log_tx`, so the logical log did not grow.
+    NotDue,
+    /// The state machine issued at least one `log_tx` (leader or exclusive). The commit
+    /// checkpoints when the logical log is past the threshold.
+    Due,
+    /// `skip_auto_checkpoint` was called. The commit finishes without its auto-checkpoint, also
+    /// when it issues a `log_tx` after the call.
+    Skipped,
 }
 
 impl<Clock: LogicalClock, A: ConcurrentAllocator> Debug for CommitStateMachine<Clock, A> {
@@ -1974,9 +1985,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
             header,
             pending_log_append_bytes: None,
             group_batch: None,
-            wrote_logical_log: false,
+            auto_checkpoint: AutoCheckpoint::NotDue,
             sync_mode,
-            skip_auto_checkpoint: false,
             _phantom: PhantomData,
         })
     }
@@ -2081,7 +2091,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
     /// Makes the commit finish without its auto-checkpoint. A checkpoint that has started is
     /// abandoned at the next step, as when the commit is dropped.
     pub(crate) fn skip_auto_checkpoint(&mut self) {
-        self.skip_auto_checkpoint = true;
+        self.auto_checkpoint = AutoCheckpoint::Skipped;
     }
 
     fn cleanup_unfinished_commit(&mut self) {
@@ -2167,7 +2177,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         if owner_tx != self.tx_id && self.commit_coordinator.take_abandoned(owner_tx) {
             self.finish_abandoned_group_waiter(mvcc_store, owner_tx)?;
         }
-        self.wrote_logical_log = true;
+        if self.auto_checkpoint == AutoCheckpoint::NotDue {
+            self.auto_checkpoint = AutoCheckpoint::Due;
+        }
         Ok(())
     }
 
@@ -3889,7 +3901,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                 // IOW since this txn committed, let's signal waiting transactions.
                 mvcc_store.notify_committed_dependents(tx_unlocked);
 
-                let appended_to_log = self.wrote_logical_log;
                 mvcc_store.unlock_commit_lock_if_held(tx_unlocked);
 
                 inject_transition_yield!(self, CommitYieldPoint::BeforeGlobalHeaderUpdate);
@@ -3917,8 +3928,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                 inject_transition_yield!(self, CommitYieldPoint::BeforeFinishCommittedTx);
                 mvcc_store.finish_committed_tx(self.tx_id, &self.connection, self.db_id);
                 inject_transition_failure!(self, CommitYieldPoint::AfterRemoveTx);
-                if appended_to_log
-                    && !self.skip_auto_checkpoint
+                if self.auto_checkpoint == AutoCheckpoint::Due
                     && mvcc_store.storage.should_checkpoint()
                 {
                     let auto_checkpoint_mode = if mvcc_store.uses_passive_checkpoint() {
@@ -3957,7 +3967,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                 self.finalize(mvcc_store)?;
                 Ok(TransitionResult::Done(()))
             }
-            CommitState::Checkpoint { .. } if self.skip_auto_checkpoint => {
+            CommitState::Checkpoint { .. } if self.auto_checkpoint == AutoCheckpoint::Skipped => {
                 self.cleanup_mvcc_checkpoint_state();
                 self.finalize(mvcc_store)?;
                 return Ok(TransitionResult::Done(()));
