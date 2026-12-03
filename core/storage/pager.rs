@@ -3244,8 +3244,24 @@ impl Pager {
         };
         header.page_size = size;
 
-        self.shared
-            .set_initial_page_1(Some(empty_schema_page(&header)));
+        let page = Arc::new(Page::new(DatabaseHeader::PAGE_ID as i64));
+        {
+            let inner = page.get();
+            inner.set_buffer(Arc::new(Buffer::new_temporary(size.get() as usize)));
+        }
+
+        page.get_contents().write_database_header(&header);
+        page.set_loaded();
+        page.clear_wal_tag();
+
+        btree_init_page(
+            &page,
+            PageType::TableLeaf,
+            DatabaseHeader::SIZE,
+            (size.get() - header.reserved_space as u32) as usize,
+        );
+
+        self.shared.set_initial_page_1(Some(page));
         self.set_page_size(size);
         // Clear dirty pages since this is pre-initialization setup, not a real write transaction.
         // Rebuilding init_page_1 must not leak any stale 4 KiB page-1 image into the first write.
@@ -5891,95 +5907,80 @@ impl Pager {
             AllocatePage1State::Start => {
                 turso_assert!(!self.db_initialized());
                 tracing::trace!("allocate_page1(Start)");
-                self.reset_page_size_in_encryption_ctx(self.get_page_size_unchecked());
-
-                let IOResult::Done(default_header) =
-                    self.with_header(|header| self.initial_header_for_disk(*header))?
-                else {
+                let IOResult::Done(header) = self.with_header(|header| *header)? else {
                     panic!("DB should not be initialized and should not do any IO");
                 };
-                self.set_reserved_space(default_header.reserved_space);
-
-                turso_assert_eq!(Some(default_header.page_size), self.get_page_size());
-
-                tracing::debug!(
-                    "allocate_page1(Start) page_size = {:?}, reserved_space = {}",
-                    default_header.page_size,
-                    default_header.reserved_space
-                );
-
-                self.buffer_pool
-                    .finalize_with_page_size(default_header.page_size.get() as usize)?;
-                let page = allocate_new_page(1, &self.buffer_pool);
-
-                let contents = page.get_contents();
-                contents.write_database_header(&default_header);
-
-                let page1 = page;
-                // Create the sqlite_schema table, for this we just need to create the btree page
-                // for the first page of the database which is basically like any other btree page
-                // but with a 100 byte offset, so we just init the page so that sqlite understands
-                // this is a correct page.
-                btree_init_page(
-                    &page1,
-                    PageType::TableLeaf,
-                    DatabaseHeader::SIZE,
-                    (default_header.page_size.get() - default_header.reserved_space as u32)
-                        as usize,
-                );
+                let page1 = self.prepare_initial_page1(header)?;
                 // The page cache never evicts or spills page 1, so an
                 // ephemeral pager never reads it back from its file.
                 if self.ephemeral.load(Ordering::Relaxed) {
-                    page1.pin();
                     return self.finish_allocate_page1(page1);
                 }
                 let c = begin_write_btree_page(self, &page1, None)?;
 
-                // Pin page1 to prevent eviction while stored in state machine
-                page1.pin();
                 *self.allocate_page1_state.write() = AllocatePage1State::Writing { page: page1 };
                 io_yield_one!(c);
             }
-            AllocatePage1State::Writing { page } => {
-                turso_assert!(page.is_loaded(), "page should be loaded");
-                tracing::trace!("allocate_page1(Writing done)");
-                if self.wal.is_some() {
-                    // Fsync page 1 to the main database file before any commit
-                    // can fsync frames into the WAL. This keeps the invariant
-                    // "a WAL exists ⇒ the database file has at least one page"
-                    // that SQLite guarantees (`PRAGMA journal_mode=WAL` on a
-                    // fresh database commits page 1 through a rollback journal
-                    // first). SQLite relies on it: `pagerOpenWalIfPresent()`
-                    // deletes any WAL found next to a zero-page database, so a
-                    // pre-first-checkpoint crash image with a 0-byte main file
-                    // would lose all its committed data if SQLite opened it.
-                    let c = sqlite3_ondisk::begin_sync(
-                        self.db_file.as_ref(),
-                        self.syncing.clone(),
-                        self.get_sync_type(),
-                    )?;
-                    *self.allocate_page1_state.write() = AllocatePage1State::Syncing { page };
-                    io_yield_one!(c);
-                }
-                self.finish_allocate_page1(page)
-            }
-            AllocatePage1State::Syncing { page } => {
-                tracing::trace!("allocate_page1(Syncing done)");
-                self.finish_allocate_page1(page)
+            AllocatePage1State::Writing { page } | AllocatePage1State::Syncing { page } => {
+                self.finish_initial_page_write(page)
             }
             AllocatePage1State::Done => unreachable!("cannot try to allocate page 1 again"),
         }
     }
 
-    /// The template has no pages yet. The first page on disk counts itself and
-    /// reserves the space required by the pager's configured page layout.
-    pub(crate) fn initial_header_for_disk(&self, mut header: DatabaseHeader) -> DatabaseHeader {
+    /// Build the first physical page with the configured layout. The journal-mode
+    /// switch submits this page through its normal header write.
+    pub(crate) fn prepare_initial_page1(&self, mut header: DatabaseHeader) -> Result<PageRef> {
+        turso_assert!(!self.db_initialized());
         turso_assert_eq!(header.database_size.get(), 0);
+        turso_assert_eq!(Some(header.page_size), self.get_page_size());
+        self.reset_page_size_in_encryption_ctx(header.page_size);
         header.database_size = 1.into();
         header.reserved_space = self
             .get_reserved_space()
             .unwrap_or_else(|| self.io_ctx.read().get_reserved_space_bytes());
-        header
+        self.set_reserved_space(header.reserved_space);
+        self.buffer_pool
+            .finalize_with_page_size(header.page_size.get() as usize)?;
+        let page = allocate_new_page(DatabaseHeader::PAGE_ID as i64, &self.buffer_pool);
+        page.get_contents().write_database_header(&header);
+        btree_init_page(
+            &page,
+            PageType::TableLeaf,
+            DatabaseHeader::SIZE,
+            header.usable_space(),
+        );
+        page.pin();
+        Ok(page)
+    }
+
+    /// Sync and publish the first page after its physical write completes.
+    pub(crate) fn finish_initial_page_write(&self, page: PageRef) -> IOResultOr<PageRef> {
+        turso_assert!(page.is_loaded(), "page should be loaded");
+        if self.wal.is_some()
+            && !matches!(
+                *self.allocate_page1_state.read(),
+                AllocatePage1State::Syncing { .. }
+            )
+        {
+            // Fsync page 1 to the main database file before any commit
+            // can fsync frames into the WAL. This keeps the invariant
+            // "a WAL exists ⇒ the database file has at least one page"
+            // that SQLite guarantees (`PRAGMA journal_mode=WAL` on a
+            // fresh database commits page 1 through a rollback journal
+            // first). SQLite relies on it: `pagerOpenWalIfPresent()`
+            // deletes any WAL found next to a zero-page database, so a
+            // pre-first-checkpoint crash image with a 0-byte main file
+            // would lose all its committed data if SQLite opened it.
+            let c = sqlite3_ondisk::begin_sync(
+                self.db_file.as_ref(),
+                self.syncing.clone(),
+                self.get_sync_type(),
+            )?;
+            *self.allocate_page1_state.write() = AllocatePage1State::Syncing { page };
+            io_yield_one!(c);
+        }
+        self.finish_allocate_page1(page)
     }
 
     /// Final step of [Pager::allocate_page1]: page 1 is written (and, for
@@ -6541,21 +6542,26 @@ pub(crate) fn default_page1_with_size(cipher: Option<&CipherMode>, size: PageSiz
         default_header.reserved_space = reserved_space_bytes;
     }
 
-    empty_schema_page(&default_header)
-}
+    let page = Arc::new(Page::new(DatabaseHeader::PAGE_ID as i64));
 
-pub(crate) fn empty_schema_page(header: &DatabaseHeader) -> PageRef {
-    let page = new_loaded_page(
-        DatabaseHeader::PAGE_ID as i64,
-        Buffer::new_temporary_zeroed(header.page_size.get() as usize),
-    );
-    page.get_contents().write_database_header(header);
+    {
+        let inner = page.get();
+        inner.set_buffer(Arc::new(Buffer::new_temporary(
+            default_header.page_size.get() as usize,
+        )));
+    }
+
+    page.get_contents().write_database_header(&default_header);
+    page.set_loaded();
+    page.clear_wal_tag();
+
     btree_init_page(
         &page,
         PageType::TableLeaf,
-        DatabaseHeader::SIZE,
-        header.usable_space(),
+        DatabaseHeader::SIZE, // offset of 100 bytes
+        (default_header.page_size.get() - default_header.reserved_space as u32) as usize,
     );
+
     page
 }
 

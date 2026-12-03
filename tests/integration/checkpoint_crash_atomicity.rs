@@ -65,6 +65,12 @@ fn first_mvcc_open_recovers_after_power_loss_during_database_sync() -> anyhow::R
         first_page[20],
         turso_core::IOContext::default().get_reserved_space_bytes()
     );
+    // If power loss also loses this pending write, the main file is empty.
+    // A durable MVCC log next to that file would prevent the next open.
+    assert!(snapshot
+        .files
+        .get(&format!("{name}-log"))
+        .is_none_or(Vec::is_empty));
     let dir = tempfile::tempdir()?;
     for (file, bytes) in snapshot.files {
         std::fs::write(dir.path().join(file), bytes)?;
