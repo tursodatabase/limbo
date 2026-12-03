@@ -473,6 +473,31 @@ impl<'a> CatalogContext<'a> {
         Ok(self.find_unqualified_existing(&index_name, Self::namespace_has_index))
     }
 
+    /// The error of dropping the index `qualified_name` when the dialect's
+    /// catalog says it belongs to a constraint.
+    pub(crate) fn constraint_index_drop_error(
+        &self,
+        qualified_name: &ast::QualifiedName,
+    ) -> Result<Option<LimboError>> {
+        let catalog = self.dialect.catalog();
+        let name = normalize_ident(qualified_name.name.as_str());
+        let error_in = |namespace: NamespaceRef| {
+            self.with_schema(namespace.database_id, |schema| {
+                catalog.constraint_index_drop_error(schema, namespace.id, &name, &self.search_order)
+            })
+        };
+        if qualified_name.namespace.is_some() {
+            return Ok(error_in(self.resolve_namespace(qualified_name)?));
+        }
+        Ok(self
+            .find_unqualified_existing(&name, |schema, namespace, name| {
+                catalog
+                    .constraint_index_drop_error(schema, namespace, name, &self.search_order)
+                    .is_some()
+            })
+            .and_then(error_in))
+    }
+
     fn namespace_has_index(schema: &Schema, namespace: NamespaceId, index_name: &str) -> bool {
         schema
             .indexes(namespace)

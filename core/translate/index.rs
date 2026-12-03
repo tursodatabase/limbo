@@ -1510,6 +1510,9 @@ pub fn translate_drop_index(
     program.extend(&opts);
 
     let Some(namespace) = resolver.find_existing_index(qualified_name)? else {
+        if let Some(error) = resolver.constraint_index_drop_error(qualified_name)? {
+            return Err(error);
+        }
         if if_exists {
             return Ok(());
         }
@@ -1537,6 +1540,9 @@ pub fn translate_drop_index(
     // If there's no index if_exist is true,
     // then return normaly, otherwise show an error.
     if maybe_index.is_none() {
+        if let Some(error) = resolver.constraint_index_drop_error(qualified_name)? {
+            return Err(error);
+        }
         if if_exists {
             return Ok(());
         } else {

@@ -50,6 +50,21 @@ pub trait Catalog: Send + Sync {
         Err(statement.not_supported())
     }
 
+    /// The error of `DROP INDEX name` when this catalog says a constraint
+    /// owns the index `name` of `namespace`, which has no schema object of
+    /// that name. `search_order` is where a name without a namespace is
+    /// looked up. None when the catalog has no such index.
+    fn constraint_index_drop_error(
+        &self,
+        schema: &Schema,
+        namespace: NamespaceId,
+        name: &str,
+        search_order: &[NamespaceRef],
+    ) -> Option<LimboError> {
+        let _ = (schema, namespace, name, search_order);
+        None
+    }
+
     /// Whether this catalog stores the labels of enum types and gives their
     /// ids, as PostgreSQL gives each label the oid of its `pg_enum` row. When
     /// it does, a label in a statement has no id, and the statement calls

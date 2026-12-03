@@ -855,6 +855,13 @@ impl<'a> Resolver<'a> {
         self.catalog.find_existing_index(qualified_name)
     }
 
+    pub(crate) fn constraint_index_drop_error(
+        &self,
+        qualified_name: &ast::QualifiedName,
+    ) -> Result<Option<LimboError>> {
+        self.catalog.constraint_index_drop_error(qualified_name)
+    }
+
     pub(crate) fn resolve_existing_trigger(
         &self,
         qualified_name: &ast::QualifiedName,
