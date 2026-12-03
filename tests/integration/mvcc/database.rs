@@ -13170,6 +13170,84 @@ fn test_power_loss_after_checkpoint_recovery_skips_checkpointed_log_frames() {
     assert_integrity_ok(&recovered);
 }
 
+#[test]
+fn journal_mode_waits_for_async_connection_setup() -> Result<()> {
+    let io = Arc::new(QueuedIo::new());
+    let db = Database::open_file(
+        io.clone(),
+        "journal-mode-async-connect.db",
+        Arc::new(SqliteDialect),
+    )?;
+    let opts = ConnectOpts::new(SessionRole::Superuser);
+    let conn = db.connect(opts.clone())?;
+    conn.execute("CREATE TABLE t(v)")?;
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")?;
+    let mut state = turso_core::ConnectAsyncState::new();
+    let turso_core::IOResult::IO(wait) = db.connect_async(opts.clone(), &mut state)? else {
+        panic!("expected connection setup to read the database");
+    };
+    assert!(matches!(
+        conn.execute("PRAGMA journal_mode=mvcc"),
+        Err(LimboError::Busy)
+    ));
+    wait.wait(io.as_ref())?;
+    let peer = loop {
+        match db.connect_async(opts.clone(), &mut state)? {
+            turso_core::IOResult::Done(peer) => break peer,
+            turso_core::IOResult::IO(wait) => wait.wait(io.as_ref())?,
+        }
+    };
+    conn.execute("PRAGMA journal_mode=mvcc")?;
+    assert_eq!(
+        get_rows(&peer, "PRAGMA journal_mode")[0][0].to_string(),
+        "mvcc"
+    );
+
+    let turso_core::IOResult::IO(wait) = db.connect_async(opts, &mut state)? else {
+        panic!("expected connection setup to read the database");
+    };
+    drop(state);
+    wait.wait(io.as_ref())?;
+    conn.execute("PRAGMA journal_mode=wal")?;
+    Ok(())
+}
+
+#[test]
+fn journal_mode_refreshes_peer_pagers_and_prepared_statements() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("peer-journal-mode.db");
+    let db = Database::open_file(
+        Arc::new(PlatformIO::new()?),
+        path.to_str().unwrap(),
+        Arc::new(SqliteDialect),
+    )?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    conn.execute("PRAGMA journal_mode=mvcc")?;
+    conn.execute("CREATE TABLE t(v TEXT)")?;
+    conn.execute("INSERT INTO t VALUES ('a')")?;
+    let idle = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    let peer = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    let mut read = peer.prepare("SELECT v FROM t")?;
+    let mut write = peer.prepare("INSERT INTO t VALUES ('b')")?;
+    assert_eq!(
+        get_rows(&peer, "PRAGMA journal_mode")[0][0].to_string(),
+        "mvcc"
+    );
+    conn.execute("PRAGMA journal_mode=wal")?;
+    assert_eq!(read.run_collect_rows()?[0][0].to_string(), "a");
+    assert_eq!(
+        get_rows(&idle, "PRAGMA journal_mode")[0][0].to_string(),
+        "wal"
+    );
+    assert_eq!(
+        get_rows(&peer, "PRAGMA journal_mode")[0][0].to_string(),
+        "wal"
+    );
+    write.run_ignore_rows()?;
+    assert_eq!(get_rows(&idle, "SELECT v FROM t ORDER BY rowid").len(), 2);
+    Ok(())
+}
+
 /// What this test checks: A switch from MVCC to WAL mode makes the truncation of the logical log
 /// durable before the header says WAL.
 /// Why this matters: A database in WAL mode does not open while its logical log has frames.

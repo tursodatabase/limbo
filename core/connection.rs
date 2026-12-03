@@ -532,6 +532,7 @@ pub struct Connection {
     /// Whether this is an internal connection used for MVCC bootstrap
     pub(super) is_mvcc_bootstrap_connection: AtomicBool,
     pub(crate) private_mvcc_bootstrap: bool,
+    pub(super) journal_mode_generation: AtomicU64,
     /// Whether pragma foreign_keys=ON for this connection
     pub(super) fk_pragma: AtomicBool,
     /// The namespace whose objects this connection is dropping one statement
@@ -1250,7 +1251,28 @@ impl Connection {
         if self.private_mvcc_bootstrap {
             return Ok(None);
         }
-        self.db.pin_journal_mode().map(Some)
+        self.pin_journal_mode().map(Some)
+    }
+
+    fn pin_journal_mode(&self) -> Result<crate::database::JournalModeReadGuard> {
+        let guard = self.db.pin_journal_mode()?;
+        if self.journal_mode_generation.load(Ordering::Acquire) != guard.generation {
+            // A switch writes the header outside the WAL and can replace negative
+            // MVCC roots without changing the schema cookie. Drop both old views
+            // before allowing another operation to compile or run on this pager.
+            let published = self.db.clone_schema();
+            let mut schema = self.schema.write();
+            if self.journal_mode_generation.load(Ordering::Relaxed) != guard.generation {
+                let pager = self.pager.load();
+                pager.clear_page_cache(false);
+                pager.set_schema_cookie(None);
+                *schema = published;
+                self.bump_prepare_context_generation();
+                self.journal_mode_generation
+                    .store(guard.generation, Ordering::Release);
+            }
+        }
+        Ok(guard)
     }
 
     /// Whether this is an internal connection used for MVCC bootstrap.
@@ -2184,7 +2206,7 @@ impl Connection {
         if self.is_closed() {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
-        let _mode = self.db.pin_journal_mode()?;
+        let _mode = self.pin_journal_mode()?;
         let pager = self.pager.load();
         pager.io.block(|| pager.cacheflush())
     }
@@ -2200,7 +2222,7 @@ impl Connection {
         // while statements are active — same rule as PRAGMA wal_checkpoint.
         // The guard also rejects new statements until the checkpoint finishes
         // and cleans up pager checkpoint state if we bail out mid-flight.
-        let _mode = self.db.pin_journal_mode()?;
+        let _mode = self.pin_journal_mode()?;
         let _checkpoint_guard = self.begin_explicit_checkpoint(self.pager.load().clone(), false)?;
         if let Some(mv_store) = self.mv_store().as_ref() {
             let mode = if self.experimental_mvcc_passive_checkpoint_enabled() {
@@ -2302,7 +2324,7 @@ impl Connection {
             && !is_memory_db
             && should_checkpoint_on_close
         {
-            if let Ok(_mode) = self.db.pin_journal_mode() {
+            if let Ok(_mode) = self.pin_journal_mode() {
                 self.pager
                     .load()
                     .checkpoint_shutdown(self.wal_auto_actions(), self.get_sync_mode())?;

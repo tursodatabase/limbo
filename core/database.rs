@@ -645,6 +645,7 @@ pub struct ConnectAsyncState {
     opts: Option<ConnectOpts>,
     init: InitState,
     database: Option<Arc<Database>>,
+    journal_mode_pin: Option<JournalModeReadGuard>,
 }
 
 impl ConnectAsyncState {
@@ -836,6 +837,7 @@ pub struct Database<
 > {
     pub(crate) mv_store: ArcSwapOption<mvcc::MvStore<mvcc::MvccClock, A>>,
     journal_mode_lock: Arc<crate::storage::wal::TursoRwLock>,
+    journal_mode_generation: AtomicU64,
     pub(crate) allocators: DatabaseAllocators<A, F>,
     pub(crate) schema: Arc<Mutex<Arc<Schema>>>,
     /// The ranks of the enum types of this database, shared by all of its
@@ -953,17 +955,30 @@ impl<A: alloc::ConcurrentAllocator, F: alloc::ConcurrentAllocator> Drop for Data
     }
 }
 
-pub(crate) struct JournalModeReadGuard(Arc<crate::storage::wal::TursoRwLock>);
+pub(crate) struct JournalModeReadGuard {
+    lock: Arc<crate::storage::wal::TursoRwLock>,
+    pub(crate) generation: u64,
+}
 
 impl Drop for JournalModeReadGuard {
     fn drop(&mut self) {
-        self.0.unlock();
+        self.lock.unlock();
     }
 }
 
 pub(crate) struct JournalModeTransition {
     db: Arc<Database>,
+    _pin: JournalModeReadGuard,
     pub(crate) header_write_started: bool,
+}
+
+impl JournalModeTransition {
+    pub(crate) fn complete(&mut self) {
+        self.db
+            .journal_mode_generation
+            .fetch_add(1, Ordering::Release);
+        self.header_write_started = false;
+    }
 }
 
 impl Drop for JournalModeTransition {
@@ -971,7 +986,6 @@ impl Drop for JournalModeTransition {
         if self.header_write_started {
             self.db.journal_mode_lock.set_value_exclusive(1);
         }
-        self.db.journal_mode_lock.unlock();
     }
 }
 
@@ -980,21 +994,27 @@ impl Database {
         if !self.journal_mode_lock.read() {
             return Err(LimboError::Busy);
         }
-        let guard = JournalModeReadGuard(self.journal_mode_lock.clone());
+        let guard = JournalModeReadGuard {
+            lock: self.journal_mode_lock.clone(),
+            generation: self.journal_mode_generation.load(Ordering::Acquire),
+        };
         self.require_finished_journal_mode()?;
         Ok(guard)
     }
 
-    pub(crate) fn begin_journal_mode_transition(self: &Arc<Self>) -> Result<JournalModeTransition> {
-        if !self.journal_mode_lock.write() {
+    pub(crate) fn begin_journal_mode_transition(
+        self: &Arc<Self>,
+        pin: JournalModeReadGuard,
+    ) -> Result<JournalModeTransition> {
+        debug_assert!(Arc::ptr_eq(&pin.lock, &self.journal_mode_lock));
+        if !pin.lock.upgrade() {
             return Err(LimboError::Busy);
         }
-        let guard = JournalModeTransition {
+        Ok(JournalModeTransition {
             db: self.clone(),
+            _pin: pin,
             header_write_started: false,
-        };
-        self.require_finished_journal_mode()?;
-        Ok(guard)
+        })
     }
 
     fn require_finished_journal_mode(&self) -> Result<()> {
@@ -1083,6 +1103,7 @@ impl Database {
         let enum_ranks = Arc::new(crate::type_ordering::EnumRanks::default());
         let db = Database {
             journal_mode_lock: Arc::new(crate::storage::wal::TursoRwLock::new()),
+            journal_mode_generation: AtomicU64::new(0),
             mv_store,
             allocators,
             path,
@@ -2990,6 +3011,7 @@ impl Database {
                 None => {
                     if state.opts.is_none() {
                         self.validate_page_codec(opts.page_codec.as_deref())?;
+                        state.journal_mode_pin = Some(self.pin_journal_mode()?);
                         state.database = Some(self.clone());
                         state.opts = Some(opts);
                     }
@@ -3214,6 +3236,9 @@ impl Database {
             query_timeout_ms: AtomicU64::new(0),
             interrupt_requested: AtomicBool::new(false),
             private_mvcc_bootstrap: is_mvcc_bootstrap_connection,
+            journal_mode_generation: AtomicU64::new(
+                self.journal_mode_generation.load(Ordering::Acquire),
+            ),
             is_mvcc_bootstrap_connection: AtomicBool::new(is_mvcc_bootstrap_connection),
             full_column_names: AtomicBool::new(false),
             short_column_names: AtomicBool::new(true),

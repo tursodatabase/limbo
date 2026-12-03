@@ -19532,13 +19532,11 @@ fn op_journal_mode_inner(
                     .journal_transition
                     .is_none()
                 {
-                    // A query or a no-op mode assignment can share the read pin.
-                    // A real change needs every other statement to finish. Read
-                    // the header again after exchanging the locks.
-                    state.journal_mode_pin = None;
+                    // Upgrade the pin that protects the mode we just read. A peer
+                    // cannot publish a new header between the read and the upgrade.
+                    let pin = state.journal_mode_pin.take().ok_or(LimboError::Busy)?;
                     state.active_op_state.journal_mode().journal_transition =
-                        Some(connection.db.begin_journal_mode_transition()?);
-                    continue;
+                        Some(connection.db.begin_journal_mode_transition(pin)?);
                 }
 
                 // SQLite refuses this too. Switching to MVCC inside the user's
@@ -19792,7 +19790,7 @@ fn op_journal_mode_inner(
                     .journal_transition
                     .as_mut()
                     .expect("mode change holds the exclusive journal lock")
-                    .header_write_started = false;
+                    .complete();
 
                 // Return result
                 let ret: &'static str = new_mode.into();
@@ -19839,7 +19837,7 @@ fn op_journal_mode_inner(
                     .journal_transition
                     .as_mut()
                     .expect("mode change holds the exclusive journal lock")
-                    .header_write_started = false;
+                    .complete();
                 let ret: &'static str = journal_mode::JournalMode::Mvcc.into();
                 state.registers.set_text(*dest, Text::new(ret))?;
                 state.pc += 1;
