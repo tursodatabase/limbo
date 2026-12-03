@@ -15,7 +15,7 @@ coroutine has ended" (`state.ended_coroutine`), the flag "this `Once` ran"
 
 `Safe p` says that no reachable state reads an undefined register in a sink.
 `Halts p` says that each run is finite when the database delivers a finite
-number of rows.
+number of rows and write conflicts.
 -/
 
 namespace Vdbe
@@ -121,8 +121,9 @@ structure Branch where
   cond : Cond
   ops : List Op
   tgt : Target
-  /-- The branch consumes one row that the database delivers, for example
-  the jump of `Next` to the next row. `Halts` counts these steps. -/
+  /-- The branch consumes one event that the database delivers: a row, for
+  example the jump of `Next` to the next row, or a write conflict that makes
+  the program try again. `Halts` counts these steps. -/
   fuel : Bool := false
   deriving Repr, Inhabited
 
@@ -237,7 +238,8 @@ inductive StepF (p : Program) : State × Nat → State × Nat → Prop
       b ∈ p.branches s.pc → b.cond.holds s.st = true →
       OpsStep b.ops s.st t → TargetOf b.tgt s.st n → b.fuel = true → StepF p (s, k + 1) (⟨n, t⟩, k)
 
-/-- When the database delivers at most `N` rows (the branches with `fuel`),
+/-- When the database delivers at most `N` rows and conflicts (the branches
+with `fuel`),
 each run of `p` from the initial state is finite: there is no infinite chain
 of `StepF` steps. The model does not bound `N`. For a recursive CTE, the
 rows of the queue come from the program itself, so a bound on them is an

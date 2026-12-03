@@ -750,16 +750,21 @@ def insn (hi : HashInfo) (noRowid : List Nat) (pseudo : List (Nat × Nat × Nat)
   | "SequenceBeginInnerTx" => do
     ff ((f.w (← nat fs "path_kind_reg")).w (← nat fs "saved_outer_reg"))
   -- execute.rs op_sequence_commit_inner_tx: reads path_kind_reg and,
-  -- when it is not 0, saved_outer_reg; writes status_reg on each exit
-  -- that does not fail.
-  -- The branches split on path_kind_reg as `If` does: the value 0 does not read
-  -- saved_outer_reg, each other value can.
+  -- when it is not 0, saved_outer_reg. The value 0 (SEQ_PATH_SKIPPED) sets
+  -- status_reg to 0 (SEQ_COMMIT_STATUS_OK). Another value commits the inner
+  -- transaction: a commit sets status_reg to 0, and a conflict sets it to 1
+  -- (SEQ_COMMIT_STATUS_CONFLICT_RETRY), and the program then starts the inner
+  -- transaction again. The conflict branch is a fuel step: the database
+  -- delivers each conflict, as it delivers each row. execute.rs also stops
+  -- after SEQUENCE_INNER_TX_RETRY_BUDGET conflicts, but the model does not
+  -- need that bound.
   | "SequenceCommitInnerTx" => do
     let k ← nat fs "path_kind_reg"
     let o ← nat fs "saved_outer_reg"
     let st ← nat fs "status_reg"
-    pure #[br (.ifJump k false false) [read k, read o, .write st] next,
-           br (.ifFall k false false) [read k, .write st] next]
+    pure #[br (.ifJump k false false) [read k, read o, .set (.reg st) (some (.int 0))] next,
+           row (br (.ifJump k false false) [read k, read o, .set (.reg st) (some (.int 1))] next),
+           br (.ifFall k false false) [read k, .set (.reg st) (some (.int 0))] next]
   -- execute.rs op_sequence_compute_next: reads was_empty_reg and,
   -- when it is 0, in_value_reg and in_is_called_reg; writes an
   -- integer to out_value_reg. The fields are in the boxed `data`.
