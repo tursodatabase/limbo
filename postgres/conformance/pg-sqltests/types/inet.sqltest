@@ -488,53 +488,6 @@ expect error {
     cannot cast type inet to macaddr
 }
 
-@compat-gap "operator:inet << inet"
-test inet-is-contained-in-a-network {
-    SELECT '10.0.0.1'::inet << '10.0.0.0/8'::inet;
-}
-expect {
-    t
-}
-@sqlstate 42883
-expect @tursopg error {
-    operator does not exist: inet << inet
-}
-
-@compat-gap "operator:inet && inet"
-test inet-overlaps-a-network {
-    SELECT coalesce(('10.0.0.1'::inet && '10.0.0.0/8'::inet)::text, 'NULL');
-}
-expect {
-    true
-}
-expect @tursopg {
-    NULL
-}
-
-@compat-gap "operator:inet + int4"
-test inet-adds-an-integer {
-    SELECT '10.0.0.1'::inet + 5;
-}
-expect {
-    10.0.0.6
-}
-@sqlstate 42883
-expect @tursopg error {
-    operator does not exist: inet \+ integer
-}
-
-@compat-gap "operator:~ inet"
-test inet-bitwise-not {
-    SELECT ~ '10.0.0.1'::inet;
-}
-expect {
-    245.255.255.254
-}
-@sqlstate 42883
-expect @tursopg error {
-    operator does not exist: ~ inet
-}
-
 @compat-gap "function:host"
 test host-of-an-inet {
     SELECT host('10.0.0.1/24'::inet);

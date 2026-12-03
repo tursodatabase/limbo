@@ -80,6 +80,9 @@ pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<Oper
     if matches!(op, "||" | "@>") && !has_bytea(&types) {
         return Ok(OperatorChoice::LeftToTheEngine);
     }
+    if op == "&&" && !has_network(&types) {
+        return Ok(OperatorChoice::LeftToTheEngine);
+    }
     // FIXME(pg-catalog): `OPERATORS` has the comparisons of jsonb and the rows of `jsonb - x`, which `jsonb_operator_choice` decides, and no other row that takes a json or jsonb operand, where PostgreSQL has rows such as `jsonb -> text` and `jsonb ? text`. Until it has them all, the engine runs every other operator on an operand of these types.
     let has_json = types
         .iter()
@@ -109,9 +112,7 @@ pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<Oper
         return Ok(choice);
     }
     if has_network(&types) {
-        if let Some(choice) = network_operator_choice(op, &types) {
-            return choice;
-        }
+        return network_operator_choice(op, &types);
     }
     let (literal, ty) = match (operands, types.as_slice()) {
         ([OperandType::StringLiteral(literal), _], [_, Some(ty)])
@@ -632,44 +633,93 @@ fn mac_address_operator_choice(
 }
 
 /// The choice of the operator `op` when an operand is of type inet or cidr.
-/// PostgreSQL has the rows of the comparisons for inet only, and a cidr
-/// takes them through its implicit cast to inet, so both operands are read as
-/// inet, as is a string literal or parameter. An operand of another type
-/// finds no operator. `None` when inet has no row for `op`.
-fn network_operator_choice(op: &str, types: &[Option<Checked>]) -> Option<Result<OperatorChoice>> {
-    let [left, right] = types else {
-        return None;
+/// PostgreSQL has the rows of these operators for inet only, and a cidr takes
+/// them through its implicit cast to inet, so an operand of either type is read
+/// as an inet, as is a string literal or parameter, which is cast to the type
+/// of its slot. The integer of `inet + 5` is read as a bigint. An operand of another type finds no operator.
+///
+/// FIXME(pg-catalog): This hand-codes the `oprcode` of the rows of inet, which names the function that runs the row. The function a row names, once pg_proc has the functions of every row, replaces `NETWORK_OPERATOR_FUNCTIONS`.
+fn network_operator_choice(op: &str, types: &[Option<Checked>]) -> Result<OperatorChoice> {
+    let as_inet = |ty: &Option<Checked>| match ty {
+        Some(ty) if ty.oid == CIDR => Some(INET),
+        Some(ty) => Some(ty.oid),
+        None => None,
     };
-    if [left, right]
-        .into_iter()
-        .flatten()
-        .any(|operand| !matches!(operand.oid, INET | CIDR))
-    {
-        let names: Vec<String> = [left, right]
-            .into_iter()
+    let oids: Vec<Option<i64>> = types.iter().map(as_inet).collect();
+    // An operand where the row has an inet is an inet or a cidr, or has no
+    // type yet. Another type has no implicit cast to inet, and only an
+    // integer has one to bigint.
+    let takes = |operand: Option<i64>, expected: i64| match expected {
+        INET => operand.is_none_or(|operand| operand == INET),
+        INT8 => operand.is_none_or(|operand| matches!(operand, INT2 | INT4 | INT8)),
+        _ => fits(operand, expected),
+    };
+    let takes_operands = |row: &&Operator| match oids[..] {
+        [right] => row.left == NONE && takes(right, row.right),
+        [left, right] => row.left != NONE && takes(left, row.left) && takes(right, row.right),
+        _ => false,
+    };
+    let Some(row) = OPERATORS
+        .iter()
+        .filter(|row| row.name == op && (row.left == INET || row.right == INET))
+        .find(takes_operands)
+    else {
+        let names: Vec<String> = types
+            .iter()
             .map(|operand| match operand {
                 Some(operand) => format_type(operand.oid, -1),
                 None => "unknown".to_string(),
             })
             .collect();
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
-        return Some(Err(undefined_operator_of(op, &names)));
-    }
-    let row = OPERATORS
-        .iter()
-        .find(|row| row.name == op && row.left == INET && row.right == INET)?;
-    let inet = ast::Type {
-        name: "inet".to_string(),
+        return Err(undefined_operator_of(op, &names));
+    };
+    let named = |name: &str| ast::Type {
+        name: name.to_string(),
         size: None,
         array_dimensions: 0,
     };
-    Some(Ok(OperatorChoice::Chosen(ChosenOperator {
+    let operand = |oid: i64| match oid {
+        INET => named("inet"),
+        INT8 => named("bigint"),
+        other => unreachable!("the rows of inet take inet and bigint, not {other}"),
+    };
+    let operands: Vec<ast::Type> = [row.left, row.right]
+        .into_iter()
+        .filter(|oid| *oid != NONE)
+        .map(operand)
+        .collect();
+    let function = NETWORK_OPERATOR_FUNCTIONS
+        .iter()
+        .find(|(oid, _, _)| *oid == row.oid)
+        .map(|(_, name, result)| OperatorFunction {
+            name: name.to_string(),
+            result: named(result),
+        });
+    Ok(OperatorChoice::Chosen(ChosenOperator {
         id: row.oid,
-        operands: vec![inet.clone(), inet],
-        cast_operands: vec![],
-        function: None,
-    })))
+        operands,
+        cast_operands: types.iter().map(Option::is_none).collect(),
+        function,
+    }))
 }
+
+/// The function that runs each row of inet that is not a comparison, with the
+/// type of its result.
+const NETWORK_OPERATOR_FUNCTIONS: [(i64, &str, &str); 12] = [
+    (931, "network_sub", "boolean"),
+    (932, "network_subeq", "boolean"),
+    (933, "network_sup", "boolean"),
+    (934, "network_supeq", "boolean"),
+    (2634, "inetnot", "inet"),
+    (2635, "inetand", "inet"),
+    (2636, "inetor", "inet"),
+    (2637, "inetpl", "inet"),
+    (2638, "int8pl_inet", "inet"),
+    (2639, "inetmi_int8", "inet"),
+    (2640, "inetmi", "bigint"),
+    (3552, "network_overlap", "boolean"),
+];
 
 /// The choice of the row `row` of bytea: both operands are read as bytea.
 fn bytea_row_choice(row: &Operator) -> OperatorChoice {
@@ -1681,6 +1731,10 @@ pub(crate) const OPERATORS: &[Operator] = operators![
     (1133, ">", FLOAT8, FLOAT4, BOOL, 1122, 1134, false, false),
     (1134, "<=", FLOAT8, FLOAT4, BOOL, 1125, 1133, false, false),
     (1135, ">=", FLOAT8, FLOAT4, BOOL, 1124, 1132, false, false),
+    (931, "<<", INET, INET, BOOL, 933, 0, false, false),
+    (932, "<<=", INET, INET, BOOL, 934, 0, false, false),
+    (933, ">>", INET, INET, BOOL, 931, 0, false, false),
+    (934, ">>=", INET, INET, BOOL, 932, 0, false, false),
     (1201, "=", INET, INET, BOOL, 1201, 1202, true, true),
     (1202, "<>", INET, INET, BOOL, 1202, 1201, false, false),
     (1203, "<", INET, INET, BOOL, 1205, 1206, false, false),
@@ -1822,12 +1876,20 @@ pub(crate) const OPERATORS: &[Operator] = operators![
     (3245, ">=", JSONB, JSONB, BOOL, 3244, 3242, false, false),
     (3285, "-", JSONB, TEXT, JSONB, 0, 0, false, false),
     (3286, "-", JSONB, INT4, JSONB, 0, 0, false, false),
+    (2634, "~", NONE, INET, INET, 0, 0, false, false),
+    (2635, "&", INET, INET, INET, 0, 0, false, false),
+    (2636, "|", INET, INET, INET, 0, 0, false, false),
+    (2637, "+", INET, INT8, INET, 2638, 0, false, false),
+    (2638, "+", INT8, INET, INET, 2637, 0, false, false),
+    (2639, "-", INET, INT8, INET, 0, 0, false, false),
+    (2640, "-", INET, INET, INT8, 0, 0, false, false),
     (3362, "=", MACADDR8, MACADDR8, BOOL, 3362, 3363, true, true),
     (3363, "<>", MACADDR8, MACADDR8, BOOL, 3363, 3362, false, false),
     (3364, "<", MACADDR8, MACADDR8, BOOL, 3366, 3367, false, false),
     (3365, "<=", MACADDR8, MACADDR8, BOOL, 3367, 3366, false, false),
     (3366, ">", MACADDR8, MACADDR8, BOOL, 3364, 3365, false, false),
     (3367, ">=", MACADDR8, MACADDR8, BOOL, 3365, 3364, false, false),
+    (3552, "&&", INET, INET, BOOL, 3552, 0, false, false),
     (3398, "-", JSONB, TEXT_ARRAY, JSONB, 0, 0, false, false),
 ];
 
@@ -2186,6 +2248,86 @@ mod tests {
     }
 
     #[test]
+    fn the_network_operators_run_the_functions_of_postgresql() {
+        let inet = || registered("inet");
+        let integer = || engine(EngineType::Integer);
+        let function =
+            |op: &str, operands: &[OperandType]| match choose_operator(op, operands).unwrap() {
+                OperatorChoice::Chosen(chosen) => (
+                    chosen.id,
+                    chosen.function.map(|function| function.name),
+                    chosen
+                        .operands
+                        .iter()
+                        .map(|ty| ty.name.clone())
+                        .collect::<Vec<_>>(),
+                ),
+                OperatorChoice::LeftToTheEngine => panic!("{op} is left to the engine"),
+            };
+        for (op, id, name) in [
+            ("<<", 931, "network_sub"),
+            ("<<=", 932, "network_subeq"),
+            (">>", 933, "network_sup"),
+            (">>=", 934, "network_supeq"),
+            ("&", 2635, "inetand"),
+            ("|", 2636, "inetor"),
+            ("-", 2640, "inetmi"),
+            ("&&", 3552, "network_overlap"),
+        ] {
+            assert_eq!(
+                function(op, &[inet(), registered("cidr")]),
+                (id, Some(name.to_string()), vec!["inet".to_string(); 2]),
+                "{op}"
+            );
+        }
+        assert_eq!(
+            function("+", &[inet(), integer()]),
+            (
+                2637,
+                Some("inetpl".to_string()),
+                vec!["inet".to_string(), "bigint".to_string()]
+            )
+        );
+        assert_eq!(
+            function("+", &[integer(), inet()]).1.as_deref(),
+            Some("int8pl_inet")
+        );
+        assert_eq!(
+            function("-", &[inet(), integer()]).1.as_deref(),
+            Some("inetmi_int8")
+        );
+        assert_eq!(function("~", &[inet()]).1.as_deref(), Some("inetnot"));
+    }
+
+    #[test]
+    fn a_parameter_next_to_an_inet_is_read_as_the_type_of_its_slot() {
+        let cast_operands =
+            |op: &str, operands: &[OperandType]| match choose_operator(op, operands).unwrap() {
+                OperatorChoice::Chosen(chosen) => chosen.cast_operands,
+                OperatorChoice::LeftToTheEngine => panic!("{op} is left to the engine"),
+            };
+        let inet = || registered("inet");
+        let parameter = || OperandType::Untyped;
+        assert_eq!(cast_operands("<<", &[inet(), parameter()]), [false, true]);
+        assert_eq!(cast_operands("&", &[parameter(), inet()]), [true, false]);
+        assert_eq!(cast_operands("+", &[inet(), parameter()]), [false, true]);
+        assert_eq!(cast_operands("=", &[inet(), parameter()]), [false, true]);
+    }
+
+    #[test]
+    fn an_overlap_of_arrays_is_left_to_the_engine() {
+        let array = OperandType::Engine {
+            ty: EngineType::Text,
+            array_dimensions: 1,
+        };
+        assert_eq!(
+            chosen_id("&&", &[array.clone(), array]),
+            None,
+            "arrays are not checked"
+        );
+    }
+
+    #[test]
     fn an_in_list_of_a_cidr_reads_its_literals_as_inet() {
         let literal = || OperandType::StringLiteral("10.0.0.1/8".to_string());
         let list = [registered("cidr"), literal(), literal()];
@@ -2227,8 +2369,12 @@ mod tests {
             &[registered("inet"), engine(EngineType::Text)]
         ));
         assert!(refused("=", &[registered("inet"), registered("macaddr")]));
-        assert!(refused("+", &[registered("inet"), literal()]));
-        assert!(refused("<<", &[registered("inet"), registered("inet")]));
+        assert!(refused("+", &[registered("inet"), registered("inet")]));
+        assert!(refused("*", &[registered("inet"), literal()]));
+        assert!(refused(
+            "<<",
+            &[registered("inet"), engine(EngineType::Integer)]
+        ));
     }
 
     #[test]
