@@ -720,6 +720,7 @@ fn base_table_column_type(
 fn table_column_type(table: &Table, column: &Column, env: &TypeEnv) -> ExprType {
     let schema = env.schema();
     let declared = matches!(table, Table::Virtual(_))
+        && !column.is_array()
         && env.resolver().is_some_and(|resolver| {
             resolver
                 .catalog
