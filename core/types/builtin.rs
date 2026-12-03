@@ -253,10 +253,23 @@ fn varchar_coerce(value: &Value, params: &[Value]) -> Result<Value> {
     // Compares as the SQL `length(value) <= maxlen` does. A NULL `maxlen`
     // sorts before every length, so no value fits it.
     if value.exec_length() <= params[0] {
-        Ok(value.clone())
-    } else {
-        Err(raise_abort("value too long for varchar"))
+        return Ok(value.clone());
     }
+    // As in PostgreSQL, a value that is too long only by spaces at its end
+    // keeps its first `maxlen` characters.
+    if let (Some(text), Value::Numeric(crate::numeric::Numeric::Integer(maxlen))) =
+        (value.to_text(), &params[0])
+    {
+        let first_extra_char = usize::try_from(*maxlen)
+            .ok()
+            .and_then(|maxlen| text.char_indices().nth(maxlen));
+        if let Some((cut, _)) = first_extra_char {
+            if text[cut..].bytes().all(|byte| byte == b' ') {
+                return Ok(Value::build_text(text[..cut].to_string()));
+            }
+        }
+    }
+    Err(raise_abort("value too long for varchar"))
 }
 
 /// An integer from -32768 to 32767.

@@ -1,0 +1,53 @@
+# The assignment of a text value to a varchar(n) column.
+
+@database :memory:
+
+# A value that is longer than n only by spaces at its end loses the extra
+# spaces.
+test varchar-drops-extra-trailing-spaces {
+    CREATE TABLE t (a int, v varchar(3));
+    INSERT INTO t VALUES (1, 'ab  '), (2, 'abc   ');
+    SELECT a, '[' || v || ']' FROM t ORDER BY a;
+}
+expect {
+    1|[ab ]
+    2|[abc]
+}
+
+# The length counts characters, not bytes.
+test varchar-counts-characters-before-trailing-spaces {
+    CREATE TABLE t (a int, v varchar(3));
+    INSERT INTO t VALUES (1, 'éé    ');
+    SELECT '[' || v || ']' FROM t;
+}
+expect {
+    [éé ]
+}
+
+test varchar-update-drops-extra-trailing-spaces {
+    CREATE TABLE t (a int, v varchar(3));
+    INSERT INTO t VALUES (1, 'a');
+    UPDATE t SET v = 'xy     ';
+    SELECT '[' || v || ']' FROM t;
+}
+expect {
+    [xy ]
+}
+
+# Text after the extra spaces makes the value too long.
+test varchar-refuses-text-after-spaces {
+    CREATE TABLE t (v varchar(3));
+    INSERT INTO t VALUES ('ab c');
+}
+@sqlstate 22001
+expect error {
+}
+
+test varchar-array-element-drops-extra-trailing-spaces {
+    CREATE TABLE t (a int, v varchar(3)[]);
+    INSERT INTO t VALUES (1, ARRAY['ab   ', 'c']);
+    SELECT v, '[' || v[1] || ']' FROM t;
+}
+expect {
+    {"ab ",c}|[ab ]
+}
