@@ -66,21 +66,32 @@ pub(crate) fn read_literal_operands(
     }
     let context = ExprContext::new(tables, resolver);
     let dialect = resolver.catalog.dialect.as_ref();
-    // The walk visits the call it has just wrapped in a CAST next, and the
-    // dialect chose that call already.
-    let mut wrapped_call = false;
+    // The walk visits the call or CASE it has just wrapped in a CAST next, and
+    // the dialect chose that expression already.
+    let mut wrapped = false;
     walk_expr_mut(expr, &mut |expr: &mut ast::Expr| -> Result<WalkControl> {
-        if let ast::Expr::FunctionCall { name, args, .. } = expr {
-            if !std::mem::take(&mut wrapped_call) {
-                if let Some(ty) = choose_function_call(name, args, &context, dialect)? {
-                    let call = std::mem::replace(expr, ast::Expr::Literal(ast::Literal::Null));
-                    *expr = ast::Expr::Cast {
-                        expr: Box::new(call),
-                        type_name: Some(ty),
-                    };
-                    wrapped_call = true;
-                }
-            }
+        let chosen_already = std::mem::take(&mut wrapped);
+        let cast_to = if chosen_already {
+            None
+        } else if let ast::Expr::FunctionCall { name, args, .. } = expr {
+            choose_function_call(name, args, &context, dialect)?
+        } else if let ast::Expr::Case {
+            when_then_pairs,
+            else_expr,
+            ..
+        } = expr
+        {
+            choose_case_type(when_then_pairs, else_expr.as_deref(), &context, dialect)?
+        } else {
+            None
+        };
+        if let Some(ty) = cast_to {
+            let wrapped_expr = std::mem::replace(expr, ast::Expr::Literal(ast::Literal::Null));
+            *expr = ast::Expr::Cast {
+                expr: Box::new(wrapped_expr),
+                type_name: Some(ty),
+            };
+            wrapped = true;
         }
         let (mut operands, uses) = operator_uses(expr);
         let mut types = vec![None; operands.len()];
@@ -104,6 +115,25 @@ pub(crate) fn read_literal_operands(
         Ok(WalkControl::Continue)
     })?;
     Ok(())
+}
+
+/// Asks the dialect for the type of the results of a CASE. Gives the type to
+/// cast the CASE to.
+fn choose_case_type(
+    when_then_pairs: &[(Box<ast::Expr>, Box<ast::Expr>)],
+    else_expr: Option<&ast::Expr>,
+    context: &ExprContext<'_, '_>,
+    dialect: &dyn Dialect,
+) -> Result<Option<ast::Type>> {
+    let env = context.type_env();
+    dialect.choose_common_type(&|| {
+        when_then_pairs
+            .iter()
+            .map(|(_, then)| then.as_ref())
+            .chain(else_expr)
+            .map(|result| operand_type(result, &env, OperandType::Untyped))
+            .collect()
+    })
 }
 
 /// Asks the dialect to choose the call of function `name` and applies the

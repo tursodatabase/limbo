@@ -759,6 +759,17 @@ pub trait Dialect: Send + Sync + 'static {
         Ok(OperatorChoice::LeftToTheEngine)
     }
 
+    /// The type that the results of a CASE have in common, which the CASE is
+    /// cast to. `results` gives the types of the results, and is only called by
+    /// a dialect that needs them. A NULL result has no type. `None` leaves the
+    /// type to the engine.
+    fn choose_common_type(
+        &self,
+        _results: &dyn Fn() -> Vec<OperandType>,
+    ) -> Result<Option<ast::Type>> {
+        Ok(None)
+    }
+
     /// Chooses how the call of function `name` runs, from the types of its
     /// arguments. `args` gives the types, and is only called by a dialect that
     /// needs them. An error refuses the call. A function that the dialect does

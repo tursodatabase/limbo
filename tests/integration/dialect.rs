@@ -798,6 +798,26 @@ impl Dialect for NoMinusForTextDialect {
         Ok(None)
     }
 
+    fn choose_common_type(
+        &self,
+        results: &dyn Fn() -> Vec<OperandType>,
+    ) -> Result<Option<turso_core::ast::Type>> {
+        let has_integer = results().iter().any(|result| {
+            matches!(
+                result,
+                OperandType::Engine {
+                    ty: EngineType::Integer,
+                    ..
+                }
+            )
+        });
+        Ok(has_integer.then(|| turso_core::ast::Type {
+            name: "REAL".to_string(),
+            size: None,
+            array_dimensions: 0,
+        }))
+    }
+
     fn choose_function(
         &self,
         name: &str,
@@ -1036,6 +1056,17 @@ fn dialect_chooses_a_function_by_the_types_of_its_arguments() {
         .map(|error| error.to_string())
         .expect("the dialect refuses trim of a text");
     assert!(error.contains("no function trim for text"), "{error}");
+
+    // The dialect casts a CASE whose results have an integer to a REAL.
+    let rows = conn
+        .prepare("SELECT CASE WHEN i > 0 THEN i ELSE 0 END, CASE WHEN i > 0 THEN s END FROM t")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![vec![Value::from_f64(7.0), Value::build_text("Ab")]]
+    );
 
     // The dialect casts the argument of lower, replaces upper by typeof and
     // casts its result to a BLOB, and casts the result of abs, which keeps
