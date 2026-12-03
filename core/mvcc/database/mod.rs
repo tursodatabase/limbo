@@ -2787,9 +2787,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
             log_id
         };
 
-        let collect_versions = |id: &RowID,
-                                row_versions: &RowVersions<A>,
-                                log_record: &mut LogRecord|
+        // The closure clears and reuses this buffer for each write-set entry, so that a
+        // large transaction does not allocate one vector for each entry.
+        let mut entry_versions: Vec<RowVersion> = Vec::new();
+        let mut collect_versions = |id: &RowID,
+                                    row_versions: &RowVersions<A>,
+                                    log_record: &mut LogRecord|
          -> Result<()> {
             // `log_record.row_versions` is the logical transaction log. Recovery
             // replays it in this order. `insert_version_raw` is for the versions
@@ -2850,7 +2853,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
             // - append those versions to `log_record.row_versions` without sorting
             //   them against versions from other write-set entries.
 
-            let mut entry_versions: Vec<RowVersion> = Vec::new();
+            entry_versions.clear();
             let row_versions = row_versions.read();
 
             // A tombstone over a row that was already in the B-tree before this
