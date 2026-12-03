@@ -348,7 +348,7 @@ impl UserType {
             name: name.to_string(),
             params: vec![ast::TypeParam {
                 name: "value".to_string(),
-                ty: Some("text".to_string()),
+                ty: Some("any".to_string()),
             }],
             base: "integer".to_string(),
             encode: Some(Box::new(super::enum_type::enum_encode(
@@ -356,7 +356,7 @@ impl UserType {
                 &values,
             ))),
             coerce: None,
-            decode: Some(Box::new(super::enum_type::enum_decode(&values))),
+            decode: None,
             operators: Vec::new(),
             default: None,
             ordering: Some(ordering),
@@ -409,6 +409,20 @@ impl Type for UserType {
 
     fn enum_identity(&self) -> Option<u64> {
         self.enum_identity
+    }
+
+    fn output(&self) -> Option<TextOutput> {
+        self.enum_values
+            .as_deref()
+            .map(super::enum_type::enum_output)
+    }
+
+    fn representation(&self) -> Representation {
+        if self.enum_values.is_some() {
+            Representation::Encoded
+        } else {
+            Representation::Decoded
+        }
     }
 
     /// A user type takes a COLLATE when its values are text.

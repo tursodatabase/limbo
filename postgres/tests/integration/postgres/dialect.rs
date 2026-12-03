@@ -2470,7 +2470,7 @@ fn test_postgres_enum_create_and_use(db: TempDatabase) {
 
     // Select and verify
     let mut rows = conn
-        .query("SELECT name, current_mood FROM people ORDER BY name")
+        .query("SELECT name, current_mood::text FROM people ORDER BY name")
         .unwrap()
         .unwrap();
 
@@ -2533,6 +2533,26 @@ fn test_postgres_enum_if_not_exists(db: TempDatabase) {
 }
 
 #[turso_macros::test(mvcc)]
+fn test_postgres_enum_array_next_to_a_parameter_is_refused(db: TempDatabase) {
+    let conn = db.connect_postgres();
+
+    conn.execute("CREATE TYPE mood AS ENUM ('happy', 'sad')")
+        .unwrap();
+    conn.execute("CREATE TABLE t (id int, ms mood[])").unwrap();
+
+    for sql in [
+        "SELECT id FROM t WHERE ms = $1",
+        "SELECT id FROM t WHERE $1 = ANY(ms)",
+        "SELECT array_append(ms, $1) FROM t",
+    ] {
+        match conn.prepare(sql) {
+            Ok(_) => panic!("{sql} was accepted"),
+            Err(error) => assert_eq!(error.sqlstate, "0A000", "{sql}: {error}"),
+        }
+    }
+}
+
+#[turso_macros::test(mvcc)]
 fn test_postgres_enum_null(db: TempDatabase) {
     let conn = db.connect_postgres();
 
@@ -2549,7 +2569,7 @@ fn test_postgres_enum_null(db: TempDatabase) {
 
     // Verify NULL round-trips
     let mut rows = conn
-        .query("SELECT name, m FROM people ORDER BY name")
+        .query("SELECT name, m::text FROM people ORDER BY name")
         .unwrap()
         .unwrap();
 
@@ -2632,7 +2652,7 @@ fn test_postgres_enum_update(db: TempDatabase) {
     conn.execute("UPDATE jobs SET s = 'done' WHERE id = 1")
         .unwrap();
     let mut rows = conn
-        .query("SELECT s FROM jobs WHERE id = 1")
+        .query("SELECT s::text FROM jobs WHERE id = 1")
         .unwrap()
         .unwrap();
     let StepResult::Row = rows.step().unwrap() else {
@@ -2665,7 +2685,7 @@ fn test_postgres_enum_group_by(db: TempDatabase) {
         .unwrap();
 
     let mut rows = conn
-        .query("SELECT d, COUNT(*) FROM employees GROUP BY d ORDER BY d")
+        .query("SELECT d::text, COUNT(*) FROM employees GROUP BY d ORDER BY d")
         .unwrap()
         .unwrap();
 
@@ -2700,7 +2720,7 @@ fn test_postgres_enum_distinct(db: TempDatabase) {
         .unwrap();
 
     let mut rows = conn
-        .query("SELECT DISTINCT t FROM accounts ORDER BY t")
+        .query("SELECT DISTINCT t::text FROM accounts ORDER BY 1")
         .unwrap()
         .unwrap();
 
@@ -2783,7 +2803,7 @@ fn test_postgres_enum_label_with_spaces(db: TempDatabase) {
 
     conn.execute("INSERT INTO logs VALUES ('sign up')").unwrap();
 
-    let mut rows = conn.query("SELECT e FROM logs").unwrap().unwrap();
+    let mut rows = conn.query("SELECT e::text FROM logs").unwrap().unwrap();
     let StepResult::Row = rows.step().unwrap() else {
         panic!("expected row");
     };

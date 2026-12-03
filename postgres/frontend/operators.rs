@@ -164,6 +164,7 @@ fn check_enum_operands(op: &str, operands: &[OperandType]) -> Result<()> {
     }) else {
         return Ok(());
     };
+    crate::function_choice::refuse_untyped_next_to_enum(&format!("operator {op}"), operands, true)?;
     let only_scalar_enums = operands
         .iter()
         .all(|operand| matches!(operand, OperandType::Enum(ty) if ty.array_dimensions == 0));
