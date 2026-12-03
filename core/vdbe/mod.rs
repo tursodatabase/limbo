@@ -1467,12 +1467,13 @@ impl ProgramState {
         self.parameters.get(i).cloned().unwrap_or(Value::Null)
     }
 
-    /// Whether this statement is stepping an MVCC commit state machine: its
-    /// own commit, or the commit of the transaction `nextval()` opens.
+    /// Whether this statement holds the exclusive journal-mode lock.
     pub(crate) fn owns_journal_mode_transition(&self) -> bool {
         matches!(&self.active_op_state.state, ActiveOpState::JournalMode(op) if op.journal_transition.is_some())
     }
 
+    /// Whether this statement is stepping an MVCC commit state machine: its
+    /// own commit, or the commit of the transaction `nextval()` opens.
     pub(crate) fn has_active_mvcc_commit(&self) -> bool {
         self.sequence_inner_commit.is_some()
             || matches!(

@@ -531,7 +531,9 @@ pub struct Connection {
     pub(super) interrupt_requested: AtomicBool,
     /// Whether this is an internal connection used for MVCC bootstrap
     pub(super) is_mvcc_bootstrap_connection: AtomicBool,
+    /// A private bootstrap connection may run SQL while its caller holds the journal-mode lock.
     pub(crate) private_mvcc_bootstrap: bool,
+    /// Last journal-mode generation applied to this connection's pager and prepared statements.
     pub(super) journal_mode_generation: AtomicU64,
     /// Whether pragma foreign_keys=ON for this connection
     pub(super) fk_pragma: AtomicBool,
