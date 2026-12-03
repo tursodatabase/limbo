@@ -5,6 +5,7 @@
 //! LCOM4 is the number of connected groups. README.md gives the rules and limits.
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use syn::visit::{self, Visit};
@@ -95,6 +96,22 @@ struct StructReport {
     methods: Vec<Method>,
     /// From the largest component to the smallest.
     components: Vec<Component>,
+    /// Indexes into `methods`: the methods that use no state. They are in no
+    /// component.
+    stateless: Vec<usize>,
+}
+
+impl StructReport {
+    /// The number of methods in the second-largest component. A split needs two
+    /// components, so this is the size of the smaller part of the best split.
+    fn split(&self) -> usize {
+        self.components.get(1).map_or(0, |c| c.methods.len())
+    }
+
+    /// The number of methods in the components.
+    fn grouped_methods(&self) -> usize {
+        self.methods.len() - self.stateless.len()
+    }
 }
 
 fn main() {
@@ -211,11 +228,15 @@ fn scan(sources: &[Source], rules: Rules) -> Vec<StructReport> {
         .filter(|(index, _)| !structs[*index].fields.is_empty())
         .map(|(index, methods)| analyze_struct(structs[index].clone(), methods, rules))
         .collect();
-    reports.sort_by(|a, b| {
-        b.components
-            .len()
-            .cmp(&a.components.len())
-            .then(b.methods.len().cmp(&a.methods.len()))
+    // The best candidates for a split first. A component with one method is a
+    // weak signal, so the number of components alone is not a good order.
+    reports.sort_by_key(|r| {
+        let groups_of_two = r.components.iter().filter(|c| c.methods.len() >= 2);
+        (
+            Reverse(r.split()),
+            Reverse(groups_of_two.count()),
+            Reverse(r.grouped_methods()),
+        )
     });
     reports
 }
@@ -524,11 +545,14 @@ fn analyze_struct(def: StructDef, mut methods: Vec<Method>, rules: Rules) -> Str
     if rules.exclude_accessors {
         fold_accessors(&mut methods);
     }
-    let components = connected_components(&def, &methods, rules.whole_self_uses_all_fields);
+    let stateless = stateless_methods(&methods);
+    let components =
+        connected_components(&def, &methods, &stateless, rules.whole_self_uses_all_fields);
     StructReport {
         def,
         methods,
         components,
+        stateless,
     }
 }
 
@@ -593,11 +617,44 @@ fn uses_nothing(method: &Method) -> bool {
     !method.usage.whole_self && method.usage.calls.is_empty() && method.usage.fields.is_empty()
 }
 
+/// The methods that use no state: they use no field, do not use `self` as a
+/// whole value, and call only such methods. They are candidates for associated
+/// functions, not groups. The cfg copies of a method count as one method.
+fn stateless_methods(methods: &[Method]) -> Vec<usize> {
+    let mut uses_state: BTreeSet<&str> = methods
+        .iter()
+        .filter(|m| !m.usage.fields.is_empty() || m.usage.whole_self)
+        .map(|m| m.name.as_str())
+        .collect();
+    loop {
+        let callers: Vec<&str> = methods
+            .iter()
+            .filter(|m| !uses_state.contains(m.name.as_str()))
+            .filter(|m| {
+                m.usage
+                    .calls
+                    .iter()
+                    .any(|c| uses_state.contains(c.as_str()))
+            })
+            .map(|m| m.name.as_str())
+            .collect();
+        if callers.is_empty() {
+            break;
+        }
+        uses_state.extend(callers);
+    }
+    (0..methods.len())
+        .filter(|&i| !uses_state.contains(methods[i].name.as_str()))
+        .collect()
+}
+
 /// Two methods are in one component if they use the same field, if one calls
-/// the other, or if they have the same name (cfg copies of one method).
+/// the other, or if they have the same name (cfg copies of one method). A
+/// stateless method is in no component, so it cannot connect two methods.
 fn connected_components(
     def: &StructDef,
     methods: &[Method],
+    stateless: &[usize],
     whole_self_uses_all_fields: bool,
 ) -> Vec<Component> {
     let fields_of: Vec<BTreeSet<String>> = methods
@@ -610,9 +667,12 @@ fn connected_components(
             }
         })
         .collect();
+    let grouped: Vec<usize> = (0..methods.len())
+        .filter(|i| !stateless.contains(i))
+        .collect();
     let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
-    for (i, method) in methods.iter().enumerate() {
-        by_name.entry(method.name.as_str()).or_default().push(i);
+    for &i in &grouped {
+        by_name.entry(methods[i].name.as_str()).or_default().push(i);
     }
     let mut users: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, fields) in fields_of.iter().enumerate() {
@@ -639,7 +699,7 @@ fn connected_components(
         }
     }
     let mut members: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for i in 0..methods.len() {
+    for &i in &grouped {
         members.entry(groups.find(i)).or_default().push(i);
     }
     let mut components: Vec<Component> = members
@@ -683,27 +743,17 @@ impl UnionFind {
 
 fn print_table(reports: &[StructReport], top: usize) {
     println!(
-        "{:>5} {:>7} {:>6} {:>8} {:>8}  struct",
-        "LCOM4", "methods", "fields", "isolated", "no-field"
+        "{:>5} {:>5} {:>7} {:>6} {:>9}  struct",
+        "split", "LCOM4", "methods", "fields", "stateless"
     );
     for report in reports.iter().take(top) {
-        let isolated = report
-            .components
-            .iter()
-            .filter(|c| c.methods.len() == 1)
-            .count();
-        let no_field = report
-            .components
-            .iter()
-            .filter(|c| c.fields.is_empty())
-            .count();
         println!(
-            "{:>5} {:>7} {:>6} {:>8} {:>8}  {} ({}:{})",
+            "{:>5} {:>5} {:>7} {:>6} {:>9}  {} ({}:{})",
+            report.split(),
             report.components.len(),
-            report.methods.len(),
+            report.grouped_methods(),
             report.def.fields.len(),
-            isolated,
-            no_field,
+            report.stateless.len(),
             report.def.name,
             report.def.file,
             report.def.line
@@ -724,14 +774,21 @@ fn print_detail(reports: &[StructReport], name: &str) {
     for report in matches {
         let def = &report.def;
         println!(
-            "\n=== {} ({}:{}) LCOM4={} methods={} fields={}",
+            "\n=== {} ({}:{}) split={} LCOM4={} methods={} fields={}",
             def.name,
             def.file,
             def.line,
+            report.split(),
             report.components.len(),
-            report.methods.len(),
+            report.grouped_methods(),
             def.fields.len()
         );
+        let stateless: Vec<&String> = report
+            .stateless
+            .iter()
+            .map(|&i| &report.methods[i].name)
+            .collect();
+        println!("stateless methods: {stateless:?}");
         let used: BTreeSet<&String> = report.components.iter().flat_map(|c| &c.fields).collect();
         let unused: Vec<&String> = def.fields.iter().filter(|f| !used.contains(f)).collect();
         println!("fields used by no method: {unused:?}");
@@ -941,5 +998,55 @@ mod tests {
         };
         assert_eq!(lcom4_in("a/x.rs"), (2, 2));
         assert_eq!(lcom4_in("b/y.rs"), (1, 1));
+    }
+
+    #[test]
+    fn stateless_methods_are_not_groups_and_do_not_join_groups() {
+        let text = r#"
+            struct S { a: u32, b: u32 }
+            impl S {
+                fn f(&self) -> u32 { self.a + self.k() }
+                fn g(&self) -> u32 { self.b + self.k() }
+                fn h(&self) -> u32 { self.g() }
+                fn k(&self) -> u32 { self.one() }
+                fn one(&self) -> u32 { 1 }
+                fn name(&self) -> &str { "s" }
+            }"#;
+        let reports = scan_files(&[("lib.rs", text)], DEFAULT);
+        let report = &reports[0];
+        let stateless: Vec<&str> = report
+            .stateless
+            .iter()
+            .map(|&i| report.methods[i].name.as_str())
+            .collect();
+        assert_eq!(stateless, ["k", "one", "name"]);
+        let groups: Vec<usize> = report.components.iter().map(|c| c.methods.len()).collect();
+        assert_eq!(groups, [2, 1]);
+    }
+
+    #[test]
+    fn structs_rank_by_the_second_largest_group() {
+        // `Many` has 4 groups of 1 method. `Two` has 2 groups of 2 methods.
+        let text = "
+            struct Many { a: u32, b: u32, c: u32, d: u32 }
+            impl Many {
+                fn a(&mut self) { self.a += 1; }
+                fn b(&mut self) { self.b += 1; }
+                fn c(&mut self) { self.c += 1; }
+                fn d(&mut self) { self.d += 1; }
+            }
+            struct Two { a: u32, b: u32 }
+            impl Two {
+                fn a1(&mut self) { self.a += 1; }
+                fn a2(&mut self) { self.a += 2; }
+                fn b1(&mut self) { self.b += 1; }
+                fn b2(&mut self) { self.b += 2; }
+            }";
+        let reports = scan_files(&[("lib.rs", text)], DEFAULT);
+        let order: Vec<(&str, usize, usize)> = reports
+            .iter()
+            .map(|r| (r.def.name.as_str(), r.split(), r.components.len()))
+            .collect();
+        assert_eq!(order, [("Two", 2, 2), ("Many", 1, 4)]);
     }
 }
