@@ -16,7 +16,9 @@ use crate::translate::{
     build_program,
     emitter::Resolver,
     expr::{
-        self, expr_type::column_custom_type_names, sanitize_string, translate_expr, walk_expr_mut,
+        self,
+        expr_type::{cast_source_of, column_custom_type_names, TypeEnv},
+        sanitize_string, translate_expr, walk_expr_mut,
     },
     new_program_builder,
     planner::ROWID_STRS,
@@ -739,21 +741,34 @@ fn emit_trigger_assignment(
     rewrite_expressions_in_select_for_subprogram(&mut select, ctx)?;
     // The statement converts the row that NEW reads to the column types
     // before the triggers run. PostgreSQL converts an assigned value at the
-    // assignment, so NEW keeps values of the column types.
-    let value_reg = emit_converted_value(program, resolver, &ctx.table, index, |program, reg| {
-        translate_select(
-            select,
-            resolver,
-            program,
-            QueryDestination::RowValueSubqueryResult {
-                result_reg_start: reg,
-                num_regs: 1,
-                row_count_reg: None,
-            },
-            connection,
-        )
-        .map(|_| ())
-    })?;
+    // assignment, from the type of its expression as UPDATE converts a SET
+    // value, so NEW keeps values of the column types.
+    let source = cast_source_of(
+        single_value_of(&select).expect("the SELECT of an assignment has one value"),
+        &TypeEnv::new(None, resolver),
+        resolver.schema(),
+    );
+    let value_reg = emit_converted_value(
+        program,
+        resolver,
+        &ctx.table,
+        index,
+        source,
+        |program, reg| {
+            translate_select(
+                select,
+                resolver,
+                program,
+                QueryDestination::RowValueSubqueryResult {
+                    result_reg_start: reg,
+                    num_regs: 1,
+                    row_count_reg: None,
+                },
+                connection,
+            )
+            .map(|_| ())
+        },
+    )?;
     program.emit_insn(Insn::SetParam {
         index: parameter,
         src: value_reg,

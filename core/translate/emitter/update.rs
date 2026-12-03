@@ -1,5 +1,5 @@
 use super::gencol::{compute_generated_columns, emit_row_from_cursor, sets_custom_type_column};
-use super::new_values::{emit_input_conversion, StatementValues};
+use super::new_values::{emit_input_conversion, emit_type_modifiers, StatementValues};
 use super::TranslateCtx;
 use crate::alloc::{TryClone, TursoIteratorExt};
 use crate::ast::{RefAct, ResolveType, TriggerEvent, TriggerTime};
@@ -1481,6 +1481,14 @@ fn emit_update_insns<'a>(
                     &layout,
                     StatementValues::Only(&set_user_value_columns),
                     set_value_sources,
+                )?;
+                emit_type_modifiers(
+                    program,
+                    &t_ctx.resolver,
+                    &btree_table,
+                    start,
+                    &layout,
+                    &set_user_value_columns,
                 )?;
                 // A trigger sets a column of NEW in the register of the column,
                 // so the register holds the value as the trigger reads it, and

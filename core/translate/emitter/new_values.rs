@@ -3,7 +3,10 @@ use std::num::NonZeroUsize;
 use crate::ast;
 use crate::dialect::{CastContext, CastDecision, CastSource};
 use crate::schema::{BTreeTable, Column, ColumnLayout};
-use crate::translate::expr::{translate_expr_no_constant_opt, NoConstantOptReason};
+use crate::translate::expr::{
+    emit_custom_type_decode_columns, emit_custom_type_encode_columns,
+    translate_expr_no_constant_opt, NoConstantOptReason,
+};
 use crate::translate::plan::ColumnMask;
 use crate::vdbe::affinity::Affinity;
 use crate::vdbe::insn::Insn;
@@ -113,15 +116,16 @@ pub(crate) fn emit_input_conversion(
 }
 
 /// Emits a value for column `column_index` of `table` with `emit_value`, which
-/// writes the register that it gets, and converts the value to the input type
-/// of the column, as [emit_input_conversion] converts the values of a row. The
-/// value has no known source type. Returns the register of the converted
-/// value.
+/// writes the register that it gets, and converts the value from the type
+/// that `source` gives to the input type of the column, as
+/// [emit_input_conversion] converts the values of a row. Returns the register
+/// of the converted value.
 pub(crate) fn emit_converted_value(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     table: &Arc<BTreeTable>,
     column_index: usize,
+    source: CastSource,
     emit_value: impl FnOnce(&mut ProgramBuilder, usize) -> Result<()>,
 ) -> Result<usize> {
     if !table.is_strict {
@@ -146,6 +150,8 @@ pub(crate) fn emit_converted_value(
     emit_value(program, value_reg)?;
     let mut column = ColumnMask::default();
     column.set(column_index)?;
+    let mut sources = vec![CastSource::Unnamed; table.columns().len()];
+    sources[column_index] = source;
     emit_input_conversion(
         program,
         resolver,
@@ -153,9 +159,63 @@ pub(crate) fn emit_converted_value(
         row_start,
         &layout,
         StatementValues::Only(&column),
-        &[],
+        &sources,
     )?;
+    emit_type_modifiers(program, resolver, table, row_start, &layout, &column)?;
     Ok(value_reg)
+}
+
+/// Applies the type modifiers of the columns of `table` in `columns`, such as
+/// the scale of `numeric(10, 2)` or the length of `varchar(3)`, to the values
+/// of the row of registers at `start_reg`. The values are as the user sees
+/// them, and stay so: ENCODE runs the COERCE of the type modifier, and DECODE
+/// gives the value back.
+///
+/// PostgreSQL applies the type modifier when it converts a value to the type
+/// of its column, so a BEFORE trigger reads the value that the row stores.
+/// The statement converts the values to the types of the columns first.
+pub(crate) fn emit_type_modifiers(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    table: &BTreeTable,
+    start_reg: usize,
+    layout: &ColumnLayout,
+    columns: &ColumnMask,
+) -> Result<()> {
+    if !table.is_strict {
+        return Ok(());
+    }
+    let mut modified = ColumnMask::default();
+    // `columns` can hold the rowid of a table that has no rowid alias, from
+    // `SET rowid = ...`. The rowid is not a column, so the loop reads only
+    // the columns of the table.
+    for (index, column) in table.columns().iter().enumerate() {
+        // The ENCODE of an array column applies the type modifier to each
+        // element of the array.
+        if columns.get(index) && !column.ty_params.is_empty() {
+            modified.set(index)?;
+        }
+    }
+    if modified.is_empty() {
+        return Ok(());
+    }
+    emit_custom_type_encode_columns(
+        program,
+        resolver,
+        table.columns(),
+        start_reg,
+        Some(&modified),
+        table.name.as_str(),
+        layout,
+    )?;
+    emit_custom_type_decode_columns(
+        program,
+        resolver,
+        table.columns(),
+        start_reg,
+        Some(&modified),
+        layout,
+    )
 }
 
 /// Converts the value in `reg` to the type of `column` as the dialect does a
