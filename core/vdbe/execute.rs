@@ -16947,7 +16947,13 @@ pub fn op_integrity_check(
         .filter(|mv_store| !mv_store.uses_passive_checkpoint());
     match state.active_op_state.integrity_check() {
         OpIntegrityCheckState::Start => {
-            let (freelist_trunk_page, freelist_count, db_size) = return_if_io!(
+            let (
+                freelist_trunk_page,
+                freelist_count,
+                db_size,
+                largest_root_page,
+                incremental_vacuum,
+            ) = return_if_io!(
                 state,
                 with_header(
                     &target_pager,
@@ -16957,7 +16963,9 @@ pub fn op_integrity_check(
                     |header| (
                         header.freelist_trunk_page.get(),
                         header.freelist_pages.get(),
-                        header.database_size.get()
+                        header.database_size.get(),
+                        header.vacuum_mode_largest_root_page.get(),
+                        header.incremental_vacuum_enabled.get()
                     )
                 )
             );
@@ -16972,6 +16980,30 @@ pub fn op_integrity_check(
                 // The count is compared also when there is no freelist, as SQLite does.
                 integrity_check_state.set_expected_freelist_count(freelist_count as usize);
             }
+            // As in SQLite, a full check compares the auto-vacuum fields of the header
+            // with the b-trees. A nonzero largest root page is what makes a database
+            // an auto-vacuum database.
+            #[cfg(feature = "autovacuum")]
+            if !*partial {
+                let error = if largest_root_page != 0 {
+                    let max_root_page = roots.iter().copied().max().unwrap_or(0);
+                    (max_root_page != i64::from(largest_root_page)).then_some(
+                        IntegrityCheckError::LargestRootPageMismatch {
+                            max_root_page,
+                            header_root_page: largest_root_page,
+                        },
+                    )
+                } else {
+                    (incremental_vacuum != 0)
+                        .then_some(IntegrityCheckError::IncrementalVacuumWithoutAutoVacuum)
+                };
+                if let Some(error) = error {
+                    crate::with_btree_allocation_site!(IntegrityCheck, errors.try_push(error))?;
+                }
+            }
+            #[cfg(not(feature = "autovacuum"))]
+            let _ = (largest_root_page, incremental_vacuum);
+
             if freelist_trunk_page > 0 && check_freelist {
                 integrity_check_state.start(
                     freelist_trunk_page as i64,

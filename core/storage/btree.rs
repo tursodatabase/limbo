@@ -8462,6 +8462,15 @@ pub enum IntegrityCheckError {
     PageNeverUsed { page_id: i64 },
     #[error("Page {page_id}: pointer map referenced")]
     PointerMapReferenced { page_id: i64 },
+    #[cfg(feature = "autovacuum")]
+    #[error("max rootpage ({max_root_page}) disagrees with header ({header_root_page})")]
+    LargestRootPageMismatch {
+        max_root_page: i64,
+        header_root_page: u32,
+    },
+    #[cfg(feature = "autovacuum")]
+    #[error("incremental_vacuum enabled with a max rootpage of zero")]
+    IncrementalVacuumWithoutAutoVacuum,
     #[error("Pending byte page {page_id} is being used")]
     PendingBytePageUsed { page_id: i64 },
     #[error("Freelist: freelist leaf count too big on page {page_id}")]
