@@ -115,6 +115,10 @@ pub struct PageCache {
     /// Conservative estimation of pages that are evictable based on dirty/spilled state.
     #[cfg_attr(feature = "aristo-instr", inspect)]
     evictable_count: usize,
+    /// The number of times a spec asked whether to walk all entries. See
+    /// `skips_spec_walk`.
+    #[cfg(anodized_panic)]
+    spec_walk_asks: std::sync::atomic::AtomicUsize,
 }
 
 unsafe impl Send for PageCache {}
@@ -170,6 +174,8 @@ impl PageCache {
             spill_threshold: spill_threshold.max(1),
             spill_enabled,
             evictable_count: 0,
+            #[cfg(anodized_panic)]
+            spec_walk_asks: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -439,7 +445,7 @@ impl PageCache {
         maintains: [
             self.counters_ok(),
         ],
-        ensures: self.cache_integrity_ok(),
+        ensures: self.spec_cache_integrity_ok(),
     )]
     pub fn delete(&mut self, key: PageCacheKey) -> Result<(), CacheError> {
         trace!("cache_delete(key={:?})", key);
@@ -504,7 +510,7 @@ impl PageCache {
         ],
         captures: self.capacity as old_cap,
         ensures: [
-            self.cache_integrity_ok(),
+            self.spec_cache_integrity_ok(),
             |out| match out {
                 CacheResizeResult::Done => self.capacity == new_cap && self.len() <= new_cap,
                 CacheResizeResult::PendingEvictions => self.capacity == old_cap,
@@ -739,10 +745,10 @@ impl PageCache {
 
     /// Evicts a single page using the SIEVE algorithm
     #[spec(
-        captures: [self.len() as old_len, self.unevictable_len() as old_unevictable],
+        captures: [self.len() as old_len, (!self.skips_spec_walk()).then(|| self.unevictable_len()) as old_unevictable],
         ensures: [
             |out| self.len() + usize::from(out.is_ok()) == old_len,
-            self.unevictable_len() == old_unevictable,
+            old_unevictable.is_none_or(|old| self.unevictable_len() == old),
         ],
     )]
     fn evict_one(&mut self) -> Result<(), CacheError> {
@@ -819,7 +825,7 @@ impl PageCache {
         ],
         captures: self.len() as old_len,
         ensures: [
-            self.cache_integrity_ok(),
+            self.spec_cache_integrity_ok(),
             |out| if out.is_ok() { self.len() == 0 && self.evictable_count == 0 } else { self.len() == old_len },
         ],
     )]
@@ -854,7 +860,7 @@ impl PageCache {
             self.counters_ok(),
         ],
         ensures: [
-            self.cache_integrity_ok(),
+            self.spec_cache_integrity_ok(),
             |out| out.is_err() || self.map.keys().all(|k| k.0 <= max_page_num),
         ],
     )]
@@ -880,7 +886,7 @@ impl PageCache {
             self.counters_ok(),
         ],
         ensures: [
-            self.cache_integrity_ok(),
+            self.spec_cache_integrity_ok(),
             |out| out.is_err() || self.map.values().all(|&entry_ptr| {
             let page = unsafe { &(*entry_ptr).page };
             page.is_dirty() || !page.has_wal_tag() || page.wal_tag_pair().0 <= max_frame
@@ -925,7 +931,7 @@ impl PageCache {
             self.counters_ok(),
         ],
         ensures: [
-            self.cache_integrity_ok(),
+            self.spec_cache_integrity_ok(),
             self.map.iter().all(|(key, &entry_ptr)| {
             let page = unsafe { &(*entry_ptr).page };
             !tx_dirty_pages.contains(key.0 as u32)
@@ -1072,11 +1078,39 @@ impl PageCache {
         self.map.get(&hand_key) == Some(&self.clock_hand)
     }
 
+    /// Returns true if a spec must not walk all entries this time.
+    ///
+    /// The specs check each insert, delete and eviction. A walk of all entries
+    /// on each check makes a workload with many cache operations quadratic. A
+    /// cache of at most `SPEC_WALK_BUDGET` entries is walked on each check. A
+    /// larger cache is walked on one check in `len / SPEC_WALK_BUDGET`, so a
+    /// check visits about `SPEC_WALK_BUDGET` entries on average and each cache
+    /// size is still walked often.
+    #[cfg(anodized_panic)]
+    fn skips_spec_walk(&self) -> bool {
+        let len = self.map.len();
+        if len <= SPEC_WALK_BUDGET {
+            return false;
+        }
+        let asks = self
+            .spec_walk_asks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        !spec_walk_due(asks, len)
+    }
+
+    /// `cache_integrity_ok` for specs: true without a check when
+    /// `skips_spec_walk` says so.
+    #[cfg(anodized_panic)]
+    fn spec_cache_integrity_ok(&self) -> bool {
+        self.skips_spec_walk() || self.cache_integrity_ok()
+    }
+
     /// Returns true if `evictable_count` does not count more entries than are
-    /// evictable and `spill_threshold` matches `capacity`.
+    /// evictable and `spill_threshold` matches `capacity`. It does not count
+    /// the evictable entries when `skips_spec_walk` says so.
     #[cfg(anodized_panic)]
     fn counters_ok(&self) -> bool {
-        self.evictable_count <= self.counted_as_evictable_len()
+        (self.skips_spec_walk() || self.evictable_count <= self.counted_as_evictable_len())
             && self.spill_threshold
                 == ((self.capacity * DEFAULT_SPILL_THRESHOLD_PERCENT) / 100).max(1)
     }
@@ -1118,8 +1152,42 @@ impl Default for PageCache {
     }
 }
 
+/// Number of cache entries that a spec walks on each check, on average.
+#[cfg(anodized_panic)]
+const SPEC_WALK_BUDGET: usize = 256;
+
+/// Returns true if the `asks`-th question of a spec must walk all entries.
+/// One operation asks more than once, so the choice mixes `asks` first.
+/// Otherwise the same check of each operation would always land on the same
+/// answer.
+#[cfg(anodized_panic)]
+fn spec_walk_due(asks: usize, len: usize) -> bool {
+    let mut mixed = (asks as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
+    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    mixed ^= mixed >> 31;
+    mixed % (len / SPEC_WALK_BUDGET) as u64 == 0
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(anodized_panic)]
+    #[test]
+    fn spec_walk_reaches_every_check_of_an_operation() {
+        let len = 800;
+        let operations = 3000;
+        for check in 0..3 {
+            let walks = (0..operations)
+                .filter(|op| spec_walk_due(op * 3 + check, len))
+                .count();
+            let expected = operations / (len / SPEC_WALK_BUDGET);
+            assert!(
+                walks > expected / 2 && walks < expected * 2,
+                "check {check} walked {walks} times, expected about {expected}"
+            );
+        }
+    }
+
     use super::*;
     use crate::storage::page_cache::CacheError;
     use crate::storage::pager::{Page, PageRef};
