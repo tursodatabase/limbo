@@ -15,6 +15,7 @@ mod json;
 mod macaddr;
 mod name;
 mod network;
+mod network_functions;
 mod numeric;
 mod numeric_operators;
 mod oid;
@@ -39,6 +40,7 @@ pub(crate) use integer_operators::{register_integer_operator_functions, IntegerO
 pub(crate) use macaddr::mac_address_text;
 pub(crate) use name::name_input;
 pub(crate) use network::{inet_to_cidr, network_text};
+pub(crate) use network_functions::register_network_functions;
 pub use numeric::NumericType;
 pub(crate) use numeric_operators::{
     numeric_function_name, register_numeric_operator_functions, NUMERIC_AVG, NUMERIC_SUM,

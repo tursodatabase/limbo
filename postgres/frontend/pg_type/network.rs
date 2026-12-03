@@ -20,8 +20,8 @@ use turso_pg_parser::sqlstate::{
     SQLSTATE_INVALID_TEXT_REPRESENTATION,
 };
 
-const PGSQL_AF_INET: u8 = 2;
-const PGSQL_AF_INET6: u8 = 3;
+pub(super) const PGSQL_AF_INET: u8 = 2;
+pub(super) const PGSQL_AF_INET6: u8 = 3;
 
 /// An inet or a cidr value. A value is stored as the bytes of `inet_struct`
 /// that PostgreSQL stores: the family, the number of bits of the netmask and
@@ -119,7 +119,7 @@ pub(crate) struct InetStruct {
 }
 
 impl InetStruct {
-    fn new(family: u8) -> Self {
+    pub(super) fn new(family: u8) -> Self {
         Self {
             family,
             bits: 0,
@@ -128,7 +128,7 @@ impl InetStruct {
     }
 
     /// `ip_addrsize`.
-    fn ip_addrsize(&self) -> usize {
+    pub(super) fn ip_addrsize(&self) -> usize {
         if self.family == PGSQL_AF_INET {
             4
         } else {
@@ -137,7 +137,7 @@ impl InetStruct {
     }
 
     /// `ip_maxbits`.
-    fn ip_maxbits(&self) -> i32 {
+    pub(super) fn ip_maxbits(&self) -> i32 {
         if self.family == PGSQL_AF_INET {
             32
         } else {
@@ -145,7 +145,7 @@ impl InetStruct {
         }
     }
 
-    fn to_stored(self) -> Vec<u8> {
+    pub(super) fn to_stored(self) -> Vec<u8> {
         let mut stored = vec![self.family, self.bits];
         stored.extend_from_slice(&self.ipaddr[..self.ip_addrsize()]);
         stored
@@ -179,7 +179,7 @@ fn invalid_syntax(type_name: &str, text: &str) -> turso_core::LimboError {
 }
 
 /// `network_in`: the common input of inet and cidr.
-fn network_in(src: &str, is_cidr: bool) -> Result<Value> {
+pub(super) fn network_in(src: &str, is_cidr: bool) -> Result<Value> {
     let type_name = if is_cidr { "cidr" } else { "inet" };
     if src.contains('\0') {
         return Err(invalid_syntax(type_name, src));
@@ -208,7 +208,7 @@ fn network_in(src: &str, is_cidr: bool) -> Result<Value> {
 }
 
 /// `network_out`: the common output of inet and cidr.
-fn network_out(src: &InetStruct, is_cidr: bool) -> Result<String> {
+pub(super) fn network_out(src: &InetStruct, is_cidr: bool) -> Result<String> {
     let Some(mut tmp) = pg_inet_net_ntop(src.family, &src.ipaddr, i32::from(src.bits)) else {
         return Err(sqlstate_error(
             SQLSTATE_INVALID_BINARY_REPRESENTATION,
@@ -253,7 +253,7 @@ pub(crate) fn inet_to_cidr(value: &Value) -> Result<Value> {
 
 /// `cidr_set_masklen_internal`: copies `src` and sets the mask length to
 /// `bits`, which is valid for the family.
-fn cidr_set_masklen_internal(src: &InetStruct, bits: i32) -> InetStruct {
+pub(super) fn cidr_set_masklen_internal(src: &InetStruct, bits: i32) -> InetStruct {
     let mut dst = InetStruct::new(src.family);
     dst.bits = bits as u8;
 
@@ -364,7 +364,7 @@ pub(crate) fn network_cmp_internal(a1: &InetStruct, a2: &InetStruct) -> i32 {
 }
 
 /// `bitncmp`: compares the first `n` bits of `l` and `r`.
-fn bitncmp(l: &[u8], r: &[u8], n: i32) -> i32 {
+pub(super) fn bitncmp(l: &[u8], r: &[u8], n: i32) -> i32 {
     let b = (n / 8) as usize;
     let x = match l[..b].cmp(&r[..b]) {
         Ordering::Less => -1,
@@ -938,7 +938,7 @@ fn inet_cidr_pton_ipv6(src: &[u8], dst: &mut [u8; 16], size: usize) -> Option<i3
 /// `pg_inet_net_ntop`: converts a host or network address from network to
 /// presentation format. Returns None for a number of bits that the family
 /// does not have.
-fn pg_inet_net_ntop(af: u8, src: &[u8; 16], bits: i32) -> Option<String> {
+pub(super) fn pg_inet_net_ntop(af: u8, src: &[u8; 16], bits: i32) -> Option<String> {
     match af {
         PGSQL_AF_INET => inet_net_ntop_ipv4(src, bits),
         PGSQL_AF_INET6 => inet_net_ntop_ipv6(src, bits),
@@ -967,6 +967,159 @@ fn inet_net_ntop_ipv4(src: &[u8], bits: i32) -> Option<String> {
     }
 
     Some(dst)
+}
+
+/// `pg_inet_cidr_ntop`: converts a network number from network to
+/// presentation format, always in the style of a CIDR. Returns None for a
+/// number of bits that the family does not have.
+pub(super) fn pg_inet_cidr_ntop(af: u8, src: &[u8; 16], bits: i32) -> Option<String> {
+    match af {
+        PGSQL_AF_INET => inet_cidr_ntop_ipv4(src, bits),
+        PGSQL_AF_INET6 => inet_cidr_ntop_ipv6(src, bits),
+        _ => None,
+    }
+}
+
+/// `inet_cidr_ntop_ipv4`: whole octets, then a partial octet, then the width.
+fn inet_cidr_ntop_ipv4(src: &[u8], bits: i32) -> Option<String> {
+    if !(0..=32).contains(&bits) {
+        return None;
+    }
+
+    let mut dst = String::new();
+    if bits == 0 {
+        dst.push('0');
+    }
+
+    /* Format whole octets. */
+    let mut index = 0;
+    let mut b = bits / 8;
+    while b > 0 {
+        dst.push_str(&src[index].to_string());
+        index += 1;
+        if b > 1 {
+            dst.push('.');
+        }
+        b -= 1;
+    }
+
+    /* Format partial octet. */
+    let b = bits % 8;
+    if b > 0 {
+        if !dst.is_empty() {
+            dst.push('.');
+        }
+        let m = ((1u32 << b) - 1) << (8 - b);
+        dst.push_str(&(u32::from(src[index]) & m).to_string());
+    }
+
+    /* Format CIDR /width. */
+    dst.push_str(&format!("/{bits}"));
+    Some(dst)
+}
+
+/// `inet_cidr_ntop_ipv6`: the shortest form, which is an IPv4 address when
+/// the address is one.
+fn inet_cidr_ntop_ipv6(src: &[u8], bits: i32) -> Option<String> {
+    if !(0..=128).contains(&bits) {
+        return None;
+    }
+
+    let mut outbuf = String::new();
+
+    if bits == 0 {
+        outbuf.push_str("::");
+    } else {
+        /* Copy src to private buffer.  Zero host part. */
+        let mut inbuf = [0u8; 16];
+        let p = ((bits + 7) / 8) as usize;
+        inbuf[..p].copy_from_slice(&src[..p]);
+        let b = bits % 8;
+        if b != 0 {
+            let m = (!0u32) << (8 - b);
+            inbuf[p - 1] &= m as u8;
+        }
+
+        let s = &inbuf;
+
+        /* how many words need to be displayed in output */
+        let mut words = (bits + 15) / 16;
+        if words == 1 {
+            words = 2;
+        }
+
+        /* Find the longest substring of zero's */
+        let (mut zero_s, mut zero_l, mut tmp_zero_s, mut tmp_zero_l) = (0, 0, 0, 0);
+        let mut i = 0;
+        while i < words * 2 {
+            let at = i as usize;
+            if (s[at] | s[at + 1]) == 0 {
+                if tmp_zero_l == 0 {
+                    tmp_zero_s = i / 2;
+                }
+                tmp_zero_l += 1;
+            } else if tmp_zero_l != 0 && zero_l < tmp_zero_l {
+                zero_s = tmp_zero_s;
+                zero_l = tmp_zero_l;
+                tmp_zero_l = 0;
+            }
+            i += 2;
+        }
+
+        if tmp_zero_l != 0 && zero_l < tmp_zero_l {
+            zero_s = tmp_zero_s;
+            zero_l = tmp_zero_l;
+        }
+
+        let is_ipv4 = zero_l != words
+            && zero_s == 0
+            && (zero_l == 6
+                || (zero_l == 5 && s[10] == 0xff && s[11] == 0xff)
+                || (zero_l == 7 && s[14] != 0 && s[15] != 1));
+
+        /* Format whole words. */
+        let mut at = 0usize;
+        let mut p = 0;
+        while p < words {
+            if zero_l != 0 && p >= zero_s && p < zero_s + zero_l {
+                /* Time to skip some zeros */
+                if p == zero_s {
+                    outbuf.push(':');
+                }
+                if p == words - 1 {
+                    outbuf.push(':');
+                }
+                at += 2;
+                p += 1;
+                continue;
+            }
+
+            if is_ipv4 && p > 5 {
+                outbuf.push(if p == 6 { ':' } else { '.' });
+                outbuf.push_str(&s[at].to_string());
+                at += 1;
+                /* we can potentially drop the last octet */
+                if p != 7 || bits > 120 {
+                    outbuf.push('.');
+                    outbuf.push_str(&s[at].to_string());
+                    at += 1;
+                }
+            } else {
+                if !outbuf.is_empty() {
+                    outbuf.push(':');
+                }
+                outbuf.push_str(&format!(
+                    "{:x}",
+                    u32::from(s[at]) * 256 + u32::from(s[at + 1])
+                ));
+                at += 2;
+            }
+            p += 1;
+        }
+    }
+    /* Format CIDR /width. */
+    outbuf.push_str(&format!("/{bits}"));
+    Some(outbuf)
 }
 
 /// `decoct`: the decimal octets of `src[..bytes]`, separated by dots.

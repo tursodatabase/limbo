@@ -63,6 +63,7 @@ pub(crate) fn register_functions(options: OpenOptions) -> OpenOptions {
     let options = crate::pg_type::register_date_operator_functions(options);
     let options = crate::pg_type::register_bytea_functions(options);
     let options = crate::text_functions::register_text_functions(options);
+    let options = crate::pg_type::register_network_functions(options);
     options
         .extension_function(
             pg_scalar_function(
@@ -482,11 +483,37 @@ pub(crate) fn pg_scalar_function<O: ScalarReturn + 'static>(
     deterministic: bool,
     step: fn(&ScalarFuncContext<'_>, &[Register]) -> Result<O>,
 ) -> ExternalFunc {
+    native_scalar_function(name, arity, deterministic, step, true)
+}
+
+/// A PostgreSQL function that takes the stored form of a registered type
+/// that is not numeric. A blob that it gets is never a stored numeric, so the
+/// function does not look for one.
+pub(crate) fn pg_stored_value_function<O: ScalarReturn + 'static>(
+    name: &'static str,
+    arity: FunctionArity,
+    deterministic: bool,
+    step: fn(&ScalarFuncContext<'_>, &[Register]) -> Result<O>,
+) -> ExternalFunc {
+    native_scalar_function(name, arity, deterministic, step, false)
+}
+
+fn native_scalar_function<O: ScalarReturn + 'static>(
+    name: &'static str,
+    arity: FunctionArity,
+    deterministic: bool,
+    step: fn(&ScalarFuncContext<'_>, &[Register]) -> Result<O>,
+    rejects_stored_numeric: bool,
+) -> ExternalFunc {
     ExternalFunc::new_native_scalar(
         name.to_string(),
         arity,
         deterministic,
-        PgScalarFunction { name, step },
+        PgScalarFunction {
+            name,
+            step,
+            rejects_stored_numeric,
+        },
     )
     .expect("PostgreSQL function declarations have valid argument counts")
 }
@@ -495,6 +522,7 @@ pub(crate) fn pg_scalar_function<O: ScalarReturn + 'static>(
 struct PgScalarFunction<O> {
     name: &'static str,
     step: fn(&ScalarFuncContext<'_>, &[Register]) -> Result<O>,
+    rejects_stored_numeric: bool,
 }
 
 impl<O> fmt::Debug for PgScalarFunction<O> {
@@ -510,6 +538,7 @@ impl<O: ScalarReturn + 'static> ScalarFunction for PgScalarFunction<O> {
         Ok(Self {
             name: self.name,
             step: self.step,
+            rejects_stored_numeric: self.rejects_stored_numeric,
         })
     }
 }
@@ -518,7 +547,9 @@ impl<O: ScalarReturn + 'static> ScalarCall for PgScalarFunction<O> {
     type Output = O;
 
     fn step(&mut self, context: &ScalarFuncContext<'_>, args: &[Register]) -> IOResultOr<O> {
-        crate::function_choice::reject_stored_numeric(self.name, args)?;
+        if self.rejects_stored_numeric {
+            crate::function_choice::reject_stored_numeric(self.name, args)?;
+        }
         Ok(IOResult::Done((self.step)(context, args)?))
     }
 }
