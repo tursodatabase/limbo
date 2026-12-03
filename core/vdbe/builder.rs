@@ -816,12 +816,16 @@ impl ProgramBuilder {
             .expect("u32 parameter index must fit into usize")
             .try_into()
             .expect("parameter index must be non-zero");
-        if let Some(name) = parameter.name.as_deref() {
-            self.parameters.push_named_at(name, index);
-        } else if parameter.numbered {
-            self.parameters.push_numbered(index);
-        } else {
-            self.parameters.push_index(index);
+        match &parameter.kind {
+            ast::ParameterKind::Named(name) => {
+                self.parameters.push_named_at(name.as_ref(), index);
+            }
+            ast::ParameterKind::Numbered => {
+                self.parameters.push_numbered(index);
+            }
+            ast::ParameterKind::Anonymous | ast::ParameterKind::CallerColumn { .. } => {
+                self.parameters.push_index(index);
+            }
         }
         index
     }

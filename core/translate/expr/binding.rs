@@ -2720,7 +2720,7 @@ pub(super) fn resolve_typedef_from_column(
             database: _database,
             is_rowid_alias: _is_rowid_alias,
         } => resolve_column_type_str(*table, *column, referenced_tables, resolver)?,
-        ast::Expr::Parameter(parameter) => parameter.custom_type.as_ref()?.name.clone(),
+        ast::Expr::Parameter(parameter) => parameter.custom_type()?.name.clone(),
         _ => return None,
     };
     let td = resolver.schema().get_type_def_unchecked(&ty_str)?;

@@ -505,7 +505,7 @@ pub(crate) fn column_custom_type(expr: &ast::Expr, env: &TypeEnv) -> Option<Colu
             env.schema(),
         )),
         ast::Expr::Parameter(parameter) => Some(ColumnCustomType::from_type_name(
-            parameter.custom_type.as_deref()?,
+            parameter.custom_type()?,
             env.schema(),
         )),
         _ => None,

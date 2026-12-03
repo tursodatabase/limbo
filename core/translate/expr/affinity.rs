@@ -62,7 +62,10 @@ pub(crate) fn get_expr_affinity(expr: &ast::Expr, metadata: &impl ExprProperties
             database: _database,
             table: _table,
         } => Affinity::Integer,
-        ast::Expr::Parameter(parameter) if parameter.is_rowid => Affinity::Integer,
+        ast::Expr::Parameter(ast::Parameter {
+            kind: ast::ParameterKind::CallerColumn { is_rowid: true, .. },
+            ..
+        }) => Affinity::Integer,
         ast::Expr::Cast {
             type_name,
             expr: _expr,

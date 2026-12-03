@@ -514,7 +514,7 @@ fn is_untyped_operand(expr: &ast::Expr) -> Result<bool> {
     Ok(match unwrap_parens(expr)? {
         ast::Expr::Literal(ast::Literal::String(_)) => true,
         ast::Expr::Parameter(parameter) => {
-            parameter.custom_type.is_none() && parameter.col_collation.is_none()
+            parameter.custom_type().is_none() && parameter.collation().is_none()
         }
         _ => false,
     })

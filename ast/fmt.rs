@@ -1235,14 +1235,15 @@ impl WriteSql for Expr {
                 op.write_sql(s, context)?;
                 sub_expr.write_sql(s, context)
             }
-            Self::Parameter(parameter) => {
-                if let Some(name) = parameter.name.as_deref() {
-                    return s.text(name);
+            Self::Parameter(parameter) => match &parameter.kind {
+                ParameterKind::Named(name) => s.text(name),
+                ParameterKind::Anonymous
+                | ParameterKind::Numbered
+                | ParameterKind::CallerColumn { .. } => {
+                    let indexed = format!("?{}", parameter.index.get());
+                    s.text(indexed.as_str())
                 }
-
-                let indexed = format!("?{}", parameter.index.get());
-                s.text(indexed.as_str())
-            }
+            },
             Self::Default => s.keyword("DEFAULT"),
             Self::Array { elements } => {
                 s.text("ARRAY")?;

@@ -1280,8 +1280,7 @@ fn expr_collation_if_any(
             custom_type: _custom_type,
         } => Ok(metadata.register_collation(*register)),
         Expr::Parameter(parameter) => parameter
-            .col_collation
-            .as_deref()
+            .collation()
             .map(|name| catalog.resolve_collation(name))
             .transpose(),
         Expr::MergedColumn(columns) => {
@@ -1331,7 +1330,7 @@ pub(crate) fn can_have_collation(expr: &Expr) -> bool {
         | Expr::DoublyQualified(..)
         | Expr::Register { .. }
         | Expr::MergedColumn(_) => true,
-        Expr::Parameter(parameter) => parameter.col_collation.is_some(),
+        Expr::Parameter(parameter) => parameter.collation().is_some(),
         Expr::Cast { expr, .. } | Expr::Unary(UnaryOperator::Positive, expr) => {
             can_have_collation(expr)
         }
