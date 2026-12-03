@@ -11,7 +11,7 @@ use super::{
     expr::{
         bound_to_table, emit_column_expression_form, emit_constraint_values_decode,
         emit_stored_column, emit_table_column, translate_expr_no_constant_opt, walk_expr,
-        NoConstantOptReason, WalkControl,
+        NoConstantOptReason, SelfReference, WalkControl,
     },
     group_by::GroupByMetadata,
     main_loop::{LeftJoinMetadata, LoopLabels, RightJoinMetadata, SemiAntiJoinMetadata},
@@ -1562,11 +1562,8 @@ pub fn emit_cdc_insns(
     program.mark_last_insn_constant();
 
     // change_time = unixepoch()
-    let unixepoch_fn_ctx = crate::function::FuncCtx {
-        func: Func::Scalar(crate::function::ScalarFunc::UnixEpoch),
-        arg_count: 0,
-        collation: CollationSeq::BINARY,
-    };
+    let unixepoch_fn_ctx =
+        crate::function::FuncCtx::new(Func::Scalar(crate::function::ScalarFunc::UnixEpoch), 0);
     program.emit_insn(Insn::Function {
         constant_mask: 0,
         start_reg: 0,
@@ -1582,11 +1579,8 @@ pub fn emit_cdc_insns(
     if has_txn_id {
         let candidate_reg = program.alloc_register();
         emit_cdc_change_id(program, resolver, cdc_cursor_id, candidate_reg)?;
-        let conn_txn_id_fn_ctx = crate::function::FuncCtx {
-            func: Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
-            arg_count: 1,
-            collation: CollationSeq::BINARY,
-        };
+        let conn_txn_id_fn_ctx =
+            crate::function::FuncCtx::new(Func::Scalar(crate::function::ScalarFunc::ConnTxnId), 1);
         program.emit_insn(Insn::Function {
             constant_mask: 0,
             start_reg: crate::vdbe::insn::to_u32(candidate_reg),
@@ -1686,11 +1680,8 @@ pub fn emit_cdc_commit_insns(
     program.mark_last_insn_constant();
 
     // reg+1: change_time = unixepoch()
-    let unixepoch_fn_ctx = crate::function::FuncCtx {
-        func: Func::Scalar(crate::function::ScalarFunc::UnixEpoch),
-        arg_count: 0,
-        collation: CollationSeq::BINARY,
-    };
+    let unixepoch_fn_ctx =
+        crate::function::FuncCtx::new(Func::Scalar(crate::function::ScalarFunc::UnixEpoch), 0);
     program.emit_insn(Insn::Function {
         constant_mask: 0,
         start_reg: 0,
@@ -1702,11 +1693,8 @@ pub fn emit_cdc_commit_insns(
     // Pass -1 as candidate: if a txn_id exists, return it; if not, -1 is stored (and will be reset).
     let minus_one_reg = program.alloc_register();
     program.emit_int(-1, minus_one_reg);
-    let conn_txn_id_fn_ctx = crate::function::FuncCtx {
-        func: Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
-        arg_count: 1,
-        collation: CollationSeq::BINARY,
-    };
+    let conn_txn_id_fn_ctx =
+        crate::function::FuncCtx::new(Func::Scalar(crate::function::ScalarFunc::ConnTxnId), 1);
     program.emit_insn(Insn::Function {
         constant_mask: 0,
         start_reg: crate::vdbe::insn::to_u32(minus_one_reg),
@@ -1771,11 +1759,8 @@ pub fn emit_cdc_autocommit_commit(
     }
 
     // Check if we're in autocommit mode; if so, emit a COMMIT record.
-    let is_autocommit_fn_ctx = crate::function::FuncCtx {
-        func: Func::Scalar(crate::function::ScalarFunc::IsAutocommit),
-        arg_count: 0,
-        collation: CollationSeq::BINARY,
-    };
+    let is_autocommit_fn_ctx =
+        crate::function::FuncCtx::new(Func::Scalar(crate::function::ScalarFunc::IsAutocommit), 0);
     let autocommit_reg = program.alloc_register();
     program.emit_insn(Insn::Function {
         constant_mask: 0,
@@ -1804,11 +1789,10 @@ pub fn emit_cdc_autocommit_commit(
                 constant_mask: 0,
                 start_reg: crate::vdbe::insn::to_u32(minus_one_reg),
                 dest: crate::vdbe::insn::to_u32(txn_id_reg),
-                func: crate::function::FuncCtx {
-                    func: Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
-                    arg_count: 1,
-                    collation: CollationSeq::BINARY,
-                },
+                func: crate::function::FuncCtx::new(
+                    Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
+                    1,
+                ),
             });
             program.emit_insn(Insn::Eq {
                 lhs: txn_id_reg,
@@ -1859,11 +1843,10 @@ pub fn emit_cdc_explicit_commit_insns(
         constant_mask: 0,
         start_reg: crate::vdbe::insn::to_u32(minus_one_reg),
         dest: crate::vdbe::insn::to_u32(txn_id_reg),
-        func: crate::function::FuncCtx {
-            func: Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
-            arg_count: 1,
-            collation: CollationSeq::BINARY,
-        },
+        func: crate::function::FuncCtx::new(
+            Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
+            1,
+        ),
     });
 
     // Skip the whole record (including the CDC OpenWrite) when no change was captured.
@@ -2188,14 +2171,16 @@ pub(crate) fn emit_index_column_value_old_image(
             referenced_tables: table_references.clone(),
         };
         resolver.with_self_table_context(program, Some(&self_table_context), |program, _| {
-            translate_expr_no_constant_opt(
-                program,
-                Some(table_references),
-                &expr,
-                dest_reg,
-                resolver,
-                NoConstantOptReason::RegisterReuse,
-            )?;
+            program.with_pure_calls(SelfReference::IndexExpression, |program| {
+                translate_expr_no_constant_opt(
+                    program,
+                    Some(table_references),
+                    &expr,
+                    dest_reg,
+                    resolver,
+                    NoConstantOptReason::RegisterReuse,
+                )
+            })?;
             Ok(())
         })?;
     } else if let Some(generated_column) = generated_column(program, table_cursor_id, idx_col) {
@@ -2240,14 +2225,16 @@ pub(crate) fn emit_partial_index_where_old_image(
     let result_reg = program.alloc_register();
     let table_cursor = [(CursorKey::table(table_internal_id), table_cursor_id)];
     program.with_cursor_overrides(&table_cursor, |program| {
-        translate_expr_no_constant_opt(
-            program,
-            Some(table_references),
-            &where_clause,
-            result_reg,
-            resolver,
-            NoConstantOptReason::RegisterReuse,
-        )
+        program.with_pure_calls(SelfReference::IndexExpression, |program| {
+            translate_expr_no_constant_opt(
+                program,
+                Some(table_references),
+                &where_clause,
+                result_reg,
+                resolver,
+                NoConstantOptReason::RegisterReuse,
+            )
+        })
     })?;
     Ok(Some(result_reg))
 }
@@ -2346,14 +2333,16 @@ fn emit_check_constraint_bytecode(
     for (check_constraint, bound_expr) in check_constraints {
         let expr_result_reg = program.alloc_register();
 
-        translate_expr_no_constant_opt(
-            program,
-            Some(referenced_tables),
-            bound_expr,
-            expr_result_reg,
-            resolver,
-            NoConstantOptReason::RegisterReuse,
-        )?;
+        program.with_pure_calls(SelfReference::Check, |program| {
+            translate_expr_no_constant_opt(
+                program,
+                Some(referenced_tables),
+                bound_expr,
+                expr_result_reg,
+                resolver,
+                NoConstantOptReason::RegisterReuse,
+            )
+        })?;
 
         // CHECK constraint passes if the result is NULL or non-zero (truthy)
         let constraint_passed_label = program.allocate_label();

@@ -1685,7 +1685,7 @@ pub fn insn_to_row(
                         "r[{}]=func(r[{}..{}])",
                         dest,
                         start_reg,
-                        *start_reg as usize + func.arg_count - 1
+                        *start_reg as usize + func.arg_count as usize - 1
                     )
                 },
             ),

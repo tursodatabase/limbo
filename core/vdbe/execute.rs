@@ -42,6 +42,7 @@ use crate::storage::pager::{
 };
 use crate::storage::sqlite3_ondisk::{DatabaseHeader, PageSize, RawVersion};
 use crate::translate::collate::CollationSeq;
+use crate::translate::expr::SelfReference;
 use crate::types::IOResultOr;
 use crate::types::{
     compare_immutable, compare_record, AsValueRef, Extendable, IOCompletions, IOResult,
@@ -10677,7 +10678,7 @@ pub fn op_function(
     );
     let start_reg = &(*start_reg as usize);
     let dest = &(*dest as usize);
-    let arg_count = func.arg_count;
+    let arg_count = func.arg_count as usize;
 
     match &func.func {
         #[cfg(feature = "json")]
@@ -10994,6 +10995,7 @@ pub fn op_function(
                 clock: &clock,
                 statement_times: Cell::from_mut(&mut state.statement_times),
                 collation: &func.collation,
+                pure_call: func.pure_call.map(SelfReference::pure_call_place),
             };
             let value = connection.dialect_ref().call_scalar(
                 &context,
@@ -11067,6 +11069,7 @@ pub fn op_function(
                 clock: &clock,
                 statement_times: Cell::from_mut(&mut state.statement_times),
                 collation: &func.collation,
+                pure_call: func.pure_call.map(SelfReference::pure_call_place),
             };
             let value = return_if_io!(
                 state,

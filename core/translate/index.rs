@@ -2,7 +2,6 @@ use crate::alloc::{TryClone, TursoIteratorExt, TursoVecExt};
 use crate::ast::{self, Expr, QualifiedName, SortOrder, SortedColumn, TableInternalId};
 use crate::dialect::{CatalogCmd, CmdContext, CreateIndex, DropIndex};
 use crate::error::SQLITE_CONSTRAINT_UNIQUE;
-use crate::function::Func;
 use crate::index_method::IndexMethodConfiguration;
 use crate::namespace::{is_reserved_object_name, NamespaceRef};
 use crate::numeric::Numeric;
@@ -18,8 +17,8 @@ use crate::translate::{
     expr::expr_type::{column_type, type_of, type_ordering, ExprType, TypeEnv},
     expr::{
         bind_self_reference, bound_to_table, emit_stored_column, emit_table_column,
-        translate_condition_expr, translate_expr, unwrap_parens, walk_expr, walk_expr_mut,
-        ConditionMetadata, SelfReference, WalkControl,
+        translate_condition_expr, translate_expr, unwrap_parens, walk_expr_mut, ConditionMetadata,
+        SelfReference, WalkControl,
     },
     insert::format_unique_violation_desc,
     plan::{ColumnUsedMask, IterationDirection, JoinedTable, Operation, Scan, TableReferences},
@@ -219,33 +218,6 @@ pub fn translate_create_index(
         .as_deref()
         .map(|expr| bind(expr, SelfReference::PartialIndexWhere))
         .transpose()?;
-    // SQLite accepts a date and time call in the WHERE clause and fails it when
-    // it reads the clock or the local time zone as it runs (sqlite3NotPureFunc).
-    // Turso cannot fail it as it runs, and a WHERE clause that reads the clock
-    // gives an index that does not match its table. So CREATE INDEX refuses
-    // every date and time call there.
-    if let Some(where_clause) = where_clause
-        .as_deref()
-        .filter(|_| !connection.is_nested_stmt())
-    {
-        walk_expr(
-            where_clause,
-            &mut |e: &Expr| -> crate::Result<WalkControl> {
-                let Expr::FunctionCall { name, args, .. } = e else {
-                    return Ok(WalkControl::Continue);
-                };
-                match resolver.resolve_function(name.as_str(), args.len()) {
-                    Ok(Some(Func::Scalar(f))) if f.is_date_time_function() => {
-                        Err(LimboError::ParseError(
-                            "non-deterministic functions prohibited in partial index WHERE clauses"
-                                .to_string(),
-                        ))
-                    }
-                    _ => Ok(WalkControl::Continue),
-                }
-            },
-        )?;
-    }
     for term in columns.iter().filter(|_| !connection.is_nested_stmt()) {
         let (_, base_expr) = extract_collation(&term.expr, Some(&resolver.catalog))?;
         // SQLite's sqlite3StringToId: a string alone names a column.
@@ -572,18 +544,20 @@ pub(crate) fn emit_refill_index(
         if let Some(where_clause) = where_clause {
             let label = program.allocate_label();
             let condition_true_label = program.allocate_label();
-            translate_condition_expr(
-                program,
-                &table_references,
-                &where_clause,
-                ConditionMetadata {
-                    jump_if_condition_is_true: false,
-                    jump_target_when_false: label,
-                    jump_target_when_true: condition_true_label,
-                    jump_target_when_null: label,
-                },
-                resolver,
-            )?;
+            program.with_pure_calls(SelfReference::PartialIndexWhere, |program| {
+                translate_condition_expr(
+                    program,
+                    &table_references,
+                    &where_clause,
+                    ConditionMetadata {
+                        jump_if_condition_is_true: false,
+                        jump_target_when_false: label,
+                        jump_target_when_true: condition_true_label,
+                        jump_target_when_null: label,
+                    },
+                    resolver,
+                )
+            })?;
             program.preassign_label_to_next_insn(condition_true_label);
             skip_row_label = Some(label);
         }
@@ -673,18 +647,20 @@ pub(crate) fn emit_refill_index(
         if let Some(where_clause) = where_clause {
             let label = program.allocate_label();
             let condition_true_label = program.allocate_label();
-            translate_condition_expr(
-                program,
-                &table_references,
-                &where_clause,
-                ConditionMetadata {
-                    jump_if_condition_is_true: false,
-                    jump_target_when_false: label,
-                    jump_target_when_true: condition_true_label,
-                    jump_target_when_null: label,
-                },
-                resolver,
-            )?;
+            program.with_pure_calls(SelfReference::PartialIndexWhere, |program| {
+                translate_condition_expr(
+                    program,
+                    &table_references,
+                    &where_clause,
+                    ConditionMetadata {
+                        jump_if_condition_is_true: false,
+                        jump_target_when_false: label,
+                        jump_target_when_true: condition_true_label,
+                        jump_target_when_null: label,
+                    },
+                    resolver,
+                )
+            })?;
             program.preassign_label_to_next_insn(condition_true_label);
             skip_row_label = Some(label);
         }
@@ -1333,7 +1309,9 @@ fn emit_index_column_value_from_cursor(
             referenced_tables: table_references.clone(),
         };
         resolver.with_self_table_context(program, Some(&self_table_context), |program, _| {
-            translate_expr(program, Some(table_references), &expr, dest_reg, resolver)?;
+            program.with_pure_calls(SelfReference::IndexExpression, |program| {
+                translate_expr(program, Some(table_references), &expr, dest_reg, resolver)
+            })?;
             Ok(())
         })?;
     } else if table.columns()[idx_col.pos_in_table].is_virtual_generated() {
