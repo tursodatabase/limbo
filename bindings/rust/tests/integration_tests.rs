@@ -1040,19 +1040,30 @@ async fn test_dropped_transaction_cannot_end_a_new_transaction() -> turso::Resul
     conn.execute("SELECT 1", ()).await?;
     active.commit().await?;
 
-    let old = conn.transaction().await?;
-    old.execute("ROLLBACK", ()).await?;
-    other.execute("BEGIN", ()).await?;
-    other.execute("INSERT INTO t VALUES (2)", ()).await?;
-    assert!(old.commit().await.is_err());
-    other.execute("COMMIT", ()).await?;
+    for commit in [true, false] {
+        let old = conn.transaction().await?;
+        old.execute("ROLLBACK", ()).await?;
+        other.execute("BEGIN", ()).await?;
+        other.execute("INSERT INTO t VALUES (2)", ()).await?;
+        let result = if commit {
+            old.commit().await
+        } else {
+            old.rollback().await
+        };
+        let error = result.unwrap_err();
+        assert!(
+            matches!(&error, Error::Misuse(msg) if msg == "transaction is no longer active"),
+            "{error}"
+        );
+        other.execute("COMMIT", ()).await?;
+    }
     let row = db
         .connect()?
         .prepare("SELECT sum(x) FROM t")
         .await?
         .query_row(())
         .await?;
-    assert_eq!(row.get::<i64>(0)?, 3);
+    assert_eq!(row.get::<i64>(0)?, 5);
     Ok(())
 }
 

@@ -22,11 +22,10 @@ pub type Result<T> = std::result::Result<T, Error>;
 const CLEANUP_BIT: usize = 1 << (usize::BITS - 1);
 
 #[derive(Clone, Copy)]
-#[repr(usize)]
 enum Operation {
-    Statement = 1,
-    TransactionCleanup = CLEANUP_BIT,
-    Batch = usize::MAX,
+    Statement,
+    TransactionCleanup,
+    Batch,
 }
 
 pub(crate) struct ConnectionOperationGate {
@@ -626,7 +625,11 @@ impl ConnectionOperationGate {
 
 impl Drop for ConnectionOperationGuard {
     fn drop(&mut self) {
-        let reservation = self.operation as usize;
+        let reservation = match self.operation {
+            Operation::Statement => 1,
+            Operation::TransactionCleanup => CLEANUP_BIT,
+            Operation::Batch => usize::MAX,
+        };
         let previous = self.gate.state.fetch_sub(reservation, Ordering::Release);
         debug_assert!(previous >= reservation);
     }
