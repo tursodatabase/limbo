@@ -8205,7 +8205,7 @@ fn non_decimal_literal_as_decimal(literal: &str) -> Option<String> {
     Some(format!("{sign}{digits}"))
 }
 
-/// FIXME(pg-catalog): This lowers PostgreSQL types to SQLite types in the parser (oid and the serial types to INTEGER; numeric and money to REAL; varchar, json and inet to TEXT; every array element type), so the PostgreSQL type is gone before the cast is checked. float4, float8, text and uuid keep their PostgreSQL name, which the cast table of the frontend reads, and the integer types keep the name they are registered with. Once every type is registered, each cast keeps the name of its type and this map goes away.
+/// FIXME(pg-catalog): This lowers PostgreSQL types to SQLite types in the parser (oid and the serial types to INTEGER; numeric and money to REAL; varchar and inet to TEXT; the element type of most arrays), so the PostgreSQL type is gone before the cast is checked. float4, float8, text and uuid keep their PostgreSQL name, which the cast table of the frontend reads, and the integer types keep the name they are registered with. Once every type is registered, each cast keeps the name of its type and this map goes away.
 /// Convert a pg_query TypeName to a Turso AST Type for use in CAST expressions.
 /// A type that the frontend registers, such as boolean, keeps its name, and
 /// so do other names, so that enums and domains resolve to their custom type.
@@ -8245,13 +8245,14 @@ fn pg_type_name_to_ast_type(
         ("TIMESTAMPTZ", _) => "timestamptz",
         // A json or jsonb value is checked and stored as a column of the type
         // does, and the cast gives the value that type, which to_json() and
-        // the operators read.
-        ("JSON", false) => "json",
-        ("JSONB", false) => "jsonb",
+        // the operators read. A cast to an array of json or jsonb converts
+        // each element so, and the operators see an array of that type.
+        ("JSON", _) => "json",
+        ("JSONB", _) => "jsonb",
         // For CAST expressions, map all text-like PG types to TEXT.
         (
-            "TEXT" | "VARCHAR" | "CHAR" | "BPCHAR" | "UUID" | "INET" | "JSON" | "JSONB" | "XML"
-            | "CIDR" | "MACADDR" | "BIT" | "VARBIT" | "TSVECTOR" | "TSQUERY",
+            "TEXT" | "VARCHAR" | "CHAR" | "BPCHAR" | "UUID" | "INET" | "XML" | "CIDR" | "MACADDR"
+            | "BIT" | "VARBIT" | "TSVECTOR" | "TSQUERY",
             _,
         ) => "TEXT",
         ("BYTEA", false) => "bytea",
@@ -11257,7 +11258,7 @@ fn function_name(names: &[pg_query::protobuf::Node]) -> Result<String, ParseErro
     // "LOWER" names no function. Reject it here because core, like SQLite,
     // matches function names without regard to case.
     if name.bytes().any(|b| b.is_ascii_uppercase())
-        || FUNCTIONS_ONLY_THE_TRANSLATOR_CALLS.contains(&name.as_str())
+        || FUNCTIONS_USER_SQL_CANNOT_CALL.contains(&name.as_str())
     {
         return Err(ParseError::sqlstate(
             SQLSTATE_UNDEFINED_FUNCTION,
@@ -11267,8 +11268,11 @@ fn function_name(names: &[pg_query::protobuf::Node]) -> Result<String, ParseErro
     Ok(name)
 }
 
-/// tursopg functions that PostgreSQL does not have, so user SQL cannot call them.
-const FUNCTIONS_ONLY_THE_TRANSLATOR_CALLS: &[&str] = &["int8_out_of_range", "pg_cast"];
+/// FIXME(pg-catalog): A call of jsonb_delete by name is refused because tursopg cannot check the types of its arguments as PostgreSQL does: a string literal and a text value both have the type text in core, and only the literal is jsonb input for PostgreSQL. Core still calls the function for the operator `-`, whose rows check the types. Argument types from pg_proc, checked when the statement is planned, replace this, and jsonb_delete leaves the list.
+/// tursopg functions that user SQL cannot call: the translator and the
+/// operators call them. PostgreSQL does not have int8_out_of_range and
+/// pg_cast.
+const FUNCTIONS_USER_SQL_CANNOT_CALL: &[&str] = &["int8_out_of_range", "pg_cast", "jsonb_delete"];
 
 // FIXME(pg-collation): This hand-codes the pg_collation entries that compare bytes (C, POSIX, ucs_basic) and counts default among them, where PostgreSQL's default collation is the one of the database (pg_database.datcollate, en_US.utf8 in the postgres:18 image). It matches the names without regard to case, so it accepts `COLLATE C`, which PostgreSQL folds to "c" and refuses. A lookup in a pg_collation table replaces this.
 fn is_binary_collation(collname: &[pg_query::protobuf::Node]) -> bool {

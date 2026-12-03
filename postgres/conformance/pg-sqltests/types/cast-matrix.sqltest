@@ -920,6 +920,34 @@ test cast-bool-to-jsonb {
 @sqlstate 42846
 expect error {}
 
+# A cast to an array of json reads each element as json input.
+test cast-text-literal-to-json-array {
+    SELECT array_length('{"[1]","2"}'::json[], 1);
+}
+expect {
+    2
+}
+
+test cast-text-literal-to-json-array-checks-the-elements {
+    SELECT '{"[1]","x"}'::json[];
+}
+@sqlstate 22P02
+expect error {}
+
+# A cast to an array of jsonb reads each element as jsonb input.
+test cast-text-literal-to-jsonb-array {
+    SELECT array_length('{"[1]","2"}'::jsonb[], 1);
+}
+expect {
+    2
+}
+
+test cast-text-literal-to-jsonb-array-checks-the-elements {
+    SELECT '{"[1]","x"}'::jsonb[];
+}
+@sqlstate 22P02
+expect error {}
+
 test cast-text-literal-to-uuid {
     SELECT 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid;
 }

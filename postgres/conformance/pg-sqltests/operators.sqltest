@@ -733,6 +733,25 @@ expect error {
     operator does not exist: integer = text
 }
 
+# A string literal in a CASE does not take the type of the other operand:
+# PostgreSQL resolves the CASE to text.
+@setup operands
+test integer-equals-case-of-a-string-literal-errors {
+    SELECT i = CASE WHEN true THEN '1' END FROM operands;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: integer = text
+}
+
+@setup operands
+test text-equals-case-of-a-string-literal {
+    SELECT s = CASE WHEN true THEN '1' END FROM operands;
+}
+expect {
+    t
+}
+
 @setup operands
 test in-subquery-refuses-text-and-integer {
     SELECT s IN (SELECT i FROM operands) FROM operands;
