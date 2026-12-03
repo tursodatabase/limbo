@@ -482,7 +482,7 @@ fn mvcc_commit_receipts_follow_the_user_transaction_and_its_snapshot() {
     for sql in [
         "DELETE FROM __turso_internal_mvcc_meta",
         "UPDATE main.__TURSO_INTERNAL_MVCC_META SET v=0",
-        "INSERT INTO __turso_internal_mvcc_meta VALUES ('commit_receipt', zeroblob(16))",
+        "INSERT INTO __turso_internal_mvcc_meta VALUES ('commit_receipt:00000000000000000000000000000000', 1)",
         "DROP TABLE __turso_internal_mvcc_meta",
         "ALTER TABLE __turso_internal_mvcc_meta RENAME TO fake",
     ] {
@@ -602,49 +602,6 @@ fn receipt_waits_for_a_pending_write_statement() {
     assert_eq!(conn.mvcc_commit_receipt(1).unwrap(), None);
     conn.stage_mvcc_commit_receipt(1, [5; 16]).unwrap();
     conn.execute("COMMIT").unwrap();
-}
-
-#[test]
-fn vacuum_upgrades_a_legacy_blob_receipt_in_a_strict_metadata_table() -> anyhow::Result<()> {
-    let dir = tempfile::tempdir()?;
-    let source_path = dir.path().join("legacy.db");
-    let backup = dir.path().join("backup.db");
-    // The old writer bypassed SQL type checks and could put a BLOB in the
-    // STRICT integer column. Build the same file without bypassing the new API.
-    let legacy = rusqlite::Connection::open(&source_path)?;
-    legacy.execute_batch(
-        "
-        CREATE TABLE __turso_internal_mvcc_meta(k TEXT, v INTEGER NOT NULL);
-        INSERT INTO __turso_internal_mvcc_meta(rowid,k,v)
-            VALUES (1,'persistent_tx_ts_max',0),
-                   (-9223372036854775808,'commit_receipt',X'17171717171717171717171717171717');
-        PRAGMA writable_schema=ON;
-        UPDATE sqlite_schema SET sql = sql || ' STRICT' WHERE name = '__turso_internal_mvcc_meta';
-    ",
-    )?;
-    drop(legacy);
-
-    let open = |path: &std::path::Path| {
-        Database::open_file(
-            Arc::new(turso_core::io::PlatformIO::new()?),
-            path.to_str().unwrap(),
-            Arc::new(SqliteDialect),
-        )?
-        .connect(ConnectOpts::new(SessionRole::Superuser))
-    };
-    let source = open(&source_path)?;
-    assert_eq!(source.latest_mvcc_commit_receipt()?, Some((1, [0x17; 16])));
-    source.execute(format!("VACUUM INTO '{}'", backup.display()))?;
-    let copy = open(&backup)?;
-    assert_eq!(copy.mvcc_commit_receipt(1)?, Some([0x17; 16]));
-    let check: Vec<(String,)> = copy.exec_rows("PRAGMA integrity_check");
-    assert_eq!(check, [("ok".into(),)]);
-    copy.execute("PRAGMA journal_mode=mvcc")?;
-    copy.execute("BEGIN")?;
-    copy.stage_mvcc_commit_receipt(2, [0x23; 16])?;
-    copy.execute("COMMIT")?;
-    assert_eq!(copy.latest_mvcc_commit_receipt()?, Some((2, [0x23; 16])));
-    Ok(())
 }
 
 #[test]

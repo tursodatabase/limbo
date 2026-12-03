@@ -5,26 +5,9 @@ use crate::sync::Arc;
 use crate::{Connection, LimboError, Result, Value, MAIN_DB_ID};
 use std::num::NonZeroUsize;
 
-const LEGACY_KEY: &str = "commit_receipt";
 const KEY_PREFIX: &str = "commit_receipt:";
 const FORMAT_VERSION: i64 = 1;
-const RECEIPT_FILTER: &str = "(k = 'commit_receipt' OR k GLOB 'commit_receipt:*')";
-
-/// Older sources stored the identifier as a blob in the integer value column.
-/// Rewrite those rows when copying so a STRICT metadata table can accept them.
-pub(crate) fn metadata_copy_select(schema: &str, receipts_only: bool) -> String {
-    let legacy_blob = format!("k = '{LEGACY_KEY}' AND typeof(v) = 'blob' AND length(v) = 16");
-    let mut sql = format!(
-        "SELECT rowid, CASE WHEN {legacy_blob} THEN '{KEY_PREFIX}' || hex(v) ELSE k END,
-                CASE WHEN {legacy_blob} THEN {FORMAT_VERSION} ELSE v END
-         FROM \"{schema}\".{MVCC_META_TABLE_NAME}"
-    );
-    if receipts_only {
-        sql.push_str(" WHERE ");
-        sql.push_str(RECEIPT_FILTER);
-    }
-    sql
-}
+pub(crate) const RECEIPT_FILTER: &str = "k GLOB 'commit_receipt:*'";
 
 impl Connection {
     pub fn stage_mvcc_commit_receipt(self: &Arc<Self>, revision: u64, id: [u8; 16]) -> Result<()> {
@@ -102,13 +85,7 @@ impl Connection {
 }
 
 fn receipt_id(key: &str, value: &Value) -> Result<[u8; 16]> {
-    if key == LEGACY_KEY {
-        if let Value::Blob(id) = value {
-            if let Ok(id) = id.as_slice().try_into() {
-                return Ok(id);
-            }
-        }
-    } else if let Some(encoded) = key.strip_prefix(KEY_PREFIX) {
+    if let Some(encoded) = key.strip_prefix(KEY_PREFIX) {
         let mut id = [0; 16];
         if value.as_int() == Some(FORMAT_VERSION) && hex::decode_to_slice(encoded, &mut id).is_ok()
         {
