@@ -5984,7 +5984,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     let arc_key = row_versions_entry.key().clone();
                     let row_versions = row_versions_entry.value().clone();
                     let mut locked_row_versions = row_versions.write();
-                    if !self.index_versions_still_mapped(rows, &arc_key, &row_versions) {
+                    // See `get_or_create_table_row_entry`.
+                    if row_versions_entry.is_removed() {
                         continue;
                     }
                     let chain_in_write_set =
@@ -6016,15 +6017,17 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 }
             }
             None => loop {
-                let row_versions = if let Some(entry) = self.rows.get(&id) {
-                    entry.value().clone()
+                let entry = if let Some(entry) = self.rows.get(&id) {
+                    entry
                 } else if btree_record.is_some() {
-                    self.get_or_create_table_row_versions(id.clone())?
+                    self.get_or_create_table_row_entry(id.clone())?
                 } else {
                     return Ok(false);
                 };
+                let row_versions = entry.value().clone();
                 let mut locked_row_versions = row_versions.write();
-                if !self.table_versions_still_mapped(&id, &row_versions) {
+                // See `get_or_create_table_row_entry`.
+                if entry.is_removed() {
                     continue;
                 }
                 let chain_in_write_set = chain_has_version_written_by(&locked_row_versions, tx_id);
@@ -8982,9 +8985,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     ) -> Result<(RowVersions<A>, bool), TryReserveError> {
         // Retry if GC unlinked this slot while we waited for the write lock.
         loop {
-            let row_versions = self.get_or_create_table_row_versions(id.clone())?;
+            let entry = self.get_or_create_table_row_entry(id.clone())?;
+            let row_versions = entry.value().clone();
             let mut versions = row_versions.write();
-            if !self.table_versions_still_mapped(&id, &row_versions) {
+            if entry.is_removed() {
                 continue;
             }
             let chain_in_write_set = chain_in_write_set_of_creator(&versions, &row_version);
@@ -8995,38 +8999,25 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         }
     }
 
-    /// True if `arc` is still the mapped value for `id`.
-    fn table_versions_still_mapped(&self, id: &RowID, arc: &RowVersions<A>) -> bool {
-        self.rows
-            .get(id)
-            .is_some_and(|entry| Arc::ptr_eq(entry.value(), arc))
-    }
-
-    /// True if `arc` is still the mapped value for `key`.
-    fn index_versions_still_mapped(
-        &self,
-        index: &IndexRowsMap<A>,
-        key: &SortableIndexKey,
-        arc: &RowVersions<A>,
-    ) -> bool {
-        index
-            .get(&IndexKeyProbe::new(key))
-            .is_some_and(|entry| Arc::ptr_eq(entry.value(), arc))
-    }
-
+    /// Returns the entry of the version chain of `id`, and creates an empty chain if `id` has
+    /// none.
+    ///
+    /// A writer that locks the chain must then retry if [`TableRowEntry::is_removed`] is true.
+    /// GC unlinks an empty chain only while it holds the write lock of the chain, so after the
+    /// writer gets the lock, the removed mark of the entry tells whether GC unlinked it. This
+    /// check needs no second search of the map.
     #[turso_macros::allocation_site(crate::alloc::MvStoreAllocationSite::TableRowsEntry)]
-    fn get_or_create_table_row_versions(
+    fn get_or_create_table_row_entry(
         &self,
         id: RowID,
-    ) -> Result<RowVersions<A>, TryReserveError> {
+    ) -> Result<TableRowEntry<'_, A>, TryReserveError> {
         let alloc = self.alloc.clone();
-        let versions = self.rows.try_get_or_insert_with(id, move || {
+        self.rows.try_get_or_insert_with(id, move || {
             Arc::new(RwLock::new(<RowVersionChain<A> as TursoVecInExt<
                 RowVersion,
                 A,
             >>::new_in(alloc)))
-        })?;
-        Ok(versions.value().clone())
+        })
     }
 
     /// Gets an existing Arc<SortableIndexKey> from the index if the key exists,
@@ -9061,7 +9052,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             let canonical_key = entry.key().clone();
             let row_versions = entry.value().clone();
             let mut versions = row_versions.write();
-            if !self.index_versions_still_mapped(index, canonical_key.as_ref(), &row_versions) {
+            // See `get_or_create_table_row_entry`: GC unlinks an index chain only while it
+            // holds the write lock of the chain.
+            if entry.is_removed() {
                 continue;
             }
             let chain_in_write_set = chain_in_write_set_of_creator(&versions, &row_version);
@@ -9269,11 +9262,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
     fn seqcompact_stamp_delete(&self, rowid: &RowID, end_ts: u64) -> bool {
         loop {
-            let Ok(row_versions) = self.get_or_create_table_row_versions(rowid.clone()) else {
+            let Ok(entry) = self.get_or_create_table_row_entry(rowid.clone()) else {
                 return false;
             };
-            let mut versions = row_versions.write();
-            if !self.table_versions_still_mapped(rowid, &row_versions) {
+            let mut versions = entry.value().write();
+            // See `get_or_create_table_row_entry`.
+            if entry.is_removed() {
                 continue;
             }
             // End-stamp the live committed version, if any — collection then
@@ -10350,9 +10344,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                                 materialized_at: crate::mvcc::database::WalPos::ORIGIN,
                             };
                             {
-                                let versions =
-                                    self.get_or_create_table_row_versions(rowid.clone())?;
-                                let mut versions = versions.write();
+                                let entry = self.get_or_create_table_row_entry(rowid.clone())?;
+                                let mut versions = entry.value().write();
                                 self.insert_version_raw(&mut versions, row_version)?;
                             }
                             let allocator = self.get_rowid_allocator(&rowid.table_id);
@@ -10437,9 +10430,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                                     btree_resident: true,
                                     materialized_at: crate::mvcc::database::WalPos::ORIGIN,
                                 };
-                                let versions =
-                                    self.get_or_create_table_row_versions(rowid.clone())?;
-                                let mut versions = versions.write();
+                                let entry = self.get_or_create_table_row_entry(rowid.clone())?;
+                                let mut versions = entry.value().write();
                                 self.insert_version_raw(&mut versions, row_version)?;
                             }
                             if rowid.table_id == SQLITE_SCHEMA_MVCC_TABLE_ID {

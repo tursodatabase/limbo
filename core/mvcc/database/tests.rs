@@ -213,6 +213,54 @@ fn mv_store_skiplist_allocations_are_fallible() {
     assert!(store.rows.is_empty());
 }
 
+/// GC can unlink an empty version chain while a writer waits for the write lock of the chain.
+/// The writer must then put its version into a new chain that the map holds. A version in the
+/// unlinked chain is lost, because no search finds that chain again.
+#[test]
+fn insert_version_retries_when_gc_unlinks_the_chain_during_the_lock_wait() {
+    let store = MvStore::new_in(
+        MvccClock::new(),
+        test_mvcc_storage("mv-store-unlinked-chain.db-log"),
+        FailOnDemandAlloc::default(),
+        false,
+    )
+    .unwrap();
+    let row_id = RowID::new(MVTableId::from(-2), RowKey::Int(1));
+    let unlinked = store
+        .get_or_create_table_row_entry(row_id.clone())
+        .unwrap()
+        .value()
+        .clone();
+
+    let inserted_into = std::thread::scope(|scope| {
+        // GC locks an empty chain, and unlinks it while it holds the lock.
+        let gc_lock = unlinked.write();
+        let writer = scope.spawn(|| {
+            let row_version = RowVersion {
+                id: 1,
+                begin: PackedTs::pack(Some(TxTimestampOrID::TxID(1))),
+                end: PackedTs::pack(None),
+                data: Row::new_table_row(row_id.clone(), &[]).unwrap().data,
+                btree_resident: false,
+                materialized_at: crate::mvcc::database::WalPos::ORIGIN,
+            };
+            store.insert_version(row_id.clone(), row_version).unwrap().0
+        });
+        // The writer finds the chain and then waits for its lock. If the writer is slower and
+        // finds no chain, it creates a new one, and the assertions also hold.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(store.rows.get(&row_id).unwrap().remove());
+        drop(gc_lock);
+        writer.join().unwrap()
+    });
+
+    assert!(!Arc::ptr_eq(&inserted_into, &unlinked));
+    assert!(unlinked.read().is_empty());
+    let mapped = store.rows.get(&row_id).unwrap();
+    assert!(Arc::ptr_eq(mapped.value(), &inserted_into));
+    assert_eq!(mapped.value().read().len(), 1);
+}
+
 #[cfg(nightly)]
 #[test]
 fn row_payload_allocation_uses_passed_allocator() {
@@ -486,8 +534,10 @@ fn seqcompact_tombstone_payload_uses_store_allocator() {
     .unwrap();
     let row_id = RowID::new(MVTableId::from(-2), RowKey::Int(1));
     let versions = store
-        .get_or_create_table_row_versions(row_id.clone())
-        .unwrap();
+        .get_or_create_table_row_entry(row_id.clone())
+        .unwrap()
+        .value()
+        .clone();
     versions.write().try_reserve(1).unwrap();
 
     alloc.fail_allocations(true);
