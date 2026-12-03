@@ -4,7 +4,7 @@ use super::{FormatName, RegisteredType};
 use crate::error::sqlstate_error;
 use crate::functions::{invalid_json, jsonb_text};
 use turso_core::ast;
-use turso_core::types::{Conversion, StorageClass, TextInput, Type};
+use turso_core::types::{Conversion, Representation, StorageClass, TextInput, Type};
 use turso_core::{LimboError, Result, Value};
 use turso_pg_parser::sqlstate::SQLSTATE_FEATURE_NOT_SUPPORTED;
 
@@ -39,8 +39,8 @@ impl Type for Json {
         Some(Conversion::Function(json_encode))
     }
 
-    fn decode(&self) -> Option<Conversion> {
-        Some(Conversion::Unchanged)
+    fn representation(&self) -> Representation {
+        Representation::Encoded
     }
 
     fn reads_as(&self) -> Option<StorageClass> {
