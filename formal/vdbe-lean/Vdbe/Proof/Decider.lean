@@ -518,21 +518,23 @@ that are in the same call as `b`: the innermost subroutine of `key` (the
 return guards of `retKeys`) whose guard holds only return addresses is the
 same, with the same addresses. A join of states of different calls loses the
 facts that hold only for one caller, and the return then reads them on the
-wrong path.
+wrong path. When `nullM` is not empty, a guard that holds only NULL also
+selects the call: the code runs inline, and a join with the states of a call
+loses the facts of the inline code.
 When no state has these values, it adds `b` while there are fewer than
 `4 * cap` states, else it joins all states. With `near`, it joins `b` only
 into the state whose guards differ from those of `b` in the fewest places.
 This keeps the relations of the other states, but the search can need more
 steps. -/
-def addState (c : Ctx) (intM : Array Nat) (cap : Nat) (near : Bool) (key : Array Nat)
+def addState (c : Ctx) (intM nullM : Array Nat) (cap : Nat) (near : Bool) (key : Array Nat)
     (ds : Array Abs) (b : Abs) : Option (Array Abs) :=
   let nj (x y : Abs) : Abs := (normalize c (join x y)).getD (join x y)
   let same (x : Abs) : Bool := x.ge.isEqv b.ge fun e f => e.pv == f.pv
-  -- The innermost subroutine that is surely called: its guard holds only
-  -- return addresses.
+  -- The innermost subroutine whose guard holds only return addresses (it is
+  -- surely called) or only the values of `nullM` (it surely runs inline).
   let active (x : Abs) : Option (Nat × Nat) := key.findSome? fun g =>
     let pv := x.ge[g]!.pv
-    if subset pv intM[g]! then some (g, pv) else none
+    if subset pv intM[g]! || subset pv nullM[g]! then some (g, pv) else none
   match ds.findIdx? same with
   | some j => if leq b ds[j]! then none else some (ds.set! j (nj ds[j]! b))
   | none =>
@@ -565,8 +567,11 @@ def addState (c : Ctx) (intM : Array Nat) (cap : Nat) (near : Bool) (key : Array
 first. `fuel` limits the work: each step costs `1 + c.guards.size / 4`, and each
 new state costs the number of states that `addState` compares it with. The
 search returns the invariant, or an error, with the fuel that is left. `mul` scales the
-number of states for each pc. `near` selects the join of `addState`. -/
-def search (fuel : Nat) (mul : Nat) (c : Ctx) (p : Program) (near : Bool := false) :
+number of states for each pc. `near` selects the join of `addState`. With
+`nullKey`, `addState` also uses a return guard that holds only NULL as the call
+of a state. -/
+def search (fuel : Nat) (mul : Nat) (c : Ctx) (p : Program) (near : Bool := false)
+    (nullKey : Bool := false) :
     Except (String × Nat) (Inv × Nat) := do
   let n := p.code.size
   let mut inv : Inv := Array.replicate n #[]
@@ -577,6 +582,7 @@ def search (fuel : Nat) (mul : Nat) (c : Ctx) (p : Program) (near : Bool := fals
   let caps := p.code.map fun bs => if bs.any (·.tgt matches .dyn _ _) then dynCap * mul else 8 * mul
   let keys := retKeys c p
   let intM := c.dom.map fun d => maskOf d (·.1 matches .val (.int _))
+  let nullM := c.dom.map fun d => if nullKey then maskOf d (·.1 == .val .null) else 0
   -- The states of each pc that `step` already used.
   let mut last : Inv := Array.replicate n #[]
   let mut wl : Std.TreeSet Nat compare := Std.TreeSet.empty.insert 0
@@ -606,7 +612,7 @@ def search (fuel : Nat) (mul : Nat) (c : Ctx) (p : Program) (near : Bool := fals
       for (t, b) in ss do
         if t ≥ n then continue
         fuel := fuel - min fuel inv[t]!.size
-        if let some ds' := addState c intM caps[t]! near keys[t]! inv[t]! b then
+        if let some ds' := addState c intM nullM caps[t]! near keys[t]! inv[t]! b then
           inv := inv.set! t ds'
           wl := wl.insert t
   return (inv, fuel)
@@ -672,19 +678,23 @@ def report (c : Ctx) (p : Program) (inv : Inv) : Except String (Array (Nat × Na
 /-- The work budget of `searchAll` for one program. -/
 def defaultFuel : Nat := 400000000
 
-def checkWith (p : Program) (t : Nat × Bool) : Bool :=
+def checkWith (p : Program) (t : Nat × Bool × Bool) : Bool :=
   let c := buildCtx p
-  match search defaultFuel t.1 c p t.2 with
+  match search defaultFuel t.1 c p t.2.1 t.2.2 with
   | .ok (inv, _) => checkCert p c inv
   | .error _ => false
 
-/-- The number of states for each pc and the `near` flag of each search, in
-order. More guards give more states, and a join of all states loses precision.
-A small number makes a search fast, and a large number makes it precise. The
-second search joins only near states, for programs where a join of all states
-loses a relation that the proof needs. It comes before the last search because
-the last search can use all of the fuel and still fail. -/
-def tiers : List (Nat × Bool) := [(1, false), (16, true), (32, false)]
+/-- The number of states for each pc, the `near` flag and the `nullKey` flag of
+each search, in order. More guards give more states, and a join of all states
+loses precision. A small number makes a search fast, and a large number makes
+it precise. The second search joins only near states, for programs where a join
+of all states loses a relation that the proof needs. It comes before the third
+search because the third search can use all of the fuel and still fail. The
+last search keeps apart the states where a return guard holds only NULL, for a
+program that runs a subroutine both inline and as a call. It is last because
+the extra groups of states make other programs join more states and fail. -/
+def tiers : List (Nat × Bool × Bool) :=
+  [(1, false, false), (16, true, false), (32, false, false), (1, false, true)]
 
 /-- The decider: `true` means that the program is safe. It searches again
 with more states when a certificate fails. -/
@@ -694,13 +704,13 @@ def check (p : Program) : Bool := tiers.any (checkWith p)
 certificate that `checkCert` accepts, else the result of the first search. The
 flag is the result of `checkCert`, so the runner does not check again. The
 result does not depend on the speed of the machine. -/
-def searchAll (p : Program) (fuel : Nat := defaultFuel) (ts : List (Nat × Bool) := tiers) :
+def searchAll (p : Program) (fuel : Nat := defaultFuel) (ts : List (Nat × Bool × Bool) := tiers) :
     Except String (Ctx × Inv × Bool) := Id.run do
   let c := buildCtx p
   let mut left := fuel
   let mut first : Option (Except String (Ctx × Inv × Bool)) := none
   for t in ts do
-    match search left t.1 c p t.2 with
+    match search left t.1 c p t.2.1 t.2.2 with
     | .ok (inv, l) =>
       if checkCert p c inv then return .ok (c, inv, true)
       left := l

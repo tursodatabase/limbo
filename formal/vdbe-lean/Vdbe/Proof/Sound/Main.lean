@@ -194,7 +194,7 @@ theorem checkCert_sound {p : Program} {c : Ctx} {inv : Inv} (h : checkCert p c i
     · exact (checkPc_sound hw hlt (hpcs _ hlt) ha hg hb hc).2 hbad
     · rw [branches_empty hge] at hb; cases hb
 
-theorem checkWith_sound (p : Program) (t : Nat × Bool) : checkWith p t = true → Safe p := by
+theorem checkWith_sound (p : Program) (t : Nat × Bool × Bool) : checkWith p t = true → Safe p := by
   intro h
   simp only [checkWith] at h
   split at h

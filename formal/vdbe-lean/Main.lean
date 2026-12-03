@@ -219,8 +219,9 @@ def run (line : ByteArray) (fuel : Nat) : IO (String × String × Array (Nat × 
     | .ok p =>
       let ts := match (← IO.getEnv "VDBE_TIERS") with
         | some e => (e.splitOn ",").filterMap fun x =>
-            if x.endsWith "n" then (x.replace "n" "").toNat?.map (·, true)
-            else x.toNat?.map (·, false)
+            if x.endsWith "n" then (x.replace "n" "").toNat?.map (·, true, false)
+            else if x.endsWith "z" then (x.replace "z" "").toNat?.map (·, false, true)
+            else x.toNat?.map (·, false, false)
         | none => Decider.tiers
       match Decider.searchAll p fuel ts with
       | .error e => return ("undecided", e, #[])
@@ -259,7 +260,7 @@ def dumpInv (path : String) (idx : Nat) : IO Unit := do
   let p ← IO.ofExcept (Decode.program nregs kinds ds)
   let c := Decider.buildCtx p
   IO.println s!"guards {repr c.guards}"
-  match ((Decider.search Decider.defaultFuel (Decider.tiers.getLastD (1, false)).1 c p (Decider.tiers.getLastD (1, false)).2).map (·.1) |>.mapError (·.1)) with
+  match ((let t := Decider.tiers.getLastD (1, false, false); Decider.search Decider.defaultFuel t.1 c p t.2.1 t.2.2).map (·.1) |>.mapError (·.1)) with
   | .error e => IO.println s!"search: {e}"
   | .ok inv =>
     for h : pc in [0:inv.size] do
@@ -278,7 +279,7 @@ def dumpLean (path : String) (idx : Nat) (name : String) : IO Unit := do
   let some (nregs, kinds, ds) := (Json.program ls[idx]!.toUTF8).toOption | IO.println "bad json"
   let p ← IO.ofExcept (Decode.program nregs kinds ds)
   let c := Decider.buildCtx p
-  let inv ← IO.ofExcept ((Decider.search Decider.defaultFuel (Decider.tiers.getLastD (1, false)).1 c p (Decider.tiers.getLastD (1, false)).2).map (·.1) |>.mapError (·.1))
+  let inv ← IO.ofExcept ((let t := Decider.tiers.getLastD (1, false, false); Decider.search Decider.defaultFuel t.1 c p t.2.1 t.2.2).map (·.1) |>.mapError (·.1))
   let fmt {α : Type} [Repr α] (x : α) := (repr x).pretty 1000000
   IO.println s!"def {name} : Vdbe.Program :=\n  {fmt p}\n"
   IO.println s!"def {name}_ctx : Vdbe.Decider.Ctx :=\n  {fmt c}\n"
