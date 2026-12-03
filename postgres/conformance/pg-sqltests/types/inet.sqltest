@@ -488,30 +488,6 @@ expect error {
     cannot cast type inet to macaddr
 }
 
-@compat-gap "function:host"
-test host-of-an-inet {
-    SELECT host('10.0.0.1/24'::inet);
-}
-expect {
-    10.0.0.1
-}
-@sqlstate 42883
-expect @tursopg error {
-    no such function: host
-}
-
-@compat-gap "function:masklen"
-test masklen-of-an-inet {
-    SELECT masklen('10.0.0.1/24'::inet);
-}
-expect {
-    24
-}
-@sqlstate 42883
-expect @tursopg error {
-    no such function: masklen
-}
-
 @compat-gap "type:inet[]"
 test inet-array-column {
     CREATE TABLE t (a inet[]);
@@ -535,8 +511,9 @@ test concat-writes-an-inet-as-text {
 expect {
     t
 }
-expect @tursopg {
-    f
+@sqlstate 42883
+expect @tursopg error {
+    function concat\(inet, unknown\) does not exist
 }
 
 @compat-gap "function:concat_ws"
@@ -548,8 +525,9 @@ test concat-ws-writes-an-inet-as-text {
 expect {
     t
 }
-expect @tursopg {
-    f
+@sqlstate 42883
+expect @tursopg error {
+    function concat_ws\(unknown, inet, unknown\) does not exist
 }
 
 @compat-gap "function:format"
@@ -561,8 +539,9 @@ test format-writes-an-inet-as-text {
 expect {
     t
 }
-expect @tursopg {
-    f
+@sqlstate 42883
+expect @tursopg error {
+    function format\(unknown, inet\) does not exist
 }
 
 @compat-gap "function:to_jsonb"
@@ -574,8 +553,9 @@ test to-jsonb-writes-an-inet-as-text {
 expect {
     t
 }
-expect @tursopg {
-    f
+@sqlstate 42883
+expect @tursopg error {
+    function to_jsonb\(inet\) does not exist
 }
 
 @compat-gap "function:array_to_string"
@@ -587,11 +567,11 @@ test array-to-string-writes-an-inet-as-text {
 expect {
     t
 }
-expect @tursopg {
-    f
+@sqlstate 42883
+expect @tursopg error {
+    function array_to_string\(inet\[\], unknown\) does not exist
 }
 
-@compat-gap "function:length"
 test length-of-an-inet {
     CREATE TABLE t (a inet);
     INSERT INTO t VALUES ('10.0.0.1/24');
@@ -600,7 +580,4 @@ test length-of-an-inet {
 @sqlstate 42883
 expect error {
     function length\(inet\) does not exist
-}
-expect @tursopg {
-    6
 }

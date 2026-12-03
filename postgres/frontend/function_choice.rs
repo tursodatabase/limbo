@@ -4,6 +4,8 @@
 //! FIXME(pg-catalog): The rules here hand-code which functions of pg_proc take a numeric or a float, and what PostgreSQL does with such an argument. A lookup of the argument types in pg_proc, with the implicit casts of pg_cast, replaces them.
 
 use crate::error::{sqlstate_error, sqlstate_error_with_hint};
+use crate::functions::undefined_function;
+use crate::operators::operand_type_name;
 use crate::pg_type::{numeric_function_name, NUMERIC_AVG, NUMERIC_SUM};
 use turso_core::ast;
 use turso_core::dialect::{ChosenFunction, EngineType, FunctionChoice, OperandType};
@@ -129,6 +131,11 @@ pub(crate) fn choose_function(
     let args = args();
     if args.iter().any(is_numeric) {
         return choose_numeric_call(&name, windowed, args);
+    }
+    if args.iter().any(is_network)
+        || (is_network_function_name(&name) && !engine_has_function(&name, args.len()))
+    {
+        return network_function_choice(&name, &args);
     }
     Ok(match name.as_str() {
         "array_contains" | "array_position" | "array_remove" | "array_append" | "array_prepend"
@@ -474,4 +481,226 @@ pub(crate) fn refuse_untyped_next_to_enum(
         ));
     }
     Ok(())
+}
+
+fn is_network(arg: &OperandType) -> bool {
+    matches!(arg, OperandType::Registered(ty)
+        if matches!(ty.name.to_ascii_lowercase().as_str(), "inet" | "cidr"))
+}
+
+/// What an argument of a function of inet or cidr is.
+#[derive(Clone, Copy)]
+enum NetworkArg {
+    Inet,
+    Cidr,
+    Integer,
+}
+
+impl NetworkArg {
+    fn accepts(self, arg: &OperandType) -> bool {
+        match (self, arg) {
+            (Self::Inet, OperandType::Registered(ty)) => {
+                ty.array_dimensions == 0
+                    && matches!(ty.name.to_ascii_lowercase().as_str(), "inet" | "cidr")
+            }
+            (Self::Inet, OperandType::StringLiteral(_) | OperandType::Untyped) => true,
+            (Self::Cidr, OperandType::Registered(ty)) => {
+                ty.array_dimensions == 0 && ty.name.eq_ignore_ascii_case("cidr")
+            }
+            (Self::Integer, OperandType::Registered(ty)) => {
+                ty.array_dimensions == 0
+                    && matches!(
+                        ty.name.to_ascii_lowercase().as_str(),
+                        "smallint" | "int2" | "integer" | "int4"
+                    )
+            }
+            (
+                Self::Integer,
+                OperandType::Engine {
+                    ty: EngineType::Integer,
+                    array_dimensions: 0,
+                }
+                | OperandType::StringLiteral(_)
+                | OperandType::Untyped,
+            ) => true,
+            _ => false,
+        }
+    }
+}
+
+/// FIXME(pg-catalog): This hand-codes the rows of pg_proc that take an inet or a cidr: the name, the argument types and the function that runs the row. The rows of pg_proc, with the implicit casts of pg_cast, replace this.
+/// The functions of PostgreSQL that take an inet or a cidr: the name, the
+/// types of the arguments and the function of the engine that runs the call.
+/// A cidr takes the functions of inet through its implicit cast, but
+/// `abbrev` and `set_masklen` have a row of their own for it, which is
+/// listed first.
+const NETWORK_FUNCTIONS: &[(&str, &[NetworkArg], &str)] = &[
+    ("abbrev", &[NetworkArg::Cidr], "cidr_abbrev"),
+    ("abbrev", &[NetworkArg::Inet], "inet_abbrev"),
+    ("broadcast", &[NetworkArg::Inet], "network_broadcast"),
+    ("cidr", &[NetworkArg::Inet], "inet_to_cidr"),
+    ("family", &[NetworkArg::Inet], "network_family"),
+    ("host", &[NetworkArg::Inet], "network_host"),
+    ("hostmask", &[NetworkArg::Inet], "network_hostmask"),
+    (
+        "inet_merge",
+        &[NetworkArg::Inet, NetworkArg::Inet],
+        "inet_merge",
+    ),
+    (
+        "inet_same_family",
+        &[NetworkArg::Inet, NetworkArg::Inet],
+        "inet_same_family",
+    ),
+    ("masklen", &[NetworkArg::Inet], "network_masklen"),
+    ("netmask", &[NetworkArg::Inet], "network_netmask"),
+    ("network", &[NetworkArg::Inet], "network_network"),
+    (
+        "set_masklen",
+        &[NetworkArg::Cidr, NetworkArg::Integer],
+        "cidr_set_masklen",
+    ),
+    (
+        "set_masklen",
+        &[NetworkArg::Inet, NetworkArg::Integer],
+        "inet_set_masklen",
+    ),
+    ("text", &[NetworkArg::Inet], "network_show"),
+];
+
+/// Whether PostgreSQL has a function of inet with this name.
+pub(crate) fn is_network_function_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    NETWORK_FUNCTIONS
+        .iter()
+        .any(|(function, _, _)| *function == name)
+}
+
+/// FIXME(pg-catalog): The functions that take any type and that the engine runs right on the stored form of an inet or a cidr: they compare it, count it or pass it on. PostgreSQL has a row of pg_proc for each, with `anyelement`, `anyarray` or `"any"` as its argument type. The rows decide this once pg_proc has them.
+const NETWORK_POLYMORPHIC_FUNCTIONS: &[&str] = &[
+    "array",
+    "array_agg",
+    "array_length",
+    "array_lower",
+    "array_upper",
+    "cardinality",
+    "any_value",
+    "coalesce",
+    "count",
+    "first_value",
+    "greatest",
+    "ifnull",
+    "lag",
+    "last_value",
+    "lead",
+    "least",
+    "max",
+    "min",
+    "nth_value",
+    "nullif",
+];
+
+/// The choice of the call of `name` when an argument is an inet or a cidr. The
+/// functions of inet run as the engine's function of the row. The functions
+/// that take any type, and write an inet with its output function, are not
+/// listed, so they fail with 42883 where PostgreSQL runs them: the engine
+/// would write the stored bytes. A function that PostgreSQL has for text,
+/// such as `lower`, fails as it does there, since an inet casts to text only
+/// by assignment.
+fn network_function_choice(name: &str, args: &[OperandType]) -> Result<FunctionChoice> {
+    if NETWORK_POLYMORPHIC_FUNCTIONS.contains(&name) {
+        return Ok(FunctionChoice::LeftToTheEngine);
+    }
+    let found = NETWORK_FUNCTIONS.iter().find(|(function, types, _)| {
+        *function == name
+            && types.len() == args.len()
+            && types.iter().zip(args).all(|(ty, arg)| ty.accepts(arg))
+    });
+    match found {
+        Some((_, types, function)) => {
+            // An argument of unknown type is read as the type of its place.
+            let cast_args = types
+                .iter()
+                .zip(args)
+                .map(|(ty, arg)| {
+                    matches!(arg, OperandType::StringLiteral(_) | OperandType::Untyped).then(|| {
+                        type_named(match ty {
+                            NetworkArg::Inet | NetworkArg::Cidr => "inet",
+                            NetworkArg::Integer => "integer",
+                        })
+                    })
+                })
+                .collect();
+            Ok(FunctionChoice::Chosen(ChosenFunction {
+                function: Some((*function).to_string()),
+                cast_args,
+                cast_result: None,
+            }))
+        }
+        None => {
+            let names: Vec<String> = args.iter().map(operand_type_name).collect();
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            Err(undefined_function(name, &names))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn registered(name: &str) -> OperandType {
+        OperandType::Registered(type_named(name))
+    }
+
+    fn chosen(name: &str, args: &[OperandType]) -> Option<String> {
+        match choose_function(name, false, &|| args.to_vec()).unwrap() {
+            FunctionChoice::Chosen(chosen) => chosen.function,
+            FunctionChoice::LeftToTheEngine => None,
+        }
+    }
+
+    #[test]
+    fn a_cidr_has_a_function_of_its_own_where_postgresql_has_one() {
+        assert_eq!(
+            chosen("abbrev", &[registered("cidr")]).as_deref(),
+            Some("cidr_abbrev")
+        );
+        assert_eq!(
+            chosen("abbrev", &[registered("inet")]).as_deref(),
+            Some("inet_abbrev")
+        );
+        assert_eq!(
+            chosen("host", &[registered("cidr")]).as_deref(),
+            Some("network_host")
+        );
+        let integer = OperandType::Engine {
+            ty: EngineType::Integer,
+            array_dimensions: 0,
+        };
+        assert_eq!(
+            chosen("set_masklen", &[registered("cidr"), integer]).as_deref(),
+            Some("cidr_set_masklen")
+        );
+    }
+
+    #[test]
+    fn a_function_that_has_no_row_for_an_inet_fails_with_42883() {
+        let literal = OperandType::StringLiteral("x".to_string());
+        for (name, args) in [
+            ("lower", vec![registered("inet")]),
+            ("concat", vec![registered("inet"), literal.clone()]),
+            ("host", vec![registered("inet"), literal]),
+        ] {
+            let error = choose_function(name, false, &|| args.clone()).expect_err("a refusal");
+            assert!(error.to_string().contains("does not exist"), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_functions_that_take_any_type_are_left_to_the_engine() {
+        for name in ["count", "min", "max", "coalesce", "nullif", "array_agg"] {
+            assert_eq!(chosen(name, &[registered("inet")]), None, "{name}");
+        }
+    }
 }

@@ -321,6 +321,10 @@ impl Dialect for PostgresDialect {
         false
     }
 
+    fn chooses_function_named(&self, name: &str) -> bool {
+        crate::function_choice::is_network_function_name(name)
+    }
+
     fn choose_function(
         &self,
         name: &str,

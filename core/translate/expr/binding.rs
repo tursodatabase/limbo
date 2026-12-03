@@ -1496,6 +1496,14 @@ fn function_call_error(expr: &Expr, resolver: &Resolver<'_>) -> Option<LimboErro
     }
     match resolver.resolve_function(name.as_str(), args.len()) {
         Err(error) => Some(error),
+        Ok(None)
+            if resolver
+                .catalog
+                .dialect
+                .chooses_function_named(name.as_str()) =>
+        {
+            None
+        }
         Ok(None) => Some(LimboError::ParseError(format!(
             "no such function: {}",
             name.as_str()

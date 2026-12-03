@@ -903,6 +903,15 @@ pub trait Dialect: Send + Sync + 'static {
         Ok(FunctionChoice::LeftToTheEngine)
     }
 
+    /// Whether the dialect chooses the calls of a function of this name
+    /// ([Dialect::choose_function]), although the engine has none. A call of
+    /// the name is not refused as an unknown function, for any number of
+    /// arguments: the choice refuses a call that no function takes, or gives
+    /// the function that runs it.
+    fn chooses_function_named(&self, _name: &str) -> bool {
+        false
+    }
+
     /// Called when a string literal that nothing read is compared with a value
     /// of a registered type that is stored as a blob and converts no operand.
     /// The engine compares the literal as written, which is text, and a blob

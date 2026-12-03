@@ -384,7 +384,7 @@ fn operand_oid(operand: &OperandType) -> Option<(i64, u32)> {
 
 /// The name of the type of `operand` in an error, as PostgreSQL writes it. An
 /// array type has one name, whatever the number of its dimensions.
-fn operand_type_name(operand: &OperandType) -> String {
+pub(crate) fn operand_type_name(operand: &OperandType) -> String {
     let (name, array_dimensions) = match operand {
         OperandType::Enum(ty) => return turso_pg_parser::quote_identifier(&ty.name),
         // FIXME(pg-catalog): The engine stores a float4, a float8, a money and a numeric without a type modifier as REAL, so a REAL value can be any of them. Core names this type real in its errors, which is the PostgreSQL name of float4, so this does too. A registered type for each of them gives the PostgreSQL name.
