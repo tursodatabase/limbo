@@ -11,7 +11,6 @@ use crate::namespace::{demangle_name, mangle_name, NamespaceId};
 use crate::return_if_io;
 use crate::schema::ident::Ident;
 use crate::stats::AnalyzeStats;
-use crate::sync::RwLock;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::{
     bind_and_rewrite_expr, walk_expr, walk_expr_mut, BindingBehavior, WalkControl,
@@ -135,7 +134,7 @@ use crate::ast::{
     self, ColumnDefinition, Expr, InitDeferredPred, Literal, Name, NullsOrder, RefAct, ResolveType,
     SortOrder, TableInternalId, TypeOperator,
 };
-use crate::ast::{Cmd, CreateTableBody, ResultColumn, Stmt};
+use crate::ast::{Cmd, CreateTableBody, Stmt};
 use crate::dialect::identity_table_sql_marker;
 use crate::storage::btree::{BTreeCursor, CursorTrait};
 use crate::sync::Arc;
@@ -149,7 +148,7 @@ use crate::util::{
     column_declared_type, is_rowid_alias_type, type_from_name, UnparsedFromSqlIndex,
 };
 use crate::Result;
-use crate::{bail_parse_error, LimboError, MvCursor, Pager, SymbolTable, ValueRef, VirtualTable};
+use crate::{bail_parse_error, LimboError, Pager, SymbolTable, ValueRef, VirtualTable};
 use bitflags::bitflags;
 use column_info::{ColumnInfo, NewColumnInfoParams};
 use core::fmt;
@@ -1396,11 +1395,9 @@ pub struct NamespaceSchema {
     name: Option<String>,
     tables: HashMap<String, Arc<Table>>,
 
-    /// Track which tables are actually materialized views
-    materialized_view_names: HashSet<String>,
-    /// Store original SQL for materialized views (for .schema command)
-    materialized_view_sql: HashMap<String, String>,
-    /// Materialized-view definitions consumed by compiled IVM programs.
+    /// The materialized views, by name, with the definitions that
+    /// the compiled incremental view maintenance programs use. Each one is
+    /// also in `tables`.
     incremental_views: HashMap<String, Arc<Mutex<IncrementalView>>>,
 
     views: ViewsMap,
@@ -1410,7 +1407,6 @@ pub struct NamespaceSchema {
 
     /// table_name to list of indexes for the table
     indexes: HashMap<String, VecDeque<Arc<Index>>>,
-    has_indexes: HashSet<String>,
 
     /// Mapping from table names to the materialized views that depend on them
     table_to_materialized_views: HashMap<String, Vec<String>>,
@@ -1437,7 +1433,7 @@ impl NamespaceSchema {
     fn has_objects(&self) -> bool {
         !self.tables.is_empty()
             || !self.views.is_empty()
-            || !self.materialized_view_names.is_empty()
+            || !self.incremental_views.is_empty()
             || !self.triggers.is_empty()
             || !self.indexes.is_empty()
             || !self.sequences.is_empty()
@@ -1776,7 +1772,7 @@ impl Schema {
         let mut relations = vec![];
         for (namespace, objects) in &self.namespaces {
             for (name, table) in &objects.tables {
-                let kind = if objects.materialized_view_names.contains(name) {
+                let kind = if objects.incremental_views.contains_key(name) {
                     RelationKind::MaterializedView
                 } else {
                     RelationKind::Table
@@ -2027,10 +2023,6 @@ impl Schema {
     /// Every index of the namespace, backing B-tree indexes included.
     pub fn indexes(&self, namespace: NamespaceId) -> impl Iterator<Item = &Arc<Index>> {
         self.namespace(namespace).indexes.values().flatten()
-    }
-
-    pub fn indexes_mut(&mut self, namespace: NamespaceId) -> impl Iterator<Item = &mut Arc<Index>> {
-        self.namespace_mut(namespace).indexes.values_mut().flatten()
     }
 
     /// The indexes stored for `table_name`, backing B-tree indexes included.
@@ -2765,7 +2757,6 @@ impl Schema {
         namespace: NamespaceId,
         view: IncrementalView,
         table: Arc<Table>,
-        sql: String,
     ) {
         let name = normalize_ident(view.name());
 
@@ -2774,10 +2765,6 @@ impl Schema {
         self.register_table_root_page(&name, table.as_ref());
         let objects = self.namespace_mut(namespace);
         objects.tables.insert(name.clone(), table);
-
-        // Track that this is a materialized view
-        objects.materialized_view_names.insert(name.clone());
-        objects.materialized_view_sql.insert(name.clone(), sql);
 
         // Store the definition used to compile maintenance programs.
         objects
@@ -2848,7 +2835,7 @@ impl Schema {
     pub fn is_materialized_view(&self, namespace: NamespaceId, name: &str) -> bool {
         let objects = self.namespace(namespace);
         let name = normalize_ident(name);
-        objects.materialized_view_names.contains(&name)
+        objects.incremental_views.contains_key(&name)
     }
 
     pub fn incompatible_materialized_view_root(
@@ -2905,7 +2892,7 @@ impl Schema {
         if objects.views.contains_key(&name) {
             objects.views.remove(&name);
             Ok(())
-        } else if objects.materialized_view_names.contains(&name)
+        } else if objects.incremental_views.contains_key(&name)
             || objects
                 .incompatible_materialized_view_roots
                 .contains_key(&name)
@@ -2932,8 +2919,6 @@ impl Schema {
 
             // Remove from materialized view tracking
             let objects = self.namespace_mut(namespace);
-            objects.materialized_view_names.remove(&name);
-            objects.materialized_view_sql.remove(&name);
             objects.incremental_views.remove(&name);
             objects.incompatible_views.remove(&name);
             objects.incompatible_materialized_view_roots.remove(&name);
@@ -3036,43 +3021,9 @@ impl Schema {
             pending.try_extend(dependents_of(&view_key))?;
         }
 
-        let mut indegree = reachable
-            .iter()
-            .map(|key| (key.clone(), 0usize))
-            .collect::<HashMap<_, _>>();
-        for source in &reachable {
-            for dependent in dependents_of(source) {
-                if let Some(degree) = indegree.get_mut(&dependent) {
-                    *degree += 1;
-                }
-            }
-        }
-
-        let mut ready = indegree
-            .iter()
-            .filter_map(|(key, degree)| (*degree == 0).then_some(key.clone()))
-            .try_collect::<Vec<_>>()?;
-        ready.sort_by(|left, right| right.cmp(left));
-        let mut order = Vec::try_with_capacity_ext(reachable.len())?;
-        while let Some(view_key) = ready.pop() {
-            order.push(view_key.clone());
-            for dependent in dependents_of(&view_key) {
-                let Some(degree) = indegree.get_mut(&dependent) else {
-                    continue;
-                };
-                *degree -= 1;
-                if *degree == 0 {
-                    ready.push(dependent);
-                    ready.sort_by(|left, right| right.cmp(left));
-                }
-            }
-        }
-        if order.len() != reachable.len() {
-            return Err(LimboError::InternalError(
-                "circular materialized-view dependency".to_string(),
-            ));
-        }
-        Ok(order)
+        dependency_order(&reachable, dependents_of)?.ok_or_else(|| {
+            LimboError::InternalError("circular materialized-view dependency".to_string())
+        })
     }
 
     /// Add a regular (non-materialized) view
@@ -3201,21 +3152,6 @@ impl Schema {
         }
     }
 
-    pub fn get_trigger_for_table(
-        &self,
-        namespace: NamespaceId,
-        table_name: &str,
-        name: &str,
-    ) -> Option<Arc<Trigger>> {
-        let objects = self.namespace(namespace);
-        let table_name = normalize_ident(table_name);
-        let name = normalize_ident(name);
-        objects
-            .triggers
-            .get(&table_name)
-            .and_then(|triggers| triggers.iter().find(|t| t.name == name).cloned())
-    }
-
     pub fn get_triggers_for_table(
         &self,
         namespace: NamespaceId,
@@ -3309,10 +3245,7 @@ impl Schema {
         objects.tables.remove(&name);
 
         // If this was a materialized view, also clean up the metadata
-        if objects.materialized_view_names.remove(&name) {
-            objects.incremental_views.remove(&name);
-            objects.materialized_view_sql.remove(&name);
-        }
+        objects.incremental_views.remove(&name);
         #[cfg(feature = "conn_raw_api")]
         if let Some(table) = removed {
             self.unregister_table_root_page(&table);
@@ -3470,17 +3403,6 @@ impl Schema {
             .remove_index(namespace, &name, idx.name.as_str());
     }
 
-    pub fn table_has_indexes(&self, namespace: NamespaceId, table_name: &str) -> bool {
-        let objects = self.namespace(namespace);
-        let name = normalize_ident(table_name);
-        objects.has_indexes.contains(&name)
-    }
-
-    pub fn table_set_has_index(&mut self, namespace: NamespaceId, table_name: &str) {
-        let objects = self.namespace_mut(namespace);
-        objects.has_indexes.insert(table_name.to_string());
-    }
-
     /// Update [Schema] by scanning the first root page (sqlite_schema)
     /// Returns IOResultOr<()> to allow async operation with external IO loop
     /// With `load_custom_types`, the types stored in the types table are
@@ -3488,20 +3410,12 @@ impl Schema {
     pub fn make_from_btree(
         &mut self,
         state: &mut MakeFromBtreeState,
-        mv_cursor: Option<Arc<RwLock<MvCursor>>>,
         pager: &Arc<Pager>,
         syms: &SymbolTable,
         dialect: &dyn crate::dialect::Dialect,
         load_custom_types: bool,
     ) -> IOResultOr<()> {
-        let result = self.make_from_btree_internal(
-            state,
-            mv_cursor,
-            pager,
-            syms,
-            dialect,
-            load_custom_types,
-        );
+        let result = self.make_from_btree_internal(state, pager, syms, dialect, load_custom_types);
         if result.is_err() {
             state.cleanup(pager);
         } else if let Ok(IOResult::Done(..)) = result {
@@ -3516,7 +3430,6 @@ impl Schema {
     fn make_from_btree_internal(
         &mut self,
         state: &mut MakeFromBtreeState,
-        mv_cursor: Option<Arc<RwLock<MvCursor>>>,
         pager: &Arc<Pager>,
         syms: &SymbolTable,
         dialect: &dyn crate::dialect::Dialect,
@@ -3526,13 +3439,6 @@ impl Schema {
             tracing::debug!("make_from_btree: state.phase={:?}", state.phase);
             match &state.phase {
                 MakeFromBtreePhase::Init => {
-                    if mv_cursor.is_some() {
-                        return Err(crate::LimboError::ParseError(
-                            "MVCC is not supported for make_from_btree schema recovery".to_string(),
-                        )
-                        .into());
-                    }
-
                     state.cursor = Some(BTreeCursor::new_table(Arc::clone(pager), 1, 10));
                     pager.begin_read_tx()?;
                     state.read_tx_active = true;
@@ -3768,11 +3674,7 @@ impl Schema {
                         .expect("unbuilt must be initialized in Init phase");
                     let type_sqls = std::mem::replace(&mut state.type_sqls, vec![]);
                     self.populate_types_views_then_indices(
-                        dialect,
-                        syms,
-                        &type_sqls,
-                        unbuilt,
-                        mv_cursor.is_some(),
+                        dialect, syms, &type_sqls, unbuilt, false,
                     )?;
 
                     state.phase = MakeFromBtreePhase::Done;
@@ -3963,10 +3865,6 @@ impl Schema {
     ) -> Result<Vec<(String, StoredView)>> {
         let mut view_info = view_info;
         let keys = view_info.keys().cloned().collect::<HashSet<_>>();
-        let mut indegree = keys
-            .iter()
-            .map(|key| (key.clone(), 0usize))
-            .collect::<HashMap<_, _>>();
         let mut dependents: HashMap<String, Vec<String>> = HashMap::default();
 
         for (view_key, (namespace, sql, _)) in &view_info {
@@ -3988,11 +3886,6 @@ impl Schema {
             {
                 let dependency = mangle_name(table_namespace, &table_name);
                 if keys.contains(&dependency) {
-                    *indegree.get_mut(view_key).ok_or_else(|| {
-                        LimboError::Corrupt(format!(
-                            "view {view_key} disappeared while ordering schema"
-                        ))
-                    })? += 1;
                     dependents
                         .entry(dependency)
                         .or_insert_with(|| vec![])
@@ -4001,44 +3894,20 @@ impl Schema {
             }
         }
 
-        let mut ready = indegree
-            .iter()
-            .filter_map(|(key, degree)| (*degree == 0).then_some(key.clone()))
-            .collect::<std::collections::BTreeSet<_>>();
-        let mut order = Vec::try_with_capacity_ext(keys.len())?;
-        while let Some(view_key) = ready.pop_first() {
-            order.push(view_key.clone());
-            if let Some(children) = dependents.get(&view_key) {
-                for child in children {
-                    let degree = indegree.get_mut(child).ok_or_else(|| {
-                        LimboError::Corrupt(format!(
-                            "view {child} disappeared while ordering schema"
-                        ))
-                    })?;
-                    *degree -= 1;
-                    if *degree == 0 {
-                        ready.insert(child.clone());
-                    }
-                }
-            }
-        }
-        if order.len() != keys.len() {
-            return Err(LimboError::Corrupt(
-                "circular view dependency in schema".to_string(),
-            ));
-        }
-
+        let order = dependency_order(&keys, |view_key| {
+            dependents.get(view_key).into_iter().flatten().cloned()
+        })?
+        .ok_or_else(|| LimboError::Corrupt("circular view dependency in schema".to_string()))?;
         order
             .into_iter()
             .map(|key| {
-                view_info
+                let info = view_info
                     .remove(&key)
-                    .map(|info| (key.clone(), info))
-                    .ok_or_else(|| {
-                        LimboError::Corrupt(format!("view {key} disappeared while ordering schema"))
-                    })
+                    .expect("dependency_order returns each view key once");
+                (key, info)
             })
-            .try_collect::<Result<Vec<_>>>()?
+            .try_collect::<Vec<_>>()
+            .map_err(Into::into)
     }
 
     /// Populate deferred ordinary and materialized views parsed from the schema.
@@ -4195,7 +4064,7 @@ impl Schema {
                 column_dependencies: Default::default(),
             })));
 
-            self.add_materialized_view(namespace, incremental_view, table, sql);
+            self.add_materialized_view(namespace, incremental_view, table);
 
             // Register dependencies regardless of compatibility
             for (table_namespace, table_name) in &referenced_tables {
@@ -5230,6 +5099,49 @@ impl Schema {
     }
 }
 
+/// Orders `nodes` so that each node comes before the nodes that
+/// `dependents_of` returns for it. Among the nodes that can come next, the
+/// smallest comes first, so the order does not depend on the order of a hash
+/// set. A dependent that is not in `nodes` is ignored. None when the
+/// dependencies have a cycle.
+fn dependency_order<I>(
+    nodes: &HashSet<String>,
+    dependents_of: impl Fn(&str) -> I,
+) -> Result<Option<Vec<String>>, TryReserveError>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut indegree = nodes
+        .iter()
+        .map(|node| (node.clone(), 0usize))
+        .collect::<HashMap<_, _>>();
+    for node in nodes {
+        for dependent in dependents_of(node) {
+            if let Some(degree) = indegree.get_mut(&dependent) {
+                *degree += 1;
+            }
+        }
+    }
+    let mut ready = indegree
+        .iter()
+        .filter_map(|(node, degree)| (*degree == 0).then_some(node.clone()))
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut order = Vec::try_with_capacity_ext(nodes.len())?;
+    while let Some(node) = ready.pop_first() {
+        for dependent in dependents_of(&node) {
+            let Some(degree) = indegree.get_mut(&dependent) else {
+                continue;
+            };
+            *degree -= 1;
+            if *degree == 0 {
+                ready.insert(dependent);
+            }
+        }
+        order.push(node);
+    }
+    Ok((order.len() == nodes.len()).then_some(order))
+}
+
 /// Type and domain names are stored as written, so `"my domain"` keeps its
 /// quotes, while a column's declared type is dequoted like SQLite does.
 pub(crate) fn type_registry_key(type_name: &str) -> String {
@@ -5445,8 +5357,6 @@ impl TryClone for NamespaceSchema {
                 Ok::<_, TryReserveError>((name.clone(), indexes))
             })
             .try_collect::<Result<_, TryReserveError>>()??;
-        let materialized_view_names = self.materialized_view_names.try_clone()?;
-        let materialized_view_sql = self.materialized_view_sql.try_clone()?;
         let incremental_views = self
             .incremental_views
             .iter()
@@ -5473,13 +5383,10 @@ impl TryClone for NamespaceSchema {
         Ok(Self {
             name: self.name.clone(),
             tables,
-            materialized_view_names,
-            materialized_view_sql,
             incremental_views,
             views,
             triggers,
             indexes,
-            has_indexes: self.has_indexes.try_clone()?,
             table_to_materialized_views: self.table_to_materialized_views.try_clone()?,
             incompatible_views,
             incompatible_materialized_view_roots,
@@ -5521,13 +5428,19 @@ impl ColumnLayout {
     }
 
     pub fn from_btree(btree: &BTreeTable) -> Result<Self, TryReserveError> {
-        let total = btree.columns.len();
-        let non_virtual_col_count = btree
-            .columns
-            .iter()
-            .filter(|c| !c.is_virtual_generated())
-            .count();
-        let offsets = btree.logical_to_physical_map.try_clone()?;
+        Self::from_offsets(&btree.columns, btree.logical_to_physical_map.try_clone()?)
+    }
+
+    /// The layout of `columns` stored in the order of a rowid table.
+    pub fn from_columns(columns: &[Column]) -> Result<Self, TryReserveError> {
+        let offsets = BTreeTable::try_build_logical_to_physical_map(columns, &[], true)?;
+        Self::from_offsets(columns, offsets)
+    }
+
+    /// The layout of `columns` when column `i` is at record offset `offsets[i]`.
+    fn from_offsets(columns: &[Column], offsets: Vec<usize>) -> Result<Self, TryReserveError> {
+        let total = columns.len();
+        let non_virtual_col_count = columns.iter().filter(|c| !c.is_virtual_generated()).count();
         let is_identity = non_virtual_col_count == total && offsets.iter().copied().eq(0..total);
         if is_identity {
             Ok(Self::Identity {
@@ -5539,32 +5452,6 @@ impl ColumnLayout {
                 non_virtual_col_count,
             })
         }
-    }
-
-    pub fn from_columns(columns: &[Column]) -> Result<Self, TryReserveError> {
-        let total = columns.len();
-        let non_virtual_col_count = columns.iter().filter(|c| !c.is_virtual_generated()).count();
-        if non_virtual_col_count == total {
-            return Ok(Self::Identity {
-                column_count: total,
-            });
-        }
-        let mut offsets = try_vec![0usize; total]?;
-        let mut nv_idx = 0;
-        let mut v_idx = non_virtual_col_count;
-        for (i, col) in columns.iter().enumerate() {
-            if col.is_virtual_generated() {
-                offsets[i] = v_idx;
-                v_idx += 1;
-            } else {
-                offsets[i] = nv_idx;
-                nv_idx += 1;
-            }
-        }
-        Ok(Self::Mapped {
-            offsets,
-            non_virtual_col_count,
-        })
     }
 
     /// Map a schema column index to its register offset.
@@ -5602,19 +5489,6 @@ impl ColumnLayout {
                 column_count: total,
             } => *total,
             Self::Mapped { offsets, .. } => offsets.len(),
-        }
-    }
-
-    pub fn column_idx_for_offset(&self, offset: usize) -> Option<usize> {
-        match self {
-            Self::Identity { column_count } => {
-                if offset < *column_count {
-                    Some(offset)
-                } else {
-                    None
-                }
-            }
-            Self::Mapped { offsets, .. } => offsets.iter().position(|&s| s == offset),
         }
     }
 }
@@ -6751,14 +6625,6 @@ impl BTreeTable {
             && (column.is_rowid_alias()
                 || self.is_strict
                 || (!self.has_rowid && self.primary_key_columns.len() == 1))
-    }
-
-    pub fn column_collations(&self) -> Result<Vec<CollationSeq>> {
-        Ok(self
-            .columns
-            .iter()
-            .map(|column| column.collation())
-            .try_collect()?)
     }
 
     #[inline]
@@ -8265,24 +8131,6 @@ pub fn translate_ident_to_string_literal(expr: &Expr) -> Option<Box<Expr>> {
     }
 }
 
-pub fn _build_pseudo_table(columns: &[ResultColumn]) -> PseudoCursorType {
-    let table = PseudoCursorType::new();
-    for column in columns {
-        match column {
-            ResultColumn::Expr(expr, _as_name) => {
-                todo!("unsupported expression {:?}", expr);
-            }
-            ResultColumn::Star => {
-                todo!();
-            }
-            ResultColumn::TableStar(_) => {
-                todo!();
-            }
-        }
-    }
-    table
-}
-
 #[derive(Debug, Clone)]
 pub struct ForeignKey {
     pub constraint_name: Option<String>,
@@ -9065,10 +8913,6 @@ impl Column {
     #[inline]
     pub fn set_type_ordering(&mut self, ordering: Option<TypeOrdering>) {
         self.type_ordering = ordering;
-    }
-    #[inline]
-    pub fn has_explicit_collation(&self) -> bool {
-        self.collation.is_some()
     }
     #[inline]
     pub fn set_collation(&mut self, c: Option<TextCollation>) {
@@ -9887,7 +9731,7 @@ mod tests {
                 body: ast::SelectBody {
                     select: ast::OneSelect::Select {
                         distinctness: None,
-                        columns: std::vec![ResultColumn::Star],
+                        columns: std::vec![crate::ast::ResultColumn::Star],
                         from: Some(ast::FromClause {
                             select: Box::new(ast::SelectTable::Table(name(table), None, None)),
                             joins: std::vec![],
