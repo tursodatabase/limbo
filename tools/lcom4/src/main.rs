@@ -4,7 +4,7 @@
 //! Two methods connect if they use the same field, or if one calls the other.
 //! LCOM4 is the number of connected groups. README.md gives the rules and limits.
 
-use proc_macro2::{Delimiter, TokenStream, TokenTree};
+use proc_macro2::{Delimiter, Ident, TokenStream, TokenTree};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -12,7 +12,33 @@ use syn::visit::{self, Visit};
 use syn::{Expr, ImplItem, ImplItemFn, Item, Member};
 
 const USAGE: &str = "usage: lcom4 <dir> [--accessors=exclude] [--traits] \
-                     [--whole-self=all|ignore] [--top=N] [--detail=NAME]...";
+                     [--whole-self=opaque|all] [--top=N] [--detail=NAME]...";
+
+/// The calls on `self` that use no field: the methods of `Clone`, `Debug`,
+/// `Display`, `PartialEq`, `PartialOrd`, `Ord`, `Hash` and `Drop`, and of their
+/// blanket impls. With a receiver `self: &Arc<Self>`, `self.clone()` clones the
+/// `Arc`. A derived `Clone` copies all fields, and this tells nothing about the
+/// groups.
+const BOILERPLATE_METHODS: &[&str] = &[
+    "clone",
+    "clone_from",
+    "to_owned",
+    "fmt",
+    "to_string",
+    "eq",
+    "ne",
+    "partial_cmp",
+    "lt",
+    "le",
+    "gt",
+    "ge",
+    "cmp",
+    "max",
+    "min",
+    "clamp",
+    "hash",
+    "drop",
+];
 
 /// The command line.
 struct Args {
@@ -31,8 +57,9 @@ struct Rules {
     exclude_accessors: bool,
     /// Also use the methods of trait impl blocks as nodes.
     include_traits: bool,
-    /// A method that uses `self` as a whole value uses all fields.
-    whole_self_uses_all_fields: bool,
+    /// A use of `self` that the tool cannot resolve, for example `helper(self)`,
+    /// uses all fields. Without this rule, such a use gives no edge.
+    opaque_uses_all_fields: bool,
 }
 
 /// One Rust file.
@@ -54,11 +81,16 @@ struct StructDef {
 /// What one method body uses of `self`.
 #[derive(Debug, Clone, Default)]
 struct Usage {
+    /// The fields that the body uses: `self.f`, or `f` in `let Self { f, .. } = self`.
     fields: BTreeSet<String>,
-    /// The methods that the body calls on `self`.
+    /// The methods that the body calls on `self`: `self.m(..)` or `Self::m(self, ..)`.
     calls: BTreeSet<String>,
-    /// True if the body uses `self` as a whole value, for example `helper(self)`.
-    whole_self: bool,
+    /// The functions, and the methods of other values, that get `self` as an
+    /// argument: `f(self)` or `x.m(&self)`.
+    passes: BTreeSet<String>,
+    /// True if the body uses `self` as a whole value in another way, for example
+    /// `*self = ..` or `return self`.
+    bare: bool,
 }
 
 /// A method with a `self` receiver.
@@ -83,34 +115,73 @@ struct ImplBlock {
     methods: Vec<Method>,
 }
 
-/// One connected group of methods.
+/// A node of the graph: a method and its copies. A struct can have two copies
+/// of a method, each with its own `cfg` attribute, for example a stub for builds
+/// without a feature.
+struct Node {
+    /// The copies of the method. There is at least one.
+    copies: Vec<Method>,
+    /// The fields that the node uses. With `--accessors=exclude`, this includes
+    /// the fields of the getters and setters that the node calls.
+    fields: BTreeSet<String>,
+    /// Indexes into `StructReport::nodes`: the nodes that this node calls.
+    calls: BTreeSet<usize>,
+    /// The uses of `self` that the tool cannot resolve, for example `helper(self)`.
+    opaque: BTreeSet<String>,
+    role: Role,
+}
+
+impl Node {
+    fn name(&self) -> &str {
+        &self.copies[0].name
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    /// The node is in a component.
+    Grouped,
+    /// A getter or a setter, with `--accessors=exclude`. The nodes that call it
+    /// use its field.
+    Accessor,
+    /// The node uses no field, does not call a node that uses one, and has no
+    /// opaque use. It is a candidate for an associated function.
+    Stateless,
+    /// The node uses no field and does not call a node that uses one, but it
+    /// has an opaque use, or calls a node that has one.
+    Opaque,
+}
+
+/// One connected group of nodes.
 struct Component {
-    /// Indexes into `StructReport::methods`.
-    methods: Vec<usize>,
+    /// Indexes into `StructReport::nodes`.
+    nodes: Vec<usize>,
     fields: BTreeSet<String>,
 }
 
 /// The LCOM4 result of one struct. LCOM4 is the number of components.
 struct StructReport {
     def: StructDef,
-    methods: Vec<Method>,
+    nodes: Vec<Node>,
     /// From the largest component to the smallest.
     components: Vec<Component>,
-    /// Indexes into `methods`: the methods that use no state. They are in no
-    /// component.
-    stateless: Vec<usize>,
 }
 
 impl StructReport {
-    /// The number of methods in the second-largest component. A split needs two
+    /// The number of nodes in the second-largest component. A split needs two
     /// components, so this is the size of the smaller part of the best split.
     fn split(&self) -> usize {
-        self.components.get(1).map_or(0, |c| c.methods.len())
+        self.components.get(1).map_or(0, |c| c.nodes.len())
     }
 
-    /// The number of methods in the components.
-    fn grouped_methods(&self) -> usize {
-        self.methods.len() - self.stateless.len()
+    fn count(&self, role: Role) -> usize {
+        self.nodes.iter().filter(|n| n.role == role).count()
+    }
+
+    /// The number of nodes with an opaque use. A high number means that the tool
+    /// did not see much of how the methods use `self`.
+    fn opaque_nodes(&self) -> usize {
+        self.nodes.iter().filter(|n| !n.opaque.is_empty()).count()
     }
 }
 
@@ -138,14 +209,14 @@ impl Args {
         let mut rules = Rules {
             exclude_accessors: false,
             include_traits: false,
-            whole_self_uses_all_fields: true,
+            opaque_uses_all_fields: false,
         };
         for arg in args {
             match arg.as_str() {
                 "--accessors=exclude" => rules.exclude_accessors = true,
                 "--traits" => rules.include_traits = true,
-                "--whole-self=all" => rules.whole_self_uses_all_fields = true,
-                "--whole-self=ignore" => rules.whole_self_uses_all_fields = false,
+                "--whole-self=opaque" => rules.opaque_uses_all_fields = false,
+                "--whole-self=all" => rules.opaque_uses_all_fields = true,
                 _ => {
                     if let Some(n) = arg.strip_prefix("--top=") {
                         top = n.parse().map_err(|_| format!("not a number: {arg}"))?;
@@ -231,11 +302,11 @@ fn scan(sources: &[Source], rules: Rules) -> Vec<StructReport> {
     // The best candidates for a split first. A component with one method is a
     // weak signal, so the number of components alone is not a good order.
     reports.sort_by_key(|r| {
-        let groups_of_two = r.components.iter().filter(|c| c.methods.len() >= 2);
+        let groups_of_two = r.components.iter().filter(|c| c.nodes.len() >= 2);
         (
             Reverse(r.split()),
             Reverse(groups_of_two.count()),
-            Reverse(r.grouped_methods()),
+            Reverse(r.count(Role::Grouped)),
         )
     });
     reports
@@ -322,6 +393,7 @@ fn struct_fields(fields: &syn::Fields) -> Vec<String> {
 fn method_from(f: &ImplItemFn, file: &str, self_ty: &str, trait_name: &Option<String>) -> Method {
     let mut visitor = BodyVisitor {
         usage: Usage::default(),
+        subject: "self",
         type_name: self_ty,
     };
     visitor.visit_block(&f.block);
@@ -345,20 +417,37 @@ fn type_last_ident(ty: &syn::Type) -> Option<String> {
     }
 }
 
-/// Records what one method body uses of `self`.
+/// Records what one body uses of its subject.
 struct BodyVisitor<'a> {
     usage: Usage,
-    /// The type of the impl block, for calls such as `Pager::f(self)`.
+    /// The value whose uses the visitor records: `self`.
+    subject: &'a str,
+    /// The type of the subject, for calls such as `Pager::f(self)`.
     type_name: &'a str,
 }
 
 impl<'ast> Visit<'ast> for BodyVisitor<'_> {
     fn visit_item(&mut self, _item: &'ast Item) {
-        // `self` of the method is not in scope inside a nested item.
+        // The subject is not in scope inside a nested item.
+    }
+
+    fn visit_local(&mut self, node: &'ast syn::Local) {
+        // `let Self { a, b, .. } = self;` uses `a` and `b`, not the whole value.
+        if let Some(init) = &node.init {
+            if is_subject_expr(&init.expr, self.subject) && matches!(node.pat, syn::Pat::Struct(_))
+            {
+                self.visit_pat(&node.pat);
+                if let Some((_, diverge)) = &init.diverge {
+                    self.visit_expr(diverge);
+                }
+                return;
+            }
+        }
+        visit::visit_local(self, node);
     }
 
     fn visit_expr_field(&mut self, node: &'ast syn::ExprField) {
-        if is_self_expr(&node.base) {
+        if is_subject_expr(&node.base, self.subject) {
             self.usage.fields.insert(member_name(&node.member));
             return;
         }
@@ -366,9 +455,23 @@ impl<'ast> Visit<'ast> for BodyVisitor<'_> {
     }
 
     fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
-        if is_self_expr(&node.receiver) {
+        let subject = self.subject;
+        if is_subject_expr(&node.receiver, subject) {
             self.usage.calls.insert(node.method.to_string());
             for arg in &node.args {
+                self.visit_expr(arg);
+            }
+            return;
+        }
+        if node.args.iter().any(|arg| is_subject_expr(arg, subject)) {
+            // `x.m(self)`: another value gets the subject.
+            self.usage.passes.insert(node.method.to_string());
+            self.visit_expr(&node.receiver);
+            for arg in node
+                .args
+                .iter()
+                .filter(|arg| !is_subject_expr(arg, subject))
+            {
                 self.visit_expr(arg);
             }
             return;
@@ -377,20 +480,34 @@ impl<'ast> Visit<'ast> for BodyVisitor<'_> {
     }
 
     fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
-        // `Self::f(self, ..)` or `TypeName::f(self, ..)`.
+        let subject = self.subject;
         if let Expr::Path(p) = &*node.func {
-            let segments: Vec<String> = p
-                .path
-                .segments
-                .iter()
-                .map(|s| s.ident.to_string())
-                .collect();
-            if let [ty, method] = segments.as_slice() {
-                if (ty == "Self" || ty == self.type_name)
-                    && node.args.first().is_some_and(is_self_expr)
+            let segments = &p.path.segments;
+            if let Some(last) = segments.last() {
+                // `Self::m(self, ..)`, `Pager::m(self, ..)` or `<Self as T>::m(self, ..)`.
+                let method_path = p.qself.is_some()
+                    || (segments.len() == 2
+                        && (segments[0].ident == "Self" || segments[0].ident == self.type_name));
+                if method_path
+                    && node
+                        .args
+                        .first()
+                        .is_some_and(|a| is_subject_expr(a, subject))
                 {
-                    self.usage.calls.insert(method.clone());
+                    self.usage.calls.insert(last.ident.to_string());
                     for arg in node.args.iter().skip(1) {
+                        self.visit_expr(arg);
+                    }
+                    return;
+                }
+                // `f(self)` or `path::f(&mut self)`: a function gets the subject.
+                if node.args.iter().any(|arg| is_subject_expr(arg, subject)) {
+                    self.usage.passes.insert(last.ident.to_string());
+                    for arg in node
+                        .args
+                        .iter()
+                        .filter(|arg| !is_subject_expr(arg, subject))
+                    {
                         self.visit_expr(arg);
                     }
                     return;
@@ -401,8 +518,8 @@ impl<'ast> Visit<'ast> for BodyVisitor<'_> {
     }
 
     fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
-        if node.qself.is_none() && node.path.is_ident("self") {
-            self.usage.whole_self = true;
+        if node.qself.is_none() && node.path.is_ident(self.subject) {
+            self.usage.bare = true;
         }
         visit::visit_expr_path(self, node);
     }
@@ -426,16 +543,19 @@ impl<'ast> Visit<'ast> for BodyVisitor<'_> {
 }
 
 impl BodyVisitor<'_> {
-    /// Find `self.name(` (a call), `self.name` (a field) and `self` alone (a
-    /// whole-value use) in the tokens of a macro.
+    /// Find `self.name(` (a call), `self.name` (a field), `f(self)` (a function
+    /// that gets `self`) and `self` alone (another whole-value use) in the tokens
+    /// of a macro.
     fn scan_macro_tokens(&mut self, tokens: TokenStream) {
         let tokens: Vec<TokenTree> = tokens.into_iter().collect();
         let is_punct = |i: usize, c: char| matches!(tokens.get(i), Some(TokenTree::Punct(p)) if p.as_char() == c);
+        let is_ident =
+            |i: usize, s: &str| matches!(tokens.get(i), Some(TokenTree::Ident(x)) if x == s);
         let mut i = 0;
         while i < tokens.len() {
             match &tokens[i] {
                 TokenTree::Group(group) => self.scan_macro_tokens(group.stream()),
-                TokenTree::Ident(ident) if ident == "self" => {
+                TokenTree::Ident(ident) if ident == self.subject => {
                     if is_punct(i + 1, ':') {
                         // `self::path`
                     } else if is_punct(i + 1, '.') {
@@ -455,15 +575,68 @@ impl BodyVisitor<'_> {
                             i += 3;
                             continue;
                         }
-                        self.usage.whole_self = true;
+                        self.usage.bare = true;
                     } else {
-                        self.usage.whole_self = true;
+                        self.usage.bare = true;
+                    }
+                }
+                TokenTree::Ident(name) => {
+                    if let Some(TokenTree::Group(args)) = tokens.get(i + 1) {
+                        // `Self::name(self, ..)` is a call.
+                        let qualified = i >= 3
+                            && is_punct(i - 1, ':')
+                            && is_punct(i - 2, ':')
+                            && (is_ident(i - 3, "Self") || is_ident(i - 3, self.type_name));
+                        if args.delimiter() == Delimiter::Parenthesis
+                            && self.scan_call_args(name, args.stream(), qualified)
+                        {
+                            i += 2;
+                            continue;
+                        }
                     }
                 }
                 _ => {}
             }
             i += 1;
         }
+    }
+
+    /// Read the arguments of a call `name(..)` in a macro. If an argument is the
+    /// subject alone, record the call and return true.
+    fn scan_call_args(&mut self, name: &Ident, args: TokenStream, qualified: bool) -> bool {
+        let tokens: Vec<TokenTree> = args.into_iter().collect();
+        let args: Vec<&[TokenTree]> = tokens
+            .split(|t| matches!(t, TokenTree::Punct(p) if p.as_char() == ','))
+            .collect();
+        let subject = self.subject;
+        let is_subject = |arg: &[TokenTree]| {
+            let rest: Vec<&TokenTree> = arg
+                .iter()
+                .skip_while(|t| match t {
+                    TokenTree::Punct(p) => p.as_char() == '&' || p.as_char() == '*',
+                    TokenTree::Ident(x) => x == "mut",
+                    _ => false,
+                })
+                .collect();
+            matches!(rest.as_slice(), [TokenTree::Ident(x)] if x == subject)
+        };
+        if !args.iter().any(|arg| is_subject(arg)) {
+            return false;
+        }
+        if qualified && is_subject(args[0]) {
+            self.usage.calls.insert(name.to_string());
+        } else {
+            self.usage.passes.insert(name.to_string());
+        }
+        let others: Vec<TokenStream> = args
+            .into_iter()
+            .filter(|arg| !is_subject(arg))
+            .map(|arg| arg.iter().cloned().collect())
+            .collect();
+        for arg in others {
+            self.scan_macro_tokens(arg);
+        }
+        true
     }
 }
 
@@ -474,13 +647,13 @@ fn member_name(member: &Member) -> String {
     }
 }
 
-/// True for `self`, `*self`, `&self` and `(self)`.
-fn is_self_expr(expr: &Expr) -> bool {
+/// True for `s`, `*s`, `&s`, `&mut s` and `(s)`, where `s` is the subject.
+fn is_subject_expr(expr: &Expr, subject: &str) -> bool {
     match expr {
-        Expr::Path(p) => p.qself.is_none() && p.path.is_ident("self"),
-        Expr::Paren(p) => is_self_expr(&p.expr),
-        Expr::Unary(u) if matches!(u.op, syn::UnOp::Deref(_)) => is_self_expr(&u.expr),
-        Expr::Reference(r) => is_self_expr(&r.expr),
+        Expr::Path(p) => p.qself.is_none() && p.path.is_ident(subject),
+        Expr::Paren(p) => is_subject_expr(&p.expr, subject),
+        Expr::Unary(u) if matches!(u.op, syn::UnOp::Deref(_)) => is_subject_expr(&u.expr, subject),
+        Expr::Reference(r) => is_subject_expr(&r.expr, subject),
         _ => false,
     }
 }
@@ -541,159 +714,174 @@ fn analyze_struct(def: StructDef, mut methods: Vec<Method>, rules: Rules) -> Str
             .fields
             .retain(|field| def.fields.contains(field));
     }
-    mark_unknown_calls_as_whole_self(&mut methods);
+    let mut nodes = merge_copies(methods);
+    resolve_uses(&mut nodes);
     if rules.exclude_accessors {
-        fold_accessors(&mut methods);
+        fold_accessors(&mut nodes);
     }
-    let stateless = stateless_methods(&methods);
-    let components =
-        connected_components(&def, &methods, &stateless, rules.whole_self_uses_all_fields);
+    if rules.opaque_uses_all_fields {
+        for node in nodes.iter_mut().filter(|n| !n.opaque.is_empty()) {
+            node.fields = def.fields.iter().cloned().collect();
+        }
+    }
+    assign_roles(&mut nodes);
+    let components = connected_components(&nodes);
     StructReport {
         def,
-        methods,
+        nodes,
         components,
-        stateless,
     }
 }
 
-/// A call on `self` to a method that is not a node, for example `self.clone()`
-/// or a trait method, can use any field. Count it as a use of `self` as a whole
-/// value.
-fn mark_unknown_calls_as_whole_self(methods: &mut [Method]) {
-    let names: BTreeSet<String> = methods.iter().map(|m| m.name.clone()).collect();
+/// Make one node of the methods with the same name.
+fn merge_copies(methods: Vec<Method>) -> Vec<Node> {
+    let mut index: HashMap<String, usize> = HashMap::new();
+    let mut nodes: Vec<Node> = vec![];
     for method in methods {
-        let calls = method.usage.calls.len();
-        method.usage.calls.retain(|call| names.contains(call));
-        if method.usage.calls.len() != calls {
-            method.usage.whole_self = true;
+        if let Some(&i) = index.get(&method.name) {
+            nodes[i].copies.push(method);
+            continue;
+        }
+        index.insert(method.name.clone(), nodes.len());
+        nodes.push(Node {
+            copies: vec![method],
+            fields: BTreeSet::new(),
+            calls: BTreeSet::new(),
+            opaque: BTreeSet::new(),
+            role: Role::Grouped,
+        });
+    }
+    nodes
+}
+
+/// Find the node of each call. A call to a boilerplate method, for example
+/// `self.clone()`, uses nothing. Each other use of `self` that the tool cannot
+/// resolve is opaque.
+fn resolve_uses(nodes: &mut [Node]) {
+    let by_name: HashMap<String, usize> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, node)| (node.name().to_string(), i))
+        .collect();
+    let is_boilerplate = |name: &String| BOILERPLATE_METHODS.contains(&name.as_str());
+    for node in nodes.iter_mut() {
+        for usage in node.copies.iter().map(|m| &m.usage) {
+            node.fields.extend(usage.fields.iter().cloned());
+            for name in &usage.calls {
+                if let Some(&i) = by_name.get(name) {
+                    node.calls.insert(i);
+                } else if !is_boilerplate(name) {
+                    node.opaque.insert(format!("{name}()"));
+                }
+            }
+            for name in usage.passes.iter().filter(|name| !is_boilerplate(name)) {
+                node.opaque.insert(format!("{name}(self)"));
+            }
+            if usage.bare {
+                node.opaque.insert("self".to_string());
+            }
         }
     }
 }
 
-/// Remove the getters and setters, and give their field to their callers.
-/// Without this rule, each getter that no method calls is a group of its own.
-/// A name is a getter or setter if one of its cfg copies is one, and each other
-/// copy is one too or uses nothing of `self`.
-fn fold_accessors(methods: &mut Vec<Method>) {
-    let names: BTreeSet<String> = methods.iter().map(|m| m.name.clone()).collect();
-    let mut accessors: HashMap<String, BTreeSet<String>> = HashMap::new();
-    for name in names {
-        let copies: Vec<&Method> = methods.iter().filter(|m| m.name == name).collect();
-        if copies.iter().any(|m| is_accessor(m))
-            && copies.iter().all(|m| is_accessor(m) || uses_nothing(m))
-        {
-            let fields = copies
-                .iter()
-                .flat_map(|m| m.usage.fields.iter().cloned())
-                .collect();
-            accessors.insert(name, fields);
+/// Mark the getters and setters, and give their field to their callers. Without
+/// this rule, each getter that no method calls is a group of its own. A node is
+/// a getter or setter if one of its copies is one, and each other copy is one
+/// too or uses nothing of `self`.
+fn fold_accessors(nodes: &mut [Node]) {
+    let accessors: Vec<bool> = nodes
+        .iter()
+        .map(|n| {
+            n.copies.iter().any(is_accessor)
+                && n.copies.iter().all(|m| is_accessor(m) || uses_nothing(m))
+        })
+        .collect();
+    for i in 0..nodes.len() {
+        if accessors[i] {
+            nodes[i].role = Role::Accessor;
+            continue;
         }
-    }
-    methods.retain(|m| !accessors.contains_key(&m.name));
-    for method in methods.iter_mut() {
-        let called: Vec<String> = method
-            .usage
+        let called: Vec<usize> = nodes[i]
             .calls
             .iter()
-            .filter(|call| accessors.contains_key(*call))
-            .cloned()
+            .copied()
+            .filter(|&j| accessors[j])
             .collect();
-        for name in called {
-            method.usage.calls.remove(&name);
-            method.usage.fields.extend(accessors[&name].iter().cloned());
+        for j in called {
+            let fields = nodes[j].fields.clone();
+            nodes[i].fields.extend(fields);
+            nodes[i].calls.remove(&j);
         }
     }
 }
 
-/// One statement, one field, no call on `self` and no whole-value use.
+/// One statement, one field, and no other use of `self`.
 fn is_accessor(method: &Method) -> bool {
+    let usage = &method.usage;
     method.statements == 1
-        && !method.usage.whole_self
-        && method.usage.calls.is_empty()
-        && method.usage.fields.len() == 1
+        && usage.fields.len() == 1
+        && usage.calls.is_empty()
+        && usage.passes.is_empty()
+        && !usage.bare
 }
 
 fn uses_nothing(method: &Method) -> bool {
-    !method.usage.whole_self && method.usage.calls.is_empty() && method.usage.fields.is_empty()
+    let usage = &method.usage;
+    usage.fields.is_empty() && usage.calls.is_empty() && usage.passes.is_empty() && !usage.bare
 }
 
-/// The methods that use no state: they use no field, do not use `self` as a
-/// whole value, and call only such methods. They are candidates for associated
-/// functions, not groups. The cfg copies of a method count as one method.
-fn stateless_methods(methods: &[Method]) -> Vec<usize> {
-    let mut uses_state: BTreeSet<&str> = methods
-        .iter()
-        .filter(|m| !m.usage.fields.is_empty() || m.usage.whole_self)
-        .map(|m| m.name.as_str())
-        .collect();
-    loop {
-        let callers: Vec<&str> = methods
-            .iter()
-            .filter(|m| !uses_state.contains(m.name.as_str()))
-            .filter(|m| {
-                m.usage
-                    .calls
-                    .iter()
-                    .any(|c| uses_state.contains(c.as_str()))
-            })
-            .map(|m| m.name.as_str())
-            .collect();
-        if callers.is_empty() {
-            break;
-        }
-        uses_state.extend(callers);
-    }
-    (0..methods.len())
-        .filter(|&i| !uses_state.contains(methods[i].name.as_str()))
-        .collect()
-}
-
-/// Two methods are in one component if they use the same field, if one calls
-/// the other, or if they have the same name (cfg copies of one method). A
-/// stateless method is in no component, so it cannot connect two methods.
-fn connected_components(
-    def: &StructDef,
-    methods: &[Method],
-    stateless: &[usize],
-    whole_self_uses_all_fields: bool,
-) -> Vec<Component> {
-    let fields_of: Vec<BTreeSet<String>> = methods
-        .iter()
-        .map(|m| {
-            if m.usage.whole_self && whole_self_uses_all_fields {
-                def.fields.iter().cloned().collect()
-            } else {
-                m.usage.fields.clone()
+/// A node that uses a field, or that calls a node that uses one, is in a group.
+/// Each other node is opaque if it has an opaque use or calls a node that has
+/// one. Else it is stateless.
+fn assign_roles(nodes: &mut [Node]) {
+    let mut uses_state: Vec<bool> = nodes.iter().map(|n| !n.fields.is_empty()).collect();
+    let mut uses_opaque: Vec<bool> = nodes.iter().map(|n| !n.opaque.is_empty()).collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (i, node) in nodes.iter().enumerate() {
+            for &j in &node.calls {
+                if uses_state[j] && !uses_state[i] {
+                    uses_state[i] = true;
+                    changed = true;
+                }
+                if uses_opaque[j] && !uses_opaque[i] {
+                    uses_opaque[i] = true;
+                    changed = true;
+                }
             }
-        })
+        }
+    }
+    for (i, node) in nodes.iter_mut().enumerate() {
+        if node.role == Role::Accessor {
+            continue;
+        }
+        node.role = if uses_state[i] {
+            Role::Grouped
+        } else if uses_opaque[i] {
+            Role::Opaque
+        } else {
+            Role::Stateless
+        };
+    }
+}
+
+/// Two grouped nodes are in one component if they use the same field, or if one
+/// calls the other. The other nodes are in no component, so they cannot connect
+/// two nodes.
+fn connected_components(nodes: &[Node]) -> Vec<Component> {
+    let grouped: Vec<usize> = (0..nodes.len())
+        .filter(|&i| nodes[i].role == Role::Grouped)
         .collect();
-    let grouped: Vec<usize> = (0..methods.len())
-        .filter(|i| !stateless.contains(i))
-        .collect();
-    let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut groups = UnionFind::new(nodes.len());
+    let mut first_user: HashMap<&str, usize> = HashMap::new();
     for &i in &grouped {
-        by_name.entry(methods[i].name.as_str()).or_default().push(i);
-    }
-    let mut users: HashMap<&str, Vec<usize>> = HashMap::new();
-    for (i, fields) in fields_of.iter().enumerate() {
-        for field in fields {
-            users.entry(field.as_str()).or_default().push(i);
+        for field in &nodes[i].fields {
+            let first = *first_user.entry(field.as_str()).or_insert(i);
+            groups.union(i, first);
         }
-    }
-    let mut groups = UnionFind::new(methods.len());
-    for same in users.values().chain(by_name.values()) {
-        for pair in same.windows(2) {
-            groups.union(pair[0], pair[1]);
-        }
-    }
-    for (i, method) in methods.iter().enumerate() {
-        for callee in method
-            .usage
-            .calls
-            .iter()
-            .filter_map(|c| by_name.get(c.as_str()))
-        {
-            for &j in callee {
+        for &j in &nodes[i].calls {
+            if nodes[j].role == Role::Grouped {
                 groups.union(i, j);
             }
         }
@@ -704,17 +892,17 @@ fn connected_components(
     }
     let mut components: Vec<Component> = members
         .into_values()
-        .map(|methods| Component {
-            fields: methods
+        .map(|members| Component {
+            fields: members
                 .iter()
-                .flat_map(|&i| fields_of[i].iter().cloned())
+                .flat_map(|&i| nodes[i].fields.iter().cloned())
                 .collect(),
-            methods,
+            nodes: members,
         })
         .collect();
-    // Equal sizes keep the order of their first method, so that each run prints
+    // Equal sizes keep the order of their first node, so that each run prints
     // the same order.
-    components.sort_by_key(|c| (std::cmp::Reverse(c.methods.len()), c.methods[0]));
+    components.sort_by_key(|c| (Reverse(c.nodes.len()), c.nodes[0]));
     components
 }
 
@@ -743,17 +931,18 @@ impl UnionFind {
 
 fn print_table(reports: &[StructReport], top: usize) {
     println!(
-        "{:>5} {:>5} {:>7} {:>6} {:>9}  struct",
-        "split", "LCOM4", "methods", "fields", "stateless"
+        "{:>5} {:>5} {:>7} {:>6} {:>9} {:>6}  struct",
+        "split", "LCOM4", "methods", "fields", "stateless", "opaque"
     );
     for report in reports.iter().take(top) {
         println!(
-            "{:>5} {:>5} {:>7} {:>6} {:>9}  {} ({}:{})",
+            "{:>5} {:>5} {:>7} {:>6} {:>9} {:>6}  {} ({}:{})",
             report.split(),
             report.components.len(),
-            report.grouped_methods(),
+            report.count(Role::Grouped),
             report.def.fields.len(),
-            report.stateless.len(),
+            report.count(Role::Stateless),
+            report.opaque_nodes(),
             report.def.name,
             report.def.file,
             report.def.line
@@ -762,7 +951,7 @@ fn print_table(reports: &[StructReport], top: usize) {
 }
 
 /// Print each component of the structs called `name` (or `file:name`), with the
-/// fields and calls of each method.
+/// fields and calls of each node, then the nodes that are in no component.
 fn print_detail(reports: &[StructReport], name: &str) {
     let matches: Vec<&StructReport> = reports
         .iter()
@@ -780,43 +969,57 @@ fn print_detail(reports: &[StructReport], name: &str) {
             def.line,
             report.split(),
             report.components.len(),
-            report.grouped_methods(),
+            report.count(Role::Grouped),
             def.fields.len()
         );
-        let stateless: Vec<&String> = report
-            .stateless
-            .iter()
-            .map(|&i| &report.methods[i].name)
-            .collect();
-        println!("stateless methods: {stateless:?}");
-        let used: BTreeSet<&String> = report.components.iter().flat_map(|c| &c.fields).collect();
+        let used: BTreeSet<&String> = report.nodes.iter().flat_map(|n| &n.fields).collect();
         let unused: Vec<&String> = def.fields.iter().filter(|f| !used.contains(f)).collect();
         println!("fields used by no method: {unused:?}");
         for (i, component) in report.components.iter().enumerate() {
             println!(
                 "-- component {i}: {} methods, fields {:?}",
-                component.methods.len(),
+                component.nodes.len(),
                 component.fields
             );
-            for &m in &component.methods {
-                let method = &report.methods[m];
-                let trait_name = method
-                    .trait_name
-                    .as_ref()
-                    .map(|t| format!(" [impl {t}]"))
-                    .unwrap_or_default();
-                let whole_self = if method.usage.whole_self {
-                    " WHOLE_SELF"
-                } else {
-                    ""
-                };
-                println!(
-                    "     {}{trait_name} ({}:{}) fields={:?} calls={:?}{whole_self}",
-                    method.name, method.file, method.line, method.usage.fields, method.usage.calls
-                );
+            for &n in &component.nodes {
+                print_node(report, n);
+            }
+        }
+        for (role, title) in [(Role::Opaque, "opaque"), (Role::Stateless, "stateless")] {
+            let nodes: Vec<usize> = (0..report.nodes.len())
+                .filter(|&n| report.nodes[n].role == role)
+                .collect();
+            if !nodes.is_empty() {
+                println!("-- {title}: {} methods", nodes.len());
+                for n in nodes {
+                    print_node(report, n);
+                }
             }
         }
     }
+}
+
+fn print_node(report: &StructReport, n: usize) {
+    let node = &report.nodes[n];
+    let method = &node.copies[0];
+    let trait_name = method
+        .trait_name
+        .as_ref()
+        .map(|t| format!(" [impl {t}]"))
+        .unwrap_or_default();
+    let copies = match node.copies.len() {
+        1 => String::new(),
+        n => format!(" ({n} copies)"),
+    };
+    let calls: Vec<&str> = node.calls.iter().map(|&j| report.nodes[j].name()).collect();
+    let opaque = match node.opaque.is_empty() {
+        true => String::new(),
+        false => format!(" opaque={:?}", node.opaque),
+    };
+    println!(
+        "     {}{trait_name}{copies} ({}:{}) fields={:?} calls={calls:?}{opaque}",
+        method.name, method.file, method.line, node.fields
+    );
 }
 
 #[cfg(test)]
@@ -826,7 +1029,7 @@ mod tests {
     const DEFAULT: Rules = Rules {
         exclude_accessors: false,
         include_traits: false,
-        whole_self_uses_all_fields: true,
+        opaque_uses_all_fields: false,
     };
     const NO_ACCESSORS: Rules = Rules {
         exclude_accessors: true,
@@ -849,6 +1052,29 @@ mod tests {
             })
             .collect();
         scan(&sources, rules)
+    }
+
+    /// The report of the struct `S` in one file.
+    fn report_of_s(text: &str, rules: Rules) -> StructReport {
+        let reports = scan_files(&[("lib.rs", text)], rules);
+        reports.into_iter().find(|r| r.def.name == "S").unwrap()
+    }
+
+    fn group_sizes(report: &StructReport) -> Vec<usize> {
+        report.components.iter().map(|c| c.nodes.len()).collect()
+    }
+
+    fn names_with_role(report: &StructReport, role: Role) -> Vec<&str> {
+        report
+            .nodes
+            .iter()
+            .filter(|n| n.role == role)
+            .map(|n| n.name())
+            .collect()
+    }
+
+    fn node<'a>(report: &'a StructReport, name: &str) -> &'a Node {
+        report.nodes.iter().find(|n| n.name() == name).unwrap()
     }
 
     #[test]
@@ -913,6 +1139,7 @@ mod tests {
                 fn g(&self) -> u32 { let y = self.a; y }
             }";
         assert_eq!(lcom4(text, DEFAULT), 1);
+        assert_eq!(node(&report_of_s(text, DEFAULT), "f").copies.len(), 2);
     }
 
     #[test]
@@ -924,37 +1151,6 @@ mod tests {
                 fn g(&self) { println!("{}", self.a); }
                 fn h(&self) -> u32 { self.b }
             }"#;
-        assert_eq!(lcom4(text, DEFAULT), 1);
-    }
-
-    #[test]
-    fn a_whole_value_use_of_self_uses_all_fields() {
-        let text = "
-            struct S { a: u32, b: u32 }
-            fn helper(_: &S) {}
-            impl S {
-                fn f(&self) -> u32 { self.a }
-                fn g(&self) -> u32 { self.b }
-                fn h(&self) { helper(self) }
-            }";
-        assert_eq!(lcom4(text, DEFAULT), 1);
-        let ignore = Rules {
-            whole_self_uses_all_fields: false,
-            ..DEFAULT
-        };
-        assert_eq!(lcom4(text, ignore), 3);
-    }
-
-    #[test]
-    fn a_call_to_a_method_that_is_not_a_node_uses_all_fields() {
-        let text = "
-            #[derive(Clone)]
-            struct S { a: u32, b: u32 }
-            impl S {
-                fn f(&self) -> u32 { self.a }
-                fn g(&self) -> u32 { self.b }
-                fn h(&self) -> S { self.clone() }
-            }";
         assert_eq!(lcom4(text, DEFAULT), 1);
     }
 
@@ -994,7 +1190,7 @@ mod tests {
         let reports = scan_files(&[("a/x.rs", x), ("b/y.rs", y)], DEFAULT);
         let lcom4_in = |file: &str| {
             let report = reports.iter().find(|r| r.def.file == file).unwrap();
-            (report.methods.len(), report.components.len())
+            (report.nodes.len(), report.components.len())
         };
         assert_eq!(lcom4_in("a/x.rs"), (2, 2));
         assert_eq!(lcom4_in("b/y.rs"), (1, 1));
@@ -1012,16 +1208,12 @@ mod tests {
                 fn one(&self) -> u32 { 1 }
                 fn name(&self) -> &str { "s" }
             }"#;
-        let reports = scan_files(&[("lib.rs", text)], DEFAULT);
-        let report = &reports[0];
-        let stateless: Vec<&str> = report
-            .stateless
-            .iter()
-            .map(|&i| report.methods[i].name.as_str())
-            .collect();
-        assert_eq!(stateless, ["k", "one", "name"]);
-        let groups: Vec<usize> = report.components.iter().map(|c| c.methods.len()).collect();
-        assert_eq!(groups, [2, 1]);
+        let report = report_of_s(text, DEFAULT);
+        assert_eq!(
+            names_with_role(&report, Role::Stateless),
+            ["k", "one", "name"]
+        );
+        assert_eq!(group_sizes(&report), [2, 1]);
     }
 
     #[test]
@@ -1048,5 +1240,82 @@ mod tests {
             .map(|r| (r.def.name.as_str(), r.split(), r.components.len()))
             .collect();
         assert_eq!(order, [("Two", 2, 2), ("Many", 1, 4)]);
+    }
+
+    #[test]
+    fn a_method_that_gives_self_to_a_function_is_opaque() {
+        let text = "
+            struct S { a: u32, b: u32 }
+            fn helper(_: &S) {}
+            impl S {
+                fn f(&self) -> u32 { self.a }
+                fn g(&self) -> u32 { self.b }
+                fn h(&self) { helper(self) }
+                fn k(&self) -> u32 { self.h(); self.a }
+            }";
+        let report = report_of_s(text, DEFAULT);
+        assert_eq!(group_sizes(&report), [2, 1]);
+        assert_eq!(names_with_role(&report, Role::Opaque), ["h"]);
+        assert_eq!(
+            node(&report, "h").opaque,
+            BTreeSet::from(["helper(self)".to_string()])
+        );
+        let all = Rules {
+            opaque_uses_all_fields: true,
+            ..DEFAULT
+        };
+        assert_eq!(lcom4(text, all), 1);
+    }
+
+    #[test]
+    fn a_clone_of_self_is_no_use() {
+        let text = "
+            use std::sync::Arc;
+            #[derive(Clone)]
+            struct S { a: u32, b: u32 }
+            impl S {
+                fn f(&self) -> u32 { self.a }
+                fn g(&self) -> u32 { self.b }
+                fn copy(&self) -> S { self.clone() }
+                fn handle(self: &Arc<Self>) -> Arc<Self> { Arc::clone(self) }
+            }";
+        let report = report_of_s(text, DEFAULT);
+        assert_eq!(group_sizes(&report), [1, 1]);
+        assert_eq!(
+            names_with_role(&report, Role::Stateless),
+            ["copy", "handle"]
+        );
+    }
+
+    #[test]
+    fn a_struct_pattern_of_self_uses_its_fields() {
+        let text = "
+            struct S { a: u32, b: u32, c: u32 }
+            impl S {
+                fn f(&self) -> u32 { let Self { a, b, .. } = self; a + b }
+                fn g(&self) -> u32 { self.b }
+                fn h(&self) -> u32 { self.c }
+            }";
+        let report = report_of_s(text, DEFAULT);
+        assert_eq!(group_sizes(&report), [2, 1]);
+        assert!(node(&report, "f").opaque.is_empty());
+    }
+
+    #[test]
+    fn self_in_the_arguments_of_a_macro_is_a_call_or_an_opaque_use() {
+        let text = r#"
+            struct S { a: u32, b: u32 }
+            fn helper(_: &S) -> bool { true }
+            impl S {
+                fn f(&self) -> bool { self.a > 0 }
+                fn g(&self) { assert!(Self::f(self)); }
+                fn h(&self) { assert!(helper(&self), "{}", self.b); }
+            }"#;
+        let report = report_of_s(text, DEFAULT);
+        assert_eq!(group_sizes(&report), [2, 1]);
+        assert_eq!(
+            node(&report, "h").opaque,
+            BTreeSet::from(["helper(self)".to_string()])
+        );
     }
 }
