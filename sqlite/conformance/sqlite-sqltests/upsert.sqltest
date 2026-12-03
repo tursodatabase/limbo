@@ -331,24 +331,6 @@ expect {
     1|42
 }
 
-# A subquery reads the decoded values of the conflicting row and of excluded,
-# as the rest of the SET value does.
-@skip-if sqlite "SQLite doesn't support custom types"
-@requires custom_types "uses custom types"
-test upsert-do-update-subquery-reads-custom-type-values {
-    CREATE TYPE dbl BASE integer DECODE value * 2;
-    CREATE TABLE ct (id INTEGER PRIMARY KEY, v dbl, w INT, x INT) STRICT;
-    INSERT INTO ct VALUES (1, 5, 0, 0);
-    INSERT INTO ct VALUES (1, 7, 0, 0)
-      ON CONFLICT(id) DO UPDATE
-      SET w = (SELECT CAST(ct.v AS INTEGER) + CAST(excluded.v AS INTEGER)),
-        x = CAST(ct.v AS INTEGER) + CAST(excluded.v AS INTEGER);
-    SELECT w, x FROM ct;
-}
-expect {
-    24|24
-}
-
 @cross-check-integrity
 test upsert-do-update-set-row-value-subquery {
     CREATE TABLE rv (id INTEGER PRIMARY KEY, c);

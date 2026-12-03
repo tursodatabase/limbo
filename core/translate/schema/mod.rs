@@ -1332,14 +1332,11 @@ pub fn translate_create_table(
     let normalized_tbl_name = normalize_ident(tbl_name.name.as_str());
     let mangled_tbl_name = resolver.mangle_name(namespace, &normalized_tbl_name);
 
-    // Gate array column types behind the experimental custom types flag.
     if !connection.experimental_custom_types_enabled() {
         if let ast::CreateTableBody::ColumnsAndConstraints { columns, .. } = &body {
             for col in columns {
                 if col.col_type.as_ref().is_some_and(|t| t.is_array()) {
-                    bail_parse_error!(
-                        "Array column types require --experimental-custom-types flag"
-                    );
+                    bail_parse_error!("Array column types are not supported in SQLite mode");
                 }
             }
         }

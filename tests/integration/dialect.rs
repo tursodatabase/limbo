@@ -730,6 +730,10 @@ impl Dialect for NoMinusForTextDialect {
         "no-minus-for-text"
     }
 
+    fn requires_custom_types(&self) -> bool {
+        true
+    }
+
     fn parse_internal(
         &self,
         sql: &str,
@@ -935,8 +939,7 @@ impl Dialect for NoMinusForTextDialect {
 
 #[test]
 fn dialect_chooses_the_values_of_an_in_list_that_read_no_column_together() {
-    let options = OpenOptions::new(Arc::new(NoMinusForTextDialect))
-        .db_opts(DatabaseOpts::new().with_custom_types(true));
+    let options = OpenOptions::new(Arc::new(NoMinusForTextDialect));
     let db = Database::open(Arc::new(MemoryIO::new()), ":memory:", options).unwrap();
     let conn = db
         .connect(ConnectOpts::new(SessionRole::Superuser))
@@ -962,8 +965,7 @@ fn dialect_chooses_the_values_of_an_in_list_that_read_no_column_together() {
 
 #[test]
 fn dialect_is_told_that_an_operand_is_an_enum() {
-    let options = OpenOptions::new(Arc::new(NoMinusForTextDialect))
-        .db_opts(DatabaseOpts::new().with_custom_types(true));
+    let options = OpenOptions::new(Arc::new(NoMinusForTextDialect));
     let db = Database::open(Arc::new(MemoryIO::new()), ":memory:", options).unwrap();
     let conn = db
         .connect(ConnectOpts::new(SessionRole::Superuser))
@@ -985,8 +987,7 @@ fn dialect_is_told_that_an_operand_is_an_enum() {
 
 #[test]
 fn dialect_refuses_an_operator_by_the_types_of_its_operands() {
-    let options = OpenOptions::new(Arc::new(NoMinusForTextDialect))
-        .db_opts(DatabaseOpts::new().with_custom_types(true));
+    let options = OpenOptions::new(Arc::new(NoMinusForTextDialect));
     let db = Database::open(Arc::new(MemoryIO::new()), ":memory:", options).unwrap();
     let conn = db
         .connect(ConnectOpts::new(SessionRole::Superuser))
@@ -2225,6 +2226,10 @@ impl<C: turso_core::Catalog + 'static> Dialect for DialectWithCatalog<C> {
         "catalog-test"
     }
 
+    fn requires_custom_types(&self) -> bool {
+        true
+    }
+
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
         SqliteDialect.parse(sql)
     }
@@ -2459,7 +2464,7 @@ fn the_catalog_gets_new_and_dropped_types_and_domains() {
         },
         namespaces: false,
     });
-    let options = OpenOptions::new(dialect).db_opts(DatabaseOpts::new().with_custom_types(true));
+    let options = OpenOptions::new(dialect);
     let db = Database::open(Arc::new(MemoryIO::new()), ":memory:", options).unwrap();
     let conn = db
         .connect(ConnectOpts::new(SessionRole::Superuser))
