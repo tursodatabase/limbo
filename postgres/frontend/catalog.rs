@@ -281,7 +281,7 @@ impl Dialect for PostgresDialect {
         // random() is a native function (see functions.rs) because it returns
         // a double, not SQLite's integer. Skipping the builtin lets that one
         // be found.
-        if ["random", "concat", "concat_ws"]
+        if ["random", "concat", "concat_ws", "array_to_string"]
             .iter()
             .any(|native| name.eq_ignore_ascii_case(native))
         {
