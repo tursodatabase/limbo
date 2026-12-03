@@ -96,7 +96,7 @@ pub fn translate(
     // A receipt uses the normal INSERT path, but represents engine bookkeeping.
     // It must not publish application change counts or an SQL CDC record.
     let metadata_insert = matches!(&stmt, ast::Stmt::Insert { tbl_name, .. }
-        if insert::is_mvcc_metadata_insert(origin, tbl_name.name.as_str()));
+        if insert::is_engine_metadata_insert(origin, tbl_name.name.as_str()));
     let change_cnt_on = !metadata_insert
         && matches!(
             stmt,
