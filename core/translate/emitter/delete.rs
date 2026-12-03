@@ -727,50 +727,22 @@ fn emit_delete_row_common(
     let internal_id = unsafe { (*table_reference).internal_id };
     let table_name = unsafe { &*table_reference }.table.legacy_name();
 
-    // Phase 1: Before Delete - build parent key registers and handle NoAction/Restrict.
+    // Phase 1: Before Delete - cancel the violations of the row's own child
+    // keys, build parent key registers and handle NoAction/Restrict.
     // CASCADE/SetNull/SetDefault actions are prepared but deferred until after Delete.
-    let prepared_fk_actions = if connection.foreign_keys_enabled() {
-        let delete_namespace = unsafe { (*table_reference).namespace };
-        if let Some(table) = unsafe { &*table_reference }.btree() {
-            let prepared = if t_ctx
-                .resolver
-                .with_schema(delete_namespace.database_id, |s| {
-                    s.any_resolved_fks_referencing(delete_namespace.id, &table_name)
-                }) {
-                ForeignKeyActions::prepare_fk_delete_actions(
-                    program,
-                    &mut t_ctx.resolver,
-                    &table_name,
-                    main_table_cursor_id,
-                    rowid_reg,
-                    delete_namespace,
-                )?
-            } else {
-                ForeignKeyActions::default()
-            };
-            if t_ctx
-                .resolver
-                .with_schema(delete_namespace.database_id, |s| {
-                    s.has_child_fks(delete_namespace.id, &table_name)
-                })
-            {
-                emit_fk_child_decrement_on_delete(
-                    program,
-                    &table,
-                    &table_name,
-                    main_table_cursor_id,
-                    rowid_reg,
-                    delete_namespace,
-                    &t_ctx.resolver,
-                )?;
-            }
-            prepared
+    let prepared_fk_actions =
+        if connection.foreign_keys_enabled() && unsafe { &*table_reference }.btree().is_some() {
+            ForeignKeyActions::prepare_fk_delete_actions(
+                program,
+                &mut t_ctx.resolver,
+                &table_name,
+                main_table_cursor_id,
+                rowid_reg,
+                unsafe { (*table_reference).namespace },
+            )?
         } else {
             ForeignKeyActions::default()
-        }
-    } else {
-        ForeignKeyActions::default()
-    };
+        };
 
     if unsafe { &*table_reference }.virtual_table().is_some() {
         let conflict_action = 0u16;

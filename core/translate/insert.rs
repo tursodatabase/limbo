@@ -24,9 +24,9 @@ use crate::{
     sync::Arc,
     translate::{
         emitter::{
-            delete::emit_fk_child_decrement_on_delete, emit_cdc_autocommit_commit, emit_cdc_delete,
-            emit_cdc_insns, emit_cdc_patch_record, emit_check_constraints, emit_make_record,
-            prepare_cdc_if_necessary, OperationMode, Resolver,
+            emit_cdc_autocommit_commit, emit_cdc_delete, emit_cdc_insns, emit_cdc_patch_record,
+            emit_check_constraints, emit_make_record, prepare_cdc_if_necessary, OperationMode,
+            Resolver,
         },
         expand::{collect_subquery_table_refs_in_expr, plan_ctes_as_outer_refs},
         expr::{
@@ -4379,31 +4379,18 @@ fn emit_replace_delete_conflicting_row(
         target_pc: ctx.halt_label,
     });
 
-    // Phase 1: Before Delete - build parent key registers and handle NoAction/Restrict.
+    // Phase 1: Before Delete - cancel the violations of the row's own child
+    // keys, build parent key registers and handle NoAction/Restrict.
     // CASCADE/SetNull/SetDefault actions are prepared but deferred until after Delete.
     let prepared_fk_actions = if connection.foreign_keys_enabled() {
-        let prepared = ForeignKeyActions::prepare_fk_delete_actions(
+        ForeignKeyActions::prepare_fk_delete_actions(
             program,
             resolver,
             &ctx.table.name.to_ascii_lowercase(),
             ctx.cursor_id,
             ctx.conflict_rowid_reg,
             ctx.namespace,
-        )?;
-        if resolver.with_schema(ctx.namespace.database_id, |s| {
-            s.has_child_fks(ctx.namespace.id, ctx.table.name.as_str())
-        }) {
-            emit_fk_child_decrement_on_delete(
-                program,
-                ctx.table.as_ref(),
-                ctx.table.name.as_str(),
-                ctx.cursor_id,
-                ctx.conflict_rowid_reg,
-                ctx.namespace,
-                resolver,
-            )?;
-        }
-        prepared
+        )?
     } else {
         ForeignKeyActions::default()
     };

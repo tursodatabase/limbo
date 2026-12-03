@@ -125,17 +125,17 @@ addr  opcode               p1  p2  p3  p4                 p5  comment
   15    Null                0   7   0                      0  r[7]=NULL
   16    Variable            2   8   0                      0  r[8]=parameter(2)
   17    Affinity            7   2   0                      0  r[7..9] = D, D
-  18    FkIfZero           30   0   0                      0
-  19    RowId               1   9   0                      0  r[9]=child_cascade.rowid
+  18    RowId               1   9   0                      0  r[9]=child_cascade.rowid
+  19    FkIfZero           30   0   0                      0
   20    Column              1   1  10                      0  r[10]=child_cascade.pk
   21    IsNull             10  30   0                      0  if (r[10]==NULL) goto 30
   22    OpenRead            2   3   0  k(2,B)              0  =sqlite_autoindex_parent_1, root=3, iDb=0
   23    Copy               10  11   0                      0  r[11]=r[10]
   24    Affinity           11   1   0                      0  r[11..12] = D
   25    Found               2  29  11                      0  if found goto 29
-  26    FkIfZero           28   0   0                      0
-  27    FkCounter          -1   0   0                      0
-  28    Goto                0  29   0                      0
+  26    Close               2   0   0                      0
+  27    FkIfZero           29   0   0                      0
+  28    FkCounter          -1   0   0                      0
   29    Close               2   0   0                      0
   30    IsNull              8  39   0                      0  if (r[8]==NULL) goto 39
   31    OpenRead            3   3   0  k(2,B)              0  =sqlite_autoindex_parent_1, root=3, iDb=0

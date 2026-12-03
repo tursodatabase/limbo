@@ -6,7 +6,8 @@ use super::{
 use crate::alloc::StatementAllocationSite;
 use crate::namespace::NamespaceRef;
 use crate::translate::emitter::{
-    delete::emit_fk_child_decrement_for_key, emit_columns_and_dependencies,
+    delete::{emit_fk_child_decrement_for_key, emit_fk_child_decrement_on_delete},
+    emit_columns_and_dependencies,
 };
 use crate::translate::expr::{emit_constraint_values_decode, emit_stored_column};
 use crate::translate::plan::ColumnMask;
@@ -976,10 +977,14 @@ fn build_parent_key(
     Ok(())
 }
 
-/// Child-side FK maintenance for UPDATE/UPSERT:
-/// If any FK columns of this child row changed:
-///  Pass 1 (OLD tuple): if OLD is non-NULL and parent is missing: decrement deferred counter (guarded).
-///  Pass 2 (NEW tuple): if NEW is non-NULL and parent is missing: immediate error or deferred(+1).
+/// Child-side FK maintenance for UPDATE/UPSERT, for each FK whose child columns change:
+///  Pass 1 (OLD tuple): if OLD is non-NULL and parent is missing: decrement the counter (guarded).
+///  Pass 2 (NEW tuple): if NEW is non-NULL and parent is missing: increment the counter.
+///
+/// Pass 1 runs for every FK before pass 2 runs for any FK, as SQLite's
+/// `sqlite3FkCheck` runs for the OLD row before it runs for the NEW row. A
+/// decrement in pass 1 can then never cancel a violation that pass 2 counts
+/// for the same row.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_fk_child_update_counters(
     program: &mut ProgramBuilder,
@@ -995,44 +1000,6 @@ pub fn emit_fk_child_update_counters(
     layout: &ColumnLayout,
 ) -> Result<()> {
     let database_id = namespace.database_id;
-    // Helper: materialize OLD FK column values.
-    // Returns (dml_ctx, fk_col_positions, null_skip_label).
-    // The null_skip_label is unresolved and must be resolved by the caller after the FK check
-    // block, so that when any OLD column is NULL the entire FK check is skipped.
-    let load_old_fk_values = |program: &mut ProgramBuilder,
-                              fk_cols: &[String]|
-     -> Result<Option<(DmlColumnContext, Vec<usize>, BranchOffset)>> {
-        let null_skip_label = program.allocate_label();
-
-        let old_rowid_reg = program.alloc_register();
-        program.emit_insn(Insn::RowId {
-            cursor_id: child_cursor_id,
-            dest: old_rowid_reg,
-        });
-
-        let fk_col_positions: Vec<usize> = fk_cols
-            .iter()
-            .filter_map(|col_name| child_tbl.get_column(col_name).map(|(pos, _)| pos))
-            .collect();
-
-        let dml_ctx = emit_columns_and_dependencies(
-            program,
-            child_tbl,
-            child_cursor_id,
-            old_rowid_reg,
-            fk_col_positions.clone(),
-            resolver,
-        )?;
-
-        for &pos in &fk_col_positions {
-            program.emit_insn(Insn::IsNull {
-                reg: dml_ctx.to_column_reg(pos),
-                target_pc: null_skip_label,
-            });
-        }
-
-        Ok(Some((dml_ctx, fk_col_positions, null_skip_label)))
-    };
 
     let child_key_changed = child_tbl
         .foreign_keys
@@ -1042,113 +1009,36 @@ pub fn emit_fk_child_update_counters(
         return Ok(());
     }
 
-    for fk_ref in resolver.with_schema(database_id, |s| {
+    let mut fk_refs = resolver.with_schema(database_id, |s| {
         s.resolved_fks_for_child(namespace.id, child_table_name, Some(updated_cols))
-    })? {
-        if !fk_ref.child_key_changed(updated_cols, child_tbl) {
-            continue;
-        }
+    })?;
+    fk_refs.retain(|fk_ref| fk_ref.child_key_changed(updated_cols, child_tbl));
+    if fk_refs.is_empty() {
+        return Ok(());
+    }
 
+    // Pass 1: OLD tuple handling
+    let old_rowid_reg = program.alloc_register();
+    program.emit_insn(Insn::RowId {
+        cursor_id: child_cursor_id,
+        dest: old_rowid_reg,
+    });
+    for fk_ref in &fk_refs {
+        emit_fk_child_decrement_for_key(
+            program,
+            child_tbl,
+            child_cursor_id,
+            old_rowid_reg,
+            &fk_ref.fk,
+            Some(fk_ref),
+            database_id,
+            resolver,
+        )?;
+    }
+
+    for fk_ref in &fk_refs {
         let ncols = fk_ref.fk.child_columns.len();
         let is_deferred = resolver.fk_is_deferred(&fk_ref.fk);
-
-        // Pass 1: OLD tuple handling for both immediate and deferred FKs.
-        // Skip column reads and parent probes when the counter is already zero.
-        let pass1_skip = program.allocate_label();
-        program.emit_insn(Insn::FkIfZero {
-            deferred: is_deferred,
-            target_pc: pass1_skip,
-        });
-        if let Some((dml_ctx, fk_col_positions, null_skip)) =
-            load_old_fk_values(program, &fk_ref.fk.child_columns)?
-        {
-            if fk_ref.parent_uses_rowid {
-                // Parent key is rowid: probe parent table by rowid
-                let parent_tbl = resolver
-                    .with_schema(database_id, |s| {
-                        s.get_btree_table(
-                            fk_ref.fk.parent_namespace,
-                            fk_ref.fk.parent_table.as_str(),
-                        )
-                    })
-                    .expect("parent btree");
-                let pcur = open_read_table(program, &parent_tbl, database_id);
-
-                // first FK col is the rowid value
-                let rid = program.alloc_register();
-                program.emit_insn(Insn::Copy {
-                    src_reg: dml_ctx.to_column_reg(fk_col_positions[0]),
-                    dst_reg: rid,
-                    extra_amount: 0,
-                });
-
-                // If NOT exists => decrement
-                let miss = program.allocate_label();
-                program.emit_insn(Insn::MustBeInt {
-                    reg: rid,
-                    target_pc: Some(miss),
-                });
-                program.emit_insn(Insn::NotExists {
-                    cursor: pcur,
-                    rowid_reg: rid,
-                    target_pc: miss,
-                });
-                // found: close & continue
-                let join = program.allocate_label();
-                program.emit_insn(Insn::Close { cursor_id: pcur });
-                program.emit_insn(Insn::Goto { target_pc: join });
-
-                // missing: guarded decrement
-                program.preassign_label_to_next_insn(miss);
-                program.emit_insn(Insn::Close { cursor_id: pcur });
-                let skip = program.allocate_label();
-                emit_guarded_fk_decrement(program, skip, is_deferred);
-                program.preassign_label_to_next_insn(skip);
-
-                program.preassign_label_to_next_insn(join);
-            } else {
-                // Parent key is a unique index: use index probe
-                let parent_tbl = resolver
-                    .with_schema(database_id, |s| {
-                        s.get_btree_table(
-                            fk_ref.fk.parent_namespace,
-                            fk_ref.fk.parent_table.as_str(),
-                        )
-                    })
-                    .expect("parent btree");
-                let idx = fk_ref
-                    .parent_unique_index
-                    .as_ref()
-                    .expect("parent unique index required");
-                let icur = open_read_index(program, idx, database_id);
-
-                let probe = copy_context_columns_with_affinity(
-                    program,
-                    &dml_ctx,
-                    &fk_col_positions,
-                    idx,
-                    &parent_tbl,
-                );
-                // Found: nothing; Not found: guarded decrement
-                index_probe(
-                    program,
-                    icur,
-                    probe,
-                    ncols,
-                    |_p| Ok(()),
-                    |p| {
-                        let skip = p.allocate_label();
-                        emit_guarded_fk_decrement(p, skip, is_deferred);
-                        p.preassign_label_to_next_insn(skip);
-                        Ok(())
-                    },
-                )?;
-            }
-            // Resolve the null skip label after the FK check block so that
-            // when any OLD column is NULL, the entire check is bypassed.
-            program.preassign_label_to_next_insn(null_skip);
-        }
-        program.preassign_label_to_next_insn(pass1_skip);
 
         // Pass 2: NEW tuple handling
         let fk_ok = program.allocate_label();
@@ -1970,10 +1860,21 @@ impl<T> Default for ForeignKeyActions<T> {
 }
 
 impl ForeignKeyActions<PreparedFkDeleteAction> {
-    /// Phase 1 of FK delete actions: build parent keys into registers and handle
-    /// NoAction/Restrict checks. Returns prepared actions for CASCADE/SetNull/
-    /// SetDefault that must be fired AFTER the parent row is deleted (step 4 per
-    /// SQLite docs: delete parent row first, then perform FK cascade actions).
+    /// The foreign key work that comes before the delete of a row, in the
+    /// order of SQLite's `sqlite3FkCheck`:
+    ///
+    /// 1. For each foreign key of the row's own table, cancel the violation
+    ///    of the row when its parent is missing.
+    /// 2. For each foreign key that references the table, count the child
+    ///    rows that the delete leaves without a parent. RESTRICT fails at
+    ///    once.
+    ///
+    /// In this order, a row that was missing its parent before the statement
+    /// cannot cancel a violation that its own delete counts.
+    ///
+    /// Returns the prepared CASCADE/SetNull/SetDefault actions, which must be
+    /// fired AFTER the row is deleted (step 4 per SQLite docs: delete parent
+    /// row first, then perform FK cascade actions).
     pub fn prepare_fk_delete_actions(
         program: &mut ProgramBuilder,
         resolver: &mut Resolver,
@@ -1988,6 +1889,16 @@ impl ForeignKeyActions<PreparedFkDeleteAction> {
                 s.get_btree_table(namespace.id, parent_table_name)
             })
             .ok_or_else(|| LimboError::InternalError("parent not btree".into()))?;
+
+        emit_fk_child_decrement_on_delete(
+            program,
+            &parent_bt,
+            parent_table_name,
+            parent_cursor_id,
+            parent_rowid_reg,
+            namespace,
+            resolver,
+        )?;
 
         let mut prepared = Vec::new();
 

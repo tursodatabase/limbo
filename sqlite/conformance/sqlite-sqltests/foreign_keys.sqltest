@@ -6399,3 +6399,82 @@ test fk-update-or-replace-leaves-child-of-old-key {
 expect error {
     FOREIGN KEY constraint failed
 }
+
+# A row that was missing its parent before the statement (written with foreign
+# keys off) must not cancel a violation that the same row causes. Like SQLite,
+# a row cancels the violations of its old keys before it counts new ones.
+@cross-check-integrity
+test fk-update-of-orphan-row-checks-new-key {
+    CREATE TABLE p1(id INTEGER PRIMARY KEY);
+    CREATE TABLE p2(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(a REFERENCES p1(id), b REFERENCES p2(id));
+    INSERT INTO p1 VALUES (1);
+    INSERT INTO p2 VALUES (1);
+    INSERT INTO c VALUES (1, 99);
+    PRAGMA foreign_keys=ON;
+    UPDATE c SET a = 999, b = 1;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+@cross-check-integrity
+test fk-upsert-of-orphan-row-checks-new-key {
+    CREATE TABLE p1(id INTEGER PRIMARY KEY);
+    CREATE TABLE p2(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(k INTEGER PRIMARY KEY, a REFERENCES p1(id), b REFERENCES p2(id));
+    INSERT INTO p1 VALUES (1);
+    INSERT INTO p2 VALUES (1);
+    INSERT INTO c VALUES (1, 1, 99);
+    PRAGMA foreign_keys=ON;
+    INSERT INTO c VALUES (1, 0, 0) ON CONFLICT(k) DO UPDATE SET a = 999, b = 1;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+@cross-check-integrity
+test fk-delete-of-orphan-row-checks-its-children {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES t(id));
+    INSERT INTO t VALUES (5, 99), (6, 5);
+    PRAGMA foreign_keys=ON;
+    DELETE FROM t WHERE id = 5;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+# Row 4 moves its key away from row 22, which references it.
+@cross-check-integrity
+test fk-update-of-orphan-row-checks-its-children {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES t(id));
+    INSERT INTO t VALUES (22, 4), (4, 2);
+    PRAGMA foreign_keys=ON;
+    UPDATE t SET id = id + 10, parent = parent + 10;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+# REPLACE deletes row 5, which row 6 references.
+@cross-check-integrity
+test fk-insert-or-replace-of-orphan-row-checks-its-children {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, u INT UNIQUE, parent INT REFERENCES t(id));
+    INSERT INTO t VALUES (5, 1, 99), (6, 2, 5);
+    PRAGMA foreign_keys=ON;
+    INSERT OR REPLACE INTO t VALUES (7, 1, NULL);
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+@cross-check-integrity
+test fk-update-or-replace-of-orphan-row-checks-its-children {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, u INT UNIQUE, parent INT REFERENCES t(id));
+    INSERT INTO t VALUES (5, 1, 99), (6, 2, 5), (8, 3, NULL);
+    PRAGMA foreign_keys=ON;
+    UPDATE OR REPLACE t SET u = 1 WHERE id = 8;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
