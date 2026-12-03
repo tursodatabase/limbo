@@ -76,6 +76,19 @@ expect @js {
     2|0
 }
 
+# The type check of a STRICT table turns the negative zero into zero before a
+# CHECK reads the value.
+@requires strict "uses STRICT tables"
+test float-strict-real-column-check-reads-zero-without-its-sign {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, x REAL CHECK (atan2(0.0, x) = 0)) STRICT;
+    INSERT INTO t VALUES (1, -0.0);
+    UPDATE t SET x = -0.0;
+    SELECT count(*) FROM t;
+}
+expect {
+    1
+}
+
 test float-arithmetic-that-gives-nan-gives-null {
     CREATE TABLE t(x);
     INSERT INTO t VALUES (1e999), (-1e999);

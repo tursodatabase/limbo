@@ -313,6 +313,27 @@ impl Dialect for PostgresDialect {
         crate::operators::choose_operator(op, &operands())
     }
 
+    fn choose_common_type(
+        &self,
+        results: &dyn Fn() -> Vec<turso_core::dialect::OperandType>,
+    ) -> Result<Option<turso_core::ast::Type>> {
+        Ok(
+            crate::operators::common_float_type(&results()).map(|float| turso_core::ast::Type {
+                name: float.to_string(),
+                size: None,
+                array_dimensions: 0,
+            }),
+        )
+    }
+
+    fn choose_function(
+        &self,
+        name: &str,
+        args: &dyn Fn() -> Vec<turso_core::dialect::OperandType>,
+    ) -> Result<turso_core::dialect::FunctionChoice> {
+        crate::function_choice::choose_function(name, args)
+    }
+
     fn choose_list_operator(
         &self,
         op: &str,
@@ -333,7 +354,16 @@ impl Dialect for PostgresDialect {
     }
 
     fn undefined_operator_error(&self, op: &str, operand_types: &[String]) -> LimboError {
-        let names: Vec<&str> = operand_types.iter().map(String::as_str).collect();
+        let names: Vec<String> = operand_types
+            .iter()
+            .map(|name| {
+                pg_type_oid(name).map_or_else(
+                    || name.clone(),
+                    |oid| crate::functions::format_type(oid, -1),
+                )
+            })
+            .collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
         crate::functions::undefined_operator_of(op, &names)
     }
 
@@ -524,6 +554,10 @@ impl Dialect for PostgresDialect {
     }
 
     /// FIXME(registered-types): Core types the columns of the new table with the storage types of the engine. A column of a type that converts values is refused here. A copy of a smallint, integer, bigint or varchar(n) column is accepted, because its values stay what they are, but it is a plain column: it loses the range or length check, and a copied key is not described as its type. A CREATE TABLE AS that gives each column the registered type of its expression replaces this.
+    fn ctas_declares_registered_types(&self) -> bool {
+        true
+    }
+
     fn check_ctas_column_type(&self, column: &str, type_name: Option<&str>) -> Result<()> {
         let sqlstate = turso_pg_parser::sqlstate::SQLSTATE_FEATURE_NOT_SUPPORTED;
         Err(match type_name {
@@ -556,9 +590,8 @@ impl Dialect for PostgresDialect {
         true
     }
 
-    // FIXME(registered-types): float4 and float8 are the REAL of the engine and have no registered type, so their input, casts and operators do not read NaN. PostgreSQL keeps NaN in both types. Answer true when float4 and float8 are registered types.
     fn nan_is_a_value(&self) -> bool {
-        false
+        true
     }
 
     fn add_column_computes_default_for_existing_rows(&self) -> bool {
@@ -5654,6 +5687,244 @@ mod tests {
             am[18].as_int(),
             Some(builtin_catalog_columns(&schema, "pg_am").len() as i64)
         );
+    }
+
+    #[test]
+    fn nan_survives_postgres_registers_and_sorting() {
+        use turso_core::function::ExternalFunc;
+        use turso_core::native_ext::FunctionArity;
+        let db = Database::open(
+            Arc::new(turso_core::MemoryIO::new()),
+            ":memory:",
+            OpenOptions::new(Arc::new(PostgresDialect)).extension_function(
+                ExternalFunc::new_native_scalar(
+                    "test_nan".into(),
+                    FunctionArity::Exact(0),
+                    false,
+                    TestNan,
+                )
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        let rows = conn
+            .prepare("SELECT test_nan(), test_nan() IS NULL")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert!(rows[0][0].is_nan());
+        assert_eq!(rows[0][1], Value::from_i64(0));
+
+        // UNION and ORDER BY encode and decode temporary records. The NaN
+        // must survive both routes and sort after finite numbers.
+        for sql in [
+            "SELECT $1 AS v UNION ALL SELECT $2 ORDER BY v",
+            "SELECT $1 AS v UNION SELECT $2 ORDER BY v",
+        ] {
+            let mut stmt = conn.prepare(sql).unwrap();
+            stmt.bind_at(
+                std::num::NonZeroUsize::new(1).unwrap(),
+                Value::from_f64(f64::NAN),
+            )
+            .unwrap();
+            stmt.bind_at(
+                std::num::NonZeroUsize::new(2).unwrap(),
+                Value::from_f64(1.5),
+            )
+            .unwrap();
+            let rows = stmt.run_collect_rows().unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0][0], Value::from_f64(1.5));
+            assert!(rows[1][0].is_nan(), "{sql}: {rows:?}");
+        }
+        for bits in [
+            0xfff8_0000_0000_0001,
+            0x7ff0_0000_0000_0001,
+            0x7fff_ffff_ffff_ffff,
+        ] {
+            for (direction, expected) in [("ASC", [0, 1, 2]), ("DESC", [1, 2, 0])] {
+                let sql = format!("SELECT id FROM (SELECT $1 AS v, 2 AS id UNION ALL SELECT $2, 1 UNION ALL SELECT $3, 0) AS t ORDER BY v {direction}, id");
+                let mut stmt = conn.prepare(&sql).unwrap();
+                for (index, value) in [f64::from_bits(bits), f64::NAN, f64::INFINITY]
+                    .into_iter()
+                    .enumerate()
+                {
+                    stmt.bind_at(
+                        std::num::NonZeroUsize::new(index + 1).unwrap(),
+                        Value::from_f64(value),
+                    )
+                    .unwrap();
+                }
+                assert_eq!(
+                    stmt.run_collect_rows().unwrap(),
+                    expected.map(|id| vec![Value::from_i64(id)])
+                );
+            }
+            for sql in [
+                "SELECT count(*) FROM (SELECT $1 AS v UNION SELECT $2) AS t",
+                "SELECT ARRAY[$1] = ARRAY[$2]",
+                "SELECT ARRAY[$1] <> ARRAY[NULL]",
+            ] {
+                let mut stmt = conn.prepare(sql).unwrap();
+                stmt.bind_at(
+                    std::num::NonZeroUsize::new(1).unwrap(),
+                    Value::from_f64(f64::from_bits(bits)),
+                )
+                .unwrap();
+                if sql.contains("$2") {
+                    stmt.bind_at(
+                        std::num::NonZeroUsize::new(2).unwrap(),
+                        Value::from_f64(f64::NAN),
+                    )
+                    .unwrap();
+                }
+                assert_eq!(
+                    stmt.run_collect_rows().unwrap(),
+                    vec![vec![Value::from_i64(1)]],
+                    "{sql}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_stored_nan_is_read_back_as_a_nan() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("stored-nan.db");
+        let io = Arc::new(PlatformIO::new().unwrap());
+        let nan = "'Infinity'::float8 - 'Infinity'::float8";
+        for reopen in [false, true] {
+            let db = crate::session::open_database_with_io(
+                io.clone(),
+                path.to_str().unwrap(),
+                crate::OpenFlags::default(),
+                crate::DatabaseOpts::new(),
+            )
+            .unwrap();
+            let conn = connect_with_public(&db);
+            if !reopen {
+                conn.execute("CREATE TABLE t(id int PRIMARY KEY, x float8)")
+                    .unwrap();
+                conn.execute("CREATE UNIQUE INDEX t_x ON t(x)").unwrap();
+                conn.execute(format!(
+                    "INSERT INTO t VALUES (1, {nan}), (2, 1.5), (3, 'Infinity'::float8)"
+                ))
+                .unwrap();
+            }
+            let ids = |sql: &str| -> Vec<Value> {
+                conn.prepare(sql)
+                    .unwrap()
+                    .run_collect_rows()
+                    .unwrap()
+                    .into_iter()
+                    .map(|mut row| row.remove(0))
+                    .collect()
+            };
+            let [nan_row, number, infinity] = [1, 2, 3].map(Value::from_i64);
+            assert_eq!(
+                ids("SELECT id FROM t ORDER BY x DESC"),
+                [nan_row.clone(), infinity, number]
+            );
+            assert_eq!(
+                ids(&format!("SELECT id FROM t WHERE x = {nan}")),
+                [nan_row.clone()]
+            );
+            assert!(ids("SELECT id FROM t WHERE x IS NULL").is_empty());
+            assert!(ids("SELECT x FROM t WHERE id = 1")[0].is_nan());
+            assert!(conn
+                .execute(format!("INSERT INTO t VALUES (4, -({nan}))"))
+                .is_err());
+            if reopen {
+                conn.execute(format!("DELETE FROM t WHERE x = {nan}"))
+                    .unwrap();
+                assert_eq!(ids("SELECT count(*) FROM t"), [Value::from_i64(2)]);
+            }
+        }
+    }
+
+    #[test]
+    fn array_orderings_survive_postgres_schema_reload() {
+        use std::num::NonZeroUsize;
+        use turso_core::types::ImmutableRecord;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("array-orderings.db");
+        let io = Arc::new(PlatformIO::new().unwrap());
+        let array = |value| {
+            Value::Blob(
+                ImmutableRecord::from_values(&[value], 1)
+                    .unwrap()
+                    .into_payload(),
+            )
+        };
+        let nan = array(Value::from_f64(f64::NAN));
+        let null = array(Value::Null);
+        for reopen in [false, true] {
+            let db = crate::session::open_database_with_io(
+                io.clone(),
+                path.to_str().unwrap(),
+                crate::OpenFlags::default(),
+                crate::DatabaseOpts::new().with_custom_types(true),
+            )
+            .unwrap();
+            let conn = connect_with_public(&db);
+            if !reopen {
+                conn.execute("CREATE TABLE t(a integer[])").unwrap();
+                conn.execute("CREATE INDEX t_a ON t(a)").unwrap();
+            }
+            let schema = conn.current_schema();
+            let namespace = schema.namespace_named("public").unwrap();
+            let index = schema.get_index(namespace, "t", "t_a").unwrap();
+            // Index metadata must select the same array order after reloading SQL.
+            assert_eq!(
+                index.columns[0]
+                    .collation
+                    .compare(nan.as_ref(), null.as_ref()),
+                std::cmp::Ordering::Less,
+            );
+            // A bound blob bypasses array construction. Its elements still use
+            // the order selected by the expression's type.
+            for (sql, expected) in [
+                ("SELECT $1 <> ARRAY[NULL]", 1),
+                (
+                    "SELECT count(DISTINCT a) FROM (VALUES ($1), (ARRAY[NULL])) AS t(a)",
+                    2,
+                ),
+            ] {
+                let mut stmt = conn.prepare(sql).unwrap();
+                stmt.bind_at(NonZeroUsize::new(1).unwrap(), nan.clone())
+                    .unwrap();
+                assert_eq!(
+                    stmt.run_collect_rows().unwrap(),
+                    vec![vec![Value::from_i64(expected)]],
+                    "{sql}"
+                );
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct TestNan;
+
+    impl turso_core::native_ext::ScalarFunction for TestNan {
+        type Call = Self;
+        fn create_call(&self) -> Result<Self> {
+            Ok(*self)
+        }
+    }
+
+    impl turso_core::native_ext::ScalarCall for TestNan {
+        type Output = f64;
+        fn step(
+            &mut self,
+            _context: &ScalarFuncContext<'_>,
+            _args: &[Register],
+        ) -> turso_core::types::IOResultOr<f64> {
+            Ok(IOResult::Done(f64::NAN))
+        }
     }
 
     #[test]

@@ -1057,6 +1057,8 @@ fn derive_ctas_schema(
             .map(|arms| compound_column_affinity(arms, column_index, resolver).short_type_name())
             .unwrap_or_else(|| col.declared_type(table_refs, resolver));
 
+        let ty = registered_type_to_declare(&plan, column_index, resolver, connection)
+            .unwrap_or_else(|| ty.to_string());
         let quoted = quote_identifier(name);
         if ty.is_empty() {
             sql_parts.push(quoted);
@@ -1068,7 +1070,7 @@ fn derive_ctas_schema(
             None
         } else {
             Some(ast::Type {
-                name: ty.to_string(),
+                name: ty,
                 size: None,
                 array_dimensions: 0,
             })
@@ -1086,6 +1088,29 @@ fn derive_ctas_schema(
         schema_sql: format!("CREATE TABLE {table_name_in_sql}({})", sql_parts.join(",")),
     };
     Ok((info, col_defs))
+}
+
+/// The name of the registered type to declare for result column `column`
+/// when the dialect keeps the type of a column in CREATE TABLE AS. A type that
+/// changes the stored value is not kept: [check_ctas_column_types] asks the
+/// dialect about it.
+fn registered_type_to_declare(
+    plan: &Plan,
+    column: usize,
+    resolver: &Resolver,
+    connection: &Arc<Connection>,
+) -> Option<String> {
+    if !connection.dialect().ctas_declares_registered_types() {
+        return None;
+    }
+    match query_column_type(plan, column, resolver) {
+        ExprType::Custom { type_def, .. }
+            if type_def.is_builtin && !type_def.is_domain && !type_def.changes_stored_value() =>
+        {
+            Some(type_def.name.clone())
+        }
+        _ => None,
+    }
 }
 
 /// The new CTAS table types its columns with SQLite declared types, so the

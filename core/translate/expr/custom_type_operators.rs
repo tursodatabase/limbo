@@ -6,7 +6,9 @@
 //! Nothing is written into the expression tree.
 
 use super::*;
-use crate::dialect::{ChosenOperator, Dialect, EngineType, OperandType, OperatorChoice};
+use crate::dialect::{
+    ChosenOperator, Dialect, EngineType, FunctionChoice, OperandType, OperatorChoice,
+};
 use crate::function::Deterministic;
 use crate::schema::{OperatorArg, OperatorSignature, BINARY_OPERATORS, PREFIX_OPERATORS};
 use crate::translate::expr::expr_type::{
@@ -50,7 +52,9 @@ pub(crate) fn check_custom_operator(expr: &ast::Expr, env: &TypeEnv) -> Result<(
 /// Asks the dialect to choose the operator of each operator in `expr` and
 /// wraps each string literal operand in a CAST to the type the chosen
 /// operator takes, as PostgreSQL reads `1 = '1'` as `1 = '1'::int4`. The
-/// operators are listed in [operator_uses]. This runs once the columns of
+/// operators are listed in [operator_uses]. It asks the dialect to choose each
+/// function call too ([Dialect::choose_function]), and casts the arguments and
+/// replaces the function as the choice says. This runs once the columns of
 /// `expr` are bound and before the optimizer sees the operators.
 pub(crate) fn read_literal_operands(
     expr: &mut ast::Expr,
@@ -62,7 +66,33 @@ pub(crate) fn read_literal_operands(
     }
     let context = ExprContext::new(tables, resolver);
     let dialect = resolver.catalog.dialect.as_ref();
+    // The walk visits the call or CASE it has just wrapped in a CAST next, and
+    // the dialect chose that expression already.
+    let mut wrapped = false;
     walk_expr_mut(expr, &mut |expr: &mut ast::Expr| -> Result<WalkControl> {
+        let chosen_already = std::mem::take(&mut wrapped);
+        let cast_to = if chosen_already {
+            None
+        } else if let ast::Expr::FunctionCall { name, args, .. } = expr {
+            choose_function_call(name, args, &context, dialect)?
+        } else if let ast::Expr::Case {
+            when_then_pairs,
+            else_expr,
+            ..
+        } = expr
+        {
+            choose_case_type(when_then_pairs, else_expr.as_deref(), &context, dialect)?
+        } else {
+            None
+        };
+        if let Some(ty) = cast_to {
+            let wrapped_expr = std::mem::replace(expr, ast::Expr::Literal(ast::Literal::Null));
+            *expr = ast::Expr::Cast {
+                expr: Box::new(wrapped_expr),
+                type_name: Some(ty),
+            };
+            wrapped = true;
+        }
         let (mut operands, uses) = operator_uses(expr);
         let mut types = vec![None; operands.len()];
         {
@@ -85,6 +115,59 @@ pub(crate) fn read_literal_operands(
         Ok(WalkControl::Continue)
     })?;
     Ok(())
+}
+
+/// Asks the dialect for the type of the results of a CASE. Gives the type to
+/// cast the CASE to.
+fn choose_case_type(
+    when_then_pairs: &[(Box<ast::Expr>, Box<ast::Expr>)],
+    else_expr: Option<&ast::Expr>,
+    context: &ExprContext<'_, '_>,
+    dialect: &dyn Dialect,
+) -> Result<Option<ast::Type>> {
+    let env = context.type_env();
+    dialect.choose_common_type(&|| {
+        when_then_pairs
+            .iter()
+            .map(|(_, then)| then.as_ref())
+            .chain(else_expr)
+            .map(|result| operand_type(result, &env, OperandType::Untyped))
+            .collect()
+    })
+}
+
+/// Asks the dialect to choose the call of function `name` and applies the
+/// choice: the arguments it casts are wrapped in a CAST, and the function it
+/// replaces is renamed. Gives the type to cast the call to.
+fn choose_function_call(
+    name: &mut ast::Name,
+    args: &mut [Box<ast::Expr>],
+    context: &ExprContext<'_, '_>,
+    dialect: &dyn Dialect,
+) -> Result<Option<ast::Type>> {
+    let env = context.type_env();
+    let choice = dialect.choose_function(name.as_str(), &|| {
+        args.iter()
+            .map(|arg| operand_type(arg, &env, OperandType::Unnamed))
+            .collect()
+    })?;
+    let FunctionChoice::Chosen(chosen) = choice else {
+        return Ok(None);
+    };
+    if let Some(function) = chosen.function {
+        *name = ast::Name::exact(function);
+    }
+    for (arg, ty) in args.iter_mut().zip(chosen.cast_args) {
+        let Some(ty) = ty else {
+            continue;
+        };
+        let value = std::mem::replace(arg.as_mut(), ast::Expr::Literal(ast::Literal::Null));
+        **arg = ast::Expr::Cast {
+            expr: Box::new(value),
+            type_name: Some(ty),
+        };
+    }
+    Ok(chosen.cast_result)
 }
 
 /// Asks the dialect to choose the `=` of `lhs IN (SELECT rhs ...)`, where
