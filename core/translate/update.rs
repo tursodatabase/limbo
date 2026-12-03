@@ -4,9 +4,7 @@ use rustc_hash::FxHashMap as HashMap;
 use crate::alloc::TursoIteratorExt;
 use crate::ast::{self, Expr};
 use crate::namespace::NamespaceRef;
-use crate::schema::{
-    BTreeCharacteristics, BTreeTable, ColDef, Column, Type, EXPR_INDEX_SENTINEL, ROWID_SENTINEL,
-};
+use crate::schema::{ColDef, Column, Type, EXPR_INDEX_SENTINEL, ROWID_SENTINEL};
 use crate::security::policy::Command;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::{bind_names_and_subqueries, BindScope, QueryBindContext};
@@ -14,7 +12,6 @@ use crate::translate::expression_index::expression_index_column_usage;
 use crate::translate::plan::{ColumnMask, Operation};
 use crate::translate::planner::ROWID_STRS;
 use crate::translate::{roles, row_security};
-use crate::vdbe::builder::{CursorKey, CursorType};
 use crate::{
     bail_parse_error,
     schema::Table,
@@ -29,12 +26,12 @@ use super::emitter::update::set_value_sources;
 use super::expand::{parse_from, CteScope};
 use super::expr::process_returning_clause;
 use super::insert::column_default_expr;
-use super::optimizer::default_join_order;
 use super::optimizer::optimize_plan;
+use super::optimizer::write_set_plan;
 use super::plan::{
-    Aggregate, ColumnUsedMask, Distinctness, DmlSafety, EphemeralRowidMode, JoinInfo, JoinType,
-    JoinedTable, NonFromClauseSubquery, Plan, QueryDestination, ResultSetColumn, SelectPlan,
-    SubqueryOrigin, TableReferences, UpdatePlan, UpdateSetClause, WhereTerm, WriteSetPlan,
+    Aggregate, ColumnUsedMask, DmlSafety, JoinInfo, JoinType, JoinedTable, NonFromClauseSubquery,
+    Plan, ResultSetColumn, SubqueryOrigin, TableReferences, UpdatePlan, UpdateSetClause, WhereTerm,
+    WriteSetPlan,
 };
 use super::planner::{append_vtab_predicates_to_where_clause, bind_join_conditions, parse_where};
 use super::select::first_aggregate_without_over_clause;
@@ -723,22 +720,6 @@ fn build_update_from_select(
             )
         })
         .try_collect()?;
-    let scratch_table = Arc::new(BTreeTable::new(
-        0, // root_page, not relevant for ephemeral table definition
-        "ephemeral_scratch".to_string(),
-        crate::alloc::vec![],
-        columns,
-        BTreeCharacteristics::HAS_ROWID,
-        crate::alloc::vec![],
-        crate::alloc::vec![],
-        crate::alloc::vec![],
-        None,
-    ));
-    let cursor_id = program.alloc_cursor_id_keyed(
-        CursorKey::table(scratch_table_id),
-        CursorType::BTreeTable(scratch_table.clone()),
-    );
-
     let mut result_columns = Vec::with_capacity(set_clauses.len() + 1);
     for (idx, set_clause) in set_clauses.iter_mut().enumerate() {
         let scratch_column = Box::new(Expr::Column {
@@ -757,17 +738,6 @@ fn build_update_from_select(
             values_condition_type: None,
         });
     }
-    result_columns.push(ResultSetColumn {
-        expr: Expr::RowId {
-            database: None,
-            table: target_table.internal_id,
-        },
-        alias: None,
-        implicit_column_name: None,
-        written_name: None,
-        contains_aggregates: false,
-        values_condition_type: None,
-    });
 
     let mut table_references = from_tables.clone();
     let mut target_table = target_table.clone();
@@ -777,43 +747,25 @@ fn build_update_from_select(
         no_reorder: false,
         lateral: false,
     });
+    let target = target_table.internal_id;
     table_references.add_joined_table(target_table);
-    let mut select = SelectPlan {
-        join_order: default_join_order(&table_references),
+    let mut write_set_plan = write_set_plan(
+        program,
+        scratch_table_id,
+        columns,
         table_references,
         result_columns,
+        target,
         where_clause,
-        group_by: None,
-        order_by: vec![],
         aggregates,
-        limit: None,
-        query_destination: QueryDestination::EphemeralTable {
-            cursor_id,
-            table: scratch_table,
-            // Like SQLite's SRT_Upfrom, check every UPDATE ... FROM row.
-            rowid_mode: EphemeralRowidMode::FromResultColumns {
-                skip_null_key: true,
-            },
-        },
-        offset: None,
-        contains_constant_false_condition: false,
-        distinctness: Distinctness::NonDistinct,
-        values: vec![],
-        window: None,
-        input_cardinality_hint: None,
-        estimated_output_rows: None,
-        estimated_cost: None,
-        non_from_clause_subqueries: subqueries,
-        simple_aggregate: None,
-        codegen_error: None,
-    };
+        subqueries,
+        // Like SQLite's SRT_Upfrom, check every UPDATE ... FROM row.
+        true,
+    );
     // As for any SELECT: a subquery in the result columns that reads an
     // aggregate of this query runs after the aggregates are computed.
-    assign_select_subquery_eval_phases(&mut select)?;
-    Ok(WriteSetPlan {
-        select,
-        scratch_table_id,
-    })
+    assign_select_subquery_eval_phases(&mut write_set_plan.select)?;
+    Ok(write_set_plan)
 }
 
 /// Binds a SET value with `bind`, or each value of a `SET (a, b) = (x, y)`.

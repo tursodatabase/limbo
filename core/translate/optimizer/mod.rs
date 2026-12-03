@@ -1886,86 +1886,89 @@ pub(crate) fn collect_subquery_ids_from_exprs<'a>(
     Ok(ids)
 }
 
-/// Collect SubqueryResult IDs referenced in SET clause and RETURNING expressions.
-/// These subqueries must stay in the main update plan (evaluated during the update phase),
-/// not be moved to the ephemeral plan (which only collects rowids).
-fn collect_update_phase_subquery_ids(
-    plan: &UpdatePlan,
-) -> Result<BitSet<crate::ast::TableInternalId>> {
-    let mut ids = collect_subquery_ids_from_exprs(
-        plan.set_clauses
-            .iter()
-            .map(|set_clause| set_clause.expr.as_ref()),
-    )?;
-    ids.union_with(&collect_subquery_ids_from_exprs(
-        plan.returning
-            .iter()
-            .flat_map(|returning| returning.iter().map(|column| &column.expr)),
-    )?)?;
-    Ok(ids)
-}
-
 /// Build the SELECT that gathers the target rowids of a plain UPDATE before
 /// the mutating write loop runs, when the UPDATE needs a stable write set.
 fn build_update_write_set_plan(program: &mut ProgramBuilder, plan: &mut UpdatePlan) -> Result<()> {
+    // Only the WHERE subqueries move into the write-set SELECT. The SET and
+    // RETURNING subqueries run in the write loop.
+    let (write_set_subqueries, update_subqueries) = plan
+        .non_from_clause_subqueries
+        .drain(..)
+        .partition(|sq| sq.origin == SubqueryOrigin::DmlWhere);
+    plan.non_from_clause_subqueries = update_subqueries;
     let scratch_table_id = program.table_reference_counter.next();
-    let ephemeral_table = Arc::new(BTreeTable::new(
+    plan.write_set_plan = Some(write_set_plan(
+        program,
+        scratch_table_id,
+        std::iter::once((*ROWID_COLUMN).clone()).try_collect()?,
+        TableReferences::for_update_target(plan.target_table.clone(), &plan.from_tables),
+        vec![],
+        plan.target_table.internal_id,
+        std::mem::take(&mut plan.where_clause),
+        vec![],
+        write_set_subqueries,
+        false,
+    ));
+    Ok(())
+}
+
+/// Builds the write-set SELECT of an UPDATE. It reads `table_references` and
+/// writes a row with `result_columns` to a new scratch table with
+/// `columns` for each row that `where_clause` keeps, with the rowid of
+/// `target` as the key. `skip_null_key` skips a row whose key is NULL.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_set_plan(
+    program: &mut ProgramBuilder,
+    scratch_table_id: TableInternalId,
+    columns: crate::alloc::Vec<Column>,
+    table_references: TableReferences,
+    mut result_columns: Vec<ResultSetColumn>,
+    target: TableInternalId,
+    where_clause: Vec<WhereTerm>,
+    aggregates: Vec<super::plan::Aggregate>,
+    non_from_clause_subqueries: Vec<NonFromClauseSubquery>,
+    skip_null_key: bool,
+) -> WriteSetPlan {
+    let scratch_table = Arc::new(BTreeTable::new(
         0, // root_page, not relevant for ephemeral table definition
         "ephemeral_scratch".to_string(),
         crate::alloc::vec![],
-        std::iter::once((*ROWID_COLUMN).clone()).try_collect()?,
+        columns,
         BTreeCharacteristics::HAS_ROWID,
         crate::alloc::vec![],
         crate::alloc::vec![],
         crate::alloc::vec![],
         None,
     ));
-
-    let temp_cursor_id = program.alloc_cursor_id_keyed(
+    let cursor_id = program.alloc_cursor_id_keyed(
         CursorKey::table(scratch_table_id),
-        CursorType::BTreeTable(ephemeral_table.clone()),
+        CursorType::BTreeTable(scratch_table.clone()),
     );
-
-    let write_set_tables =
-        TableReferences::for_update_target(plan.target_table.clone(), &plan.from_tables);
-    let result_columns = vec![ResultSetColumn {
+    result_columns.push(ResultSetColumn {
         expr: Expr::RowId {
             database: None,
-            table: plan.target_table.internal_id,
+            table: target,
         },
         alias: None,
         implicit_column_name: None,
         written_name: None,
         contains_aggregates: false,
         values_condition_type: None,
-    }];
-
-    // Only the WHERE subqueries move into the write-set SELECT. The SET and
-    // RETURNING subqueries run in the write loop.
-    let ids_to_keep_in_main_plan = collect_update_phase_subquery_ids(plan)?;
-    let (update_subqueries, write_set_subqueries) = plan
-        .non_from_clause_subqueries
-        .drain(..)
-        .partition(|sq| ids_to_keep_in_main_plan.get(sq.internal_id));
-    plan.non_from_clause_subqueries = update_subqueries;
-
-    let join_order = default_join_order(&write_set_tables);
-    let write_set_select = SelectPlan {
-        table_references: write_set_tables,
+    });
+    let select = SelectPlan {
+        join_order: default_join_order(&table_references),
+        table_references,
         result_columns,
-        where_clause: std::mem::take(&mut plan.where_clause),
-        group_by: None,   // N/A
-        order_by: vec![], // N/A
-        aggregates: vec![],
-        limit: None, // N/A
+        where_clause,
+        group_by: None,
+        order_by: vec![],
+        aggregates,
+        limit: None,
         query_destination: QueryDestination::EphemeralTable {
-            cursor_id: temp_cursor_id,
-            table: ephemeral_table,
-            rowid_mode: EphemeralRowidMode::FromResultColumns {
-                skip_null_key: false,
-            },
+            cursor_id,
+            table: scratch_table,
+            rowid_mode: EphemeralRowidMode::FromResultColumns { skip_null_key },
         },
-        join_order,
         offset: None,
         contains_constant_false_condition: false,
         distinctness: super::plan::Distinctness::NonDistinct,
@@ -1974,18 +1977,17 @@ fn build_update_write_set_plan(program: &mut ProgramBuilder, plan: &mut UpdatePl
         input_cardinality_hint: None,
         estimated_output_rows: None,
         estimated_cost: None,
-        non_from_clause_subqueries: write_set_subqueries,
+        non_from_clause_subqueries,
         simple_aggregate: None,
         codegen_error: None,
     };
-    plan.write_set_plan = Some(WriteSetPlan {
-        select: write_set_select,
+    WriteSetPlan {
+        select,
         scratch_table_id,
-    });
-    Ok(())
+    }
 }
 
-pub(crate) fn default_join_order(table_references: &TableReferences) -> Vec<JoinOrderMember> {
+fn default_join_order(table_references: &TableReferences) -> Vec<JoinOrderMember> {
     table_references
         .joined_tables()
         .iter()
