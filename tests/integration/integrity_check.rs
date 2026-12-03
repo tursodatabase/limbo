@@ -1452,20 +1452,22 @@ fn test_autovacuum_incremental_pointer_map_pages() {
 /// Writes `value` at `offset` in the header of the SQLite database at `path`, and
 /// returns what SQLite and Turso report for `PRAGMA integrity_check`.
 #[cfg(not(feature = "checksum"))]
-fn integrity_check_after_header_write(
+fn integrity_check_after_header_writes(
     path: &std::path::Path,
-    offset: u64,
-    value: u32,
+    writes: &[(u64, u32)],
+    pragma: &str,
 ) -> (Vec<String>, Vec<String>) {
     let mut file = OpenOptions::new().write(true).open(path).unwrap();
-    file.seek(SeekFrom::Start(offset)).unwrap();
-    file.write_all(&value.to_be_bytes()).unwrap();
+    for (offset, value) in writes {
+        file.seek(SeekFrom::Start(*offset)).unwrap();
+        file.write_all(&value.to_be_bytes()).unwrap();
+    }
     file.sync_all().unwrap();
     drop(file);
 
     let sqlite_conn = rusqlite::Connection::open(path).unwrap();
     let sqlite_rows = sqlite_conn
-        .prepare("PRAGMA integrity_check")
+        .prepare(&format!("PRAGMA {pragma}"))
         .unwrap()
         .query_map([], |row| row.get::<_, String>(0))
         .unwrap()
@@ -1477,7 +1479,7 @@ fn integrity_check_after_header_write(
     let db = TempDatabase::new_with_existent_with_opts(path, opts);
     let conn = db.connect_limbo();
     let turso_rows = conn
-        .pragma_query("integrity_check")
+        .pragma_query(pragma)
         .unwrap()
         .into_iter()
         .flatten()
@@ -1498,7 +1500,7 @@ fn test_integrity_check_largest_root_page_mismatch() {
         .unwrap();
     drop(conn);
 
-    let (sqlite, turso) = integrity_check_after_header_write(&path, 52, 9);
+    let (sqlite, turso) = integrity_check_after_header_writes(&path, &[(52, 9)], "integrity_check");
     assert_eq!(
         sqlite,
         vec!["*** in database main ***\nmax rootpage (4) disagrees with header (9)"]
@@ -1517,10 +1519,82 @@ fn test_integrity_check_incremental_vacuum_without_autovacuum() {
     conn.execute_batch("CREATE TABLE t(x);").unwrap();
     drop(conn);
 
-    let (sqlite, turso) = integrity_check_after_header_write(&path, 64, 1);
+    let (sqlite, turso) = integrity_check_after_header_writes(&path, &[(64, 1)], "integrity_check");
     assert_eq!(
         sqlite,
         vec!["*** in database main ***\nincremental_vacuum enabled with a max rootpage of zero"]
+    );
+    assert_eq!(turso, sqlite);
+}
+
+/// As in SQLite, the freelist errors come before the errors in the auto-vacuum
+/// fields of the header, so an error limit keeps the freelist errors.
+#[cfg(not(feature = "checksum"))]
+#[test]
+fn test_integrity_check_freelist_error_before_header_error() {
+    for (pragma, expected) in [
+        (
+            "integrity_check",
+            "*** in database main ***\nFreelist: size is 2 but should be 1\nmax rootpage (3) disagrees with header (9)",
+        ),
+        (
+            "integrity_check(1)",
+            "*** in database main ***\nFreelist: size is 2 but should be 1",
+        ),
+    ] {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("test.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "PRAGMA auto_vacuum=INCREMENTAL; CREATE TABLE t(x);
+             INSERT INTO t VALUES (randomblob(9000)); DELETE FROM t;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let (sqlite, turso) =
+            integrity_check_after_header_writes(&path, &[(52, 9), (36, 1)], pragma);
+        assert_eq!(sqlite, vec![expected], "{pragma}");
+        assert_eq!(turso, sqlite, "{pragma}");
+    }
+}
+
+/// As in SQLite, the freelist count error comes before the b-tree errors, so an
+/// error limit keeps it.
+#[cfg(not(feature = "checksum"))]
+#[test]
+fn test_integrity_check_freelist_count_error_before_btree_error() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("test.db");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE u(x); INSERT INTO u VALUES (randomblob(9000)); DROP TABLE u;
+         CREATE TABLE t(x); INSERT INTO t VALUES (1), (2);",
+    )
+    .unwrap();
+    drop(conn);
+
+    // Give the first cell of the leaf page 2 (table t) the rowid 9, so that the
+    // rowids are out of order.
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    let page_start = 4096;
+    let mut cell_pointer = [0u8; 2];
+    file.seek(SeekFrom::Start(page_start + 8)).unwrap();
+    file.read_exact(&mut cell_pointer).unwrap();
+    let cell_start = page_start + u64::from(u16::from_be_bytes(cell_pointer));
+    file.seek(SeekFrom::Start(cell_start + 1)).unwrap();
+    file.write_all(&[9]).unwrap();
+    drop(file);
+
+    let (sqlite, turso) =
+        integrity_check_after_header_writes(&path, &[(36, 7)], "integrity_check(1)");
+    assert_eq!(
+        sqlite,
+        vec!["*** in database main ***\nFreelist: size is 2 but should be 7"]
     );
     assert_eq!(turso, sqlite);
 }

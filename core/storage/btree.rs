@@ -11567,6 +11567,9 @@ mod tests {
                 current_root_idx: 0,
                 current_dropped_idx: 0,
                 state: IntegrityCheckState::new(0),
+                freelist_checked: false,
+                largest_root_page: 0,
+                incremental_vacuum: 0,
             };
         let crate::vdbe::execute::OpIntegrityCheckState::CheckingBTreeStructure { errors, .. } =
             op_integrity_check
