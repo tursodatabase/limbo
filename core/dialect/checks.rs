@@ -15,6 +15,15 @@ pub trait DialectChecks {
     /// Checks whether this dialect permits ATTACH and DETACH.
     fn validate_attach(&self) -> Result<()>;
 
+    /// Checks whether `PRAGMA capture_data_changes_conn` may create its change
+    /// tables in a database of this dialect.
+    ///
+    /// The PostgreSQL frontend refuses it: CDC tables are created at run
+    /// time, outside the DDL that maintains the dialect's schema state, so
+    /// the PostgreSQL frontend would have relations missing from its
+    /// relation catalog.
+    fn check_capture_data_changes(&self) -> Result<()>;
+
     /// Checks the type of a result column of CREATE TABLE AS or SELECT INTO
     /// before the table is created. `type_name` is the custom type of the
     /// column, or `None` when its type is not known at that point.

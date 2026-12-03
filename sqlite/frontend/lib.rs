@@ -60,6 +60,10 @@ impl DialectChecks for SqliteDialect {
         Ok(())
     }
 
+    fn check_capture_data_changes(&self) -> Result<()> {
+        Ok(())
+    }
+
     fn check_ctas_column_type(&self, _column: &str, _type_name: Option<&str>) -> Result<()> {
         Ok(())
     }

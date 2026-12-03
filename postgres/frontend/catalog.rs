@@ -464,10 +464,6 @@ impl Dialect for PostgresDialect {
         true
     }
 
-    fn supports_capture_data_changes(&self) -> bool {
-        false
-    }
-
     fn catalog(&self) -> &dyn turso_core::Catalog {
         &crate::classes::PostgresCatalog
     }
@@ -623,6 +619,12 @@ impl DialectChecks for PostgresDialect {
             SQLSTATE_FEATURE_NOT_SUPPORTED,
             "ATTACH and DETACH are not supported by the PostgreSQL frontend",
             None,
+        ))
+    }
+
+    fn check_capture_data_changes(&self) -> Result<()> {
+        Err(LimboError::ParseError(
+            "capture_data_changes is not supported with this frontend".to_string(),
         ))
     }
 
