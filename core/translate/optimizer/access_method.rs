@@ -9,7 +9,6 @@ use turso_ext::{ConstraintInfo, ConstraintUsage, ResultCode};
 
 use crate::alloc::{TursoIteratorExt, TursoTryWithCapacityExt, TursoVecExt};
 use crate::schema::Schema;
-use crate::stats::AnalyzeStats;
 use crate::translate::collate::comparison_collation;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::{
@@ -48,10 +47,7 @@ use super::{
         AnalyzeCtx, Cost, IndexInfo,
     },
     join::JoinPlanningContext,
-    multi_index::{
-        consider_multi_index_intersection, consider_multi_index_union, MultiIndexBranchParams,
-        MultiIndexTableWork,
-    },
+    multi_index::{MultiIndexBranchParams, MultiIndexSearch, MultiIndexTableWork},
     order::{
         btree_access_order_consumed, subquery_intrinsic_order_consumed, ColumnTarget,
         EliminatesSortBy, OrderTarget, OrderTargetPurpose,
@@ -242,7 +238,6 @@ pub(super) fn choose_best_btree_candidate(
     maybe_order_target: Option<&OrderTarget>,
     schema: &Schema,
     available_indexes: &AvailableIndexes,
-    analyze_stats: &AnalyzeStats,
     input_cardinality: f64,
     base_row_count: RowCountEstimate,
     params: &CostModelParams,
@@ -393,7 +388,7 @@ pub(super) fn choose_best_btree_candidate(
         let analyze_ctx = AnalyzeCtx {
             rhs_table,
             index: candidate.index.as_ref(),
-            stats: analyze_stats,
+            stats: &schema.analyze_stats,
         };
         // For partial indexes, the index physically contains only the rows whose
         // values pass the index's WHERE clause. Discount the row count estimate
@@ -832,7 +827,6 @@ pub fn find_best_access_method_for_join_order<'a>(
     table_references: &TableReferences,
     subqueries: &[NonFromClauseSubquery],
     schema: &Schema,
-    analyze_stats: &AnalyzeStats,
     input_cardinality: f64,
     base_row_count: RowCountEstimate,
     params: &CostModelParams,
@@ -852,7 +846,6 @@ pub fn find_best_access_method_for_join_order<'a>(
             table_references,
             subqueries,
             schema,
-            analyze_stats,
             input_cardinality,
             base_row_count,
             params,
@@ -915,7 +908,6 @@ fn find_best_access_method_for_btree<'a>(
     table_references: &TableReferences,
     subqueries: &[NonFromClauseSubquery],
     schema: &Schema,
-    analyze_stats: &AnalyzeStats,
     input_cardinality: f64,
     base_row_count: RowCountEstimate,
     params: &CostModelParams,
@@ -931,7 +923,6 @@ fn find_best_access_method_for_btree<'a>(
         maybe_order_target,
         schema,
         available_indexes,
-        analyze_stats,
         input_cardinality,
         base_row_count,
         params,
@@ -965,7 +956,7 @@ fn find_best_access_method_for_btree<'a>(
         let analyze_ctx = AnalyzeCtx {
             rhs_table,
             index: best.index.as_ref(),
-            stats: analyze_stats,
+            stats: &schema.analyze_stats,
         };
         estimate_rows_per_seek(
             index_info,
@@ -1145,22 +1136,23 @@ fn find_best_access_method_for_btree<'a>(
             return Ok(Some(best_access_method));
         }
 
-        if let Some(multi_idx_method) = consider_multi_index_union(
+        let multi_index_search = MultiIndexSearch {
             rhs_table,
+            lhs_mask,
             where_clause,
-            available_indexes,
             table_references,
+            available_indexes,
             subqueries,
             schema,
+            params,
+            resolver,
             input_cardinality,
             base_row_count,
-            params,
-            best_cost_with_filters,
-            lhs_mask,
-            analyze_stats,
-            resolver,
-            multi_index_work,
-        )? {
+            work: multi_index_work,
+        };
+        if let Some(multi_idx_method) =
+            multi_index_search.consider_multi_index_union(best_cost_with_filters)?
+        {
             replace_if_cheaper(
                 &mut best_access_method,
                 &mut best_cost_with_filters,
@@ -1174,22 +1166,9 @@ fn find_best_access_method_for_btree<'a>(
         if !has_two_local_constraint_terms(rhs_constraints, where_clause) {
             return Ok(Some(best_access_method));
         }
-        if let Some(multi_idx_and_method) = consider_multi_index_intersection(
-            rhs_table,
-            where_clause,
-            available_indexes,
-            table_references,
-            subqueries,
-            schema,
-            input_cardinality,
-            base_row_count,
-            params,
-            best_cost_with_filters,
-            lhs_mask,
-            analyze_stats,
-            resolver,
-            multi_index_work,
-        )? {
+        if let Some(multi_idx_and_method) =
+            multi_index_search.consider_multi_index_intersection(best_cost_with_filters)?
+        {
             replace_if_cheaper(
                 &mut best_access_method,
                 &mut best_cost_with_filters,
