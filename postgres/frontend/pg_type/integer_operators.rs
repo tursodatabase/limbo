@@ -10,6 +10,7 @@ use turso_core::types::IOResultOr;
 use turso_core::{
     ExternalFunc, IOResult, LimboError, Numeric, OpenOptions, Register, Result, Value,
 };
+use turso_pg_catalog::{PgProc, PG_OPERATOR};
 use turso_pg_parser::sqlstate::SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE;
 
 /// An operator on integers, and the types of its operands and of its result.
@@ -20,6 +21,7 @@ pub(crate) struct IntegerOperator {
     left: Option<IntegerType>,
     right: IntegerType,
     result: IntegerType,
+    name: &'static str,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,78 +39,27 @@ enum Kind {
     Not,
 }
 
-const TYPES: [IntegerType; 3] = [IntegerType::Int2, IntegerType::Int4, IntegerType::Int8];
-
 impl IntegerOperator {
-    /// FIXME(pg-catalog): This hand-codes `oprcode` of the pg_operator rows of the integer types, and which pairs of them have a row. The function a row names, once pg_proc has PostgreSQL's function oids, replaces this.
-    /// FIXME(pg-catalog): Only a row that takes exactly the types of the operands is found. For another pair, such as `smallint % integer`, `integer << bigint` or `integer + numeric`, PostgreSQL picks a row after an implicit cast of an operand, and here the engine runs its own operator, without a range check. The implicit casts of pg_cast, applied to the operands of the chosen row, replace this.
-    /// The operator `op` for operands of exactly these types, `None` when
-    /// PostgreSQL has no such row.
-    pub(crate) fn find(
-        op: &str,
-        left: Option<IntegerType>,
-        right: IntegerType,
-    ) -> Option<IntegerOperator> {
-        Self::all().into_iter().find(|operator| {
-            operator.kind.symbol() == op && operator.left == left && operator.right == right
+    /// The operator that the function `name` of pg_proc runs.
+    pub(crate) fn named(name: &str) -> Option<IntegerOperator> {
+        Self::all().find(|operator| operator.name == name)
+    }
+
+    /// The pg_operator rows that take integers and give an integer.
+    fn all() -> impl Iterator<Item = IntegerOperator> {
+        PG_OPERATOR.iter().filter_map(|row| {
+            let left = match row.oprleft {
+                0 => None,
+                oid => Some(IntegerType::of_oid(oid)?),
+            };
+            Some(IntegerOperator {
+                kind: Kind::of(row.oprname, left.is_none())?,
+                left,
+                right: IntegerType::of_oid(row.oprright)?,
+                result: IntegerType::of_oid(row.oprresult)?,
+                name: PgProc::by_oid(row.oprcode)?.proname,
+            })
         })
-    }
-
-    fn all() -> Vec<IntegerOperator> {
-        let mut operators = Vec::new();
-        for left in TYPES {
-            for right in TYPES {
-                for kind in [Kind::Add, Kind::Subtract, Kind::Multiply, Kind::Divide] {
-                    operators.push(IntegerOperator {
-                        kind,
-                        left: Some(left),
-                        right,
-                        result: left.max(right),
-                    });
-                }
-            }
-            for kind in [Kind::Remainder, Kind::And, Kind::Or] {
-                operators.push(IntegerOperator {
-                    kind,
-                    left: Some(left),
-                    right: left,
-                    result: left,
-                });
-            }
-            for kind in [Kind::ShiftLeft, Kind::ShiftRight] {
-                operators.push(IntegerOperator {
-                    kind,
-                    left: Some(left),
-                    right: IntegerType::Int4,
-                    result: left,
-                });
-            }
-            for kind in [Kind::Negate, Kind::Not] {
-                operators.push(IntegerOperator {
-                    kind,
-                    left: None,
-                    right: left,
-                    result: left,
-                });
-            }
-        }
-        operators
-    }
-
-    /// The name PostgreSQL gives the function in pg_proc.
-    pub(crate) fn function_name(&self) -> String {
-        let types = match (self.left, self.kind) {
-            (Some(left), Kind::ShiftLeft | Kind::ShiftRight) => left.digits().to_string(),
-            (Some(left), _) if left != self.right => {
-                format!("{}{}", left.digits(), self.right.digits())
-            }
-            _ => self.right.digits().to_string(),
-        };
-        format!("int{types}{}", self.kind.suffix())
-    }
-
-    pub(crate) fn result(&self) -> IntegerType {
-        self.result
     }
 
     /// FIXME(registered-types): An integer written in the statement and the result of a function such as count(*) have no registered type, and are taken to be an integer (int4). So an operand outside the range of its type is such a value, and the result may then be any bigint, although the operator says its result is an integer: `i + 3000000000` is described as int4. A type for an integer literal by its value, and for a function result from prorettype of its pg_proc row, replace this.
@@ -183,35 +134,21 @@ impl IntegerOperator {
 }
 
 impl Kind {
-    fn symbol(self) -> &'static str {
-        match self {
-            Kind::Add => "+",
-            Kind::Subtract | Kind::Negate => "-",
-            Kind::Multiply => "*",
-            Kind::Divide => "/",
-            Kind::Remainder => "%",
-            Kind::And => "&",
-            Kind::Or => "|",
-            Kind::ShiftLeft => "<<",
-            Kind::ShiftRight => ">>",
-            Kind::Not => "~",
-        }
-    }
-
-    fn suffix(self) -> &'static str {
-        match self {
-            Kind::Add => "pl",
-            Kind::Subtract => "mi",
-            Kind::Multiply => "mul",
-            Kind::Divide => "div",
-            Kind::Remainder => "mod",
-            Kind::And => "and",
-            Kind::Or => "or",
-            Kind::ShiftLeft => "shl",
-            Kind::ShiftRight => "shr",
-            Kind::Negate => "um",
-            Kind::Not => "not",
-        }
+    fn of(symbol: &str, is_prefix: bool) -> Option<Kind> {
+        Some(match (symbol, is_prefix) {
+            ("+", false) => Kind::Add,
+            ("-", false) => Kind::Subtract,
+            ("*", false) => Kind::Multiply,
+            ("/", false) => Kind::Divide,
+            ("%", false) => Kind::Remainder,
+            ("&", false) => Kind::And,
+            ("|", false) => Kind::Or,
+            ("<<", false) => Kind::ShiftLeft,
+            (">>", false) => Kind::ShiftRight,
+            ("-", true) => Kind::Negate,
+            ("~", true) => Kind::Not,
+            _ => return None,
+        })
     }
 }
 
@@ -239,7 +176,7 @@ impl ScalarCall for IntegerOperator {
                 other => {
                     return Err(Box::new(LimboError::InternalError(format!(
                         "{} got {other}, which is not an integer",
-                        self.function_name()
+                        self.name
                     ))));
                 }
             }
@@ -258,7 +195,7 @@ pub(crate) fn register_integer_operator_functions(mut options: OpenOptions) -> O
     for operator in IntegerOperator::all() {
         let arity = if operator.left.is_some() { 2 } else { 1 };
         let function = ExternalFunc::new_native_scalar(
-            operator.function_name(),
+            operator.name.to_string(),
             FunctionArity::Exact(arity),
             true,
             operator,
@@ -271,81 +208,86 @@ pub(crate) fn register_integer_operator_functions(mut options: OpenOptions) -> O
 
 #[cfg(test)]
 mod tests {
-    use super::{IntegerOperator, IntegerType};
-    use IntegerType::{Int2, Int4, Int8};
+    use super::IntegerOperator;
 
-    fn run(op: &str, left: (IntegerType, i64), right: (IntegerType, i64)) -> Result<i64, String> {
-        IntegerOperator::find(op, Some(left.0), right.0)
+    fn run(function: &str, left: i64, right: i64) -> Result<i64, String> {
+        IntegerOperator::named(function)
             .unwrap()
-            .run(Some(left.1), right.1)
+            .run(Some(left), right)
             .map_err(|error| error.to_string())
     }
 
     #[test]
-    fn functions_have_the_names_of_pg_proc() {
-        let name = |op, left, right| {
-            IntegerOperator::find(op, left, right)
-                .unwrap()
-                .function_name()
-        };
-        assert_eq!(name("+", Some(Int4), Int4), "int4pl");
-        assert_eq!(name("-", Some(Int2), Int8), "int28mi");
-        assert_eq!(name("*", Some(Int8), Int4), "int84mul");
-        assert_eq!(name("/", Some(Int2), Int2), "int2div");
-        assert_eq!(name("%", Some(Int8), Int8), "int8mod");
-        assert_eq!(name("<<", Some(Int2), Int4), "int2shl");
-        assert_eq!(name(">>", Some(Int8), Int4), "int8shr");
-        assert_eq!(name("-", None, Int4), "int4um");
-        assert_eq!(name("~", None, Int2), "int2not");
-        assert!(IntegerOperator::find("%", Some(Int2), Int4).is_none());
-        assert!(IntegerOperator::find("<<", Some(Int4), Int8).is_none());
+    fn the_functions_are_those_of_the_integer_arithmetic_rows() {
+        let mut expected = Vec::new();
+        for left in ["2", "4", "8"] {
+            for right in ["2", "4", "8"] {
+                let types = if left == right {
+                    left.to_string()
+                } else {
+                    format!("{left}{right}")
+                };
+                for suffix in ["pl", "mi", "mul", "div"] {
+                    expected.push(format!("int{types}{suffix}"));
+                }
+            }
+            for suffix in ["mod", "and", "or", "shl", "shr", "um", "not"] {
+                expected.push(format!("int{left}{suffix}"));
+            }
+        }
+        expected.sort();
+        let mut names: Vec<_> = IntegerOperator::all()
+            .map(|operator| operator.name.to_string())
+            .collect();
+        names.sort();
+        assert_eq!(names, expected);
     }
 
     #[test]
     fn the_result_has_the_wider_type_of_the_operands() {
-        assert_eq!(run("+", (Int4, 2147483647), (Int8, 1)), Ok(2147483648));
-        assert_eq!(run("*", (Int2, 32767), (Int4, 2)), Ok(65534));
+        assert_eq!(run("int48pl", 2147483647, 1), Ok(2147483648));
+        assert_eq!(run("int24mul", 32767, 2), Ok(65534));
         assert_eq!(
-            run("+", (Int4, 2147483647), (Int4, 1)),
+            run("int4pl", 2147483647, 1),
             Err("integer out of range".to_string())
         );
         assert_eq!(
-            run("*", (Int2, 32767), (Int2, 2)),
+            run("int2mul", 32767, 2),
             Err("smallint out of range".to_string())
         );
         assert_eq!(
-            run("-", (Int8, i64::MIN), (Int2, 1)),
+            run("int82mi", i64::MIN, 1),
             Err("bigint out of range".to_string())
         );
     }
 
     #[test]
     fn division_overflows_only_for_the_smallest_integer_by_minus_one() {
-        assert_eq!(run("/", (Int4, 7), (Int4, -2)), Ok(-3));
-        assert_eq!(run("%", (Int4, -7), (Int4, 2)), Ok(-1));
+        assert_eq!(run("int4div", 7, -2), Ok(-3));
+        assert_eq!(run("int4mod", -7, 2), Ok(-1));
         assert_eq!(
-            run("/", (Int4, -2147483648), (Int4, -1)),
+            run("int4div", -2147483648, -1),
             Err("integer out of range".to_string())
         );
-        assert_eq!(run("%", (Int8, i64::MIN), (Int8, -1)), Ok(0));
-        assert!(run("/", (Int4, 1), (Int4, 0)).is_err());
+        assert_eq!(run("int8mod", i64::MIN, -1), Ok(0));
+        assert!(run("int4div", 1, 0).is_err());
     }
 
     #[test]
     fn an_operand_outside_the_range_of_its_type_makes_the_result_a_bigint() {
-        assert_eq!(run("+", (Int4, 1), (Int4, 3000000000)), Ok(3000000001));
+        assert_eq!(run("int4pl", 1, 3000000000), Ok(3000000001));
         assert_eq!(
-            run("+", (Int4, 1), (Int4, i64::MAX)),
+            run("int4pl", 1, i64::MAX),
             Err("bigint out of range".to_string())
         );
     }
 
     #[test]
     fn shifts_read_the_low_bits_of_the_count() {
-        assert_eq!(run("<<", (Int4, 1), (Int4, 33)), Ok(2));
-        assert_eq!(run("<<", (Int4, 1), (Int4, 31)), Ok(-2147483648));
-        assert_eq!(run("<<", (Int2, 1), (Int4, 15)), Ok(-32768));
-        assert_eq!(run("<<", (Int8, 1), (Int4, 65)), Ok(2));
-        assert_eq!(run(">>", (Int4, -8), (Int4, 1)), Ok(-4));
+        assert_eq!(run("int4shl", 1, 33), Ok(2));
+        assert_eq!(run("int4shl", 1, 31), Ok(-2147483648));
+        assert_eq!(run("int2shl", 1, 15), Ok(-32768));
+        assert_eq!(run("int8shl", 1, 65), Ok(2));
+        assert_eq!(run("int4shr", -8, 1), Ok(-4));
     }
 }

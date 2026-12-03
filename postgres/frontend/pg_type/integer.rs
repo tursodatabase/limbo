@@ -32,6 +32,16 @@ impl IntegerType {
         }
     }
 
+    /// The type whose pg_type row has `oid`.
+    pub(crate) fn of_oid(oid: u32) -> Option<IntegerType> {
+        match oid {
+            21 => Some(IntegerType::Int2),
+            23 => Some(IntegerType::Int4),
+            20 => Some(IntegerType::Int8),
+            _ => None,
+        }
+    }
+
     /// The number in the type's name in pg_type: 2, 4 or 8.
     pub(crate) fn digits(self) -> u8 {
         match self {
