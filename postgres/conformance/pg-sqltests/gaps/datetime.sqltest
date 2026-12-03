@@ -25,7 +25,6 @@ expect {
 }
 
 # Concatenation converts the value with the same cast.
-@compat-gap "cast:timestamptz -> text"
 test stored-timestamptz-concat {
     CREATE TABLE t (id int, created_at timestamptz);
     INSERT INTO t VALUES (1, '2026-01-01 10:00:00.25+02');
@@ -33,9 +32,6 @@ test stored-timestamptz-concat {
 }
 expect {
     at 2026-01-01 08:00:00.25+00
-}
-expect @tursopg {
-    at 2026-01-01 08:00:00.25
 }
 
 test where-timestamptz-text-compare {
@@ -71,15 +67,11 @@ expect @tursopg {
     2026-01-31 10:00:00
 }
 
-@compat-gap "function:concat"
 test concat-timestamptz-output {
     SELECT concat('at ', timestamptz '2026-01-31 10:00Z');
 }
 expect {
     at 2026-01-31 10:00:00+00
-}
-expect @tursopg {
-    at 2026-01-31 10:00:00
 }
 
 test insert-integer-into-timestamptz {

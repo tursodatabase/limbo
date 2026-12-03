@@ -65,14 +65,14 @@ pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<Oper
     if let Some(choice) = jsonb_operator_choice(op, operands) {
         return choice;
     }
-    let Some(types) = checked_operand_types(operands) else {
-        return Ok(OperatorChoice::LeftToTheEngine);
-    };
     if op == "||" {
-        if let Some(choice) = concatenate_float(operands) {
+        if let Some(choice) = concatenate_with_text(operands) {
             return Ok(choice);
         }
     }
+    let Some(types) = checked_operand_types(operands) else {
+        return Ok(OperatorChoice::LeftToTheEngine);
+    };
     // FIXME(pg-catalog): `OPERATORS` has the row of `||` for text and bytea only, and none for `@>`, where PostgreSQL has rows for arrays, jsonb and a text next to any non-array type. Until it has them all, the engine runs these operators when no operand is bytea.
     if op == "||" && has_mac_address(&types) {
         return mac_address_concatenation(&types);
@@ -150,7 +150,7 @@ pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<Oper
 }
 
 /// Fails with 42883 when an operand is an enum and the operator has no row for it. An enum has the
-/// comparisons with the same enum, and `||` takes any type that is not an array. A string literal
+/// comparisons with the same enum, and `||` joins it with a text. A string literal
 /// or a parameter next to an enum is read as that enum.
 ///
 /// FIXME(pg-catalog): This hand-codes the rows of `pg_operator` with the pseudo-type `anyenum`,
@@ -164,7 +164,10 @@ fn check_enum_operands(op: &str, operands: &[OperandType]) -> Result<()> {
     }) else {
         return Ok(());
     };
-    if op == "||" {
+    let only_scalar_enums = operands
+        .iter()
+        .all(|operand| matches!(operand, OperandType::Enum(ty) if ty.array_dimensions == 0));
+    if op == "||" && !only_scalar_enums {
         return Ok(());
     }
     let fits = |operand: &OperandType| match operand {
@@ -180,10 +183,12 @@ fn check_enum_operands(op: &str, operands: &[OperandType]) -> Result<()> {
     Err(undefined_operator_of(op, &names))
 }
 
-/// FIXME(pg-catalog): PostgreSQL's `||` takes text and any other type (`anynonarray`), and writes the other operand with its output function. This casts a numeric or float operand to text when the other operand is a text, and leaves the other operands to the engine. The rows of `||` in pg_operator for `text` with `anynonarray`, and the cast to text of pg_cast, replace this.
-/// The choice of `||` when an operand is a numeric, float4 or float8 next to a text:
-/// the number is written as text with the output function of its type.
-fn concatenate_float(operands: &[OperandType]) -> Option<OperatorChoice> {
+/// FIXME(pg-catalog): PostgreSQL has the rows `text || anynonarray` (2779, `textanycat`) and `anynonarray || text` (2780, `anytextcat`) for this, and their functions are `select $1 || $2::text` and `select $1::text || $2`. `OPERATORS` has no rows for pseudo-types, so this finds the operand of a registered type by its operands, and leaves any other operand to the engine. The rows, and the cast to text of pg_cast, replace this.
+/// The choice of `||` when an operand of a registered or enum type that is
+/// not an array, and is not bytea or a mac address, which have rows of their
+/// own, is next to a text: that operand is cast to text, as `textanycat` and
+/// `anytextcat` do.
+fn concatenate_with_text(operands: &[OperandType]) -> Option<OperatorChoice> {
     let [left, right] = operands else {
         return None;
     };
@@ -198,14 +203,23 @@ fn concatenate_float(operands: &[OperandType]) -> Option<OperatorChoice> {
                 }
         )
     };
-    let casts =
-        [left, right].map(|operand| crate::function_choice::registered_number(operand).is_some());
-    let float_next_to_text = match casts {
+    let is_other_type = |operand: &OperandType| match operand {
+        OperandType::Registered(ty) => {
+            ty.array_dimensions == 0
+                && !["bytea", "macaddr", "macaddr8"]
+                    .iter()
+                    .any(|own_row| ty.name.eq_ignore_ascii_case(own_row))
+        }
+        OperandType::Enum(ty) => ty.array_dimensions == 0,
+        _ => false,
+    };
+    let casts = [left, right].map(is_other_type);
+    let other_type_next_to_text = match casts {
         [true, false] => is_text(right),
         [false, true] => is_text(left),
         _ => false,
     };
-    if !float_next_to_text {
+    if !other_type_next_to_text {
         return None;
     }
     let text = ast::Type {
