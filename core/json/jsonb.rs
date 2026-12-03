@@ -8,16 +8,15 @@ use crate::types::{validate_utf8, value_blob_from_slice, ValueBlob, ValueRef};
 use crate::{bail_parse_error, LimboError, Result};
 use std::{borrow::Cow, fmt::Write};
 
+use smallvec::SmallVec;
+
 use super::path::{bad_path_error, JsonPath, MalformedStep, MalformedStepKind, PathElement};
 
 const SIZE_MARKER_8BIT: u8 = 12;
 const SIZE_MARKER_16BIT: u8 = 13;
 const SIZE_MARKER_32BIT: u8 = 14;
 const MAX_JSON_DEPTH: usize = 1000;
-/// Maximum nesting depth handled on the call stack before switching to an
-/// explicit heap stack. Keeps shallow documents on the fast recursive path
-/// while preventing stack overflow on deep documents in debug builds.
-const RECURSIVE_JSON_DEPTH: usize = 64;
+const INLINE_STACK_DEPTH: usize = 16;
 const INFINITY_CHAR_COUNT: u8 = 5;
 /// The bytes that the parser reserves after the input length. Each container
 /// reserves the rest of the input and 3 bytes (see [Jsonb::start_container]).
@@ -1146,167 +1145,24 @@ impl Jsonb {
     /// element, and a call saved and restored six registers each time, also
     /// for an element as small as a number.
     #[inline(always)]
+    /// Serializes the JSONB element at `cursor` into `string`.
+    /// Uses an inline container stack (`SmallVec`) so shallow documents do not
+    /// heap-allocate while deep documents never overflow the call stack. Like
+    /// SQLite's `jsonTranslateBlobToText`, serialization has no depth limit.
     fn serialize_value(
-        &self,
-        string: &mut String,
-        cursor: usize,
-        depth: usize,
-        delimiter: &JsonIndentation,
-    ) -> Result<usize> {
-        if depth >= RECURSIVE_JSON_DEPTH {
-            return self.serialize_value_iterative(string, cursor, depth, delimiter);
-        }
-
-        let (header, skip_header) = self.read_header(cursor)?;
-
-        let cursor = cursor + skip_header;
-        let current_cursor = match header {
-            JsonbHeader(ElementType::OBJECT, len) => {
-                self.serialize_object(string, cursor, len, depth, delimiter)?
-            }
-            JsonbHeader(ElementType::ARRAY, len) => {
-                self.serialize_array(string, cursor, len, depth, delimiter)?
-            }
-            JsonbHeader(ElementType::TEXT, len)
-            | JsonbHeader(ElementType::TEXTRAW, len)
-            | JsonbHeader(ElementType::TEXTJ, len)
-            | JsonbHeader(ElementType::TEXT5, len) => {
-                self.serialize_string(string, cursor, len, &header.0, true)?
-            }
-            JsonbHeader(ElementType::INT, len)
-            | JsonbHeader(ElementType::INT5, len)
-            | JsonbHeader(ElementType::FLOAT, len)
-            | JsonbHeader(ElementType::FLOAT5, len) => {
-                self.serialize_number(string, cursor, len, &header.0)?
-            }
-
-            JsonbHeader(ElementType::TRUE, _) => self.serialize_boolean(string, cursor, true),
-            JsonbHeader(ElementType::FALSE, _) => self.serialize_boolean(string, cursor, false),
-            JsonbHeader(ElementType::NULL, _) => self.serialize_null(string, cursor),
-            JsonbHeader(_, _) => {
-                unreachable!();
-            }
-        };
-        Ok(current_cursor)
-    }
-
-    fn serialize_object(
-        &self,
-        string: &mut String,
-        cursor: usize,
-        len: usize,
-        mut depth: usize,
-        indent: &JsonIndentation,
-    ) -> Result<usize> {
-        let end_cursor = cursor
-            .checked_add(len)
-            .ok_or_else(|| LimboError::ParseError("Invalid JSONB: payload size overflow".into()))?;
-        let mut current_cursor = cursor;
-        depth += 1;
-        string.push('{');
-        if current_cursor == end_cursor {
-            string.push('}');
-            return Ok(current_cursor);
-        }
-        if indent.is_pretty() {
-            string.push('\n');
-        };
-        while current_cursor < end_cursor {
-            let (key_header, key_header_offset) = self.read_header(current_cursor)?;
-            current_cursor += key_header_offset;
-            let JsonbHeader(element_type, len) = key_header;
-            if let JsonIndentation::Indentation(value) = indent {
-                for _ in 0..depth {
-                    string.push_str(value);
-                }
-            };
-            current_cursor = self.serialize_key(string, current_cursor, len, element_type)?;
-
-            string.push(':');
-            if indent.is_pretty() {
-                string.push(' ');
-            }
-            current_cursor = self.serialize_value(string, current_cursor, depth, indent)?;
-            if current_cursor < end_cursor {
-                string.push(',');
-            }
-
-            if indent.is_pretty() {
-                string.push('\n');
-            };
-        }
-        if let JsonIndentation::Indentation(value) = indent {
-            for _ in 0..depth - 1 {
-                string.push_str(value);
-            }
-        };
-        string.push('}');
-
-        Ok(current_cursor)
-    }
-
-    fn serialize_array(
-        &self,
-        string: &mut String,
-        cursor: usize,
-        len: usize,
-        mut depth: usize,
-        indent: &JsonIndentation,
-    ) -> Result<usize> {
-        let end_cursor = cursor
-            .checked_add(len)
-            .ok_or_else(|| LimboError::ParseError("Invalid JSONB: payload size overflow".into()))?;
-        let mut current_cursor = cursor;
-        depth += 1;
-        string.push('[');
-        if current_cursor == end_cursor {
-            string.push(']');
-            return Ok(current_cursor);
-        }
-        if indent.is_pretty() {
-            string.push('\n');
-        };
-        while current_cursor < end_cursor {
-            if let JsonIndentation::Indentation(value) = indent {
-                for _ in 0..depth {
-                    string.push_str(value);
-                }
-            };
-            current_cursor = self.serialize_value(string, current_cursor, depth, indent)?;
-            if current_cursor < end_cursor {
-                string.push(',');
-            }
-            if indent.is_pretty() {
-                string.push('\n');
-            };
-        }
-        if let JsonIndentation::Indentation(value) = indent {
-            for _ in 0..depth - 1 {
-                string.push_str(value);
-            }
-        };
-        string.push(']');
-
-        Ok(current_cursor)
-    }
-
-    /// Iterative fallback for deep JSONB-to-text serialization. Like SQLite's
-    /// `jsonTranslateBlobToText`, serialization has no nesting depth limit.
-    #[cold]
-    #[inline(never)]
-    fn serialize_value_iterative(
         &self,
         string: &mut String,
         cursor: usize,
         base_depth: usize,
         delimiter: &JsonIndentation,
     ) -> Result<usize> {
+        #[derive(Clone, Copy)]
         struct Frame {
             kind: ElementType,
             end_cursor: usize,
         }
 
-        let mut stack: Vec<Frame> = Vec::new();
+        let mut stack: SmallVec<[Frame; INLINE_STACK_DEPTH]> = SmallVec::new();
         let mut cursor = cursor;
 
         loop {
@@ -1413,7 +1269,6 @@ impl Jsonb {
                 }
             }
 
-            // Prepare the next element (or key: value pair) of the active container.
             let frame = stack.last().expect("active container");
             let elem_depth = base_depth + stack.len();
             if let JsonIndentation::Indentation(value) = delimiter {
@@ -1816,213 +1671,21 @@ impl Jsonb {
         cursor
     }
 
-    /// Parses the JSON value at `pos` and returns the position after it. The
-    /// function is inlined into its callers for shallow documents, and hands
-    /// off to [Self::deserialize_value_iterative] past `RECURSIVE_JSON_DEPTH`.
-    #[inline(always)]
+    /// Parses the JSON value at `pos` and returns the position after it.
+    /// Uses an inline container stack (`SmallVec`) so shallow documents do not
+    /// heap-allocate while nesting up to `MAX_JSON_DEPTH` never overflows
+    /// small worker-thread stacks in debug builds.
     fn deserialize_value(
         &mut self,
         input: &[u8],
         value_start: usize,
-        mut pos: usize,
-        depth: usize,
-        info: &mut ParseInfo,
-    ) -> PResult<usize> {
-        if depth >= RECURSIVE_JSON_DEPTH {
-            return self.deserialize_value_iterative(input, value_start, pos, depth, info);
-        }
-
-        if pos >= input.len() {
-            return Err(parse_error("Unexpected end of input", value_start));
-        }
-
-        match input[pos] {
-            b'{' => {
-                pos += 1; // consume '{'
-                pos = self.deserialize_obj(input, pos, depth + 1, info)?;
-            }
-            b'[' => {
-                pos += 1; // consume '['
-                pos = self.deserialize_array(input, pos, depth + 1, info)?;
-            }
-            b't' => {
-                pos = self.deserialize_true(input, pos)?;
-            }
-            b'f' => {
-                pos = self.deserialize_false(input, pos)?;
-            }
-            b'n' | b'N' => {
-                pos = self.deserialize_null_or_nan(input, pos, info)?;
-            }
-            b'"' => {
-                pos = self.deserialize_double_quoted(input, pos, info)?;
-            }
-            b'\'' => {
-                pos = self.deserialize_string(input, pos, info)?;
-            }
-            c if c.is_ascii_digit()
-                || c == b'-'
-                || c == b'+'
-                || c == b'.'
-                || c.eq_ignore_ascii_case(&b'i') =>
-            {
-                pos = self.deserialize_number(input, pos, info)?;
-            }
-            b'}' | b']' | b',' | b':' if depth > 0 => {
-                return Err(parse_error("Missing value", value_start));
-            }
-            _ => {
-                return Err(parse_error("Unexpected character", pos));
-            }
-        }
-
-        Ok(pos)
-    }
-
-    fn deserialize_obj(
-        &mut self,
-        input: &[u8],
-        mut pos: usize,
-        depth: usize,
-        info: &mut ParseInfo,
-    ) -> PResult<usize> {
-        if self.data.capacity() - self.data.len() < 50 {
-            self.data.reserve(self.data.capacity());
-        }
-        if pos >= input.len() {
-            return Err(parse_error("Unexpected end of input", pos));
-        }
-
-        let header_pos = self
-            .start_container(ElementType::OBJECT, input.len() - pos)
-            .map_err(|_| parse_error("Failed to write header", pos))?;
-        let mut first = true;
-
-        loop {
-            let key_start = pos;
-            pos = skip_whitespace_tracking(input, pos, info);
-            if pos >= input.len() {
-                return Err(parse_error("Unexpected end of input", pos));
-            }
-            let c = input[pos];
-            if c == b'}' {
-                if !first {
-                    info.has_json5 = true;
-                }
-                break;
-            }
-            if c == b'"' {
-                pos = self.deserialize_double_quoted(input, pos, info)?;
-            } else if c == b'\'' || c == b'\\' || is_json5_id_char(c, true) {
-                pos = self.deserialize_string(input, pos, info)?;
-            } else if matches!(c, b']' | b',' | b':') {
-                return Err(parse_error("Missing object key", pos));
-            } else {
-                self.deserialize_value(input, key_start, pos, depth, info)?;
-                return Err(parse_error("Object key must be a string", key_start));
-            }
-
-            pos = skip_whitespace_tracking(input, pos, info);
-            if pos >= input.len() || input[pos] != b':' {
-                self.deserialize_value(input, pos, pos, depth, info)?;
-                return Err(parse_error("Expected : after object key", pos));
-            }
-            pos += 1; // consume ':'
-
-            let value_start = pos;
-            pos = skip_whitespace_tracking(input, pos, info);
-            pos = self.deserialize_value(input, value_start, pos, depth, info)?;
-            first = false;
-
-            pos = skip_whitespace_tracking(input, pos, info);
-            if pos >= input.len() {
-                return Err(parse_error("Unexpected end of input", pos));
-            }
-            match input[pos] {
-                b',' => pos += 1,
-                b'}' => break,
-                _ => {
-                    return Err(parse_error("Should be , or }", pos));
-                }
-            }
-        }
-
-        pos += 1; // consume '}'
-        self.finish_container(header_pos, ElementType::OBJECT)
-            .map_err(|_| parse_error("Failed to write header", pos))?;
-        Ok(pos)
-    }
-
-    fn deserialize_array(
-        &mut self,
-        input: &[u8],
-        mut pos: usize,
-        depth: usize,
-        info: &mut ParseInfo,
-    ) -> PResult<usize> {
-        let header_pos = self
-            .start_container(ElementType::ARRAY, input.len() - pos)
-            .map_err(|_| parse_error("Failed to write header", pos))?;
-        let mut first = true;
-
-        loop {
-            let element_start = pos;
-            pos = skip_whitespace_tracking(input, pos, info);
-            if pos < input.len() && input[pos] == b']' {
-                if !first {
-                    info.has_json5 = true;
-                }
-                break;
-            }
-            pos = self.deserialize_value(input, element_start, pos, depth, info)?;
-            first = false;
-
-            pos = skip_whitespace_tracking(input, pos, info);
-            if pos >= input.len() {
-                return Err(parse_error("Unexpected end of input", pos));
-            }
-            match input[pos] {
-                b',' => pos += 1,
-                b']' => break,
-                _ => {
-                    return Err(parse_error("Should be , or ]", pos));
-                }
-            }
-        }
-
-        pos += 1; // consume ']'
-        self.finish_container(header_pos, ElementType::ARRAY)
-            .map_err(|_| parse_error("Failed to write header", pos))?;
-        Ok(pos)
-    }
-
-    /// Iterative fallback for parsing JSON nested at least `RECURSIVE_JSON_DEPTH`
-    /// levels deep, so nesting up to `MAX_JSON_DEPTH` never overflows small
-    /// worker-thread stacks in debug builds.
-    #[cold]
-    #[inline(never)]
-    fn deserialize_value_iterative(
-        &mut self,
-        input: &[u8],
-        value_start: usize,
         pos: usize,
-        base_depth: usize,
         info: &mut ParseInfo,
     ) -> PResult<usize> {
-        enum Container {
-            Array {
-                header_pos: usize,
-            },
-            Object {
-                header_pos: usize,
-            },
-            /// Parses a malformed non-string object key (or value where `:` was
-            /// expected) only to report an inner syntax/depth error first, then
-            /// fails with `err_msg` at `err_pos` if the value itself was valid.
-            ErrorProbe {
-                err_msg: &'static str,
-                err_pos: usize,
-            },
+        #[derive(Clone, Copy)]
+        struct Frame {
+            kind: ElementType,
+            header_pos: usize,
         }
         enum State {
             Value { value_start: usize },
@@ -2031,25 +1694,24 @@ impl Jsonb {
             AfterValue,
         }
 
-        let mut containers: Vec<Container> = Vec::new();
-        let mut container_depth: usize = base_depth;
+        let mut containers: SmallVec<[Frame; INLINE_STACK_DEPTH]> = SmallVec::new();
+        // Set on the error path when probing a non-string object key or a
+        // missing `:` so inner syntax/depth errors surface first, and the
+        // outer error is returned once `containers.len()` returns to `probe_depth`.
+        let mut error_probe: Option<(usize, &'static str, usize)> = None;
         let mut pos = pos;
         let mut state = State::Value { value_start };
 
         loop {
             match state {
                 State::Value { value_start } => {
-                    if container_depth > MAX_JSON_DEPTH {
-                        return Err(parse_error("Too deep", pos));
-                    }
-
                     if pos >= input.len() {
                         return Err(parse_error("Unexpected end of input", value_start));
                     }
 
                     match input[pos] {
                         b'{' => {
-                            if container_depth >= MAX_JSON_DEPTH {
+                            if containers.len() >= MAX_JSON_DEPTH {
                                 return Err(parse_error("Too deep", pos));
                             }
                             pos += 1; // consume '{'
@@ -2062,20 +1724,24 @@ impl Jsonb {
                             let header_pos = self
                                 .start_container(ElementType::OBJECT, input.len() - pos)
                                 .map_err(|_| parse_error("Failed to write header", pos))?;
-                            containers.push(Container::Object { header_pos });
-                            container_depth += 1;
+                            containers.push(Frame {
+                                kind: ElementType::OBJECT,
+                                header_pos,
+                            });
                             state = State::ObjectKey { first: true };
                         }
                         b'[' => {
-                            if container_depth >= MAX_JSON_DEPTH {
+                            if containers.len() >= MAX_JSON_DEPTH {
                                 return Err(parse_error("Too deep", pos));
                             }
                             pos += 1; // consume '['
                             let header_pos = self
                                 .start_container(ElementType::ARRAY, input.len() - pos)
                                 .map_err(|_| parse_error("Failed to write header", pos))?;
-                            containers.push(Container::Array { header_pos });
-                            container_depth += 1;
+                            containers.push(Frame {
+                                kind: ElementType::ARRAY,
+                                header_pos,
+                            });
                             state = State::ArrayElem { first: true };
                         }
                         b't' => {
@@ -2107,7 +1773,7 @@ impl Jsonb {
                             pos = self.deserialize_number(input, pos, info)?;
                             state = State::AfterValue;
                         }
-                        b'}' | b']' | b',' | b':' if container_depth > 0 => {
+                        b'}' | b']' | b',' | b':' if !containers.is_empty() => {
                             return Err(parse_error("Missing value", value_start));
                         }
                         _ => {
@@ -2123,11 +1789,8 @@ impl Jsonb {
                             info.has_json5 = true;
                         }
                         pos += 1; // consume ']'
-                        let Some(Container::Array { header_pos }) = containers.pop() else {
-                            unreachable!();
-                        };
-                        container_depth -= 1;
-                        self.finish_container(header_pos, ElementType::ARRAY)
+                        let frame = containers.pop().expect("array container");
+                        self.finish_container(frame.header_pos, ElementType::ARRAY)
                             .map_err(|_| parse_error("Failed to write header", pos))?;
                         state = State::AfterValue;
                     } else {
@@ -2148,11 +1811,8 @@ impl Jsonb {
                             info.has_json5 = true;
                         }
                         pos += 1; // consume '}'
-                        let Some(Container::Object { header_pos }) = containers.pop() else {
-                            unreachable!();
-                        };
-                        container_depth -= 1;
-                        self.finish_container(header_pos, ElementType::OBJECT)
+                        let frame = containers.pop().expect("object container");
+                        self.finish_container(frame.header_pos, ElementType::OBJECT)
                             .map_err(|_| parse_error("Failed to write header", pos))?;
                         state = State::AfterValue;
                         continue;
@@ -2164,10 +1824,8 @@ impl Jsonb {
                     } else if matches!(c, b']' | b',' | b':') {
                         return Err(parse_error("Missing object key", pos));
                     } else {
-                        containers.push(Container::ErrorProbe {
-                            err_msg: "Object key must be a string",
-                            err_pos: key_start,
-                        });
+                        error_probe =
+                            Some((containers.len(), "Object key must be a string", key_start));
                         state = State::Value {
                             value_start: key_start,
                         };
@@ -2176,10 +1834,7 @@ impl Jsonb {
 
                     pos = skip_whitespace_tracking(input, pos, info);
                     if pos >= input.len() || input[pos] != b':' {
-                        containers.push(Container::ErrorProbe {
-                            err_msg: "Expected : after object key",
-                            err_pos: pos,
-                        });
+                        error_probe = Some((containers.len(), "Expected : after object key", pos));
                         state = State::Value { value_start: pos };
                         continue;
                     }
@@ -2190,55 +1845,50 @@ impl Jsonb {
                     state = State::Value { value_start };
                 }
                 State::AfterValue => {
-                    let Some(top) = containers.last() else {
+                    if let Some((probe_depth, err_msg, err_pos)) = error_probe {
+                        if containers.len() == probe_depth {
+                            return Err(parse_error(err_msg, err_pos));
+                        }
+                    }
+                    let Some(&frame) = containers.last() else {
                         return Ok(pos);
                     };
-                    if let Container::ErrorProbe { err_msg, err_pos } = *top {
-                        return Err(parse_error(err_msg, err_pos));
-                    }
                     pos = skip_whitespace_tracking(input, pos, info);
                     if pos >= input.len() {
                         return Err(parse_error("Unexpected end of input", pos));
                     }
-                    match top {
-                        Container::Array { .. } => match input[pos] {
+                    match frame.kind {
+                        ElementType::ARRAY => match input[pos] {
                             b',' => {
                                 pos += 1;
                                 state = State::ArrayElem { first: false };
                             }
                             b']' => {
                                 pos += 1; // consume ']'
-                                let Some(Container::Array { header_pos }) = containers.pop() else {
-                                    unreachable!();
-                                };
-                                container_depth -= 1;
-                                self.finish_container(header_pos, ElementType::ARRAY)
+                                containers.pop();
+                                self.finish_container(frame.header_pos, ElementType::ARRAY)
                                     .map_err(|_| parse_error("Failed to write header", pos))?;
                             }
                             _ => {
                                 return Err(parse_error("Should be , or ]", pos));
                             }
                         },
-                        Container::Object { .. } => match input[pos] {
+                        ElementType::OBJECT => match input[pos] {
                             b',' => {
                                 pos += 1;
                                 state = State::ObjectKey { first: false };
                             }
                             b'}' => {
                                 pos += 1; // consume '}'
-                                let Some(Container::Object { header_pos }) = containers.pop()
-                                else {
-                                    unreachable!();
-                                };
-                                container_depth -= 1;
-                                self.finish_container(header_pos, ElementType::OBJECT)
+                                containers.pop();
+                                self.finish_container(frame.header_pos, ElementType::OBJECT)
                                     .map_err(|_| parse_error("Failed to write header", pos))?;
                             }
                             _ => {
                                 return Err(parse_error("Should be , or }", pos));
                             }
                         },
-                        Container::ErrorProbe { .. } => unreachable!(),
+                        _ => unreachable!(),
                     }
                 }
             }
@@ -2988,7 +2638,7 @@ impl Jsonb {
 
         // Parse the first complete JSON value
         let pos = skip_whitespace_tracking(input, 0, &mut info);
-        let mut pos = self.deserialize_value(input, 0, pos, 0, &mut info)?;
+        let mut pos = self.deserialize_value(input, 0, pos, &mut info)?;
 
         // Skip any trailing whitespace
         pos = skip_whitespace_tracking(input, pos, &mut info);
