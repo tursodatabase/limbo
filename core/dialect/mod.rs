@@ -765,6 +765,17 @@ pub trait Dialect: Send + Sync + 'static {
         false
     }
 
+    /// Whether an argument of a function call can name the row of a table of
+    /// the query: `t.*`, which reaches the engine as `Expr::Qualified(t, *)`,
+    /// or `t` when no column has that name. The argument is then a record
+    /// with a field for each column of the row.
+    ///
+    /// PostgreSQL passes the row of a table as one value, as in `to_json(t)`.
+    /// In SQLite a table name is not a value, so the default is false.
+    fn table_name_is_row_argument(&self) -> bool {
+        false
+    }
+
     /// FIXME(pg-catalog): This hand-codes the absence of pg_cast entries from date and json to numbers, booleans and bytea. It decides a CAST only when `apply_cast` gives `CastDecision::EngineRules`, which the PostgreSQL frontend gives for the types of its `ENGINE_RULE_TYPES`. It also decides what such a column stores, which no cast table covers. Rows for these types in the frontend's cast table replace the CAST half.
     /// Whether a CAST from a custom type that reads text and has an ENCODE
     /// (such as date, timestamp or json) is refused when its target does
