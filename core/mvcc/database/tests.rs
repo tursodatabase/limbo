@@ -1285,10 +1285,9 @@ fn new_tx_in<A: super::RowVersionAllocator>(
         pager_commit_lock_held: AtomicBool::new(false),
         log_appended: AtomicBool::new(false),
         commit_dep_counter: AtomicU64::new(0),
-        abort_now: AtomicBool::new(false),
         commit_dep_set: Mutex::new(HashSet::default()),
         holds_blocking_checkpoint_read: AtomicBool::new(false),
-        writes: Arc::new(crate::sync::atomic::AtomicU64::new(0)),
+        shared: Arc::new(super::TxSharedState::new()),
         read_mark: crate::mvcc::database::WalPos::ORIGIN,
         created_table_ids: Mutex::new(Vec::new()),
         portable_logical_changes: false,
@@ -1537,7 +1536,7 @@ fn test_commit_dependency_cascade_abort() {
     // Speculative read registers dependency
     assert!(rv.is_visible_to(&reader, &txs, &finalized_tx_states));
     assert_eq!(reader.commit_dep_counter.load(Ordering::Acquire), 1);
-    assert!(!reader.abort_now.load(Ordering::Acquire));
+    assert!(!reader.shared.abort_now.load(Ordering::Acquire));
 
     // Simulate tx 1 aborting and cascading to dependents
     let tx1 = txs.get(&1).unwrap();
@@ -1550,14 +1549,14 @@ fn test_commit_dependency_cascade_abort() {
     for dep_tx_id in tx1.commit_dep_set.lock().drain() {
         if let Some(dep_tx_entry) = txs.get(&dep_tx_id) {
             let dep_tx = dep_tx_entry.value();
-            dep_tx.abort_now.store(true, Ordering::Release);
+            dep_tx.shared.abort_now.store(true, Ordering::Release);
             dep_tx.commit_dep_counter.fetch_sub(1, Ordering::AcqRel);
         }
     }
 
     let reader = txs.get(&2).unwrap();
     let reader = reader.value();
-    assert!(reader.abort_now.load(Ordering::Acquire));
+    assert!(reader.shared.abort_now.load(Ordering::Acquire));
     assert_eq!(reader.commit_dep_counter.load(Ordering::Acquire), 0);
 }
 
@@ -1572,7 +1571,7 @@ fn test_commit_dependency_already_committed() {
     register_commit_dependency(&txs, &reader, 1);
 
     assert_eq!(reader.commit_dep_counter.load(Ordering::Acquire), 0);
-    assert!(!reader.abort_now.load(Ordering::Acquire));
+    assert!(!reader.shared.abort_now.load(Ordering::Acquire));
 }
 
 /// Test that registering a dependency on an already-aborted tx sets AbortNow.
@@ -1586,7 +1585,7 @@ fn test_commit_dependency_already_aborted() {
     register_commit_dependency(&txs, &reader, 1);
 
     assert_eq!(reader.commit_dep_counter.load(Ordering::Acquire), 0);
-    assert!(reader.abort_now.load(Ordering::Acquire));
+    assert!(reader.shared.abort_now.load(Ordering::Acquire));
 }
 
 /// Test speculative ignore in is_end_visible registers dependency.
@@ -2110,7 +2109,7 @@ fn test_commit_dependency_terminated_tx_sets_abort() {
 
     // Terminated means the tx aborted — must set abort_now
     assert!(
-        reader.abort_now.load(Ordering::Acquire),
+        reader.shared.abort_now.load(Ordering::Acquire),
         "dependency on Terminated tx should set abort_now"
     );
     assert_eq!(
@@ -2132,7 +2131,7 @@ fn test_commit_dependency_missing_tx_assumes_committed() {
     register_commit_dependency(&txs, &reader, 99);
 
     assert!(
-        !reader.abort_now.load(Ordering::Acquire),
+        !reader.shared.abort_now.load(Ordering::Acquire),
         "missing tx (committed+removed) should not set abort_now"
     );
     assert_eq!(reader.commit_dep_counter.load(Ordering::Acquire), 0);
@@ -2451,10 +2450,9 @@ fn transaction_display() {
         pager_commit_lock_held: AtomicBool::new(false),
         log_appended: AtomicBool::new(false),
         commit_dep_counter: AtomicU64::new(0),
-        abort_now: AtomicBool::new(false),
         commit_dep_set: Mutex::new(HashSet::default()),
         holds_blocking_checkpoint_read: AtomicBool::new(false),
-        writes: Arc::new(crate::sync::atomic::AtomicU64::new(0)),
+        shared: Arc::new(super::TxSharedState::new()),
         read_mark: crate::mvcc::database::WalPos::ORIGIN,
         created_table_ids: Mutex::new(Vec::new()),
         portable_logical_changes: false,
