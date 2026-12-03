@@ -29,6 +29,34 @@ test fk-references-a-column-twice {
 @sqlstate 42830
 expect error {foreign key referenced-columns list must not contain duplicates}
 
+test fk-references-more-columns-than-it-has {
+    CREATE SCHEMA s;
+    CREATE TABLE s.parent (a int, b int, UNIQUE (a, b));
+    CREATE TABLE s.child (x int, FOREIGN KEY (x) REFERENCES s.parent(a, b));
+}
+@sqlstate 42830
+expect error {number of referencing and referenced columns for foreign key disagree}
+
+test fk-references-missing-table-with-more-columns-than-it-has {
+    CREATE TABLE child (x int, FOREIGN KEY (x) REFERENCES nosuch(a, b));
+}
+@sqlstate 42P01
+expect error {relation "nosuch" does not exist}
+
+test fk-column-references-a-column-twice {
+    CREATE TABLE parent (id int PRIMARY KEY, z int);
+    CREATE TABLE child (x int REFERENCES parent(id, id));
+}
+@sqlstate 42830
+expect error {foreign key referenced-columns list must not contain duplicates}
+
+test fk-column-references-two-columns-without-unique-constraint {
+    CREATE TABLE parent (id int PRIMARY KEY, z int);
+    CREATE TABLE child (x int REFERENCES parent(id, z));
+}
+@sqlstate 42830
+expect error {there is no unique constraint matching given keys for referenced table "parent"}
+
 test fk-references-table-without-primary-key {
     CREATE TABLE parent (id int);
     CREATE TABLE child (pid int REFERENCES parent);

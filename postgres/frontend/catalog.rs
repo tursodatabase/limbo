@@ -13,8 +13,9 @@ use turso_core::schema::RelationKind;
 use turso_core::{
     dialect::{
         call_builtin_scalar, identity_table_sql_marker, split_identity_table_sql_marker,
-        ClauseKind, DropColumnInTableForeignKey, ExistsQuery, ForeignKeyTargetProblem,
-        ResultAliases, ScalarFuncContext, Visibility, POSTGRES_TABLE_SQL_PREFIX,
+        ClauseKind, DropColumnInTableForeignKey, ExistsQuery, ForeignKeyColumnCountCheck,
+        ForeignKeyTargetProblem, ResultAliases, ScalarFuncContext, Visibility,
+        POSTGRES_TABLE_SQL_PREFIX,
     },
     namespace::mangle_name,
     native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule},
@@ -586,6 +587,10 @@ impl Dialect for PostgresDialect {
     }
     fn drop_column_in_table_foreign_key(&self) -> DropColumnInTableForeignKey {
         DropColumnInTableForeignKey::DropConstraint
+    }
+
+    fn foreign_key_column_count_check(&self) -> ForeignKeyColumnCountCheck {
+        ForeignKeyColumnCountCheck::WithTarget
     }
 
     fn mod_of_integers_is_integer(&self) -> bool {

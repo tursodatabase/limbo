@@ -10,8 +10,8 @@ pub(crate) use sqlite_schema_rows::{
 
 use crate::dialect::{
     AutomaticIndex, CatalogCmd, CmdContext, CreateSchema, CreateTable, CreateType,
-    CreateVirtualTable, DropSchema, DropTable, DropType, EnumLabelChange, ForeignKeyTargetProblem,
-    TableText,
+    CreateVirtualTable, DropSchema, DropTable, DropType, EnumLabelChange,
+    ForeignKeyColumnCountCheck, ForeignKeyTargetProblem, TableText,
 };
 use crate::sync::Arc;
 use crate::LimboError;
@@ -713,7 +713,13 @@ fn validate(
             check_column_type(c, table_name, is_strict, resolver.schema())?;
         }
 
-        let mut table = create_table(table_name, body, 0, resolver.dialect.supports_namespaces())?;
+        let mut table = create_table(
+            table_name,
+            body,
+            0,
+            resolver.dialect.supports_namespaces(),
+            resolver.dialect.foreign_key_column_count_check(),
+        )?;
         // As in SQLite's sqlite3EndTable, the CHECK constraints are bound
         // first and the generated columns after them.
         let self_table = Table::BTree(Arc::new(table.clone()));
@@ -891,9 +897,6 @@ fn foreign_key_target_problem<'a>(
         }
         fk.parent_columns.iter().map(String::as_str).collect()
     };
-    if parent_columns.len() != fk.child_columns.len() {
-        return Some(ColumnCountMismatch);
-    }
     let unique_column_sets =
         parent_unique_column_sets(parent, references_itself, schema, fk.parent_namespace);
     if !unique_column_sets
@@ -901,6 +904,11 @@ fn foreign_key_target_problem<'a>(
         .any(|columns| same_column_set(columns, &parent_columns))
     {
         return Some(NoUniqueConstraint(parent_table));
+    }
+    // PostgreSQL looks for the unique constraint before it compares the
+    // column counts.
+    if parent_columns.len() != fk.child_columns.len() {
+        return Some(ColumnCountMismatch);
     }
     if !unique_column_sets
         .iter()
@@ -1260,6 +1268,8 @@ fn emit_ctas_insert(
         body,
         0,
         resolver.catalog.dialect.supports_namespaces(),
+        // CREATE TABLE AS has no foreign keys.
+        ForeignKeyColumnCountCheck::WhenParsed,
     )?);
     // SQLite applies the derived CTAS affinity in MakeRecord. This keeps each
     // stored value consistent with the declared type of the CTAS column.
@@ -1606,6 +1616,7 @@ pub fn translate_create_table(
         &body,
         0,
         resolver.catalog.dialect.supports_namespaces(),
+        resolver.catalog.dialect.foreign_key_column_count_check(),
     )?;
     // FIXME(pg-catalog): HACK. See refuse_timestamp_timestamptz_comparison_in_schema_expr.
     for column in table.columns() {

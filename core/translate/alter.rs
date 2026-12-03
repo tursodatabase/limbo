@@ -2,8 +2,8 @@ use crate::alloc::TursoIteratorExt;
 use crate::ast::{self, TableInternalId};
 use crate::dialect::{
     AccessStatement, AddColumn, AlterColumn, CatalogCmd, CmdContext, DropColumn,
-    DropColumnInTableForeignKey, NewOwner, RenameColumn, RenameTable, RewrittenTrigger,
-    RewrittenView, TempTriggerOfRenamedTable,
+    DropColumnInTableForeignKey, ForeignKeyColumnCountCheck, NewOwner, RenameColumn, RenameTable,
+    RewrittenTrigger, RewrittenView, TempTriggerOfRenamedTable,
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::RelationKind;
@@ -2176,6 +2176,8 @@ fn add_column_foreign_key(
         constraint,
         decl_order,
         supports_namespaces,
+        // ALTER TABLE does not check the referenced table and columns.
+        ForeignKeyColumnCountCheck::WhenParsed,
     )?;
     table.foreign_keys.push(Arc::new(fk));
     Ok(())
