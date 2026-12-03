@@ -140,7 +140,6 @@ impl Catalog {
                 panic!("the CREATE TABLE of {} is malformed: {error}", C::NAME)
             });
         let columns = column_names(&table);
-        //TODO instead use an ast-grep invariant on column_names
         assert_eq!(
             C::COLUMN_TYPES.len(),
             columns.len(),
