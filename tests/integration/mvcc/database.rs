@@ -11724,6 +11724,21 @@ fn test_auto_rowid_skips_concurrent_uncommitted_negative_rowid() {
     }
 }
 
+/// When the only row has rowid i64::MIN, the next automatic rowid is i64::MIN + 1,
+/// as in SQLite.
+#[test]
+fn test_auto_rowid_after_min_rowid() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn = db.connect();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+        .unwrap();
+    conn.execute("INSERT INTO t(id, v) VALUES(-9223372036854775808, 'min')")
+        .unwrap();
+    conn.execute("INSERT INTO t(v) VALUES('auto')").unwrap();
+    let rows = get_rows(&conn, "SELECT id FROM t WHERE v = 'auto'");
+    assert_eq!(rows[0][0].as_int(), Some(i64::MIN + 1), "{rows:?}");
+}
+
 /// A passive checkpoint must not panic when collecting or writing a user-data tombstone
 /// for a table whose B-tree was destroyed in a prior checkpoint (e.g. DROP SEQUENCE after
 /// the backing table was materialized).

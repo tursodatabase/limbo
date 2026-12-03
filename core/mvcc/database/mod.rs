@@ -4220,9 +4220,12 @@ pub struct RowidAllocator {
     /// Only held during the first NewRowid for a table; after that, the
     /// fast path is lock-free (atomic CAS on max_rowid).
     lock: TursoRwLock,
-    /// Largest rowid seen so far, or `NO_ROWID` if there is none. It only grows.
-    /// Updated via atomic CAS — no RwLock needed on the fast path.
+    /// Largest rowid seen so far. It only grows. When `has_rowid` is false, it is
+    /// `NO_ROWID`. Updated via atomic CAS — no RwLock needed on the fast path.
     max_rowid: AtomicI64,
+    /// True after a rowid is known. It is set before `max_rowid` changes, so a
+    /// row with rowid `i64::MIN` is not taken as an empty table. Never reset.
+    has_rowid: AtomicBool,
     /// True after the first btree-max scan. Never reset to false.
     initialized: AtomicBool,
 }
@@ -10664,6 +10667,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 Arc::new(RowidAllocator {
                     lock: TursoRwLock::new(),
                     max_rowid: AtomicI64::new(RowidAllocator::NO_ROWID),
+                    has_rowid: AtomicBool::new(false),
                     initialized: AtomicBool::new(false),
                 })
             })
@@ -10843,8 +10847,7 @@ fn transaction_state_transition_is_legal(old: TransactionState, new: Transaction
 impl RowidAllocator {
     /// The value of `max_rowid` when no rowid is known. It is not 0, because an
     /// explicit rowid can be 0 or negative, and such a rowid must raise `max_rowid`
-    /// too. If the only row has rowid `i64::MIN`, the next automatic rowid is 1, not
-    /// `i64::MIN + 1`. Both rowids are free.
+    /// too. `has_rowid` tells this value apart from a row with rowid `i64::MIN`.
     const NO_ROWID: i64 = i64::MIN;
 
     /// Lock-free rowid allocation via atomic CAS.
@@ -10857,13 +10860,15 @@ impl RowidAllocator {
                 tracing::trace!("get_next_rowid(max)");
                 return None;
             }
-            let next = if cur == Self::NO_ROWID { 1 } else { cur + 1 };
+            let empty = cur == Self::NO_ROWID && !self.has_rowid.load(Ordering::SeqCst);
+            let next = if empty { 1 } else { cur + 1 };
+            self.has_rowid.store(true, Ordering::SeqCst);
             if self
                 .max_rowid
                 .compare_exchange(cur, next, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
             {
-                let prev = (cur != Self::NO_ROWID).then_some(cur);
+                let prev = (!empty).then_some(cur);
                 tracing::trace!("get_next_rowid({next})");
                 return Some((next, prev));
             }
@@ -10873,6 +10878,7 @@ impl RowidAllocator {
     /// Bump the counter to at least `rowid`. Used for user-specified rowids
     /// (e.g. INSERT INTO t(rowid,...) VALUES(1000,...)).
     pub fn insert_row_id_maybe_update(&self, rowid: i64) {
+        self.has_rowid.store(true, Ordering::SeqCst);
         loop {
             let cur = self.max_rowid.load(Ordering::SeqCst);
             if rowid <= cur {
@@ -10895,6 +10901,9 @@ impl RowidAllocator {
     /// Initialize from btree max. Called once per table, under lock.
     pub fn initialize(&self, rowid: Option<i64>) {
         tracing::trace!("initialize({rowid:?})");
+        if rowid.is_some() {
+            self.has_rowid.store(true, Ordering::SeqCst);
+        }
         let _ = self
             .max_rowid
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
