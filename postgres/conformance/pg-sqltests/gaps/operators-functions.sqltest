@@ -1158,19 +1158,6 @@ expect {
 @sqlstate 42883
 expect @tursopg error {}
 
-# B-128: jsonb || concatenates two objects
-# B-122 also uses ||. tursopg concatenates the text of the two values.
-@compat-gap "operator:jsonb || jsonb"
-test jsonb-concatenates-two-objects {
-    SELECT '{"a":1}'::jsonb || '{"b":2}'::jsonb;
-}
-expect {
-    {"a": 1, "b": 2}
-}
-expect @tursopg {
-    {"a": 1}{"b": 2}
-}
-
 # B-130: 16 nested scalar subqueries
 # Same cause as B-124. tursopg accepts 15 levels, so this is the first depth that fails.
 @compat-gap "syntax:nested-subquery"

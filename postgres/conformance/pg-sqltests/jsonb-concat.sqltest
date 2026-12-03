@@ -1,0 +1,281 @@
+# The jsonb operator ||, which joins two jsonb values.
+#
+# Two objects give an object with the fields of both. Otherwise, a value that
+# is not an array counts as an array with one element, and the result is an
+# array with the elements of both. Only the top level is joined.
+
+@database :memory:
+
+setup items_with_jsonb_rows {
+    CREATE TABLE items (id int PRIMARY KEY, data jsonb);
+    INSERT INTO items VALUES
+        (1, '{"name":"apple","price":1.50,"qty":10,"active":true,"tags":["fruit","red"],"dims":{"w":3,"h":4}}'),
+        (2, '{"name":"bread","price":2,"qty":2,"active":false,"tags":["bakery"],"dims":{"w":20,"h":10},"note":null}'),
+        (3, '[1,2,3]'),
+        (4, NULL);
+}
+
+# jsonb || jsonb
+
+# This test was the gap test B-128.
+test jsonb-concatenates-two-objects {
+    SELECT '{"a":1}'::jsonb || '{"b":2}'::jsonb;
+}
+expect {
+    {"a": 1, "b": 2}
+}
+
+@setup items_with_jsonb_rows
+test jsonb-concat-adds-fields {
+    SELECT (data || '{"qty":99,"new":true}') ->> 'qty', (data || '{"qty":99,"new":true}') ->> 'new', (data || '{"qty":99}') ->> 'name' FROM items WHERE id = 1;
+}
+expect {
+    99|true|apple
+}
+
+# Of two fields with the same name, the field of the right object counts.
+test jsonb-concat-of-objects {
+    SELECT ('{"a":1,"b":2}'::jsonb || '{"a":3,"c":4}' = '{"a":3,"b":2,"c":4}')::int, ('{"a":1}'::jsonb || '{"a":2}' = '{"a":2}')::int, '{}'::jsonb || '{}';
+}
+expect {
+    1|1|{}
+}
+
+# An object keeps the order of jsonb: by the length of the names of its fields
+# and then by their bytes.
+test jsonb-concat-keeps-the-order-of-the-fields {
+    SELECT '{"b":1}'::jsonb || '{"a":2}';
+}
+expect {
+    {"a": 2, "b": 1}
+}
+
+test jsonb-concat-of-arrays {
+    SELECT ('[1,2]'::jsonb || '[2,3]' = '[1,2,2,3]')::int, ('[1]'::jsonb || '[[2]]' = '[1,[2]]')::int, '[]'::jsonb || '[]';
+}
+expect {
+    1|1|[]
+}
+
+# A value that is not an array counts as an array with one element.
+test jsonb-concat-of-other-values {
+    SELECT ('[1]'::jsonb || '2' = '[1,2]')::int, ('{"a":1}'::jsonb || '[2]' = '[{"a":1},2]')::int, ('[2]'::jsonb || '{"a":1}' = '[2,{"a":1}]')::int, ('1'::jsonb || '"x"' = '[1,"x"]')::int, '{}'::jsonb || '[]', '[]'::jsonb || '1';
+}
+expect {
+    1|1|1|1|[{}]|[1]
+}
+
+# Only the top level is joined.
+test jsonb-concat-joins-only-the-top-level {
+    SELECT ('{"a":{"b":1}}'::jsonb || '{"a":{"c":2}}') -> 'a' ->> 'c', coalesce(('{"a":{"b":1}}'::jsonb || '{"a":{"c":2}}') -> 'a' ->> 'b', 'none');
+}
+expect {
+    2|none
+}
+
+# A string literal on the other side is read as jsonb, also on the left.
+test jsonb-concat-reads-a-string-literal-as-jsonb {
+    SELECT ('[1]' || '[2]'::jsonb = '[1,2]')::int, ('{"a":1}'::jsonb || '{"b": 2}' = '{"a":1,"b":2}')::int;
+}
+expect {
+    1|1
+}
+
+test jsonb-concat-of-invalid-json-literal-errors {
+    SELECT '[1]'::jsonb || 'not json';
+}
+@sqlstate 22P02
+expect error {}
+
+# A value of type text on the other side is joined as text.
+test jsonb-concat-of-text-joins-text {
+    SELECT '[1]'::jsonb || 'x'::text, 'x'::text || '[1]'::jsonb;
+}
+expect {
+    [1]x|x[1]
+}
+
+# PostgreSQL resolves a CASE, a COALESCE, a scalar subquery and a column of a
+# VALUES list or of a CTE whose values are string literals to text, so ||
+# joins text.
+test jsonb-concat-of-case-and-subquery-of-string-literals-joins-text {
+    SELECT '[1]'::jsonb || CASE WHEN true THEN 'abc' END, '[1]'::jsonb || (SELECT '[5]'), COALESCE(NULL, 'abc') || '[1]'::jsonb;
+}
+expect {
+    [1]abc|[1][5]|abc[1]
+}
+
+test jsonb-concat-of-values-and-cte-column-of-string-literals-joins-text {
+    SELECT '[1]'::jsonb || x FROM (VALUES ('abc')) AS v(x);
+    WITH c(x) AS (SELECT 'abc') SELECT x || '[1]'::jsonb FROM c;
+}
+expect {
+    [1]abc
+    abc[1]
+}
+
+test jsonb-concat-of-null-is-null {
+    SELECT coalesce(('[1]'::jsonb || NULL)::text, 'none'), coalesce((NULL || '[1]'::jsonb)::text, 'none');
+}
+expect {
+    none|none
+}
+
+# The result is jsonb, so the operators of jsonb run on it.
+test jsonb-concat-result-is-jsonb {
+    SELECT ('[1]'::jsonb || '[2]' || '[3]' = '[1,2,3]')::int, (('{"a":1}'::jsonb || '{"b":2}') - 'a') ->> 'b', ('{"a":1}'::jsonb || '{"b":2}') ? 'b';
+}
+expect {
+    1|2|t
+}
+
+@setup items_with_jsonb_rows
+test jsonb-concat-in-update {
+    UPDATE items SET data = data || '{"qty":3}' WHERE id = 2;
+    SELECT data ->> 'qty', data ->> 'name' FROM items WHERE id = 2;
+}
+expect {
+    3|bread
+}
+
+# tursopg cannot check the types of the arguments of jsonb_concat as
+# PostgreSQL does, so a call by name is refused. The operator || checks them.
+@compat-gap "function:jsonb_concat"
+test jsonb-concat-function {
+    SELECT (jsonb_concat('{"a":1}', '{"b":2}') = '{"a":1,"b":2}')::int;
+}
+expect {
+    1
+}
+@sqlstate 42883
+expect @tursopg error {
+    no such function: jsonb_concat
+}
+
+# Core runs || and - on jsonb values, so an index expression can use them.
+@setup items_with_jsonb_rows
+test jsonb-concat-and-delete-in-index-expressions {
+    CREATE INDEX items_without_name ON items ((data - 'name'));
+    CREATE INDEX items_with_flag ON items ((data || '{"flag":1}'));
+    UPDATE items SET data = data || '{"qty":5}' WHERE id = 2;
+    SELECT id FROM items WHERE data - 'name' = '{"price":2,"qty":5,"active":false,"tags":["bakery"],"dims":{"w":20,"h":10},"note":null}' OR (data || '{"flag":1}') ->> 'qty' = '10' ORDER BY id;
+}
+expect {
+    1
+    2
+}
+
+# A generation expression runs || on a cast to jsonb too.
+test jsonb-concat-in-generated-column {
+    CREATE TABLE gen_more (id int, data text, more text GENERATED ALWAYS AS (data::jsonb || '[2]') STORED);
+    INSERT INTO gen_more (id, data) VALUES (1, '[1]'), (2, '{"a":1}');
+    SELECT (more::jsonb = '[1,2]')::int, (more::jsonb = '[{"a":1},2]')::int FROM gen_more ORDER BY id;
+}
+expect {
+    1|0
+    0|1
+}
+
+# PostgreSQL has no || of jsonb and a number or a boolean.
+test jsonb-concat-of-integer-errors {
+    SELECT '[1]'::jsonb || 5;
+}
+@sqlstate 42883
+expect error {}
+
+test jsonb-concat-of-boolean-errors {
+    SELECT true || '[1]'::jsonb;
+}
+@sqlstate 42883
+expect error {}
+
+# A json value is not a text, so PostgreSQL has no || of jsonb and json.
+test jsonb-concat-of-json {
+    SELECT '[1]'::jsonb || '[2]'::json;
+}
+@sqlstate 42883
+expect error {}
+
+# PostgreSQL has no || of jsonb and an array of another type than jsonb.
+test jsonb-concat-of-text-array-errors {
+    SELECT '[1]'::jsonb || '{a,b}'::text[];
+}
+@sqlstate 42883
+expect error {}
+
+test integer-array-concat-of-jsonb-errors {
+    SELECT ARRAY[1] || '[1]'::jsonb;
+}
+@sqlstate 42883
+expect error {}
+
+# A varchar is joined as text, as PostgreSQL does with anytextcat.
+test jsonb-concat-of-varchar {
+    CREATE TABLE jv (j jsonb, v varchar(5));
+    INSERT INTO jv VALUES ('[1]', 'x');
+    SELECT j || v, v || j FROM jv;
+}
+expect {
+    [1]x|x[1]
+}
+
+# The result of string_agg is text, so || joins text, as in PostgreSQL.
+test jsonb-concat-of-string-agg-joins-text {
+    SELECT '[1]'::jsonb || string_agg('x', ','), string_agg('x', ',') || '[1]'::jsonb;
+}
+expect {
+    [1]x|x[1]
+}
+
+# An array of jsonb values takes the || of arrays.
+test jsonb-array-concat-of-jsonb {
+    SELECT array_length(ARRAY['[1]'::jsonb] || '[2]'::jsonb, 1);
+}
+expect {
+    2
+}
+
+# A cast to jsonb[] gives an array of jsonb, so || adds the jsonb value to it.
+test jsonb-concat-of-jsonb-array-cast {
+    SELECT array_length('[1]'::jsonb || '{}'::jsonb[], 1), array_length('{}'::jsonb[] || '[1]'::jsonb, 1);
+}
+expect {
+    1|1
+}
+
+# Known differences of ||
+
+# A cast to inet is a cast to text in tursopg, so || joins text.
+@compat-gap "operator:jsonb || inet"
+test jsonb-concat-of-inet {
+    SELECT '[1]'::jsonb || '10.0.0.1'::inet;
+}
+@sqlstate 42883
+expect error {}
+expect @tursopg {
+    [1]10.0.0.1
+}
+
+# Core gives no type to the result of count(*), so || joins text, where
+# PostgreSQL fails, because count(*) is a bigint.
+@compat-gap "operator:jsonb || int8"
+test jsonb-concat-of-count {
+    SELECT '[1]'::jsonb || count(*);
+}
+@sqlstate 42883
+expect error {}
+expect @tursopg {
+    [1]1
+}
+
+# Core gives no type to a scalar subquery, so || joins text, where PostgreSQL
+# fails, because the subquery gives an integer.
+@compat-gap "operator:jsonb || int4"
+test jsonb-concat-of-integer-subquery {
+    SELECT '[1]'::jsonb || (SELECT 1);
+}
+@sqlstate 42883
+expect error {}
+expect @tursopg {
+    [1]1
+}

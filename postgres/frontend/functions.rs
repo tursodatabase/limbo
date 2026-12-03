@@ -430,6 +430,9 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
         "jsonb_field_text"(FunctionArity::Exact(2), true) => {
             exec_jsonb_field_text(args[0].get_value(), args[1].get_value())?
         },
+        "jsonb_concat"(FunctionArity::Exact(2), true) => {
+            exec_jsonb_concat(args[0].get_value(), args[1].get_value())?
+        },
         "jsonb_delete"(FunctionArity::Exact(2), true) => exec_jsonb_delete(&args[0], &args[1])?,
         "jsonb_contains"(FunctionArity::Exact(2), true) => {
             exec_jsonb_contains(args[0].get_value(), args[1].get_value())?
@@ -1140,6 +1143,49 @@ pub(crate) fn exec_json_each(value: &Value, rows: &mut Vec<[Value; 2]>) -> Resul
         let key = key.expect("every member of an object has a key");
         rows.push([Value::build_text(key), Value::build_text(value.to_string())]);
     })
+}
+
+/// PostgreSQL's `jsonb || jsonb`, which is also its function jsonb_concat().
+/// Two objects give an object with the fields of both, and of two fields with
+/// the same name, the field of the right object counts. Otherwise, a value
+/// that is not an array counts as an array with one element, and the result
+/// is an array with the elements of both: `'[1]' || '2'` is `[1, 2]`, and
+/// `'{"a":1}' || '[2]'` is `[{"a": 1}, 2]`. Only the top level is joined.
+fn exec_jsonb_concat(left: &Value, right: &Value) -> Result<Option<Jsonb>> {
+    let (left, right) = match (left, right) {
+        (Value::Null, _) | (_, Value::Null) => return Ok(None),
+        (Value::Text(left), Value::Text(right)) => (left.as_str(), right.as_str()),
+        // The operator gives the function two jsonb values, which read as
+        // text.
+        _ => {
+            return Err(undefined_function(
+                "jsonb_concat",
+                &[pg_type_name(left), pg_type_name(right)],
+            ))
+        }
+    };
+    let joined = match (read_json_document(left)?, read_json_document(right)?) {
+        // Of two fields with the same name, the last one counts, as when
+        // jsonb reads an object.
+        (JsonNode::Object(left_fields), JsonNode::Object(right_fields)) => {
+            OpenJsonContainer::Object(left_fields.into_iter().chain(right_fields).collect())
+                .into_node()
+        }
+        (left, right) => {
+            let mut elements = Vec::new();
+            for node in [left, right] {
+                match node {
+                    JsonNode::Array(array_elements) => elements.extend(array_elements),
+                    // A value that is not an array is one element.
+                    other => elements.push(other),
+                }
+            }
+            JsonNode::Array(elements)
+        }
+    };
+    let mut text = String::new();
+    write_jsonb_text(&joined, &mut text);
+    Ok(Some(Jsonb(text)))
 }
 
 /// What `jsonb - x` deletes from a jsonb value.

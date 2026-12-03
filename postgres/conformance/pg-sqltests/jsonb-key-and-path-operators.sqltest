@@ -480,15 +480,11 @@ expect @tursopg {
     f
 }
 
-# #> returns text in tursopg, not jsonb, as -> does, so || joins text on its
-# result, where PostgreSQL joins jsonb values.
-@compat-gap "operator:jsonb #> _text"
+# #> gives jsonb for a jsonb value, as -> does, so || joins jsonb values on
+# its result.
 test jsonb-path-result-is-text {
     SELECT ('{"a":[1]}'::jsonb #> '{a}') || '[2]';
 }
 expect {
     [1, 2]
-}
-expect @tursopg {
-    [1][2]
 }
