@@ -54,6 +54,7 @@ use crate::{turso_assert, turso_assert_eq, turso_assert_less_than, turso_assert_
 use crate::{Connection, Pager, SyncMode};
 use rustc_hash::FxHashMap as HashMap;
 use rustc_hash::FxHashSet as HashSet;
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap as StdHashMap};
 use std::fmt::Debug;
 use std::marker::PhantomData;
@@ -449,23 +450,24 @@ impl Ord for SortableIndexKey {
 
 /// An index key that a loop compares with many keys of the same index. A cursor that passes
 /// many MvStore entries compares each of them with one B-tree key. A lookup in an
-/// [`IndexRowsMap`] compares each key on its path with the key that it looks for.
+/// [`IndexRowsMap`] compares each key on its path with the key that it looks for, and a range
+/// compares keys with its bounds.
 ///
 /// [`SortableIndexKey::compare`] reads the first integer and the metadata of the key that
 /// comes first for each comparison. The probe reads them once, so that each comparison reads
 /// only the first integer and the number of columns of the other key.
-pub(crate) struct IndexKeyProbe<'k> {
-    key: &'k SortableIndexKey,
+///
+/// `K` is `&SortableIndexKey` for a lookup, and an owned key for the bounds of a range.
+pub(crate) struct IndexKeyProbe<K> {
+    key: K,
     /// [`SortableIndexKey::first_integer_and_order`] of `key`.
     first_integer: Option<(i64, SortOrder)>,
 }
 
-impl<'k> IndexKeyProbe<'k> {
-    pub(crate) fn new(key: &'k SortableIndexKey) -> Self {
-        Self {
-            key,
-            first_integer: key.first_integer_and_order(),
-        }
+impl<K: Borrow<SortableIndexKey>> IndexKeyProbe<K> {
+    pub(crate) fn new(key: K) -> Self {
+        let first_integer = key.borrow().first_integer_and_order();
+        Self { key, first_integer }
     }
 
     /// The order of the key relative to `other`. This is the result of `key.cmp(other)`.
@@ -478,25 +480,26 @@ impl<'k> IndexKeyProbe<'k> {
             return ordering;
         }
         self.key
+            .borrow()
             .compare_columns(other)
             .expect("Failed to compare IndexKeys")
     }
 }
 
-/// Lets [`SkipMap::get`] look up an index key with a probe. The result is the same as the
+/// Lets an [`IndexRowsMap`] look up an index key with a probe. The result is the same as the
 /// lookup with the key.
-impl Equivalent<IndexKeyProbe<'_>> for Arc<SortableIndexKey> {
+impl<K: Borrow<SortableIndexKey>> Equivalent<IndexKeyProbe<K>> for Arc<SortableIndexKey> {
     #[inline]
-    fn equivalent(&self, probe: &IndexKeyProbe<'_>) -> bool {
-        **self == *probe.key
+    fn equivalent(&self, probe: &IndexKeyProbe<K>) -> bool {
+        **self == *probe.key.borrow()
     }
 }
 
-impl Comparable<IndexKeyProbe<'_>> for Arc<SortableIndexKey> {
+impl<K: Borrow<SortableIndexKey>> Comparable<IndexKeyProbe<K>> for Arc<SortableIndexKey> {
     /// `Ord` makes this the reverse of the order of the probe relative to the map key.
     #[inline]
-    #[turso_macros::spec(ensures: |out| *out == (**self).cmp(probe.key))]
-    fn compare(&self, probe: &IndexKeyProbe<'_>) -> std::cmp::Ordering {
+    #[turso_macros::spec(ensures: |out| *out == (**self).cmp(probe.key.borrow()))]
+    fn compare(&self, probe: &IndexKeyProbe<K>) -> std::cmp::Ordering {
         probe.cmp(self).reverse()
     }
 }
@@ -5851,7 +5854,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 let RowKey::Record(sortable_key) = id.row_id.clone() else {
                     panic!("Index deletes must have a record row_id");
                 };
-                let probe = IndexKeyProbe::new(&sortable_key);
+                let probe = IndexKeyProbe::new(&*sortable_key);
                 loop {
                     let row_versions_entry = if let Some(entry) = rows.get(&probe) {
                         entry
@@ -6055,7 +6058,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 let RowKey::Record(sortable_key) = &id.row_id else {
                     panic!("Index reads must have a record row_id");
                 };
-                let row_versions_opt = rows.get(&IndexKeyProbe::new(sortable_key));
+                let row_versions_opt = rows.get(&IndexKeyProbe::new(&**sortable_key));
                 if let Some(ref row_versions) = row_versions_opt {
                     let row_versions = row_versions.value().read();
                     if let Some(rv) = row_versions
@@ -10940,7 +10943,7 @@ impl RowidAllocator {
     }
 }
 
-pub fn create_seek_range<K: Ord>(
+pub fn create_seek_range<K>(
     limit_boundary: Bound<K>,
     direction: IterationDirection,
 ) -> (Bound<K>, Bound<K>) {

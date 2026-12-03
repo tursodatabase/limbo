@@ -1213,7 +1213,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         let eq_bound = eq_bound.as_ref();
         let btree_key = Self::key_under_bound(&dual_peek.btree_peek, eq_bound);
         let btree_probe = match btree_key {
-            Some(RowKey::Record(key)) => Some(IndexKeyProbe::new(key)),
+            Some(RowKey::Record(key)) => Some(IndexKeyProbe::new(&**key)),
             _ => None,
         };
         // The order of the B-tree head relative to an entry that comes before it.
@@ -1513,7 +1513,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         self.table_iterator = None;
         self.index_iterator = None;
         self.mvcc_range_end.clone_from(&end);
-        fn range<K: Ord>(
+        fn range<K>(
             start: Bound<K>,
             end: Option<K>,
             dir: IterationDirection,
@@ -1549,14 +1549,20 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                 ));
             }
             MvccCursorType::Index(_) => {
+                // The skip list compares each key on the search path and each key of the
+                // walk with a bound. A probe reads the first integer of the bound once.
                 let start = match start {
-                    Bound::Included(RowKey::Record(key)) => Bound::Included(key.as_ref().clone()),
-                    Bound::Excluded(RowKey::Record(key)) => Bound::Excluded(key.as_ref().clone()),
+                    Bound::Included(RowKey::Record(key)) => {
+                        Bound::Included(IndexKeyProbe::new(key))
+                    }
+                    Bound::Excluded(RowKey::Record(key)) => {
+                        Bound::Excluded(IndexKeyProbe::new(key))
+                    }
                     Bound::Unbounded => Bound::Unbounded,
                     _ => unreachable!("index keys are records"),
                 };
                 let end = end.map(|key| match key {
-                    RowKey::Record(key) => key.as_ref().clone(),
+                    RowKey::Record(key) => IndexKeyProbe::new(key),
                     RowKey::Int(_) => unreachable!("index keys are records"),
                 });
                 let range = range(start, end, dir);
