@@ -106,6 +106,9 @@
 mod bki;
 mod column;
 mod emit;
+#[allow(dead_code)]
+#[path = "../../src/float_out.rs"]
+mod float_out;
 mod grammar;
 mod sql;
 mod table;

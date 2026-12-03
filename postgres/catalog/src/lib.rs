@@ -47,9 +47,11 @@ pub type Oid = u32;
 mod generated;
 mod builtin_catalog;
 mod builtin_rows;
+mod float_out;
 mod text_out;
 
 pub use builtin_catalog::{BuiltinCatalog, BuiltinRows, CatalogTable};
+pub use float_out::{float4_text, float8_text};
 pub use generated::*;
 
 #[cfg(test)]

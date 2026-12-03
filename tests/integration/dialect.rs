@@ -730,6 +730,10 @@ impl Dialect for NoMinusForTextDialect {
         "no-minus-for-text"
     }
 
+    fn requires_custom_types(&self) -> bool {
+        true
+    }
+
     fn parse_internal(
         &self,
         sql: &str,
@@ -798,6 +802,85 @@ impl Dialect for NoMinusForTextDialect {
         Ok(None)
     }
 
+    fn choose_common_type(
+        &self,
+        results: &dyn Fn() -> Vec<OperandType>,
+    ) -> Result<Option<turso_core::ast::Type>> {
+        let has_integer = results().iter().any(|result| {
+            matches!(
+                result,
+                OperandType::Engine {
+                    ty: EngineType::Integer,
+                    ..
+                }
+            )
+        });
+        Ok(has_integer.then(|| turso_core::ast::Type {
+            name: "REAL".to_string(),
+            size: None,
+            array_dimensions: 0,
+        }))
+    }
+
+    fn choose_function(
+        &self,
+        name: &str,
+        args: &dyn Fn() -> Vec<OperandType>,
+    ) -> Result<FunctionChoice> {
+        let args = args();
+        let is_integer = |arg: &OperandType| {
+            matches!(
+                arg,
+                OperandType::Engine {
+                    ty: EngineType::Integer,
+                    ..
+                }
+            )
+        };
+        let is_text = |arg: &OperandType| {
+            matches!(
+                arg,
+                OperandType::Engine {
+                    ty: EngineType::Text,
+                    ..
+                }
+            )
+        };
+        match name.to_ascii_lowercase().as_str() {
+            "lower" if args.iter().any(is_integer) => Ok(FunctionChoice::Chosen(ChosenFunction {
+                function: None,
+                cast_args: vec![Some(turso_core::ast::Type {
+                    name: "REAL".to_string(),
+                    size: None,
+                    array_dimensions: 0,
+                })],
+                cast_result: None,
+            })),
+            "upper" if args.iter().any(is_integer) => Ok(FunctionChoice::Chosen(ChosenFunction {
+                function: Some("typeof".to_string()),
+                cast_args: vec![],
+                cast_result: Some(turso_core::ast::Type {
+                    name: "BLOB".to_string(),
+                    size: None,
+                    array_dimensions: 0,
+                }),
+            })),
+            "abs" if args.iter().any(is_integer) => Ok(FunctionChoice::Chosen(ChosenFunction {
+                function: None,
+                cast_args: vec![],
+                cast_result: Some(turso_core::ast::Type {
+                    name: "REAL".to_string(),
+                    size: None,
+                    array_dimensions: 0,
+                }),
+            })),
+            "trim" if args.iter().any(is_text) => Err(LimboError::ParseError(
+                "no function trim for text".to_string(),
+            )),
+            _ => Ok(FunctionChoice::LeftToTheEngine),
+        }
+    }
+
     fn choose_operator(
         &self,
         op: &str,
@@ -856,8 +939,7 @@ impl Dialect for NoMinusForTextDialect {
 
 #[test]
 fn dialect_chooses_the_values_of_an_in_list_that_read_no_column_together() {
-    let options = OpenOptions::new(Arc::new(NoMinusForTextDialect))
-        .db_opts(DatabaseOpts::new().with_custom_types(true));
+    let options = OpenOptions::new(Arc::new(NoMinusForTextDialect));
     let db = Database::open(Arc::new(MemoryIO::new()), ":memory:", options).unwrap();
     let conn = db
         .connect(ConnectOpts::new(SessionRole::Superuser))
@@ -883,8 +965,7 @@ fn dialect_chooses_the_values_of_an_in_list_that_read_no_column_together() {
 
 #[test]
 fn dialect_is_told_that_an_operand_is_an_enum() {
-    let options = OpenOptions::new(Arc::new(NoMinusForTextDialect))
-        .db_opts(DatabaseOpts::new().with_custom_types(true));
+    let options = OpenOptions::new(Arc::new(NoMinusForTextDialect));
     let db = Database::open(Arc::new(MemoryIO::new()), ":memory:", options).unwrap();
     let conn = db
         .connect(ConnectOpts::new(SessionRole::Superuser))
@@ -906,8 +987,7 @@ fn dialect_is_told_that_an_operand_is_an_enum() {
 
 #[test]
 fn dialect_refuses_an_operator_by_the_types_of_its_operands() {
-    let options = OpenOptions::new(Arc::new(NoMinusForTextDialect))
-        .db_opts(DatabaseOpts::new().with_custom_types(true));
+    let options = OpenOptions::new(Arc::new(NoMinusForTextDialect));
     let db = Database::open(Arc::new(MemoryIO::new()), ":memory:", options).unwrap();
     let conn = db
         .connect(ConnectOpts::new(SessionRole::Superuser))
@@ -954,6 +1034,60 @@ fn dialect_refuses_an_operator_by_the_types_of_its_operands() {
             Value::from_i64(1),
             Value::from_i64(1),
             Value::from_i64(1),
+        ]]
+    );
+    conn.close().unwrap();
+}
+
+#[test]
+fn dialect_chooses_a_function_by_the_types_of_its_arguments() {
+    let options = OpenOptions::new(Arc::new(NoMinusForTextDialect))
+        .db_opts(DatabaseOpts::new().with_custom_types(true));
+    let db = Database::open(Arc::new(MemoryIO::new()), ":memory:", options).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE t (s TEXT, i INTEGER) STRICT")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES ('Ab', 7)").unwrap();
+
+    let error = conn
+        .prepare("SELECT trim(s) FROM t")
+        .err()
+        .map(|error| error.to_string())
+        .expect("the dialect refuses trim of a text");
+    assert!(error.contains("no function trim for text"), "{error}");
+
+    // The dialect casts a CASE whose results have an integer to a REAL.
+    let rows = conn
+        .prepare("SELECT CASE WHEN i > 0 THEN i ELSE 0 END, CASE WHEN i > 0 THEN s END FROM t")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![vec![Value::from_f64(7.0), Value::build_text("Ab")]]
+    );
+
+    // The dialect casts the argument of lower, replaces upper by typeof and
+    // casts its result to a BLOB, and casts the result of abs, which keeps
+    // its name. It leaves the calls whose arguments it does not choose on.
+    let rows = conn
+        .prepare("SELECT lower(i), upper(i), lower(s), upper(s), trim(i), abs(i) FROM t")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![vec![
+            Value::build_text("7.0"),
+            turso_core::types::value_blob_from_slice(b"integer")
+                .map(Value::from_blob)
+                .expect(turso_core::alloc::ALLOC_ERR_MSG),
+            Value::build_text("ab"),
+            Value::build_text("AB"),
+            Value::build_text("7"),
+            Value::from_f64(7.0),
         ]]
     );
     conn.close().unwrap();
@@ -1672,6 +1806,53 @@ fn primary_key_of_a_type_that_can_be_a_rowid_alias_is_the_rowid() {
     conn.close().unwrap();
 }
 
+/// A zero of a type with BASE real is stored and read with its sign, from the
+/// table and from an index. A zero in a REAL column loses it, as in SQLite.
+#[test]
+fn zero_of_a_type_with_base_real_is_stored_with_its_sign() {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let db = open_db(&io, "dialect-zero-sign.db", Arc::new(RustTypesDialect)).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE t (kept signed_real, dropped REAL) STRICT")
+        .unwrap();
+    conn.execute("CREATE INDEX t_kept ON t (kept)").unwrap();
+    conn.execute("CREATE INDEX t_dropped ON t (dropped)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (-0.0, -0.0), (2, 2)")
+        .unwrap();
+    conn.execute("UPDATE t SET kept = kept, dropped = dropped")
+        .unwrap();
+    let sign_is_negative = |sql: &str| {
+        let rows = conn.prepare(sql).unwrap().run_collect_rows().unwrap();
+        let [Value::Numeric(Numeric::Float(zero))] = rows[0][..] else {
+            panic!("{sql} must give a REAL, got {rows:?}");
+        };
+        assert_eq!(f64::from(zero), 0.0, "{sql}");
+        f64::from(zero).is_sign_negative()
+    };
+    assert!(sign_is_negative(
+        "SELECT kept FROM t NOT INDEXED WHERE kept = 0"
+    ));
+    assert!(sign_is_negative(
+        "SELECT kept FROM t INDEXED BY t_kept WHERE kept = 0"
+    ));
+    assert!(sign_is_negative("SELECT CAST(-0.0 AS signed_real)"));
+    assert!(!sign_is_negative(
+        "SELECT dropped FROM t NOT INDEXED WHERE dropped = 0"
+    ));
+    assert!(!sign_is_negative(
+        "SELECT dropped FROM t INDEXED BY t_dropped WHERE dropped = 0"
+    ));
+    let rows = |sql: &str| conn.prepare(sql).unwrap().run_collect_rows().unwrap();
+    assert_eq!(
+        rows("SELECT kept FROM t ORDER BY kept DESC LIMIT 1"),
+        vec![vec![Value::from_f64(2.0)]]
+    );
+    conn.close().unwrap();
+}
+
 /// The function that a dialect names for an operator runs it, and the result
 /// has the type the dialect gives.
 #[test]
@@ -1798,7 +1979,8 @@ impl Dialect for RustTypesDialect {
             .builtin_type(&SiNoBoolean)?
             .builtin_type(&Truth)?
             .builtin_type(&Percent)?
-            .builtin_type(&MagnitudeInt)
+            .builtin_type(&MagnitudeInt)?
+            .builtin_type(&SignedReal)
     }
 
     fn choose_operator(
@@ -1972,6 +2154,32 @@ impl Type for Percent {
     }
 }
 
+/// A type with BASE real.
+#[derive(Debug)]
+struct SignedReal;
+
+impl Type for SignedReal {
+    fn name(&self) -> &str {
+        "signed_real"
+    }
+
+    fn params(&self) -> Vec<turso_core::ast::TypeParam> {
+        vec![value_param("real")]
+    }
+
+    fn base(&self) -> &str {
+        "real"
+    }
+
+    fn coerce(&self) -> Option<Conversion> {
+        Some(Conversion::Function(|value, _params| match value {
+            Value::Numeric(Numeric::Integer(integer)) => Ok(Value::from_f64(*integer as f64)),
+            Value::Numeric(Numeric::Float(_)) => Ok(value.clone()),
+            other => Err(LimboError::Constraint(format!("{other} is not a number"))),
+        }))
+    }
+}
+
 /// A type that says its primary key is the rowid although it has an ENCODE,
 /// which a schema refuses.
 #[derive(Debug)]
@@ -2016,6 +2224,10 @@ struct DialectWithCatalog<C> {
 impl<C: turso_core::Catalog + 'static> Dialect for DialectWithCatalog<C> {
     fn name(&self) -> &'static str {
         "catalog-test"
+    }
+
+    fn requires_custom_types(&self) -> bool {
+        true
     }
 
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
@@ -2252,7 +2464,7 @@ fn the_catalog_gets_new_and_dropped_types_and_domains() {
         },
         namespaces: false,
     });
-    let options = OpenOptions::new(dialect).db_opts(DatabaseOpts::new().with_custom_types(true));
+    let options = OpenOptions::new(dialect);
     let db = Database::open(Arc::new(MemoryIO::new()), ":memory:", options).unwrap();
     let conn = db
         .connect(ConnectOpts::new(SessionRole::Superuser))

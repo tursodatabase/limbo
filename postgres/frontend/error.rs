@@ -388,7 +388,9 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         LimboError::PermissionDenied(_) => SQLSTATE_INSUFFICIENT_PRIVILEGE,
         LimboError::DependentObjects(_) => SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST,
         LimboError::UndefinedObject { .. } => SQLSTATE_UNDEFINED_OBJECT,
-        LimboError::WrongObjectType(_) => SQLSTATE_WRONG_OBJECT_TYPE,
+        LimboError::WrongObjectType(_) | LimboError::InvalidFunctionType { .. } => {
+            SQLSTATE_WRONG_OBJECT_TYPE
+        }
         _ => SQLSTATE_INTERNAL_ERROR,
     }
 }

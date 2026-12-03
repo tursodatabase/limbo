@@ -12,7 +12,6 @@ use crate::translate::emitter::RegisterColumn;
 use crate::translate::emitter::{
     emit_index_column_value_old_image, emit_partial_index_where_old_image, gencol,
 };
-use crate::translate::update::bind_set_expr;
 use crate::translate::{roles, row_security};
 use crate::turso_debug_assert;
 use crate::{
@@ -24,23 +23,23 @@ use crate::{
     sync::Arc,
     translate::{
         emitter::{
-            delete::emit_fk_child_decrement_on_delete, emit_cdc_autocommit_commit, emit_cdc_delete,
-            emit_cdc_insns, emit_cdc_patch_record, emit_check_constraints, emit_make_record,
-            prepare_cdc_if_necessary, OperationMode, Resolver,
+            emit_cdc_autocommit_commit, emit_cdc_delete, emit_cdc_insns, emit_cdc_patch_record,
+            emit_check_constraints, emit_make_record, prepare_cdc_if_necessary, OperationMode,
+            Resolver,
         },
-        expand::{collect_subquery_table_refs_in_expr, plan_ctes_as_outer_refs},
+        expand::CteScope,
         expr::{
             bind_and_rewrite_expr, emit_constraint_values_decode, emit_returning_results,
             emit_returning_scan_back, process_returning_clause,
             restore_returning_row_image_in_cache, seed_returning_row_image_in_cache,
-            translate_expr, translate_expr_no_constant_opt, walk_expr, BindingBehavior,
+            translate_expr, translate_expr_no_constant_opt, walk_expr, BindScope,
             NoConstantOptReason, ReturningBufferCtx, WalkControl,
         },
         fkeys::{
             build_index_affinity_string, child_index_for_fk, emit_fk_restrict_halt,
             emit_fk_violation, emit_guarded_fk_decrement, emit_skip_if_any_null,
             fk_constraint_info, index_probe, index_scan_match_any, open_read_index,
-            open_read_table, table_scan_match_any, ForeignKeyActions, SkipChildRowid,
+            open_read_table, table_scan_match_any, ForeignKeyActions,
         },
         plan::{
             ColumnMask, ColumnUsedMask, EvalAt, JoinedTable, NonFromClauseSubquery, Operation,
@@ -56,7 +55,9 @@ use crate::{
         trigger_exec::{
             fire_trigger, get_triggers_including_temp, has_triggers_including_temp, TriggerContext,
         },
-        upsert::{emit_upsert, resolve_upsert_target, ResolvedUpsertTarget},
+        upsert::{
+            bind_do_update, emit_upsert, resolve_upsert_target, BoundDoUpdate, ResolvedUpsertTarget,
+        },
     },
     util::normalize_ident,
     vdbe::{
@@ -272,8 +273,11 @@ pub fn translate_insert(
     // Merge INSERT's WITH clause into the SELECT source's WITH clause.
     // For VALUES/DEFAULT VALUES with subqueries, we route through the multi-row
     // path which goes through translate_select and handles CTEs properly.
-    // We also keep a copy for RETURNING clause subqueries.
-    let with_for_returning = with.clone();
+    // The subqueries of RETURNING and of DO UPDATE can name the CTEs too.
+    let cte_scope = with
+        .clone()
+        .map(|with| CteScope::new(with, None, &[], program))
+        .transpose()?;
     if let Some(insert_with) = with {
         if let InsertBody::Select(select, _) = &mut body {
             match &mut select.with {
@@ -292,8 +296,6 @@ pub fn translate_insert(
             // but: we can, and indeed must, just ignore it instead of erroring.
             // leaving this empty else block here for documentation.
         }
-        // For DEFAULT VALUES/VALUES without SELECT body, CTEs are still needed
-        // for RETURNING clause subqueries - handled below via with_for_returning.
     }
 
     let namespace = resolver.resolve_queried_table(&tbl_name)?;
@@ -342,7 +344,7 @@ pub fn translate_insert(
             columns,
             body,
             returning,
-            with_for_returning,
+            cte_scope.as_ref(),
             on_conflict,
             connection,
         )?;
@@ -388,29 +390,23 @@ pub fn translate_insert(
     let updates_on_conflict = upsert_actions
         .iter()
         .any(|(_, _, upsert)| matches!(upsert.do_clause, ast::UpsertDo::Set { .. }));
-    // Emitting a subquery consumes its plan, so each DO UPDATE arm plans the
-    // RETURNING subqueries again from the clause as written.
-    let upsert_returning = if updates_on_conflict
-        && returning.iter().any(
-            |column| matches!(column, ResultColumn::Expr(expr, _) if expr_contains_subquery(expr)),
-        ) {
-        Some(returning.clone())
+    // Each DO UPDATE arm plans the RETURNING clause again from the clause as
+    // written, see bind_do_update.
+    let returning_as_written = if updates_on_conflict {
+        returning.clone()
     } else {
-        None
+        Vec::new()
     };
-
-    let (mut table_references, mut result_columns, mut returning_subqueries) =
-        plan_insert_returning(
-            program,
-            resolver,
-            &table,
-            table_name.as_str(),
-            namespace,
-            &mut returning,
-            &upsert_actions,
-            with_for_returning,
-            connection,
-        )?;
+    let (mut table_references, result_columns, mut returning_subqueries) = plan_insert_returning(
+        program,
+        resolver,
+        &table,
+        table_name.as_str(),
+        namespace,
+        &mut returning,
+        cte_scope.as_ref(),
+        connection,
+    )?;
     let reads_columns = updates_on_conflict
         || upsert_actions
             .iter()
@@ -472,6 +468,64 @@ pub fn translate_insert(
         }) {
             crate::bail_parse_error!("secondary indexes on WITHOUT ROWID tables are not supported");
         }
+    }
+
+    let has_user_provided_rowid = btree_table.has_rowid
+        && statement_gives_rowid(
+            &table,
+            &columns,
+            resolver.catalog.dialect.generates_integer_primary_keys(),
+        );
+    // Build a list of upsert constraints/indexes we need to run preflight
+    // checks against, in the proper order of evaluation,
+    let constraints = build_constraints_to_check(
+        table_name.as_str(),
+        &upsert_actions,
+        btree_table.has_rowid,
+        has_user_provided_rowid,
+        resolver,
+        namespace,
+        btree_table.rowid_alias_conflict_clause,
+        on_conflict.is_some(),
+    );
+    // Like SQLite, code only an upsert arm that some constraint check can jump
+    // to, and bind the names of a DO UPDATE arm only then (insert.c
+    // sqlite3GenerateConstraintChecks calls upsert.c sqlite3UpsertDoUpdate
+    // only for these arms). A non-unique index never conflicts.
+    let reachable_upserts: Vec<bool> = (0..upsert_actions.len())
+        .map(|position| {
+            constraints
+                .constraints_to_check
+                .iter()
+                .any(|(target, handler)| {
+                    let can_conflict =
+                        !matches!(target, ResolvedUpsertTarget::Index(index) if !index.unique);
+                    can_conflict
+                        && handler.or(constraints.upsert_catch_all_position) == Some(position)
+                })
+        })
+        .collect();
+    let mut do_updates = Vec::with_capacity(upsert_actions.len());
+    for ((_, _, upsert), reachable) in upsert_actions.iter_mut().zip(&reachable_upserts) {
+        let UpsertDo::Set { sets, where_clause } = &mut upsert.do_clause else {
+            do_updates.push(None);
+            continue;
+        };
+        if !reachable {
+            do_updates.push(None);
+            continue;
+        }
+        do_updates.push(Some(bind_do_update(
+            program,
+            resolver,
+            connection,
+            &mut table_references,
+            tbl_name.alias.as_ref().map(|alias| alias.as_str()),
+            cte_scope.as_ref(),
+            sets,
+            where_clause.as_deref_mut(),
+            returning_as_written.clone(),
+        )?));
     }
 
     let mut ctx = InsertEmitCtx::new(
@@ -565,8 +619,6 @@ pub fn translate_insert(
         |_| true,
     )?;
 
-    let has_user_provided_rowid = ctx.table.has_rowid && insertion.key.is_provided_by_user();
-
     // The row is now in the registers of `insertion`, as the source gave it. The rest follows
     // the order of sqlite3Insert:
     //   1. BEFORE triggers, which see a converted copy of the row
@@ -636,6 +688,7 @@ pub fn translate_insert(
                 },
             )
         }),
+        None,
         DmlRowForm::UserFacing,
     );
 
@@ -842,21 +895,8 @@ pub fn translate_insert(
         ctx.on_conflict,
         check_halt_on_error,
         ctx.loop_labels.row_done,
-        Some(&table_references),
+        &table_references,
     )?;
-
-    // Build a list of upsert constraints/indexes we need to run preflight
-    // checks against, in the proper order of evaluation,
-    let constraints = build_constraints_to_check(
-        table_name.as_str(),
-        &upsert_actions,
-        ctx.table.has_rowid,
-        has_user_provided_rowid,
-        resolver,
-        ctx.namespace,
-        ctx.table.rowid_alias_conflict_clause,
-        ctx.statement_on_conflict.is_some(),
-    );
 
     // We need to separate index handling and insertion into a `preflight` and a
     // `commit` phase, because in UPSERT mode we might need to skip the actual insertion, as we can
@@ -935,12 +975,31 @@ pub fn translate_insert(
         insertion.record_register(),
     );
 
+    // The AFTER INSERT triggers fire after the row is written, but the foreign
+    // key checks below need to know whether there are any.
+    let relevant_after_triggers = get_triggers_including_temp(
+        resolver,
+        namespace,
+        TriggerEvent::Insert,
+        TriggerTime::After,
+        None,
+        &btree_table,
+        connection,
+    );
+    let has_after_triggers = !relevant_after_triggers.is_empty();
+
     if has_fks {
-        // Child-side FK check must run before any writes (IdxInsert / Insert).
-        // A single-row insert of an immediate FK halts here, so no index entry is
-        // written when the parent is missing — matching SQLite's bytecode order.
-        // A multi-row insert counts the violation instead, because a later row may
-        // insert the parent; the count is checked when the statement ends.
+        // The FK checks run before any writes (IdxInsert / Insert), in the
+        // order of SQLite's sqlite3FkCheck: first the parent of the new row,
+        // then the child rows that the new row repairs.
+        //
+        // A single-row insert of an immediate FK halts when the parent is
+        // missing, so no index entry is written. Like SQLite, it counts the
+        // violation instead when something can still insert the parent: a
+        // later row, an AFTER trigger of this row, or, when this INSERT runs
+        // in a trigger, the rest of the statement that fired the trigger.
+        // The count is checked when the statement ends.
+        let runs_in_trigger = program.flags.is_subprogram();
         let fk_layout = btree_table.column_layout()?;
         emit_fk_child_insert_checks(
             program,
@@ -948,9 +1007,28 @@ pub fn translate_insert(
             insertion.first_col_register(),
             insertion.key_register(),
             inserting_multiple_rows,
+            has_after_triggers || runs_in_trigger,
             resolver,
             namespace,
             &fk_layout,
+        )?;
+        // The new row repairs the violations of the child rows that reference
+        // its key. A violation of an immediate FK is only counted before this
+        // point by a REPLACE delete, an earlier row, a trigger, or the
+        // statement that fired this trigger. The scan comes before the AFTER
+        // triggers, so it does not find the child rows that they insert: those
+        // rows found their parent and counted no violation.
+        emit_parent_side_fk_decrement_on_insert(
+            program,
+            &btree_table,
+            &insertion,
+            on_replace
+                || inserting_multiple_rows
+                || has_before_triggers
+                || has_after_triggers
+                || runs_in_trigger,
+            resolver,
+            namespace,
         )?;
     }
 
@@ -1016,16 +1094,6 @@ pub fn translate_insert(
     )?;
 
     // Fire AFTER INSERT triggers
-    let relevant_after_triggers = get_triggers_including_temp(
-        resolver,
-        namespace,
-        TriggerEvent::Insert,
-        TriggerTime::After,
-        None,
-        &btree_table,
-        connection,
-    );
-    let has_after_triggers = !relevant_after_triggers.is_empty();
     if has_after_triggers {
         // Build raw NEW registers for AFTER triggers. Values are encoded at this point;
         // fire_trigger will decode them via decode_trigger_registers.
@@ -1074,20 +1142,6 @@ pub fn translate_insert(
         program.preassign_label_to_next_insn(after_trigger_done);
     }
 
-    if has_fks {
-        // After the row is actually present, repair deferred counters for children referencing this NEW parent key.
-        // For REPLACE: delete increments counters above; the insert path should try to repay
-        // them, even for immediate/self-ref FKs.
-        emit_parent_side_fk_decrement_on_insert(
-            program,
-            &btree_table,
-            &insertion,
-            on_replace,
-            resolver,
-            namespace,
-        )?;
-    }
-
     program.emit_insn(Insn::Goto {
         target_pc: ctx.loop_labels.row_done,
     });
@@ -1095,16 +1149,14 @@ pub fn translate_insert(
         resolve_upserts(
             program,
             resolver,
-            &mut upsert_actions,
-            &constraints,
+            &upsert_actions,
+            &reachable_upserts,
+            &mut do_updates,
             &ctx,
             &insertion,
             &table,
-            &mut result_columns,
-            upsert_returning.as_deref(),
             connection,
             &mut table_references,
-            tbl_name.alias.as_ref().map(|alias| alias.as_str()),
             &upsert_row_checks,
         )?;
     }
@@ -1221,6 +1273,7 @@ fn emit_new_row_for_before_triggers(
                 .iter()
                 .map(|mapping| mapping.column)
                 .zip(new_registers.iter().copied()),
+            None,
             DmlRowForm::UserFacing,
         );
         compute_generated_columns(
@@ -1503,8 +1556,10 @@ fn emit_partial_index_check(
         program,
         resolver,
         expr,
+        crate::translate::expr::SelfReference::PartialIndexWhere,
         &columns,
         &column_regs,
+        insertion.key_register(),
         table,
         reg,
     )?;
@@ -1734,39 +1789,28 @@ fn emit_rowid_generation(
 fn resolve_upserts(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
-    upsert_actions: &mut [(ResolvedUpsertTarget, BranchOffset, Box<Upsert>)],
-    constraints: &ConstraintsToCheck,
+    upsert_actions: &[(ResolvedUpsertTarget, BranchOffset, Box<Upsert>)],
+    reachable_upserts: &[bool],
+    do_updates: &mut [Option<BoundDoUpdate>],
     ctx: &InsertEmitCtx,
     insertion: &Insertion,
     table: &Table,
-    result_columns: &mut [ResultSetColumn],
-    returning_with_subqueries: Option<&[ResultColumn]>,
     connection: &Arc<crate::Connection>,
     table_references: &mut TableReferences,
-    table_alias: Option<&str>,
     row_checks: &crate::translate::row_security::UpsertRowChecks,
 ) -> Result<()> {
-    for (position, (_, label, upsert)) in upsert_actions.iter_mut().enumerate() {
-        // Like SQLite, only compile an action that some constraint check can
-        // jump to, so its SET clause and UPDATE triggers are never resolved
-        // when the INSERT cannot conflict. A non-unique index never conflicts.
-        let reachable = constraints
-            .constraints_to_check
-            .iter()
-            .any(|(target, handler)| {
-                let can_conflict =
-                    !matches!(target, ResolvedUpsertTarget::Index(index) if !index.unique);
-                can_conflict && handler.or(constraints.upsert_catch_all_position) == Some(position)
-            });
+    for (((_, label, upsert), reachable), do_update) in upsert_actions
+        .iter()
+        .zip(reachable_upserts)
+        .zip(do_updates.iter_mut())
+    {
         if !reachable {
             continue;
         }
         program.preassign_label_to_next_insn(*label);
 
-        if let UpsertDo::Set {
-            ref mut sets,
-            ref mut where_clause,
-        } = upsert.do_clause
+        if let (UpsertDo::Set { sets, where_clause }, Some(do_update)) =
+            (&upsert.do_clause, do_update)
         {
             let set_column_names: Vec<_> = sets
                 .iter()
@@ -1778,15 +1822,13 @@ fn resolve_upserts(
                 table,
                 ctx,
                 insertion,
-                sets,
+                sets.as_slice(),
                 &set_column_names,
-                where_clause,
+                where_clause.as_deref(),
+                do_update,
                 resolver,
-                result_columns,
-                returning_with_subqueries,
                 connection,
                 table_references,
-                table_alias,
                 row_checks,
             )?;
         } else {
@@ -2020,7 +2062,7 @@ fn emit_notnulls(
                 .column_has_decode(column_mapping.column, ctx.table.is_strict);
         let check_reg = if has_decode {
             let decoded_reg = program.alloc_register();
-            crate::translate::expr::emit_user_facing_column_value(
+            crate::translate::expr::emit_column_expression_form(
                 program,
                 column_mapping.register,
                 decoded_reg,
@@ -2391,13 +2433,7 @@ fn bind_insert(
                                     }
                                     _ => {}
                                 }
-                                bind_and_rewrite_expr(
-                                    expr,
-                                    None,
-                                    None,
-                                    resolver,
-                                    BindingBehavior::ResultColumnsNotAllowed,
-                                )?;
+                                bind_and_rewrite_expr(expr, None, &BindScope::default(), resolver)?;
                             }
                             values = values_expr.pop().unwrap_or_else(Vec::new);
                         }
@@ -2412,29 +2448,6 @@ fn bind_insert(
     }
     program.set_resolve_type(on_conflict);
     while let Some(mut upsert_opt) = upsert.take() {
-        if let UpsertDo::Set {
-            ref mut sets,
-            ref mut where_clause,
-        } = &mut upsert_opt.do_clause
-        {
-            for set in sets.iter_mut() {
-                bind_set_expr(
-                    &mut set.expr,
-                    None,
-                    BindingBehavior::AllowUnboundIdentifiers,
-                    resolver,
-                )?;
-            }
-            if let Some(ref mut where_expr) = where_clause {
-                bind_and_rewrite_expr(
-                    where_expr,
-                    None,
-                    None,
-                    resolver,
-                    BindingBehavior::AllowUnboundIdentifiers,
-                )?;
-            }
-        }
         let next = upsert_opt.next.take();
         upsert_actions.push((
             // resolve the constrained target for UPSERT in the chain
@@ -2746,9 +2759,6 @@ impl InsertionKey<'_> {
             InsertionKey::RowidAlias(x) => x.register,
         }
     }
-    fn is_provided_by_user(&self) -> bool {
-        !matches!(self, InsertionKey::Autogenerated { .. })
-    }
 
     fn column_name(&self) -> &str {
         match self {
@@ -2794,9 +2804,12 @@ fn build_insertion<'a>(
     let table_columns = table.columns();
     let num_cols = table_columns.len();
     let rowid_register = program.alloc_register();
-    let mut insertion_key = InsertionKey::Autogenerated {
-        register: rowid_register,
-    };
+    let insertion_key = insertion_key(
+        table,
+        columns,
+        generates_integer_primary_keys,
+        rowid_register,
+    );
     let layout = table
         .btree()
         .map(|bt| bt.column_layout())
@@ -2844,13 +2857,8 @@ fn build_insertion<'a>(
                 // Hidden and generated columns are not taken into account.
                 continue;
             }
-            if col.is_rowid_alias() {
-                insertion_key = InsertionKey::RowidAlias(ColMapping {
-                    column: col,
-                    value_index: Some(value_idx),
-                    register: rowid_register,
-                });
-            } else {
+            // The key holds the value of the rowid alias.
+            if !col.is_rowid_alias() {
                 column_mappings[i].value_index = Some(value_idx);
             }
             value_idx += 1;
@@ -2863,34 +2871,16 @@ fn build_insertion<'a>(
             if let Some((idx_in_table, col_in_table)) = table.get_column_by_name(&column_name) {
                 // Generated columns cannot be written to directly
                 col_in_table.ensure_not_generated("INSERT into", &column_name)?;
-                // Named column
-                if col_in_table.is_rowid_alias() {
-                    insertion_key = InsertionKey::RowidAlias(ColMapping {
-                        column: col_in_table,
-                        value_index: Some(value_index),
-                        register: rowid_register,
-                    });
-                } else if column_mappings[idx_in_table].value_index.is_none() {
+                // The key holds the value of the rowid alias.
+                if !col_in_table.is_rowid_alias()
+                    && column_mappings[idx_in_table].value_index.is_none()
+                {
                     column_mappings[idx_in_table].value_index = Some(value_index);
                 }
-            } else if ROWID_STRS
+            } else if !ROWID_STRS
                 .iter()
                 .any(|s| s.eq_ignore_ascii_case(&column_name))
             {
-                // Explicit use of the 'rowid' keyword
-                if let Some(col_in_table) = table.columns().iter().find(|c| c.is_rowid_alias()) {
-                    insertion_key = InsertionKey::RowidAlias(ColMapping {
-                        column: col_in_table,
-                        value_index: Some(value_index),
-                        register: rowid_register,
-                    });
-                } else {
-                    insertion_key = InsertionKey::LiteralRowid {
-                        value_index: Some(value_index),
-                        register: rowid_register,
-                    };
-                }
-            } else {
                 crate::bail_parse_error!(
                     "table {} has no column named {}",
                     &table.legacy_name(),
@@ -2898,17 +2888,6 @@ fn build_insertion<'a>(
                 );
             }
         }
-    }
-
-    let rowid_alias = table_columns.iter().find(|c| c.is_rowid_alias());
-    if let (false, InsertionKey::Autogenerated { register }, Some(column)) =
-        (generates_integer_primary_keys, &insertion_key, rowid_alias)
-    {
-        insertion_key = InsertionKey::RowidAlias(ColMapping {
-            column,
-            value_index: None,
-            register: *register,
-        });
     }
 
     Ok(Insertion {
@@ -2919,6 +2898,64 @@ fn build_insertion<'a>(
         base_reg,
         num_non_virtual_cols: layout.num_non_virtual_cols(),
     })
+}
+
+/// How the statement gives the rowid of an inserted row, which is then in
+/// `register`.
+fn insertion_key<'a>(
+    table: &'a Table,
+    columns: &[ast::Name],
+    generates_integer_primary_keys: bool,
+    register: usize,
+) -> InsertionKey<'a> {
+    if !statement_gives_rowid(table, columns, generates_integer_primary_keys) {
+        return InsertionKey::Autogenerated { register };
+    }
+    let value_index = rowid_value_index(table, columns);
+    match table.columns().iter().find(|c| c.is_rowid_alias()) {
+        Some(column) => InsertionKey::RowidAlias(ColMapping {
+            column,
+            value_index,
+            register,
+        }),
+        None => InsertionKey::LiteralRowid {
+            value_index,
+            register,
+        },
+    }
+}
+
+/// Whether the statement gives the rowid of an inserted row, instead of
+/// letting the table generate it.
+fn statement_gives_rowid(
+    table: &Table,
+    columns: &[ast::Name],
+    generates_integer_primary_keys: bool,
+) -> bool {
+    rowid_value_index(table, columns).is_some()
+        // A dialect that does not generate integer primary keys reads the
+        // rowid alias from its default.
+        || (!generates_integer_primary_keys && table.columns().iter().any(|c| c.is_rowid_alias()))
+}
+
+/// The index of the value that gives the rowid, if a value gives it. The last
+/// value that names the rowid wins, as in SQLite's sqlite3Insert (ipkColumn).
+fn rowid_value_index(table: &Table, columns: &[ast::Name]) -> Option<usize> {
+    if columns.is_empty() {
+        table
+            .columns()
+            .iter()
+            .filter(|c| !c.hidden() && !c.is_generated())
+            .position(|c| c.is_rowid_alias())
+    } else {
+        columns.iter().rposition(|name| {
+            let name = normalize_ident(name.as_str());
+            match table.get_column_by_name(&name) {
+                Some((_, column)) => column.is_rowid_alias(),
+                None => ROWID_STRS.iter().any(|s| s.eq_ignore_ascii_case(&name)),
+            }
+        })
+    }
 }
 
 /// Populates the column registers with values for multiple rows.
@@ -3569,7 +3606,7 @@ fn translate_virtual_table_insert(
     columns: Vec<ast::Name>,
     mut body: InsertBody,
     mut returning: Vec<ResultColumn>,
-    with_for_returning: Option<With>,
+    ctes: Option<&CteScope>,
     on_conflict: Option<ResolveType>,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
@@ -3616,8 +3653,7 @@ fn translate_virtual_table_insert(
         table_name,
         namespace,
         &mut returning,
-        &[],
-        with_for_returning,
+        ctes,
         connection,
     )?;
     let reads_columns = roles::reads_columns_of(
@@ -3834,8 +3870,7 @@ fn plan_insert_returning(
     table_name: &str,
     namespace: NamespaceRef,
     returning: &mut [ResultColumn],
-    upsert_actions: &[(ResolvedUpsertTarget, BranchOffset, Box<Upsert>)],
-    with: Option<With>,
+    ctes: Option<&CteScope>,
     connection: &Arc<Connection>,
 ) -> Result<(
     TableReferences,
@@ -3862,54 +3897,51 @@ fn plan_insert_returning(
         vec![],
     );
 
-    // Plan CTEs and add them as outer query references for the subqueries of
-    // RETURNING and of DO UPDATE. Only the CTEs use the names of the tables
-    // that the subqueries read, so these are collected only for a WITH clause.
-    let mut subquery_table_refs = Vec::new();
-    if with.is_some() {
-        for column in returning.iter() {
-            if let ResultColumn::Expr(expr, _) = column {
-                collect_subquery_table_refs_in_expr(expr, &mut subquery_table_refs);
-            }
-        }
-        for (_, _, upsert) in upsert_actions {
-            if let UpsertDo::Set { sets, where_clause } = &upsert.do_clause {
-                for expr in sets.iter().map(|set| &set.expr).chain(where_clause) {
-                    collect_subquery_table_refs_in_expr(expr, &mut subquery_table_refs);
-                }
-            }
-        }
-    }
-    plan_ctes_as_outer_refs(
-        with,
-        &subquery_table_refs,
-        resolver,
+    let (result_columns, returning_subqueries) = plan_returning(
         program,
-        &mut table_references,
+        resolver,
         connection,
+        &mut table_references,
+        returning,
+        ctes,
     )?;
+    Ok((table_references, result_columns, returning_subqueries))
+}
 
+/// Plans a RETURNING clause against the table references of an INSERT: its
+/// subqueries and its result columns.
+pub(crate) fn plan_returning(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    connection: &Arc<Connection>,
+    table_references: &mut TableReferences,
+    returning: &mut [ResultColumn],
+    ctes: Option<&CteScope>,
+) -> Result<(Vec<ResultSetColumn>, Vec<NonFromClauseSubquery>)> {
     // Plan subqueries in RETURNING expressions before processing
     // (so SubqueryResult nodes are cloned into result_columns)
     let mut returning_subqueries = vec![];
     plan_subqueries_from_returning(
         program,
         &mut returning_subqueries,
-        &mut table_references,
+        table_references,
         returning,
+        &BindScope {
+            ctes,
+            ..BindScope::default()
+        },
         resolver,
         connection,
     )?;
-
-    let result_columns = process_returning_clause(returning, &mut table_references, resolver)?;
-    Ok((table_references, result_columns, returning_subqueries))
+    let result_columns = process_returning_clause(returning, table_references)?;
+    Ok((result_columns, returning_subqueries))
 }
 
 /// Emits the RETURNING row of an INSERT from the registers that hold the
 /// inserted row: the subqueries of the RETURNING clause that read the row,
 /// then the result columns.
 #[allow(clippy::too_many_arguments)]
-fn emit_insert_returning_row(
+pub(crate) fn emit_insert_returning_row(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
     table_references: &TableReferences,
@@ -4129,8 +4161,10 @@ fn emit_index_column_value_for_insert(
             program,
             resolver,
             expr,
+            crate::translate::expr::SelfReference::IndexExpression,
             &columns,
             &column_regs,
+            insertion.key_register(),
             table,
             dest_reg,
         )?;
@@ -4379,32 +4413,18 @@ fn emit_replace_delete_conflicting_row(
         target_pc: ctx.halt_label,
     });
 
-    // Phase 1: Before Delete - build parent key registers and handle NoAction/Restrict.
+    // Phase 1: Before Delete - cancel the violations of the row's own child
+    // keys, build parent key registers and handle NoAction/Restrict.
     // CASCADE/SetNull/SetDefault actions are prepared but deferred until after Delete.
     let prepared_fk_actions = if connection.foreign_keys_enabled() {
-        let prepared = ForeignKeyActions::prepare_fk_delete_actions(
+        ForeignKeyActions::prepare_fk_delete_actions(
             program,
             resolver,
             &ctx.table.name.to_ascii_lowercase(),
             ctx.cursor_id,
             ctx.conflict_rowid_reg,
-            None,
             ctx.namespace,
-        )?;
-        if resolver.with_schema(ctx.namespace.database_id, |s| {
-            s.has_child_fks(ctx.namespace.id, ctx.table.name.as_str())
-        }) {
-            emit_fk_child_decrement_on_delete(
-                program,
-                ctx.table.as_ref(),
-                ctx.table.name.as_str(),
-                ctx.cursor_id,
-                ctx.conflict_rowid_reg,
-                ctx.namespace,
-                resolver,
-            )?;
-        }
-        prepared
+        )?
     } else {
         ForeignKeyActions::default()
     };
@@ -4507,6 +4527,11 @@ fn emit_replace_delete_conflicting_row(
 /// Child-side FK checks for one inserted row:
 /// For each outgoing FK on `child_tbl`, if the NEW tuple's FK columns are all non-NULL,
 /// verify that the referenced parent key exists.
+///
+/// A missing parent of a deferred FK or of a multi-row insert counts a
+/// violation. For a single-row insert of an immediate FK, it halts, or, when
+/// `parent_may_come_later`, counts a violation that keeps the error info of
+/// the halt.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_fk_child_insert_checks(
     program: &mut ProgramBuilder,
@@ -4514,6 +4539,7 @@ pub fn emit_fk_child_insert_checks(
     new_start_reg: usize,
     new_rowid_reg: usize,
     inserting_multiple_rows: bool,
+    parent_may_come_later: bool,
     resolver: &Resolver,
     namespace: NamespaceRef,
     layout: &ColumnLayout,
@@ -4527,6 +4553,36 @@ pub fn emit_fk_child_insert_checks(
                 .name
                 .eq_ignore_ascii_case(fk_ref.fk.parent_table.as_str());
         let is_deferred = resolver.fk_is_deferred(&fk_ref.fk);
+        let emit_missing_parent = |p: &mut ProgramBuilder| -> crate::Result<()> {
+            if is_deferred || inserting_multiple_rows {
+                return emit_fk_violation(p, is_deferred, None);
+            }
+            let fk_col_regs: Vec<usize> = fk_ref
+                .fk
+                .child_columns
+                .iter()
+                .map(|col_name| {
+                    let (i, col) = child_tbl.get_column(col_name).unwrap();
+                    if col.is_rowid_alias() {
+                        new_rowid_reg
+                    } else {
+                        layout.to_register(new_start_reg, i)
+                    }
+                })
+                .collect();
+            let constraint_info = Box::new(fk_constraint_info(
+                p,
+                resolver,
+                child_tbl,
+                &fk_ref.fk,
+                fk_col_regs,
+            )?);
+            if parent_may_come_later {
+                emit_fk_violation(p, false, Some(constraint_info))
+            } else {
+                emit_fk_restrict_halt(p, Some(constraint_info))
+            }
+        };
 
         // Short-circuit if any NEW component is NULL
         let fk_ok = program.allocate_label();
@@ -4591,29 +4647,10 @@ pub fn emit_fk_child_insert_checks(
             program.emit_insn(Insn::Close { cursor_id: pcur });
             program.emit_insn(Insn::Goto { target_pc: fk_ok });
 
-            // Missing parent: counted for a deferred FK or a multi-row insert, otherwise Halt before Insert
+            // Missing parent: counted, or Halt before Insert
             program.preassign_label_to_next_insn(violation);
             program.emit_insn(Insn::Close { cursor_id: pcur });
-            if is_deferred || inserting_multiple_rows {
-                emit_fk_violation(program, is_deferred, None)?;
-            } else {
-                let fk_col_regs: Vec<usize> = fk_ref
-                    .fk
-                    .child_columns
-                    .iter()
-                    .map(|col_name| {
-                        let (i, col) = child_tbl.get_column(col_name).unwrap();
-                        if col.is_rowid_alias() {
-                            new_rowid_reg
-                        } else {
-                            layout.to_register(new_start_reg, i)
-                        }
-                    })
-                    .collect();
-                let constraint_info =
-                    fk_constraint_info(program, resolver, child_tbl, &fk_ref.fk, fk_col_regs)?;
-                emit_fk_restrict_halt(program, Some(Box::new(constraint_info)))?;
-            }
+            emit_missing_parent(program)?;
             program.preassign_label_to_next_insn(fk_ok);
         } else {
             let idx = fk_ref
@@ -4707,30 +4744,8 @@ pub fn emit_fk_child_insert_checks(
                 ncols,
                 // on_found: parent exists, FK satisfied
                 |_p| Ok(()),
-                // on_not_found: counted for a deferred FK or a multi-row insert, otherwise Halt
-                |p| {
-                    if is_deferred || inserting_multiple_rows {
-                        emit_fk_violation(p, is_deferred, None)?;
-                    } else {
-                        let fk_col_regs: Vec<usize> = fk_ref
-                            .fk
-                            .child_columns
-                            .iter()
-                            .map(|col_name| {
-                                let (i, col) = child_tbl.get_column(col_name).unwrap();
-                                if col.is_rowid_alias() {
-                                    new_rowid_reg
-                                } else {
-                                    layout.to_register(new_start_reg, i)
-                                }
-                            })
-                            .collect();
-                        let constraint_info =
-                            fk_constraint_info(p, resolver, child_tbl, &fk_ref.fk, fk_col_regs)?;
-                        emit_fk_restrict_halt(p, Some(Box::new(constraint_info)))?;
-                    }
-                    Ok(())
-                },
+                // on_not_found: counted, or Halt
+                &emit_missing_parent,
             )?;
             program.emit_insn(Insn::Goto { target_pc: fk_ok });
             program.preassign_label_to_next_insn(fk_ok);
@@ -4801,14 +4816,18 @@ fn build_parent_key_image_for_insert(
 
 /// Parent-side: when inserting into the parent, decrement the counter
 /// if any child rows reference the NEW parent key.
-/// We *always* do this for deferred FKs, and we *also* do it for
-/// self-referential FKs (even if immediate) because the insert can
-/// “repair” a prior child-insert count recorded earlier in the same statement.
+/// We *always* do this for deferred FKs. For an immediate FK, SQLite skips
+/// the scan in a statement that cannot have counted a violation before this
+/// row, and so does this function unless `immediate_violations_possible`.
+///
+/// The scan runs before the row is inserted, as in SQLite, so a
+/// self-referencing row does not find itself as its own child. Whether it
+/// references itself was checked when its child key was checked.
 pub fn emit_parent_side_fk_decrement_on_insert(
     program: &mut ProgramBuilder,
     parent_table: &BTreeTable,
     insertion: &Insertion,
-    force_immediate: bool,
+    immediate_violations_possible: bool,
     resolver: &Resolver,
     namespace: NamespaceRef,
 ) -> crate::Result<()> {
@@ -4816,14 +4835,8 @@ pub fn emit_parent_side_fk_decrement_on_insert(
     for pref in resolver.with_schema(database_id, |s| {
         s.resolved_fks_referencing(namespace.id, parent_table.name.as_str())
     })? {
-        let is_self_ref = pref.child_namespace == namespace.id
-            && pref
-                .child_table
-                .name
-                .eq_ignore_ascii_case(parent_table.name.as_str());
         let is_deferred = resolver.fk_is_deferred(&pref.fk);
-        // Skip only when it cannot repair anything: non-deferred and not self-referencing
-        if !force_immediate && !is_deferred && !is_self_ref {
+        if !is_deferred && !immediate_violations_possible {
             continue;
         }
         // Nothing to do if the parent counter is 0
@@ -4840,11 +4853,6 @@ pub fn emit_parent_side_fk_decrement_on_insert(
         // never matches any child row (SQL NULL semantics)
         emit_skip_if_any_null(program, new_pk_start, n_cols, skip_fk);
 
-        // The new row is already in the table, but SQLite looks for child rows
-        // before inserting it, so a self-referencing row does not count as
-        // its own child here. Whether it references itself was checked when
-        // its child key was checked.
-        let new_row_rowid = is_self_ref.then(|| insertion.key_register());
         let child_tbl = &pref.child_table;
         if let Some(ix) = child_index_for_fk(resolver, database_id, &pref) {
             let icur = open_read_index(program, &ix, database_id);
@@ -4866,7 +4874,7 @@ pub fn emit_parent_side_fk_decrement_on_insert(
             }
 
             // Decrement once per matching child row
-            index_scan_match_any(program, icur, probe_start, n_cols, new_row_rowid, |p| {
+            index_scan_match_any(program, icur, probe_start, n_cols, None, |p| {
                 let next = p.allocate_label();
                 emit_guarded_fk_decrement(p, next, is_deferred);
                 p.preassign_label_to_next_insn(next);
@@ -4877,7 +4885,7 @@ pub fn emit_parent_side_fk_decrement_on_insert(
                 program,
                 &pref,
                 new_pk_start,
-                new_row_rowid.map(SkipChildRowid::Equal),
+                None,
                 database_id,
                 resolver,
                 |p| {

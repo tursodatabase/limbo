@@ -1024,6 +1024,7 @@ impl WriteSql for Expr {
                 // Use a special notation that won't conflict with SQL
                 s.text(&format!("$r{reg}"))
             }
+            Self::AggregateOfEnclosingQuery { call, .. } => call.write_sql(s, context),
             Self::Case {
                 base,
                 when_then_pairs,
@@ -1510,7 +1511,7 @@ impl WriteSql for As {
                 name.write_sql(s, context)
             }
             Self::Elided(ref name) => name.write_sql(s, context),
-            Self::ImplicitColumnName(_) => Ok(()),
+            Self::ImplicitColumnName(_) | Self::ReplacedColumnName(_) => Ok(()),
         }
     }
 }

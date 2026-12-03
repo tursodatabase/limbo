@@ -18,7 +18,7 @@ use crate::translate::optimizer::unnest::rewrite_correlated_subqueries;
 use crate::translate::plan::{
     Aggregate, JoinType, Plan, QueryDestination, SelectPlan, SubqueryState, TableReferences,
 };
-use crate::translate::planner::resolve_window_and_aggregate_functions;
+use crate::translate::planner::add_aggregate;
 use crate::translate::select::prepare_select_plan;
 use crate::util::walk_expr_with_subqueries;
 use crate::vdbe::affinity::Affinity;
@@ -131,7 +131,7 @@ fn validate_stream_expr(
 /// Reject collected aggregates the maintenance codegen cannot invert.
 ///
 /// Aggregate recognition and deduplication use the planner's own collector
-/// ([`resolve_window_and_aggregate_functions`]); this is only the IVM gate on
+/// ([`add_aggregate`]); this is only the IVM gate on
 /// top of it.
 fn validate_supported_aggregate(agg: &Aggregate) -> Result<()> {
     if !agg.order_by().is_empty() {
@@ -625,7 +625,7 @@ fn hidden_count_aggregate(resolver: &Resolver) -> Result<Vec<Aggregate>> {
         },
     };
     let mut aggregates = Vec::new();
-    resolve_window_and_aggregate_functions(&count_star, resolver, &mut aggregates, None, &mut [])?;
+    add_aggregate(&mut aggregates, &count_star, resolver)?;
     Ok(aggregates)
 }
 
@@ -1005,7 +1005,6 @@ pub(crate) fn plan_view(
         select.clone(),
         resolver,
         &mut planner_program,
-        &[],
         QueryDestination::ResultRows,
         connection,
     )?;

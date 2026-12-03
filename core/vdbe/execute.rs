@@ -1193,12 +1193,13 @@ fn op_comparison_slow(
     // or the record of a row that a CHECK constraint compares a column of.
     // Like SQLite's OP_Eq, TEXT affinity turns a number into text only when
     // the other side is text, so two numbers are still compared as numbers.
-    let converts_operands = !matches!(
-        collation,
-        CollationSeq::Type(ordering) if ordering.compares_operands_unconverted()
-    ) && !(affinity == Affinity::Text
-        && !matches!(lhs_value, Value::Text(_))
-        && !matches!(rhs_value, Value::Text(_)));
+    let converts_operands = (affinity != Affinity::Text
+        || matches!(lhs_value, Value::Text(_))
+        || matches!(rhs_value, Value::Text(_)))
+        && !matches!(
+            collation,
+            CollationSeq::Type(ordering) if ordering.compares_operands_unconverted()
+        );
     let (new_lhs, new_rhs) = if converts_operands {
         (
             affinity.convert_for_compare(lhs_value),
@@ -2708,6 +2709,7 @@ pub fn op_type_check(
             }
             match col.strict_type(&table_reference.name)? {
                 StrictType::Stores(expected_type) => {
+                    apply_affinity_char(reg, col.affinity());
                     if let Err(value_type) = convert_to_strict_type(reg, expected_type) {
                         return Err(datatype_violation(format!(
                             "cannot store {} value in {} column {}.{}",
@@ -3002,7 +3004,11 @@ fn convert_to_strict_type(
     reg: &mut Register,
     storage_class: StorageClass,
 ) -> Result<(), ValueType> {
-    apply_affinity_char(reg, storage_class.affinity());
+    // A value that is of the kind already is left as it is. REAL affinity
+    // would turn -0.0 into 0.0, which is for a REAL column when its record is made.
+    if reg.get_value().value_type() != storage_class.value_type() {
+        apply_affinity_char(reg, storage_class.affinity());
+    }
     let actual = reg.get_value().value_type();
     if actual == storage_class.value_type() {
         Ok(())
@@ -11252,7 +11258,7 @@ pub fn op_function(
                                 if_not_exists,
                                 idx_name,
                                 columns,
-                                where_clause,
+                                mut where_clause,
                                 using,
                                 with_clause,
                             } => {
@@ -11260,6 +11266,14 @@ pub fn op_function(
 
                                 if rename_from != table_name {
                                     break 'sql None;
+                                }
+
+                                // Like SQLite, rename the table in column
+                                // references such as `t.b` in the WHERE of a
+                                // partial index. Else the index no longer binds.
+                                // Index expressions cannot have such references.
+                                if let Some(expr) = where_clause.as_deref_mut() {
+                                    rewrite_check_expr_table_refs(expr, &rename_from, &rename_to);
                                 }
 
                                 Some(
@@ -17216,6 +17230,10 @@ pub fn op_rename_table(
             indexes.iter_mut().for_each(|index| {
                 let index = Arc::make_mut(index);
                 normalized_to.clone_into(&mut index.table_name);
+                // Keep the partial index WHERE the same as its stored SQL.
+                if let Some(expr) = index.where_clause.as_deref_mut() {
+                    rewrite_check_expr_table_refs(expr, &normalized_from, &normalized_to);
+                }
                 if let Some(name) = crate::util::renamed_automatic_index_name(
                     index.name.as_str(),
                     &mangled_from,

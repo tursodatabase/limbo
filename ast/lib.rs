@@ -533,6 +533,14 @@ pub enum Expr {
         /// that operators on it work as they do on the column.
         custom_type: Option<Box<Type>>,
     },
+    /// An aggregate call that an enclosing query computes, written in a
+    /// subquery that reads its value. Not SQL syntax. Like SQLite's
+    /// TK_AGG_FUNCTION whose AggInfo belongs to an outer query, the subquery
+    /// reads the value that the enclosing query computed for `call`, and
+    /// nothing reads inside `call` from the subquery. `queries_out` is the
+    /// number of queries from the query of the expression out to the query
+    /// that computes `call`, as in the op2 of TK_AGG_FUNCTION.
+    AggregateOfEnclosingQuery { call: Box<Expr>, queries_out: usize },
     /// `CASE` expression
     Case {
         /// operand
@@ -819,6 +827,10 @@ pub enum SubqueryType {
     RowValue {
         result_reg_start: usize,
         num_regs: usize,
+        /// The first result column of the subquery that this expression reads.
+        /// It is 0 except for one column of a row value that was split into
+        /// its columns, as SQLite's TK_SELECT_COLUMN names its iColumn.
+        column: usize,
         /// When a second row is an error, the register that counts the
         /// subquery's rows: 0, 1, or NULL for more than one. Reading the
         /// result raises the error if it is NULL.
@@ -1269,13 +1281,22 @@ pub enum As {
     /// Used to preserve the original expression text as the column name
     /// for unaliased expressions, matching SQLite behavior.
     ImplicitColumnName(Name),
+    /// The name, as written, of a column reference that a rewrite replaced
+    /// before planning, such as a trigger's `NEW.x` or `OLD.x` (not
+    /// serialized to SQL). A FROM subquery or a CTE names its column by it,
+    /// as it names a column reference by its name as written. It is not an
+    /// alias: ORDER BY terms do not match it.
+    ReplacedColumnName(Name),
 }
 
 impl As {
     /// Returns the inner `Name` regardless of variant.
     pub fn name(&self) -> &Name {
         match self {
-            As::As(name) | As::Elided(name) | As::ImplicitColumnName(name) => name,
+            As::As(name)
+            | As::Elided(name)
+            | As::ImplicitColumnName(name)
+            | As::ReplacedColumnName(name) => name,
         }
     }
 

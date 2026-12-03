@@ -43,6 +43,10 @@ mod arrays;
 mod binary;
 mod binding;
 pub(crate) use binding::validate_function_tail;
+pub(crate) use binding::{
+    bind_self_reference, bind_stored_self_reference, not_valid_in_schema, QueryBindContext,
+    SelfReference,
+};
 mod columns;
 mod condition;
 mod custom_type_operators;
@@ -97,9 +101,8 @@ pub(crate) use arrays::{
     emit_custom_type_encode_columns, ArrayInput,
 };
 pub(crate) use binary::{row_value_component_expr, row_value_len};
-pub(crate) use binding::check_custom_types;
-pub use binding::{bind_and_rewrite_expr, bind_and_rewrite_expr_except, BindingBehavior};
-pub(super) use binding::{find_unqualified_column, lookup_unqualified_column};
+pub use binding::{bind_and_rewrite_expr, bind_names_and_subqueries, BindScope};
+pub(super) use binding::{find_unqualified_column, for_each_outer_read, lookup_unqualified_column};
 pub(crate) use columns::{emit_encoded_default, DefaultTarget};
 pub use columns::{emit_stored_column, emit_table_column};
 pub use condition::translate_condition_expr;
@@ -109,9 +112,9 @@ pub(crate) use custom_type_operators::{
 };
 pub(crate) use custom_types::read_untyped_operand_as;
 pub(crate) use custom_types::{
-    emit_coerce_rowid, emit_constraint_values_decode, emit_conversion, emit_decode,
-    emit_dml_expr_index_value, emit_encode_for_comparison, emit_store_value,
-    emit_trigger_decode_registers, emit_untyped_operand_store, emit_user_facing_column_value,
+    emit_coerce_rowid, emit_column_expression_form, emit_constraint_values_decode, emit_conversion,
+    emit_dml_expr_index_value, emit_encode_for_comparison, emit_expression_form, emit_store_value,
+    emit_trigger_decode_registers, emit_untyped_operand_store,
 };
 pub(crate) use custom_types::{runs_custom_type_function, takes_input_of_type};
 pub use emission::{
@@ -126,9 +129,10 @@ pub(crate) use translator::is_sqlite_cast_to;
 pub use translator::{
     resolve_expr, translate_expr, translate_expr_no_constant_opt, NoConstantOptReason,
 };
+pub(crate) use utils::column_reference_name;
 pub use utils::{
-    as_binary_components, maybe_apply_affinity, sanitize_string, truth_test_rhs, unwrap_parens,
-    unwrap_parens_owned,
+    as_binary_components, maybe_apply_affinity, sanitize_string, skip_parens_and_collate,
+    truth_test_rhs, unwrap_parens, unwrap_parens_owned,
 };
 pub use vectors::expr_vector_size;
 pub(crate) use walk::expression_can_fail_on_input;
