@@ -7,6 +7,142 @@ mod tests {
     use turso_core::SessionRole;
     use turso_sqlite::SqliteDialect;
 
+    fn enum_database(mvcc: bool, create_type: &str) -> TempDatabase {
+        let db = TempDatabase::builder()
+            .with_opts(turso_core::DatabaseOpts::new().with_custom_types(true))
+            .with_mvcc(mvcc)
+            .build();
+        let conn = db.connect_limbo();
+        conn.execute(create_type).unwrap();
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, m mood) STRICT")
+            .unwrap();
+        conn.execute("CREATE INDEX t_m ON t (m)").unwrap();
+        conn.execute("INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+            .unwrap();
+        db
+    }
+
+    fn labels_in_order(conn: &Arc<turso_core::Connection>) -> Vec<String> {
+        let rows: Vec<(String,)> = conn.exec_rows("SELECT m FROM t ORDER BY m, id");
+        rows.into_iter().map(|(label,)| label).collect()
+    }
+
+    fn integrity_check(conn: &Arc<turso_core::Connection>) -> Vec<String> {
+        let rows: Vec<(String,)> = conn.exec_rows("PRAGMA integrity_check");
+        rows.into_iter().map(|(line,)| line).collect()
+    }
+
+    #[test]
+    fn a_text_that_is_not_a_label_fails_with_the_type_and_the_label() {
+        let db = enum_database(false, "CREATE TYPE mood AS ENUM ('a', 'b', 'c')");
+        let conn = db.connect_limbo();
+        let error = conn.execute("INSERT INTO t VALUES (4, 'd')").unwrap_err();
+        let turso_core::LimboError::InvalidEnumLabel(invalid) = error else {
+            panic!("expected an invalid enum label, got {error:?}");
+        };
+        assert_eq!(
+            (invalid.type_name.as_str(), invalid.label.as_str()),
+            ("mood", "d")
+        );
+    }
+
+    #[test]
+    fn two_databases_with_one_enum_identity_keep_their_own_order() {
+        for mvcc in [false, true] {
+            let forward = enum_database(
+                mvcc,
+                "CREATE TYPE mood AS ENUM ('a' = 1, 'b' = 2, 'c' = 3) IDENTITY 7",
+            );
+            let backward = enum_database(
+                mvcc,
+                "CREATE TYPE mood AS ENUM ('c' = 3, 'b' = 2, 'a' = 1) IDENTITY 7",
+            );
+            let (forward, backward) = (forward.connect_limbo(), backward.connect_limbo());
+            assert_eq!(labels_in_order(&forward), ["a", "b", "c"], "mvcc={mvcc}");
+            assert_eq!(labels_in_order(&backward), ["c", "b", "a"], "mvcc={mvcc}");
+            let above_a: Vec<(i64,)> =
+                forward.exec_rows("SELECT id FROM t WHERE m > 'a' ORDER BY id");
+            assert_eq!(above_a, [(2,), (3,)], "mvcc={mvcc}");
+            let above_c: Vec<(i64,)> =
+                backward.exec_rows("SELECT id FROM t WHERE m > 'c' ORDER BY id");
+            assert_eq!(above_c, [(1,), (2,)], "mvcc={mvcc}");
+            forward.execute("INSERT INTO t VALUES (4, 'a')").unwrap();
+            backward.execute("INSERT INTO t VALUES (4, 'a')").unwrap();
+            assert_eq!(integrity_check(&forward), ["ok"], "mvcc={mvcc}");
+            assert_eq!(integrity_check(&backward), ["ok"], "mvcc={mvcc}");
+        }
+    }
+
+    #[test]
+    fn two_copies_of_an_enum_that_were_altered_apart_keep_their_own_order() {
+        for mvcc in [false, true] {
+            let one = enum_database(
+                mvcc,
+                "CREATE TYPE mood AS ENUM ('a' = 1, 'b' = 2, 'c' = 3) IDENTITY 9",
+            );
+            let two = enum_database(
+                mvcc,
+                "CREATE TYPE mood AS ENUM ('a' = 1, 'b' = 2, 'c' = 3) IDENTITY 9",
+            );
+            let (one, two) = (one.connect_limbo(), two.connect_limbo());
+            one.execute("ALTER TYPE mood ADD VALUE 'x' BEFORE 'a'")
+                .unwrap();
+            one.execute("INSERT INTO t VALUES (4, 'x'), (5, 'x')")
+                .unwrap();
+            two.execute("ALTER TYPE mood ADD VALUE 'y' AFTER 'c'")
+                .unwrap();
+            two.execute("INSERT INTO t VALUES (4, 'y'), (5, 'y')")
+                .unwrap();
+            two.execute("ALTER TYPE mood ADD VALUE 'w' BEFORE 'b'")
+                .unwrap();
+            two.execute("INSERT INTO t VALUES (6, 'w')").unwrap();
+            one.execute("INSERT INTO t VALUES (6, 'c')").unwrap();
+            assert_eq!(
+                labels_in_order(&one),
+                ["x", "x", "a", "b", "c", "c"],
+                "mvcc={mvcc}"
+            );
+            assert_eq!(
+                labels_in_order(&two),
+                ["a", "w", "b", "c", "y", "y"],
+                "mvcc={mvcc}"
+            );
+            let below_a: Vec<(i64,)> = one.exec_rows("SELECT id FROM t WHERE m < 'a' ORDER BY id");
+            assert_eq!(below_a, [(4,), (5,)], "mvcc={mvcc}");
+            one.execute("DELETE FROM t WHERE id = 4").unwrap();
+            two.execute("DELETE FROM t WHERE id = 4").unwrap();
+            assert_eq!(integrity_check(&one), ["ok"], "mvcc={mvcc}");
+            assert_eq!(integrity_check(&two), ["ok"], "mvcc={mvcc}");
+        }
+    }
+
+    #[test]
+    fn a_label_added_after_a_rolled_back_one_is_found_through_an_index() {
+        for mvcc in [false, true] {
+            let db = enum_database(
+                mvcc,
+                "CREATE TYPE mood AS ENUM ('a' = 1, 'b' = 2, 'c' = 3) IDENTITY 11",
+            );
+            let conn = db.connect_limbo();
+            conn.execute("BEGIN").unwrap();
+            conn.execute("ALTER TYPE mood ADD VALUE 'x' BEFORE 'b'")
+                .unwrap();
+            conn.execute("INSERT INTO t VALUES (7, 'x')").unwrap();
+            conn.execute("ROLLBACK").unwrap();
+            conn.execute("ALTER TYPE mood ADD VALUE 'y' BEFORE 'b'")
+                .unwrap();
+            conn.execute("INSERT INTO t VALUES (7, 'y')").unwrap();
+            let through_the_index: Vec<(i64, String)> =
+                conn.exec_rows("SELECT id, m FROM t INDEXED BY t_m WHERE m = 'y'");
+            assert_eq!(through_the_index, [(7, "y".to_string())], "mvcc={mvcc}");
+            let in_order: Vec<(String,)> =
+                conn.exec_rows("SELECT m FROM t INDEXED BY t_m ORDER BY m, id");
+            let in_order: Vec<String> = in_order.into_iter().map(|(label,)| label).collect();
+            assert_eq!(in_order, ["a", "y", "b", "c"], "mvcc={mvcc}");
+            assert_eq!(integrity_check(&conn), ["ok"], "mvcc={mvcc}");
+        }
+    }
+
     #[test]
     fn builtin_types_read_as_the_kind_their_decode_gives() {
         let db = TempDatabase::builder()
@@ -310,37 +446,6 @@ mod tests {
     /// Custom types must be loaded from __turso_internal_types when reopening
     /// a database. Without this, SELECT returns raw encoded values and PRAGMA
     /// list_types omits user-defined types.
-    #[test]
-    fn test_create_type_as_enum_is_refused_as_not_supported() {
-        let opts = turso_core::DatabaseOpts::new().with_custom_types(true);
-        let db = TempDatabase::builder().with_opts(opts).build();
-        let conn = db.connect_limbo();
-        let error = conn
-            .execute("CREATE TYPE mood AS ENUM ('sad' = 3, 'ok')")
-            .unwrap_err();
-        let turso_core::LimboError::Dialect(error) = error else {
-            panic!("expected a dialect error, got {error:?}");
-        };
-        assert_eq!(error.code, "0A000");
-        assert_eq!(
-            error.message,
-            "CREATE TYPE ... AS ENUM is not supported yet"
-        );
-    }
-
-    #[test]
-    fn test_refused_create_type_as_enum_leaves_the_transaction_usable() {
-        let opts = turso_core::DatabaseOpts::new().with_custom_types(true);
-        let db = TempDatabase::builder().with_opts(opts).build();
-        let conn = db.connect_limbo();
-        conn.execute("BEGIN").unwrap();
-        conn.execute("CREATE TYPE mood AS ENUM ('sad')")
-            .unwrap_err();
-        conn.execute("CREATE TABLE t(x)").unwrap();
-        conn.execute("COMMIT").unwrap();
-        conn.execute("INSERT INTO t VALUES (1)").unwrap();
-    }
-
     #[test]
     fn test_custom_types_persist_across_reopen() {
         let temp_dir = TempDir::new().unwrap();

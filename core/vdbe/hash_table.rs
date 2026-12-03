@@ -74,7 +74,7 @@ fn keys_equal<V: AsValueRef>(key1: &[Value], key2: &[V], collations: &[Collation
     }
     turso_assert_eq!(key1.len(), collations.len());
     for ((v1, v2), collation) in key1.iter().zip(key2.iter()).zip(collations) {
-        if !values_equal(v1.as_ref(), v2.as_value_ref(), *collation) {
+        if !values_equal(v1.as_ref(), v2.as_value_ref(), collation) {
             return false;
         }
     }
@@ -83,7 +83,7 @@ fn keys_equal<V: AsValueRef>(key1: &[Value], key2: &[V], collations: &[Collation
 
 /// Check if two values are equal, using the specified collation for text comparison.
 /// NOTE: In SQL, NULL = NULL evaluates to NULL (falsy), so this returns false for NULL comparisons.
-fn values_equal(v1: ValueRef, v2: ValueRef, collation: CollationSeq) -> bool {
+fn values_equal(v1: ValueRef, v2: ValueRef, collation: &CollationSeq) -> bool {
     match (v1, v2) {
         // NULL = NULL is false in SQL (actually NULL, which is falsy)
         (ValueRef::Null, _) | (_, ValueRef::Null) => false,
@@ -4005,13 +4005,13 @@ mod hashtests {
         let keys2 = vec![ValueRef::Text(TextRef::new("a\0y", TextSubtype::Text))];
         let keys3 = vec![ValueRef::Text(TextRef::new("a\0yz", TextSubtype::Text))];
 
-        assert!(values_equal(keys1[0], keys2[0], CollationSeq::NOCASE));
+        assert!(values_equal(keys1[0], keys2[0], &CollationSeq::NOCASE));
         assert_eq!(
             hash_join_key(&keys1, &nocase_coll),
             hash_join_key(&keys2, &nocase_coll)
         );
 
-        assert!(!values_equal(keys1[0], keys3[0], CollationSeq::NOCASE));
+        assert!(!values_equal(keys1[0], keys3[0], &CollationSeq::NOCASE));
         assert_ne!(
             hash_join_key(&keys1, &nocase_coll),
             hash_join_key(&keys3, &nocase_coll)
@@ -4026,14 +4026,14 @@ mod hashtests {
         let h2 = ValueRef::Text(TextRef::new("hello", TextSubtype::Text));
 
         // Binary: case / trailing spaces matter
-        assert!(!values_equal(h1, h2, CollationSeq::BINARY));
+        assert!(!values_equal(h1, h2, &CollationSeq::BINARY));
 
         // NOCASE: case-insensitive but trailing spaces still matter -> likely false
-        assert!(!values_equal(h1, h2, CollationSeq::NOCASE));
+        assert!(!values_equal(h1, h2, &CollationSeq::NOCASE));
 
         // RTRIM: ignore trailing spaces, but case is still significant
         let h3 = ValueRef::Text(TextRef::new("Hello", TextSubtype::Text));
-        assert!(values_equal(h1, h3, CollationSeq::RTRIM));
+        assert!(values_equal(h1, h3, &CollationSeq::RTRIM));
     }
 
     #[test]

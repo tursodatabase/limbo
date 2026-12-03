@@ -194,8 +194,8 @@ impl Type for Vector {
 
     fn ordering(&self) -> Option<TypeOrdering> {
         Some(match self {
-            Vector::Int2 => TypeOrdering::STORED_ARRAY,
-            Vector::Oid => TypeOrdering::STORED_VECTOR,
+            Vector::Int2 => TypeOrdering::stored_array(),
+            Vector::Oid => TypeOrdering::stored_vector(),
         })
     }
 

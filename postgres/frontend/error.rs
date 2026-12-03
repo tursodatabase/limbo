@@ -197,6 +197,13 @@ impl From<&LimboError> for ErrorReport {
             report.detail = Some(refusal.dependents.join("\n"));
             report.hint = Some(DROP_CASCADE_HINT.into());
         }
+        if let LimboError::InvalidEnumLabel(invalid) = error {
+            report.message = format!(
+                "invalid input value for enum {}: \"{}\"",
+                turso_pg_parser::quote_identifier(&invalid.type_name),
+                invalid.label
+            );
+        }
         if let LimboError::PermissionDenied(denial) = error {
             report.message = permission_denied_message(denial);
             report.detail = permission_denied_detail(denial);
@@ -335,7 +342,9 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         LimboError::SqlError(msg) => sql_error_sqlstate(msg),
         LimboError::PlanningError(_) => SQLSTATE_SYNTAX_OR_ACCESS_VIOLATION,
         LimboError::DivisionByZero => SQLSTATE_DIVISION_BY_ZERO,
-        LimboError::InvalidTextRepresentation(_) => SQLSTATE_INVALID_TEXT_REPRESENTATION,
+        LimboError::InvalidTextRepresentation(_) | LimboError::InvalidEnumLabel(_) => {
+            SQLSTATE_INVALID_TEXT_REPRESENTATION
+        }
         LimboError::IntegerOverflow | LimboError::NumberOutOfRange(_) => {
             SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE
         }
@@ -393,7 +402,20 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
 /// example a table named "no such table". A role is not a relation, so a
 /// duplicate role has its own SQLSTATE.
 fn parse_error_sqlstate(msg: &str) -> &'static str {
-    if (msg.starts_with("cannot drop column") && msg.contains(": referenced in VIEW "))
+    if msg.starts_with("enum label \"") && msg.ends_with("\" already exists") {
+        SQLSTATE_DUPLICATE_OBJECT
+    } else if msg.starts_with('"') && msg.ends_with("\" is not an existing enum label") {
+        SQLSTATE_INVALID_PARAMETER_VALUE
+    } else if msg.starts_with("type ") && msg.ends_with(" is not an enum") {
+        SQLSTATE_WRONG_OBJECT_TYPE
+    } else if msg.starts_with("no such type: ") {
+        SQLSTATE_UNDEFINED_OBJECT
+    } else if msg.starts_with("cannot rename value ")
+        || msg.starts_with("cannot index an expression of enum type ")
+        || msg.contains(" cannot be a key: the elements of an array of an enum type")
+    {
+        SQLSTATE_FEATURE_NOT_SUPPORTED
+    } else if (msg.starts_with("cannot drop column") && msg.contains(": referenced in VIEW "))
         || msg.starts_with("cannot drop type")
         || msg.starts_with("cannot drop built-in type: ")
         || (msg.starts_with("cannot change column \"") && msg.contains("\" because policy \""))
@@ -548,9 +570,7 @@ fn sql_error_sqlstate(msg: &str) -> &'static str {
 /// The SQLSTATE of a RAISE. The translator and the types of the engine check
 /// values with RAISE, and PostgreSQL gives these checks their own SQLSTATE.
 fn raise_sqlstate(msg: &str) -> &'static str {
-    if msg.starts_with("invalid input value for enum ") {
-        SQLSTATE_INVALID_TEXT_REPRESENTATION
-    } else if msg == "value too long for varchar" {
+    if msg == "value too long for varchar" {
         SQLSTATE_STRING_DATA_RIGHT_TRUNCATION
     } else if msg.starts_with("cannot call ") || msg.ends_with(" must be an array of objects") {
         SQLSTATE_INVALID_PARAMETER_VALUE

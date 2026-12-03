@@ -14,7 +14,10 @@ use crate::{
         },
     },
     util::renamed_automatic_index_name,
-    vdbe::{builder::ProgramBuilder, insn::Insn},
+    vdbe::{
+        builder::ProgramBuilder,
+        insn::{Insn, TypeText},
+    },
     Connection, LimboError, Result, Value,
 };
 use std::{cell::Cell, sync::Arc};
@@ -45,6 +48,31 @@ pub trait Catalog: Send + Sync {
     ) -> Result<()> {
         let _ = (program, ctx);
         Err(statement.not_supported())
+    }
+
+    /// Whether this catalog stores the labels of enum types and gives their
+    /// ids, as PostgreSQL gives each label the oid of its `pg_enum` row. When
+    /// it does, a label in a statement has no id, and the statement calls
+    /// [`Catalog::emit_enum_labels`] while it runs.
+    fn provides_enum_label_ids(&self) -> bool {
+        false
+    }
+
+    /// Emits the bytecode that stores what `change` does to the labels of the
+    /// enum type `type_name`, in the transaction of the statement. It returns
+    /// the registers that hold the ids of the labels that `change` creates,
+    /// in the order of the labels. No id is ever given twice in one database.
+    fn emit_enum_labels(
+        &self,
+        program: &mut ProgramBuilder,
+        ctx: &CmdContext<'_>,
+        type_name: &str,
+        change: EnumLabelChange<'_>,
+    ) -> Result<Vec<usize>> {
+        let _ = (program, ctx, type_name, change);
+        Err(LimboError::InternalError(
+            "this catalog does not store the labels of enum types".to_string(),
+        ))
     }
 
     /// Steps that read this catalog's own tables while a schema is loaded.
@@ -181,6 +209,9 @@ pub enum CatalogCmd<'a> {
     DropTrigger(DropTrigger<'a>),
     CreateVirtualTable(CreateVirtualTable<'a>),
     CreateType(CreateType<'a>),
+    /// `ALTER TYPE` of an enum type stores the type again with its new
+    /// labels. The labels themselves are not dropped.
+    ReplaceType(CreateType<'a>),
     DropType(DropType<'a>),
     CreateSchema(CreateSchema<'a>),
     DropSchema(DropSchema<'a>),
@@ -455,7 +486,19 @@ pub struct CreateVirtualTable<'a> {
 #[derive(Debug, Clone, Copy)]
 pub struct CreateType<'a> {
     pub name: &'a str,
-    pub sql: &'a str,
+    pub sql: &'a TypeText,
+}
+
+/// What a statement does to the labels of an enum type.
+#[derive(Debug, Clone, Copy)]
+pub enum EnumLabelChange<'a> {
+    /// `CREATE TYPE`: these labels, in this order.
+    Create { labels: &'a [&'a str] },
+    /// `ALTER TYPE ... ADD VALUE`: `label` at `position` of the labels that
+    /// the type has afterwards, counting from 0.
+    Add { label: &'a str, position: usize },
+    /// `ALTER TYPE ... RENAME VALUE`.
+    Rename { from: &'a str, to: &'a str },
 }
 
 /// A custom type or domain that the statement drops.

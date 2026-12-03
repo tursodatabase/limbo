@@ -10345,10 +10345,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         schema_cookie: u32,
         preserved_table_valued_functions: &[Arc<crate::vtab::VirtualTable>],
     ) -> Result<Arc<Schema>> {
-        let mut fresh = connection
-            .db
-            .dialect()
-            .new_schema(connection.db.experimental_custom_types_enabled())?;
+        let mut fresh = connection.db.new_schema()?;
         fresh.schema_version = schema_cookie;
         Self::rehydrate_table_valued_functions(&mut fresh, preserved_table_valued_functions);
         let mut unbuilt = crate::schema::UnbuiltViewsAndIndexes::default();

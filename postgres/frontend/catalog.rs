@@ -1927,12 +1927,15 @@ fn attribute_type_oid(
     column: &turso_core::schema::Column,
     is_strict: bool,
 ) -> i64 {
-    let element = match schema.get_type_def(&column.ty_str, is_strict) {
-        Some(td) if !td.is_builtin => user_type_oid(&td.name),
-        _ => sqlite_type_to_pg_oid(&column.ty_str),
+    let (element, is_enum) = match schema.get_type_def(&column.ty_str, is_strict) {
+        Some(td) if !td.is_builtin => (user_type_oid(&td.name), td.enum_values().is_some()),
+        _ => (sqlite_type_to_pg_oid(&column.ty_str), false),
     };
     if column.array_dimensions() == 0 {
         return element;
+    }
+    if is_enum {
+        return enum_array_type_oid(element);
     }
     built_in_type(element)
         .map(|ty| ty.array_oid)
@@ -2704,11 +2707,42 @@ pub(crate) fn pg_type_name(oid: i64) -> Option<&'static str> {
 /// pg_type row has.
 pub(crate) fn custom_type_name(conn: &Connection, oid: i64) -> Option<String> {
     let schema = conn.current_schema();
-    schema
+    let (element_oid, suffix) = if (60000..70000).contains(&oid) {
+        (oid - 10000, "[]")
+    } else {
+        (oid, "")
+    };
+    let name = schema
         .type_registry
         .values()
-        .find(|ty| !ty.is_builtin && user_type_oid(&ty.name) == oid)
-        .map(|ty| quote_identifier(&ty.name))
+        .find(|ty| {
+            !ty.is_builtin
+                && user_type_oid(&ty.name) == element_oid
+                && (suffix.is_empty() || ty.enum_values().is_some())
+        })
+        .map(|ty| quote_identifier(&written_type_name(&ty.name)))?;
+    // A type is in public, and format_type names the schema when the search
+    // path does not reach it, as it does in a session of pg_dump.
+    let visible = crate::session::current_schemas(conn, true)
+        .iter()
+        .any(|schema| schema.eq_ignore_ascii_case("public"));
+    Some(if visible {
+        format!("{name}{suffix}")
+    } else {
+        format!("public.{name}{suffix}")
+    })
+}
+
+/// The name of a type of the registry as it was written, without the quotes
+/// of an identifier that needed them.
+pub(crate) fn written_type_name(name: &str) -> String {
+    match name
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    {
+        Some(inner) => inner.replace("\"\"", "\""),
+        None => name.to_string(),
+    }
 }
 
 /// The `typcategory` of the built-in type with this oid.
@@ -2736,10 +2770,20 @@ impl SnapshotRows for PgTypeTable {
         }
 
         let schema = conn.current_schema();
-        for (name, td) in &schema.type_registry {
+        for td in schema.type_registry.values() {
             if td.is_builtin {
                 continue;
             }
+            let is_enum = td.enum_values().is_some();
+            // FIXME(pg-catalog): the oids of enum_in, enum_out, enum_recv and enum_send that
+            // pg_proc lists replace these numbers.
+            let enum_proc = |oid: i64| {
+                if is_enum {
+                    Value::from_i64(oid)
+                } else {
+                    Value::Null
+                }
+            };
             let (typtype, typcategory, typbasetype) = if td.is_domain {
                 let base_oid = match schema.get_type_def_unchecked(td.base()) {
                     Some(base) if !base.is_builtin => user_type_oid(&base.name),
@@ -2747,58 +2791,112 @@ impl SnapshotRows for PgTypeTable {
                 };
                 let base_category = built_in_type(base_oid).map_or("U", |ty| ty.category);
                 ("d", base_category, base_oid)
-            } else {
+            } else if td.enum_values().is_some() {
                 ("e", "E", 0)
+            } else {
+                ("b", "U", 0)
             };
             let oid = user_type_oid(&td.name);
             let storage = type_storage(&schema, &td.name);
             let not_null = i64::from(td.is_domain && td.not_null);
             rows.push(vec![
-                Value::from_i64(oid),             // oid
-                Value::Text(name.clone().into()), // typname
-                Value::from_i64(2200),            // typnamespace (public)
-                Value::from_i64(10),              // typowner
-                Value::from_i64(4),               // typlen
-                Value::from_i64(1),               // typbyval
-                Value::build_text(typtype),       // typtype
-                Value::build_text(typcategory),   // typcategory
-                Value::from_i64(0),               // typispreferred
-                Value::from_i64(1),               // typisdefined
-                Value::build_text(","),           // typdelim
-                Value::from_i64(0),               // typrelid
-                Value::Null,                      // typsubscript
-                Value::from_i64(0),               // typelem
-                Value::from_i64(0),               // typarray
-                Value::Null,                      // typinput
-                Value::Null,                      // typoutput
-                Value::Null,                      // typreceive
-                Value::Null,                      // typsend
-                Value::build_text("-"),           // typmodin
-                Value::Null,                      // typmodout
-                Value::Null,                      // typanalyze
-                Value::build_text("i"),           // typalign
-                Value::build_text(storage),       // typstorage
-                Value::from_i64(not_null),        // typnotnull
-                Value::from_i64(typbasetype),     // typbasetype
-                Value::from_i64(-1),              // typtypmod
-                Value::from_i64(0),               // typndims
-                Value::from_i64(0),               // typcollation
-                Value::Null,                      // typdefaultbin
-                Value::Null,                      // typdefault
-                Value::Null,                      // typacl
+                Value::from_i64(oid),                                                // oid
+                Value::Text(written_type_name(&td.name).into()),                     // typname
+                Value::from_i64(2200),          // typnamespace (public)
+                Value::from_i64(10),            // typowner
+                Value::from_i64(4),             // typlen
+                Value::from_i64(1),             // typbyval
+                Value::build_text(typtype),     // typtype
+                Value::build_text(typcategory), // typcategory
+                Value::from_i64(0),             // typispreferred
+                Value::from_i64(1),             // typisdefined
+                Value::build_text(","),         // typdelim
+                Value::from_i64(0),             // typrelid
+                Value::Null,                    // typsubscript
+                Value::from_i64(0),             // typelem
+                Value::from_i64(if is_enum { enum_array_type_oid(oid) } else { 0 }), // typarray
+                enum_proc(3506),                // typinput (enum_in)
+                enum_proc(3507),                // typoutput (enum_out)
+                enum_proc(3532),                // typreceive (enum_recv)
+                enum_proc(3533),                // typsend (enum_send)
+                Value::build_text("-"),         // typmodin
+                Value::Null,                    // typmodout
+                Value::Null,                    // typanalyze
+                Value::build_text("i"),         // typalign
+                Value::build_text(storage),     // typstorage
+                Value::from_i64(not_null),      // typnotnull
+                Value::from_i64(typbasetype),   // typbasetype
+                Value::from_i64(-1),            // typtypmod
+                Value::from_i64(0),             // typndims
+                Value::from_i64(0),             // typcollation
+                Value::Null,                    // typdefaultbin
+                Value::Null,                    // typdefault
+                Value::Null,                    // typacl
             ]);
+            if is_enum {
+                rows.push(enum_array_type_row(&written_type_name(&td.name), oid));
+            }
         }
         rows
     }
 }
 
+/// The `pg_type` row of the array type of an enum type.
+///
+/// FIXME(pg-catalog): The functions of an array type are the ones that
+/// `pg_proc` lists, which tursopg does not have under their oids. A `pg_proc`
+/// with them replaces these names.
+fn enum_array_type_row(enum_name: &str, enum_oid: i64) -> Vec<Value> {
+    vec![
+        Value::from_i64(enum_array_type_oid(enum_oid)), // oid
+        Value::Text(format!("_{enum_name}").into()),    // typname
+        Value::from_i64(2200),                          // typnamespace (public)
+        Value::from_i64(10),                            // typowner
+        Value::from_i64(-1),                            // typlen
+        Value::from_i64(0),                             // typbyval
+        Value::build_text("b"),                         // typtype
+        Value::build_text("A"),                         // typcategory
+        Value::from_i64(0),                             // typispreferred
+        Value::from_i64(1),                             // typisdefined
+        Value::build_text(","),                         // typdelim
+        Value::from_i64(0),                             // typrelid
+        Value::build_text("array_subscript_handler"),   // typsubscript
+        Value::from_i64(enum_oid),                      // typelem
+        Value::from_i64(0),                             // typarray
+        Value::build_text("array_in"),                  // typinput
+        Value::build_text("array_out"),                 // typoutput
+        Value::build_text("array_recv"),                // typreceive
+        Value::build_text("array_send"),                // typsend
+        Value::build_text("-"),                         // typmodin
+        Value::build_text("-"),                         // typmodout
+        Value::build_text("array_typanalyze"),          // typanalyze
+        Value::build_text("i"),                         // typalign
+        Value::build_text("x"),                         // typstorage
+        Value::from_i64(0),                             // typnotnull
+        Value::from_i64(0),                             // typbasetype
+        Value::from_i64(-1),                            // typtypmod
+        Value::from_i64(0),                             // typndims
+        Value::from_i64(0),                             // typcollation
+        Value::Null,                                    // typdefaultbin
+        Value::Null,                                    // typdefault
+        Value::Null,                                    // typacl
+    ]
+}
+
 pub(crate) fn user_type_oid(name: &str) -> i64 {
     50000
-        + (name
+        + (written_type_name(name)
             .as_bytes()
             .iter()
             .fold(0u64, |acc, &b| acc.wrapping_mul(31).wrapping_add(b as u64))
             % 10000) as i64
+}
+
+/// The oid of the array type of the enum type whose oid is `element_oid`.
+/// The oids of the types of the schema are in 50000..60000, and these are in
+/// 60000..70000.
+pub(crate) fn enum_array_type_oid(element_oid: i64) -> i64 {
+    element_oid + 10000
 }
 
 fn type_storage<'a>(schema: &'a Schema, mut name: &'a str) -> &'static str {

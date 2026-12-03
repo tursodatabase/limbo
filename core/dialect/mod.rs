@@ -30,8 +30,8 @@ pub use catalog::{
     CmdContext, CmdOrigin, CreateIndex, CreateMaterializedView, CreateSchema, CreateSequence,
     CreateTable, CreateTrigger, CreateType, CreateView, CreateVirtualTable, Dependent,
     DependentObject, DropColumn, DropIndex, DropSchema, DropSequence, DropTable, DropTrigger,
-    DropType, DropView, NewOwner, OwnerColumn, RelationName, RenameColumn, RenameTable,
-    RewrittenTrigger, RewrittenView, TableText, TempTriggerOfRenamedTable,
+    DropType, DropView, EnumLabelChange, NewOwner, OwnerColumn, RelationName, RenameColumn,
+    RenameTable, RewrittenTrigger, RewrittenView, TableText, TempTriggerOfRenamedTable,
 };
 
 use crate::ast::{self, Cmd, CreateTableBody, IdentityKind, Privilege, QualifiedName, Stmt};
@@ -59,7 +59,7 @@ pub struct ScalarFuncContext<'a> {
     /// Set by the first call of `statement_times` in the statement.
     pub statement_times: &'a Cell<Option<StatementTimes>>,
     /// The collation of the call site, for functions that compare arguments.
-    pub collation: CollationSeq,
+    pub collation: &'a CollationSeq,
 }
 
 impl ScalarFuncContext<'_> {
@@ -851,6 +851,8 @@ pub enum OperandType {
     /// A type registered in the schema, such as `smallint`, `date` or `uuid`.
     /// The name is exactly the type of the value.
     Registered(ast::Type),
+    /// An enum type registered in the schema. A domain over an enum is the enum.
+    Enum(ast::Type),
     /// FIXME(registered-types): The engine's own storage type of a value that has no registered type. One engine type stands for several types that the dialect tells apart: see [EngineType]. Once those types are registered, they are `Registered`, and this variant and the workarounds in `postgres/frontend/operators.rs` go away.
     Engine {
         ty: EngineType,

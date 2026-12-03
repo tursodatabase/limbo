@@ -35,9 +35,13 @@ use std::task::{Poll, Waker};
 
 mod builtin;
 mod custom_type;
+mod enum_type;
 
 pub(crate) use builtin::builtin_types;
 pub use custom_type::{Conversion, ConversionFn, Subscript, TextInput, TextOutput, Type, UserType};
+pub use enum_type::{
+    alter_enum_values, enum_identity_of, resolve_enum_values, AlteredEnum, EnumValue, NewLabelId,
+};
 
 /// SQLite by default uses 2000 as maximum numbers in a row.
 /// It controlld by the constant called SQLITE_MAX_COLUMN
@@ -2712,7 +2716,7 @@ impl<'a> Ord for ValueRef<'a> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyInfo {
     pub sort_order: SortOrder,
     pub collation: CollationSeq,
@@ -2833,7 +2837,7 @@ impl IndexInfo {
             .iter()
             .map(|c| KeyInfo {
                 sort_order: c.order,
-                collation: c.collation,
+                collation: c.collation.clone(),
                 nulls_order: c.nulls_order,
             })
             .chain(has_rowid.then_some(KeyInfo {
@@ -3012,7 +3016,7 @@ where
 {
     if right_values.len() != 0 && index_info.num_cols <= 13 {
         let val = right_values.peek().unwrap();
-        let collation = index_info.key_info[0].collation;
+        let collation = &index_info.key_info[0].collation;
         match val.as_value_ref() {
             ValueRef::Numeric(Numeric::Integer(key))
                 if matches!(collation, CollationSeq::Text(_)) =>
@@ -3021,7 +3025,7 @@ where
                     rhs_first_value: key,
                 }
             }
-            ValueRef::Text(_) if collation == CollationSeq::BINARY => RecordCompare::String,
+            ValueRef::Text(_) if *collation == CollationSeq::BINARY => RecordCompare::String,
             _ => RecordCompare::Generic,
         }
     } else {
@@ -3326,7 +3330,7 @@ where
         return compare_payload_generic(left_packed, right_unpacked, index_info, 0, tie_breaker);
     };
 
-    let collation = index_info.key_info[0].collation;
+    let collation = &index_info.key_info[0].collation;
     let comparison = collation.compare(ValueRef::Text(lhs_text), ValueRef::Text(rhs_text));
 
     let final_comparison = match index_info.key_info[0].sort_order {
@@ -4555,7 +4559,7 @@ mod tests {
 
         for i in 0..min_len {
             let column_order = index_key_info[i].sort_order;
-            let collation = index_key_info[i].collation;
+            let collation = &index_key_info[i].collation;
 
             let cmp = collation.compare(l[i], r[i]);
 

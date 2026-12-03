@@ -5,7 +5,7 @@
 //! CREATE TYPE, which is [`UserType`]. The schema keeps a
 //! [`TypeDef`](crate::schema::TypeDef) for each registered type.
 
-use super::StorageClass;
+use super::{EnumValue, StorageClass};
 use crate::ast;
 use crate::schema::{OperatorSignature, RangeOffsets};
 use crate::type_ordering::TypeOrdering;
@@ -221,6 +221,18 @@ pub trait Type: Debug + Send + Sync {
         None
     }
 
+    /// The labels of an enum type, in the order the type sorts them, each
+    /// with the integer a column stores for it.
+    fn enum_values(&self) -> Option<Vec<EnumValue>> {
+        None
+    }
+
+    /// The identity of an enum type, which stays the same when its labels
+    /// change.
+    fn enum_identity(&self) -> Option<u64> {
+        None
+    }
+
     /// The kind of value DECODE gives. A type whose DECODE is a Rust function
     /// has to say it. Without one, a built-in type reads as the kind it
     /// stores, and the kind of a [`UserType`] is worked out from its DECODE.
@@ -246,6 +258,44 @@ pub struct UserType {
     pub decode: Option<Box<ast::Expr>>,
     pub operators: Vec<ast::TypeOperator>,
     pub default: Option<Box<ast::Expr>>,
+    pub ordering: Option<TypeOrdering>,
+    pub enum_values: Option<Vec<EnumValue>>,
+    pub enum_identity: Option<u64>,
+}
+
+impl UserType {
+    /// The type that `CREATE TYPE name AS ENUM` defines: a column stores the
+    /// id of a label, reads the label back and sorts by the order of `values`.
+    /// `identity` tells the type from every other enum type and stays the same
+    /// when its labels change.
+    pub fn enumeration(
+        name: &str,
+        identity: u64,
+        enum_ranks: &crate::type_ordering::EnumRanks,
+        source: crate::type_ordering::RankSource,
+        values: Vec<EnumValue>,
+    ) -> Result<Self> {
+        let ordering = enum_ranks.order(identity, &values, source)?;
+        Ok(Self {
+            name: name.to_string(),
+            params: vec![ast::TypeParam {
+                name: "value".to_string(),
+                ty: Some("text".to_string()),
+            }],
+            base: "integer".to_string(),
+            encode: Some(Box::new(super::enum_type::enum_encode(
+                &crate::util::dequote(name),
+                &values,
+            ))),
+            coerce: None,
+            decode: Some(Box::new(super::enum_type::enum_decode(&values))),
+            operators: Vec::new(),
+            default: None,
+            ordering: Some(ordering),
+            enum_values: Some(values),
+            enum_identity: Some(identity),
+        })
+    }
 }
 
 impl Type for UserType {
@@ -279,6 +329,18 @@ impl Type for UserType {
 
     fn operators(&self) -> Vec<ast::TypeOperator> {
         self.operators.clone()
+    }
+
+    fn ordering(&self) -> Option<TypeOrdering> {
+        self.ordering.clone()
+    }
+
+    fn enum_values(&self) -> Option<Vec<EnumValue>> {
+        self.enum_values.clone()
+    }
+
+    fn enum_identity(&self) -> Option<u64> {
+        self.enum_identity
     }
 
     /// A user type takes a COLLATE when its values are text.

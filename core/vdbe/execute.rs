@@ -55,7 +55,7 @@ use crate::vdbe::affinity::{
 use crate::vdbe::hash_table::{
     HashEntry, HashInsertResult, HashTable, HashTableConfig, PendingHashInsert, DEFAULT_MEM_BUDGET,
 };
-use crate::vdbe::insn::{AlterColumnData, ConstraintInfo, InsertFlags};
+use crate::vdbe::insn::{AlterColumnData, ConstraintInfo, InsertFlags, TypeText};
 use crate::vdbe::metrics::HashJoinMetrics;
 use crate::vdbe::vacuum::VacuumInPlaceOpContext;
 use crate::vdbe::value::ComparisonOp;
@@ -1045,7 +1045,7 @@ macro_rules! comparison_opcode {
                 Register::Value(rhs_value @ Value::Text(r)),
             ) = (&state.registers[*lhs], &state.registers[*rhs])
             {
-                if texts_compare_as_bytes(lhs_value, rhs_value, *flags, *collation) {
+                if texts_compare_as_bytes(lhs_value, rhs_value, *flags, collation) {
                     state.pc = if comparison_matches_order($op, l.as_str().cmp(r.as_str())) {
                         target_pc
                     } else {
@@ -1075,7 +1075,7 @@ macro_rules! comparison_opcode {
                     return Ok(InsnFunctionStepResult::Step);
                 }
             }
-            op_comparison_slow(state, *lhs, *rhs, target_pc, *flags, *collation, $op)
+            op_comparison_slow(state, *lhs, *rhs, target_pc, *flags, collation, $op)
         }
     };
 }
@@ -1100,9 +1100,9 @@ fn texts_compare_as_bytes(
     lhs: &Value,
     rhs: &Value,
     flags: crate::vdbe::insn::CmpInsFlags,
-    collation: CollationSeq,
+    collation: &CollationSeq,
 ) -> bool {
-    if collation != CollationSeq::BINARY {
+    if *collation != CollationSeq::BINARY {
         return false;
     }
     !flags.get_affinity().is_numeric()
@@ -1137,7 +1137,7 @@ fn op_comparison_slow(
     rhs: usize,
     target_pc: crate::vdbe::InsnReference,
     flags: crate::vdbe::insn::CmpInsFlags,
-    collation: CollationSeq,
+    collation: &CollationSeq,
     op: ComparisonOp,
 ) -> InsnResult {
     let null_eq = flags.has_nulleq();
@@ -1191,10 +1191,18 @@ fn op_comparison_slow(
     // converted values are only compared, and the registers keep their values:
     // other instructions read them too, such as the other uses of a constant,
     // or the record of a row that a CHECK constraint compares a column of.
-    let (new_lhs, new_rhs) = (
-        affinity.convert_for_compare(lhs_value),
-        affinity.convert_for_compare(rhs_value),
+    let converts_operands = !matches!(
+        collation,
+        CollationSeq::Type(ordering) if ordering.compares_operands_unconverted()
     );
+    let (new_lhs, new_rhs) = if converts_operands {
+        (
+            affinity.convert_for_compare(lhs_value),
+            affinity.convert_for_compare(rhs_value),
+        )
+    } else {
+        (None, None)
+    };
 
     let lhs_for_compare = new_lhs
         .as_ref()
@@ -7757,7 +7765,7 @@ fn update_agg_payload(
     arg: &Value,                // first argument
     maybe_arg2: Option<&Value>, // for GroupConcat/StringAgg, JsonGroupObject/JsonbGroupObject,
     payload: &mut crate::alloc::Vec<Value>,
-    collation: CollationSeq,
+    collation: &CollationSeq,
     counts_infinite_inputs: bool,
 ) -> Result<()> {
     match func {
@@ -8458,7 +8466,7 @@ fn finalize_agg_payload(
     func: &AggFunc,
     payload: &mut [Value],
     take_first: bool,
-    collation: Option<CollationSeq>,
+    collation: Option<&CollationSeq>,
 ) -> Result<Value> {
     let val = match func {
         AggFunc::Count | AggFunc::Count0 => payload[0].clone(),
@@ -8653,13 +8661,16 @@ fn first_payload_value(payload: &mut [Value], take: bool) -> Value {
 /// Most frequent value of an ordered set (`mode() WITHIN GROUP (ORDER BY x)`).
 /// Ties are broken by the smallest value, matching PostgreSQL (the first value the
 /// ascending ordering would return).
-fn ordered_set_collation(func: &AggFunc, collation: Option<CollationSeq>) -> Result<CollationSeq> {
+fn ordered_set_collation<'a>(
+    func: &AggFunc,
+    collation: Option<&'a CollationSeq>,
+) -> Result<&'a CollationSeq> {
     collation.ok_or_else(|| {
         LimboError::InternalError(format!("{func}() was finalized without a collation"))
     })
 }
 
-fn ordered_set_mode(values: &[Value], collation: CollationSeq) -> Value {
+fn ordered_set_mode(values: &[Value], collation: &CollationSeq) -> Value {
     // NULLs were already dropped at step time.
     let mut sorted: Vec<Value> = values.to_vec();
     sorted.sort_by(|a, b| collation.compare(a.as_value_ref(), b.as_value_ref()));
@@ -8717,7 +8728,7 @@ fn ordered_set_percentile_cont(values: &[Value], fraction: f64) -> Value {
 /// Discrete percentile of an ordered set: returns the actual element (in its original
 /// type) at the position PostgreSQL would select — the smallest value whose cumulative
 /// distribution (`row / n`) is at least `fraction`.
-fn ordered_set_percentile_disc(values: &[Value], fraction: f64, collation: CollationSeq) -> Value {
+fn ordered_set_percentile_disc(values: &[Value], fraction: f64, collation: &CollationSeq) -> Value {
     let mut sorted: Vec<Value> = values.to_vec();
     sorted.sort_by(|a, b| collation.compare(a.as_value_ref(), b.as_value_ref()));
     let n = sorted.len();
@@ -9861,7 +9872,7 @@ fn op_agg_step_min_max(
 ) -> InsnResult {
     let keeps_best = match state.registers.read_and_aggregate(data.col, data.acc_reg) {
         Some((Register::Value(arg), AggContext::Builtin(payload))) => match payload.first_mut() {
-            Some(best) => Some(step_min_max(is_max, arg, best, data.collation)?),
+            Some(best) => Some(step_min_max(is_max, arg, best, &data.collation)?),
             None => None,
         },
         _ => None,
@@ -9890,7 +9901,7 @@ fn step_min_max(
     is_max: bool,
     arg: &Value,
     best: &mut Value,
-    collation: CollationSeq,
+    collation: &CollationSeq,
 ) -> Result<bool> {
     // Two integers under a text collation compare as integers, and the copy
     // of an integer does not allocate.
@@ -9984,8 +9995,6 @@ fn op_agg_step_slow(
         *state.registers.write(*acc_reg) = Register::Aggregate(AggContext::Builtin(payload));
     }
 
-    let collation = *collation;
-
     // Step the aggregate
     match func {
         AggFunc::External(_) => {
@@ -10058,7 +10067,7 @@ fn step_builtin_agg(
     acc_slot: &mut Register,
     acc_reg: usize,
     arg2: Option<&Value>,
-    collation: CollationSeq,
+    collation: &CollationSeq,
     connection: &Connection,
 ) -> Result<()> {
     let arg = arg_reg.get_value();
@@ -10103,13 +10112,13 @@ pub fn op_agg_final(
             register,
             func,
             collation,
-        } => (*register, *register, func, *collation),
+        } => (*register, *register, func, collation),
         Insn::AggValue {
             acc_reg,
             dest_reg,
             func,
             collation,
-        } => (*acc_reg, *dest_reg, func, *collation),
+        } => (*acc_reg, *dest_reg, func, collation),
         _ => unreachable!("unexpected Insn {:?}", insn),
     };
 
@@ -10145,7 +10154,12 @@ pub fn op_agg_final(
                     }
                     // A result that replaces the accumulator can take the
                     // first payload value: the payload is not used again.
-                    _ => finalize_agg_payload(func, payload, acc_reg == dest_reg, collation)?,
+                    _ => finalize_agg_payload(
+                        func,
+                        payload,
+                        acc_reg == dest_reg,
+                        collation.as_ref(),
+                    )?,
                 },
             };
             value.check_length_limit()?;
@@ -10254,7 +10268,7 @@ pub fn op_sorter_open(
     for (ord, coll, nulls) in order_collations_nulls.iter() {
         // Preallocated for every ORDER BY term above, so these pushes cannot grow the vectors.
         order.push(*ord);
-        collations.push(*coll);
+        collations.push(coll.clone());
         nulls_orders.push(*nulls);
     }
     let temp_store = connection.get_temp_store();
@@ -10974,7 +10988,7 @@ pub fn op_function(
                 io: pager.io.as_ref(),
                 clock: &clock,
                 statement_times: Cell::from_mut(&mut state.statement_times),
-                collation: func.collation,
+                collation: &func.collation,
             };
             let value = connection.dialect_ref().call_scalar(
                 &context,
@@ -11047,7 +11061,7 @@ pub fn op_function(
                 io: pager.io.as_ref(),
                 clock: &clock,
                 statement_times: Cell::from_mut(&mut state.statement_times),
-                collation: func.collation,
+                collation: &func.collation,
             };
             let value = return_if_io!(
                 state,
@@ -14587,10 +14601,22 @@ pub fn op_add_type(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(AddType { db, sql }, insn);
+    let sql = match sql {
+        TypeText::Literal(sql) => sql.clone(),
+        TypeText::Register(reg) => match state.registers[*reg].get_value() {
+            Value::Text(text) => text.as_str().to_string(),
+            other => {
+                return Err(LimboError::InternalError(format!(
+                    "the text of a type is not text: {other:?}"
+                ))
+                .into())
+            }
+        },
+    };
     let conn = connection.clone();
     let syms = conn.syms.read();
     conn.with_database_schema_mut(*db, |schema| {
-        schema.add_type_from_sql(conn.dialect().as_ref(), sql, &syms)
+        schema.add_type_from_sql(conn.dialect().as_ref(), &sql, &syms)
     })??;
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
@@ -20879,7 +20905,7 @@ mod tests {
             &Value::Null,
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();
@@ -20894,7 +20920,7 @@ mod tests {
             &Value::from_i64(42),
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();
@@ -20917,7 +20943,7 @@ mod tests {
             &Value::from_i64(10),
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();
@@ -20928,7 +20954,7 @@ mod tests {
             &Value::from_i64(5),
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();
@@ -20951,7 +20977,7 @@ mod tests {
             &Value::Null,
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();
@@ -20967,7 +20993,7 @@ mod tests {
             &Value::from_i64(5),
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();
@@ -20979,7 +21005,7 @@ mod tests {
             &Value::from_i64(3),
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();
@@ -20991,7 +21017,7 @@ mod tests {
             &Value::from_i64(10),
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();
@@ -21013,7 +21039,7 @@ mod tests {
             &Value::from_i64(10),
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();
@@ -21025,7 +21051,7 @@ mod tests {
             &Value::from_i64(20),
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();
@@ -21083,7 +21109,7 @@ mod tests {
             &Value::from_i64(9007199254740994),
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();
@@ -21092,7 +21118,7 @@ mod tests {
             &Value::from_i64(-9007199254740993),
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();

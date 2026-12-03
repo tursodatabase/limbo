@@ -204,6 +204,9 @@ pub fn check_statement_privileges(
             Action::Drop,
             Object::Trigger(trigger_name.name.as_str().to_string()),
         ),
+        ast::Stmt::AlterType { type_name, .. } => {
+            PermissionDenied::owner(Action::Alter, Object::Type(type_name.to_string()))
+        }
         ast::Stmt::DropType { type_name, .. } => {
             PermissionDenied::owner(Action::Drop, Object::Type(type_name.to_string()))
         }

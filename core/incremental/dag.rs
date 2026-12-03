@@ -65,7 +65,7 @@ impl StreamSchema {
 
 /// One key column of a stateful operator: which values share a class, and
 /// whether one class can hold more than one exact value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyColumn {
     /// Values equal under this collation share a class.
     pub collation: CollationSeq,
