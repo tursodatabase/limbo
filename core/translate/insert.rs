@@ -1554,7 +1554,7 @@ fn emit_partial_index_check(
         })
         .collect();
     let reg = program.alloc_register();
-    crate::translate::expr::emit_dml_expr_index_value(
+    crate::translate::expr::emit_dml_partial_index_where(
         program,
         resolver,
         expr,

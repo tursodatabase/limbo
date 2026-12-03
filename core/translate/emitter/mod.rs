@@ -10,7 +10,8 @@ use super::{
     },
     expr::{
         bound_to_table, emit_column_expression_form, emit_constraint_values_decode,
-        emit_stored_column, emit_table_column, translate_expr_no_constant_opt, walk_expr,
+        emit_schema_condition_flag, emit_stored_column, emit_table_column,
+        translate_check_constraint_jumps, translate_expr_no_constant_opt, walk_expr,
         NoConstantOptReason, SelfReference, WalkControl,
     },
     group_by::GroupByMetadata,
@@ -2207,9 +2208,10 @@ pub(crate) fn emit_index_column_value_old_image(
 }
 
 /// Emit code that evaluates a partial index's WHERE for the row under the table
-/// cursor, and return the register that holds the result. Return None for an
-/// index without a WHERE. The columns are read from the table cursor because it
-/// can be on a different row than a scan cursor, e.g. the row that REPLACE deletes.
+/// cursor, and return the register that holds 1 when the row is in the index,
+/// and 0 when the WHERE is false or NULL. Return None for an index without a
+/// WHERE. The columns are read from the table cursor because it can be on a
+/// different row than a scan cursor, e.g. the row that REPLACE deletes.
 pub(crate) fn emit_partial_index_where_old_image(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -2225,14 +2227,13 @@ pub(crate) fn emit_partial_index_where_old_image(
     let result_reg = program.alloc_register();
     let table_cursor = [(CursorKey::table(table_internal_id), table_cursor_id)];
     program.with_cursor_overrides(&table_cursor, |program| {
-        program.with_pure_calls(SelfReference::IndexExpression, |program| {
-            translate_expr_no_constant_opt(
+        program.with_pure_calls(SelfReference::PartialIndexWhere, |program| {
+            emit_schema_condition_flag(
                 program,
-                Some(table_references),
+                table_references,
                 &where_clause,
                 result_reg,
                 resolver,
-                NoConstantOptReason::RegisterReuse,
             )
         })
     })?;
@@ -2331,33 +2332,16 @@ fn emit_check_constraint_bytecode(
     column_mappings: &[(&str, usize)],
 ) -> Result<()> {
     for (check_constraint, bound_expr) in check_constraints {
-        let expr_result_reg = program.alloc_register();
-
+        let constraint_passed_label = program.allocate_label();
         program.with_pure_calls(SelfReference::Check, |program| {
-            translate_expr_no_constant_opt(
+            translate_check_constraint_jumps(
                 program,
-                Some(referenced_tables),
+                referenced_tables,
                 bound_expr,
-                expr_result_reg,
+                constraint_passed_label,
                 resolver,
-                NoConstantOptReason::RegisterReuse,
             )
         })?;
-
-        // CHECK constraint passes if the result is NULL or non-zero (truthy)
-        let constraint_passed_label = program.allocate_label();
-
-        // NULL means unknown, which passes CHECK constraints in SQLite
-        program.emit_insn(Insn::IsNull {
-            reg: expr_result_reg,
-            target_pc: constraint_passed_label,
-        });
-
-        program.emit_insn(Insn::If {
-            reg: expr_result_reg,
-            target_pc: constraint_passed_label,
-            jump_if_null: false,
-        });
 
         // SQLite reports a failed CHECK by its constraint name, or by the
         // expression's source text exactly as the user wrote it.

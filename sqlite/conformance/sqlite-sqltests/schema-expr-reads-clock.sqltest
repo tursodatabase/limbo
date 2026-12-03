@@ -100,3 +100,121 @@ test schema-date-functions-without-clock {
 expect {
     2020-01-01
 }
+
+# As in SQLite, a CHECK constraint and the WHERE clause of a partial index are
+# coded as jumps. An AND or OR does not run an operand that cannot change its
+# result, so a date() call that would read the clock does not run.
+test check-or-skips-date-of-now-value {
+    CREATE TABLE t12(a CHECK(a = 'now' OR date(a) > '2000'));
+    INSERT INTO t12 VALUES('now');
+    UPDATE t12 SET a = 'now';
+    SELECT a FROM t12;
+}
+expect {
+    now
+}
+
+test check-is-not-null-or-skips-date {
+    CREATE TABLE t13(a CHECK(a IS NOT NULL OR date(a)));
+    INSERT INTO t13 VALUES('now');
+    SELECT a FROM t13;
+}
+expect {
+    now
+}
+
+# A CHECK passes when it is NULL. So when the left side of an OR is NULL, the
+# right side does not run.
+test check-null-or-skips-date {
+    CREATE TABLE t30(a, b, CHECK(b = 1 OR date(a) > '2000'));
+    INSERT INTO t30 VALUES('now', NULL);
+    SELECT a, b FROM t30;
+}
+expect {
+    now|
+}
+
+# NOT in a CHECK is coded as jumps too, so the AND inside it stops at its
+# false left side.
+test check-not-and-skips-date {
+    CREATE TABLE t31(a CHECK(NOT (a <> 'now' AND date(a) < '2000')));
+    INSERT INTO t31 VALUES('now');
+    SELECT a FROM t31;
+}
+expect {
+    now
+}
+
+# SQLite drops the operands of `x OR 1`, because the OR is always true.
+test check-or-true-skips-date {
+    CREATE TABLE t14(a CHECK(date(a) IS NOT NULL OR 1));
+    INSERT INTO t14 VALUES('now');
+    SELECT a FROM t14;
+}
+expect {
+    now
+}
+
+test check-upsert-or-skips-date {
+    CREATE TABLE t15(id INTEGER PRIMARY KEY, a CHECK(a = 'now' OR date(a) > '2000'));
+    INSERT INTO t15 VALUES(1, '2020-01-01');
+    INSERT INTO t15 VALUES(1, 'x') ON CONFLICT(id) DO UPDATE SET a = 'now';
+    SELECT a FROM t15;
+}
+expect {
+    now
+}
+
+test partial-index-or-skips-date {
+    CREATE TABLE t16(a, b);
+    CREATE INDEX i16 ON t16(b) WHERE a = 'now' OR date(a) > '2000';
+    INSERT INTO t16 VALUES('now', 1);
+    UPDATE t16 SET b = 2;
+    INSERT OR REPLACE INTO t16(rowid, a, b) VALUES(1, 'now', 3);
+    SELECT a, b FROM t16 WHERE a = 'now' OR date(a) > '2000';
+    DELETE FROM t16;
+    SELECT count(*) FROM t16;
+}
+expect {
+    now|3
+    0
+}
+
+test partial-index-and-skips-date {
+    CREATE TABLE t17(id INTEGER PRIMARY KEY, a, b);
+    CREATE UNIQUE INDEX i17 ON t17(b) WHERE a <> 'now' AND date(a) > '2000';
+    INSERT INTO t17 VALUES(1, 'now', 1);
+    INSERT INTO t17 VALUES(1, 'now', 2) ON CONFLICT(id) DO UPDATE SET b = 5;
+    SELECT a, b FROM t17;
+    PRAGMA integrity_check;
+}
+expect {
+    now|5
+    ok
+}
+
+# NOT in a partial index WHERE is coded as jumps, as in SQLite. A NULL left
+# side of the OR makes the OR true or NULL, and both skip the index entry, so
+# date() does not run.
+test partial-index-not-or-skips-date {
+    CREATE TABLE t18(a, b);
+    CREATE INDEX i18 ON t18(a) WHERE NOT (b = 1 OR date(a) > '2000');
+    INSERT INTO t18 VALUES('now', NULL);
+    SELECT a, b FROM t18;
+}
+expect {
+    now|
+}
+
+# CREATE INDEX checks the WHERE on each row that is already there. The AND
+# under NOT stops at its false left side.
+test partial-index-not-and-skips-date-on-create {
+    CREATE TABLE t19(a, b);
+    INSERT INTO t19 VALUES(1, 5);
+    CREATE INDEX i19 ON t19(a) WHERE NOT (b < 0 AND date('now') > '2000');
+    PRAGMA integrity_check;
+}
+expect {
+    ok
+}
+

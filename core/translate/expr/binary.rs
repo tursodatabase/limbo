@@ -858,16 +858,10 @@ pub(super) fn emit_binary_condition_insn(
         opposite_op
     };
 
-    // Set the "jump if NULL" flag when the NULL target matches the jump target.
-    // When jump_if_condition_is_true: we jump on true, so set jump_if_null when NULL should also jump (e.g. CHECK constraints in integrity_check).
-    // When !jump_if_condition_is_true: we jump on false, so set jump_if_null when NULL should also jump (standard SQL 3-valued logic).
+    // Set the "jump if NULL" flag when the NULL target is the jump target: the
+    // false target in WHERE, and the true target in a CHECK constraint.
     let mut flags = CmpInsFlags::default().with_affinity(affinity);
-    if condition_metadata.jump_if_condition_is_true {
-        if condition_metadata.jump_target_when_null == condition_metadata.jump_target_when_true {
-            flags = flags.jump_if_null()
-        }
-    } else if condition_metadata.jump_target_when_null == condition_metadata.jump_target_when_false
-    {
+    if condition_metadata.null_jumps() {
         flags = flags.jump_if_null()
     };
 
@@ -884,13 +878,13 @@ pub(super) fn emit_binary_condition_insn(
             program.emit_insn(Insn::If {
                 reg: result_reg,
                 target_pc,
-                jump_if_null: false,
+                jump_if_null: condition_metadata.null_jumps(),
             });
         } else {
             program.emit_insn(Insn::IfNot {
                 reg: result_reg,
                 target_pc,
-                jump_if_null: true,
+                jump_if_null: condition_metadata.null_jumps(),
             });
         }
     };

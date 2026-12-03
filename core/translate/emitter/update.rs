@@ -27,7 +27,7 @@ use crate::{
         },
         eqp::eqp_detail_for_table_op,
         expr::{
-            emit_constraint_values_decode, emit_dml_expr_index_value, emit_returning_results,
+            emit_constraint_values_decode, emit_dml_partial_index_where, emit_returning_results,
             emit_returning_scan_back, emit_table_column, restore_returning_row_image_in_cache,
             seed_returning_row_image_in_cache, translate_expr, translate_expr_no_constant_opt,
             walk_expr, NoConstantOptReason, ReturningBufferCtx, WalkControl,
@@ -2564,7 +2564,7 @@ fn emit_update_index_and_fk_checks(
             .expect("index.where_clause was checked to be Some above");
 
             // Evaluate the partial index predicate against the NEW row image.
-            // We use emit_dml_expr_index_value which properly sets up SelfTableContext::ForDML,
+            // We use emit_dml_partial_index_where which properly sets up SelfTableContext::ForDML,
             // allowing resolve_union_from_column to find type definitions for custom type
             // functions like union_tag() in the WHERE clause.
             let new_where_expr = index
@@ -2584,7 +2584,7 @@ fn emit_update_index_and_fk_checks(
                 .collect();
             let new_satisfied_reg = program.alloc_register();
             let bt = target_table.table.require_btree()?;
-            emit_dml_expr_index_value(
+            emit_dml_partial_index_where(
                 program,
                 &t_ctx.resolver,
                 new_where_expr,

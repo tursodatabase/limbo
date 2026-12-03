@@ -8,6 +8,20 @@ pub struct ConditionMetadata {
     pub jump_target_when_null: BranchOffset,
 }
 
+impl ConditionMetadata {
+    /// Whether a NULL result takes the jump of the condition. It does when the
+    /// NULL target is the jump target, as with SQLite's SQLITE_JUMPIFNULL.
+    /// Otherwise a NULL result goes to the next instruction.
+    pub(super) fn null_jumps(&self) -> bool {
+        let jump_target = if self.jump_if_condition_is_true {
+            self.jump_target_when_true
+        } else {
+            self.jump_target_when_false
+        };
+        self.jump_target_when_null == jump_target
+    }
+}
+
 #[inline(never)]
 pub(super) fn translate_between_expr(
     program: &mut ProgramBuilder,
@@ -112,13 +126,13 @@ pub(super) fn emit_cond_jump(
         program.emit_insn(Insn::If {
             reg,
             target_pc: cond_meta.jump_target_when_true,
-            jump_if_null: false,
+            jump_if_null: cond_meta.null_jumps(),
         });
     } else {
         program.emit_insn(Insn::IfNot {
             reg,
             target_pc: cond_meta.jump_target_when_false,
-            jump_if_null: true,
+            jump_if_null: cond_meta.null_jumps(),
         });
     }
 }

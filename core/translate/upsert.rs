@@ -264,12 +264,9 @@ pub fn resolve_upsert_target(
             continue;
         }
         if let Some(index_where) = idx.bound_where_clause()? {
-            if !target_where
-                .as_ref()
-                .is_some_and(|target_where| {
-                    exprs_are_equivalent_as_written(target_where, index_where)
-                })
-            {
+            if !target_where.as_ref().is_some_and(|target_where| {
+                exprs_are_equivalent_as_written(target_where, index_where)
+            }) {
                 continue;
             }
         }
@@ -1961,7 +1958,7 @@ fn eval_partial_pred_for_row_image(
         .collect();
 
     let r = prg.alloc_register();
-    crate::translate::expr::emit_dml_expr_index_value(
+    crate::translate::expr::emit_dml_partial_index_where(
         prg,
         resolver,
         expr,

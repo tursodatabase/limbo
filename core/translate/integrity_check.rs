@@ -10,8 +10,8 @@ use crate::{
     translate::{
         emitter::Resolver,
         expr::{
-            bound_to_table, translate_condition_expr, translate_expr_no_constant_opt,
-            ConditionMetadata, NoConstantOptReason,
+            bound_to_table, translate_check_constraint_jumps, translate_condition_expr,
+            translate_expr_no_constant_opt, ConditionMetadata, NoConstantOptReason,
         },
         plan::{ColumnUsedMask, IterationDirection, JoinedTable, Operation, Scan, TableReferences},
     },
@@ -407,26 +407,17 @@ fn translate_integrity_check_for_schema(
 
         for check_expr in &bound_checks {
             let check_ok = program.allocate_label();
-            // Evaluate the CHECK expression into a register, then branch.
-            // A CHECK constraint passes when the result is TRUE *or* NULL
-            // (only explicit FALSE/0 is a violation), so we use
-            // jump_if_null: true to treat NULL as passing.
-            let check_reg = program.alloc_register();
+            // A CHECK constraint passes when it is TRUE or NULL. Only FALSE
+            // is a violation.
             program.with_pure_calls(SelfReference::Check, |program| {
-                translate_expr_no_constant_opt(
+                translate_check_constraint_jumps(
                     program,
-                    Some(&table_references),
+                    &table_references,
                     check_expr,
-                    check_reg,
+                    check_ok,
                     resolver,
-                    NoConstantOptReason::RegisterReuse,
                 )
             })?;
-            program.emit_insn(Insn::If {
-                reg: check_reg,
-                target_pc: check_ok,
-                jump_if_null: true,
-            });
             program.emit_string8(
                 format!(
                     "CHECK constraint failed in {}",
