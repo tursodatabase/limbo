@@ -299,6 +299,13 @@ pub enum Stmt {
         /// view name
         view_name: QualifiedName,
     },
+    /// `ALTER TYPE`
+    AlterType {
+        /// type name
+        type_name: String,
+        /// what changes
+        body: AlterTypeBody,
+    },
     /// `DROP TYPE`
     DropType {
         /// `IF EXISTS`
@@ -526,6 +533,14 @@ pub enum Expr {
         /// that operators on it work as they do on the column.
         custom_type: Option<Box<Type>>,
     },
+    /// An aggregate call that an enclosing query computes, written in a
+    /// subquery that reads its value. Not SQL syntax. Like SQLite's
+    /// TK_AGG_FUNCTION whose AggInfo belongs to an outer query, the subquery
+    /// reads the value that the enclosing query computed for `call`, and
+    /// nothing reads inside `call` from the subquery. `queries_out` is the
+    /// number of queries from the query of the expression out to the query
+    /// that computes `call`, as in the op2 of TK_AGG_FUNCTION.
+    AggregateOfEnclosingQuery { call: Box<Expr>, queries_out: usize },
     /// `CASE` expression
     Case {
         /// operand
@@ -730,6 +745,11 @@ pub struct Variable {
     /// they use a column's collation.
     #[cfg_attr(feature = "serde", serde(default))]
     pub col_collation: Option<Box<str>>,
+    /// True if the variable holds a rowid, such as a trigger's OLD.rowid, or
+    /// NEW.id when id is the INTEGER PRIMARY KEY. Like a rowid column, it has
+    /// INTEGER affinity.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub is_rowid: bool,
     /// True for an explicit `?N` marker. Numbered markers carry no allocated
     /// name; their "?N" spelling is derived from the index on demand.
     #[cfg_attr(feature = "serde", serde(default))]
@@ -743,6 +763,7 @@ impl Variable {
             name: None,
             custom_type: None,
             col_collation: None,
+            is_rowid: false,
             numbered: false,
         }
     }
@@ -754,22 +775,25 @@ impl Variable {
             name: None,
             custom_type: None,
             col_collation: None,
+            is_rowid: false,
             numbered: true,
         }
     }
 
     /// A variable that stands for a column with the given custom type and
-    /// collation.
+    /// collation, or for the rowid when `is_rowid` is true.
     pub fn for_column(
         index: NonZeroU32,
         custom_type: Option<Type>,
         col_collation: Option<&str>,
+        is_rowid: bool,
     ) -> Self {
         Self {
             index,
             name: None,
             custom_type: custom_type.map(Box::new),
             col_collation: col_collation.map(Into::into),
+            is_rowid,
             numbered: false,
         }
     }
@@ -780,6 +804,7 @@ impl Variable {
             name: Some(name.into()),
             custom_type: None,
             col_collation: None,
+            is_rowid: false,
             numbered: false,
         }
     }
@@ -802,6 +827,10 @@ pub enum SubqueryType {
     RowValue {
         result_reg_start: usize,
         num_regs: usize,
+        /// The first result column of the subquery that this expression reads.
+        /// It is 0 except for one column of a row value that was split into
+        /// its columns, as SQLite's TK_SELECT_COLUMN names its iColumn.
+        column: usize,
         /// When a second row is an error, the register that counts the
         /// subquery's rows: 0, 1, or NULL for more than one. Reading the
         /// result raises the error if it is NULL.
@@ -1252,13 +1281,22 @@ pub enum As {
     /// Used to preserve the original expression text as the column name
     /// for unaliased expressions, matching SQLite behavior.
     ImplicitColumnName(Name),
+    /// The name, as written, of a column reference that a rewrite replaced
+    /// before planning, such as a trigger's `NEW.x` or `OLD.x` (not
+    /// serialized to SQL). A FROM subquery or a CTE names its column by it,
+    /// as it names a column reference by its name as written. It is not an
+    /// alias: ORDER BY terms do not match it.
+    ReplacedColumnName(Name),
 }
 
 impl As {
     /// Returns the inner `Name` regardless of variant.
     pub fn name(&self) -> &Name {
         match self {
-            As::As(name) | As::Elided(name) | As::ImplicitColumnName(name) => name,
+            As::As(name)
+            | As::Elided(name)
+            | As::ImplicitColumnName(name)
+            | As::ReplacedColumnName(name) => name,
         }
     }
 
@@ -1840,6 +1878,49 @@ pub enum CreateTypeBody {
     Struct(Vec<TypeField>),
     /// `CREATE TYPE name AS UNION(variant1 type1, variant2 type2, ...)`
     Union(Vec<TypeField>),
+    /// `CREATE TYPE name AS ENUM ('label1' [= id1], 'label2' [= id2], ...)
+    /// [IDENTITY n]`. The labels are in the order the type sorts its values.
+    Enum {
+        labels: Vec<EnumLabel>,
+        /// A number that tells this type from every other enum type, and
+        /// stays the same when its labels change. The statement does not
+        /// have to give one.
+        identity: Option<u64>,
+    },
+}
+
+/// What `ALTER TYPE` changes in an enum type.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum AlterTypeBody {
+    /// `ADD VALUE [IF NOT EXISTS] 'label' [BEFORE 'other' | AFTER 'other']`.
+    /// Without a position the label is the last one.
+    AddValue {
+        label: String,
+        if_not_exists: bool,
+        position: Option<EnumPosition>,
+    },
+    /// `RENAME VALUE 'from' TO 'to'`
+    RenameValue { from: String, to: String },
+}
+
+/// Where `ALTER TYPE ... ADD VALUE` puts the new label, next to an
+/// existing one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum EnumPosition {
+    Before(String),
+    After(String),
+}
+
+/// A label of an enum type, as `'ok' = 5` in `ENUM ('sad' = 3, 'ok' = 5)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct EnumLabel {
+    pub label: String,
+    /// The integer a column stores for the label. Without one, the label gets
+    /// the id after the one before it, and the first label gets 1.
+    pub id: Option<i64>,
 }
 
 /// `CREATE TABLE` body

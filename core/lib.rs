@@ -84,7 +84,6 @@ mod series;
 mod stack;
 mod statement;
 mod stats;
-#[allow(dead_code)]
 #[cfg(feature = "time")]
 mod time;
 mod translate;
@@ -155,13 +154,13 @@ pub use dialect::{
     CmdContext, CmdOrigin, CreateIndex, CreateMaterializedView, CreateSchema, CreateSequence,
     CreateTable, CreateTrigger, CreateType, CreateView, CreateVirtualTable, Dependent,
     DependentObject, Dialect, DropColumn, DropIndex, DropSchema, DropSequence, DropTable,
-    DropTrigger, DropType, DropView, NewOwner, OwnerColumn, RelationName, RenameColumn,
-    RenameTable, RewrittenTrigger, RewrittenView, SqliteCatalog, StatementTimes, TableText,
-    TempTriggerOfRenamedTable,
+    DropTrigger, DropType, DropView, EnumLabelChange, NewOwner, OwnerColumn, RelationName,
+    RenameColumn, RenameTable, RewrittenTrigger, RewrittenView, SqliteCatalog, StatementTimes,
+    TableText, TempTriggerOfRenamedTable,
 };
 pub use error::{
-    io_error, CompletionError, ConstraintKind, ConstraintViolation, DialectError, LimboError,
-    SQLITE_CONSTRAINT_UNIQUE, SQLITE_ERROR,
+    io_error, AggregateClause, CompletionError, ConstraintKind, ConstraintViolation, DialectError,
+    LimboError, SQLITE_CONSTRAINT_UNIQUE, SQLITE_ERROR,
 };
 pub use function::ContextCollationFunction;
 #[cfg(feature = "io_memory_yield")]
@@ -186,7 +185,7 @@ pub use io::{
 pub use namespace::{NamespaceId, NamespaceRef, Qualifier, Qualifiers};
 pub use numeric::{
     decimal::{format_numeric_text, Decimal},
-    nonnan::NonNan,
+    double::Double,
     Numeric,
 };
 pub use schema::load::{LoadQuery, LoadStep, QueryFailure, SchemaLoad};
@@ -200,7 +199,10 @@ pub use storage::{
     encryption::{CipherMode, EncryptionContext, EncryptionKey},
     page_transform::{PageCodec, PageCodecContext, PageCodecHeaderInfo, PageCodecId, PageLocation},
     pager::{Page, PageRef, Pager},
-    wal::{CheckpointMode, CheckpointResult, Wal, WalAutoActions, WalFile, WalFileShared},
+    wal::{
+        CheckpointFrameCap, CheckpointMode, CheckpointResult, Wal, WalAutoActions, WalFile,
+        WalFileShared,
+    },
 };
 pub use translate::collate::CollationSeq;
 pub use translate::expr::{walk_expr_mut, WalkControl};
@@ -219,13 +221,16 @@ pub use util::{database_path_from_uri, IOExt};
 pub use vdbe::array::{
     array_contains_all, array_values_from_any, parse_text_array_of_texts, text_array_literal,
 };
+pub use vdbe::array_value::ArrayValue;
 pub use vdbe::builder::{CursorType, ProgramBuilder};
-pub use vdbe::insn::{to_u32, CmpInsFlags, IdxInsertFlags, InsertFlags, Insn, RegisterOrLiteral};
+pub use vdbe::insn::{
+    to_u32, CmpInsFlags, IdxInsertFlags, InsertFlags, Insn, RegisterOrLiteral, TypeText,
+};
 pub use vdbe::metrics::CursorWork;
 pub use vdbe::{
     builder::QueryMode, explain::EXPLAIN_COLUMNS, explain::EXPLAIN_QUERY_PLAN_COLUMNS,
-    explain::EXPLAIN_QUERY_PLAN_JSON_COLUMNS, FromValueRow, PrepareContext, PreparedProgram,
-    Program, Register,
+    explain::EXPLAIN_QUERY_PLAN_JSON_COLUMNS, BranchOffset, FromValueRow, PrepareContext,
+    PreparedProgram, Program, Register,
 };
 pub use vtab::{InternalVirtualTable, InternalVirtualTableCursor, VirtualTable};
 

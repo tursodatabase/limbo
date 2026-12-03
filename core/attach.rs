@@ -121,8 +121,8 @@ pub fn translate_attach(
     // Call sqlite_attach function
     program.emit_insn(Insn::Function {
         constant_mask: 0,
-        start_reg: arg_reg,
-        dest: arg_reg + 3, // Result register (not used but required)
+        start_reg: crate::vdbe::insn::to_u32(arg_reg),
+        dest: crate::vdbe::insn::to_u32(arg_reg + 3), // Result register (not used but required)
         func: crate::function::FuncCtx {
             func: Func::Scalar(ScalarFunc::Attach),
             arg_count: 3,
@@ -185,8 +185,8 @@ pub fn translate_detach(
     // Call sqlite_detach function
     program.emit_insn(Insn::Function {
         constant_mask: 0,
-        start_reg: arg_reg,
-        dest: arg_reg + 1, // Result register (not used but required)
+        start_reg: crate::vdbe::insn::to_u32(arg_reg),
+        dest: crate::vdbe::insn::to_u32(arg_reg + 1), // Result register (not used but required)
         func: crate::function::FuncCtx {
             func: Func::Scalar(ScalarFunc::Detach),
             arg_count: 1,
@@ -617,6 +617,15 @@ impl Connection {
                     };
                 }
                 AttachDatabaseState::Publish { alias, db, pager } => {
+                    // Another statement on this connection can attach the same
+                    // alias while this one waits for I/O after the check in
+                    // `Start`, so check again before publishing.
+                    if self.is_attached(alias) {
+                        return Err(LimboError::InvalidArgument(format!(
+                            "database {alias} is already in use"
+                        ))
+                        .into());
+                    }
                     self.has_non_main_pagers.store(true, Ordering::Release);
                     let database_id = self
                         .attached_databases

@@ -1919,16 +1919,16 @@ fn test_postgres_window_avg_partition(db: TempDatabase) {
     }
 }
 
-// PostgreSQL rejects `1e308::float8 * 10` as an overflow, so its results
-// below come from the same rows written with 'Infinity'::float8. NaN is
-// returned as NULL.
+// PostgreSQL rejects `1e308::float8 * 10` as an overflow, so the rows are
+// written with 'Infinity'::float8. A frame with both positive and negative
+// infinity produces NaN.
 #[turso_macros::test(mvcc)]
 fn test_postgres_window_sum_avg_are_finite_after_infinite_values_leave_frame(db: TempDatabase) {
     let conn = db.connect_postgres();
     conn.execute("CREATE TABLE t (n int, x float8)").unwrap();
     conn.execute(
-        "INSERT INTO t VALUES (1, 1e308::float8 * 10), (2, 1), (3, 2), (4, 4), \
-         (5, -1e308::float8 * 10), (6, 1e308::float8 * 10), (7, 8)",
+        "INSERT INTO t VALUES (1, 'Infinity'::float8), (2, 1), (3, 2), (4, 4), \
+         (5, '-Infinity'::float8), (6, 'Infinity'::float8), (7, 8)",
     )
     .unwrap();
 
@@ -1952,7 +1952,7 @@ fn test_postgres_window_sum_avg_are_finite_after_infinite_values_leave_frame(db:
             "3|3.0|1.5",
             "4|6.0|3.0",
             "5|-Inf|-Inf",
-            "6||",
+            "6|NaN|NaN",
             "7|Inf|Inf",
         ]
     );
@@ -4036,7 +4036,7 @@ fn test_pg_input_error_info_float_overflow(db: TempDatabase) {
     let row = rows.row().unwrap();
     assert_eq!(
         row.get_value(0).to_string(),
-        "value \"1e400\" is out of range for type real"
+        "\"1e400\" is out of range for type real"
     );
     assert_eq!(row.get_value(1).to_string(), "22003");
     drop(rows);
@@ -4052,7 +4052,7 @@ fn test_pg_input_error_info_float_overflow(db: TempDatabase) {
     let row = rows.row().unwrap();
     assert_eq!(
         row.get_value(0).to_string(),
-        "value \"1e4000\" is out of range for type double precision"
+        "\"1e4000\" is out of range for type double precision"
     );
     assert_eq!(row.get_value(1).to_string(), "22003");
     drop(rows);
@@ -4229,9 +4229,10 @@ fn test_pg_input_error_info_extended_types(db: TempDatabase) {
         panic!("expected row");
     };
     let row = rows.row().unwrap();
+    // PostgreSQL's message names no text; its DETAIL names the token.
     assert_eq!(
         row.get_value(0).to_string(),
-        "invalid input syntax for type json: \"not json\""
+        "invalid input syntax for type json"
     );
     assert_eq!(row.get_value(1).to_string(), "22P02");
     drop(rows);
@@ -4619,7 +4620,7 @@ fn stored_create_table_text_names_the_table_without_its_database(db: TempDatabas
 
     let mut rows = conn
         .inner()
-        .prepare_internal("SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB '__turso_internal_*' AND name NOT IN ('sqlite_sequence', 'pg_description', 'pg_class') ORDER BY name")
+        .prepare_internal("SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB '__turso_internal_*' AND name NOT IN ('sqlite_sequence', 'pg_description', 'pg_enum', 'pg_class') ORDER BY name")
         .unwrap();
     let mut stored = Vec::new();
     while let StepResult::Row = rows.step().unwrap() {

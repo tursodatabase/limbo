@@ -189,6 +189,12 @@ fn emit_builtin_catalog(
         )
     };
     let catalog_oid = table.catalog.oid;
+    // On one line, as the values, which the formatter would put one on a line.
+    let column_types: Vec<String> = table
+        .fields
+        .iter()
+        .map(|field| format!("{:?}", field.bki_type))
+        .collect();
     code.push_str(&format!(
         "
 impl CatalogRow for {struct_name} {{
@@ -211,11 +217,13 @@ impl CatalogTable for {struct_name} {{
     const OID: Oid = {catalog_oid};
     const CREATE_SQL: &'static str = {struct_name}::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = {struct_name}::INDEX_SQL;
+    const COLUMN_TYPES: &'static [&'static str] = &[{column_types}];
     const ROWS: &'static dyn BuiltinRows = {table_name}_CATALOG.rows;
 }}
 ",
         values = values.join(", "),
         key_columns = key_columns.join(", "),
+        column_types = column_types.join(", "),
     ));
     Ok(())
 }
@@ -380,6 +388,22 @@ declare unique index pg_namespace_oid_index 2685 on pg_namespace using btree(oid
         let second = code.find("dictname: \"a\"").unwrap();
         assert!(first < second);
         assert!(code.contains("None, &[], None,"), "{code}");
+    }
+
+    #[test]
+    fn the_type_of_each_column_is_listed() {
+        let bki = "create pg_ts_dict 3600\n (\n dictname = name ,\n dictowner = oid ,\n \
+                   dictinitoption = _text\n )\n\
+                   open pg_ts_dict\nclose pg_ts_dict\n";
+        let catalogs = parse(bki).unwrap();
+        let mut code = String::new();
+        emit_catalog(&mut code, &catalogs[0]).unwrap();
+        assert!(
+            code.contains(
+                "const COLUMN_TYPES: &'static [&'static str] = &[\"name\", \"oid\", \"_text\"];"
+            ),
+            "{code}"
+        );
     }
 
     #[test]

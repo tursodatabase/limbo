@@ -4,6 +4,7 @@ use crate::namespace::NamespaceId;
 use crate::numeric::StrToF64;
 use crate::schema::CheckConstraint;
 use crate::security::policy::RowPolicy;
+use crate::translate::collate::can_have_collation;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::{walk_expr, walk_expr_mut, WalkControl};
 use crate::translate::plan::{BitSet, JoinedTable};
@@ -14,7 +15,7 @@ use crate::IO;
 use crate::{
     schema::{Column, Index, Schema, Table, Trigger, Type},
     types::{Value, ValueType},
-    LimboError, OpenFlags, Result,
+    EncryptionOpts, LimboError, OpenFlags, Result,
 };
 use either::Either;
 use rustc_hash::FxHashMap as HashMap;
@@ -224,15 +225,19 @@ pub const PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX: &str = "sqlite_autoindex_";
 /// The name of automatic index `index_name` of table `old_table` once the
 /// table is named `new_table`, the tables by the names their schema rows
 /// have; None when the index is not an automatic index of `old_table`.
+/// The case of ASCII letters in `old_table` does not count, because the
+/// index name has the table name as CREATE TABLE wrote it.
 pub fn renamed_automatic_index_name(
     index_name: &str,
     old_table: &str,
     new_table: &str,
 ) -> Option<String> {
-    let ordinal = index_name
-        .strip_prefix(PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX)?
-        .strip_prefix(old_table)?
-        .strip_prefix('_')?;
+    let rest = index_name.strip_prefix(PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX)?;
+    let table = rest.get(..old_table.len())?;
+    if !table.eq_ignore_ascii_case(old_table) {
+        return None;
+    }
+    let ordinal = rest[old_table.len()..].strip_prefix('_')?;
     Some(format!(
         "{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{new_table}_{ordinal}"
     ))
@@ -647,6 +652,12 @@ fn exprs_match(expr1: &Expr, expr2: &Expr, operands_can_swap: bool) -> bool {
                     && exprs_match(rhs1, rhs2, operands_can_swap))
                     || (operands_can_swap
                         && op1.is_commutative()
+                        // `=` and `<>` compare with the collation of the left
+                        // operand first, so a swap can change the result when
+                        // both operands can have a collation.
+                        && !(matches!(op1, ast::Operator::Equals | ast::Operator::NotEquals)
+                            && can_have_collation(lhs1)
+                            && can_have_collation(rhs1))
                         && exprs_match(lhs1, rhs2, operands_can_swap)
                         && exprs_match(rhs1, lhs2, operands_can_swap)))
         }
@@ -710,12 +721,30 @@ fn exprs_match(expr1: &Expr, expr2: &Expr, operands_can_swap: bool) -> bool {
                 filter_over: filter2,
             },
         ) => {
+            let sorted_columns_match =
+                |columns1: &[ast::SortedColumn], columns2: &[ast::SortedColumn]| {
+                    columns1.len() == columns2.len()
+                        && columns1.iter().zip(columns2).all(|(c1, c2)| {
+                            c1.order == c2.order
+                                && c1.nulls == c2.nulls
+                                && exprs_match(&c1.expr, &c2.expr, operands_can_swap)
+                        })
+                };
             name1.as_str().eq_ignore_ascii_case(name2.as_str())
                 && distinct1 == distinct2
-                && args1 == args2
-                && order1 == order2
-                && within1 == within2
-                && filter1 == filter2
+                && args1.len() == args2.len()
+                && args1
+                    .iter()
+                    .zip(args2)
+                    .all(|(a, b)| exprs_match(a, b, operands_can_swap))
+                && sorted_columns_match(order1, order2)
+                && sorted_columns_match(within1, within2)
+                && match (&filter1.filter_clause, &filter2.filter_clause) {
+                    (Some(expr1), Some(expr2)) => exprs_match(expr1, expr2, operands_can_swap),
+                    (None, None) => true,
+                    _ => false,
+                }
+                && filter1.over_clause == filter2.over_clause
         }
         (
             Expr::FunctionCallStar {
@@ -798,6 +827,31 @@ fn exprs_match(expr1: &Expr, expr2: &Expr, operands_can_swap: bool) -> bool {
                 column: col_2,
             },
         ) => tbl_1 == tbl_2 && col_1 == col_2 && db1 == db2 && r1 == r2,
+        // Planning gives the registers of a subquery to the copies of its
+        // expression that it walks. A copy that it does not walk, such as the
+        // call in an AggregateOfEnclosingQuery, is still the same subquery.
+        (
+            Expr::SubqueryResult {
+                subquery_id: id1,
+                lhs: lhs1,
+                not_in: not_in1,
+                ..
+            },
+            Expr::SubqueryResult {
+                subquery_id: id2,
+                lhs: lhs2,
+                not_in: not_in2,
+                ..
+            },
+        ) => {
+            id1 == id2
+                && not_in1 == not_in2
+                && match (lhs1, lhs2) {
+                    (Some(lhs1), Some(lhs2)) => exprs_match(lhs1, lhs2, operands_can_swap),
+                    (None, None) => true,
+                    _ => false,
+                }
+        }
         // fall back to naive equality check
         _ => expr1 == expr2,
     }
@@ -1016,6 +1070,22 @@ impl<'a> OpenOptions<'a> {
         }
 
         Ok(opts)
+    }
+
+    pub fn encryption_opts(&self) -> Result<Option<EncryptionOpts>> {
+        match (&self.cipher, &self.hexkey) {
+            (Some(cipher), Some(hexkey)) => Ok(Some(EncryptionOpts {
+                cipher: cipher.clone(),
+                hexkey: hexkey.clone(),
+            })),
+            (Some(_), None) => Err(LimboError::InvalidArgument(
+                "hexkey is required when cipher is provided".to_string(),
+            )),
+            (None, Some(_)) => Err(LimboError::InvalidArgument(
+                "cipher is required when hexkey is provided".to_string(),
+            )),
+            (None, None) => Ok(None),
+        }
     }
 
     pub fn get_flags(&self) -> Result<OpenFlags> {
@@ -1412,14 +1482,14 @@ pub fn parse_pragma_bool(expr: &Expr) -> Result<bool> {
     ))
 }
 
-/// Extract column name from an expression (e.g., for SELECT clauses)
-pub fn extract_column_name_from_expr(expr: impl AsRef<ast::Expr>) -> Option<String> {
-    match expr.as_ref() {
-        ast::Expr::Id(name) => Some(name.as_str().to_string()),
-        ast::Expr::DoublyQualified(_, _, name) | ast::Expr::Qualified(_, name) => {
-            Some(normalize_ident(name.as_str()))
-        }
-        _ => None,
+/// Extract column name from an expression (e.g., for SELECT clauses).
+/// Like SQLite's sqlite3ColumnsFromExprList(), it looks through parentheses
+/// and COLLATE, so `(x)` and `x COLLATE nocase` are named x.
+pub fn extract_column_name_from_expr(expr: &ast::Expr) -> Option<String> {
+    let name = crate::translate::expr::column_reference_name(expr)?;
+    match crate::translate::expr::skip_parens_and_collate(expr) {
+        ast::Expr::Id(_) => Some(name.as_str().to_string()),
+        _ => Some(normalize_ident(name.as_str())),
     }
 }
 
@@ -1463,6 +1533,16 @@ pub trait AstVisitor {
     /// INSERT, UPDATE and DELETE commands through `table()`. Off by default.
     fn report_target_tables(&self) -> bool {
         false
+    }
+
+    /// A trigger's own table, when `report_target_tables` is on. By default it
+    /// goes to `table()` by its bare name. `trigger.target_database_id` holds
+    /// the database an `ON db.t` qualifier resolved to, for a visitor that
+    /// needs to look the table up there.
+    fn trigger_table(&mut self, trigger: &Trigger) -> Result<()> {
+        self.table(&ast::QualifiedName::single(ast::Name::exact(
+            trigger.table_name.clone(),
+        )))
     }
 }
 
@@ -1508,21 +1588,21 @@ impl std::fmt::Display for SchemaExprOwner<'_> {
                 f,
                 "the default of column {} in table {}",
                 column_name(column),
-                table.get_name()
+                table.legacy_name()
             ),
             Self::GeneratedColumn { table, column } => write!(
                 f,
                 "generated column {} in table {}",
                 column_name(column),
-                table.get_name()
+                table.legacy_name()
             ),
             Self::CheckConstraint { table, .. } => {
-                write!(f, "a CHECK constraint in table {}", table.get_name())
+                write!(f, "a CHECK constraint in table {}", table.legacy_name())
             }
             Self::Policy { table, policy } => {
-                write!(f, "policy {} on table {}", policy.name, table.get_name())
+                write!(f, "policy {} on table {}", policy.name, table.legacy_name())
             }
-            Self::Index(index) => write!(f, "index {}", index.name),
+            Self::Index(index) => write!(f, "index {}", index.name.as_str()),
             Self::View(name) => write!(f, "view {name}"),
             Self::MaterializedView(name) => write!(f, "materialized view {name}"),
             Self::Trigger(trigger) => write!(f, "trigger {}", trigger.name),
@@ -1577,7 +1657,7 @@ where
                     })?;
                 }
             }
-            for policy in dialect.row_security_policies(schema, namespace, table.get_name()) {
+            for policy in dialect.row_security_policies(schema, namespace, &table.legacy_name()) {
                 for policy_expr in [&policy.using_expr, &policy.check_expr]
                     .into_iter()
                     .flatten()
@@ -1587,13 +1667,10 @@ where
                     })?;
                 }
             }
-            if let Some(view) = schema.get_materialized_view(namespace, table.get_name()) {
+            if let Some(view) = schema.get_materialized_view(namespace, table.name()) {
+                let name = table.legacy_name();
                 walk_select_expressions(&view.lock().select_stmt, &mut |expr| {
-                    func(
-                        namespace,
-                        SchemaExprOwner::MaterializedView(table.get_name()),
-                        expr,
-                    )
+                    func(namespace, SchemaExprOwner::MaterializedView(&name), expr)
                 })?;
             }
         }
@@ -1697,6 +1774,7 @@ pub fn visit_stmt<V: AstVisitor>(stmt: &ast::Stmt, visitor: &mut V) -> Result<()
             ..
         } => visit_select(select, visitor)?,
         ast::Stmt::AlterTable(_)
+        | ast::Stmt::AlterType { .. }
         | ast::Stmt::Analyze { .. }
         | ast::Stmt::Begin { .. }
         | ast::Stmt::Commit { .. }
@@ -1737,9 +1815,7 @@ pub fn visit_stmt<V: AstVisitor>(stmt: &ast::Stmt, visitor: &mut V) -> Result<()
 /// when the visitor asks for target tables.
 pub fn visit_trigger<V: AstVisitor>(trigger: &Trigger, visitor: &mut V) -> Result<()> {
     if visitor.report_target_tables() {
-        visitor.table(&ast::QualifiedName::single(ast::Name::exact(
-            trigger.table_name.clone(),
-        )))?;
+        visitor.trigger_table(trigger)?;
     }
     if let Some(when_clause) = &trigger.when_clause {
         visit_expr_with_subqueries(when_clause, visitor)?;
@@ -2068,14 +2144,26 @@ pub fn validate_select_for_views(
         match expr {
             ast::Expr::FunctionCall {
                 name,
+                args,
                 order_by,
                 filter_over,
                 ..
             } if !order_by.is_empty() && filter_over.over_clause.is_some() => {
-                crate::bail_parse_error!(
-                    "ORDER BY may not be used with non-aggregate {}()",
-                    name.as_str()
-                );
+                // SQLite gives this message for each function. The error
+                // has its own kind when the function is not an aggregate.
+                return match crate::translate::expr::validate_function_tail(
+                    name.as_str(),
+                    args.len(),
+                    filter_over,
+                    true,
+                    &resolver.catalog,
+                ) {
+                    Err(err @ LimboError::InvalidFunctionType { .. }) => Err(err),
+                    _ => Err(LimboError::ParseError(format!(
+                        "ORDER BY may not be used with non-aggregate {}()",
+                        name.as_str()
+                    ))),
+                };
             }
             ast::Expr::Subquery(subquery) | ast::Expr::Exists(subquery) => {
                 visit_select(
@@ -2523,6 +2611,41 @@ pub mod tests {
         let opts = OpenOptions::parse(uri).unwrap();
         assert_eq!(opts.path, "/home/user/db.sqlite");
         assert_eq!(opts.authority, None);
+    }
+
+    #[test]
+    fn test_uri_encryption_opts_none() {
+        for uri in ["test.db", "file:test.db?mode=ro"] {
+            let opts = OpenOptions::parse(uri).unwrap();
+            assert!(opts.encryption_opts().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn test_uri_encryption_opts_pair() {
+        let opts = OpenOptions::parse("file:test.db?cipher=aegis%32%35%36&hexkey=0011%32%32%33%33")
+            .unwrap();
+        let encryption_opts = opts.encryption_opts().unwrap().unwrap();
+        assert_eq!(encryption_opts.cipher, "aegis256");
+        assert_eq!(encryption_opts.hexkey, "00112233");
+    }
+
+    #[test]
+    fn test_uri_encryption_opts_incomplete() {
+        for (uri, expected) in [
+            (
+                "file:test.db?cipher=aegis256",
+                "hexkey is required when cipher is provided",
+            ),
+            (
+                "file:test.db?hexkey=00112233",
+                "cipher is required when hexkey is provided",
+            ),
+        ] {
+            let opts = OpenOptions::parse(uri).unwrap();
+            let err = opts.encryption_opts().unwrap_err();
+            assert!(matches!(err, LimboError::InvalidArgument(ref message) if message == expected));
+        }
     }
 
     #[test]

@@ -10,15 +10,17 @@
 
 use crate::catalog::regclass_text;
 use crate::error::sqlstate_error;
-use crate::functions::{built_in_input_error, float8_text};
-use crate::pg_type::regtype_text;
-use crate::pg_type::{bytea_to_int, check_oid_range, int_to_bytea, type_input, IntegerType};
+use crate::functions::{float4_text, float8_text, format_type};
+use crate::pg_type::{
+    bytea_to_int, check_oid_range, convert_float, int_to_bytea, name_input, type_input, IntegerType,
+};
+use crate::pg_type::{regtype_text, vector_text};
 use crate::text::{encode_bytea, value_text, TextType};
 use std::sync::Arc;
 use turso_core::dialect::CastContext;
 use turso_core::{Connection, LimboError, Numeric, Result, Value};
 use turso_pg_parser::sqlstate::{
-    SQLSTATE_CANNOT_COERCE, SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_FEATURE_NOT_SUPPORTED,
+    SQLSTATE_CANNOT_COERCE, SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_INVALID_PARAMETER_VALUE,
     SQLSTATE_INVALID_TEXT_REPRESENTATION, SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
 };
 
@@ -31,17 +33,28 @@ pub(crate) enum CastType {
     Float8,
     Numeric,
     Text,
+    Name,
     Bool,
     Oid,
     RegClass,
     Uuid,
     RegType,
+    Int2Vector,
+    OidVector,
     Bytea,
     Timestamp,
     TimestampTz,
+    Json,
+    Jsonb,
 }
 
 impl CastType {
+    /// Whether the type is one of the string types, which a value of any type
+    /// casts to through its text.
+    fn is_string(self) -> bool {
+        matches!(self, Self::Text | Self::Name)
+    }
+
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Int2 => "int2",
@@ -51,15 +64,26 @@ impl CastType {
             Self::Float8 => "float8",
             Self::Numeric => "numeric",
             Self::Text => "text",
+            Self::Name => "name",
             Self::Bool => "bool",
             Self::Oid => "oid",
             Self::RegClass => "regclass",
             Self::Uuid => "uuid",
             Self::RegType => "regtype",
+            Self::Int2Vector => "int2vector",
+            Self::OidVector => "oidvector",
             Self::Bytea => "bytea",
             Self::Timestamp => "timestamp",
             Self::TimestampTz => "timestamptz",
+            Self::Json => "json",
+            Self::Jsonb => "jsonb",
         }
+    }
+
+    /// The name of the type as PostgreSQL's format_type() writes it in an
+    /// error, such as `integer` for int4.
+    fn formatted_name(self) -> String {
+        format_type(self.oid(), -1)
     }
 
     pub(crate) fn oid(self) -> i64 {
@@ -76,14 +100,19 @@ impl CastType {
             "float8" => Self::Float8,
             "numeric" => Self::Numeric,
             "text" => Self::Text,
+            "name" => Self::Name,
             "bool" => Self::Bool,
             "oid" => Self::Oid,
             "regclass" => Self::RegClass,
             "uuid" => Self::Uuid,
             "regtype" => Self::RegType,
+            "int2vector" => Self::Int2Vector,
+            "oidvector" => Self::OidVector,
             "bytea" => Self::Bytea,
             "timestamp" => Self::Timestamp,
             "timestamptz" => Self::TimestampTz,
+            "json" => Self::Json,
+            "jsonb" => Self::Jsonb,
             _ => return None,
         })
     }
@@ -143,6 +172,8 @@ use CastContext::{Assignment as A, Explicit as E, Implicit as I};
 use CastType::*;
 
 const CASTS: &[Cast] = &[
+    cast(Name, Text, I),
+    cast(Text, Name, I),
     cast(Int2, Int4, I),
     cast(Int2, Int8, I),
     cast(Int4, Int8, I),
@@ -204,6 +235,15 @@ const CASTS: &[Cast] = &[
     cast(Numeric, Float8, I),
     cast(Timestamp, TimestampTz, I),
     cast(TimestampTz, Timestamp, A),
+    cast(Json, Jsonb, A),
+    cast(Jsonb, Json, A),
+    cast(Jsonb, Bool, E),
+    cast(Jsonb, Int2, E),
+    cast(Jsonb, Int4, E),
+    cast(Jsonb, Int8, E),
+    cast(Jsonb, Float4, E),
+    cast(Jsonb, Float8, E),
+    cast(Jsonb, Numeric, E),
 ];
 
 /// The `oid` of the first row of `pg_cast`.
@@ -218,8 +258,9 @@ pub(crate) struct CastRow {
     pub(crate) method: &'static str,
 }
 
-/// The rows of `pg_cast`. Every cast in `CASTS` goes through a conversion
-/// function.
+/// The rows of `pg_cast`. A cast between json and jsonb goes through the
+/// output and input functions of the types, as in PostgreSQL, and every other
+/// cast in `CASTS` through a conversion function.
 pub(crate) fn cast_rows() -> impl Iterator<Item = CastRow> {
     CASTS.iter().map(|cast| {
         let context = match cast.context {
@@ -227,12 +268,16 @@ pub(crate) fn cast_rows() -> impl Iterator<Item = CastRow> {
             CastContext::Assignment => "a",
             CastContext::Explicit => "e",
         };
+        let method = match (cast.source, cast.target) {
+            (Json, Jsonb) | (Jsonb, Json) => "i",
+            _ => "f",
+        };
         CastRow {
             source: cast.source,
             target: cast.target,
             function: cast.function,
             context,
-            method: "f",
+            method,
         }
     })
 }
@@ -264,8 +309,8 @@ pub(crate) fn resolve(
     let listed = CASTS
         .iter()
         .any(|cast| cast.source == source && cast.target == target && cast.context <= context);
-    let through_text = (target == Text && context >= CastContext::Assignment)
-        || (source == Text && context == CastContext::Explicit);
+    let through_text = (target.is_string() && context >= CastContext::Assignment)
+        || (source.is_string() && context == CastContext::Explicit);
     if listed || through_text {
         return Ok(Resolution::Convert);
     }
@@ -280,7 +325,11 @@ pub(crate) fn resolve(
         ),
         _ => (
             SQLSTATE_CANNOT_COERCE,
-            format!("cannot cast type {} to {}", source.name(), target.name()),
+            format!(
+                "cannot cast type {} to {}",
+                source.formatted_name(),
+                target.formatted_name()
+            ),
         ),
     };
     Err(sqlstate_error(sqlstate, message, None))
@@ -292,8 +341,8 @@ pub(crate) fn convert(
     source: CastType,
     target: CastType,
 ) -> Result<Value> {
-    if let (Value::Text(text), CastType::Text, Some(read)) =
-        (value, source, type_input(target.oid()))
+    if let (Value::Text(text), true, Some(read)) =
+        (value, source.is_string(), type_input(target.oid()))
     {
         return read(Some(connection), text.as_str());
     }
@@ -302,6 +351,13 @@ pub(crate) fn convert(
     }
     if let (Some(source), Bytea) = (source.integer_type(), target) {
         return to_bytea(value, source);
+    }
+    if source == Jsonb && target != Json && !target.is_string() {
+        return from_jsonb(connection, value, target);
+    }
+    if let (Value::Text(text), Json, Jsonb) = (value, source, target) {
+        let read = type_input(target.oid()).expect("jsonb has an INPUT");
+        return read(Some(connection), text.as_str());
     }
     if target.is_integer() {
         return to_integer(value, source, target);
@@ -314,8 +370,24 @@ pub(crate) fn convert(
     }
     match target {
         Text => to_text(connection, value, source),
+        Name => to_name(connection, value, source),
         Bool => to_bool(value),
+        // FIXME(pg-catalog): A float cast to numeric keeps its value, where `float4_numeric` and `float8_numeric` keep 6 and 15 digits. Those functions read the text of the float as a numeric, so they come with the numeric type.
         _ => Ok(value.clone()),
+    }
+}
+
+/// The name that the output of `value` is, as the cast of a value to a string type goes
+/// through the output function of its type.
+fn to_name(connection: &Arc<Connection>, value: &Value, source: CastType) -> Result<Value> {
+    if let (Value::Numeric(Numeric::Integer(n)), Bool) = (value, source) {
+        return Ok(Value::build_text(
+            if *n == 0 { "f" } else { "t" }.to_string(),
+        ));
+    }
+    match to_text(connection, value, source)? {
+        Value::Text(text) => name_input(text.as_str()),
+        other => Ok(other),
     }
 }
 
@@ -328,9 +400,43 @@ fn from_bytea(value: &Value, target: IntegerType) -> Result<Value> {
 
 fn to_bytea(value: &Value, source: IntegerType) -> Result<Value> {
     match value {
-        Value::Numeric(Numeric::Integer(number)) => Ok(int_to_bytea(*number, source)),
+        Value::Numeric(Numeric::Integer(number)) => int_to_bytea(*number, source),
         other => Ok(other.clone()),
     }
+}
+
+/// The cast of a jsonb value to a number type or boolean: a JSON number is
+/// cast as numeric is, true and false are booleans, and null is NULL. Any
+/// other value fails, as in PostgreSQL.
+fn from_jsonb(connection: &Arc<Connection>, value: &Value, target: CastType) -> Result<Value> {
+    let Value::Text(text) = value else {
+        return Ok(value.clone());
+    };
+    let json = text.as_str();
+    let kind = match json.as_bytes().first() {
+        Some(b'n') => return Ok(Value::Null),
+        Some(b't' | b'f') if target == Bool => {
+            return Ok(Value::from_i64(i64::from(json.starts_with('t'))))
+        }
+        Some(b't' | b'f') => "boolean",
+        Some(b'"') => "string",
+        Some(b'[') => "array",
+        Some(b'{') => "object",
+        _ if target == Bool => "numeric",
+        // The stored form of a jsonb number is numeric text, which PostgreSQL
+        // casts as a numeric: exactly, and not through a float8.
+        _ if target.is_integer() => return numeric_text_to_integer(json, target),
+        _ if target.is_float() => return convert(connection, value, Text, target),
+        _ => return Ok(value.clone()),
+    };
+    Err(sqlstate_error(
+        SQLSTATE_INVALID_PARAMETER_VALUE,
+        format!(
+            "cannot cast jsonb {kind} to type {}",
+            target.formatted_name()
+        ),
+        None,
+    ))
 }
 
 fn to_oid(value: &Value, source: CastType) -> Result<Value> {
@@ -344,8 +450,10 @@ fn to_oid(value: &Value, source: CastType) -> Result<Value> {
 
 fn to_integer(value: &Value, source: CastType, target: CastType) -> Result<Value> {
     let number = match (value, source) {
+        // A numeric with a type modifier is stored as its text, which is cast
+        // exactly, and not through a float8.
         (Value::Text(text), CastType::Numeric) => {
-            float_to_i64(parse_numeric(text.as_str())?.round(), target)?
+            return numeric_text_to_integer(text.as_str(), target)
         }
         (Value::Numeric(Numeric::Integer(n)), Oid | RegClass | RegType) if target == Int4 => {
             i64::from(*n as u32 as i32)
@@ -365,6 +473,33 @@ fn to_integer(value: &Value, source: CastType, target: CastType) -> Result<Value
         }
         _ => return Ok(value.clone()),
     };
+    check_integer_range(number, target)?;
+    Ok(Value::from_i64(number))
+}
+
+/// The integer of type `target` that the numeric text `text` rounds to, half
+/// away from zero, as PostgreSQL casts a numeric to an integer type:
+/// `9007199254740993` stays exact and `-1.5` is -2.
+fn numeric_text_to_integer(text: &str, target: CastType) -> Result<Value> {
+    // The text is in numeric's output form: a sign, digits and a fraction,
+    // without an exponent.
+    let text = turso_core::format_numeric_text(text).map_err(|_| out_of_range(target))?;
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(digits) => (true, digits),
+        None => (false, text.as_str()),
+    };
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    let rounds_up = fraction
+        .as_bytes()
+        .first()
+        .is_some_and(|digit| *digit >= b'5');
+    let magnitude = whole
+        .parse::<i128>()
+        .ok()
+        .and_then(|whole| whole.checked_add(i128::from(rounds_up)))
+        .ok_or_else(|| out_of_range(target))?;
+    let number = if negative { -magnitude } else { magnitude };
+    let number = i64::try_from(number).map_err(|_| out_of_range(target))?;
     check_integer_range(number, target)?;
     Ok(Value::from_i64(number))
 }
@@ -406,14 +541,6 @@ fn out_of_range(target: CastType) -> LimboError {
     sqlstate_error(SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE, message, None)
 }
 
-fn sqlstate_of(code: &str) -> &'static str {
-    if code == SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE {
-        SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE
-    } else {
-        SQLSTATE_INVALID_TEXT_REPRESENTATION
-    }
-}
-
 fn input_error(text: &str, type_name: &str) -> LimboError {
     sqlstate_error(
         SQLSTATE_INVALID_TEXT_REPRESENTATION,
@@ -423,49 +550,15 @@ fn input_error(text: &str, type_name: &str) -> LimboError {
 }
 
 fn to_float(value: &Value, source: CastType, target: CastType) -> Result<Value> {
+    let single = target == Float4;
     let number = match value {
-        Value::Numeric(Numeric::Integer(n)) => *n as f64,
-        Value::Numeric(Numeric::Float(f)) => f64::from(*f),
-        Value::Text(text) if source == CastType::Numeric => parse_numeric(text.as_str())?,
-        Value::Text(text) => parse_float(text.as_str(), target)?,
+        Value::Numeric(number) => *number,
+        Value::Text(text) if source == CastType::Numeric => {
+            Numeric::Float(turso_core::Double::new(parse_numeric(text.as_str())?))
+        }
         _ => return Ok(value.clone()),
     };
-    // FIXME(pg-catalog): This is a stop gap. The engine's float cannot hold NaN and stores it as NULL, so NaN is refused here, where PostgreSQL stores it. Registered float4, float8 and numeric types, with their own stored form, will store NaN.
-    if number.is_nan() {
-        return Err(sqlstate_error(
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
-            "the value NaN is not supported",
-            None,
-        ));
-    }
-    if target == Float4 {
-        let narrowed = number as f32;
-        if narrowed.is_infinite() && number.is_finite() {
-            return Err(sqlstate_error(
-                SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
-                "value out of range: overflow",
-                None,
-            ));
-        }
-        if narrowed == 0.0 && number != 0.0 {
-            return Err(sqlstate_error(
-                SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
-                "value out of range: underflow",
-                None,
-            ));
-        }
-        return Ok(Value::from_f64(shortest_float8(narrowed)));
-    }
-    Ok(Value::from_f64(number))
-}
-
-/// The float8 that prints with the digits of the float4, so 0.1 as a float4
-/// stays 0.1 and is not 0.10000000149011612.
-fn shortest_float8(narrowed: f32) -> f64 {
-    narrowed
-        .to_string()
-        .parse()
-        .unwrap_or_else(|_| f64::from(narrowed))
+    Ok(Value::from_f64(convert_float(number, single)?))
 }
 
 /// A numeric with a type modifier is stored as its text.
@@ -473,21 +566,6 @@ fn parse_numeric(text: &str) -> Result<f64> {
     text.trim()
         .parse()
         .map_err(|_| input_error(text, "numeric"))
-}
-
-// FIXME(pg-catalog): A value too small for the type, such as `1e-400`, reads as 0 here, where PostgreSQL fails with 22003. The check belongs in the input function of float8 and float4 once they are registered types.
-fn parse_float(text: &str, target: CastType) -> Result<f64> {
-    let type_name = if target == Float4 {
-        "real"
-    } else {
-        "double precision"
-    };
-    if let Some((message, code)) = built_in_input_error(target.name(), text) {
-        return Err(sqlstate_error(sqlstate_of(&code), message, None));
-    }
-    text.trim()
-        .parse()
-        .map_err(|_| input_error(text, type_name))
 }
 
 fn to_text(connection: &Arc<Connection>, value: &Value, source: CastType) -> Result<Value> {
@@ -499,11 +577,15 @@ fn to_text(connection: &Arc<Connection>, value: &Value, source: CastType) -> Res
         (Value::Numeric(Numeric::Integer(n)), CastType::RegType) => regtype_text(connection, *n),
         (Value::Numeric(Numeric::Integer(n)), _) => n.to_string(),
         // FIXME(pg-catalog): A numeric without a type modifier is REAL, which is read as float8, so `1.0::numeric::text` is `1` where PostgreSQL gives `1.0`. A registered numeric type that needs no modifier gives the value its own output function.
-        // FIXME(pg-catalog): Core types a float4 expression REAL, which is read as float8, so no float4 value gets here and `1e6::float4::text` is `1000000` where PostgreSQL gives `1e+06`. A registered float4 type gives the value its own output function.
-        (Value::Numeric(Numeric::Float(f)), CastType::Float4 | CastType::Float8) => {
-            float8_text(f64::from(*f))
-        }
+        (Value::Numeric(Numeric::Float(f)), CastType::Float4) => float4_text(f64::from(*f) as f32),
+        (Value::Numeric(Numeric::Float(f)), CastType::Float8) => float8_text(f64::from(*f)),
         (Value::Blob(bytes), CastType::Bytea) => encode_bytea(bytes, false),
+        (Value::Blob(bytes), CastType::Int2Vector | CastType::OidVector) => {
+            match vector_text(bytes) {
+                Some(text) => text,
+                None => return Ok(value.clone()),
+            }
+        }
         (Value::Text(_), CastType::TimestampTz) => {
             match value_text(value, TextType::TimestampTz, connection) {
                 Some(text) => text.into_owned(),

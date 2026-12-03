@@ -2,10 +2,8 @@
 
 use crate::ast::{Expr, Name, SubqueryType};
 use crate::translate::emitter::Resolver;
-use crate::translate::expr::{
-    bind_and_rewrite_expr, expr_vector_size, translate_expr, BindingBehavior,
-};
-use crate::translate::plan::{EvalAt, TableReferences};
+use crate::translate::expr::{expr_vector_size, translate_expr};
+use crate::translate::plan::EvalAt;
 use crate::translate::subquery::{
     emit_non_from_clause_subquery, plan_subqueries_in_expr_without_from_clause,
 };
@@ -41,13 +39,6 @@ pub fn translate_vacuum(
                 return Ok(());
             }
             let mut dest_expr = dest_expr.clone();
-            bind_and_rewrite_expr(
-                &mut dest_expr,
-                Some(&mut TableReferences::new(vec![], vec![])),
-                None,
-                resolver,
-                BindingBehavior::ResultColumnsNotAllowed,
-            )?;
             let mut subqueries = Vec::new();
             plan_subqueries_in_expr_without_from_clause(
                 program,
@@ -59,7 +50,9 @@ pub fn translate_vacuum(
             match &dest_expr {
                 Expr::SubqueryResult {
                     query_type: SubqueryType::RowValue { num_regs, .. },
-                    ..
+                    subquery_id: _subquery_id,
+                    lhs: _lhs,
+                    not_in: _not_in,
                 } if *num_regs != 1 => {
                     bail_parse_error!("sub-select returns {num_regs} columns - expected 1");
                 }

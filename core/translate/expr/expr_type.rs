@@ -17,7 +17,7 @@ use crate::translate::emitter::Resolver;
 use crate::translate::expr_context::TableMetadata;
 use crate::translate::plan::{Plan, SelectPlan, TableReferences};
 use crate::type_ordering::TypeOrdering;
-use crate::types::{Conversion, StorageClass, StrictType};
+use crate::types::{Conversion, StorageClass, StrictType, TextOutput};
 use crate::vdbe::affinity::Affinity;
 use crate::{Result, SymbolTable};
 
@@ -120,6 +120,31 @@ impl ExprType {
                 element: Box::new(element),
                 dimensions,
             },
+        }
+    }
+
+    /// The OUTPUT of the element type of a one-dimensional array. A condition
+    /// is a value of the schema's type for conditions, and a domain has the
+    /// OUTPUT of its base type.
+    pub(crate) fn element_output(&self, schema: &Schema) -> Option<TextOutput> {
+        let Self::Array {
+            element,
+            dimensions: 1,
+        } = self
+        else {
+            return None;
+        };
+        element.output(schema)
+    }
+
+    /// The OUTPUT of a value of this type, when the type is not an array.
+    pub(crate) fn output(&self, schema: &Schema) -> Option<TextOutput> {
+        match self {
+            Self::Custom { type_def, .. } => schema.type_output(&type_def.name, true),
+            Self::Builtin(BuiltinType::Boolean) => {
+                schema.type_output(&schema.type_of_conditions()?.name, true)
+            }
+            _ => None,
         }
     }
 
@@ -362,14 +387,14 @@ pub(crate) fn type_of(expr: &ast::Expr, env: &TypeEnv) -> ExprType {
             env,
         ),
         ast::Expr::FunctionCall { name, args, .. } => function_type(name, args, env),
+        ast::Expr::AggregateOfEnclosingQuery { call, .. } => type_of(call, env),
         ast::Expr::SubqueryResult {
             subquery_id,
-            query_type:
-                ast::SubqueryType::RowValue {
-                    result_reg_start,
-                    num_regs: 1,
-                    ..
-                },
+            query_type: ast::SubqueryType::RowValue {
+                num_regs: 1,
+                column,
+                ..
+            },
             ..
         } => {
             let Some(resolver) = env.resolver() else {
@@ -378,7 +403,7 @@ pub(crate) fn type_of(expr: &ast::Expr, env: &TypeEnv) -> ExprType {
             let Some(subquery) = resolver.row_value_subqueries.get(*subquery_id) else {
                 return ExprType::Unknown;
             };
-            match subquery.column(*result_reg_start) {
+            match subquery.column(*column) {
                 Some(column) => column.expr_type.clone(),
                 None => ExprType::Unknown,
             }
@@ -435,7 +460,8 @@ pub(crate) fn type_of(expr: &ast::Expr, env: &TypeEnv) -> ExprType {
             type_name: None, ..
         } => affinity_type(expr, env),
         ast::Expr::Id(name) | ast::Expr::Name(name) => env.name_type(name.as_str()),
-        // Not bound or planned yet: subqueries and `DEFAULT`.
+        // A name or a subquery that is not bound yet, and `DEFAULT`, which is
+        // not bound.
         ast::Expr::Qualified(..)
         | ast::Expr::DoublyQualified(..)
         | ast::Expr::Subquery(_)
@@ -462,15 +488,19 @@ pub(crate) fn type_of(expr: &ast::Expr, env: &TypeEnv) -> ExprType {
 /// `type_of` is enough and this goes away.
 pub(crate) fn column_custom_type(expr: &ast::Expr, env: &TypeEnv) -> Option<ColumnCustomType> {
     match without_wrappers(expr) {
-        ast::Expr::Column { table, column, .. } => {
-            match base_table_column_type(*table, *column, env)? {
-                ExprType::Custom { type_def, params } => {
-                    Some(ColumnCustomType { type_def, params })
-                }
-                _ => None,
-            }
-        }
-        ast::Expr::Register { custom_type, .. } => Some(ColumnCustomType::from_type_name(
+        ast::Expr::Column {
+            table,
+            column,
+            database: _database,
+            is_rowid_alias: _is_rowid_alias,
+        } => match base_table_column_type(*table, *column, env)? {
+            ExprType::Custom { type_def, params } => Some(ColumnCustomType { type_def, params }),
+            _ => None,
+        },
+        ast::Expr::Register {
+            custom_type,
+            register: _register,
+        } => Some(ColumnCustomType::from_type_name(
             custom_type.as_deref()?,
             env.schema(),
         )),
@@ -679,16 +709,33 @@ fn base_table_column_type(
         ) {
             return None;
         }
-        return Some(column_type(
-            table.get_column_at(column)?,
-            table.is_strict(),
-            env.schema(),
-        ));
+        return Some(table_column_type(table, table.get_column_at(column)?, env));
     }
     if table.is_self_table() {
         return env.self_table_column_type(column);
     }
     None
+}
+
+/// The type of a column of `table`, which for a virtual table is its declared registered type.
+fn table_column_type(table: &Table, column: &Column, env: &TypeEnv) -> ExprType {
+    let schema = env.schema();
+    let declared = matches!(table, Table::Virtual(_))
+        && env.resolver().is_some_and(|resolver| {
+            resolver
+                .catalog
+                .dialect
+                .virtual_columns_have_declared_types()
+        });
+    if declared {
+        if let Some(type_def) = schema.get_type_def_unchecked(&column.ty_str) {
+            return ExprType::Custom {
+                type_def: Arc::clone(type_def),
+                params: column.ty_params.clone(),
+            };
+        }
+    }
+    column_type(column, table.is_strict(), schema)
 }
 
 /// The type of a struct field or union variant, as declared in CREATE TYPE.
@@ -735,9 +782,9 @@ pub(crate) fn type_ordering(ty: &ExprType, schema: &Schema) -> Option<TypeOrderi
                 ExprType::Builtin(BuiltinType::Text) | ExprType::Untyped
             );
             Some(if element_is_text {
-                TypeOrdering::TextArray
+                TypeOrdering::text_array()
             } else {
-                TypeOrdering::Array
+                TypeOrdering::array()
             })
         }
         ExprType::Builtin(_)
@@ -867,7 +914,7 @@ fn binary_type(
             if let Some(ty) = custom_operator_type(expr, &types, env) {
                 return ty;
             }
-            let [lhs, rhs] = types;
+            let [lhs, rhs] = types.map(|ty| array_valued_type(ty, env.schema()));
             if lhs.is_array() {
                 return lhs;
             }
@@ -888,6 +935,24 @@ fn binary_type(
         // `->>` gives the SQL value it extracts, whose kind varies.
         Operator::ArrowRightShift => affinity_type(expr, env),
     }
+}
+
+/// The array that a value of `ty` is when its type has arrays as values, else `ty`.
+pub(crate) fn array_valued_type(ty: ExprType, schema: &Schema) -> ExprType {
+    let ExprType::Custom { type_def, .. } = &ty else {
+        return ty;
+    };
+    let Some(element) = type_def.array_element.as_deref() else {
+        return ty;
+    };
+    let scalar = match schema.get_type_def_unchecked(element) {
+        Some(type_def) => ExprType::Custom {
+            type_def: Arc::clone(type_def),
+            params: Vec::new(),
+        },
+        None => ExprType::Builtin(builtin_type_of_affinity(Affinity::of_written_type(element))),
+    };
+    ExprType::array(scalar, 1)
 }
 
 /// The type of the operator expression `expr` when a custom type's function runs
@@ -1303,9 +1368,20 @@ pub(super) fn dialect_operand_type(expr: &ast::Expr, ty: ExprType, env: &TypeEnv
             ast::Expr::Literal(ast::Literal::String(text)) => {
                 OperandType::StringLiteral(super::sanitize_string(text))
             }
-            _ => OperandType::Untyped,
+            // Only a string literal itself takes its type from where it is
+            // used. A CASE, a subquery, a column of a VALUES list or an array
+            // whose values are string literals holds their text, and
+            // PostgreSQL resolves such an expression to text too.
+            _ => engine(EngineType::Text),
         },
         ExprType::Builtin(BuiltinType::Any) => OperandType::Untyped,
+        ExprType::Custom { type_def, .. } if type_def.enum_values().is_some() => {
+            OperandType::Enum(ast::Type {
+                name: type_def.name.clone(),
+                size: None,
+                array_dimensions: dimensions,
+            })
+        }
         ExprType::Custom { type_def, .. } => registered(&type_def.name),
         ExprType::Builtin(BuiltinType::Boolean) => match schema.type_of_conditions() {
             Some(type_def) => registered(&type_def.name),
@@ -1336,7 +1412,12 @@ fn reads_only_declared_types(expr: &ast::Expr, env: &TypeEnv) -> bool {
         expr,
         &mut |expr: &ast::Expr| -> Result<super::WalkControl> {
             declared &= match expr {
-                ast::Expr::Column { table, .. } => env
+                ast::Expr::Column {
+                    table,
+                    database: _database,
+                    column: _column,
+                    is_rowid_alias: _is_rowid_alias,
+                } => env
                     .tables()
                     .and_then(|tables| tables.find_table_by_internal_id(*table))
                     .is_some_and(|(_, table)| table.is_strict()),
@@ -1568,14 +1649,22 @@ fn is_domain(ty: &ExprType) -> bool {
 }
 
 /// The type's name with each domain replaced by its base type: `boolean[]`
-/// for an array of a domain over boolean.
+/// for an array of a domain over boolean. A condition, such as `1 = 1`, has
+/// the name of the schema's type of conditions when the schema has one.
 pub(crate) fn name_without_domains(ty: ExprType, schema: &Schema) -> String {
+    let scalar = |ty: ExprType| match (without_domain(ty, schema), schema.type_of_conditions()) {
+        (ExprType::Builtin(BuiltinType::Boolean), Some(type_def)) => ExprType::Custom {
+            type_def: Arc::clone(type_def),
+            params: Vec::new(),
+        },
+        (ty, _) => ty,
+    };
     match ty {
         ExprType::Array {
             element,
             dimensions,
-        } => ExprType::array(without_domain(*element, schema), dimensions).to_string(),
-        scalar => without_domain(scalar, schema).to_string(),
+        } => ExprType::array(scalar(*element), dimensions).to_string(),
+        ty => scalar(ty).to_string(),
     }
 }
 
@@ -2073,7 +2162,14 @@ mod tests {
             operators: vec![],
             default: None,
         };
-        let cents = TypeDef::from_create_type("cents", &cents, sql.to_string()).unwrap();
+        let cents = TypeDef::from_create_type(
+            &crate::type_ordering::EnumRanks::default(),
+            crate::type_ordering::RankSource::Loaded,
+            "cents",
+            &cents,
+            sql.to_string(),
+        )
+        .unwrap();
         schema.add_type(cents, &SymbolTable::new()).unwrap();
         schema
     }

@@ -164,6 +164,9 @@ pub struct ColumnTypeInfo {
     /// from "the user wrote `cents`, which happens to be INTEGER underneath"
     /// (base_type: `Some("INTEGER")`).
     pub base_type: Option<String>,
+    /// How the type writes a value as text (`Type::output`), followed through
+    /// a domain to the type it is based on.
+    pub output: Option<crate::types::TextOutput>,
     /// Classification of the declared type. Distinguishes `BUILTIN` (the
     /// declared name is a primitive) from the four `CREATE TYPE`/`CREATE
     /// DOMAIN` flavours.
@@ -335,7 +338,11 @@ impl Statement {
                 format: EqpFormat::Json,
             } => (EXPLAIN_QUERY_PLAN_JSON_COLUMNS.len(), 0),
         };
-        let state = vdbe::ProgramState::new(max_registers, cursor_count);
+        let state = vdbe::ProgramState::new_with_nan_policy(
+            max_registers,
+            cursor_count,
+            connection.nan_policy(),
+        );
         let alloc = connection.db.allocators.statement.clone();
         let state =
             crate::with_statement_allocation_site!(ProgramState, DynBox::try_new_in(state, alloc))?;
@@ -392,7 +399,7 @@ impl Statement {
     #[cfg(feature = "test_helper")]
     pub fn set_hash_build_mem_budget(&mut self, bytes: usize) -> usize {
         let mut hash_builds = 0;
-        for (insn, _) in &mut Arc::make_mut(&mut self.program.prepared).insns {
+        for insn in &mut Arc::make_mut(&mut self.program.prepared).insns {
             if let vdbe::insn::Insn::HashBuild { data } = insn {
                 data.mem_budget = bytes;
                 hash_builds += 1;
@@ -413,12 +420,12 @@ impl Statement {
         let instructions = program
             .insns
             .iter()
-            .filter(|(insn, _)| match insn {
+            .filter(|insn| match insn {
                 Insn::Function { func, .. } => func.func.needs_collation(),
                 Insn::AggStep { data } => data.func.compares_values(),
                 _ => true,
             })
-            .flat_map(|(insn, _)| {
+            .flat_map(|insn| {
                 insn.collations()
                     .into_iter()
                     .map(move |collation| (format!("{insn:?}"), collation))
@@ -433,8 +440,8 @@ impl Statement {
             .flat_map(|index| {
                 index.columns.iter().map(move |column| {
                     (
-                        format!("key {} of index {}", column.name, index.name),
-                        column.collation,
+                        format!("key {} of index {}", column.name, index.name.as_str()),
+                        column.collation.clone(),
                     )
                 })
             });
@@ -585,6 +592,21 @@ impl Statement {
     /// gated behind cheap flag tests and kept out of line. A row in the middle
     /// of a scan runs only the interpreter call and the result-row bookkeeping.
     fn _step(&mut self, waker: Option<&Waker>) -> Result<StepResult> {
+        // An MVCC commit that yielded has taken its transaction out of the
+        // `Active` state and may have built its log record. Another statement
+        // of this connection that read, wrote, rolled back or ended that
+        // transaction now would change rows the commit is publishing, so it
+        // must wait until the commit has removed the transaction. Checked on
+        // every step, since a statement started before the commit can be
+        // stepped again too.
+        if self.connection.n_active_mvcc_commits.load(Ordering::SeqCst) > 0
+            && self.origin.is_top_level()
+            && !self.state.has_active_mvcc_commit()
+        {
+            return Err(LimboError::StatementsInProgress(
+                "cannot run a statement while a commit is in progress",
+            ));
+        }
         self.stepped = true;
         // ANALYZE already ran to Done; only its stats refresh is outstanding.
         // Checked first: the root-statement count was released at Done, so
@@ -943,6 +965,22 @@ impl Statement {
         self.state.statement_times = Some(times);
     }
 
+    /// Moves the parent statement's immediate FK violation counter and error
+    /// into this subprogram so parent and child share one statement counter.
+    pub(crate) fn set_fk_immediate_violations(
+        &mut self,
+        count: isize,
+        violation: Option<LimboError>,
+    ) {
+        self.state.set_fk_immediate_violations(count, violation);
+    }
+
+    /// Moves this subprogram's immediate FK violation counter and error back
+    /// to the parent statement when the subprogram finishes.
+    pub(crate) fn take_fk_immediate_violations(&mut self) -> (isize, Option<LimboError>) {
+        self.state.take_fk_immediate_violations()
+    }
+
     /// Makes a trigger or foreign key action stop at the deadline of the
     /// statement that runs it.
     pub(crate) fn set_query_deadline(&mut self, deadline: Option<crate::MonotonicInstant>) {
@@ -1256,13 +1294,12 @@ impl Statement {
                 let full = self.connection.get_full_column_names();
                 let short = self.connection.get_short_column_names();
 
-                // 2. For column references, apply full/short column name logic.
-                match &column.expr {
-                    crate::ast::Expr::Column {
-                        table,
-                        column: col_idx,
-                        ..
-                    } => {
+                // 2. For column and rowid references, apply full/short column name logic.
+                let reference =
+                    crate::translate::expr::unwrap_parens(&column.expr).unwrap_or(&column.expr);
+                match reference {
+                    crate::ast::Expr::Column { table, .. }
+                    | crate::ast::Expr::RowId { table, .. } => {
                         if full {
                             // full_column_names=ON: use REAL_TABLE_NAME.COLUMN
                             if let Some((_, table_ref)) = self
@@ -1270,13 +1307,19 @@ impl Statement {
                                 .table_references
                                 .find_table_by_internal_id(*table)
                             {
-                                let col_name = table_ref
-                                    .get_column_at(*col_idx)
-                                    .and_then(|c| c.name.as_deref())
-                                    .unwrap_or("?");
+                                let col_name = match reference {
+                                    crate::ast::Expr::Column {
+                                        column: col_idx, ..
+                                    } => table_ref
+                                        .get_column_at(*col_idx)
+                                        .and_then(|c| c.name.as_deref()),
+                                    // The rowid alias column, else rowid.
+                                    _ => column.name(&self.program.table_references),
+                                }
+                                .unwrap_or("?");
                                 return Cow::Owned(format!(
                                     "{}.{}",
-                                    table_ref.get_name(),
+                                    table_ref.legacy_name(),
                                     col_name
                                 ));
                             }
@@ -1422,7 +1465,7 @@ impl Statement {
         };
         Some(ColumnOrigin {
             database: self.connection.namespace_name(database_id)?,
-            table: table.get_name().to_string(),
+            table: table.legacy_name(),
             column,
             declared_type,
         })
@@ -1439,11 +1482,8 @@ impl Statement {
     ///
     /// ### Return value
     ///
-    /// - `Err(_)` when this connection does not have the experimental
-    ///   custom-types feature enabled. This API is the public surface of the
-    ///   custom-types system; callers must opt in by enabling
-    ///   `--experimental-custom-types` (or `DatabaseOpts::with_custom_types`)
-    ///   before they can rely on it.
+    /// - `Err(_)` when the connection is in SQLite mode, which has no
+    ///   custom types.
     /// - `Ok(None)` when the statement is in EXPLAIN mode, when `idx` is out
     ///   of bounds, when the result column has no schema column behind it
     ///   and its value may be a blob or anything (including arithmetic on a
@@ -1460,7 +1500,7 @@ impl Statement {
     pub fn get_column_type_info(&self, idx: usize) -> Result<Option<ColumnTypeInfo>> {
         if !self.connection.experimental_custom_types_enabled() {
             return Err(LimboError::ParseError(
-                "get_column_type_info requires --experimental-custom-types".to_string(),
+                "get_column_type_info is not supported in SQLite mode".to_string(),
             ));
         }
         if self.query_mode != QueryMode::Normal {

@@ -328,7 +328,7 @@ pub(super) fn emit_binary_expr_row_valued(
                     rhs,
                     target_pc: next_cmp_label,
                     flags: CmpInsFlags::default().with_affinity(aff),
-                    collation,
+                    collation: collation.clone(),
                 });
                 let true_label = program.allocate_label();
                 match order_op {
@@ -444,6 +444,7 @@ pub(crate) fn row_value_component_expr(expr: &Expr, idx: usize) -> Result<Cow<'_
                 ast::SubqueryType::RowValue {
                     result_reg_start,
                     num_regs,
+                    column,
                     row_count_reg,
                 },
         } if *num_regs > 1 && idx < *num_regs => Ok(Cow::Owned(Expr::SubqueryResult {
@@ -451,8 +452,9 @@ pub(crate) fn row_value_component_expr(expr: &Expr, idx: usize) -> Result<Cow<'_
             lhs: None,
             not_in: *not_in,
             query_type: ast::SubqueryType::RowValue {
-                result_reg_start: result_reg_start + idx,
+                result_reg_start: *result_reg_start,
                 num_regs: 1,
+                column: column + idx,
                 row_count_reg: *row_count_reg,
             },
         })),
@@ -522,6 +524,7 @@ pub(crate) fn row_value_len(expr: &Expr) -> Result<usize> {
         | Expr::Qualified(..)
         | Expr::Raise(..)
         | Expr::Register { .. }
+        | Expr::AggregateOfEnclosingQuery { .. }
         | Expr::RowId { .. }
         | Expr::Unary(..)
         | Expr::Variable(_) => 1,
@@ -772,8 +775,8 @@ pub(super) fn emit_binary_insn(
 
             program.emit_insn(Insn::Function {
                 constant_mask: 0,
-                start_reg: start,
-                dest: target_register,
+                start_reg: crate::vdbe::insn::to_u32(start),
+                dest: crate::vdbe::insn::to_u32(target_register),
                 func: FuncCtx {
                     func: Func::Json(json_func),
                     arg_count: 2,
@@ -803,8 +806,8 @@ pub(super) fn emit_binary_insn(
             let start = contiguous_operands(program, lhs, rhs);
             program.emit_insn(Insn::Function {
                 constant_mask: 0,
-                start_reg: start,
-                dest: target_register,
+                start_reg: crate::vdbe::insn::to_u32(start),
+                dest: crate::vdbe::insn::to_u32(target_register),
                 func: FuncCtx {
                     func,
                     arg_count: 2,
@@ -1072,8 +1075,8 @@ pub(super) fn emit_binary_condition_insn(
 
             program.emit_insn(Insn::Function {
                 constant_mask: 0,
-                start_reg: start,
-                dest: target_register,
+                start_reg: crate::vdbe::insn::to_u32(start),
+                dest: crate::vdbe::insn::to_u32(target_register),
                 func: FuncCtx {
                     func: Func::Json(json_func),
                     arg_count: 2,
@@ -1105,8 +1108,8 @@ pub(super) fn emit_binary_condition_insn(
             let start = contiguous_operands(program, lhs, rhs);
             program.emit_insn(Insn::Function {
                 constant_mask: 0,
-                start_reg: start,
-                dest: target_register,
+                start_reg: crate::vdbe::insn::to_u32(start),
+                dest: crate::vdbe::insn::to_u32(target_register),
                 func: FuncCtx {
                     func,
                     arg_count: 2,
@@ -1153,6 +1156,12 @@ fn containment_func(
     }))
 }
 
+/// Whether `expr` is an array, or a value of a type whose values are arrays,
+/// such as int2vector.
 fn is_array(expr: &Expr, referenced_tables: Option<&TableReferences>, resolver: &Resolver) -> bool {
-    type_of(expr, &TypeEnv::new(referenced_tables, resolver)).is_array()
+    array_valued_type(
+        type_of(expr, &TypeEnv::new(referenced_tables, resolver)),
+        resolver.schema(),
+    )
+    .is_array()
 }

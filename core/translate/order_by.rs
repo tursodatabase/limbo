@@ -1,3 +1,4 @@
+use crate::schema::ident::Ident;
 use crate::translate::expr_context::ExprContext;
 use crate::{alloc::TursoVecExt, sync::Arc};
 
@@ -103,7 +104,9 @@ impl EmitOrderBy {
             if let Some((col, type_def)) =
                 result_column_custom_type_info(expr, referenced_tables, t_ctx.resolver.schema())
             {
-                if col.type_ordering().is_none() && !type_def.is_sortable() {
+                if col.type_ordering().is_none()
+                    && !t_ctx.resolver.schema().type_is_sortable(&type_def)
+                {
                     crate::bail_parse_error!(
                         "cannot ORDER BY column '{}' of type '{}': type does not declare OPERATOR '<'",
                         col.name.as_deref().unwrap_or("?"),
@@ -173,7 +176,7 @@ impl EmitOrderBy {
                 ))?;
             }
             let index = Arc::new(Index {
-                name: index_name,
+                name: Ident::new(index_name),
                 table_name: String::new(),
                 ephemeral: true,
                 root_page: 0,
@@ -181,6 +184,7 @@ impl EmitOrderBy {
                 unique: false,
                 has_rowid: false,
                 where_clause: None,
+                prefilter: None,
                 index_method: None,
                 on_conflict: None,
                 constraint_name: None,
