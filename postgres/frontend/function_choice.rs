@@ -3,10 +3,12 @@
 //!
 //! FIXME(pg-catalog): The rules here hand-code which functions of pg_proc take a numeric or a float, and what PostgreSQL does with such an argument. A lookup of the argument types in pg_proc, with the implicit casts of pg_cast, replaces them.
 
+use crate::catalog::{pg_type_category, pg_type_oid};
 use crate::error::{sqlstate_error, sqlstate_error_with_hint};
 use crate::functions::undefined_function;
 use crate::operators::operand_type_name;
 use crate::pg_type::{numeric_function_name, NUMERIC_AVG, NUMERIC_SUM};
+use crate::procs::PROCS;
 use turso_core::ast;
 use turso_core::dialect::{ChosenFunction, EngineType, FunctionChoice, OperandType};
 use turso_core::{Register, Result, Value};
@@ -129,6 +131,9 @@ pub(crate) fn choose_function(
         return Ok(cast_result("numeric"));
     }
     let args = args();
+    if PROCS.iter().any(|row| row.name == name) {
+        check_arguments_that_never_cast(&name, &args)?;
+    }
     if args.iter().any(is_numeric) {
         return choose_numeric_call(&name, windowed, args);
     }
@@ -233,6 +238,56 @@ fn choose_numeric_call(
             chosen => chosen,
         },
     })
+}
+
+const ANY: i64 = 2276;
+const ANYELEMENT: i64 = 2283;
+const ANYNONARRAY: i64 = 2776;
+
+/// FIXME(pg-catalog): `PROCS` has the rows of some functions only, so a call of another function is left to the engine, and a call of one of these is checked here for the arguments whose type has no implicit cast. A lookup of every argument type in pg_proc, with the implicit casts of pg_cast, replaces this.
+/// Fails with 42883 when a function that `PROCS` has takes no argument of the
+/// registered type that an operand has. A type of category U, such as uuid,
+/// has no implicit cast to another type, so only a row of its own type, or of
+/// a polymorphic type, takes it.
+fn check_arguments_that_never_cast(name: &str, args: &[OperandType]) -> Result<()> {
+    let oids: Vec<Option<i64>> = args.iter().map(oid_without_casts).collect();
+    if oids.iter().all(Option::is_none) {
+        return Ok(());
+    }
+    let mut same_arity = PROCS
+        .iter()
+        .filter(|row| row.name == name && row.arg_types.len() == args.len())
+        .peekable();
+    if same_arity.peek().is_none() {
+        return Ok(());
+    }
+    let takes_arguments = |row: &crate::procs::Proc| {
+        row.arg_types
+            .iter()
+            .zip(&oids)
+            .all(|(&expected, oid)| match oid {
+                Some(oid) => expected == *oid || matches!(expected, ANY | ANYELEMENT | ANYNONARRAY),
+                None => true,
+            })
+    };
+    if same_arity.any(takes_arguments) {
+        return Ok(());
+    }
+    let names: Vec<String> = args.iter().map(operand_type_name).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    Err(undefined_function(name, &names))
+}
+
+/// The `oid` of the registered type of `arg` when the type has no implicit
+/// casts.
+fn oid_without_casts(arg: &OperandType) -> Option<i64> {
+    let OperandType::Registered(ty) = arg else {
+        return None;
+    };
+    if ty.array_dimensions > 0 {
+        return None;
+    }
+    pg_type_oid(&ty.name).filter(|&oid| pg_type_category(oid) == Some("U"))
 }
 
 /// The registered float type of an operand, as `float4` or `float8`.

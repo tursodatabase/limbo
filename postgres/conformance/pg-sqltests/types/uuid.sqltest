@@ -336,14 +336,41 @@ test uuid-column-has-no-like-operator {
 @sqlstate 42883
 expect error {}
 
-@compat-gap "function:max(uuid)"
 test uuid-has-no-max-aggregate {
     SELECT max('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid);
 }
 @sqlstate 42883
 expect error {}
-expect @tursopg {
-    a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11
+
+test uuid-has-no-lower-function {
+    SELECT lower('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid);
+}
+@sqlstate 42883
+expect error {}
+
+test uuid-has-no-upper-function {
+    SELECT upper(gen_random_uuid());
+}
+@sqlstate 42883
+expect error {}
+
+test uuid-has-no-length-function {
+    SELECT length('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid);
+}
+@sqlstate 42883
+expect error {}
+
+test uuid-has-no-substr-function {
+    SELECT substr('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid, 1, 4);
+}
+@sqlstate 42883
+expect error {}
+
+test uuid-counts-as-any-argument {
+    SELECT count('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid);
+}
+expect {
+    1
 }
 
 test uuid-does-not-compare-with-jsonb {
