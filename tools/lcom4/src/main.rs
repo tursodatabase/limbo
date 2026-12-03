@@ -12,9 +12,10 @@ use std::path::{Path, PathBuf};
 use syn::visit::{self, Visit};
 use syn::{Expr, ImplItem, ImplItemFn, Item, Member};
 
-const USAGE: &str = "usage: lcom4 <dir> [--accessors=exclude] [--traits=all|none] \
+const USAGE: &str = "usage: lcom4 <dir> [--accessors=exclude|include] [--traits=all|none] \
                      [--skip-trait=NAME]... [--whole-self=opaque|all] \
-                     [--free-fns=module|all|none] [--top=N] [--detail=NAME]...";
+                     [--free-fns=module|all|none] [--hub=PERCENT] [--top=N] \
+                     [--detail=NAME]... [--format=table|json]";
 
 /// The calls on `self` that use no field: the methods of `Clone`, `Debug`,
 /// `Display`, `PartialEq`, `PartialOrd`, `Ord`, `Hash` and `Drop`, and of their
@@ -56,6 +57,11 @@ const SKIPPED_TRAITS: &[&str] = &[
     "Drop",
 ];
 
+/// With `--hub`, a struct with fewer grouped nodes has no hub fields. In a
+/// small struct, a field that most nodes use is the main field of the struct.
+/// It is not a hub that connects unrelated jobs.
+const HUB_MIN_NODES: usize = 20;
+
 /// The command line.
 struct Args {
     root: PathBuf,
@@ -63,6 +69,8 @@ struct Args {
     top: usize,
     /// The structs to print in detail, as `NAME` or `FILE:NAME`.
     detail: Vec<String>,
+    /// Print all structs as JSON, not the table and the details.
+    json: bool,
     rules: Rules,
 }
 
@@ -81,6 +89,10 @@ struct Rules {
     /// uses all fields. Without this rule, such a use gives no edge.
     opaque_uses_all_fields: bool,
     free_fns: FreeFns,
+    /// With `Some(p)`, a field that more than `p` percent of the grouped nodes
+    /// use is a hub, if the struct has `HUB_MIN_NODES` grouped nodes or more.
+    /// A hub field does not connect nodes.
+    hub_percent: Option<usize>,
 }
 
 /// The functions, other than the methods of the struct, that are nodes. Such a
@@ -243,6 +255,8 @@ enum Role {
     /// The node uses no field and does not call a node that uses one, but it
     /// has an opaque use, or calls a node that has one.
     Opaque,
+    /// With `--hub`, the node uses only hub fields, and calls only nodes that do.
+    HubOnly,
 }
 
 /// One connected group of nodes.
@@ -258,6 +272,7 @@ struct StructReport {
     nodes: Vec<Node>,
     /// From the largest component to the smallest.
     components: Vec<Component>,
+    hub_fields: BTreeSet<String>,
 }
 
 impl StructReport {
@@ -288,6 +303,10 @@ fn main() {
     };
     let sources = read_sources(&args.root);
     let reports = scan(&sources, &args.rules);
+    if args.json {
+        print_json(&reports);
+        return;
+    }
     print_table(&reports, args.top);
     for name in &args.detail {
         print_detail(&reports, name);
@@ -299,10 +318,14 @@ impl Args {
         let mut root = None;
         let mut top = 30;
         let mut detail = vec![];
+        let mut json = false;
         let mut rules = Rules::default();
         for arg in args {
             match arg.as_str() {
                 "--accessors=exclude" => rules.exclude_accessors = true,
+                "--accessors=include" => rules.exclude_accessors = false,
+                "--format=table" => json = false,
+                "--format=json" => json = true,
                 "--traits=all" => rules.skip_traits.clear(),
                 "--traits=none" => rules.include_traits = false,
                 "--whole-self=opaque" => rules.opaque_uses_all_fields = false,
@@ -317,6 +340,14 @@ impl Args {
                         detail.push(name.to_string());
                     } else if let Some(name) = arg.strip_prefix("--skip-trait=") {
                         rules.skip_traits.insert(name.to_string());
+                    } else if let Some(percent) = arg.strip_prefix("--hub=") {
+                        let percent = percent
+                            .parse()
+                            .map_err(|_| format!("not a number: {arg}"))?;
+                        if percent > 100 {
+                            return Err(format!("not a percentage: {arg}"));
+                        }
+                        rules.hub_percent = Some(percent);
                     } else if arg.starts_with("--") {
                         return Err(format!("unknown flag: {arg}"));
                     } else if root.replace(PathBuf::from(&arg)).is_some() {
@@ -330,6 +361,7 @@ impl Args {
             root,
             top,
             detail,
+            json,
             rules,
         })
     }
@@ -338,11 +370,12 @@ impl Args {
 impl Default for Rules {
     fn default() -> Self {
         Rules {
-            exclude_accessors: false,
+            exclude_accessors: true,
             include_traits: true,
             skip_traits: SKIPPED_TRAITS.iter().map(|t| t.to_string()).collect(),
             opaque_uses_all_fields: false,
             free_fns: FreeFns::Module,
+            hub_percent: None,
         }
     }
 }
@@ -975,11 +1008,16 @@ fn analyze_struct(def: StructDef, mut bodies: Vec<Body>, rules: &Rules) -> Struc
         }
     }
     assign_roles(&mut nodes);
-    let components = connected_components(&nodes);
+    let hub_fields = match rules.hub_percent {
+        Some(percent) => mark_hubs(&mut nodes, percent),
+        None => BTreeSet::new(),
+    };
+    let components = connected_components(&nodes, &hub_fields);
     StructReport {
         def,
         nodes,
         components,
+        hub_fields,
     }
 }
 
@@ -1147,17 +1185,61 @@ fn assign_roles(nodes: &mut [Node]) {
     }
 }
 
-/// Two grouped nodes are in one component if they use the same field, or if one
-/// calls the other. The other nodes are in no component, so they cannot connect
-/// two nodes.
-fn connected_components(nodes: &[Node]) -> Vec<Component> {
+/// Find the hub fields: the fields that more than `percent` percent of the
+/// grouped nodes use, for example the program counter of the VDBE. Mark the
+/// grouped nodes that use only hub fields, and call only nodes that do, as
+/// `HubOnly`. Return the hub fields.
+fn mark_hubs(nodes: &mut [Node], percent: usize) -> BTreeSet<String> {
+    let grouped: Vec<usize> = (0..nodes.len())
+        .filter(|&i| nodes[i].role == Role::Grouped)
+        .collect();
+    if grouped.len() < HUB_MIN_NODES {
+        return BTreeSet::new();
+    }
+    let mut users: BTreeMap<&str, usize> = BTreeMap::new();
+    for &i in &grouped {
+        for field in &nodes[i].fields {
+            *users.entry(field.as_str()).or_default() += 1;
+        }
+    }
+    let hubs: BTreeSet<String> = users
+        .into_iter()
+        .filter(|&(_, n)| n * 100 > percent * grouped.len())
+        .map(|(field, _)| field.to_string())
+        .collect();
+    let mut uses_other: Vec<bool> = nodes
+        .iter()
+        .map(|n| n.fields.iter().any(|f| !hubs.contains(f)))
+        .collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &i in &grouped {
+            if !uses_other[i] && nodes[i].calls.iter().any(|&j| uses_other[j]) {
+                uses_other[i] = true;
+                changed = true;
+            }
+        }
+    }
+    for &i in &grouped {
+        if !uses_other[i] {
+            nodes[i].role = Role::HubOnly;
+        }
+    }
+    hubs
+}
+
+/// Two grouped nodes are in one component if they use the same field that is
+/// not a hub, or if one calls the other. The other nodes are in no component,
+/// so they cannot connect two nodes.
+fn connected_components(nodes: &[Node], hub_fields: &BTreeSet<String>) -> Vec<Component> {
     let grouped: Vec<usize> = (0..nodes.len())
         .filter(|&i| nodes[i].role == Role::Grouped)
         .collect();
     let mut groups = UnionFind::new(nodes.len());
     let mut first_user: HashMap<&str, usize> = HashMap::new();
     for &i in &grouped {
-        for field in &nodes[i].fields {
+        for field in nodes[i].fields.iter().filter(|f| !hub_fields.contains(*f)) {
             let first = *first_user.entry(field.as_str()).or_insert(i);
             groups.union(i, first);
         }
@@ -1176,7 +1258,9 @@ fn connected_components(nodes: &[Node]) -> Vec<Component> {
         .map(|members| Component {
             fields: members
                 .iter()
-                .flat_map(|&i| nodes[i].fields.iter().cloned())
+                .flat_map(|&i| nodes[i].fields.iter())
+                .filter(|f| !hub_fields.contains(*f))
+                .cloned()
                 .collect(),
             nodes: members,
         })
@@ -1256,6 +1340,25 @@ fn print_detail(reports: &[StructReport], name: &str) {
         let used: BTreeSet<&String> = report.nodes.iter().flat_map(|n| &n.fields).collect();
         let unused: Vec<&String> = def.fields.iter().filter(|f| !used.contains(f)).collect();
         println!("fields used by no method: {unused:?}");
+        let mut users: BTreeMap<&str, usize> = BTreeMap::new();
+        for node in report.nodes.iter() {
+            if matches!(node.role, Role::Grouped | Role::HubOnly) {
+                for field in &node.fields {
+                    *users.entry(field.as_str()).or_default() += 1;
+                }
+            }
+        }
+        let mut most_used: Vec<(&str, usize)> = users.into_iter().collect();
+        most_used.sort_by_key(|&(field, n)| (Reverse(n), field));
+        let most_used: Vec<String> = most_used
+            .iter()
+            .take(5)
+            .map(|(field, n)| format!("{field} ({n})"))
+            .collect();
+        println!("most used fields: {}", most_used.join(", "));
+        if !report.hub_fields.is_empty() {
+            println!("hub fields: {:?}", report.hub_fields);
+        }
         for (i, component) in report.components.iter().enumerate() {
             println!(
                 "-- component {i}: {} methods, fields {:?}",
@@ -1266,7 +1369,12 @@ fn print_detail(reports: &[StructReport], name: &str) {
                 print_node(report, n);
             }
         }
-        for (role, title) in [(Role::Opaque, "opaque"), (Role::Stateless, "stateless")] {
+        let others = [
+            (Role::HubOnly, "only hub fields"),
+            (Role::Opaque, "opaque"),
+            (Role::Stateless, "stateless"),
+        ];
+        for (role, title) in others {
             let nodes: Vec<usize> = (0..report.nodes.len())
                 .filter(|&n| report.nodes[n].role == role)
                 .collect();
@@ -1305,14 +1413,84 @@ fn print_node(report: &StructReport, n: usize) {
     );
 }
 
+/// Print all reports as a JSON array, the best candidates first.
+fn print_json(reports: &[StructReport]) {
+    let structs: Vec<String> = reports.iter().map(report_json).collect();
+    println!("[\n{}\n]", structs.join(",\n"));
+}
+
+fn report_json(report: &StructReport) -> String {
+    let labels = |role: Role| {
+        let nodes = report.nodes.iter().filter(|n| n.role == role);
+        json_list(nodes.map(|n| n.label()))
+    };
+    let groups: Vec<String> = report
+        .components
+        .iter()
+        .map(|c| {
+            format!(
+                "{{\"methods\":{},\"fields\":{}}}",
+                json_list(c.nodes.iter().map(|&n| report.nodes[n].label())),
+                json_list(c.fields.iter())
+            )
+        })
+        .collect();
+    let def = &report.def;
+    format!(
+        "{{\"name\":{},\"file\":{},\"line\":{},\"split\":{},\"lcom4\":{},\"methods\":{},\
+         \"fields\":{},\"opaque_uses\":{},\"hub_fields\":{},\"stateless\":{},\"opaque\":{},\
+         \"hub_only\":{},\"groups\":[{}]}}",
+        json_string(&def.name),
+        json_string(&def.file),
+        def.line,
+        report.split(),
+        report.components.len(),
+        report.count(Role::Grouped),
+        def.fields.len(),
+        report.opaque_nodes(),
+        json_list(report.hub_fields.iter()),
+        labels(Role::Stateless),
+        labels(Role::Opaque),
+        labels(Role::HubOnly),
+        groups.join(",")
+    )
+}
+
+fn json_list<T: AsRef<str>>(items: impl Iterator<Item = T>) -> String {
+    let items: Vec<String> = items.map(|item| json_string(item.as_ref())).collect();
+    format!("[{}]", items.join(","))
+}
+
+fn json_string(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if u32::from(c) < 0x20 => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// The default rules, but the getters and setters stay nodes.
+    fn rules() -> Rules {
+        Rules {
+            exclude_accessors: false,
+            ..Rules::default()
+        }
+    }
+
     fn no_accessors() -> Rules {
         Rules {
             exclude_accessors: true,
-            ..Rules::default()
+            ..rules()
         }
     }
 
@@ -1367,7 +1545,7 @@ mod tests {
                 fn set_b(&mut self) { self.b = 1; self.b += 1; }
                 fn get_b(&self) -> u32 { self.b }
             }";
-        assert_eq!(lcom4(text, &Rules::default()), 2);
+        assert_eq!(lcom4(text, &rules()), 2);
     }
 
     #[test]
@@ -1378,7 +1556,7 @@ mod tests {
                 fn f(&self) -> u32 { self.a + self.g() }
                 fn g(&self) -> u32 { self.b }
             }";
-        assert_eq!(lcom4(text, &Rules::default()), 1);
+        assert_eq!(lcom4(text, &rules()), 1);
     }
 
     #[test]
@@ -1390,8 +1568,9 @@ mod tests {
                 fn b(&self) -> u32 { self.b }
                 fn total(&self) -> u32 { let x = self.c; x + self.c }
             }";
-        assert_eq!(lcom4(text, &Rules::default()), 3);
+        assert_eq!(lcom4(text, &rules()), 3);
         assert_eq!(lcom4(text, &no_accessors()), 1);
+        assert_eq!(lcom4(text, &Rules::default()), 1);
     }
 
     #[test]
@@ -1418,13 +1597,8 @@ mod tests {
                 fn f(&self) -> u32 { 0 }
                 fn g(&self) -> u32 { let y = self.a; y }
             }";
-        assert_eq!(lcom4(text, &Rules::default()), 1);
-        assert_eq!(
-            node(&report_of_s(text, &Rules::default()), "f")
-                .copies
-                .len(),
-            2
-        );
+        assert_eq!(lcom4(text, &rules()), 1);
+        assert_eq!(node(&report_of_s(text, &rules()), "f").copies.len(), 2);
     }
 
     #[test]
@@ -1436,7 +1610,7 @@ mod tests {
                 fn g(&self) { println!("{}", self.a); }
                 fn h(&self) -> u32 { self.b }
             }"#;
-        assert_eq!(lcom4(text, &Rules::default()), 1);
+        assert_eq!(lcom4(text, &rules()), 1);
     }
 
     #[test]
@@ -1451,10 +1625,10 @@ mod tests {
                     write!(f, "{}", self.b)
                 }
             }"#;
-        assert_eq!(lcom4(text, &Rules::default()), 1);
+        assert_eq!(lcom4(text, &rules()), 1);
         let all_traits = Rules {
             skip_traits: BTreeSet::new(),
-            ..Rules::default()
+            ..rules()
         };
         assert_eq!(lcom4(text, &all_traits), 2);
     }
@@ -1470,10 +1644,10 @@ mod tests {
                 type Item = u32;
                 fn next(&mut self) -> Option<u32> { self.b += 1; Some(self.b) }
             }";
-        assert_eq!(lcom4(text, &Rules::default()), 2);
+        assert_eq!(lcom4(text, &rules()), 2);
         let no_traits = Rules {
             include_traits: false,
-            ..Rules::default()
+            ..rules()
         };
         assert_eq!(lcom4(text, &no_traits), 1);
     }
@@ -1489,7 +1663,7 @@ mod tests {
             impl Size for S {
                 fn len(&self) -> u32 { self.b }
             }";
-        let report = report_of_s(text, &Rules::default());
+        let report = report_of_s(text, &rules());
         let labels: Vec<String> = report.nodes.iter().map(|n| n.label()).collect();
         assert_eq!(labels, ["len", "Size::len"]);
         assert_eq!(group_sizes(&report), [1, 1]);
@@ -1509,8 +1683,8 @@ mod tests {
                 fn dup(&self) -> Option<S> { self.try_clone() }
             }";
         // `try_clone` uses both fields, so it joins the two groups.
-        assert_eq!(lcom4(text, &Rules::default()), 1);
-        let mut rules = Rules::default();
+        assert_eq!(lcom4(text, &rules()), 1);
+        let mut rules = rules();
         rules.skip_traits.insert("TryClone".to_string());
         let report = report_of_s(text, &rules);
         assert_eq!(group_sizes(&report), [1, 1]);
@@ -1530,7 +1704,7 @@ mod tests {
             impl S {
                 fn h(&self) -> u32 { self.c }
             }";
-        let reports = scan_files(&[("a/x.rs", x), ("b/y.rs", y)], &Rules::default());
+        let reports = scan_files(&[("a/x.rs", x), ("b/y.rs", y)], &rules());
         let lcom4_in = |file: &str| {
             let report = reports.iter().find(|r| r.def.file == file).unwrap();
             (report.nodes.len(), report.components.len())
@@ -1551,7 +1725,7 @@ mod tests {
                 fn one(&self) -> u32 { 1 }
                 fn name(&self) -> &str { "s" }
             }"#;
-        let report = report_of_s(text, &Rules::default());
+        let report = report_of_s(text, &rules());
         assert_eq!(
             names_with_role(&report, Role::Stateless),
             ["k", "one", "name"]
@@ -1577,7 +1751,7 @@ mod tests {
                 fn b1(&mut self) { self.b += 1; }
                 fn b2(&mut self) { self.b += 2; }
             }";
-        let reports = scan_files(&[("lib.rs", text)], &Rules::default());
+        let reports = scan_files(&[("lib.rs", text)], &rules());
         let order: Vec<(&str, usize, usize)> = reports
             .iter()
             .map(|r| (r.def.name.as_str(), r.split(), r.components.len()))
@@ -1596,7 +1770,7 @@ mod tests {
                 fn h(&self) { helper(self) }
                 fn k(&self) -> u32 { self.h(); self.a }
             }";
-        let report = report_of_s(text, &Rules::default());
+        let report = report_of_s(text, &rules());
         assert_eq!(group_sizes(&report), [2, 1]);
         assert_eq!(names_with_role(&report, Role::Opaque), ["h"]);
         assert_eq!(
@@ -1605,7 +1779,7 @@ mod tests {
         );
         let all = Rules {
             opaque_uses_all_fields: true,
-            ..Rules::default()
+            ..rules()
         };
         assert_eq!(lcom4(text, &all), 1);
     }
@@ -1622,7 +1796,7 @@ mod tests {
                 fn copy(&self) -> S { self.clone() }
                 fn handle(self: &Arc<Self>) -> Arc<Self> { Arc::clone(self) }
             }";
-        let report = report_of_s(text, &Rules::default());
+        let report = report_of_s(text, &rules());
         assert_eq!(group_sizes(&report), [1, 1]);
         assert_eq!(
             names_with_role(&report, Role::Stateless),
@@ -1639,7 +1813,7 @@ mod tests {
                 fn g(&self) -> u32 { self.b }
                 fn h(&self) -> u32 { self.c }
             }";
-        let report = report_of_s(text, &Rules::default());
+        let report = report_of_s(text, &rules());
         assert_eq!(group_sizes(&report), [2, 1]);
         assert!(node(&report, "f").opaque.is_empty());
     }
@@ -1654,7 +1828,7 @@ mod tests {
                 fn g(&self) { assert!(Self::f(self)); }
                 fn h(&self) { assert!(helper(&self), "{}", self.b); }
             }"#;
-        let report = report_of_s(text, &Rules::default());
+        let report = report_of_s(text, &rules());
         assert_eq!(group_sizes(&report), [2, 1]);
         assert_eq!(
             node(&report, "h").opaque,
@@ -1685,18 +1859,15 @@ mod tests {
                 .map(|c| c.nodes.iter().map(|&n| report.nodes[n].label()).collect())
                 .collect()
         };
-        assert_eq!(
-            groups(&Rules::default()),
-            [vec!["f", "fn calls_f"], vec!["fn g"]]
-        );
+        assert_eq!(groups(&rules()), [vec!["f", "fn calls_f"], vec!["fn g"]]);
         let all = Rules {
             free_fns: FreeFns::All,
-            ..Rules::default()
+            ..rules()
         };
         assert_eq!(groups(&all), [vec!["f", "fn g", "fn calls_f", "fn h"]]);
         let off = Rules {
             free_fns: FreeFns::Off,
-            ..Rules::default()
+            ..rules()
         };
         assert_eq!(groups(&off), [vec!["f"]]);
     }
@@ -1709,7 +1880,7 @@ mod tests {
             impl P { fn y(&self) -> u32 { self.y } }
             impl S { fn b(&self) -> u32 { self.b } }
             fn step(p: &P, s: &mut S) { s.a += p.x; }";
-        let reports = scan_files(&[("lib.rs", text)], &Rules::default());
+        let reports = scan_files(&[("lib.rs", text)], &rules());
         for name in ["P", "S"] {
             let report = reports.iter().find(|r| r.def.name == name).unwrap();
             let labels: Vec<String> = report.nodes.iter().map(|n| n.label()).collect();
@@ -1729,7 +1900,7 @@ mod tests {
                 fn h(&self) -> u32 { Self::assoc(self) }
                 fn assoc(this: &Self) -> u32 { this.a }
             }";
-        let report = report_of_s(text, &Rules::default());
+        let report = report_of_s(text, &rules());
         assert_eq!(group_sizes(&report), [5]);
         assert_eq!(report.opaque_nodes(), 0);
     }
@@ -1739,7 +1910,7 @@ mod tests {
         let text = "
             struct S { a: u32 }
             fn op(state: &mut S) { state.a += 1; other(state); }";
-        let report = report_of_s(text, &Rules::default());
+        let report = report_of_s(text, &rules());
         assert_eq!(
             node(&report, "op").opaque,
             BTreeSet::from(["other(state)".to_string()])
@@ -1762,5 +1933,57 @@ mod tests {
         );
         assert_eq!(group_sizes(&report), [1]);
         assert_eq!(report.opaque_nodes(), 0);
+    }
+
+    #[test]
+    fn hub_fields_do_not_connect_nodes() {
+        // 10 functions use `a`, 10 use `b`, and 1 uses only `pc`. All use `pc`.
+        let mut text = String::from("struct S { pc: u32, a: u32, b: u32 }");
+        for i in 0..10 {
+            text += &format!("fn op_a{i}(s: &mut S) {{ s.pc += 1; s.a += {i}; }}");
+            text += &format!("fn op_b{i}(s: &mut S) {{ s.pc += 1; s.b += {i}; }}");
+        }
+        text += "fn op_nop(s: &mut S) { s.pc += 1; s.pc += 0; }";
+        assert_eq!(lcom4(&text, &rules()), 1);
+        let hub = Rules {
+            hub_percent: Some(50),
+            ..rules()
+        };
+        let report = report_of_s(&text, &hub);
+        assert_eq!(report.hub_fields, BTreeSet::from(["pc".to_string()]));
+        assert_eq!(group_sizes(&report), [10, 10]);
+        assert_eq!(names_with_role(&report, Role::HubOnly), ["op_nop"]);
+    }
+
+    #[test]
+    fn a_small_struct_has_no_hub_fields() {
+        let text = "
+            struct S { pc: u32, a: u32, b: u32 }
+            fn op_a(s: &mut S) { s.pc += 1; s.a += 1; }
+            fn op_b(s: &mut S) { s.pc += 1; s.b += 1; }";
+        let hub = Rules {
+            hub_percent: Some(50),
+            ..rules()
+        };
+        let report = report_of_s(text, &hub);
+        assert!(report.hub_fields.is_empty());
+        assert_eq!(group_sizes(&report), [2]);
+    }
+
+    #[test]
+    fn the_json_output_has_the_groups() {
+        let text = "
+            struct S { a: u32, b: u32 }
+            impl S {
+                fn f(&self) -> u32 { let x = self.a; x }
+                fn g(&self) -> u32 { let y = self.b; y }
+                fn k(&self) -> u32 { 1 }
+            }";
+        let report = report_of_s(text, &rules());
+        assert_eq!(
+            report_json(&report),
+            r#"{"name":"S","file":"lib.rs","line":2,"split":1,"lcom4":2,"methods":2,"fields":2,"opaque_uses":0,"hub_fields":[],"stateless":["k"],"opaque":[],"hub_only":[],"groups":[{"methods":["f"],"fields":["a"]},{"methods":["g"],"fields":["b"]}]}"#
+        );
+        assert_eq!(json_string("a\"b\\c\n"), r#""a\"b\\c\u000a""#);
     }
 }
