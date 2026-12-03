@@ -1,4 +1,5 @@
 use super::*;
+use crate::dialect::{CastSource, TypeIdentity, TypeRef};
 use crate::schema::{ResolvedType, TypeDefKind};
 use crate::types::{Conversion, Representation, StorageClass, StrictType};
 
@@ -635,6 +636,75 @@ pub(crate) fn emit_expression_form(
 ) -> Result<()> {
     if resolved.representation() == Representation::Decoded {
         emit_decode_chain(program, resolved, reg, resolver)?;
+    }
+    Ok(())
+}
+
+/// Emits the OUTPUT of the value in `reg` that is written to `column`, when
+/// `source` says the value has a registered type that is not an array (see
+/// `emit_output_for_other_type`).
+pub(crate) fn emit_output_for_assignment(
+    program: &mut ProgramBuilder,
+    source: CastSource,
+    column: &Column,
+    reg: usize,
+    resolver: &Resolver,
+) -> Result<()> {
+    let CastSource::Typed(TypeRef {
+        identity: TypeIdentity::Registered(source_type),
+        array_dimensions: 0,
+    }) = source
+    else {
+        return Ok(());
+    };
+    if column.is_array() {
+        return Ok(());
+    }
+    emit_output_for_other_type(program, &source_type, &column.ty_str, reg, resolver)
+}
+
+/// Emits the OUTPUT of the value in `reg`, of type `source`, when the value
+/// becomes a value of the type named `target_name`, a type that reads text
+/// other than `source`. Only a type that computes with stored values has its
+/// OUTPUT run here, so the other type takes the text of the value. A domain
+/// is its base type for both.
+pub(crate) fn emit_output_for_other_type(
+    program: &mut ProgramBuilder,
+    source: &TypeDef,
+    target_name: &str,
+    reg: usize,
+    resolver: &Resolver,
+) -> Result<()> {
+    let schema = resolver.schema();
+    let Some(source) = schema.resolve_type_unchecked(&source.name)? else {
+        return Ok(());
+    };
+    if source.representation() != Representation::Encoded {
+        return Ok(());
+    }
+    let Some(base) = source.base_type() else {
+        return Ok(());
+    };
+    let Some(output) = base.output.clone() else {
+        return Ok(());
+    };
+    let target_reads_text = match schema.resolve_type_unchecked(target_name)? {
+        Some(target) => {
+            if target
+                .base_type()
+                .is_some_and(|target| super::expr_type::same_type_def(target, base))
+            {
+                return Ok(());
+            }
+            matches!(
+                schema.plain_input_type(&target)?,
+                StrictType::Stores(StorageClass::Text)
+            )
+        }
+        None => Affinity::of_written_type(target_name) == Affinity::Text,
+    };
+    if target_reads_text {
+        program.emit_insn(Insn::ValueOutput { reg, output });
     }
     Ok(())
 }
