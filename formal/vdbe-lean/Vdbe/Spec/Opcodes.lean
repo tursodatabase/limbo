@@ -442,8 +442,12 @@ def insn (hi : HashInfo) (noRowid : List Nat) (pseudo : List (Nat × Nat × Nat)
       | some _ => (f.rn s n).kn s n
       | none => f.rn s n
     ff (g.w (← nat fs "dest_reg"))
-  -- ResultRow: rn(start_reg, count).
-  | "ResultRow" => do ff (f.rn (← nat fs "start_reg") (← nat fs "count"))
+  -- ResultRow: rn(start_reg, count). The step gives one row to the client
+  -- (execute.rs op_result_row returns `InsnFunctionStepResult::Row`), so the
+  -- branch has `out` (`HaltsOut`).
+  | "ResultRow" => do
+    let bs ← ff (f.rn (← nat fs "start_reg") (← nat fs "count"))
+    pure (bs.map fun b => { b with out := true })
   -- ArrayEncode: rw(data.reg). ArrayDecode | ValueOutput: rw(reg).
   | "ArrayEncode" => do ff (f.rw (← nat (← sub fs "data") "reg"))
   | "ArrayDecode" | "ValueOutput" => do ff (f.rw (← nat fs "reg"))

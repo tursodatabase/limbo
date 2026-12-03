@@ -9,9 +9,11 @@ instructions (default `defaultMaxInsns`) gets the verdict `skip`. The exit code 
 when a verdict is not `accept` or `skip`. `vdbe-check --trace FILE` replays a differential
 trace on the model (`Vdbe/Tools/Trace.lean`). Its exit code is 1 when a run fails.
 `vdbe-check --halt DUMP` also looks for a rank certificate (`checkHalt`). Each
-line then has `halt` and the pcs of a `cycle` without fuel steps, and the
-summary has the number of programs that halt and the first programs that do
-not halt.
+line then has `halt` (`Halts`), `haltOut` (`HaltsOut`: a result row also costs
+fuel) and the pcs of a `cycle` without fuel steps. The runner tries the
+relaxed check only when the strong check fails. The summary has the number of
+programs that halt, the number that only the relaxed check proves, and the
+first programs that neither check proves.
 -/
 
 open Vdbe Vdbe.Debug
@@ -218,9 +220,10 @@ instructions does not stop. -/
 def defaultMaxInsns : Nat := 100000
 
 /-- The verdict, the reason and the sink errors of one dump line. With `halt`,
-also the result of `checkHalt` and a cycle. -/
+also the results of `checkHalt` with `Branch.fuel` and with `Branch.fuelOut`,
+and a cycle of the last check that fails. -/
 def run (line : ByteArray) (fuel maxInsns : Nat) (halt : Bool) :
-    IO (String × String × Array (Nat × Nat) × Option (Bool × List Nat)) := do
+    IO (String × String × Array (Nat × Nat) × Option (Bool × Bool × List Nat)) := do
   match Json.program line with
   | .error e => return ("bad-json", e, #[], none)
   | .ok (nregs, kinds, ds) =>
@@ -238,10 +241,13 @@ def run (line : ByteArray) (fuel maxInsns : Nat) (halt : Bool) :
             else x.toNat?.map (·, false, false)
         | none => Decider.tiers
       -- `hl` is `checkRank` on a certificate that `checkCert` accepts, which
-      -- `checkHalt_sound` proves.
+      -- `checkHalt_sound` proves. When it is `true`, `haltOut` is `true` by
+      -- `halts_out_of_halts`, else `checkHaltOut_sound` proves it.
       let (res, hl) := if halt then
-          let (r, h, cy) := Decider.searchHalt p fuel ts
-          (r, some (h, cy))
+          let (r, h, cy) := Decider.searchHalt Branch.fuel p fuel ts
+          if h then (r, some (true, true, cy)) else
+          let (_, ho, cy') := Decider.searchHalt Branch.fuelOut p fuel ts
+          (r, some (false, ho, if ho then cy else cy'))
         else (Decider.searchAll p fuel ts, none)
       match res with
       | .error e => return ("undecided", e, #[], hl)
@@ -257,12 +263,13 @@ def run (line : ByteArray) (fuel maxInsns : Nat) (halt : Bool) :
             else ("reject", "", errs, hl)
 
 /-- The numbers of the summary: the count of each verdict, the total time,
-the number of programs that halt, and the first programs that do not halt with
-their cycles. -/
+the number of programs that halt, the number that only `HaltsOut` proves, and
+the first programs that neither proves with their cycles. -/
 structure Tally where
   counts : Std.HashMap String Nat := {}
   total : Nat := 0
   halts : Nat := 0
+  haltsOut : Nat := 0
   noHalt : Array (Nat × List Nat) := #[]
 
 partial def loop (h : IO.FS.Handle) (out : IO.FS.Stream) (fuel maxInsns : Nat) (halt : Bool)
@@ -273,19 +280,21 @@ partial def loop (h : IO.FS.Handle) (out : IO.FS.Stream) (fuel maxInsns : Nat) (
   let t0 ← IO.monoNanosNow
   let (v, why, errs, hl) ← run bytes fuel maxInsns halt
   -- Force the result before the clock stops.
-  let n := v.length + why.length + errs.size + (hl.map (·.2.length)).getD 0
+  let n := v.length + why.length + errs.size + (hl.map (·.2.2.length)).getD 0
   let t1 ← IO.monoNanosNow
   let us := (t1 - t0) / 1000
   let es := ",".intercalate (errs.toList.map fun (p, r) => s!"[{p},{r}]")
   let hs := match hl with
-    | some (b, cy) => s!",\"halt\":{b},\"cycle\":[{",".intercalate (cy.map toString)}]"
+    | some (b, bo, cy) =>
+      s!",\"halt\":{b},\"haltOut\":{bo},\"cycle\":[{",".intercalate (cy.map toString)}]"
     | none => ""
   out.putStrLn s!"\{\"i\":{idx},\"v\":\"{v}\",\"e\":[{es}],\"why\":\"{esc why}\",\"us\":{us},\"n\":{n}{hs}}"
   out.flush
   let ty := { ty with counts := ty.counts.insert v (ty.counts.getD v 0 + 1), total := ty.total + us }
   let ty := match hl with
-    | some (true, _) => { ty with halts := ty.halts + 1 }
-    | some (false, cy) =>
+    | some (true, _, _) => { ty with halts := ty.halts + 1 }
+    | some (false, true, _) => { ty with haltsOut := ty.haltsOut + 1 }
+    | some (false, false, cy) =>
       if ty.noHalt.size < 20 then { ty with noHalt := ty.noHalt.push (idx, cy) } else ty
     | none => ty
   loop h out fuel maxInsns halt (idx + 1) ty
@@ -433,7 +442,7 @@ def main (args : List String) : IO UInt32 := do
   let hs := if halt then
       let nh := ",".intercalate (ty.noHalt.toList.map fun (i, cy) =>
         s!"\{\"i\":{i},\"cycle\":[{",".intercalate (cy.map toString)}]}")
-      s!",\"halts\":{ty.halts},\"no_halt\":[{nh}]"
+      s!",\"halts\":{ty.halts},\"halts_out\":{ty.haltsOut},\"no_halt\":[{nh}]"
     else ""
   out.putStrLn s!"\{\"summary\":\{\"programs\":{n},{cs},\"total_us\":{ty.total}{hs}}}"
   let bad := ty.counts.fold (fun acc k v => if k == "accept" || k == "skip" then acc else acc + v) 0

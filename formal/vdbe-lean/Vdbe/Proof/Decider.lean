@@ -709,20 +709,25 @@ def rankOk (inv : Inv) (rk : Array (Array Rank)) (n : Nat) (b : Branch) (q : Ran
     leq tb.2 inv[tb.1]![j]! && edgeOk b q rk[tb.1]![j]!
 
 /-- The trusted check of a rank certificate: `rk[pc][i]` is the rank of the
-state `inv[pc][i]`. Each step of a branch without `fuel` makes the measure
-smaller. So a run without fuel steps is finite. -/
-def checkRank (c : Ctx) (p : Program) (inv : Inv) (rk : Array (Array Rank)) : Bool :=
+state `inv[pc][i]`. Each step of a branch `b` with `w b = false` makes the
+measure smaller. So a run without steps that consume fuel (`StepW w`) is
+finite. -/
+def checkRank (w : Branch → Bool) (c : Ctx) (p : Program) (inv : Inv) (rk : Array (Array Rank)) :
+    Bool :=
   (List.range p.code.size).all fun pc =>
     (List.range inv[pc]!.size).all fun i =>
       p.code[pc]!.toList.all fun b =>
-        b.fuel || match stepBranch c pc inv[pc]![i]! none b with
+        w b || match stepBranch c pc inv[pc]![i]! none b with
           | .ok (ss, es) => es.isEmpty && ss.all (rankOk inv rk p.code.size b rk[pc]![i]!)
           | .error _ => false
 
 /-- The trusted check of termination. `Vdbe.Sound.checkHalt_sound` proves
-that `true` implies `Halts p`. -/
-def checkHalt (p : Program) (c : Ctx) (inv : Inv) (rk : Array (Array Rank)) : Bool :=
-  checkCert p c inv && checkRank c p inv rk
+that `true` with `w = Branch.fuel` implies `Halts p`, and
+`Vdbe.Sound.checkHaltOut_sound` proves that `true` with `w = Branch.fuelOut`
+implies `HaltsOut p`. -/
+def checkHalt (w : Branch → Bool) (p : Program) (c : Ctx) (inv : Inv) (rk : Array (Array Rank)) :
+    Bool :=
+  checkCert p c inv && checkRank w c p inv rk
 
 /-- Not trusted: the ranks of a graph with the strongly connected components
 of `adj`. The level of a node is the index of its component. Tarjan's
@@ -836,11 +841,12 @@ def ctrRanks (adj : Array (Array Nat)) (edge : Nat → Nat → Branch) : Option 
   return some out
 
 /-- Not trusted: computes a rank certificate for `checkRank`. The graph has a
-node for each state of `inv` and an edge for each step of a branch without
-`fuel`, to the first state that covers the successor. The rank of a node is
+node for each state of `inv` and an edge for each step of a branch `b` with
+`w b = false`, to the first state that covers the successor. The rank of a node is
 the length of the longest path from it. When the graph has a cycle, `ctrRanks`
 looks for counter registers. When it fails, the error has the pcs of the cycle. -/
-def rankSearch (c : Ctx) (p : Program) (inv : Inv) : Except (List Nat) (Array (Array Rank)) :=
+def rankSearch (w : Branch → Bool) (c : Ctx) (p : Program) (inv : Inv) :
+    Except (List Nat) (Array (Array Rank)) :=
   Id.run do
   let n := p.code.size
   let mut base : Array Nat := #[]
@@ -858,7 +864,7 @@ def rankSearch (c : Ctx) (p : Program) (inv : Inv) : Except (List Nat) (Array (A
       let mut bs : Array Nat := #[]
       for bi in [0:p.code[pc]!.size] do
         let b := p.code[pc]![bi]!
-        if b.fuel then continue
+        if w b then continue
         let .ok (ss, _) := stepBranch c pc inv[pc]![i]! none b | return .error [pc]
         for (t, a') in ss do
           if t ≥ n then continue
@@ -966,8 +972,9 @@ def haltRounds : Nat := 4
 that holds 0 on the first pass of a loop and 1 on the second pass looks like
 it can hold 0 again. Thus it searches again and keeps apart the states that
 differ in a guard that a branch on the cycle tests. It stops when the cycle
-adds no guard. -/
-def haltCert (c : Ctx) (p : Program) (fuel : Nat) (t : Nat × Bool × Bool) : HaltRes := Id.run do
+adds no guard. `w` is the fuel predicate of `checkRank`. -/
+def haltCert (w : Branch → Bool) (c : Ctx) (p : Program) (fuel : Nat) (t : Nat × Bool × Bool) :
+    HaltRes := Id.run do
   let mut r : HaltRes := { first := none, safe := none, cert := none, cycle := [], fuel }
   let mut split := 0
   for _ in [0:haltRounds] do
@@ -978,8 +985,8 @@ def haltCert (c : Ctx) (p : Program) (fuel : Nat) (t : Nat × Bool × Bool) : Ha
       r := { r with fuel := l, first := r.first <|> some (.ok inv) }
       if !checkCert p c inv then return r
       r := { r with safe := r.safe <|> some inv }
-      match rankSearch c p inv with
-      | .ok rk => return if checkRank c p inv rk then { r with cert := some (inv, rk) } else r
+      match rankSearch w c p inv with
+      | .ok rk => return if checkRank w c p inv rk then { r with cert := some (inv, rk) } else r
       | .error cy =>
         if r.cycle.isEmpty then r := { r with cycle := cy }
         let s := split ||| cycleGuards c p cy
@@ -987,14 +994,17 @@ def haltCert (c : Ctx) (p : Program) (fuel : Nat) (t : Nat × Bool × Bool) : Ha
         split := s
   return r
 
-def checkHaltWith (p : Program) (t : Nat × Bool × Bool) : Bool :=
+def checkHaltWith (w : Branch → Bool) (p : Program) (t : Nat × Bool × Bool) : Bool :=
   let c := buildCtx p
-  match (haltCert c p defaultFuel t).cert with
-  | some (inv, rk) => checkHalt p c inv rk
+  match (haltCert w c p defaultFuel t).cert with
+  | some (inv, rk) => checkHalt w p c inv rk
   | none => false
 
 /-- The termination decider: `true` means `Halts p`. -/
-def checkHaltAll (p : Program) : Bool := tiers.any (checkHaltWith p)
+def checkHaltAll (p : Program) : Bool := tiers.any (checkHaltWith Branch.fuel p)
+
+/-- The relaxed termination decider: `true` means `HaltsOut p`. -/
+def checkHaltOutAll (p : Program) : Bool := tiers.any (checkHaltWith Branch.fuelOut p)
 
 /-- The search with a fuel budget that all tiers share. It returns the first
 certificate that `checkCert` accepts, else the result of the first search. The
@@ -1019,8 +1029,8 @@ def searchAll (p : Program) (fuel : Nat := defaultFuel) (ts : List (Nat × Bool 
 /-- `searchAll` that also looks for a rank certificate with `haltCert`. It
 goes on with the next tiers while `checkRank` rejects. The flag is the result of
 `checkRank` on a certificate that `checkCert` accepts. The list is the first
-cycle that `rankSearch` found. -/
-def searchHalt (p : Program) (fuel : Nat := defaultFuel) (ts : List (Nat × Bool × Bool) := tiers) :
+cycle that `rankSearch` found. `w` is the fuel predicate of `checkRank`. -/
+def searchHalt (w : Branch → Bool) (p : Program) (fuel : Nat := defaultFuel) (ts : List (Nat × Bool × Bool) := tiers) :
     Except String (Ctx × Inv × Bool) × Bool × List Nat := Id.run do
   let c := buildCtx p
   let mut left := fuel
@@ -1028,7 +1038,7 @@ def searchHalt (p : Program) (fuel : Nat := defaultFuel) (ts : List (Nat × Bool
   let mut safe : Option (Except String (Ctx × Inv × Bool)) := none
   let mut cycle : List Nat := []
   for t in ts do
-    let r := haltCert c p left t
+    let r := haltCert w c p left t
     left := r.fuel
     if safe.isNone then safe := r.safe.map fun inv => .ok (c, inv, true)
     if let some (inv, _) := r.cert then return (safe.getD (.ok (c, inv, true)), true, [])

@@ -3,19 +3,22 @@ import Vdbe.Proof.Sound.Main
 /-!
 # Soundness of the termination check
 
-`checkHalt_sound`: when `checkHalt p c inv rk = true`, each run of `p` is
-finite for each bound on the fuel (`Halts p`). The proof is by induction on the
-fuel and then on the measure `(lvl, counter value, rank)` of the state of the
-invariant that covers the concrete state, in lexicographic order. A fuel step
-makes the fuel smaller. Another step makes the measure smaller (`edgeOk`).
+`checkHaltW_sound`: when `checkHalt w p c inv rk = true`, each run of `p` is
+finite for each bound on the fuel, where a branch `b` with `w b = true`
+consumes fuel (`StepW w`). The proof is by induction on the fuel and then on
+the measure `(lvl, counter value, rank)` of the state of the invariant that
+covers the concrete state, in lexicographic order. A fuel step makes the fuel
+smaller. Another step makes the measure smaller (`edgeOk`).
+`checkHalt_sound` (`Halts`) and `checkHaltOut_sound` (`HaltsOut`) are the two
+cases of `w`.
 -/
 
 namespace Vdbe.Sound
 open Vdbe Vdbe.Decider
 
 /-- A state out of the program has no branches, so it has no steps. -/
-theorem acc_high {p : Program} {s : State} (h : s.pc ≥ p.code.size) (k : Nat) :
-    Acc (fun y x => StepF p x y) (s, k) := by
+theorem acc_high {w : Branch → Bool} {p : Program} {s : State} (h : s.pc ≥ p.code.size) (k : Nat) :
+    Acc (fun y x => StepW w p x y) (s, k) := by
   refine Acc.intro _ fun y hy => ?_
   cases hy with
   | mk hb => rw [branches_empty h] at hb; cases hb
@@ -103,16 +106,17 @@ theorem edgeOk_lex {b : Branch} {q q' : Rank} {s t : Store} (he : edgeOk b q q' 
 
 /-- The states with fuel `k` that the invariant covers, when the states that
 it covers with less fuel have no infinite run. -/
-theorem halt_step {c : Ctx} {p : Program} {inv : Inv} {rk : Array (Array Rank)} (hw : Wf c p)
-    (hpcs : ∀ pc, pc < p.code.size → checkPc c p inv pc = true) (hr : checkRank c p inv rk = true)
+theorem halt_step {w : Branch → Bool} {c : Ctx} {p : Program} {inv : Inv}
+    {rk : Array (Array Rank)} (hw : Wf c p)
+    (hpcs : ∀ pc, pc < p.code.size → checkPc c p inv pc = true) (hr : checkRank w c p inv rk = true)
     (k : Nat) (ihk : ∀ k', k = k' + 1 → ∀ (s : State) (i : Nat), i < inv[s.pc]!.size →
-      Gamma c inv[s.pc]![i]! s.st → Acc (fun y x => StepF p x y) (s, k'))
+      Gamma c inv[s.pc]![i]! s.st → Acc (fun y x => StepW w p x y) (s, k'))
     (s : State) (i : Nat) (hi : i < inv[s.pc]!.size) (hg : Gamma c inv[s.pc]![i]! s.st) :
-    Acc (fun y x => StepF p x y) (s, k) := by
+    Acc (fun y x => StepW w p x y) (s, k) := by
   simp only [checkRank, List.all_eq_true, List.mem_range] at hr
   suffices H : ∀ L C R (s : State) (i : Nat), rk[s.pc]![i]!.lvl = L →
       cval rk[s.pc]![i]! s.st = C → rk[s.pc]![i]!.rank = R → i < inv[s.pc]!.size →
-      Gamma c inv[s.pc]![i]! s.st → Acc (fun y x => StepF p x y) (s, k) from
+      Gamma c inv[s.pc]![i]! s.st → Acc (fun y x => StepW w p x y) (s, k) from
     H _ _ _ s i rfl rfl rfl hi hg
   intro L
   induction L using Nat.strongRecOn with
@@ -158,17 +162,19 @@ theorem halt_step {c : Ctx} {p : Program} {inv : Inv} {rk : Array (Array Rank)} 
       · obtain ⟨j, hj, rfl⟩ := Array.getElem_of_mem ha'
         exact ihk _ rfl ⟨_, _⟩ j hj (by rw [getElem!_pos inv[_]! j hj]; exact hg')
 
-theorem halt_cover {c : Ctx} {p : Program} {inv : Inv} {rk : Array (Array Rank)} (hw : Wf c p)
-    (hpcs : ∀ pc, pc < p.code.size → checkPc c p inv pc = true) (hr : checkRank c p inv rk = true) :
+theorem halt_cover {w : Branch → Bool} {c : Ctx} {p : Program} {inv : Inv}
+    {rk : Array (Array Rank)} (hw : Wf c p)
+    (hpcs : ∀ pc, pc < p.code.size → checkPc c p inv pc = true) (hr : checkRank w c p inv rk = true) :
     ∀ (k : Nat) (s : State) (i : Nat), i < inv[s.pc]!.size → Gamma c inv[s.pc]![i]! s.st →
-      Acc (fun y x => StepF p x y) (s, k) := by
+      Acc (fun y x => StepW w p x y) (s, k) := by
   intro k
   induction k with
   | zero => exact halt_step hw hpcs hr 0 (fun _ h => absurd h (by omega))
   | succ k ih => exact halt_step hw hpcs hr (k + 1) (fun k' h => by cases Nat.succ.inj h; exact ih)
 
-theorem checkHalt_sound {p : Program} {c : Ctx} {inv : Inv} {rk : Array (Array Rank)}
-    (h : checkHalt p c inv rk = true) : Halts p := by
+theorem checkHaltW_sound {w : Branch → Bool} {p : Program} {c : Ctx} {inv : Inv}
+    {rk : Array (Array Rank)} (h : checkHalt w p c inv rk = true) :
+    ∀ N, Acc (fun y x => StepW w p x y) (State.init, N) := by
   simp only [checkHalt, checkCert, Bool.and_eq_true] at h
   obtain ⟨⟨hwf, hinv⟩, hr⟩ := h
   have hw := wf_of hwf
@@ -183,18 +189,56 @@ theorem checkHalt_sound {p : Program} {c : Ctx} {inv : Inv} {rk : Array (Array R
       (by show Gamma c inv[0]![i]! (fun _ => none)
           rw [getElem!_pos inv[0]! i hi]; exact leq_sound hl (init_gamma hw))
 
-theorem checkHaltWith_sound (p : Program) (t : Nat × Bool × Bool) :
-    checkHaltWith p t = true → Halts p := by
+theorem checkHalt_sound {p : Program} {c : Ctx} {inv : Inv} {rk : Array (Array Rank)}
+    (h : checkHalt Branch.fuel p c inv rk = true) : Halts p :=
+  checkHaltW_sound h
+
+theorem checkHaltOut_sound {p : Program} {c : Ctx} {inv : Inv} {rk : Array (Array Rank)}
+    (h : checkHalt Branch.fuelOut p c inv rk = true) : HaltsOut p :=
+  checkHaltW_sound h
+
+theorem checkHaltWith_sound (w : Branch → Bool) (p : Program) (t : Nat × Bool × Bool) :
+    checkHaltWith w p t = true → ∀ N, Acc (fun y x => StepW w p x y) (State.init, N) := by
   intro h
   simp only [checkHaltWith] at h
   split at h
-  · exact checkHalt_sound h
+  · exact checkHaltW_sound h
   · cases h
 
 theorem checkHaltAll_sound (p : Program) : checkHaltAll p = true → Halts p := by
   intro h
   simp only [checkHaltAll, List.any_eq_true] at h
   obtain ⟨t, _, h⟩ := h
-  exact checkHaltWith_sound p t h
+  exact checkHaltWith_sound _ p t h
+
+theorem checkHaltOutAll_sound (p : Program) : checkHaltOutAll p = true → HaltsOut p := by
+  intro h
+  simp only [checkHaltOutAll, List.any_eq_true] at h
+  obtain ⟨t, _, h⟩ := h
+  exact checkHaltWith_sound _ p t h
+
+/-- A `StepF` run with fuel `m` simulates a `StepW Branch.fuelOut` run with fuel
+`k ≤ m`: a step that consumes fuel in `StepF` also consumes it in the other. -/
+theorem acc_out {p : Program} {x : State × Nat} (h : Acc (fun y x => StepF p x y) x) :
+    ∀ s m k, x = (s, m) → k ≤ m → Acc (fun y x => StepW Branch.fuelOut p x y) (s, k) := by
+  induction h with
+  | intro x _ ih =>
+    intro s m k hx hk
+    subst hx
+    refine Acc.intro _ fun y hy => ?_
+    cases hy with
+    | mk hb hc hs ht hf =>
+      simp only [Branch.fuelOut, Bool.or_eq_false_iff] at hf
+      exact ih _ (StepW.mk hb hc hs ht hf.1) _ _ _ rfl hk
+    | @fuel _ b _ _ k' hb hc hs ht hf =>
+      cases hfu : b.fuel
+      · exact ih _ (StepW.mk hb hc hs ht hfu) _ _ _ rfl (by omega)
+      · cases m with
+        | zero => omega
+        | succ m => exact ih _ (StepW.fuel hb hc hs ht hfu) _ _ _ rfl (by omega)
+
+/-- `Halts` is stronger than `HaltsOut`. -/
+theorem halts_out_of_halts {p : Program} (h : Halts p) : HaltsOut p :=
+  fun N => acc_out (h N) _ _ _ rfl (Nat.le_refl N)
 
 end Vdbe.Sound

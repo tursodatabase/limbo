@@ -15,7 +15,8 @@ coroutine has ended" (`state.ended_coroutine`), the flag "this `Once` ran"
 
 `Safe p` says that no reachable state reads an undefined register in a sink.
 `Halts p` says that each run is finite when the database delivers a finite
-number of rows and write conflicts.
+number of rows and write conflicts. `HaltsOut p` is weaker: each run is finite
+when also the client reads a finite number of result rows.
 -/
 
 namespace Vdbe
@@ -133,7 +134,14 @@ structure Branch where
   example the jump of `Next` to the next row, or a write conflict that makes
   the program try again. `Halts` counts these steps. -/
   fuel : Bool := false
+  /-- The branch gives one result row to the client. `HaltsOut` counts these
+  steps, and `Halts` does not. -/
+  out : Bool := false
   deriving Repr, Inhabited
+
+/-- The branch consumes one unit of fuel in `HaltsOut`: a database event or a
+result row. -/
+def Branch.fuelOut (b : Branch) : Bool := b.fuel || b.out
 
 structure Program where
   /-- The number of registers. The decoder rejects a program that uses a
@@ -238,15 +246,18 @@ def Bad (p : Program) (s : State) : Prop :=
 
 def Safe (p : Program) : Prop := ∀ s, Reachable p s → ¬ Bad p s
 
-/-- A step with a fuel counter. A branch with `fuel` consumes one unit, and it
-cannot step when no fuel is left. Another branch keeps the fuel. -/
-inductive StepF (p : Program) : State × Nat → State × Nat → Prop
+/-- A step with a fuel counter. A branch `b` with `w b = true` consumes one
+unit, and it cannot step when no fuel is left. Another branch keeps the fuel. -/
+inductive StepW (w : Branch → Bool) (p : Program) : State × Nat → State × Nat → Prop
   | mk {s : State} {b : Branch} {t : Store} {n k : Nat} :
       b ∈ p.branches s.pc → b.cond.holds s.st = true →
-      OpsStep b.ops s.st t → TargetOf b.tgt s.st n → b.fuel = false → StepF p (s, k) (⟨n, t⟩, k)
+      OpsStep b.ops s.st t → TargetOf b.tgt s.st n → w b = false → StepW w p (s, k) (⟨n, t⟩, k)
   | fuel {s : State} {b : Branch} {t : Store} {n k : Nat} :
       b ∈ p.branches s.pc → b.cond.holds s.st = true →
-      OpsStep b.ops s.st t → TargetOf b.tgt s.st n → b.fuel = true → StepF p (s, k + 1) (⟨n, t⟩, k)
+      OpsStep b.ops s.st t → TargetOf b.tgt s.st n → w b = true → StepW w p (s, k + 1) (⟨n, t⟩, k)
+
+/-- A step in which only the branches with `fuel` consume fuel. -/
+abbrev StepF (p : Program) := StepW Branch.fuel p
 
 /-- When the database delivers at most `N` rows and conflicts (the branches
 with `fuel`),
@@ -255,5 +266,13 @@ of `StepF` steps. The model does not bound `N`. For a recursive CTE, the
 rows of the queue come from the program itself, so a bound on them is an
 assumption about the query, not a fact about the database. -/
 def Halts (p : Program) : Prop := ∀ N, Acc (fun y x => StepF p x y) (State.init, N)
+
+/-- A weaker `Halts`: a branch that gives a result row (`out`) also consumes
+one unit of fuel. When the database delivers at most `N` rows and conflicts,
+and the client reads at most `N` result rows, each run of `p` from the initial
+state is finite. Thus a run that does not halt gives an infinite number of
+result rows: `p` has no infinite loop that gives no rows. -/
+def HaltsOut (p : Program) : Prop :=
+  ∀ N, Acc (fun y x => StepW Branch.fuelOut p x y) (State.init, N)
 
 end Vdbe
