@@ -2094,14 +2094,26 @@ pub fn validate_select_for_views(
         match expr {
             ast::Expr::FunctionCall {
                 name,
+                args,
                 order_by,
                 filter_over,
                 ..
             } if !order_by.is_empty() && filter_over.over_clause.is_some() => {
-                crate::bail_parse_error!(
-                    "ORDER BY may not be used with non-aggregate {}()",
-                    name.as_str()
-                );
+                // SQLite gives this message for each function. The error
+                // has its own kind when the function is not an aggregate.
+                return match crate::translate::expr::validate_function_tail(
+                    name.as_str(),
+                    args.len(),
+                    filter_over,
+                    true,
+                    &resolver.catalog,
+                ) {
+                    Err(err @ LimboError::InvalidFunctionType { .. }) => Err(err),
+                    _ => Err(LimboError::ParseError(format!(
+                        "ORDER BY may not be used with non-aggregate {}()",
+                        name.as_str()
+                    ))),
+                };
             }
             ast::Expr::Subquery(subquery) | ast::Expr::Exists(subquery) => {
                 visit_select(

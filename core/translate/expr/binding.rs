@@ -10,6 +10,7 @@ use crate::translate::plan::{
     is_schema_table, merge_columns, resolve_unqualified_column_except, unqualified_column_sources,
     ColumnLookup, ColumnUsedMask, OuterQueryReference, ResolvedColumn,
 };
+use crate::AggregateClause;
 
 /// What the names of one clause of a SELECT can name besides the tables of the
 /// SELECT: the aliases of its result columns, the CTEs of the WITH clauses
@@ -712,17 +713,29 @@ pub(crate) fn validate_function_tail(
     has_order_by: bool,
     resolver: &CatalogContext,
 ) -> Result<()> {
-    if !has_order_by && filter_over.filter_clause.is_none() && filter_over.over_clause.is_none() {
+    let has_filter = filter_over.filter_clause.is_some();
+    let has_over = filter_over.over_clause.is_some();
+    if !has_order_by && !has_filter && !has_over {
         return Ok(());
     }
+    // SQLite refuses ORDER BY together with OVER when it parses the call. In
+    // the other calls it reports OVER first, then FILTER, then ORDER BY.
+    let error = || LimboError::InvalidFunctionType {
+        name: name.to_string(),
+        clause: if has_over && !has_order_by {
+            AggregateClause::Over
+        } else if has_filter && !has_over {
+            AggregateClause::Filter
+        } else {
+            AggregateClause::OrderBy
+        },
+    };
     let func = match resolver.resolve_function(name, arg_count) {
         Ok(func) => func,
         // SQLite reports OVER on a scalar function before a wrong argument count.
-        Err(err) if filter_over.over_clause.is_some() => {
+        Err(err) if has_over => {
             match crate::functions::builtin::resolve_builtin_function_name(name, arg_count) {
-                Ok(Some(Func::Scalar(_))) => {
-                    crate::bail_parse_error!("{} may not be used as a window function", name)
-                }
+                Ok(Some(Func::Scalar(_))) => return Err(error()),
                 _ => return Err(err),
             }
         }
@@ -731,13 +744,7 @@ pub(crate) fn validate_function_tail(
     match func {
         Some(Func::Agg(_) | Func::Window(_)) | None => Ok(()),
         Some(Func::External(func)) if func.func.is_aggregate() => Ok(()),
-        _ if has_order_by => {
-            crate::bail_parse_error!("ORDER BY may not be used with non-aggregate {}()", name)
-        }
-        _ if filter_over.over_clause.is_some() => {
-            crate::bail_parse_error!("{} may not be used as a window function", name)
-        }
-        _ => crate::bail_parse_error!("FILTER may not be used with non-aggregate {}()", name),
+        _ => Err(error()),
     }
 }
 
