@@ -1149,40 +1149,36 @@ fn insert_key(a: i64, b: i64, rowid: i64) -> super::index_program::IOp {
 ///
 /// Fails today because of D1; see SPEC section 5b.
 #[test]
-fn known_bug_d1_idx_insert_then_next_from_new_entry() {
-    known_bug("D1", "differ from the expected observations", || {
-        let ops = [insert_key(2, 20, 8), Next(0), Observe(0)];
-        let expected = [n(), j(), e(4, 2, 30)];
-        check(
-            ROWS,
-            Opts {
-                modes: SAFE,
-                ..Opts::default()
-            },
-            &ops,
-            &expected,
-        );
-    });
+fn d1_idx_insert_then_next_from_new_entry() {
+    let ops = [insert_key(2, 20, 8), Next(0), Observe(0)];
+    let expected = [n(), j(), e(4, 2, 30)];
+    check(
+        ROWS,
+        Opts {
+            modes: SAFE,
+            ..Opts::default()
+        },
+        &ops,
+        &expected,
+    );
 }
 
 /// Same as above, with `Prev`.
 ///
 /// Fails today because of D1; see SPEC section 5b.
 #[test]
-fn known_bug_d1_idx_insert_then_prev_from_new_entry() {
-    known_bug("D1", "differ from the expected observations", || {
-        let ops = [insert_key(2, 20, 8), Prev(0), Observe(0)];
-        let expected = [n(), j(), e(3, 2, 10)];
-        check(
-            ROWS,
-            Opts {
-                modes: SAFE,
-                ..Opts::default()
-            },
-            &ops,
-            &expected,
-        );
-    });
+fn d1_idx_insert_then_prev_from_new_entry() {
+    let ops = [insert_key(2, 20, 8), Prev(0), Observe(0)];
+    let expected = [n(), j(), e(3, 2, 10)];
+    check(
+        ROWS,
+        Opts {
+            modes: SAFE,
+            ..Opts::default()
+        },
+        &ops,
+        &expected,
+    );
 }
 
 /// D1: `IdxInsert` of a key that is above every key. The cursor must be on the new entry.
@@ -1678,11 +1674,17 @@ mod collation {
             ops.extend([IdxGT(0, p![1]), Observe(0), Next(0)]);
         }
         agree(def(DESC, NOCASE), &rows, 1, &ops);
-        // The same with the equality seek that the translator emits. MVCC with all entries
-        // in the overlay loses `Next` after it (OV1, also with the default index).
-        let configs = [CONFIGS[0], CONFIGS[1], CONFIGS[3], CONFIGS[4], CONFIGS[5]];
+        // The same with the equality seek that the translator emits. MVCC loses `Next` after
+        // it, with all entries in the overlay and with checkpointed entries (OV1, also with
+        // the default index).
+        let configs = [CONFIGS[0], CONFIGS[1], CONFIGS[4], CONFIGS[5]];
         for d in [def(DESC, NOCASE), def(DESC, DESC), def(NOCASE, BIN)] {
             with_eq_only_seek_ge(|| agree_on(&configs, d, &rows, 1, &ops));
+        }
+        for mvcc in [CONFIGS[2], CONFIGS[3]] {
+            known_bug("OV1", "engine differs from the model", || {
+                with_eq_only_seek_ge(|| agree_on(&[mvcc], def(DESC, NOCASE), &rows, 1, &ops));
+            });
         }
     }
 

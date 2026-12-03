@@ -6,16 +6,16 @@ use crate::{
     alloc::{self, TursoIteratorExt, TursoTryWithCapacityExt, TursoVecExt},
     function::{AccumulatorFunc, AggFunc},
     schema::{
-        BTreeTable, ColDef, Column, FromClauseSubquery, Index, ParenthesizedJoinColumnSource,
-        ParenthesizedJoinColumnVisibility, PseudoCursorType, RecursiveCteInput, Table,
-        ROWID_SENTINEL, SCHEMA_TABLE_NAME_ALT, TEMP_SCHEMA_TABLE_NAME_ALT,
+        BTreeTable, ColDef, Column, FromClauseSubquery, Index, ParenthesizedJoinColumnVisibility,
+        PseudoCursorType, RecursiveCteInput, Table, ROWID_SENTINEL, SCHEMA_TABLE_NAME_ALT,
+        TEMP_SCHEMA_TABLE_NAME_ALT,
     },
     translate::{
         collate::{expr_text_collation, CollationSeq},
         emitter::{Resolver, UpdateRowSource},
         expr::{
-            as_binary_components, expr_data_type, find_unqualified_column, get_expr_affinity,
-            lookup_unqualified_column, StorageClassMask,
+            as_binary_components, expr_data_type, get_expr_affinity, lookup_unqualified_column,
+            StorageClassMask,
         },
         expr_context::{ExprContext, TableMetadata},
         expression_index::{normalize_expr_for_index_matching, single_table_column_usage},
@@ -41,6 +41,7 @@ use crate::ast::TableInternalId;
 
 use super::emitter::OperationMode;
 use super::expr::expr_type::{query_column_type, type_ordering, ExprType};
+use super::expr::unwrap_parens;
 
 /// Infer the affinity of a subquery result column from its expression.
 ///
@@ -142,27 +143,44 @@ impl ResultSetColumn {
         if let Some(alias) = &self.alias {
             return Some(alias);
         }
-        match &self.expr {
-            ast::Expr::Column { table, column, .. } => {
+        // SQLite's parser keeps no node for parentheses, so `(t.x)` is named x.
+        match unwrap_parens(&self.expr).unwrap_or(&self.expr) {
+            ast::Expr::Column {
+                table,
+                column,
+                database: _database,
+                is_rowid_alias: _is_rowid_alias,
+            } => {
                 if let Some(joined_table_ref) = tables.find_joined_table_by_internal_id(*table) {
                     if let Operation::IndexMethodQuery(module) = &joined_table_ref.op {
                         if module.covered_columns.contains_key(column) {
                             return None;
                         }
                     }
+                    // Fall back to `implicit_column_name` when an expression
+                    // (such as an inner window function or aggregate) was
+                    // pushed into an unnamed internal subquery column.
                     joined_table_ref
                         .table
                         .get_column_at(*column)
                         .unwrap()
                         .name
                         .as_deref()
+                        .or(self.implicit_column_name.as_deref())
                 } else {
                     // Column references an outer query table (correlated subquery).
                     let (_, table_ref) = tables.find_table_by_internal_id(*table)?;
-                    table_ref.get_column_at(*column)?.name.as_deref()
+                    table_ref
+                        .get_column_at(*column)?
+                        .name
+                        .as_deref()
+                        .or(self.implicit_column_name.as_deref())
                 }
             }
-            ast::Expr::RowId { table, .. } => {
+            ast::Expr::RowId {
+                table,
+                database: _database,
+            } => {
                 // If there is a rowid alias column, use its name
                 let (_, table_ref) = tables.find_table_by_internal_id(*table)?;
                 if let Table::BTree(table) = &table_ref {
@@ -214,6 +232,8 @@ pub struct GroupBy {
     /// per group. The table scan has moved on by then, so each group saves
     /// these values, like the columns of its result row.
     pub columns_read_by_group_subqueries: Vec<ast::Expr>,
+    /// True when the optimizer added this GROUP BY while unnesting a subquery.
+    pub synthesized: bool,
 }
 
 /// The JOIN that supplied a term and whether that JOIN keeps unmatched rows.
@@ -1032,7 +1052,7 @@ impl DistinctCtx {
                         rhs: start_reg + i,
                         target_pc: new_key,
                         flags: CmpInsFlags::default().null_eq(),
-                        collation: *collation,
+                        collation: collation.clone(),
                     });
                 }
                 program.emit_insn(Insn::Goto {
@@ -1192,6 +1212,11 @@ pub enum DmlSafetyReason {
     UpdateFrom,
     /// Triggers exist, so we lock in target rows before writing.
     Trigger,
+    /// The statement has a RETURNING clause. SQLite implements RETURNING as a
+    /// trigger, so it collects the rowids first and then writes the rows in
+    /// rowid order. Matching that order decides which row an OR IGNORE
+    /// conflict keeps and the order of the RETURNING rows.
+    Returning,
     /// WHERE has a subquery, so we lock in target rows before writing.
     SubqueryInWhere,
     /// The plan reads rowids from multiple index branches (multi-index scan).
@@ -1204,6 +1229,9 @@ pub enum DmlSafetyReason {
     /// so writes could invalidate the live iterator.
     IndexMethodNotMaterialized,
     FkCascade,
+    /// Foreign key constraints are on and the UPDATE changes a child key or a parent
+    /// key. SQLite then collects the rowids first and updates the rows in rowid order.
+    ForeignKeyChange,
 }
 
 /// Safety decisions made while planning UPDATE/DELETE.
@@ -1346,226 +1374,6 @@ pub enum IterationDirection {
     Backwards,
 }
 
-/// Add the columns selected by `*` and record each column read.
-pub(super) fn expand_star(
-    table_references: &mut TableReferences,
-    out_columns: &mut Vec<ResultSetColumn>,
-    long_names: bool,
-    resolver: &Resolver<'_>,
-) -> crate::Result<()> {
-    let tables = table_references.joined_tables();
-    let mut used_columns = Vec::new();
-    for (table_index, table) in tables.iter().enumerate() {
-        // Semi/anti-join tables are internal (from EXISTS/NOT EXISTS unnesting)
-        // and should not contribute columns to SELECT *.
-        if table
-            .join_info
-            .as_ref()
-            .is_some_and(|ji| ji.is_semi_or_anti())
-        {
-            continue;
-        }
-        // If this table's identifier appears more than once in the FROM clause,
-        // expanding * would produce ambiguous column references (matches SQLite).
-        // However, columns deduplicated by USING/NATURAL are not ambiguous.
-        let has_duplicate_identifier = tables
-            .iter()
-            .filter(|t| t.identifier == table.identifier)
-            .count()
-            > 1;
-        if has_duplicate_identifier {
-            // Collect all USING columns from duplicate tables (both this table's
-            // own join_info and the join_info of other tables with the same identifier).
-            let using_cols: Vec<&str> = tables
-                .iter()
-                .filter(|t| t.identifier == table.identifier)
-                .filter_map(|t| t.join_info.as_ref())
-                .flat_map(|ji| ji.using.iter().map(|u| u.as_str()))
-                .collect();
-            for (_, col) in table.columns_for_star() {
-                if let Some(col_name) = &col.name {
-                    let in_using = using_cols.iter().any(|u| u.eq_ignore_ascii_case(col_name));
-                    let matching_columns = tables
-                        .iter()
-                        .filter(|other| {
-                            other.identifier == table.identifier
-                                && other.table.get_column_by_name(col_name).is_some()
-                        })
-                        .count();
-                    if !in_using && matching_columns > 1 {
-                        crate::bail_parse_error!(
-                            "ambiguous column name: {}.{}",
-                            table.identifier,
-                            col_name
-                        );
-                    }
-                }
-            }
-        }
-        let join_columns = table.table.parenthesized_join_columns();
-        for join_column in join_columns.unwrap_or_default() {
-            if let ParenthesizedJoinColumnSource::Using { column_name } = &join_column.source {
-                find_unqualified_column(&table.table, column_name)?;
-            }
-        }
-        for (mut column_index, column) in table.columns_for_star() {
-            let Some(column_name) = column.name.as_deref() else {
-                // Star expansion needs a name for its output and for later USING lookups.
-                continue;
-            };
-            if table
-                .join_info
-                .as_ref()
-                .is_some_and(|join| join.merges_column(column_name))
-            {
-                continue;
-            }
-            if join_columns.is_some() {
-                if tables.len() == 1 {
-                    column_index = rebind_parenthesized_star_column(table, column_name)?;
-                }
-            } else if parenthesized_star_source_match(tables, table_index, column_name)
-                == StarSourceMatch::Ambiguous
-            {
-                if matches!(&table.table, Table::BTree(_) | Table::Virtual(_)) {
-                    let database_name = resolver
-                        .namespace_name(table.namespace.database_id)
-                        .expect("the table database must exist while compiling a query");
-                    crate::bail_parse_error!(
-                        "ambiguous column name: {}.{}.{}",
-                        database_name,
-                        table.identifier,
-                        column_name
-                    );
-                }
-                crate::bail_parse_error!(
-                    "ambiguous column name: {}.{}",
-                    table.identifier,
-                    column_name
-                );
-            }
-            let resolved_column =
-                resolve_star_column(tables, table_index, column_index, column_name)?;
-            used_columns.extend(resolved_column.source_columns);
-            out_columns.push(star_result_column(
-                table,
-                column_index,
-                long_names,
-                resolved_column.expr,
-            ));
-        }
-    }
-    for (table_id, column_index) in used_columns {
-        table_references.mark_column_used(table_id, column_index);
-    }
-    Ok(())
-}
-
-/// Add the columns selected by `<table>.*` and record each column read.
-pub(super) fn expand_table_star(
-    table_references: &mut TableReferences,
-    out_columns: &mut Vec<ResultSetColumn>,
-    table_name: &str,
-    long_names: bool,
-) -> crate::Result<()> {
-    let normalized_name = crate::util::normalize_ident(table_name);
-    let tables = table_references.joined_tables();
-
-    let mut direct_matches = tables.iter().enumerate().filter(|(_, table)| {
-        table.table.parenthesized_join_columns().is_none()
-            && alias_or_stored_name(table) == normalized_name
-    });
-    let first_direct_match = direct_matches.next();
-    if let (Some((_, first_table)), Some(_)) = (first_direct_match, direct_matches.next()) {
-        let column_name = first_table
-            .columns()
-            .iter()
-            .find(|column| !column.hidden())
-            .and_then(|column| column.name.as_deref())
-            .unwrap_or("?");
-        crate::bail_parse_error!("ambiguous column name: {}.{}", table_name, column_name);
-    }
-
-    // SQLite binds each column after it expands `<table>.*`. A table outside
-    // the group conflicts with one inside only if both contain that column.
-    if let Some(column_name) = first_direct_match.and_then(|(table_index, table)| {
-        table
-            .columns_for_star()
-            .filter_map(|(_, column)| column.name.as_deref())
-            .find(|column_name| {
-                parenthesized_star_source_match(tables, table_index, column_name)
-                    == StarSourceMatch::Ambiguous
-            })
-    }) {
-        crate::bail_parse_error!("ambiguous column name: {}.{}", table_name, column_name);
-    }
-
-    let mut matching_columns = Vec::new();
-    for (table_index, table) in tables.iter().enumerate() {
-        if let Some(join_columns) = table.table.parenthesized_join_columns() {
-            // SQLite lets `<table>.*` refer to a table inside a parenthesized
-            // join. The alias of the whole group cannot qualify `*` here.
-            matching_columns.extend(
-                join_columns
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, saved_column)| {
-                        !saved_column.source.is_rowid()
-                            && saved_column.source.matches_table(None, &normalized_name)
-                    })
-                    .map(|(column_index, _)| (table_index, column_index)),
-            );
-        } else if alias_or_stored_name(table) == normalized_name {
-            matching_columns.extend(
-                table
-                    .columns_for_star()
-                    .map(|(column_index, _)| (table_index, column_index)),
-            );
-        }
-    }
-    if matching_columns.is_empty() {
-        crate::bail_parse_error!("no such table: {}", table_name);
-    }
-
-    let mut used_columns = Vec::new();
-    for (table_index, mut column_index) in matching_columns {
-        let table = &tables[table_index];
-        // SQLite cannot add a nameless column to a qualified star result.
-        let Some(column_name) = table.columns()[column_index].name.as_deref() else {
-            continue;
-        };
-        if tables.len() == 1 && table.table.parenthesized_join_columns().is_some() {
-            // SQLite emits a bare generated name in this case. Rebinding that
-            // name can find several sources, or none after a numeric suffix.
-            column_index = rebind_parenthesized_star_column(table, column_name)?;
-        }
-        let mut resolved_column =
-            resolve_star_column(tables, table_index, column_index, column_name)?;
-        if let Some((direct_index, _)) = first_direct_match {
-            if let StarSourceMatch::Merged { first_table_index } =
-                parenthesized_star_source_match(tables, direct_index, column_name)
-            {
-                // SQLite resolves a later direct copy through USING.
-                if table_index == direct_index && table_index != first_table_index {
-                    resolved_column = resolve_unqualified_column(tables, column_name)?
-                        .expect("the merged source must have the USING column");
-                }
-            }
-        }
-        used_columns.extend(resolved_column.source_columns);
-        out_columns.push(star_result_column(
-            table,
-            column_index,
-            long_names,
-            resolved_column.expr,
-        ));
-    }
-    for (table_id, column_index) in used_columns {
-        table_references.mark_column_used(table_id, column_index);
-    }
-    Ok(())
-}
-
 /// The name SQLite gives the FROM item `table` in `<tbl>.*` and in the saved
 /// columns of a parenthesized join: the alias, or else the name the table is
 /// stored under. For the schema table that is `sqlite_master`
@@ -1583,87 +1391,6 @@ pub(crate) fn alias_or_stored_name(table: &JoinedTable) -> &str {
 
 pub(crate) fn is_schema_table(table: &Table) -> bool {
     matches!(table, Table::BTree(btree) if btree.root_page == 1)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum StarSourceMatch {
-    NoMatch,
-    Merged { first_table_index: usize },
-    Ambiguous,
-}
-
-/// Check whether a direct table and a saved source have the same column.
-/// A later USING clause allows both names; otherwise SQLite reports ambiguity.
-fn parenthesized_star_source_match(
-    tables: &[JoinedTable],
-    direct_table_index: usize,
-    column_name: &str,
-) -> StarSourceMatch {
-    let direct_table = &tables[direct_table_index];
-    let database_id = matches!(&direct_table.table, Table::BTree(_) | Table::Virtual(_))
-        .then_some(direct_table.namespace.database_id);
-    let mut first_table_index = None;
-    for (group_index, table) in tables.iter().enumerate() {
-        let Some(columns) = table.table.parenthesized_join_columns() else {
-            continue;
-        };
-        let same_source_column = columns.iter().any(|column| {
-            !column.source.is_rowid()
-                && column
-                    .source
-                    .matches_table(database_id, &direct_table.identifier)
-                && column.source.matches_column_name(column_name)
-        });
-        if !same_source_column {
-            continue;
-        }
-
-        // A later USING(id) lets `same.*` name both copies of `same.id`.
-        let later_join = &tables[direct_table_index.max(group_index)];
-        if !later_join
-            .join_info
-            .as_ref()
-            .is_some_and(|join| join.merges_column(column_name))
-        {
-            return StarSourceMatch::Ambiguous;
-        }
-        first_table_index.get_or_insert(direct_table_index.min(group_index));
-    }
-    first_table_index.map_or(StarSourceMatch::NoMatch, |first_table_index| {
-        StarSourceMatch::Merged { first_table_index }
-    })
-}
-
-fn rebind_parenthesized_star_column(table: &JoinedTable, column_name: &str) -> Result<usize> {
-    let Some(column_index) = find_unqualified_column(&table.table, column_name)? else {
-        crate::bail_parse_error!("no such column: {}", column_name);
-    };
-    Ok(column_index)
-}
-
-fn star_result_column(
-    table: &JoinedTable,
-    column_index: usize,
-    long_names: bool,
-    expr: Expr,
-) -> ResultSetColumn {
-    let column = &table.columns()[column_index];
-    // SQLite gives star outputs explicit names. This bypasses the normal
-    // short-name and full-name rules for expression results.
-    let alias = column.name.as_ref().map(|column_name| {
-        if long_names {
-            format!("{}.{}", table.identifier, column_name)
-        } else {
-            column_name.clone()
-        }
-    });
-    ResultSetColumn {
-        alias,
-        implicit_column_name: None,
-        expr,
-        contains_aggregates: false,
-        values_condition_type: None,
-    }
 }
 
 /// The type of join between two tables.
@@ -1780,46 +1507,6 @@ pub struct ResolvedColumn {
     pub expr: Expr,
     /// The table columns that the expression reads.
     pub source_columns: SmallVec<[(TableInternalId, usize); 4]>,
-}
-
-/// Bind one column from `*` or `table.*`.
-fn resolve_star_column(
-    tables: &[JoinedTable],
-    table_index: usize,
-    column_index: usize,
-    column_name: &str,
-) -> Result<ResolvedColumn> {
-    let later_joins = tables[table_index + 1..]
-        .iter()
-        .filter_map(|table| table.join_info.as_ref());
-    if star_column_uses_merged_value(later_joins, column_name) {
-        // SQLite emits an unqualified name here, so normal USING binding merges its value.
-        return Ok(resolve_unqualified_column(tables, column_name)?
-            .expect("star expansion found this column"));
-    }
-    let table = &tables[table_index];
-    Ok(merge_columns([(
-        table.internal_id,
-        &table.table,
-        column_index,
-    )]))
-}
-
-/// Return true when SQLite resolves a qualified star column as an unqualified name.
-///
-/// A later USING clause and a later RIGHT or FULL JOIN are both required.
-/// They can belong to different joins.
-pub fn star_column_uses_merged_value<'a>(
-    later_joins: impl Iterator<Item = &'a JoinInfo>,
-    column_name: &str,
-) -> bool {
-    let mut has_later_using = false;
-    let mut has_later_right_or_full_join = false;
-    for join_info in later_joins {
-        has_later_using |= join_info.merges_column(column_name);
-        has_later_right_or_full_join |= join_info.keeps_right_rows();
-    }
-    has_later_using && has_later_right_or_full_join
 }
 
 /// Bind an unqualified column with SQLite's left-to-right USING rules.
@@ -2185,7 +1872,7 @@ impl OuterQueryReference {
 
     pub fn is_cte_name_in_scope(&self) -> bool {
         (self.cte_id.is_some() || matches!(self.table, Table::RecursiveCteInput(_)))
-            && self.identifier == self.table.get_name()
+            && self.identifier == self.table.legacy_name()
     }
 
     /// Marks a column as used; used means that the column is referenced in the query.
@@ -2223,6 +1910,10 @@ pub struct TableReferences {
     outer_query_refs: Vec<OuterQueryReference>,
     /// The affinity of each single-column scalar subquery in this query scope.
     scalar_subquery_affinities: Vec<(TableInternalId, Affinity)>,
+    /// The right table of each join whose ON condition cannot name some joined
+    /// tables, with those tables. Subqueries in the ON condition are planned
+    /// after all tables are joined, so they read this to leave the tables out.
+    join_condition_hidden_tables: Vec<(TableInternalId, Vec<TableInternalId>)>,
 }
 
 impl Default for TableReferences {
@@ -2243,6 +1934,7 @@ impl TableReferences {
             joined_tables,
             outer_query_refs,
             scalar_subquery_affinities: Vec::new(),
+            join_condition_hidden_tables: Vec::new(),
         }
     }
 
@@ -2256,6 +1948,7 @@ impl TableReferences {
             joined_tables: vec![target_table],
             outer_query_refs: from_tables.outer_query_refs.to_vec(),
             scalar_subquery_affinities: from_tables.scalar_subquery_affinities.clone(),
+            join_condition_hidden_tables: Vec::new(),
         }
     }
 
@@ -2264,6 +1957,7 @@ impl TableReferences {
             joined_tables: Vec::new(),
             outer_query_refs: Vec::new(),
             scalar_subquery_affinities: Vec::new(),
+            join_condition_hidden_tables: Vec::new(),
         }
     }
 
@@ -2305,6 +1999,27 @@ impl TableReferences {
             .iter()
             .find(|(id, _)| *id == subquery_id)
             .map(|(_, affinity)| *affinity)
+    }
+
+    /// Record that the ON condition of the join with `right_table` cannot name `hidden`.
+    pub(crate) fn hide_tables_from_join_condition(
+        &mut self,
+        right_table: TableInternalId,
+        hidden: Vec<TableInternalId>,
+    ) {
+        self.join_condition_hidden_tables
+            .push((right_table, hidden));
+    }
+
+    /// The tables that a WHERE term from `origin` cannot name.
+    pub(crate) fn tables_hidden_from_term(&self, origin: WhereTermOrigin) -> &[TableInternalId] {
+        let WhereTermOrigin::Join(join) = origin else {
+            return &[];
+        };
+        self.join_condition_hidden_tables
+            .iter()
+            .find(|(id, _)| *id == join.right_table())
+            .map_or(&[], |(_, hidden)| hidden)
     }
 
     /// Returns an immutable reference to the [JoinedTable]s in the query plan.
@@ -2401,7 +2116,13 @@ impl TableReferences {
     /// SELECT lists `LOWER(name)` and an index exists on `LOWER(name)`, we
     /// can plan a covering scan because the expression value lives inside
     /// the index key.
-    pub fn register_expression_index_usage(&mut self, expr: &ast::Expr) {
+    ///
+    /// `where_term` is the WHERE term when `expr` is that whole term.
+    pub fn register_expression_index_usage(
+        &mut self,
+        expr: &ast::Expr,
+        where_term: Option<&WhereTerm>,
+    ) {
         let Some((table_id, columns_mask)) = single_table_column_usage(expr) else {
             return;
         };
@@ -2414,6 +2135,8 @@ impl TableReferences {
         };
         let normalized = normalize_expr_for_index_matching(expr, table_ref, self);
         let may_be_null_row = self.index_cursor_may_be_null_row(table_id);
+        let proves_partial_index =
+            where_term.is_some_and(|term| table_ref.where_term_can_prove_partial_index(term));
         if let Some(table_ref_mut) = self
             .joined_tables_mut()
             .iter_mut()
@@ -2423,6 +2146,7 @@ impl TableReferences {
                 normalized,
                 columns_mask,
                 may_be_null_row,
+                proves_partial_index,
             );
         }
     }
@@ -2501,12 +2225,12 @@ impl TableReferences {
     pub fn find_table_by_table_name(&self, name: &str) -> Option<&Table> {
         self.joined_tables
             .iter()
-            .find(|t| t.table.get_name() == name)
+            .find(|t| t.table.legacy_name() == name)
             .map(|t| &t.table)
             .or_else(|| {
                 self.outer_query_refs
                     .iter()
-                    .find(|t| t.table.get_name() == name)
+                    .find(|t| t.table.legacy_name() == name)
                     .map(|t| &t.table)
             })
     }
@@ -2652,6 +2376,7 @@ impl TableReferences {
             joined_tables,
             outer_query_refs,
             scalar_subquery_affinities,
+            join_condition_hidden_tables,
         } = other;
 
         // Avoid `Vec::extend` here: `JoinedTable` is large, and many prepare
@@ -2663,6 +2388,10 @@ impl TableReferences {
         take_or_append(
             &mut self.scalar_subquery_affinities,
             scalar_subquery_affinities,
+        );
+        take_or_append(
+            &mut self.join_condition_hidden_tables,
+            join_condition_hidden_tables,
         );
     }
 }
@@ -3185,6 +2914,9 @@ pub struct ExpressionIndexUsage {
     /// An outer join can set this table to a null row. That row computes the
     /// expression from the table columns, so the index key does not cover them.
     pub may_be_null_row: bool,
+    /// Every use of the expression is a whole WHERE term that can prove the
+    /// predicate of a partial index on this table.
+    pub only_proves_partial_index: bool,
 }
 
 /// Represents one key pair in a hash join equality condition.
@@ -3536,33 +3268,32 @@ fn subquery_output_columns(
     resolver: &Resolver,
 ) -> Result<(alloc::Vec<Column>, alloc::Vec<ExprType>)> {
     let (mut columns, column_types) = query_output_columns(plan, explicit_columns, resolver)?;
-    make_column_names_unique(&mut columns);
+    make_column_names_unique(columns.iter_mut().filter_map(|column| column.name.as_mut()));
     Ok((columns, column_types))
 }
 
-fn make_column_names_unique(columns: &mut [Column]) {
+/// Make column names unique as SQLite's sqlite3ColumnsFromExprList() does.
+/// A name that an earlier name already uses, without regard to the case of
+/// ASCII letters, gets the suffix `:N` with the lowest N that gives an
+/// unused name. A `:N` suffix that the name already has is replaced, not
+/// extended.
+pub(crate) fn make_column_names_unique<'a>(names: impl IntoIterator<Item = &'a mut String>) {
     let mut used_names: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
-    for column in columns {
-        let Some(name) = column.name.clone() else {
-            continue;
-        };
-        let base_name = strip_numbered_suffix(&name);
-        let mut candidate = name.clone();
+    for name in names {
+        let base_name = strip_numbered_suffix(name).to_string();
         let mut count = 0;
-        while !used_names.insert(candidate.to_lowercase()) {
+        while !used_names.insert(name.to_ascii_lowercase()) {
             count += 1;
-            candidate = format!("{base_name}:{count}");
+            *name = format!("{base_name}:{count}");
         }
-        column.name = Some(candidate);
     }
 }
 
+/// `name` without a `:N` suffix. As in SQLite, the part before the colon
+/// can be empty, so the base name of `:1` is the empty string.
 fn strip_numbered_suffix(name: &str) -> &str {
     let without_digits = name.trim_end_matches(|c: char| c.is_ascii_digit());
-    match without_digits.strip_suffix(':') {
-        Some(base_name) if !base_name.is_empty() => base_name,
-        _ => name,
-    }
+    without_digits.strip_suffix(':').unwrap_or(name)
 }
 
 impl JoinedTable {
@@ -3583,7 +3314,7 @@ impl JoinedTable {
     fn matches(&self, namespace: NamespaceRef, table_name: &str) -> bool {
         self.namespace == namespace
             && matches!(self.table, Table::BTree(_) | Table::Virtual(_))
-            && self.table.get_name().eq_ignore_ascii_case(table_name)
+            && self.table.name().eq_ignore_ascii_case(table_name)
     }
 
     /// Creates a new TableReference for a subquery from a SelectPlan.
@@ -3651,17 +3382,31 @@ impl JoinedTable {
             shared_materialization: false,
             materialize_hint,
         });
-        let table = Table::FromClauseSubquery(Arc::new(FromClauseSubquery {
-            name: identifier.clone(),
-            plan: Box::new(plan),
-            columns,
-            column_types,
-            parenthesized_join_columns: None,
-            result_columns_start_reg: None,
-            materialized_cursor_id: None,
-            cte,
-        }));
-        Ok(Self {
+        Ok(Self::new_from_clause_subquery(
+            identifier.clone(),
+            join_info,
+            internal_id,
+            FromClauseSubquery {
+                name: identifier,
+                plan: Box::new(plan),
+                columns,
+                column_types,
+                parenthesized_join_columns: None,
+                result_columns_start_reg: None,
+                materialized_cursor_id: None,
+                cte,
+            },
+        ))
+    }
+
+    pub fn new_from_clause_subquery(
+        identifier: String,
+        join_info: Option<JoinInfo>,
+        internal_id: TableInternalId,
+        subquery: FromClauseSubquery,
+    ) -> Self {
+        let table = Table::FromClauseSubquery(Arc::new(subquery));
+        Self {
             op: Operation::default_scan_for(&table),
             unmatched_right_rows_plan: None,
             table,
@@ -3676,7 +3421,7 @@ impl JoinedTable {
             indexed: None,
             plan_estimate: None,
             row_filter: None,
-        })
+        }
     }
 
     pub fn new_recursive_cte_input(
@@ -3768,22 +3513,40 @@ impl JoinedTable {
         normalized_expr: ast::Expr,
         columns_mask: ColumnUsedMask,
         may_be_null_row: bool,
+        proves_partial_index: bool,
     ) {
         if columns_mask.is_empty() {
             return;
         }
-        if self
+        if let Some(usage) = self
             .expression_index_usages
-            .iter()
-            .any(|usage| exprs_are_equivalent(&usage.normalized_expr, &normalized_expr))
+            .iter_mut()
+            .find(|usage| exprs_are_equivalent(&usage.normalized_expr, &normalized_expr))
         {
+            usage.only_proves_partial_index &= proves_partial_index;
             return;
         }
         self.expression_index_usages.push(ExpressionIndexUsage {
             normalized_expr: Box::new(normalized_expr),
             columns_mask,
             may_be_null_row,
+            only_proves_partial_index: proves_partial_index,
         });
+    }
+
+    /// Returns true if `term` can prove the predicate of a partial index on
+    /// this table. A term can prove it only if it filters this table's rows.
+    pub(crate) fn where_term_can_prove_partial_index(&self, term: &WhereTerm) -> bool {
+        let Some(join_info) = &self.join_info else {
+            return !term.origin.is_outer_join();
+        };
+        if join_info.is_full_outer() {
+            return false;
+        }
+        if join_info.is_outer() {
+            return term.origin.join_origin() == Some(JoinOrigin::Outer(self.internal_id));
+        }
+        true
     }
 
     /// Provided an index that may contain expression keys, remove any
@@ -3803,11 +3566,16 @@ impl JoinedTable {
             //   SELECT lower(name) FROM t;
             // Column `name` is not otherwise needed, so we can rely on the
             // expression value from the index and drop the table cursor.
-            let matches_where_clause = if let Some(idx_where_clause) = &index.where_clause {
-                exprs_are_equivalent(idx_where_clause, &usage.normalized_expr)
-            } else {
-                false
-            };
+            //
+            // A WHERE term that is the whole partial index WHERE expression
+            // is consumed when the index is used (see
+            // `partial_index_predicate_terms`), so it reads no columns. The
+            // expression is still evaluated anywhere else, such as inside
+            // `(c > 0) = 1`.
+            let matches_where_clause = usage.only_proves_partial_index
+                && index.where_clause.as_ref().is_some_and(|idx_where_clause| {
+                    exprs_are_equivalent(idx_where_clause, &usage.normalized_expr)
+                });
 
             let index_key_covers_columns = !usage.may_be_null_row
                 && index
@@ -3882,7 +3650,7 @@ impl JoinedTable {
                     // attached database can share a name with a materialized
                     // view in a different database.
                     let cursor_type = match resolver.with_schema(self.namespace.database_id, |s| {
-                        s.get_materialized_view(self.namespace.id, &btree.name)
+                        s.get_materialized_view(self.namespace.id, btree.name.as_str())
                     }) {
                         Some(view_mutex) => CursorType::MaterializedView(btree.clone(), view_mutex),
                         None => CursorType::BTreeTable(btree.clone()),
@@ -4387,7 +4155,14 @@ impl Aggregate {
             return &[];
         }
         match &self.original_expr {
-            ast::Expr::FunctionCall { order_by, .. } => order_by,
+            ast::Expr::FunctionCall {
+                order_by,
+                name: _name,
+                distinctness: _distinctness,
+                args: _args,
+                within_group: _within_group,
+                filter_over: _filter_over,
+            } => order_by,
             _ => &[],
         }
     }

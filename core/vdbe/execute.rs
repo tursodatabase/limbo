@@ -22,6 +22,7 @@ use crate::schema::alter_table::{
     rewrite_select_table_refs, rewrite_trigger_cmd_table_refs, rewrite_view_sql_for_column_rename,
     RewrittenView,
 };
+use crate::schema::ident::Ident;
 use crate::schema::{
     render_gencol_expr_sql_with_new_names, ForeignKey, Schema, Table, EXPR_INDEX_SENTINEL,
     SCHEMA_TABLE_NAME,
@@ -54,13 +55,13 @@ use crate::vdbe::affinity::{
 use crate::vdbe::hash_table::{
     HashEntry, HashInsertResult, HashTable, HashTableConfig, PendingHashInsert, DEFAULT_MEM_BUDGET,
 };
-use crate::vdbe::insn::{AlterColumnData, ConstraintInfo, InsertFlags};
-use crate::vdbe::metrics::{HashJoinMetrics, StatementMetrics};
+use crate::vdbe::insn::{AlterColumnData, ConstraintInfo, InsertFlags, TypeText};
+use crate::vdbe::metrics::HashJoinMetrics;
 use crate::vdbe::vacuum::VacuumInPlaceOpContext;
 use crate::vdbe::value::ComparisonOp;
 use crate::vdbe::{
-    registers_to_ref_values, DeferredSeekState, EndStatement, OpHashBuildState, OpHashProbeState,
-    StepResult, TxnCleanup, VacuumOpState, WriteBaseline,
+    record_column_type, registers_to_ref_values, DeferredSeekState, EndStatement, OpHashBuildState,
+    OpHashProbeState, StepResult, TxnCleanup, VacuumOpState, WriteBaseline,
 };
 use crate::vector::{
     vector1bit, vector32, vector32_sparse, vector64, vector8, vector_concat, vector_distance_cos,
@@ -175,12 +176,11 @@ use crate::vdbe::vacuum::{
 use crate::{
     function::JsonFunc, json, json::append_dbtype_as_jsonb, json::ensure_blob_arg_is_jsonb,
     json::get_json, json::is_json_valid, json::json_array, json::json_array_length,
-    json::json_arrow_extract, json::json_arrow_shift_extract, json::json_error_position,
-    json::json_extract, json::json_from_raw_bytes_agg, json::json_insert, json::json_object,
-    json::json_patch, json::json_quote, json::json_remove, json::json_replace, json::json_set,
-    json::json_type, json::jsonb, json::jsonb_array, json::jsonb_extract, json::jsonb_insert,
-    json::jsonb_object, json::jsonb_patch, json::jsonb_remove, json::jsonb_replace,
-    json::jsonb_set, json::raw_jsonb_element_len, json::Conv, vdbe::value::sqlite_text_prefix,
+    json::json_arrow_extract, json::json_arrow_shift_extract, json::json_edit,
+    json::json_error_position, json::json_extract, json::json_from_raw_bytes_agg,
+    json::json_object, json::json_patch, json::json_quote, json::json_remove, json::json_type,
+    json::jsonb, json::raw_jsonb_element_len, json::Conv, json::OutputVariant,
+    json::PathOperationMode, vdbe::value::sqlite_text_prefix,
 };
 
 use super::{Program, ProgramState, Register};
@@ -1046,7 +1046,7 @@ macro_rules! comparison_opcode {
                 Register::Value(rhs_value @ Value::Text(r)),
             ) = (&state.registers[*lhs], &state.registers[*rhs])
             {
-                if texts_compare_as_bytes(lhs_value, rhs_value, *flags, *collation) {
+                if texts_compare_as_bytes(lhs_value, rhs_value, *flags, collation) {
                     state.pc = if comparison_matches_order($op, l.as_str().cmp(r.as_str())) {
                         target_pc
                     } else {
@@ -1076,7 +1076,7 @@ macro_rules! comparison_opcode {
                     return Ok(InsnFunctionStepResult::Step);
                 }
             }
-            op_comparison_slow(state, *lhs, *rhs, target_pc, *flags, *collation, $op)
+            op_comparison_slow(state, *lhs, *rhs, target_pc, *flags, collation, $op)
         }
     };
 }
@@ -1101,9 +1101,9 @@ fn texts_compare_as_bytes(
     lhs: &Value,
     rhs: &Value,
     flags: crate::vdbe::insn::CmpInsFlags,
-    collation: CollationSeq,
+    collation: &CollationSeq,
 ) -> bool {
-    if collation != CollationSeq::BINARY {
+    if *collation != CollationSeq::BINARY {
         return false;
     }
     !flags.get_affinity().is_numeric()
@@ -1138,7 +1138,7 @@ fn op_comparison_slow(
     rhs: usize,
     target_pc: crate::vdbe::InsnReference,
     flags: crate::vdbe::insn::CmpInsFlags,
-    collation: CollationSeq,
+    collation: &CollationSeq,
     op: ComparisonOp,
 ) -> InsnResult {
     let null_eq = flags.has_nulleq();
@@ -1192,10 +1192,18 @@ fn op_comparison_slow(
     // converted values are only compared, and the registers keep their values:
     // other instructions read them too, such as the other uses of a constant,
     // or the record of a row that a CHECK constraint compares a column of.
-    let (new_lhs, new_rhs) = (
-        affinity.convert_for_compare(lhs_value),
-        affinity.convert_for_compare(rhs_value),
+    let converts_operands = !matches!(
+        collation,
+        CollationSeq::Type(ordering) if ordering.compares_operands_unconverted()
     );
+    let (new_lhs, new_rhs) = if converts_operands {
+        (
+            affinity.convert_for_compare(lhs_value),
+            affinity.convert_for_compare(rhs_value),
+        )
+    } else {
+        (None, None)
+    };
 
     let lhs_for_compare = new_lhs
         .as_ref()
@@ -2235,10 +2243,9 @@ fn op_column_fetch_pseudo(
         )).into());
     }
     if matches!(state.registers[content_reg], Register::Record(_)) {
-        if state
+        if !state
             .registers
-            .decode_record_columns(content_reg, column, dest..dest + 1)?
-            == 0
+            .decode_record_column(content_reg, column, dest)?
         {
             turso_debug_assert!(
                 false,
@@ -2737,7 +2744,7 @@ pub fn op_type_check(
                             "cannot store {} value in {} column {}.{}",
                             value_type,
                             col.ty_str,
-                            &table_reference.name,
+                            table_reference.name.as_str(),
                             col.name.as_deref().unwrap_or("")
                         )));
                     }
@@ -2832,7 +2839,7 @@ fn raised_in_trigger(error: LimboError) -> LimboError {
 }
 
 pub fn op_is_type(
-    _program: &Program,
+    program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
     _connection: &Arc<Connection>,
@@ -2841,12 +2848,25 @@ pub fn op_is_type(
     load_insn!(
         IsType {
             reg,
+            column,
             target_pc,
             value_type
         },
         insn
     );
-    let actual = state.registers[*reg].get_value().value_type();
+    let stored = match column {
+        Some((cursor_id, column)) => {
+            let cursor = must_be_btree_cursor!(*cursor_id, program.cursor_ref, state, "IsType")
+                .as_btree_mut();
+            match return_if_io!(state, cursor.record()) {
+                Some(record) => record_column_type(record.get_payload(), *column)?,
+                None => None,
+            }
+        }
+        None => None,
+    };
+    // A short record does not store the column; `reg` holds its default.
+    let actual = stored.unwrap_or_else(|| state.registers[*reg].get_value().value_type());
     // REAL columns can store integral values using integer serial types.
     if actual == ValueType::Null
         || actual == *value_type
@@ -3038,7 +3058,13 @@ pub fn op_array_decode(
     connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
-    load_insn!(ArrayDecode { reg }, insn);
+    load_insn!(
+        ArrayDecode {
+            reg,
+            element_output
+        },
+        insn
+    );
 
     let val = state.registers[*reg].get_value();
     if matches!(val, Value::Null) {
@@ -3048,7 +3074,9 @@ pub fn op_array_decode(
 
     let text = match val {
         Value::Blob(b) if b.is_empty() => "{}".to_string(),
-        Value::Blob(b) => serialize_array_from_blob(b, connection.dialect().as_ref())?,
+        Value::Blob(b) => {
+            serialize_array_from_blob(b, connection.dialect().as_ref(), *element_output)?
+        }
         _ => {
             // Not a blob — leave as-is (might be text from a function result)
             state.pc += 1;
@@ -3056,6 +3084,25 @@ pub fn op_array_decode(
         }
     };
     state.registers.set_text(*reg, Text::new(text))?;
+
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+pub fn op_value_output(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(ValueOutput { reg, output }, insn);
+
+    let val = state.registers[*reg].get_value();
+    if !matches!(val, Value::Null) {
+        let text = output(val)?;
+        state.registers.set_text(*reg, Text::new(text))?;
+    }
 
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
@@ -3074,6 +3121,7 @@ pub fn op_array_element(
             array_reg,
             index_reg,
             dest,
+            subscript: type_subscript,
         },
         insn
     );
@@ -3106,6 +3154,9 @@ pub fn op_array_element(
             },
             Err(_) => Value::Null,
         },
+        Value::Text(text) => (*type_subscript)
+            .and_then(|element_of| element_of(text.as_str(), *subscript))
+            .map_or(Value::Null, Value::build_text),
         _ => Value::Null,
     };
 
@@ -3546,7 +3597,7 @@ pub fn op_make_record<C, P>(
 
     // Serialize into the destination register's spent record buffer: per-row
     // paths become allocation-free once the buffer has grown to the row size.
-    let buf = state.registers.write(dest_reg).take_buf();
+    let buf = state.registers.take_record_buf(dest_reg);
     let regs = &state.registers[start_reg..start_reg + count];
     // Check before the record is written, because a record written with a NaN
     // cannot be undone: SQLite has no NaN, and reads the bits of one as NULL,
@@ -3559,10 +3610,7 @@ pub fn op_make_record<C, P>(
         "a NaN is about to be written to a record in a dialect that has no NaN"
     );
     let record = ImmutableRecord::build_from_registers(regs, buf)?;
-    state
-        .registers
-        .write(dest_reg)
-        .put_record_into_null_register(record);
+    state.registers.put_record(dest_reg, record);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -3889,22 +3937,6 @@ pub fn halt(
     // counted in n_active_root_statements here.
     let can_autocommit_now = state.can_autocommit_now(connection, true);
 
-    // Check if we're resuming from a FAIL commit I/O wait.
-    // If pending_fail_error is set, we were in the middle of committing partial changes
-    // for FAIL mode and need to continue the commit, then return the stored error.
-    if let Some(pending_error) = state.pending_fail_error.take() {
-        match program.commit_txn(connection, pager.clone(), state, mv_store.as_ref(), false)? {
-            IOResult::Done(_) => {
-                index_method_on_transaction_committed_all(state, connection);
-                return Err(pending_error.into());
-            }
-            IOResult::IO(io) => {
-                state.pending_fail_error = Some(pending_error); // put it back and wait
-                return Ok(state.suspend_on_io(io));
-            }
-        }
-    }
-
     if err_code > 0 {
         vtab_rollback_all(connection)?;
     }
@@ -3953,50 +3985,10 @@ pub fn halt(
         if let Some(resolve_type) = on_error {
             return Err(LimboError::Raise(resolve_type, Box::new(error)).into());
         }
-        // For FAIL mode with autocommit, commit partial changes before returning error.
-        // This matches SQLite behavior where FAIL keeps changes made before the error.
-        // Note: ON CONFLICT FAIL does NOT apply to FK violations, so we check for those first.
-        if program.resolve_type == ResolveType::Fail && can_autocommit_now {
-            // Check for immediate FK violations - FK errors don't respect ON CONFLICT
-            if connection.foreign_keys_enabled()
-                && state.get_fk_immediate_violations_during_stmt() > 0
-            {
-                return Err(state.immediate_foreign_key_error().into());
-            }
-
-            // Maintain materialized views with the kept rows and stage every
-            // custom index before releasing the statement savepoint, then
-            // commit the partial FAIL changes. Yielding for
-            // I/O here is safe because Halt is re-entrant: the whole opcode
-            // runs again on resume, recomputes the same outcome from the same
-            // registers, and `pending_fail_error` carries the decided error
-            // across resumes further down. `halt_in_progress` keeps
-            // interrupt, deadline, and progress-handler requests from
-            // replacing the outcome while the staged work is in flight.
-            return_if_io!(
-                state,
-                program.maintain_views_for_kept_changes(state, connection, pager)
-            );
-            vtab_commit_all(connection)?;
-            return_if_io!(state, index_method_stage_statement_all(state));
-            state.end_statement(connection, pager, EndStatement::ReleaseSavepoint)?;
-
-            // Commit the transaction with partial changes
-            match program.commit_txn(connection, pager.clone(), state, mv_store.as_ref(), false)? {
-                IOResult::Done(_) => {
-                    index_method_on_transaction_committed_all(state, connection);
-                    return Err(error.into());
-                }
-                IOResult::IO(io) => {
-                    // store the error for reentrancy
-                    state.pending_fail_error = Some(error);
-                    return Ok(state.suspend_on_io(io));
-                }
-            }
-        }
-
-        // For non-FAIL modes (or non-autocommit), just return the error.
-        // abort() will handle rollback based on resolve_type.
+        // abort() applies the resolve type. A FAIL error keeps the changes
+        // made before it, unless a foreign key violation replaces it, and the
+        // dispatch loop commits them in autocommit mode (see
+        // `Program::finish_pending_fail`).
         return Err(error.into());
     }
 
@@ -4006,19 +3998,20 @@ pub fn halt(
         can_autocommit_now
     );
 
-    // Check for immediate foreign key violations.
-    // Any immediate violation causes the statement subtransaction to roll back.
-    if connection.foreign_keys_enabled() && state.get_fk_immediate_violations_during_stmt() > 0 {
-        return Err(state.immediate_foreign_key_error().into());
-    }
-
     if program.is_trigger_subprogram() {
         // Trigger statements are cached and reset before the next firing.
         // Stage their index-method writes now so reset cannot drop pending
         // work from an earlier row in the parent statement. The parent still
-        // owns the statement savepoint and the final transaction outcome.
+        // owns the statement savepoint, the immediate FK counter check, and
+        // the final transaction outcome.
         return_if_io!(state, index_method_stage_statement_all(state));
         return Ok(InsnFunctionStepResult::Done);
+    }
+
+    // Check for immediate foreign key violations.
+    // Any immediate violation causes the statement subtransaction to roll back.
+    if connection.foreign_keys_enabled() && state.get_fk_immediate_violations_during_stmt() > 0 {
+        return Err(state.immediate_foreign_key_error().into());
     }
 
     // Maintain materialized views before releasing this write statement's
@@ -4055,30 +4048,8 @@ pub fn halt(
             }
         }
         if can_autocommit_now {
-            vtab_commit_all(connection)?;
-            return_if_io!(state, index_method_stage_statement_all(state));
-            state.end_statement(connection, pager, EndStatement::ReleaseSavepoint)?;
-            // Sequence backing-table compaction and sqlite_sequence sync
-            // are emitted as straight-line bytecode inside the
-            // nextval / advance_past / setval translators
-            // (`core/translate/sequence.rs`,
-            // `core/translate/expr/functions.rs`). By the time we reach
-            // the commit the backing tables are already single-row and
-            // `sqlite_sequence` is already in sync, so the commit does
-            // not invoke a sequence flush — keeping op_halt within the
-            // vdbe async contract.
-            let result =
-                program.commit_txn(connection, pager.clone(), state, mv_store.as_ref(), false);
-            let result = state.done_or_suspend(result);
-            // Apply deferred CDC state and reset CDC txn ID after successful commit
-            if matches!(result, Ok(InsnFunctionStepResult::Done)) {
-                index_method_on_transaction_committed_all(state, connection);
-                if let Some(cdc_info) = state.pending_cdc_info.take() {
-                    connection.set_capture_data_changes_info(cdc_info);
-                }
-                connection.set_cdc_transaction_id(-1);
-            }
-            result
+            let result = program.commit_kept_changes(state, connection, pager);
+            state.done_or_suspend(result)
         } else {
             // Another root statement may own the implicit autocommit
             // transaction. This statement can finish, but must not commit or
@@ -4460,7 +4431,7 @@ pub fn op_halt(
     // (used by RAISE with expression-based error messages). Each statement
     // ends with a Halt, so the static description is borrowed, not copied.
     let desc = if let Some(reg) = description_reg {
-        std::borrow::Cow::Owned(state.registers[*reg].get_value().to_string())
+        std::borrow::Cow::Owned(state.registers[*reg as usize].get_value().to_string())
     } else {
         std::borrow::Cow::Borrowed(description.as_str())
     };
@@ -5432,7 +5403,12 @@ pub fn op_transaction_inner(
                                 WriteBaseline::capture(mv_store.as_deref(), connection, &pager);
                         }
                     }
-                    if is_main_db && in_explicit_txn && state.has_stmt_transaction {
+                    // A write to an attached or temp database opens its
+                    // statement savepoint above as well. Without this, an error
+                    // such as SQLITE_FULL that error_forces_txn_rollback lists
+                    // would roll back the whole transaction instead of only
+                    // this statement.
+                    if in_explicit_txn && state.has_stmt_transaction {
                         state.auto_txn_cleanup = TxnCleanup::RollbackSavepoint;
                     }
                 }
@@ -5710,19 +5686,10 @@ pub fn op_auto_commit(
     };
 
     if mv_store.is_none() {
-        pager.clear_savepoints()?;
-        // Non-main pagers (temp + attached) accumulate savepoints from the
-        // mirror path; they're not cleared by the main pager's commit/
-        // rollback. Without this, a stale savepoint with the same name from
-        // a previous transaction can be matched by a future ROLLBACK TO and
-        // undo unrelated pages. See fuzz regression in
-        // `named_savepoint_differential_fuzz`.
-        conn.with_all_attached_pagers_with_index(|pagers| -> Result<()> {
-            for (_, attached_pager) in pagers {
-                attached_pager.clear_savepoints()?;
-            }
-            Ok(())
-        })?;
+        // A stale savepoint with the same name from a previous transaction
+        // can be matched by a future ROLLBACK TO and undo unrelated pages.
+        // See fuzz regression in `named_savepoint_differential_fuzz`.
+        conn.clear_pager_savepoints(pager)?;
     }
 
     // Clear deferred FK counters only after FINAL success of COMMIT/ROLLBACK.
@@ -6169,16 +6136,21 @@ impl Default for OpProgramState {
 
 fn finish_subprogram(
     connection: &Arc<Connection>,
-    parent_metrics: &mut StatementMetrics,
+    parent_state: &mut ProgramState,
     statement: &mut Statement,
     is_trigger: bool,
     subprogram_aborted: bool,
     saved_last_insert_rowid: Option<i64>,
     saved_changes_value: Option<i64>,
 ) {
+    // Move the shared statement-level immediate FK counter back to the parent
+    // before the subprogram is cached or dropped.
+    let (fk_count, fk_violation) = statement.take_fk_immediate_violations();
+    parent_state.set_fk_immediate_violations(fk_count, fk_violation);
+
     // Add the subprogram's counters to the parent's now, because the parent
     // drops its cached subprogram statements when it is reset.
-    parent_metrics.merge(&statement.metrics());
+    parent_state.metrics.merge(&statement.metrics());
     statement.reset_metrics();
 
     let pending_changes = statement.n_total_change();
@@ -6301,6 +6273,12 @@ pub fn op_program(
                     statement.bind_at(param_index, value)?;
                 }
 
+                // Move the parent statement's immediate FK violation counter
+                // into the subprogram so FK actions and triggers decrement and
+                // increment the same statement counter as SQLite's Vdbe.
+                let (fk_count, fk_violation) = state.take_fk_immediate_violations();
+                statement.set_fk_immediate_violations(fk_count, fk_violation);
+
                 *state.active_op_state.program() = OpProgramState::Step {
                     is_trigger,
                     statement,
@@ -6350,7 +6328,7 @@ pub fn op_program(
                                 // The subprogram already aborted itself when it stopped.
                                 finish_subprogram(
                                     connection,
-                                    &mut state.metrics,
+                                    state,
                                     &mut statement,
                                     is_trigger,
                                     true,
@@ -6369,15 +6347,15 @@ pub fn op_program(
                                 return Err(LimboError::Busy.into());
                             }
                         },
-                        Err(
-                            error
-                            @ (LimboError::Constraint(_) | LimboError::ConstraintViolation(_)),
-                        ) if !error.is_foreign_key_constraint() => {
+                        Err(error)
+                            if error.is_constraint_failure()
+                                && !error.is_foreign_key_constraint() =>
+                        {
                             if program.resolve_type != ResolveType::Ignore {
                                 subprogram_aborted = true;
                                 finish_subprogram(
                                     connection,
-                                    &mut state.metrics,
+                                    state,
                                     &mut statement,
                                     is_trigger,
                                     subprogram_aborted,
@@ -6398,7 +6376,7 @@ pub fn op_program(
                             subprogram_aborted = true;
                             finish_subprogram(
                                 connection,
-                                &mut state.metrics,
+                                state,
                                 &mut statement,
                                 is_trigger,
                                 subprogram_aborted,
@@ -6411,7 +6389,7 @@ pub fn op_program(
                 }
                 finish_subprogram(
                     connection,
-                    &mut state.metrics,
+                    state,
                     &mut statement,
                     is_trigger,
                     subprogram_aborted,
@@ -6488,7 +6466,7 @@ pub(super) fn abort_active_subprogram(
         let result = statement.abort_subprogram(err);
         finish_subprogram(
             connection,
-            &mut state.metrics,
+            state,
             &mut statement,
             is_trigger,
             true,
@@ -6578,7 +6556,7 @@ pub fn op_row_data(
 
     // Copy the row into the destination register's spent record buffer: one
     // payload copy, no allocation once the buffer has grown to the row size.
-    let buf = state.registers.write(*dest).take_buf();
+    let buf = state.registers.take_record_buf(*dest);
     let record = {
         let cursor_ref = must_be_btree_cursor!(*cursor_id, program.cursor_ref, state, "RowData");
         let cursor = cursor_ref.as_btree_mut();
@@ -6591,10 +6569,7 @@ pub fn op_row_data(
 
         ImmutableRecord::copy_payload(record.get_payload(), buf)?
     };
-    state
-        .registers
-        .write(*dest)
-        .put_record_into_null_register(record);
+    state.registers.put_record(*dest, record);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -6979,6 +6954,14 @@ pub fn op_seek(
         op,
     ) {
         Ok(SeekInternalResult::Found) => {
+            if op.eq_only() {
+                let cursor = state.get_cursor(*cursor_id);
+                let cursor = cursor.as_btree_mut() as &mut dyn Any;
+                if let Some(mvcc_cursor) = cursor.downcast_mut::<MvCursor>() {
+                    // The loop of this seek ends at the first key past the seek key.
+                    mvcc_cursor.keep_eq_bound();
+                }
+            }
             state.metrics.search_count = state.metrics.search_count.wrapping_add(1);
             state.pc += 1;
             Ok(InsnFunctionStepResult::Step)
@@ -7601,7 +7584,7 @@ pub fn op_decr_jump_zero<C, P>(
             }
         }
         Register::Value(_) | Register::Record(_) => {
-            bail_constraint_error!("datatype mismatch");
+            return crate::error::cold_return(Err(LimboError::DatatypeMismatch.into()));
         }
         Register::Aggregate(_) => {
             mark_unlikely();
@@ -7817,7 +7800,7 @@ fn update_agg_payload(
     arg: &Value,                // first argument
     maybe_arg2: Option<&Value>, // for GroupConcat/StringAgg, JsonGroupObject/JsonbGroupObject,
     payload: &mut crate::alloc::Vec<Value>,
-    collation: CollationSeq,
+    collation: &CollationSeq,
     counts_infinite_inputs: bool,
 ) -> Result<()> {
     match func {
@@ -8518,7 +8501,7 @@ fn finalize_agg_payload(
     func: &AggFunc,
     payload: &mut [Value],
     take_first: bool,
-    collation: Option<CollationSeq>,
+    collation: Option<&CollationSeq>,
 ) -> Result<Value> {
     let val = match func {
         AggFunc::Count | AggFunc::Count0 => payload[0].clone(),
@@ -8713,13 +8696,16 @@ fn first_payload_value(payload: &mut [Value], take: bool) -> Value {
 /// Most frequent value of an ordered set (`mode() WITHIN GROUP (ORDER BY x)`).
 /// Ties are broken by the smallest value, matching PostgreSQL (the first value the
 /// ascending ordering would return).
-fn ordered_set_collation(func: &AggFunc, collation: Option<CollationSeq>) -> Result<CollationSeq> {
+fn ordered_set_collation<'a>(
+    func: &AggFunc,
+    collation: Option<&'a CollationSeq>,
+) -> Result<&'a CollationSeq> {
     collation.ok_or_else(|| {
         LimboError::InternalError(format!("{func}() was finalized without a collation"))
     })
 }
 
-fn ordered_set_mode(values: &[Value], collation: CollationSeq) -> Value {
+fn ordered_set_mode(values: &[Value], collation: &CollationSeq) -> Value {
     // NULLs were already dropped at step time.
     let mut sorted: Vec<Value> = values.to_vec();
     sorted.sort_by(|a, b| collation.compare(a.as_value_ref(), b.as_value_ref()));
@@ -8777,7 +8763,7 @@ fn ordered_set_percentile_cont(values: &[Value], fraction: f64) -> Value {
 /// Discrete percentile of an ordered set: returns the actual element (in its original
 /// type) at the position PostgreSQL would select — the smallest value whose cumulative
 /// distribution (`row / n`) is at least `fraction`.
-fn ordered_set_percentile_disc(values: &[Value], fraction: f64, collation: CollationSeq) -> Value {
+fn ordered_set_percentile_disc(values: &[Value], fraction: f64, collation: &CollationSeq) -> Value {
     let mut sorted: Vec<Value> = values.to_vec();
     sorted.sort_by(|a, b| collation.compare(a.as_value_ref(), b.as_value_ref()));
     let n = sorted.len();
@@ -9788,8 +9774,8 @@ pub fn op_agg_step(
         match agg {
             AggFunc::Sum | AggFunc::Total => {
                 if let Register::Value(Value::Numeric(arg)) = state.registers[data.col] {
-                    if let Register::Aggregate(AggContext::Builtin(payload)) =
-                        &mut *state.registers.write(data.acc_reg)
+                    if let Some(AggContext::Builtin(payload)) =
+                        state.registers.aggregate_mut(data.acc_reg)
                     {
                         // payload[2] is the approx flag and payload[3] the overflow flag.
                         match (arg, payload.as_mut_slice()) {
@@ -9851,8 +9837,8 @@ pub fn op_agg_step(
                         }
                         Numeric::Integer(_) => None,
                     };
-                    if let (Some(arg), Register::Aggregate(AggContext::Builtin(payload))) =
-                        (arg, &mut *state.registers.write(data.acc_reg))
+                    if let (Some(arg), Some(AggContext::Builtin(payload))) =
+                        (arg, state.registers.aggregate_mut(data.acc_reg))
                     {
                         if let [Value::Numeric(Numeric::Float(acc)), Value::Numeric(Numeric::Float(r_err)), Value::Numeric(Numeric::Integer(count)), ..] =
                             payload.as_mut_slice()
@@ -9881,8 +9867,8 @@ pub fn op_agg_step(
                         _ => None,
                     }
                 };
-                if let (Some(counts), Register::Aggregate(AggContext::Builtin(payload))) =
-                    (counts, &mut *state.registers.write(data.acc_reg))
+                if let (Some(counts), Some(AggContext::Builtin(payload))) =
+                    (counts, state.registers.aggregate_mut(data.acc_reg))
                 {
                     if let [Value::Numeric(Numeric::Integer(count))] = payload.as_mut_slice() {
                         if !counts {
@@ -9919,17 +9905,12 @@ fn op_agg_step_min_max(
     connection: &Connection,
     is_max: bool,
 ) -> InsnResult {
-    let keeps_best = {
-        let mut registers = state.registers.write_disjoint([data.col, data.acc_reg]);
-        match registers.as_mut().map(|r| &mut **r) {
-            Ok([Register::Value(arg), Register::Aggregate(AggContext::Builtin(payload))]) => {
-                match payload.first_mut() {
-                    Some(best) => Some(step_min_max(is_max, arg, best, data.collation)?),
-                    None => None,
-                }
-            }
-            _ => None,
-        }
+    let keeps_best = match state.registers.read_and_aggregate(data.col, data.acc_reg) {
+        Some((Register::Value(arg), AggContext::Builtin(payload))) => match payload.first_mut() {
+            Some(best) => Some(step_min_max(is_max, arg, best, &data.collation)?),
+            None => None,
+        },
+        _ => None,
     };
     if let Some(keeps_best) = keeps_best {
         if let Some(reg) = data.minmax_keeps_best_reg {
@@ -9955,7 +9936,7 @@ fn step_min_max(
     is_max: bool,
     arg: &Value,
     best: &mut Value,
-    collation: CollationSeq,
+    collation: &CollationSeq,
 ) -> Result<bool> {
     // Two integers under a text collation compare as integers, and the copy
     // of an integer does not allocate.
@@ -10049,8 +10030,6 @@ fn op_agg_step_slow(
         *state.registers.write(*acc_reg) = Register::Aggregate(AggContext::Builtin(payload));
     }
 
-    let collation = *collation;
-
     // Step the aggregate
     match func {
         AggFunc::External(_) => {
@@ -10123,7 +10102,7 @@ fn step_builtin_agg(
     acc_slot: &mut Register,
     acc_reg: usize,
     arg2: Option<&Value>,
-    collation: CollationSeq,
+    collation: &CollationSeq,
     connection: &Connection,
 ) -> Result<()> {
     let arg = arg_reg.get_value();
@@ -10168,13 +10147,13 @@ pub fn op_agg_final(
             register,
             func,
             collation,
-        } => (*register, *register, func, *collation),
+        } => (*register, *register, func, collation),
         Insn::AggValue {
             acc_reg,
             dest_reg,
             func,
             collation,
-        } => (*acc_reg, *dest_reg, func, *collation),
+        } => (*acc_reg, *dest_reg, func, collation),
         _ => unreachable!("unexpected Insn {:?}", insn),
     };
 
@@ -10210,7 +10189,12 @@ pub fn op_agg_final(
                     }
                     // A result that replaces the accumulator can take the
                     // first payload value: the payload is not used again.
-                    _ => finalize_agg_payload(func, payload, acc_reg == dest_reg, collation)?,
+                    _ => finalize_agg_payload(
+                        func,
+                        payload,
+                        acc_reg == dest_reg,
+                        collation.as_ref(),
+                    )?,
                 },
             };
             value.check_length_limit()?;
@@ -10319,7 +10303,7 @@ pub fn op_sorter_open(
     for (ord, coll, nulls) in order_collations_nulls.iter() {
         // Preallocated for every ORDER BY term above, so these pushes cannot grow the vectors.
         order.push(*ord);
-        collations.push(*coll);
+        collations.push(coll.clone());
         nulls_orders.push(*nulls);
     }
     let temp_store = connection.get_temp_store();
@@ -10378,7 +10362,7 @@ pub fn op_sorter_data<C, P>(
     }
     // Move the record into the content register with no allocation or copy;
     // the register's spent buffer seeds the sorter's next row.
-    let buf = state.registers.write(*dest_reg).take_buf();
+    let buf = state.registers.take_record_buf(*dest_reg);
     let record = {
         let cursor = state.get_cursor(*cursor_id);
         cursor
@@ -10386,10 +10370,7 @@ pub fn op_sorter_data<C, P>(
             .take_current(buf)
             .expect("sorter record checked above")
     };
-    state
-        .registers
-        .write(*dest_reg)
-        .put_record_into_null_register(record);
+    state.registers.put_record(*dest_reg, record);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -10724,6 +10705,8 @@ pub fn op_function(
         },
         insn
     );
+    let start_reg = &(*start_reg as usize);
+    let dest = &(*dest as usize);
     let arg_count = func.arg_count;
 
     match &func.func {
@@ -10754,39 +10737,24 @@ pub fn op_function(
                 let reg_values =
                     registers_to_ref_values(&state.registers[*start_reg..*start_reg + arg_count]);
 
-                let json_func = match json_func {
-                    JsonFunc::JsonArray => json_array,
-                    JsonFunc::JsonObject => json_object,
-                    JsonFunc::JsonbArray => jsonb_array,
-                    JsonFunc::JsonbObject => jsonb_object,
+                let json_result = match json_func {
+                    JsonFunc::JsonArray => json_array(reg_values, OutputVariant::ElementType),
+                    JsonFunc::JsonObject => json_object(reg_values, OutputVariant::String),
+                    JsonFunc::JsonbArray => json_array(reg_values, OutputVariant::Binary),
+                    JsonFunc::JsonbObject => json_object(reg_values, OutputVariant::Binary),
                     _ => unreachable!(),
                 };
-                let json_result = json_func(reg_values);
 
                 match json_result {
                     Ok(json) => state.registers.set_value(*dest, json),
                     Err(e) => return Err(e.into()),
                 }
             }
-            JsonFunc::JsonExtract => {
-                let result = match arg_count {
-                    0 => Ok(Value::Null),
-                    _ => {
-                        let val = &state.registers[*start_reg];
-                        let reg_values = registers_to_ref_values(
-                            &state.registers[*start_reg + 1..*start_reg + arg_count],
-                        );
-
-                        json_extract(val.get_value(), reg_values, &state.json_cache)
-                    }
+            JsonFunc::JsonExtract | JsonFunc::JsonbExtract => {
+                let container_output = match json_func {
+                    JsonFunc::JsonbExtract => OutputVariant::Binary,
+                    _ => OutputVariant::ElementType,
                 };
-
-                match result {
-                    Ok(json) => state.registers.set_value(*dest, json),
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            JsonFunc::JsonbExtract => {
                 let result = match arg_count {
                     0 => Ok(Value::Null),
                     _ => {
@@ -10795,7 +10763,12 @@ pub fn op_function(
                             &state.registers[*start_reg + 1..*start_reg + arg_count],
                         );
 
-                        jsonb_extract(val.get_value(), reg_values, &state.json_cache)
+                        json_extract(
+                            val.get_value(),
+                            reg_values,
+                            &state.json_cache,
+                            container_output,
+                        )
                     }
                 };
 
@@ -10866,89 +10839,65 @@ pub fn op_function(
                     .registers
                     .set_value(*dest, is_json_valid(json_value.get_value(), flags_value)?);
             }
-            JsonFunc::JsonPatch => {
+            JsonFunc::JsonPatch | JsonFunc::JsonbPatch => {
                 assert_eq!(arg_count, 2);
                 assert!(*start_reg + 1 < state.registers.len());
+                let output = match json_func {
+                    JsonFunc::JsonbPatch => OutputVariant::Binary,
+                    _ => OutputVariant::String,
+                };
                 let target = &state.registers[*start_reg];
                 let patch = &state.registers[*start_reg + 1];
                 state.registers.set_value(
                     *dest,
-                    json_patch(target.get_value(), patch.get_value(), &state.json_cache)?,
+                    json_patch(
+                        target.get_value(),
+                        patch.get_value(),
+                        &state.json_cache,
+                        output,
+                    )?,
                 );
             }
-            JsonFunc::JsonbPatch => {
-                assert_eq!(arg_count, 2);
-                assert!(*start_reg + 1 < state.registers.len());
-                let target = &state.registers[*start_reg];
-                let patch = &state.registers[*start_reg + 1];
-                state.registers.set_value(
-                    *dest,
-                    jsonb_patch(target.get_value(), patch.get_value(), &state.json_cache)?,
-                );
-            }
-            JsonFunc::JsonRemove => {
+            JsonFunc::JsonRemove | JsonFunc::JsonbRemove => {
+                let output = match json_func {
+                    JsonFunc::JsonbRemove => OutputVariant::Binary,
+                    _ => OutputVariant::String,
+                };
                 let json = json_remove(
                     registers_to_ref_values(&state.registers[*start_reg..*start_reg + arg_count]),
                     &state.json_cache,
+                    output,
                 )?;
                 state.registers.set_value(*dest, json);
             }
-            JsonFunc::JsonbRemove => {
-                let json = jsonb_remove(
-                    registers_to_ref_values(&state.registers[*start_reg..*start_reg + arg_count]),
-                    &state.json_cache,
-                )?;
-                state.registers.set_value(*dest, json);
-            }
-            JsonFunc::JsonReplace => {
+            JsonFunc::JsonSet
+            | JsonFunc::JsonbSet
+            | JsonFunc::JsonReplace
+            | JsonFunc::JsonbReplace
+            | JsonFunc::JsonInsert
+            | JsonFunc::JsonbInsert => {
+                use OutputVariant::{Binary, String};
+                use PathOperationMode::{InsertNew, ReplaceExisting, Upsert};
+                let (name, mode, output) = match json_func {
+                    JsonFunc::JsonSet => ("json_set", Upsert, String),
+                    JsonFunc::JsonbSet => ("json_set", Upsert, Binary),
+                    JsonFunc::JsonReplace => ("json_replace", ReplaceExisting, String),
+                    JsonFunc::JsonbReplace => ("json_replace", ReplaceExisting, Binary),
+                    JsonFunc::JsonInsert => ("json_insert", InsertNew, String),
+                    JsonFunc::JsonbInsert => ("json_insert", InsertNew, Binary),
+                    _ => unreachable!(),
+                };
                 if arg_count % 2 == 0 {
-                    return Err(LimboError::SqlError(
-                        "json_replace() needs an odd number of arguments".to_string(),
-                    )
+                    return Err(LimboError::SqlError(format!(
+                        "{name}() needs an odd number of arguments"
+                    ))
                     .into());
                 }
-                let json = json_replace(
+                let json = json_edit(
                     registers_to_ref_values(&state.registers[*start_reg..*start_reg + arg_count]),
                     &state.json_cache,
-                )?;
-                state.registers.set_value(*dest, json);
-            }
-            JsonFunc::JsonbReplace => {
-                if arg_count % 2 == 0 {
-                    return Err(LimboError::SqlError(
-                        "json_replace() needs an odd number of arguments".to_string(),
-                    )
-                    .into());
-                }
-                let json = jsonb_replace(
-                    registers_to_ref_values(&state.registers[*start_reg..*start_reg + arg_count]),
-                    &state.json_cache,
-                )?;
-                state.registers.set_value(*dest, json);
-            }
-            JsonFunc::JsonInsert => {
-                if arg_count % 2 == 0 {
-                    return Err(LimboError::SqlError(
-                        "json_insert() needs an odd number of arguments".to_string(),
-                    )
-                    .into());
-                }
-                let json = json_insert(
-                    registers_to_ref_values(&state.registers[*start_reg..*start_reg + arg_count]),
-                    &state.json_cache,
-                )?;
-                state.registers.set_value(*dest, json);
-            }
-            JsonFunc::JsonbInsert => {
-                if arg_count % 2 == 0 {
-                    return Err(LimboError::SqlError(
-                        "json_insert() needs an odd number of arguments".to_string(),
-                    )
-                    .into());
-                }
-                let json = jsonb_insert(
-                    registers_to_ref_values(&state.registers[*start_reg..*start_reg + arg_count]),
-                    &state.json_cache,
+                    mode,
+                    output,
                 )?;
                 state.registers.set_value(*dest, json);
             }
@@ -10978,40 +10927,6 @@ pub fn op_function(
 
                 let json_str = get_json(json_value.get_value(), Some(indent))?;
                 state.registers.set_value(*dest, json_str);
-            }
-            JsonFunc::JsonSet => {
-                if arg_count % 2 == 0 {
-                    return Err(LimboError::SqlError(
-                        "json_set() needs an odd number of arguments".to_string(),
-                    )
-                    .into());
-                }
-                let reg_values =
-                    registers_to_ref_values(&state.registers[*start_reg..*start_reg + arg_count]);
-
-                let json_result = json_set(reg_values, &state.json_cache);
-
-                match json_result {
-                    Ok(json) => state.registers.set_value(*dest, json),
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            JsonFunc::JsonbSet => {
-                if arg_count % 2 == 0 {
-                    return Err(LimboError::SqlError(
-                        "json_set() needs an odd number of arguments".to_string(),
-                    )
-                    .into());
-                }
-                let reg_values =
-                    registers_to_ref_values(&state.registers[*start_reg..*start_reg + arg_count]);
-
-                let json_result = jsonb_set(reg_values, &state.json_cache);
-
-                match json_result {
-                    Ok(json) => state.registers.set_value(*dest, json),
-                    Err(e) => return Err(e.into()),
-                }
             }
             JsonFunc::JsonQuote => {
                 let json_value = &state.registers[*start_reg];
@@ -11108,7 +11023,7 @@ pub fn op_function(
                 io: pager.io.as_ref(),
                 clock: &clock,
                 statement_times: Cell::from_mut(&mut state.statement_times),
-                collation: func.collation,
+                collation: &func.collation,
             };
             let value = connection.dialect_ref().call_scalar(
                 &context,
@@ -11181,7 +11096,7 @@ pub fn op_function(
                 io: pager.io.as_ref(),
                 clock: &clock,
                 statement_times: Cell::from_mut(&mut state.statement_times),
-                collation: func.collation,
+                collation: &func.collation,
             };
             let value = return_if_io!(
                 state,
@@ -11315,21 +11230,30 @@ pub fn op_function(
                     // Only the renamed table's own automatic indexes embed its
                     // name. Another table can share the prefix (`t` and `t_x`),
                     // so its `sqlite_autoindex_t_x_1` must stay untouched.
+                    // The old name comes from the statement, so compare it
+                    // with the `name` and `tbl_name` columns without case,
+                    // as SQLite does (`tbl_name=%Q COLLATE nocase` in
+                    // alter.c). Like SQLite, store the new name as the
+                    // statement wrote it.
                     let renamed_autoindex = if normalize_ident(&tbl_name) == rename_from {
-                        crate::util::renamed_automatic_index_name(&name, &rename_from, &rename_to)
+                        crate::util::renamed_automatic_index_name(
+                            &normalize_ident(&name),
+                            &rename_from,
+                            original_rename_to.as_str(),
+                        )
                     } else {
                         None
                     };
                     let new_name = if let Some(index_name) = renamed_autoindex {
                         index_name
-                    } else if name == rename_from {
-                        rename_to.clone()
+                    } else if normalize_ident(&name) == rename_from {
+                        original_rename_to.to_string()
                     } else {
                         name
                     };
 
-                    let new_tbl_name = if tbl_name == rename_from {
-                        rename_to.clone()
+                    let new_tbl_name = if normalize_ident(&tbl_name) == rename_from {
+                        original_rename_to.to_string()
                     } else {
                         tbl_name
                     };
@@ -11871,16 +11795,12 @@ pub fn op_function(
                                         }
                                     }
                                     for col in &mut columns {
-                                        let _before = fk_updated;
-                                        let mut local_col = col.clone();
-                                        rewrite_column_level_fk_parent_columns_if_needed(
-                                            &mut local_col,
+                                        if rewrite_column_level_fk_parent_columns_if_needed(
+                                            col,
                                             &table,
                                             &rename_from,
                                             column_def.col_name.as_str(),
-                                        );
-                                        if local_col != *col {
-                                            *col = local_col;
+                                        ) {
                                             fk_updated = true;
                                         }
                                     }
@@ -12154,11 +12074,10 @@ pub fn op_yield(
         insn
     );
     let next_pc = (state.pc + 1) as i64;
-    let mut yield_register = state.registers.write(*yield_reg);
-    let Register::Value(Value::Numeric(Numeric::Integer(pc_slot))) = &mut *yield_register else {
+    let Some(pc_slot) = state.registers.int_mut(*yield_reg) else {
         unreachable!(
             "yield_reg {} contains non-integer value: {:?}",
-            *yield_reg, yield_register
+            *yield_reg, state.registers[*yield_reg]
         );
     };
     // Only EndCoroutine adds to this list, so it is usually empty. The
@@ -12177,22 +12096,18 @@ pub fn op_yield(
     *pc_slot = next_pc;
     state.pc = pc;
 
-    drop(yield_register);
-
     // Strip JSON subtypes from co-routine output columns so they do not
     // survive the subquery boundary, matching SQLite's OP_Copy P5=0x0002.
     // subtype_clear_count > 0 only for coroutine body yields.
     #[cfg(feature = "json")]
     if *subtype_clear_count > 0 {
         use crate::types::TextSubtype;
-        for reg in &mut *state
+        for text in state
             .registers
-            .write(*subtype_clear_start_reg..*subtype_clear_start_reg + *subtype_clear_count)
+            .texts_mut(*subtype_clear_start_reg..*subtype_clear_start_reg + *subtype_clear_count)
         {
-            if let Register::Value(Value::Text(text)) = reg {
-                if text.subtype == TextSubtype::Json {
-                    text.subtype = TextSubtype::Text;
-                }
+            if text.subtype == TextSubtype::Json {
+                text.subtype = TextSubtype::Text;
             }
         }
     }
@@ -12247,11 +12162,12 @@ fn change_log_route(
         return Ok(None);
     }
     let Some((namespace, _)) =
-        schema.btree_table_with_root(&cursor_table.name, cursor_table.root_page)
+        schema.btree_table_with_root(cursor_table.name.as_str(), cursor_table.root_page)
     else {
         return Ok(None);
     };
-    let dependent_views = schema.get_dependent_materialized_views(namespace, &cursor_table.name);
+    let dependent_views =
+        schema.get_dependent_materialized_views(namespace, cursor_table.name.as_str());
     if dependent_views.is_empty() {
         return Ok(None);
     }
@@ -12259,10 +12175,10 @@ fn change_log_route(
     // descriptor that includes the trailing weight column. Resolve the bound
     // cursor back to the schema-owned descriptor so change capture always
     // deals in the relation's logical row shape.
-    let Some(table) = schema.get_btree_table(namespace, &cursor_table.name) else {
+    let Some(table) = schema.get_btree_table(namespace, cursor_table.name.as_str()) else {
         return Ok(None);
     };
-    let is_materialized_view = schema.is_materialized_view(namespace, &table.name);
+    let is_materialized_view = schema.is_materialized_view(namespace, table.name.as_str());
     Ok(Some(ChangeLogRoute {
         table,
         dependent_views,
@@ -12307,7 +12223,6 @@ pub enum OpInsertSubState {
 }
 
 fn materialized_view_record_change(
-    table_name: &str,
     table: &crate::schema::BTreeTable,
     mut physical_values: crate::alloc::Vec<Value>,
     direction: isize,
@@ -12317,30 +12232,35 @@ fn materialized_view_record_change(
         return Err(LimboError::Corrupt(format!(
             "materialized view {table_name} record has {} fields, expected {} logical fields and one weight",
             physical_values.len(),
-            logical_width
+            logical_width,
+            table_name = table.name.to_ascii_lowercase()
         )));
     }
     let stored_weight = match physical_values.pop() {
         Some(Value::Numeric(Numeric::Integer(weight))) => weight,
         _ => {
             return Err(LimboError::Corrupt(format!(
-                "materialized view {table_name} record has a non-integer weight"
+                "materialized view {} record has a non-integer weight",
+                table.name.to_ascii_lowercase()
             )));
         }
     };
     if stored_weight <= 0 {
         return Err(LimboError::Corrupt(format!(
-            "materialized view {table_name} record has non-positive weight {stored_weight}"
+            "materialized view {} record has non-positive weight {stored_weight}",
+            table.name.to_ascii_lowercase()
         )));
     }
     let stored_weight = isize::try_from(stored_weight).map_err(|_| {
         LimboError::Corrupt(format!(
-            "materialized view {table_name} weight does not fit the maintenance weight type"
+            "materialized view {} weight does not fit the maintenance weight type",
+            table.name.to_ascii_lowercase()
         ))
     })?;
     let weight = stored_weight.checked_mul(direction).ok_or_else(|| {
         LimboError::Corrupt(format!(
-            "materialized view {table_name} maintenance weight overflow"
+            "materialized view {} maintenance weight overflow",
+            table.name.to_ascii_lowercase()
         ))
     })?;
     Ok((physical_values, weight))
@@ -12354,7 +12274,7 @@ fn normalize_table_change_record(
     if values.len() > table.columns().len() {
         return Err(LimboError::Corrupt(format!(
             "table {} record has {} fields, but the schema has {} columns",
-            table.name,
+            table.name.to_ascii_lowercase(),
             values.len(),
             table.columns().len()
         )));
@@ -12436,6 +12356,14 @@ pub fn op_insert(
         insn
     );
     check_db_write_allowed(program, state, Some(*cursor_id))?;
+    // A cursor opened with OpenEphemeral, OpenAutoindex or OpenDup writes to an
+    // ephemeral B-tree, so the emitter does not have to set the flag for it.
+    let is_ephemeral = flag.has(InsertFlags::EPHEMERAL_TABLE_INSERT)
+        || program
+            .prepared()
+            .explain
+            .ephemeral_cursors
+            .contains(cursor_id);
 
     loop {
         match state.active_op_state.insert().sub_state {
@@ -12571,8 +12499,11 @@ pub fn op_insert(
                 // The noop check is fundamentally incompatible with the MVCC
                 // Delete+Insert update pattern.
                 state.active_op_state.insert().is_noop_update = false;
-                let may_be_noop_update = flag.has(InsertFlags::SKIP_LAST_ROWID)
+                // An INSERT never overwrites a row in place, so it skips this check. Any
+                // other write to a table, such as UPDATE, can.
+                let may_be_noop_update = !flag.has(InsertFlags::SET_LAST_ROWID)
                     && !flag.has(InsertFlags::UPDATE_ROWID_CHANGE)
+                    && !is_ephemeral
                     && {
                         let cursor = get_cursor!(state, *cursor_id);
                         let cursor = cursor.as_btree_mut();
@@ -12646,14 +12577,6 @@ pub fn op_insert(
                 // instead of page 1.
                 let is_schema_root = root_page == 1
                     || root_page == i64::from(crate::mvcc::database::SQLITE_SCHEMA_MVCC_TABLE_ID);
-                // A cursor opened with OpenEphemeral, OpenAutoindex or OpenDup writes to an
-                // ephemeral B-tree, so the emitter does not have to set the flag for it.
-                let is_ephemeral = flag.has(InsertFlags::EPHEMERAL_TABLE_INSERT)
-                    || program
-                        .prepared()
-                        .explain
-                        .ephemeral_cursors
-                        .contains(cursor_id);
                 if !is_schema_root && !is_ephemeral {
                     state.active_op_state.insert().sub_state = OpInsertSubState::UpdateLastRowid;
                 } else {
@@ -12674,7 +12597,7 @@ pub fn op_insert(
                     cursor.has_rowid()
                 };
                 if has_rowid {
-                    if !flag.has(InsertFlags::SKIP_LAST_ROWID) {
+                    if flag.has(InsertFlags::SET_LAST_ROWID) {
                         let rowid = match &state.registers[*key_reg].get_value() {
                             Value::Numeric(Numeric::Integer(i)) => *i,
                             _ => unreachable!("expected integer key"),
@@ -12731,12 +12654,8 @@ pub fn op_insert(
                 assert!(!route.dependent_views.is_empty());
 
                 let spill_started = if route.is_materialized_view {
-                    let (values, weight) = materialized_view_record_change(
-                        &route.table.name,
-                        &route.table,
-                        values,
-                        -1,
-                    )?;
+                    let (values, weight) =
+                        materialized_view_record_change(&route.table, values, -1)?;
                     connection.transaction_changes.change(
                         &route.table,
                         &route.dependent_views,
@@ -12805,12 +12724,8 @@ pub fn op_insert(
                 };
 
                 let spill_started = if route.is_materialized_view {
-                    let (values, weight) = materialized_view_record_change(
-                        &route.table.name,
-                        &route.table,
-                        values,
-                        1,
-                    )?;
+                    let (values, weight) =
+                        materialized_view_record_change(&route.table, values, 1)?;
                     connection.transaction_changes.change(
                         &route.table,
                         &route.dependent_views,
@@ -12987,12 +12902,8 @@ pub fn op_delete(
                 })?;
                 assert!(!route.dependent_views.is_empty());
                 let spill_started = if route.is_materialized_view {
-                    let (values, weight) = materialized_view_record_change(
-                        &route.table.name,
-                        &route.table,
-                        values,
-                        -1,
-                    )?;
+                    let (values, weight) =
+                        materialized_view_record_change(&route.table, values, -1)?;
                     connection.transaction_changes.change(
                         &route.table,
                         &route.dependent_views,
@@ -13349,7 +13260,7 @@ pub enum OpNewRowidState {
     },
     /// In case a rowid was generated and not provided by the user, we need to call next() on the cursor
     /// after generating the rowid. This is because the rowid was generated by seeking to the last row in the
-    /// table, and we need to insert _after_ that row.
+    /// table, and we need to insert _after_ that row. An MVCC cursor inserts by key, so it does not step.
     GoNext,
 }
 
@@ -13592,7 +13503,10 @@ fn new_rowid_inner(
                 {
                     let cursor = state.get_cursor(*cursor);
                     let cursor = cursor.as_btree_mut();
-                    return_if_io!(state, cursor.next());
+                    // An MVCC cursor inserts by key, so it does not step past the last row.
+                    if !cursor.is_mvcc() {
+                        return_if_io!(state, cursor.next());
+                    }
                 }
                 state.active_op_state.clear();
                 state.pc += 1;
@@ -13655,7 +13569,7 @@ pub fn op_must_be_int(
             state.pc = target_pc.as_offset_int();
             return Ok(InsnFunctionStepResult::Step);
         }
-        bail_constraint_error!("datatype mismatch");
+        return crate::error::cold_return(Err(LimboError::DatatypeMismatch.into()));
     }
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
@@ -14104,43 +14018,10 @@ pub fn op_copy(
         insn
     );
     if *extra_amount == 0 {
-        copy_one_register(&mut state.registers, *src_reg, *dst_reg)?;
+        state.registers.copy(*src_reg, *dst_reg)?;
     } else {
         for i in 0..=*extra_amount {
-            copy_one_register(&mut state.registers, *src_reg + i, *dst_reg + i)?;
-        }
-    }
-
-    #[inline]
-    fn copy_one_register(
-        registers: &mut super::registers::Registers,
-        src: usize,
-        dst: usize,
-    ) -> Result<(), Box<LimboError>> {
-        if src == dst {
-            return Ok(());
-        }
-        if let Some(value) = heapless_value(&registers[src]) {
-            match &mut *registers.write(dst) {
-                Register::Value(dst @ (Value::Null | Value::Numeric(_))) => *dst = value,
-                dst => *dst = Register::Value(value),
-            }
-            return Ok(());
-        }
-        let mut writes = registers
-            .write_disjoint([src, dst])
-            .expect("Copy source and destination registers are distinct");
-        let [src, dst] = &mut *writes;
-        dst.try_clone_from(src)?;
-        Ok(())
-    }
-
-    #[inline]
-    fn heapless_value(src: &Register) -> Option<Value> {
-        match src {
-            Register::Value(Value::Numeric(n)) => Some(Value::Numeric(*n)),
-            Register::Value(Value::Null) => Some(Value::Null),
-            _ => None,
+            state.registers.copy(*src_reg + i, *dst_reg + i)?;
         }
     }
 
@@ -14770,10 +14651,22 @@ pub fn op_add_type(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(AddType { db, sql }, insn);
+    let sql = match sql {
+        TypeText::Literal(sql) => sql.clone(),
+        TypeText::Register(reg) => match state.registers[*reg].get_value() {
+            Value::Text(text) => text.as_str().to_string(),
+            other => {
+                return Err(LimboError::InternalError(format!(
+                    "the text of a type is not text: {other:?}"
+                ))
+                .into())
+            }
+        },
+    };
     let conn = connection.clone();
     let syms = conn.syms.read();
     conn.with_database_schema_mut(*db, |schema| {
-        schema.add_type_from_sql(conn.dialect().as_ref(), sql, &syms)
+        schema.add_type_from_sql(conn.dialect().as_ref(), &sql, &syms)
     })??;
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
@@ -14823,18 +14716,16 @@ pub fn op_sequence_compute_next(
     connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
-    load_insn!(
-        SequenceComputeNext {
-            db,
-            namespace,
-            seq_name,
-            in_value_reg,
-            in_is_called_reg,
-            was_empty_reg,
-            out_value_reg,
-        },
-        insn
-    );
+    load_insn!(SequenceComputeNext { data }, insn);
+    let crate::vdbe::insn::SequenceComputeNextData {
+        db,
+        namespace,
+        seq_name,
+        in_value_reg,
+        in_is_called_reg,
+        was_empty_reg,
+        out_value_reg,
+    } = data.as_ref();
 
     let seq = connection
         .with_schema(*db, |s| s.get_sequence(*namespace, seq_name).cloned())
@@ -15676,11 +15567,7 @@ fn op_parse_schema_step(state: &mut ProgramState, conn: &Arc<Connection>) -> Ins
                 conn.with_database_schema_mut(db, |schema| {
                     let attached_resolver =
                         |alias: &str| qualifiers.database_id(&crate::util::normalize_ident(alias));
-                    let mut from_sql_indexes = crate::alloc::Vec::try_with_capacity_ext(10)?;
-                    let mut automatic_indices = crate::HashMap::default();
-                    let mut dbsp_state_roots = crate::HashMap::default();
-                    let mut dbsp_state_index_roots = crate::HashMap::default();
-                    let mut materialized_view_info = crate::HashMap::default();
+                    let mut unbuilt = crate::schema::UnbuiltViewsAndIndexes::default();
                     for row in &rows {
                         schema.handle_schema_row(
                             &row.ty,
@@ -15689,11 +15576,7 @@ fn op_parse_schema_step(state: &mut ProgramState, conn: &Arc<Connection>) -> Ins
                             row.root_page,
                             row.sql.as_deref(),
                             &syms,
-                            &mut from_sql_indexes,
-                            &mut automatic_indices,
-                            &mut dbsp_state_roots,
-                            &mut dbsp_state_index_roots,
-                            &mut materialized_view_info,
+                            &mut unbuilt,
                             &attached_resolver,
                             dialect.as_ref(),
                         )?;
@@ -15715,11 +15598,7 @@ fn op_parse_schema_step(state: &mut ProgramState, conn: &Arc<Connection>) -> Ins
                         dialect.as_ref(),
                         &syms,
                         &[],
-                        materialized_view_info,
-                        dbsp_state_roots,
-                        dbsp_state_index_roots,
-                        from_sql_indexes,
-                        automatic_indices,
+                        unbuilt,
                         has_mv_store,
                     )
                 })??;
@@ -15847,10 +15726,12 @@ pub fn op_init_cdc_version(
             return Ok(InsnFunctionStepResult::Step);
         }
 
+        // The user names the CDC table, and table names do not depend on
+        // case.
         let stmt = prepare_cdc_internal(
             &conn,
             format!(
-                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='{escaped_cdc_table_name}'",
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='{escaped_cdc_table_name}' COLLATE NOCASE",
             ),
         )?;
         *state.active_op_state.init_cdc_version() = Some(Box::new(OpInitCdcVersionInner {
@@ -15943,10 +15824,15 @@ fn drive_init_cdc_version(
                     } else {
                         *version
                     };
+                    // Each spelling of the table name gets its own row. A
+                    // new spelling takes the version that the table has
+                    // under another spelling, because table names do not
+                    // depend on case. Without this, a table that has a
+                    // version would look like a legacy v1 table.
                     inner.stmt = prepare_cdc_internal(
                         conn,
                         format!(
-                            "INSERT OR IGNORE INTO {TURSO_CDC_VERSION_TABLE_NAME} (table_name, version) VALUES ('{escaped_cdc_table_name}', '{version_to_insert}')",
+                            "INSERT OR IGNORE INTO {TURSO_CDC_VERSION_TABLE_NAME} (table_name, version) VALUES ('{escaped_cdc_table_name}', coalesce((SELECT version FROM {TURSO_CDC_VERSION_TABLE_NAME} WHERE table_name = '{escaped_cdc_table_name}' COLLATE NOCASE), '{version_to_insert}'))",
                         ),
                     )?;
                     inner.phase = OpInitCdcVersionPhase::InsertVersion;
@@ -16461,15 +16347,15 @@ pub fn op_concat(
     // A destination register that holds TEXT, as it does from the second
     // row of a loop on, gets the result in its buffer. A new value for each
     // row costs an allocation and a free.
-    if let Ok(mut registers) = state.registers.write_disjoint([*lhs, *rhs, *dest]) {
-        if let [lhs_reg, rhs_reg, Register::Value(Value::Text(dest_text))] = &mut *registers {
-            if lhs_reg
-                .get_value()
-                .exec_concat_into(rhs_reg.get_value(), dest_text)?
-            {
-                state.pc += 1;
-                return Ok(InsnFunctionStepResult::Step);
-            }
+    if let Some((lhs_reg, rhs_reg, dest_text)) =
+        state.registers.read_two_and_text(*lhs, *rhs, *dest)
+    {
+        if lhs_reg
+            .get_value()
+            .exec_concat_into(rhs_reg.get_value(), dest_text)?
+        {
+            state.pc += 1;
+            return Ok(InsnFunctionStepResult::Step);
         }
     }
     let value = state.registers[*lhs]
@@ -17373,15 +17259,13 @@ pub fn op_rename_table(
     connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
-    load_insn!(
-        RenameTable {
-            db,
-            namespace,
-            from,
-            to
-        },
-        insn
-    );
+    load_insn!(RenameTable { data }, insn);
+    let crate::vdbe::insn::RenameTableData {
+        db,
+        namespace,
+        from,
+        to,
+    } = data.as_ref();
 
     let normalized_from = normalize_ident(from.as_str());
     let normalized_to = normalize_ident(to.as_str());
@@ -17393,16 +17277,18 @@ pub fn op_rename_table(
             // An automatic index is named after the table's mangled name, the
             // name its schema row has.
             let mangled_from = crate::namespace::mangle_name(*namespace, &normalized_from);
-            let mangled_to = crate::namespace::mangle_name(*namespace, &normalized_to);
+            // The name of an automatic index has the new table name as the
+            // statement wrote it.
+            let mangled_to = crate::namespace::mangle_name(*namespace, to.as_str());
             indexes.iter_mut().for_each(|index| {
                 let index = Arc::make_mut(index);
                 normalized_to.clone_into(&mut index.table_name);
                 if let Some(name) = crate::util::renamed_automatic_index_name(
-                    &index.name,
+                    index.name.as_str(),
                     &mangled_from,
                     &mangled_to,
                 ) {
-                    index.name = name;
+                    index.name = Ident::new(name);
                 }
             });
 
@@ -17421,9 +17307,9 @@ pub fn op_rename_table(
                 for fk_arc in &mut btree.foreign_keys {
                     let fk = Arc::make_mut(fk_arc);
                     if fk.parent_namespace == *namespace
-                        && normalize_ident(&fk.parent_table) == normalized_from
+                        && normalize_ident(fk.parent_table.as_str()) == normalized_from
                     {
-                        fk.parent_table.clone_from(&normalized_to);
+                        fk.parent_table = Ident::new(to.clone());
                     }
                 }
 
@@ -17439,8 +17325,9 @@ pub fn op_rename_table(
                     check.source = None;
                 }
 
-                normalized_to.clone_into(&mut btree.name);
-                normalized_to.clone_into(&mut btree.declared_name);
+                // The name keeps the case that the statement gave the new
+                // name, as the schema row does.
+                btree.name = Ident::new(to.clone());
             }
             Table::Virtual(vtab) => {
                 Arc::make_mut(vtab).name.clone_from(&normalized_to);
@@ -17454,7 +17341,7 @@ pub fn op_rename_table(
 
         let references_renamed_table = |fk: &ForeignKey| {
             fk.parent_namespace == *namespace
-                && normalize_ident(&fk.parent_table) == normalized_from
+                && normalize_ident(fk.parent_table.as_str()) == normalized_from
         };
         for (child_namespace, tname, t_arc) in schema.all_tables_mut() {
             // skip the table we just renamed
@@ -17472,7 +17359,7 @@ pub fn op_rename_table(
                 for fk_arc in &mut child_btree.foreign_keys {
                     if references_renamed_table(fk_arc) {
                         let fk = Arc::make_mut(fk_arc);
-                        fk.parent_table.clone_from(&normalized_to);
+                        fk.parent_table = Ident::new(to.clone());
                     }
                 }
             }
@@ -17525,8 +17412,7 @@ pub fn op_rename_table(
             {
                 if let Table::BTree(btree_arc) = Arc::make_mut(&mut backing_arc) {
                     let btree = Arc::make_mut(btree_arc);
-                    btree.name.clone_from(&new_backing_table);
-                    btree.declared_name.clone_from(&new_backing_table);
+                    btree.name = Ident::new(new_backing_table.clone());
                 }
                 schema.insert_table(NamespaceId::ROOT, new_backing_table, backing_arc);
             }
@@ -17750,6 +17636,7 @@ pub fn op_drop_column(
                 .as_ref()
                 .is_none_or(|col| normalize_ident(col) != normalize_ident(&col_name))
         });
+        btree.drop_foreign_keys_of_column(&column_name);
 
         btree.shift_generated_column_indices_after_drop(*column_index)?;
         Ok(())
@@ -18126,7 +18013,7 @@ pub fn op_alter_column(
             }
             if let Some((_, attachment)) = renamed_index_methods
                 .iter()
-                .find(|(name, _)| *name == idx.name)
+                .find(|(name, _)| name == idx.name.as_str())
             {
                 idx.index_method = Some(attachment.clone());
             }
@@ -18179,7 +18066,7 @@ pub fn op_alter_column(
         // parent column too (child columns were renamed above)
         for fk_arc in &mut btree.foreign_keys {
             if fk_arc.parent_namespace != *namespace
-                || normalize_ident(&fk_arc.parent_table) != normalized_table_name
+                || normalize_ident(fk_arc.parent_table.as_str()) != normalized_table_name
             {
                 continue;
             }
@@ -18194,7 +18081,7 @@ pub fn op_alter_column(
         // fix OTHER tables, of any namespace, that reference this table as parent
         let references_altered_table = |fk: &ForeignKey| {
             fk.parent_namespace == *namespace
-                && normalize_ident(&fk.parent_table) == normalized_table_name
+                && normalize_ident(fk.parent_table.as_str()) == normalized_table_name
         };
         for (child_namespace, tname, t_arc) in schema.all_tables_mut() {
             if child_namespace == *namespace && normalize_ident(tname) == normalized_table_name {
@@ -20252,20 +20139,32 @@ fn op_vacuum_into_inner(
                 };
                 let dest_path = dest_path.as_str().to_string();
                 let target = crate::util::OpenOptions::parse(&dest_path)?;
-                if target.cipher.is_some() || target.hexkey.is_some() {
-                    return Err(LimboError::InvalidArgument(
-                        "VACUUM INTO does not support the cipher and hexkey URI parameters"
-                            .to_string(),
-                    )
-                    .into());
-                }
+                let encryption_opts = target.encryption_opts()?;
+                let source_db = connection.get_source_database(source_db_id);
+                // Mirror source feature flags to the output so schema replay
+                // can resolve custom types, generated columns, vtab modules, etc.
+                // A connection opens an encrypted database only with its cipher and key, so the
+                // copy of an encrypted source does not need the encryption opt-in.
+                let output_opts = vacuum_target_opts_from_source(&source_db).with_encryption(
+                    connection.db.experimental_encryption_enabled()
+                        || source_db.encryption_cipher() != CipherMode::None,
+                );
+                // Check the options as the open of the destination does, before the source
+                // transaction starts. Keep the cipher and the key that the check parsed.
+                let encryption = encryption_opts
+                    .as_ref()
+                    .map(|encryption| {
+                        crate::Database::validate_encryption_opts(&output_opts, encryption)
+                    })
+                    .transpose()?;
                 let output_in_memory = target.path.is_empty()
                     || target.path == crate::util::MEMORY_PATH
                     || target.mode == crate::util::OpenMode::Memory;
                 if !output_in_memory {
                     if target.mode != crate::util::OpenMode::ReadWriteCreate {
                         return Err(LimboError::InvalidArgument(format!(
-                            "unable to open database: {dest_path}"
+                            "unable to open database: {}",
+                            target.path
                         ))
                         .into());
                     }
@@ -20283,7 +20182,6 @@ fn op_vacuum_into_inner(
                 // async work starts with the schema scan in vacuum_target_build_step.
                 // Spelled BEGIN DEFERRED so a non-SQLite dialect (postgres maps
                 // plain BEGIN to BEGIN CONCURRENT) cannot reinterpret it.
-                let source_db = connection.get_source_database(source_db_id);
                 connection.execute("BEGIN DEFERRED")?;
                 state.auto_txn_cleanup = TxnCleanup::RollbackTxn;
                 let page_size: u32 = extract_pragma_int(
@@ -20320,9 +20218,13 @@ fn op_vacuum_into_inner(
                         .io
                         .block(|| pager.with_header(|header| header.reserved_space))?
                 };
+                let (encryption_key, reserved_bytes) = match encryption {
+                    Some((cipher_mode, key)) => (Some(key), cipher_mode.metadata_size() as u8),
+                    None => (None, reserved_space),
+                };
                 // Like SQLite, a valid size from the last PRAGMA page_size wins over the
                 // source's, except when the source is in memory. A 512-byte page has too
-                // little usable space for more than 32 reserved bytes, so SQLite uses 1024.
+                // little usable space for more than 32 reserved bytes, so use 1024.
                 let next_page_size = connection.next_page_size.load(Ordering::SeqCst);
                 let page_size =
                     if PageSize::new(next_page_size).is_some() && !source_db.is_in_memory_db() {
@@ -20330,15 +20232,18 @@ fn op_vacuum_into_inner(
                     } else {
                         page_size
                     };
-                let page_size = if reserved_space > 32 && page_size == 512 {
+                let page_size = if reserved_bytes > 32 && page_size == 512 {
                     1024
                 } else {
                     page_size
                 };
-
-                // Mirror source feature flags to the output so schema replay
-                // can resolve custom types, generated columns, vtab modules, etc.
-                let output_opts = vacuum_target_opts_from_source(&source_db);
+                // Built-in encryption fixes the page layout when the database is opened, so
+                // the open gets the page size. Plaintext and external-codec destinations keep
+                // the prior open-then-reset behavior, including for a live empty database in
+                // the process-wide registry.
+                let open_page_size = encryption_key
+                    .is_some()
+                    .then(|| PageSize::new(page_size).expect("valid vacuum page size"));
 
                 let (io, dest_path): (Arc<dyn crate::IO>, String) = if output_in_memory {
                     (
@@ -20354,34 +20259,31 @@ fn op_vacuum_into_inner(
                     (Arc::new(crate::io::PlatformIO::new()?), target.path)
                 };
                 let page_codec = source_pager.page_codec_external();
-                let output_db = match &page_codec {
-                    Some(codec) => crate::Database::open(
-                        io,
-                        &dest_path,
-                        crate::OpenOptions::new(source_db.dialect())
-                            .flags(OpenFlags::Create)
-                            .db_opts(output_opts)
-                            .page_codec(codec.clone()),
-                    )?,
-                    None => crate::Database::open_file_with_flags(
-                        io,
-                        &dest_path,
-                        OpenFlags::Create,
-                        output_opts,
-                        None,
-                        source_db.dialect(),
-                    )?,
+                let output_open_options = crate::OpenOptions::new(source_db.dialect())
+                    .flags(OpenFlags::Create)
+                    .db_opts(output_opts)
+                    .encryption(encryption_opts);
+                let output_open_options = match open_page_size {
+                    Some(page_size) => output_open_options.page_size(page_size),
+                    None => output_open_options,
                 };
+                let output_db = crate::Database::open(
+                    io,
+                    &dest_path,
+                    output_open_options.page_codec(page_codec.clone()),
+                )?;
                 let output_conn = match page_codec {
                     Some(codec) => output_db
                         .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec))?,
-                    None => output_db.connect(ConnectOpts::new(SessionRole::Superuser))?,
+                    None => output_db.connect(
+                        ConnectOpts::new(SessionRole::Superuser)
+                            .with_encryption_key(encryption_key),
+                    )?,
                 };
-                output_conn.reset_page_size(MAIN_DB_ID, page_size)?;
-                // set reserved_space on output to match source
-                // this is important for databases using encryption or checksums
-                // must be set before page 1 is allocated (before any schema operations)
-                output_conn.set_reserved_bytes(reserved_space)?;
+                if open_page_size.is_none() {
+                    output_conn.reset_page_size(MAIN_DB_ID, page_size)?;
+                }
+                output_conn.set_reserved_bytes(reserved_bytes)?;
 
                 mirror_symbols(connection, &output_conn);
                 let source_custom_types = capture_custom_types(connection, source_db_id);
@@ -20810,7 +20712,7 @@ mod tests {
             Ok(_) => panic!("non-integer register must fail"),
             Err(err) => err,
         };
-        assert!(matches!(*err, LimboError::Constraint(message) if message == "datatype mismatch"));
+        assert!(matches!(*err, LimboError::DatatypeMismatch));
         assert_eq!(state.pc, 0);
     }
 
@@ -21074,7 +20976,7 @@ mod tests {
             &Value::Null,
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();
@@ -21089,7 +20991,7 @@ mod tests {
             &Value::from_i64(42),
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();
@@ -21112,7 +21014,7 @@ mod tests {
             &Value::from_i64(10),
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();
@@ -21123,7 +21025,7 @@ mod tests {
             &Value::from_i64(5),
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();
@@ -21146,7 +21048,7 @@ mod tests {
             &Value::Null,
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();
@@ -21162,7 +21064,7 @@ mod tests {
             &Value::from_i64(5),
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();
@@ -21174,7 +21076,7 @@ mod tests {
             &Value::from_i64(3),
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();
@@ -21186,7 +21088,7 @@ mod tests {
             &Value::from_i64(10),
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();
@@ -21208,7 +21110,7 @@ mod tests {
             &Value::from_i64(10),
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();
@@ -21220,7 +21122,7 @@ mod tests {
             &Value::from_i64(20),
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();
@@ -21278,7 +21180,7 @@ mod tests {
             &Value::from_i64(9007199254740994),
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();
@@ -21287,7 +21189,7 @@ mod tests {
             &Value::from_i64(-9007199254740993),
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();

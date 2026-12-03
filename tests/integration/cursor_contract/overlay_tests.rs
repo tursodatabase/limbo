@@ -88,50 +88,42 @@ mod table {
     /// T1: the overlay hit (row 3 is in both stores). `Next` must go to 4, 5, 7.
     /// Fails today because of N1; see SPEC section 5b.
     #[test]
-    fn known_bug_n1_t1_seek_rowid_overlay_hit_then_next() {
-        known_bug("N1", "T1 Mvcc: expected rowids", || {
-            let mut ops = overlay_writes();
-            ops.extend([SeekRowid(0, 3), RowId(0)]);
-            ops.extend(steps(3));
-            check("T1", &ops, &[4, 5, 7]);
-        });
+    fn n1_t1_seek_rowid_overlay_hit_then_next() {
+        let mut ops = overlay_writes();
+        ops.extend([SeekRowid(0, 3), RowId(0)]);
+        ops.extend(steps(3));
+        check("T1", &ops, &[4, 5, 7]);
     }
 
     /// T2: the B-tree hit (row 1 is only in the B-tree). `Next` must go to 3, 4, 5.
     /// Fails today because of N1; see SPEC section 5b.
     #[test]
-    fn known_bug_n1_t2_seek_rowid_btree_hit_then_next() {
-        known_bug("N1", "T2 Mvcc: expected rowids", || {
-            let mut ops = overlay_writes();
-            ops.extend([SeekRowid(0, 1), RowId(0)]);
-            ops.extend(steps(3));
-            check("T2", &ops, &[3, 4, 5]);
-        });
+    fn n1_t2_seek_rowid_btree_hit_then_next() {
+        let mut ops = overlay_writes();
+        ops.extend([SeekRowid(0, 1), RowId(0)]);
+        ops.extend(steps(3));
+        check("T2", &ops, &[3, 4, 5]);
     }
 
     /// T3: `NotExists` is the other opcode of the "hit then Next" contract of SPEC section 2.
     /// The hit is in the overlay (row 3). `Next` must go to 4, 5, 7.
     /// Fails today because of N1; see SPEC section 5b.
     #[test]
-    fn known_bug_n1_t3_not_exists_overlay_hit_then_next() {
-        known_bug("N1", "T3 overlay hit Mvcc: expected rowids", || {
-            let mut ops = overlay_writes();
-            ops.extend([NotExists(0, 3), RowId(0)]);
-            ops.extend(steps(3));
-            check("T3 overlay hit", &ops, &[4, 5, 7]);
-        });
+    fn n1_t3_not_exists_overlay_hit_then_next() {
+        let mut ops = overlay_writes();
+        ops.extend([NotExists(0, 3), RowId(0)]);
+        ops.extend(steps(3));
+        check("T3 overlay hit", &ops, &[4, 5, 7]);
     }
 
     /// T3, the hit is in the B-tree (row 1). `Next` must go to 3, 4, 5.
     /// Fails today because of N1; see SPEC section 5b.
     #[test]
-    fn known_bug_n1_t3_not_exists_btree_hit_then_next() {
-        known_bug("N1", "T3 B-tree hit Mvcc: expected rowids", || {
-            let mut ops = overlay_writes();
-            ops.extend([NotExists(0, 1), RowId(0)]);
-            ops.extend(steps(3));
-            check("T3 B-tree hit", &ops, &[3, 4, 5]);
-        });
+    fn n1_t3_not_exists_btree_hit_then_next() {
+        let mut ops = overlay_writes();
+        ops.extend([NotExists(0, 1), RowId(0)]);
+        ops.extend(steps(3));
+        check("T3 B-tree hit", &ops, &[3, 4, 5]);
     }
 }
 

@@ -2,7 +2,9 @@ use crate::ast::{Expr, Literal};
 use either::Either;
 
 use crate::{
-    numeric::{format_float, DoubleDouble, Numeric},
+    numeric::{
+        format_float, scan_exponent_digits, scan_significand, significand_exponent_to_f64, Numeric,
+    },
     types::AsValueRef,
     Value, ValueRef,
 };
@@ -444,44 +446,13 @@ pub fn try_for_float(bytes: &[u8]) -> (NumericParseResult, ParsedNumber) {
         return (NumericParseResult::NotNumeric, ParsedNumber::None);
     }
 
-    let mut significand = 0u64;
-    let mut decimal_adjust = 0i32;
-    let mut has_digits = false;
-
-    // Parse digits before decimal point
-    while pos < len && bytes[pos].is_ascii_digit() {
-        has_digits = true;
-        let digit = (bytes[pos] - b'0') as u64;
-
-        if significand <= (u64::MAX - 9) / 10 {
-            significand = significand * 10 + digit;
-        } else {
-            // Skip overflow digits but adjust exponent
-            decimal_adjust += 1;
-        }
-        pos += 1;
-    }
-
-    let mut has_decimal = false;
+    let scanned = scan_significand(bytes, pos);
+    pos = scanned.end;
+    let significand = scanned.significand;
+    let decimal_adjust = scanned.exponent;
+    let has_digits = scanned.has_integer_digits || scanned.has_fraction_digits;
+    let has_decimal = scanned.has_decimal_point;
     let mut has_exponent = false;
-
-    // Check for decimal point
-    if pos < len && bytes[pos] == b'.' {
-        has_decimal = true;
-        pos += 1;
-
-        // Parse fractional digits
-        while pos < len && bytes[pos].is_ascii_digit() {
-            has_digits = true;
-            let digit = (bytes[pos] - b'0') as u64;
-
-            if significand <= (u64::MAX - 9) / 10 {
-                significand = significand * 10 + digit;
-                decimal_adjust -= 1;
-            }
-            pos += 1;
-        }
-    }
 
     if !has_digits {
         return (NumericParseResult::NotNumeric, ParsedNumber::None);
@@ -525,17 +496,9 @@ pub fn try_for_float(bytes: &[u8]) -> (NumericParseResult, ParsedNumber) {
             );
         }
 
-        // Parse exponent digits
-        while pos < len && bytes[pos].is_ascii_digit() {
-            let digit = (bytes[pos] - b'0') as i32;
-            if exponent < 10000 {
-                exponent = exponent * 10 + digit;
-            } else {
-                exponent = 10000; // Cap at large value
-            }
-            pos += 1;
-        }
-        exponent *= exp_sign;
+        let (digits, end) = scan_exponent_digits(bytes, pos);
+        pos = end;
+        exponent = digits * exp_sign;
     }
 
     // Skip trailing whitespace
@@ -599,50 +562,9 @@ fn create_result_from_significand(
         return (parse_result, ParsedNumber::Integer(signed_val));
     }
 
-    // Convert to float using Dekker double-double arithmetic for precision
-    // This matches SQLite's sqlite3AtoF implementation
-    let mut result = DoubleDouble::from(significand);
-
-    let mut exp = exponent;
-    match exp.cmp(&0) {
-        std::cmp::Ordering::Greater => {
-            while exp >= 100 {
-                result *= DoubleDouble::E100;
-                exp -= 100;
-            }
-            while exp >= 10 {
-                result *= DoubleDouble::E10;
-                exp -= 10;
-            }
-            while exp >= 1 {
-                result *= DoubleDouble::E1;
-                exp -= 1;
-            }
-        }
-        std::cmp::Ordering::Less => {
-            while exp <= -100 {
-                result *= DoubleDouble::NEG_E100;
-                exp += 100;
-            }
-            while exp <= -10 {
-                result *= DoubleDouble::NEG_E10;
-                exp += 10;
-            }
-            while exp <= -1 {
-                result *= DoubleDouble::NEG_E1;
-                exp += 1;
-            }
-        }
-        std::cmp::Ordering::Equal => {}
-    }
-
-    let mut final_result: f64 = result.into();
-    if final_result.is_nan() {
-        final_result = f64::INFINITY;
-    }
-    if sign < 0 {
-        final_result = -final_result;
-    }
+    // CAST uses the same conversion, so a text converts to the same REAL by
+    // affinity as by CAST, as in SQLite where both call sqlite3AtoF.
+    let final_result = significand_exponent_to_f64(significand, exponent, sign < 0);
 
     (parse_result, ParsedNumber::Float(final_result))
 }

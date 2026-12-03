@@ -345,12 +345,18 @@ pub(super) fn expr_contains_function(
         }
 
         let func = match e {
-            ast::Expr::FunctionCall { name, args, .. } => {
-                resolver.resolve_function(name.as_str(), args.len())?
-            }
-            ast::Expr::FunctionCallStar { name, .. } => {
-                resolver.resolve_function(name.as_str(), 0)?
-            }
+            ast::Expr::FunctionCall {
+                name,
+                args,
+                distinctness: _distinctness,
+                order_by: _order_by,
+                within_group: _within_group,
+                filter_over: _filter_over,
+            } => resolver.resolve_function(name.as_str(), args.len())?,
+            ast::Expr::FunctionCallStar {
+                name,
+                filter_over: _filter_over,
+            } => resolver.resolve_function(name.as_str(), 0)?,
             _ => None,
         };
 

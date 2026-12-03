@@ -8,6 +8,8 @@ mod bytea;
 mod bytea_functions;
 mod integer;
 mod integer_operators;
+mod json;
+mod name;
 mod oid;
 mod oid_alias;
 mod regclass;
@@ -18,6 +20,7 @@ mod vector;
 pub(crate) use bytea_functions::{bytea_to_int, int_to_bytea, register_bytea_functions};
 pub use integer::IntegerType;
 pub(crate) use integer_operators::{register_integer_operator_functions, IntegerOperator};
+pub(crate) use name::name_input;
 pub(crate) use oid::{check_oid_range, oid_input};
 pub(crate) use regclass::{parse_regclass, RegClassInput};
 pub(crate) use regtype::{regtype_oid_of_text, regtype_text};
@@ -178,9 +181,10 @@ macro_rules! built_in_types {
 /// another type without reading its text, such as point, xml or money, and a
 /// type that it refuses as the type of a column, such as interval or time,
 /// has no row.
-pub(crate) static BUILT_IN_TYPES: [BuiltInType; 24] = built_in_types! {
+pub(crate) static BUILT_IN_TYPES: [BuiltInType; 25] = built_in_types! {
     (16, "bool", "B", true, 1, true, "c", "p", 1000, ",", Support::Registered(&boolean::Boolean), InformationSchemaFacts::None),
     (17, "bytea", "U", false, -1, false, "i", "x", 1001, ",", Support::Registered(&bytea::Bytea), InformationSchemaFacts::None),
+    (19, "name", "S", false, 64, false, "c", "p", 1003, ",", Support::Registered(&name::Name), InformationSchemaFacts::None),
     (20, "int8", "N", false, 8, true, "d", "p", 1016, ",", Support::Registered(&IntegerType::Int8), InformationSchemaFacts::Integer { precision: 64 }),
     (21, "int2", "N", false, 2, true, "s", "p", 1005, ",", Support::Registered(&IntegerType::Int2), InformationSchemaFacts::Integer { precision: 16 }),
     // FIXME(registered-types): int2vector has no array yet: `int2vector[]` is refused, so typarray is 0 and not the 1006 of PostgreSQL.
@@ -191,8 +195,7 @@ pub(crate) static BUILT_IN_TYPES: [BuiltInType; 24] = built_in_types! {
     (26, "oid", "N", true, 4, true, "i", "p", 1028, ",", Support::Registered(&oid::Oid), InformationSchemaFacts::None),
     // FIXME(registered-types): oidvector has no array yet: `oidvector[]` is refused, so typarray is 0 and not the 1013 of PostgreSQL.
     (30, "oidvector", "A", false, -1, false, "i", "p", 0, ",", Support::Registered(&vector::Vector::Oid), InformationSchemaFacts::None),
-    // FIXME(registered-types): json: the frontend uses the type that core registers, which reads text in its ENCODE and has no INPUT. A json type registered in the frontend, with its INPUT, replaces this.
-    (114, "json", "U", false, -1, false, "i", "x", 199, ",", Support::NotRegistered(FormatName::Plain("json")), InformationSchemaFacts::None),
+    (114, "json", "U", false, -1, false, "i", "x", 199, ",", Support::Registered(&json::Json), InformationSchemaFacts::None),
     // FIXME(registered-types): cidr: the frontend uses the type that core registers, which does not check its text. A cidr type registered in the frontend, with its INPUT, replaces this.
     (650, "cidr", "I", false, -1, false, "i", "m", 651, ",", Support::NotRegistered(FormatName::Plain("cidr")), InformationSchemaFacts::None),
     // FIXME(registered-types): float4 is stored as the REAL of the engine, so it keeps the digits of a float8. A float4 type registered in the frontend, with its INPUT, replaces this.
@@ -216,8 +219,7 @@ pub(crate) static BUILT_IN_TYPES: [BuiltInType; 24] = built_in_types! {
     (2205, "regclass", "N", false, 4, true, "i", "p", 2210, ",", Support::Registered(&oid_alias::OidAlias::RegClass), InformationSchemaFacts::None),
     (2206, "regtype", "N", false, 4, true, "i", "p", 2211, ",", Support::Registered(&oid_alias::OidAlias::RegType), InformationSchemaFacts::None),
     (2950, "uuid", "U", false, 16, false, "c", "p", 2951, ",", Support::Registered(&uuid::Uuid), InformationSchemaFacts::None),
-    // FIXME(registered-types): jsonb: the frontend uses the type that core registers, which reads text in its ENCODE and has no INPUT. A jsonb type registered in the frontend, with its INPUT, replaces this.
-    (3802, "jsonb", "U", false, -1, false, "i", "x", 3807, ",", Support::NotRegistered(FormatName::Plain("jsonb")), InformationSchemaFacts::None),
+    (3802, "jsonb", "U", false, -1, false, "i", "x", 3807, ",", Support::Registered(&json::Jsonb), InformationSchemaFacts::None),
 };
 
 impl BuiltInType {
@@ -232,11 +234,9 @@ impl BuiltInType {
 }
 
 /// FIXME(pg-catalog): These types have no row in `BUILT_IN_TYPES`, because tursopg does not have them, but `format_type` prints their names: an oid can reach it as a number. An entry goes away when its type gets a row.
-const NAMED_WITHOUT_A_ROW: [(i64, FormatName); 6] = [
+const NAMED_WITHOUT_A_ROW: [(i64, FormatName); 5] = [
     // FIXME(pg-catalog): "char" is not a type that tursopg has.
     (18, FormatName::Plain("\"char\"")),
-    // FIXME(pg-catalog): name is not a type that tursopg has.
-    (19, FormatName::Plain("name")),
     // FIXME(pg-catalog): bpchar is stored as varchar, so `char(n)` has no row of its own. `format_type(1042, -1)` gives `bpchar` in PostgreSQL, where this gives `character`, which is what a regtype prints.
     (1042, FormatName::Length("character")),
     // FIXME(pg-catalog): time is refused as the type of a column.
@@ -397,7 +397,7 @@ fn only_postgres_has_type(typname: &str) -> bool {
 }
 
 /// FIXME(pg-catalog): These are the types of `pg_catalog` in PostgreSQL 18 that have no row in `BUILT_IN_TYPES`, so that a name of one is refused as not supported and not as a type that does not exist. A name leaves this list when its type gets a row.
-const TYPES_ONLY_POSTGRES_HAS: [&str; 83] = [
+const TYPES_ONLY_POSTGRES_HAS: [&str; 82] = [
     "time",
     "timetz",
     "point",
@@ -417,7 +417,6 @@ const TYPES_ONLY_POSTGRES_HAS: [&str; 83] = [
     "regnamespace",
     "regrole",
     "regcollation",
-    "name",
     "interval",
     "tid",
     "xid",

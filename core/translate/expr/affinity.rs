@@ -50,11 +50,23 @@ impl StorageClassMask {
 
 pub(crate) fn get_expr_affinity(expr: &ast::Expr, metadata: &impl ExprProperties) -> Affinity {
     match expr {
-        ast::Expr::Column { table, column, .. } => metadata
+        ast::Expr::Column {
+            table,
+            column,
+            database: _database,
+            is_rowid_alias: _is_rowid_alias,
+        } => metadata
             .column_affinity(*table, *column)
             .unwrap_or(Affinity::None),
-        ast::Expr::RowId { .. } => Affinity::Integer,
-        ast::Expr::Cast { type_name, .. } => {
+        ast::Expr::RowId {
+            database: _database,
+            table: _table,
+        } => Affinity::Integer,
+        ast::Expr::Variable(variable) if variable.is_rowid => Affinity::Integer,
+        ast::Expr::Cast {
+            type_name,
+            expr: _expr,
+        } => {
             if let Some(type_name) = type_name {
                 metadata.cast_affinity(type_name).unwrap_or_else(|| {
                     Affinity::of_written_type(&crate::util::dequote(&type_name.name))
@@ -78,9 +90,10 @@ pub(crate) fn get_expr_affinity(expr: &ast::Expr, metadata: &impl ExprProperties
         }
         // Literals have NO affinity in SQLite.
         ast::Expr::Literal(_) => Affinity::None,
-        ast::Expr::Register { register: reg, .. } => {
-            metadata.register_affinity(*reg).unwrap_or(Affinity::None)
-        }
+        ast::Expr::Register {
+            register: reg,
+            custom_type: _custom_type,
+        } => metadata.register_affinity(*reg).unwrap_or(Affinity::None),
         ast::Expr::SubqueryResult {
             subquery_id,
             query_type:
@@ -89,11 +102,37 @@ pub(crate) fn get_expr_affinity(expr: &ast::Expr, metadata: &impl ExprProperties
                     num_regs: 1,
                     ..
                 },
-            ..
+            lhs: _lhs,
+            not_in: _not_in,
         } => metadata
             .subquery_affinity(*subquery_id, *result_reg_start)
             .unwrap_or(Affinity::None),
-        _ => Affinity::None,
+        ast::Expr::Between { .. }
+        | ast::Expr::Binary(..)
+        | ast::Expr::Case { .. }
+        | ast::Expr::DoublyQualified(..)
+        | ast::Expr::Exists(_)
+        | ast::Expr::FieldAccess { .. }
+        | ast::Expr::FunctionCall { .. }
+        | ast::Expr::FunctionCallStar { .. }
+        | ast::Expr::Id(_)
+        | ast::Expr::InList { .. }
+        | ast::Expr::InSelect { .. }
+        | ast::Expr::InTable { .. }
+        | ast::Expr::IsNull(_)
+        | ast::Expr::Like { .. }
+        | ast::Expr::Name(_)
+        | ast::Expr::NotNull(_)
+        | ast::Expr::Parenthesized(_)
+        | ast::Expr::Qualified(..)
+        | ast::Expr::Raise(..)
+        | ast::Expr::Subquery(_)
+        | ast::Expr::Unary(..)
+        | ast::Expr::Variable(_)
+        | ast::Expr::SubqueryResult { .. }
+        | ast::Expr::Default
+        | ast::Expr::Array { .. }
+        | ast::Expr::Subscript { .. } => Affinity::None,
     }
 }
 
@@ -144,7 +183,7 @@ pub(crate) fn expr_data_type(expr: &ast::Expr, metadata: &impl ExprProperties) -
         ast::Expr::Case {
             when_then_pairs,
             else_expr,
-            ..
+            base: _base,
         } => {
             let mut res = StorageClassMask::from_null();
             for (_, then) in when_then_pairs {
@@ -155,7 +194,28 @@ pub(crate) fn expr_data_type(expr: &ast::Expr, metadata: &impl ExprProperties) -
             }
             res
         }
-        _ => StorageClassMask::from_numeric(),
+        ast::Expr::Between { .. }
+        | ast::Expr::Binary(..)
+        | ast::Expr::Register { .. }
+        | ast::Expr::DoublyQualified(..)
+        | ast::Expr::Exists(_)
+        | ast::Expr::FieldAccess { .. }
+        | ast::Expr::Id(_)
+        | ast::Expr::InList { .. }
+        | ast::Expr::InSelect { .. }
+        | ast::Expr::InTable { .. }
+        | ast::Expr::IsNull(_)
+        | ast::Expr::Like { .. }
+        | ast::Expr::Name(_)
+        | ast::Expr::NotNull(_)
+        | ast::Expr::Parenthesized(_)
+        | ast::Expr::Qualified(..)
+        | ast::Expr::Raise(..)
+        | ast::Expr::Unary(..)
+        | ast::Expr::SubqueryResult { .. }
+        | ast::Expr::Default
+        | ast::Expr::Array { .. }
+        | ast::Expr::Subscript { .. } => StorageClassMask::from_numeric(),
     }
 }
 

@@ -124,8 +124,8 @@ pub fn translate_attach(
     // Call sqlite_attach function
     program.emit_insn(Insn::Function {
         constant_mask: 0,
-        start_reg: arg_reg,
-        dest: arg_reg + 3, // Result register (not used but required)
+        start_reg: crate::vdbe::insn::to_u32(arg_reg),
+        dest: crate::vdbe::insn::to_u32(arg_reg + 3), // Result register (not used but required)
         func: crate::function::FuncCtx {
             func: Func::Scalar(ScalarFunc::Attach),
             arg_count: 3,
@@ -188,8 +188,8 @@ pub fn translate_detach(
     // Call sqlite_detach function
     program.emit_insn(Insn::Function {
         constant_mask: 0,
-        start_reg: arg_reg,
-        dest: arg_reg + 1, // Result register (not used but required)
+        start_reg: crate::vdbe::insn::to_u32(arg_reg),
+        dest: crate::vdbe::insn::to_u32(arg_reg + 1), // Result register (not used but required)
         func: crate::function::FuncCtx {
             func: Func::Scalar(ScalarFunc::Detach),
             arg_count: 1,

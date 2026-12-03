@@ -723,77 +723,71 @@ mod tests {
     ///
     /// Fails today because of D1; see SPEC section 5b.
     #[test]
-    fn known_bug_d1_insert_then_next_from_new_row() {
-        known_bug("D1", "Checkpointed / Column differs", || {
-            let ops = [
-                Insert {
-                    cur: 0,
-                    rowid: 25,
-                    value: 1,
-                    require_seek: true,
-                },
-                Next(0),
-                RowId(0),
-            ];
-            let expected = [
-                obs(false, None, None),
-                obs(true, None, None),
-                obs(false, Some(30), None),
-            ];
-            check_all(ROWS, 1, &ops, &expected);
-        });
+    fn d1_insert_then_next_from_new_row() {
+        let ops = [
+            Insert {
+                cur: 0,
+                rowid: 25,
+                value: 1,
+                require_seek: true,
+            },
+            Next(0),
+            RowId(0),
+        ];
+        let expected = [
+            obs(false, None, None),
+            obs(true, None, None),
+            obs(false, Some(30), None),
+        ];
+        check_all(ROWS, 1, &ops, &expected);
     }
 
     /// Same as above, with `Prev`.
     ///
     /// Fails today because of D1; see SPEC section 5b.
     #[test]
-    fn known_bug_d1_insert_then_prev_from_new_row() {
-        known_bug("D1", "Checkpointed / Column differs", || {
-            let ops = [
-                Insert {
-                    cur: 0,
-                    rowid: 25,
-                    value: 1,
-                    require_seek: true,
-                },
-                Prev(0),
-                RowId(0),
-            ];
-            let expected = [
-                obs(false, None, None),
-                obs(true, None, None),
-                obs(false, Some(20), None),
-            ];
-            check_all(ROWS, 1, &ops, &expected);
-        });
+    fn d1_insert_then_prev_from_new_row() {
+        let ops = [
+            Insert {
+                cur: 0,
+                rowid: 25,
+                value: 1,
+                require_seek: true,
+            },
+            Prev(0),
+            RowId(0),
+        ];
+        let expected = [
+            obs(false, None, None),
+            obs(true, None, None),
+            obs(false, Some(20), None),
+        ];
+        check_all(ROWS, 1, &ops, &expected);
     }
 
     /// Same as above, when the cursor was moved by a seek before the `Insert`.
     ///
     /// Fails today because of D1; see SPEC section 5b.
     #[test]
-    fn known_bug_d1_seek_insert_then_next() {
-        known_bug("D1", "Checkpointed / Column differs", || {
-            let ops = [
-                SeekRowid(0, 20),
-                Insert {
-                    cur: 0,
-                    rowid: 25,
-                    value: 1,
-                    require_seek: true,
-                },
-                Next(0),
-                RowId(0),
-            ];
-            let expected = [
-                obs(false, None, None),
-                obs(false, None, None),
-                obs(true, None, None),
-                obs(false, Some(30), None),
-            ];
-            check_all(ROWS, 1, &ops, &expected);
-        });
+    fn d1_seek_insert_then_next() {
+        let ops = [
+            SeekRowid(0, 20),
+            Insert {
+                cur: 0,
+                rowid: 25,
+                value: 1,
+                require_seek: true,
+            },
+            Next(0),
+            RowId(0),
+        ];
+        let expected = [
+            obs(false, None, None),
+            obs(false, None, None),
+            obs(true, None, None),
+            obs(false, Some(30), None),
+        ];
+        check_all(ROWS, 1, &ops, &expected);
     }
 
     /// D1 from SQL: the one-pass `UPDATE` of a table with a `UNIQUE ON CONFLICT REPLACE`
@@ -808,33 +802,27 @@ mod tests {
     ///
     /// Fails today because of D1; see SPEC section 5b.
     #[test]
-    fn known_bug_d1_update_with_replace_conflict_then_next() {
-        known_bug(
-            "D1",
-            "Mvcc/Checkpointed: engine differs from the model",
-            || {
-                let insert = |rowid| Insert {
-                    cur: 0,
-                    rowid,
-                    value: 1,
-                    require_seek: true,
-                };
-                let ops = [
-                    insert(15),
-                    insert(25),
-                    Rewind(0),
-                    Next(0),
-                    SeekRowid(0, 25),
-                    Delete(0),
-                    SeekRowid(0, 15),
-                    Delete(0),
-                    insert(15),
-                    Next(0),
-                    RowId(0),
-                ];
-                agree_all(ROWS, 1, &ops);
-            },
-        );
+    fn d1_update_with_replace_conflict_then_next() {
+        let insert = |rowid| Insert {
+            cur: 0,
+            rowid,
+            value: 1,
+            require_seek: true,
+        };
+        let ops = [
+            insert(15),
+            insert(25),
+            Rewind(0),
+            Next(0),
+            SeekRowid(0, 25),
+            Delete(0),
+            SeekRowid(0, 15),
+            Delete(0),
+            insert(15),
+            Next(0),
+            RowId(0),
+        ];
+        agree_all(ROWS, 1, &ops);
     }
 
     /// G4: `Insert` that replaces a row. `Column` on the same cursor must read the new
@@ -877,11 +865,9 @@ mod tests {
     ///
     /// Fails today because of N1; see SPEC section 5b.
     #[test]
-    fn known_bug_n1_next_after_seek_rowid_hit() {
-        known_bug("N1", "Mismatch", || {
-            agree_all(ROWS, 1, &[SeekRowid(0, 20), Next(0), RowId(0)]);
-            agree_all(ROWS, 1, &[NotExists(0, 20), Next(0), RowId(0)]);
-        });
+    fn n1_next_after_seek_rowid_hit() {
+        agree_all(ROWS, 1, &[SeekRowid(0, 20), Next(0), RowId(0)]);
+        agree_all(ROWS, 1, &[NotExists(0, 20), Next(0), RowId(0)]);
     }
 
     /// N4: `Delete` of a row that an `Insert` wrote in this transaction (a new row or an
@@ -890,31 +876,29 @@ mod tests {
     ///
     /// Fails today because of N4; see SPEC section 5b.
     #[test]
-    fn known_bug_n4_delete_of_inserted_row_then_move() {
-        known_bug("N4", "Mismatch", || {
-            let insert = |rowid| Insert {
-                cur: 0,
-                rowid,
-                value: 1,
-                require_seek: true,
-            };
-            agree_all(
-                ROWS,
-                1,
-                &[insert(25), SeekRowid(0, 25), Delete(0), Next(0), RowId(0)],
-            );
-            // `SeekLE` gives a backward position: `Prev` after a `SeekRowid` hit is U1.
-            agree_all(
-                ROWS,
-                1,
-                &[insert(25), SeekLE(0, 25), Delete(0), Prev(0), RowId(0)],
-            );
-            // An update of a row that is in the B-tree.
-            agree_all(
-                ROWS,
-                1,
-                &[insert(20), SeekRowid(0, 20), Delete(0), Next(0), RowId(0)],
-            );
-        });
+    fn n4_delete_of_inserted_row_then_move() {
+        let insert = |rowid| Insert {
+            cur: 0,
+            rowid,
+            value: 1,
+            require_seek: true,
+        };
+        agree_all(
+            ROWS,
+            1,
+            &[insert(25), SeekRowid(0, 25), Delete(0), Next(0), RowId(0)],
+        );
+        // `SeekLE` gives a backward position: `Prev` after a `SeekRowid` hit is U1.
+        agree_all(
+            ROWS,
+            1,
+            &[insert(25), SeekLE(0, 25), Delete(0), Prev(0), RowId(0)],
+        );
+        // An update of a row that is in the B-tree.
+        agree_all(
+            ROWS,
+            1,
+            &[insert(20), SeekRowid(0, 20), Delete(0), Next(0), RowId(0)],
+        );
     }
 }

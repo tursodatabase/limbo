@@ -184,7 +184,7 @@ fn emit_table_list_rows_for_schema(
             };
             emit_table_row(
                 program,
-                table.get_name(),
+                table.name(),
                 "table",
                 table.columns().len(),
                 wr,
@@ -209,7 +209,7 @@ fn emit_table_list_rows_for_schema(
         };
         emit_table_row(
             program,
-            &bt.name,
+            bt.name.as_str(),
             "table",
             bt.columns().len(),
             !bt.has_rowid,
@@ -1289,14 +1289,14 @@ fn query_pragma(
                                 .is_some_and(|bt| bt.is_primary_key_index(index))
                             {
                                 "pk"
-                            } else if index.name.starts_with("sqlite_autoindex_") {
+                            } else if index.name.as_str().starts_with("sqlite_autoindex_") {
                                 "u"
                             } else {
                                 "c"
                             };
 
                             program.emit_int(seq as i64, base_reg);
-                            program.emit_string8(index.name.clone(), base_reg + 1);
+                            program.emit_string8(index.name.as_str().to_string(), base_reg + 1);
                             program.emit_int(index.unique as i64, base_reg + 2);
                             program.emit_string8(origin.to_string(), base_reg + 3);
                             program.emit_int(index.where_clause.is_some() as i64, base_reg + 4);
@@ -1379,8 +1379,18 @@ fn query_pragma(
                         for (idx, child_column) in fk.child_columns.iter().enumerate() {
                             program.emit_int(id as i64, base_reg);
                             program.emit_int(idx as i64, base_reg + 1);
-                            program.emit_string8(fk.parent_table.clone(), base_reg + 2);
-                            program.emit_string8(child_column.clone(), base_reg + 3);
+                            // SQLite shows the name as the REFERENCES clause wrote it.
+                            program
+                                .emit_string8(fk.parent_table.as_str().to_string(), base_reg + 2);
+                            // SQLite shows the child column as its definition
+                            // spells it. A database from an older Turso can
+                            // name a column that does not exist; it shows the
+                            // name as the foreign key wrote it.
+                            let from = table
+                                .get_column(child_column)
+                                .and_then(|(_, column)| column.name.as_deref())
+                                .unwrap_or(child_column);
+                            program.emit_string8(from.to_owned(), base_reg + 3);
                             // A foreign key that names no parent column refers to the
                             // primary key of the parent. SQLite reports NULL in "to" for it.
                             match fk.parent_columns.get(idx) {
@@ -1992,7 +2002,10 @@ fn without_rowid_primary_key_index(table: &BTreeTable) -> Result<Option<Index>> 
     let index = Index::automatic_from_primary_key(
         table,
         (
-            format!("{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{}_1", table.name),
+            format!(
+                "{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{}_1",
+                table.name.to_ascii_lowercase()
+            ),
             table.root_page,
         ),
         table.primary_key_columns.len(),

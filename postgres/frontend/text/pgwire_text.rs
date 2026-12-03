@@ -7,14 +7,6 @@
 // of postgres_types::Type; infallible functions instead of the ToSqlText trait
 // and IsNull results.
 
-pub(super) fn encode_bool(value: bool) -> &'static str {
-    if value {
-        "t"
-    } else {
-        "f"
-    }
-}
-
 pub(super) fn encode_integer(value: i64) -> String {
     value.to_string()
 }

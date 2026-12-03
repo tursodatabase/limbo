@@ -151,6 +151,19 @@ expect {
     catalog_posint|d|23|2200
 }
 
+# A domain is a type, so DROP TYPE drops it.
+test catalog-drop-type-drops-a-domain {
+    CREATE DOMAIN catalog_dropped AS int CHECK (VALUE > 0);
+    DROP TYPE catalog_dropped;
+    SELECT count(*) FROM pg_type WHERE typname = 'catalog_dropped';
+    CREATE DOMAIN catalog_dropped AS int;
+    SELECT count(*) FROM pg_type WHERE typname = 'catalog_dropped';
+}
+expect {
+    0
+    1
+}
+
 test catalog-pg-attribute-enum-and-domain-columns {
     CREATE TYPE catalog_color AS ENUM ('red', 'blue');
     CREATE DOMAIN catalog_age AS integer;
@@ -781,7 +794,7 @@ expect {
     799
 }
 expect @tursopg {
-    233
+    265
 }
 
 # pg_proc of tursopg does not have the functions of PostgreSQL under their
@@ -2948,7 +2961,7 @@ expect {
 test pg-class-ctas-reads-existing-relations {
     CREATE TABLE catalog_source (x int);
     CREATE TABLE catalog_copy AS
-        SELECT relname, relnatts FROM pg_class WHERE relname = 'catalog_source';
+        SELECT relname::text AS relname, relnatts FROM pg_class WHERE relname = 'catalog_source';
     SELECT * FROM catalog_copy;
     CREATE TABLE catalog_self AS
         SELECT oid FROM pg_class WHERE relname = 'catalog_self';

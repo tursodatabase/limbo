@@ -3167,7 +3167,9 @@ impl Pager {
     /// writes every byte of the page.
     // FIXME: handle no room in page cache
     pub fn allocate_overflow_page(&self) -> IOResultOr<PageRef> {
-        let page = return_if_io!(self.allocate_page());
+        // The caller writes every byte, so the page is not set to zero first.
+        // A memset of the page costs about as much as the copy of its payload.
+        let page = return_if_io!(self.allocate_page_with(false));
         tracing::debug!("Pager::allocate_overflow_page(id={})", page.get().id());
         Ok(IOResult::Done(page))
     }
@@ -6065,14 +6067,22 @@ impl Pager {
 
     /// Tries to reuse a page from the freelist if available.
     /// If not, allocates a new page which increases the database size.
+    /// All bytes of the page are zero.
     ///
     /// FIXME: implement sqlite's 'nearby' parameter and use AllocMode.
     ///        SQLite's allocate_page() equivalent has a parameter 'nearby' which is a hint about the page number we want to have for the allocated page.
     ///        We should use this parameter to allocate the page in the same way as SQLite does; instead now we just either take the first available freelist page
     ///        or allocate a new page.
+    pub fn allocate_page(&self) -> IOResultOr<PageRef> {
+        self.allocate_page_with(true)
+    }
+
+    /// Allocates a page as [Pager::allocate_page] does. When `zero_page` is
+    /// false, the bytes of the page are not set to zero: they can be the bytes
+    /// of an earlier page, or of an earlier use of its buffer.
     #[allow(clippy::readonly_write_lock)]
     #[instrument(skip_all, level = Level::DEBUG)]
-    pub fn allocate_page(&self) -> IOResultOr<PageRef> {
+    fn allocate_page_with(&self, zero_page: bool) -> IOResultOr<PageRef> {
         // Ensure cache has room before allocating (we may spill dirty pages first)
         return_if_io!(self.ensure_cache_space());
 
@@ -6163,7 +6173,9 @@ impl Pager {
                             trunk_page.get().id()
                         );
                     }
-                    trunk_page.get_contents().as_ptr().fill(0);
+                    if zero_page {
+                        trunk_page.get_contents().as_ptr().fill(0);
+                    }
                     let page_key = PageCacheKey::new(trunk_page.get().id());
                     {
                         let page_cache = self.page_cache.read();
@@ -6197,7 +6209,9 @@ impl Pager {
                             leaf_page.get().id()
                         );
                     }
-                    leaf_page.get_contents().as_ptr().fill(0);
+                    if zero_page {
+                        leaf_page.get_contents().as_ptr().fill(0);
+                    }
                     let page_key = PageCacheKey::new(leaf_page.get().id());
                     {
                         let page_cache = self.page_cache.read();
@@ -6290,7 +6304,11 @@ impl Pager {
                     }
 
                     // FIXME: should reserve page cache entry before modifying the database
-                    let page = allocate_new_page(new_db_size as i64, &self.buffer_pool);
+                    let page = if zero_page {
+                        allocate_new_page(new_db_size as i64, &self.buffer_pool)
+                    } else {
+                        new_loaded_page(new_db_size as i64, self.buffer_pool.get_page())
+                    };
                     {
                         // setup page and add to cache
                         self.add_dirty(&page)?;
@@ -6521,10 +6539,15 @@ impl Pager {
     }
 }
 
+/// Makes a new page `page_id` whose bytes are all zero.
 pub fn allocate_new_page(page_id: i64, buffer_pool: &Arc<BufferPool>) -> PageRef {
+    new_loaded_page(page_id, buffer_pool.get_zeroed_page())
+}
+
+/// Makes a new page `page_id` that holds the bytes of `buffer`.
+fn new_loaded_page(page_id: i64, buffer: Buffer) -> PageRef {
     let page = Arc::new(Page::new(page_id));
     {
-        let buffer = buffer_pool.get_page();
         let inner = page.get();
         inner.set_buffer(Arc::new(buffer));
         page.set_loaded();
@@ -6966,6 +6989,27 @@ mod tests {
             *pager.cacheflush_state.read(),
             CacheFlushState::Init
         ));
+    }
+
+    #[test]
+    fn allocate_new_page_zeros_buffer() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let pool = BufferPool::begin_init(&io, 65536);
+        // Allocate and poison a page to dirty a pool slot
+        {
+            let page = super::allocate_new_page(2, &pool);
+            let inner = page.get();
+            let buf = inner.as_ptr();
+            buf.fill(0xAB);
+        }
+        // Allocate a new page and verify it is completely zeroed
+        let page = super::allocate_new_page(3, &pool);
+        let inner = page.get();
+        let buf = inner.as_ptr();
+        assert!(
+            buf.iter().all(|&b| b == 0),
+            "allocated new page buffer must be zeroed"
+        );
     }
 
     #[test]

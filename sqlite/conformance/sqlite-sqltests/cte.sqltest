@@ -237,6 +237,38 @@ expect {
     3
 }
 
+# A CTE read only in a subquery on the left of IN (SELECT ...) must resolve.
+test cte-in-select-lhs-subquery {
+    CREATE TABLE t(x);
+    INSERT INTO t VALUES (1),(2);
+    WITH c AS (SELECT 1 AS y) SELECT x FROM t WHERE (SELECT y FROM c) IN (SELECT 1) ORDER BY x;
+}
+expect {
+    1
+    2
+}
+
+test cte-in-select-lhs-subquery-in-cte-body {
+    CREATE TABLE t(x);
+    INSERT INTO t VALUES (1),(2);
+    WITH c AS (SELECT 1 AS y), d AS (SELECT x FROM t WHERE (SELECT y FROM c) IN (SELECT 1)) SELECT x FROM d ORDER BY x;
+}
+expect {
+    1
+    2
+}
+
+@cross-check-integrity
+test cte-delete-in-select-lhs-subquery {
+    CREATE TABLE t(x);
+    INSERT INTO t VALUES (1),(2);
+    WITH c AS (SELECT 2 AS y) DELETE FROM t WHERE (SELECT y FROM c) IN (SELECT 2) AND x = 1;
+    SELECT x FROM t;
+}
+expect {
+    2
+}
+
 @cross-check-integrity
 test cte-delete-union {
     CREATE TABLE t(x);

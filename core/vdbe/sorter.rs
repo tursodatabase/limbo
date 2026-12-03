@@ -893,12 +893,15 @@ impl ArenaSortableRecord {
 
         let mut key_values = bumpalo::collections::Vec::new_in(arena);
         key_values.try_reserve(key_len)?;
-        for _ in 0..key_len {
+        for key_index in 0..key_len {
             let value = match payload_iter.next() {
                 Some(Ok(v)) => v,
                 Some(Err(e)) => return Err(e),
                 None => crate::bail_corrupt_error!("Not enough columns in record"),
             };
+            if let Some(key) = index_key_info.get(key_index) {
+                key.collation.check_stored(value)?;
+            }
             // SAFETY: value borrows from payload which is in the arena and outlives this struct.
             let value: ValueRef<'static> = unsafe { std::mem::transmute(value) };
             key_values.push(value);
@@ -1699,11 +1702,11 @@ mod tests {
     #[test]
     fn nan_representations_have_one_sort_prefix() {
         for sort_order in [SortOrder::Asc, SortOrder::Desc] {
-            let keys = [KeyInfo {
+            let keys: [KeyInfo; 2] = std::array::from_fn(|_| KeyInfo {
                 sort_order,
                 collation: CollationSeq::BINARY,
                 nulls_order: None,
-            }; 2];
+            });
             let canonical = [ValueRef::from_f64(f64::NAN), ValueRef::from_i64(1)];
             let expected = normalized_first_key(&canonical, &keys);
             assert!(!expected.1, "NaNs must fall back to the secondary column");

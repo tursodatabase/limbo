@@ -38,16 +38,18 @@ use turso_core::{
 use turso_ext::{
     ConstraintInfo, ConstraintOp, ConstraintUsage, IndexInfo, OrderByInfo, ResultCode,
 };
-use turso_pg_catalog::{BuiltinRows, CatalogTable, PgDescription};
+use turso_pg_catalog::{BuiltinRows, CatalogTable, PgDescription, PgEnum};
 use turso_sqlite::SqliteDialect;
 
 /// Each catalog that the frontend serves from its built-in rows and its
 /// stored table.
-static CATALOG_TABLES: LazyLock<[Catalog; 1]> = LazyLock::new(|| {
+static CATALOG_TABLES: LazyLock<[Catalog; 2]> = LazyLock::new(|| {
     [
         // COMMENT ON and the statements that drop an object with a comment
         // write it.
         Catalog::of::<PgDescription>(),
+        // CREATE TYPE ... AS ENUM and DROP TYPE write it.
+        Catalog::of::<PgEnum>(),
     ]
 });
 
@@ -58,6 +60,15 @@ pub(crate) fn register_catalog_tables(mut options: OpenOptions) -> OpenOptions {
         options = options.table_overlay(catalog.name(), CatalogVTab(catalog));
     }
     options
+}
+
+/// The columns of the catalog `name` of [`CATALOG_TABLES`] that have the type
+/// `name`. Empty for a name that is not one of the catalogs.
+pub(crate) fn name_columns(name: &str) -> &'static [&'static str] {
+    CATALOG_TABLES
+        .iter()
+        .find(|catalog| catalog.name() == name)
+        .map_or(&[], |catalog| catalog.name_columns)
 }
 
 /// Whether `name` is the name of a catalog of [`CATALOG_TABLES`].
@@ -99,6 +110,8 @@ pub(crate) struct Catalog {
     /// The catalog as core reads its `CREATE TABLE`: its name, its columns
     /// and its rowid.
     table: BTreeTable,
+    /// The columns that have the type `name`.
+    name_columns: &'static [&'static str],
     /// The oid of the catalog in `pg_class`, the `tableoid` of its rows.
     table_oid: i64,
     rows: &'static dyn BuiltinRows,
@@ -149,6 +162,7 @@ impl Catalog {
             .collect();
         Self {
             table,
+            name_columns: C::NAME_COLUMNS,
             table_oid: i64::from(C::OID),
             rows: C::ROWS,
             create_sql,
@@ -160,7 +174,7 @@ impl Catalog {
     /// The name of the catalog, such as `pg_description`, which is also the
     /// name of its stored table.
     pub(crate) fn name(&self) -> &str {
-        &self.table.name
+        self.table.name.as_str()
     }
 
     /// The names of the columns, in order.
@@ -340,13 +354,20 @@ impl VirtualTableModule for CatalogVTab {
     type Table = Self;
 
     /// The `CREATE TABLE` statement of the catalog, with the column
-    /// `tableoid` after its columns.
+    /// `tableoid` after its columns. A catalog with a `name` column is
+    /// STRICT, so that the column has the type `name`.
     fn schema(&self, _args: &[Value]) -> Result<String> {
-        let create_sql = self.0.table.to_sql();
-        Ok(format!(
-            "{}, tableoid INTEGER HIDDEN)",
-            &create_sql[..create_sql.len() - 1]
-        ))
+        let mut create_sql = self.0.table.to_sql();
+        create_sql.truncate(create_sql.len() - 1);
+        for column in self.0.name_columns {
+            create_sql = create_sql.replace(&format!(" {column} TEXT"), &format!(" {column} name"));
+        }
+        let strict = if self.0.name_columns.is_empty() {
+            ""
+        } else {
+            " STRICT"
+        };
+        Ok(format!("{create_sql}, tableoid INTEGER HIDDEN){strict}"))
     }
 
     fn create(&self, _args: &[Value]) -> Result<Self::Table> {

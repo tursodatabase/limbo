@@ -29,6 +29,9 @@ pub trait CatalogTable: 'static {
     const CREATE_SQL: &'static str;
     /// The `CREATE INDEX` statements of the catalog, in SQLite syntax.
     const INDEX_SQL: &'static [&'static str];
+    /// The columns that have the type `name` in PostgreSQL. `CREATE_SQL`
+    /// declares them TEXT.
+    const NAME_COLUMNS: &'static [&'static str];
     /// The built-in rows of the catalog.
     const ROWS: &'static dyn BuiltinRows;
 }

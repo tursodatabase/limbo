@@ -4229,9 +4229,10 @@ fn test_pg_input_error_info_extended_types(db: TempDatabase) {
         panic!("expected row");
     };
     let row = rows.row().unwrap();
+    // PostgreSQL's message names no text; its DETAIL names the token.
     assert_eq!(
         row.get_value(0).to_string(),
-        "invalid input syntax for type json: \"not json\""
+        "invalid input syntax for type json"
     );
     assert_eq!(row.get_value(1).to_string(), "22P02");
     drop(rows);
@@ -4619,7 +4620,7 @@ fn stored_create_table_text_names_the_table_without_its_database(db: TempDatabas
 
     let mut rows = conn
         .inner()
-        .prepare_internal("SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB '__turso_internal_*' AND name NOT IN ('sqlite_sequence', 'pg_description', 'pg_class') ORDER BY name")
+        .prepare_internal("SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB '__turso_internal_*' AND name NOT IN ('sqlite_sequence', 'pg_description', 'pg_enum', 'pg_class') ORDER BY name")
         .unwrap();
     let mut stored = Vec::new();
     while let StepResult::Row = rows.step().unwrap() {

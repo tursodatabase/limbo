@@ -1338,7 +1338,6 @@ mod tests {
     // the name marks the index twin of a table gap.
 
     use super::super::index_model::{assert_agrees, Val};
-    use super::super::known_bug;
 
     const NUL: Val = Val::Null;
 
@@ -1362,24 +1361,22 @@ mod tests {
     ///
     /// Fails today because of IDX_N4; see SPEC section 5b.
     #[test]
-    fn known_bug_idx_n4_delete_of_inserted_entry_then_next() {
-        known_bug("IDX_N4", "Mismatch", || {
-            use IOp::*;
-            let rows = [(6, v(2), v(3))];
-            let ops = [
-                SeekGE(0, vec![v(2)]),
-                IdxInsert {
-                    cur: 0,
-                    a: NUL,
-                    b: v(1),
-                    rowid: 33,
-                    use_seek: true,
-                },
-                Delete(0),
-                Next(0),
-            ];
-            agree(&MVCC_CKPT, &rows, 1, &ops);
-        });
+    fn idx_n4_delete_of_inserted_entry_then_next() {
+        use IOp::*;
+        let rows = [(6, v(2), v(3))];
+        let ops = [
+            SeekGE(0, vec![v(2)]),
+            IdxInsert {
+                cur: 0,
+                a: NUL,
+                b: v(1),
+                rowid: 33,
+                use_seek: true,
+            },
+            Delete(0),
+            Next(0),
+        ];
+        agree(&MVCC_CKPT, &rows, 1, &ops);
     }
 
     /// The walk must draw non-default definitions, texts, and the replacement of a key by a

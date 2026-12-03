@@ -12,6 +12,7 @@ use super::{catch_panic, open_database, step_rows, DbKind, Layout};
 use std::sync::Arc;
 use turso_core::ast::SortOrder;
 use turso_core::namespace::NamespaceId;
+use turso_core::schema::ident::Ident;
 use turso_core::schema::{Index, IndexColumn};
 use turso_core::vdbe::builder::{CursorType, ProgramBuilder, ProgramBuilderOpts, QueryMode};
 use turso_core::vdbe::insn::{
@@ -341,7 +342,7 @@ fn ephemeral_index(idef: IdxDef) -> Index {
         col
     };
     Index {
-        name: "ephemeral_ab".to_string(),
+        name: Ident::new("ephemeral_ab".to_string()),
         table_name: String::new(),
         root_page: 0,
         columns: vec![column("a", 0, idef.cols[0]), column("b", 1, idef.cols[1])],

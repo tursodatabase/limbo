@@ -344,7 +344,7 @@ pub(crate) fn translate_create_role(
         cursor: table_cursor_id,
         key_reg: id_reg,
         record_reg,
-        flag: InsertFlags::new().skip_last_rowid(),
+        flag: InsertFlags::new(),
         table_name: AUTHID_TABLE_NAME.to_string(),
     });
     emit_name_index_insert(program, index_cursor_id, name, id_reg);
@@ -596,7 +596,7 @@ fn open_authid_cursors(
     };
     let name_index = schema
         .get_indices(NamespaceId::ROOT, AUTHID_TABLE_NAME)
-        .find(|index| index.name == AUTHID_NAME_INDEX_NAME)
+        .find(|index| index.name.as_str() == AUTHID_NAME_INDEX_NAME)
         .cloned()
         .ok_or_else(|| LimboError::Corrupt(format!("{AUTHID_TABLE_NAME} has no name index")))?;
     let table_cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(table.clone()));

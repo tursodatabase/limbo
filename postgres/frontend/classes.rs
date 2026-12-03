@@ -362,7 +362,7 @@ impl ClassCatalog {
                             .index_columns
                             .get(&(class.relnamespace, name.clone()))
                             .ok_or_else(invalid)?;
-                        if table_name != &table.name {
+                        if table_name.as_str() != table.name.to_ascii_lowercase() {
                             return Err(invalid());
                         }
                         *count
@@ -595,7 +595,7 @@ impl RelationSchemas {
                     .filter(move |index| !is_stored_catalog_table(ns, &index.table_name))
                     .map(move |index| {
                         (
-                            (ns, index.name.clone()),
+                            (ns, index.name.to_ascii_lowercase()),
                             (index.table_name.clone(), index.columns.len()),
                         )
                     })
@@ -1063,17 +1063,38 @@ impl Catalog for PostgresCatalog {
                     emit_dropped_column_comments(program, ctx, column)?;
                 }
             }
+            CatalogCmd::DropType(ty) => {
+                let registered = ctx
+                    .schema
+                    .get_type_def_unchecked(ty.name)
+                    .map_or_else(|| ty.name.to_string(), |type_def| type_def.name.clone());
+                crate::enum_labels::emit_delete_enum_labels(program, ctx.schema, &registered)?;
+            }
             // A trigger has no class row, and neither has a virtual table,
-            // a type, a domain or a schema.
+            // a domain or a schema.
             CatalogCmd::CreateTrigger(_)
             | CatalogCmd::DropTrigger(_)
             | CatalogCmd::CreateVirtualTable(_)
             | CatalogCmd::CreateType(_)
-            | CatalogCmd::DropType(_)
+            | CatalogCmd::ReplaceType(_)
             | CatalogCmd::CreateSchema(_)
             | CatalogCmd::DropSchema(_) => {}
         }
         Ok(())
+    }
+
+    fn provides_enum_label_ids(&self) -> bool {
+        true
+    }
+
+    fn emit_enum_labels(
+        &self,
+        program: &mut ProgramBuilder,
+        ctx: &CmdContext<'_>,
+        type_name: &str,
+        change: turso_core::EnumLabelChange<'_>,
+    ) -> turso_core::Result<Vec<usize>> {
+        crate::enum_labels::emit_enum_labels(program, ctx, type_name, change)
     }
 
     fn emit_access(
@@ -1733,6 +1754,7 @@ pub(crate) fn translate_access_statement(
                     // whether their rows are stored or virtual.
                     if namespace.is_root()
                         && (name.eq_ignore_ascii_case("pg_description")
+                            || name.eq_ignore_ascii_case("pg_enum")
                             || name.eq_ignore_ascii_case("pg_class"))
                     {
                         if !revoke && privileges.iter().all(|p| *p == ast::Privilege::Select) {
@@ -2032,7 +2054,7 @@ fn open_class_table_for_writing(
     };
     let name_index = schema
         .get_indices(NamespaceId::ROOT, CLASSES_TABLE_NAME)
-        .find(|index| index.name == CLASSES_NAME_INDEX_NAME)
+        .find(|index| index.name.as_str() == CLASSES_NAME_INDEX_NAME)
         .cloned()
         .ok_or_else(|| LimboError::Corrupt(format!("{CLASSES_TABLE_NAME} has no name index")))?;
 
@@ -2068,7 +2090,7 @@ fn open_class_table_for_writing(
     Ok(Some(ClassTableCursors {
         table_cursor_id,
         index_cursor_id,
-        index_name: name_index.name.clone(),
+        index_name: name_index.name.as_str().to_string(),
         seq_cursor_id,
         seq_table,
     }))
@@ -2106,9 +2128,7 @@ fn emit_class_row_insert(
         cursor: cursors.table_cursor_id,
         key_reg: oid_reg,
         record_reg,
-        flag: InsertFlags::new()
-            .skip_last_rowid()
-            .skip_all_change_counts(),
+        flag: InsertFlags::new().skip_all_change_counts(),
         table_name: CLASSES_TABLE_NAME.to_string(),
     });
 
@@ -3170,10 +3190,7 @@ fn emit_class_row_overwrite(
         cursor: cursors.table_cursor_id,
         key_reg: rowid_reg,
         record_reg: record.record_reg,
-        flag: InsertFlags::new()
-            .skip_last_rowid()
-            .skip_all_change_counts()
-            .require_seek(),
+        flag: InsertFlags::new().skip_all_change_counts().require_seek(),
         table_name: CLASSES_TABLE_NAME.to_string(),
     });
 }
@@ -3252,7 +3269,15 @@ fn emit_read_oid_watermark(program: &mut ProgramBuilder, seq_cursor_id: usize) -
     let name_reg = program.emit_string8_new_reg(CLASSES_TABLE_NAME.to_string());
     let watermark_reg = program.alloc_register();
     let rowid_reg = program.alloc_register();
-    emit_sqlite_sequence_row_read(program, seq_cursor_id, name_reg, watermark_reg, rowid_reg);
+    // The name of the classes table is in lowercase, so it has one spelling.
+    emit_sqlite_sequence_row_read(
+        program,
+        seq_cursor_id,
+        name_reg,
+        None,
+        watermark_reg,
+        rowid_reg,
+    );
     watermark_reg
 }
 

@@ -10,11 +10,13 @@ use super::{
     },
 };
 use crate::alloc::{TursoIteratorExt, TursoVecExt};
-use crate::ast::RefAct;
 use crate::ast::{self, Expr, SortOrder, SubqueryType, TableInternalId, TriggerEvent};
+use crate::ast::{RefAct, ResolveType};
+use crate::schema::ident::Ident;
 use crate::schema::GeneratedType;
 use crate::translate::plan::{BitSet, ColumnMask, MultiIndexBranchAccess};
 use crate::translate::planner::{table_mask_from_expr, TableMask};
+use crate::translate::stmt_journal::{any_effective_replace, update_checks_fks};
 use crate::{
     function::{AggFunc, Deterministic, Func},
     index_method::{IndexMethodAttachment, IndexMethodCostContext, IndexMethodCostEstimate},
@@ -109,7 +111,7 @@ impl AvailableIndexes {
                 let indexes: VecDeque<_> =
                     resolver.with_schema(jt.namespace.database_id, |schema| {
                         schema
-                            .indices_including_backing(jt.namespace.id, jt.table.get_name())
+                            .indices_including_backing(jt.namespace.id, &jt.table.legacy_name())
                             .cloned()
                             .collect()
                     });
@@ -169,7 +171,7 @@ impl AvailableIndexes {
     ) {
         let table_ref = joined_tables
             .iter()
-            .find(|table_ref| table_ref.table.get_name() == table_name)
+            .find(|table_ref| table_ref.table.name().eq_ignore_ascii_case(table_name))
             .expect("test table should exist");
         self.indexes_by_table_id
             .insert(table_ref.internal_id, indexes);
@@ -184,7 +186,7 @@ impl AvailableIndexes {
     ) {
         let table_ref = joined_tables
             .iter()
-            .find(|table_ref| table_ref.table.get_name() == table_name)
+            .find(|table_ref| table_ref.table.name().eq_ignore_ascii_case(table_name))
             .expect("test table should exist");
         self.indexes_by_table_id
             .entry(table_ref.internal_id)
@@ -368,7 +370,7 @@ fn try_match_index_method_pattern(
         }
     }
 
-    if name.name.as_str() != table.table.get_name() {
+    if name.name.as_str() != table.table.legacy_name() {
         return None;
     }
 
@@ -775,7 +777,12 @@ fn transform_match_to_fts_match(
     // Helper to extract table ID from a column expression
     fn get_table_id_from_expr(expr: &Expr) -> Option<TableInternalId> {
         match expr {
-            Expr::Column { table, .. } => Some(*table),
+            Expr::Column {
+                table,
+                database: _database,
+                column: _column,
+                is_rowid_alias: _is_rowid_alias,
+            } => Some(*table),
             Expr::Parenthesized(exprs) if !exprs.is_empty() => get_table_id_from_expr(&exprs[0]),
             _ => None,
         }
@@ -792,7 +799,7 @@ fn transform_match_to_fts_match(
             .and_then(|t| {
                 if let Table::BTree(btree) = &t.table {
                     Some(resolver.with_schema(t.namespace.database_id, |schema| {
-                        schema.has_fts_index(t.namespace.id, &btree.name)
+                        schema.has_fts_index(t.namespace.id, btree.name.as_str())
                     }))
                 } else {
                     None
@@ -803,15 +810,22 @@ fn transform_match_to_fts_match(
 
     let mut match_without_fts = false;
     for term in where_clause.iter_mut() {
-        let _ = walk_expr_mut(&mut term.expr, &mut |e: &mut Expr| -> Result<WalkControl> {
+        walk_expr_mut(&mut term.expr, &mut |e: &mut Expr| -> Result<WalkControl> {
             match e {
                 Expr::Like {
                     lhs,
                     not,
                     op: LikeOperator::Match,
                     rhs,
-                    escape: _,
+                    escape,
                 } => {
+                    // fts_match() has no ESCAPE argument. SQLite also rejects MATCH with ESCAPE.
+                    if escape.is_some() {
+                        return Err(LimboError::ParseError(
+                            "wrong number of arguments to function MATCH()".to_string(),
+                        ));
+                    }
+
                     // Check if the specific table referenced by this MATCH has an FTS index
                     let has_fts = get_table_id_from_expr(lhs).is_some_and(table_has_fts_index);
 
@@ -851,7 +865,7 @@ fn transform_match_to_fts_match(
                 }
                 _ => Ok(WalkControl::Continue),
             }
-        });
+        })?;
     }
 
     if match_without_fts {
@@ -1198,12 +1212,15 @@ fn distinct_is_redundant(plan: &SelectPlan, resolver: &Resolver) -> Result<bool>
     let mut selected = Vec::new();
     for expr in exprs {
         match expr {
-            ast::Expr::RowId { table: t, .. } if *t == table.internal_id => return Ok(true),
+            ast::Expr::RowId {
+                table: t,
+                database: _database,
+            } if *t == table.internal_id => return Ok(true),
             ast::Expr::Column {
                 table: t,
                 column,
                 is_rowid_alias,
-                ..
+                database: _database,
             } if *t == table.internal_id => {
                 if *is_rowid_alias {
                     return Ok(true);
@@ -1215,7 +1232,7 @@ fn distinct_is_redundant(plan: &SelectPlan, resolver: &Resolver) -> Result<bool>
     }
     Ok(resolver.with_schema(table.namespace.database_id, |schema| {
         schema
-            .indices_including_backing(table.namespace.id, table.table.get_name())
+            .indices_including_backing(table.namespace.id, &table.table.legacy_name())
             .any(|index| {
                 index.unique
                     && index.where_clause.is_none()
@@ -1742,6 +1759,15 @@ fn update_write_set_reason(
             break 'requires Some(DmlSafetyReason::Trigger);
         }
 
+        // SQLite treats RETURNING as a trigger (update.c), so unless the WHERE
+        // clause finds at most one row, it collects the rowids first and then
+        // updates the rows in rowid order instead of in the order of the scan.
+        if plan.returning.as_ref().is_some_and(|r| !r.is_empty())
+            && !table_ref.op.affects_max_1_row()
+        {
+            break 'requires Some(DmlSafetyReason::Returning);
+        }
+
         // FK cascading actions on the target's parent key may fire writes on
         // other tables (CASCADE / SET NULL / SET DEFAULT). Those writes can in
         // turn fire triggers that mutate the target table while the UPDATE
@@ -1750,7 +1776,7 @@ fn update_write_set_reason(
         // target during the scan. Materialize target rowids first to keep
         // the write set stable. (See issue #6460.)
         let referencing_fks = resolver.with_schema(table_ref.namespace.database_id, |s| {
-            s.resolved_fks_referencing(table_ref.namespace.id, &btree_table.name)
+            s.resolved_fks_referencing(table_ref.namespace.id, btree_table.name.as_str())
         })?;
         for fk in &referencing_fks {
             if matches!(fk.fk.on_update, RefAct::NoAction | RefAct::Restrict) {
@@ -1759,6 +1785,17 @@ fn update_write_set_reason(
             if fk.parent_key_may_change(&updated_cols, btree_table)? {
                 break 'requires Some(DmlSafetyReason::FkCascade);
             }
+        }
+
+        // When foreign key constraints are on and the UPDATE changes a child key or a
+        // parent key, also of a NO ACTION or RESTRICT constraint, SQLite collects the
+        // rowids first and then updates the rows in rowid order instead of in the order
+        // of the scan (sqlite3FkRequired in fkey.c, hasFK in update.c). Matching that
+        // order decides which row an OR IGNORE conflict keeps.
+        if !table_ref.op.affects_max_1_row()
+            && update_checks_fks(connection, resolver, plan, btree_table, &updated_cols)?
+        {
+            break 'requires Some(DmlSafetyReason::ForeignKeyChange);
         }
 
         // Any subquery in the WHERE clause is evaluated row-by-row during the
@@ -1777,12 +1814,6 @@ fn update_write_set_reason(
             break 'requires Some(DmlSafetyReason::SubqueryInWhere);
         }
 
-        // REPLACE mode requires ephemeral table because REPLACE deletes conflicting rows,
-        // which can corrupt the iteration order when iterating via an index.
-        if matches!(plan.or_conflict, Some(crate::ast::ResolveType::Replace)) {
-            break 'requires Some(DmlSafetyReason::ReplaceMode);
-        }
-
         let rowid_alias_used = plan.set_clauses.iter().any(|set_clause| {
             set_clause.column_index != ROWID_SENTINEL
                 && btree_table.columns()[set_clause.column_index].is_rowid_alias()
@@ -1791,7 +1822,25 @@ fn update_write_set_reason(
             .set_clauses
             .iter()
             .any(|set_clause| set_clause.column_index == ROWID_SENTINEL);
-        if rowid_alias_used || direct_rowid_update {
+        let updates_rowid = rowid_alias_used || direct_rowid_update;
+
+        // REPLACE deletes the conflicting rows from the table and from all of its
+        // indexes, also from the index that the scan iterates. The REPLACE can come
+        // from the statement (UPDATE OR REPLACE) or from the ON CONFLICT clause of
+        // a constraint that the UPDATE checks. SQLite also turns off its one-pass
+        // UPDATE for both cases (bReplace in update.c).
+        if any_effective_replace(
+            plan.or_conflict.is_some(),
+            plan.or_conflict.unwrap_or(ResolveType::Abort),
+            btree_table
+                .rowid_alias_conflict_clause
+                .filter(|_| updates_rowid),
+            plan.indexes_to_update.iter().map(|idx| idx.on_conflict),
+        ) {
+            break 'requires Some(DmlSafetyReason::ReplaceMode);
+        }
+
+        if updates_rowid {
             break 'requires Some(DmlSafetyReason::KeyMutation);
         }
 
@@ -1802,7 +1851,7 @@ fn update_write_set_reason(
         if plan
             .indexes_to_update
             .iter()
-            .any(|updated| updated.name == index.name)
+            .any(|updated| updated.name.eq_ignore_ascii_case(index.name.as_str()))
         {
             break 'requires Some(DmlSafetyReason::KeyMutation);
         }
@@ -2327,30 +2376,31 @@ fn register_index_expression_usages_for_plan(
 ) -> Result<()> {
     table_references.reset_expression_index_usages();
 
-    let mut register = |expr: &ast::Expr| {
+    let mut register = |expr: &ast::Expr, where_term: Option<&WhereTerm>| {
         walk_expr(expr, &mut |part| {
-            table_references.register_expression_index_usage(part);
+            let whole_term = where_term.filter(|_| std::ptr::eq(part, expr));
+            table_references.register_expression_index_usage(part, whole_term);
             Ok(WalkControl::Continue)
         })
     };
 
     for rc in result_columns {
-        register(&rc.expr)?;
+        register(&rc.expr, None)?;
     }
     for (expr, _, _) in order_by {
-        register(expr)?;
+        register(expr, None)?;
     }
-    for where_term in where_clause {
-        register(&where_term.expr)?;
+    for where_term in where_clause.iter() {
+        register(&where_term.expr, Some(where_term))?;
     }
 
     if let Some(group_by) = group_by {
         for expr in &group_by.exprs {
-            register(expr)?;
+            register(expr, None)?;
         }
         if let Some(having) = &group_by.having {
             for expr in having {
-                register(expr)?;
+                register(expr, None)?;
             }
         }
     }
@@ -2367,7 +2417,7 @@ fn base_row_estimate(
         Table::BTree(btree) => {
             if let Some(stats) = schema
                 .analyze_stats
-                .table_stats(table.namespace.id, &btree.name)
+                .table_stats(table.namespace.id, btree.name.as_str())
             {
                 if let Some(rows) = stats.row_count.or_else(|| {
                     stats
@@ -2451,13 +2501,13 @@ fn group_count_from_analyze(plan: &SelectPlan, group_by: &GroupBy, schema: &Sche
     let btree = table.btree()?;
     let table_stats = schema
         .analyze_stats
-        .table_stats(table.namespace.id, &btree.name)?;
+        .table_stats(table.namespace.id, btree.name.as_str())?;
 
     table_stats
         .index_stats
         .iter()
         .filter_map(|(index_name, index_stats)| {
-            let index = schema.get_index(table.namespace.id, &btree.name, index_name)?;
+            let index = schema.get_index(table.namespace.id, btree.name.as_str(), index_name)?;
             if index.where_clause.is_some() || index.columns.len() < columns.len() {
                 return None;
             }
@@ -2483,6 +2533,11 @@ fn group_count_from_analyze(plan: &SelectPlan, group_by: &GroupBy, schema: &Sche
         })
 }
 
+/// SQLite caps the estimated rows of every GROUP BY at 100. Without an ANALYZE group count,
+/// assume 100 rows per GROUP BY column instead, so a GROUP BY on several columns is not
+/// estimated as tiny.
+const GROUP_BY_ROWS_WITHOUT_STATS: f64 = 100.0;
+
 /// Estimate the rows returned by a SELECT after grouping or an aggregate.
 fn estimate_select_output_rows(plan: &SelectPlan, input_rows: f64, schema: &Schema) -> f64 {
     let calls = plan.input_cardinality_hint.unwrap_or(1.0);
@@ -2498,6 +2553,10 @@ fn estimate_select_output_rows(plan: &SelectPlan, input_rows: f64, schema: &Sche
     }
     if let Some(groups) = group_count_from_analyze(plan, group_by, schema) {
         return input_rows.min(calls * groups.max(1.0));
+    }
+    if !group_by.synthesized {
+        let groups = GROUP_BY_ROWS_WITHOUT_STATS.powi(group_by.exprs.len() as i32);
+        return input_rows.min(calls * groups);
     }
 
     let mut table_ids: SmallVec<[TableInternalId; 2]> = SmallVec::new();
@@ -2601,13 +2660,16 @@ fn where_term_rejects_null_row(
         ast::Expr::InList {
             lhs,
             rhs: in_list_values,
-            ..
+            not: _not,
         } => !in_list_values.is_empty() && rejects(lhs),
 
         // `x NOT BETWEEN y AND z` can be TRUE for NULL x only when y or z is
         // NULL too, so it is enough that x rejects, or both bounds do.
         ast::Expr::Between {
-            lhs, start, end, ..
+            lhs,
+            start,
+            end,
+            not: _not,
         } => rejects(lhs) || (rejects(start) && rejects(end)),
 
         // NULL-propagating wrappers.
@@ -3150,8 +3212,8 @@ fn plan_unmatched_right_rows(
             params,
             resolver,
         )?;
-        // The main plan already checked the INDEXED BY index. The unmatched-row
-        // read follows the same hint, as in SQLite.
+        // The main plan already checked that the INDEXED BY index exists. The
+        // unmatched-row read follows the same hint, as in SQLite.
         if let Some(indexed) = &table.indexed {
             let forced_index = match indexed {
                 ast::Indexed::IndexedBy(name) => Some(
@@ -3161,6 +3223,16 @@ fn plan_unmatched_right_rows(
                 ),
                 ast::Indexed::NotIndexed => None,
             };
+            // The main plan can prove a partial index predicate with an ON
+            // term. This read has no ON terms, so it must prove the predicate
+            // again.
+            let forced_partial_index_unusable =
+                partial_index(forced_index.as_ref()).is_some_and(|index| {
+                    !can_use_partial_index(index, unmatched_table, &where_clause_for_unmatched_rows)
+                });
+            if forced_partial_index_unusable {
+                crate::bail_parse_error!("no query solution");
+            }
             keep_index_hint_candidates(
                 &mut constraints_for_unmatched_rows.candidates,
                 forced_index,
@@ -3859,6 +3931,30 @@ fn apply_table_access_plan(
         }
     }
 
+    // A hash build whose input is not materialized reads every row of the build
+    // table's b-tree with its own cursor, so the access method chosen for the
+    // build table never runs. Replace it with a table scan. Otherwise the cursor
+    // of that access method is opened but never positioned, and an expression
+    // that an index of the access method stores is read from it as NULL.
+    let scanned_build_tables: Vec<usize> = table_references
+        .joined_tables()
+        .iter()
+        .filter_map(|table| match &table.op {
+            Operation::HashJoin(hash_join_op) if !hash_join_op.materialize_build_input => {
+                Some(hash_join_op.build_table_idx)
+            }
+            _ => None,
+        })
+        .collect();
+    for build_table_idx in scanned_build_tables {
+        let build_table = &mut table_references.joined_tables_mut()[build_table_idx];
+        turso_assert!(
+            !matches!(build_table.op, Operation::HashJoin(_)),
+            "a hash join probe table cannot be a build table whose input is not materialized"
+        );
+        build_table.op = Operation::default_scan_for(&build_table.table);
+    }
+
     Ok(best_join_order)
 }
 
@@ -3958,13 +4054,19 @@ fn btree_search_operation(
 
 fn in_seek_source(in_expr: &Expr, affinity: Affinity) -> Result<InSeekSource> {
     match in_expr {
-        Expr::InList { rhs, .. } => Ok(InSeekSource::LiteralList {
+        Expr::InList {
+            rhs,
+            lhs: _lhs,
+            not: _not,
+        } => Ok(InSeekSource::LiteralList {
             values: rhs.iter().map(|e| *e.clone()).collect(),
             affinity,
         }),
         Expr::SubqueryResult {
             query_type: SubqueryType::In { cursor_id, .. },
-            ..
+            subquery_id: _subquery_id,
+            lhs: _lhs,
+            not_in: _not_in,
         } => Ok(InSeekSource::Subquery {
             cursor_id: *cursor_id,
         }),
@@ -4562,7 +4664,7 @@ fn ephemeral_index_build(
             let (pos, column) = btree.get_column(pk_name).ok_or_else(|| {
                 LimboError::InternalError(format!(
                     "PRIMARY KEY column {pk_name} not found in table {}",
-                    btree.name
+                    btree.name.to_ascii_lowercase()
                 ))
             })?;
             if ephemeral_columns.iter().all(|c| c.pos_in_table != pos) {
@@ -4571,15 +4673,15 @@ fn ephemeral_index_build(
         }
     }
     let ephemeral_index = Index {
-        name: format!(
+        name: Ident::new(format!(
             "ephemeral_{}_{}",
-            table_reference.table.get_name(),
+            table_reference.table.legacy_name(),
             table_reference.internal_id
-        ),
+        )),
         columns: ephemeral_columns,
         unique: false,
         ephemeral: true,
-        table_name: table_reference.table.get_name().to_string(),
+        table_name: table_reference.table.legacy_name(),
         root_page: 0,
         where_clause: autoindex_prefilter(
             table_reference,

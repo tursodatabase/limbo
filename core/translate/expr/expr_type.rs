@@ -17,7 +17,7 @@ use crate::translate::emitter::Resolver;
 use crate::translate::expr_context::TableMetadata;
 use crate::translate::plan::{Plan, SelectPlan, TableReferences};
 use crate::type_ordering::TypeOrdering;
-use crate::types::{Conversion, StorageClass, StrictType};
+use crate::types::{Conversion, StorageClass, StrictType, TextOutput};
 use crate::vdbe::affinity::Affinity;
 use crate::{Result, SymbolTable};
 
@@ -120,6 +120,31 @@ impl ExprType {
                 element: Box::new(element),
                 dimensions,
             },
+        }
+    }
+
+    /// The OUTPUT of the element type of a one-dimensional array. A condition
+    /// is a value of the schema's type for conditions, and a domain has the
+    /// OUTPUT of its base type.
+    pub(crate) fn element_output(&self, schema: &Schema) -> Option<TextOutput> {
+        let Self::Array {
+            element,
+            dimensions: 1,
+        } = self
+        else {
+            return None;
+        };
+        element.output(schema)
+    }
+
+    /// The OUTPUT of a value of this type, when the type is not an array.
+    pub(crate) fn output(&self, schema: &Schema) -> Option<TextOutput> {
+        match self {
+            Self::Custom { type_def, .. } => schema.type_output(&type_def.name, true),
+            Self::Builtin(BuiltinType::Boolean) => {
+                schema.type_output(&schema.type_of_conditions()?.name, true)
+            }
+            _ => None,
         }
     }
 
@@ -462,15 +487,19 @@ pub(crate) fn type_of(expr: &ast::Expr, env: &TypeEnv) -> ExprType {
 /// `type_of` is enough and this goes away.
 pub(crate) fn column_custom_type(expr: &ast::Expr, env: &TypeEnv) -> Option<ColumnCustomType> {
     match without_wrappers(expr) {
-        ast::Expr::Column { table, column, .. } => {
-            match base_table_column_type(*table, *column, env)? {
-                ExprType::Custom { type_def, params } => {
-                    Some(ColumnCustomType { type_def, params })
-                }
-                _ => None,
-            }
-        }
-        ast::Expr::Register { custom_type, .. } => Some(ColumnCustomType::from_type_name(
+        ast::Expr::Column {
+            table,
+            column,
+            database: _database,
+            is_rowid_alias: _is_rowid_alias,
+        } => match base_table_column_type(*table, *column, env)? {
+            ExprType::Custom { type_def, params } => Some(ColumnCustomType { type_def, params }),
+            _ => None,
+        },
+        ast::Expr::Register {
+            custom_type,
+            register: _register,
+        } => Some(ColumnCustomType::from_type_name(
             custom_type.as_deref()?,
             env.schema(),
         )),
@@ -752,9 +781,9 @@ pub(crate) fn type_ordering(ty: &ExprType, schema: &Schema) -> Option<TypeOrderi
                 ExprType::Builtin(BuiltinType::Text) | ExprType::Untyped
             );
             Some(if element_is_text {
-                TypeOrdering::TEXT_ARRAY
+                TypeOrdering::text_array()
             } else {
-                TypeOrdering::ARRAY
+                TypeOrdering::array()
             })
         }
         ExprType::Builtin(_)
@@ -1341,6 +1370,13 @@ pub(super) fn dialect_operand_type(expr: &ast::Expr, ty: ExprType, env: &TypeEnv
             _ => OperandType::Untyped,
         },
         ExprType::Builtin(BuiltinType::Any) => OperandType::Untyped,
+        ExprType::Custom { type_def, .. } if type_def.enum_values().is_some() => {
+            OperandType::Enum(ast::Type {
+                name: type_def.name.clone(),
+                size: None,
+                array_dimensions: dimensions,
+            })
+        }
         ExprType::Custom { type_def, .. } => registered(&type_def.name),
         ExprType::Builtin(BuiltinType::Boolean) => match schema.type_of_conditions() {
             Some(type_def) => registered(&type_def.name),
@@ -1371,7 +1407,12 @@ fn reads_only_declared_types(expr: &ast::Expr, env: &TypeEnv) -> bool {
         expr,
         &mut |expr: &ast::Expr| -> Result<super::WalkControl> {
             declared &= match expr {
-                ast::Expr::Column { table, .. } => env
+                ast::Expr::Column {
+                    table,
+                    database: _database,
+                    column: _column,
+                    is_rowid_alias: _is_rowid_alias,
+                } => env
                     .tables()
                     .and_then(|tables| tables.find_table_by_internal_id(*table))
                     .is_some_and(|(_, table)| table.is_strict()),
@@ -1603,14 +1644,22 @@ fn is_domain(ty: &ExprType) -> bool {
 }
 
 /// The type's name with each domain replaced by its base type: `boolean[]`
-/// for an array of a domain over boolean.
+/// for an array of a domain over boolean. A condition, such as `1 = 1`, has
+/// the name of the schema's type of conditions when the schema has one.
 pub(crate) fn name_without_domains(ty: ExprType, schema: &Schema) -> String {
+    let scalar = |ty: ExprType| match (without_domain(ty, schema), schema.type_of_conditions()) {
+        (ExprType::Builtin(BuiltinType::Boolean), Some(type_def)) => ExprType::Custom {
+            type_def: Arc::clone(type_def),
+            params: Vec::new(),
+        },
+        (ty, _) => ty,
+    };
     match ty {
         ExprType::Array {
             element,
             dimensions,
-        } => ExprType::array(without_domain(*element, schema), dimensions).to_string(),
-        scalar => without_domain(scalar, schema).to_string(),
+        } => ExprType::array(scalar(*element), dimensions).to_string(),
+        ty => scalar(ty).to_string(),
     }
 }
 
@@ -2108,7 +2157,14 @@ mod tests {
             operators: vec![],
             default: None,
         };
-        let cents = TypeDef::from_create_type("cents", &cents, sql.to_string()).unwrap();
+        let cents = TypeDef::from_create_type(
+            &crate::type_ordering::EnumRanks::default(),
+            crate::type_ordering::RankSource::Loaded,
+            "cents",
+            &cents,
+            sql.to_string(),
+        )
+        .unwrap();
         schema.add_type(cents, &SymbolTable::new()).unwrap();
         schema
     }

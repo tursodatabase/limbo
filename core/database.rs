@@ -204,13 +204,20 @@ impl EncryptionOpts {
     /// Checks that the cipher name is known, that the key is valid hex, and that the key has the
     /// size that the cipher needs. It does not check the key against a database.
     ///
-    /// The open functions of [`Database`] call this before they open or create the database file,
-    /// so that invalid options do not leave a new, empty file. A caller that opens the file itself
-    /// and then gives the storage to [`Database::open_async`] must call it first.
+    /// The open functions of [`Database`] do this check before they open or create the database
+    /// file, so that invalid options do not leave a new, empty file. A caller that opens the file
+    /// itself and then gives the storage to [`Database::open_async`] must call it first.
     pub fn validate(&self) -> Result<()> {
+        self.parse().map(|_| ())
+    }
+
+    /// Parses the cipher name and the hex key, and checks that the key has the size that the
+    /// cipher needs. It does not check the key against a database.
+    pub(crate) fn parse(&self) -> Result<(CipherMode, EncryptionKey)> {
         let cipher = CipherMode::try_from(self.cipher.as_str())?;
         let key = EncryptionKey::from_hex_string(&self.hexkey)?;
-        cipher.check_key_size(&key)
+        cipher.check_key_size(&key)?;
+        Ok((cipher, key))
     }
 }
 
@@ -359,7 +366,7 @@ pub fn is_memory_like(path: &str) -> bool {
         || path == crate::storage::tree_store::SPEC_MODEL_PATH
 }
 
-/// Creates a read completion for database header reads that checks for short reads.
+/// Creates a read completion for a read of page 1 that fails on a short read.
 /// The header is always on page 1, so this function hardcodes that page index.
 fn new_header_read_completion(buf: Arc<Buffer>) -> Completion {
     let expected = buf.len();
@@ -443,6 +450,9 @@ pub(crate) enum DbHeaderReadState {
     Reading {
         buf: Arc<Buffer>,
         completion: Completion,
+        /// The number of bytes that the read got from the file. It is set
+        /// when the read completes.
+        bytes_read: Arc<AtomicUsize>,
     },
 }
 
@@ -810,6 +820,9 @@ pub struct Database<
     pub(crate) tree_storage: Option<Arc<dyn crate::storage::tree_store::TreeStorage>>,
     pub(crate) allocators: DatabaseAllocators<A, F>,
     pub(crate) schema: Arc<Mutex<Arc<Schema>>>,
+    /// The ranks of the enum types of this database, shared by all of its
+    /// schemas.
+    pub(crate) enum_ranks: Arc<crate::type_ordering::EnumRanks>,
     pub db_file: Arc<dyn DatabaseStorage>,
     pub path: String,
     wal_path: String,
@@ -980,15 +993,19 @@ impl Database {
             .transpose()?;
 
         let tree_storage = crate::storage::tree_store::tree_storage_for_path(&path)?;
+        let enum_ranks = Arc::new(crate::type_ordering::EnumRanks::default());
         let db = Database {
             mv_store,
             tree_storage,
             allocators,
             path,
             wal_path,
-            schema: Arc::new(Mutex::new(Arc::new(
-                dialect.new_schema(enable_custom_types)?,
-            ))),
+            schema: Arc::new(Mutex::new(Arc::new({
+                let mut schema = dialect.new_schema(enable_custom_types)?;
+                schema.set_enum_ranks(Arc::clone(&enum_ranks));
+                schema
+            }))),
+            enum_ranks,
             _shared_page_cache: shared_page_cache,
             shared_wal,
             #[cfg(host_shared_wal)]
@@ -1151,16 +1168,26 @@ impl Database {
             ));
         }
         if let Some(encryption) = &options.encryption {
-            if !options.db_opts.enable_encryption {
-                return Err(LimboError::InvalidArgument(
-                    "encryption is an opt in feature".into(),
-                ));
-            }
-            // The open parses the cipher and the key only after it has opened the file. Check
-            // them here, before the file is created, so that invalid options leave no empty file.
-            encryption.validate()?;
+            Self::validate_encryption_opts(&options.db_opts, encryption)?;
         }
         Ok(())
+    }
+
+    /// Checks the encryption options of a database that is not open yet: the opt-in first, and
+    /// then the cipher and the key. Returns the cipher and the key that it parsed. VACUUM INTO
+    /// uses it for its destination, so that both report the same error for the same options.
+    pub(crate) fn validate_encryption_opts(
+        db_opts: &DatabaseOpts,
+        encryption: &EncryptionOpts,
+    ) -> Result<(CipherMode, EncryptionKey)> {
+        if !db_opts.enable_encryption {
+            return Err(LimboError::InvalidArgument(
+                "encryption is an opt in feature".into(),
+            ));
+        }
+        // The open parses the cipher and the key only after it has opened the file. Check
+        // them here, before the file is created, so that invalid options leave no empty file.
+        encryption.parse()
     }
 
     #[cfg(feature = "fs")]
@@ -1311,6 +1338,15 @@ impl Database {
                             .to_string(),
                     ));
                 }
+                // The caller's opt-in was checked before the registry lookup. A plaintext
+                // database refuses every key, so name that cause before the opt-in of the
+                // open database.
+                let current = self.pager_state.encryption_cipher();
+                if current == CipherMode::None {
+                    return Err(LimboError::InvalidArgument(
+                        "database is already open without encryption".into(),
+                    ));
+                }
                 if !self.opts.enable_encryption {
                     return Err(LimboError::InvalidArgument(
                         "encryption is an opt in feature".to_string(),
@@ -1318,12 +1354,6 @@ impl Database {
                 }
                 let cipher = CipherMode::try_from(options.cipher.as_str())?;
                 let key = EncryptionKey::from_hex_string(&options.hexkey)?;
-                let current = self.pager_state.encryption_cipher();
-                if current == CipherMode::None {
-                    return Err(LimboError::InvalidArgument(
-                        "database is already open without encryption".into(),
-                    ));
-                }
                 if current != cipher {
                     return Err(LimboError::InvalidArgument(
                         "encryption cipher does not match the database".into(),
@@ -1902,7 +1932,6 @@ impl Database {
                     let dialect = conn.dialect();
                     let result = schema.make_from_btree(
                         &mut state.make_from_btree_state,
-                        None,
                         pager,
                         &syms,
                         dialect.as_ref(),
@@ -3118,6 +3147,7 @@ impl Database {
             n_active_blob_statements: AtomicI32::new(0),
             n_active_read_statements: AtomicI32::new(0),
             n_active_destroy_statements: AtomicI32::new(0),
+            n_active_mvcc_commits: AtomicI32::new(0),
             statement_activity: Arc::new(Mutex::new(
                 crate::connection::StatementActivity::default(),
             )),
@@ -3158,30 +3188,55 @@ impl Database {
                         "header read must be a multiple of 512 for O_DIRECT"
                     );
                     let buf = Arc::new(Buffer::new_temporary(PageSize::MIN as usize));
-                    let c = new_header_read_completion(buf.clone());
+                    let bytes_read = Arc::new(AtomicUsize::new(0));
+                    // A short read is not an error of the completion here. An
+                    // I/O back end that completes the read later, such as
+                    // io_uring, gives the error of the completion to the caller
+                    // that waits for it, and then this state machine does not
+                    // run again to return `DbHeaderRead::Short`.
+                    let c = {
+                        let bytes_read = bytes_read.clone();
+                        Completion::new_read(buf.clone(), move |res| {
+                            if let Ok((_buf, n)) = res {
+                                bytes_read.store(n as usize, Ordering::Release);
+                            }
+                            None
+                        })
+                    };
                     let c = self.db_file.read_header(c)?;
-                    *st = DbHeaderReadState::Reading { buf, completion: c };
+                    *st = DbHeaderReadState::Reading {
+                        buf,
+                        completion: c,
+                        bytes_read,
+                    };
                 }
                 DbHeaderReadState::Reading { completion, .. } => {
-                    let err = completion.get_error();
-                    if err.is_none() && !completion.succeeded() {
-                        let c = completion.clone();
-                        io_yield_one!(c);
+                    if let Some(err) = completion.get_error() {
+                        return Err(err.into());
                     }
-                    let DbHeaderReadState::Reading { buf, .. } = std::mem::take(st) else {
+                    if !completion.succeeded() {
+                        io_yield_one!(completion.clone());
+                    }
+                    let DbHeaderReadState::Reading {
+                        buf, bytes_read, ..
+                    } = std::mem::take(st)
+                    else {
                         unreachable!("header read state must be Reading here");
                     };
-                    return match err {
-                        None => Ok(IOResult::Done(DbHeaderRead::Full(buf))),
-                        Some(err @ CompletionError::ShortRead { actual, .. }) => {
-                            Ok(IOResult::Done(DbHeaderRead::Short {
-                                buf,
-                                len: actual,
-                                err,
-                            }))
-                        }
-                        Some(err) => Err(err.into()),
-                    };
+                    let expected = buf.len();
+                    let actual = bytes_read.load(Ordering::Acquire);
+                    if actual >= expected {
+                        return Ok(IOResult::Done(DbHeaderRead::Full(buf)));
+                    }
+                    return Ok(IOResult::Done(DbHeaderRead::Short {
+                        buf,
+                        len: actual,
+                        err: CompletionError::ShortRead {
+                            page_idx: 1, // header is on page 1
+                            expected,
+                            actual,
+                        },
+                    }));
                 }
             }
         }
@@ -4020,8 +4075,34 @@ impl Database {
         f(schema)
     }
 
+    /// An empty schema for this database, which shares the ranks of its enum
+    /// types with the others.
+    pub(crate) fn new_schema(&self) -> Result<Schema> {
+        let mut schema = self
+            .dialect
+            .new_schema(self.experimental_custom_types_enabled())?;
+        schema.set_enum_ranks(Arc::clone(&self.enum_ranks));
+        Ok(schema)
+    }
+
     pub(crate) fn replace_schema(&self, schema: Arc<Schema>) {
         *self.schema.lock() = schema;
+    }
+
+    /// Replaces the shared schema with `schema` if it is still `expected`, the schema that was
+    /// read earlier. Returns whether it replaced it.
+    #[cfg(feature = "conn_raw_api")]
+    pub(crate) fn replace_schema_if_unchanged(
+        &self,
+        expected: &Arc<Schema>,
+        schema: Arc<Schema>,
+    ) -> bool {
+        let mut current = self.schema.lock();
+        if !Arc::ptr_eq(&current, expected) {
+            return false;
+        }
+        *current = schema;
+        true
     }
 
     /// Register an `InternalVirtualTable` into this database's catalog. The
@@ -4129,6 +4210,12 @@ impl Database {
 
     pub fn experimental_without_rowid_enabled(&self) -> bool {
         self.opts.enable_without_rowid
+    }
+
+    /// Sets the last WAL frame that checkpoints of this database may copy into the database
+    /// file. `None` removes the cap. See [`CheckpointFrameCap`].
+    pub fn set_checkpoint_frame_cap(&self, cap: Option<crate::CheckpointFrameCap>) {
+        *self.shared_wal.read().runtime.checkpoint_frame_cap.lock() = cap;
     }
 
     /// check if database is currently in MVCC mode

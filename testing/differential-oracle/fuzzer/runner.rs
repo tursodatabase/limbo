@@ -30,6 +30,7 @@ use crate::ivm::{IvmCreateOutcome, IvmState, collation_probe_bootstrap_sql};
 use crate::memory::{MemorySimIO, SimIO};
 use crate::oracle::{
     DifferentialOracle, OracleResult, QueryResult, QueryValue, check_differential,
+    transaction_ended,
 };
 use crate::schema::SchemaIntrospector;
 pub use sql_gen::TreeMode;
@@ -214,6 +215,12 @@ pub struct SimConfig {
     /// verify after every statement that each view equals a fresh evaluation
     /// of its defining query.
     pub ivm: bool,
+    /// Run each SELECT again on Turso after stepping part of it and resetting
+    /// it, and compare the rows with the first run.
+    pub reexecution_check: bool,
+    /// Run `PRAGMA integrity_check` on both engines after each committed
+    /// write and at the end of the run, and require "ok".
+    pub integrity_check: bool,
 }
 
 impl Default for SimConfig {
@@ -233,6 +240,8 @@ impl Default for SimConfig {
             recursive_cte_focus: false,
             weight_profile: WeightProfile::default(),
             ivm: false,
+            reexecution_check: true,
+            integrity_check: true,
         }
     }
 }
@@ -584,7 +593,13 @@ impl Fuzzer {
             unordered_limit_reason: None,
             check_unnesting_invariant: false,
         };
-        match check_differential(&self.turso_conn, &self.sqlite_conn, schema, &stmt) {
+        match check_differential(
+            &self.turso_conn,
+            &self.sqlite_conn,
+            schema,
+            &stmt,
+            self.config.reexecution_check,
+        ) {
             OracleResult::Fail(reason) => {
                 stats.oracle_failures += 1;
                 executed_sql.push(format!("-- {label} FAILED: {sql}"));
@@ -600,7 +615,7 @@ impl Fuzzer {
         }
         executed_sql.push(format!("-- {label}"));
         executed_sql.push(sql.to_string());
-        if let OracleResult::Fail(reason) = ivm.check_views(&self.turso_conn) {
+        if let OracleResult::Fail(reason) = ivm.check_views(&self.turso_conn, &self.sqlite_conn) {
             stats.oracle_failures += 1;
             executed_sql.push(format!("-- IVM FAILED after {label}: {sql}"));
             return Err(anyhow::anyhow!(
@@ -680,6 +695,11 @@ impl Fuzzer {
             }
         }
 
+        // Whether a statement wrote to either database since the last
+        // integrity check. The check runs only in autocommit, so it sees
+        // committed state and never runs inside a generated transaction.
+        let mut unchecked_write = ivm_state.is_some();
+
         for i in 0..self.config.num_statements {
             // In IVM mode, periodically create a materialized view over the
             // current schema. Turso-only: SQLite has no materialized views.
@@ -698,6 +718,7 @@ impl Fuzzer {
                             extra_setup,
                         }) => {
                             tracing::info!("IVM: created view: {sql}");
+                            unchecked_write = true;
                             executed_sql.push("-- IVM (turso-only)".to_string());
                             for extra in &extra_setup {
                                 executed_sql.push(extra.clone());
@@ -705,7 +726,9 @@ impl Fuzzer {
                             executed_sql.push(sql.clone());
                             // Check immediately so an initial-population bug is
                             // attributed to the creation, not to the next statement.
-                            if let OracleResult::Fail(reason) = ivm.check_views(&self.turso_conn) {
+                            if let OracleResult::Fail(reason) =
+                                ivm.check_views(&self.turso_conn, &self.sqlite_conn)
+                            {
                                 stats.oracle_failures += 1;
                                 executed_sql
                                     .push(format!("-- IVM FAILED (initial population): {sql}"));
@@ -758,6 +781,7 @@ impl Fuzzer {
                         ivm.fail_mode_transaction(&self.turso_conn, &schema, &mut rng)
                     };
                     for sql in script.iter().flatten() {
+                        unchecked_write = true;
                         self.run_ivm_statement(
                             ivm,
                             &schema,
@@ -774,6 +798,7 @@ impl Fuzzer {
                 // reason as the other IVM-driven statements above.
                 if ivm.wants_collation_mutation(i) && self.turso_conn.get_auto_commit() {
                     let sql = ivm.next_collation_mutation();
+                    unchecked_write = true;
                     self.run_ivm_statement(
                         ivm,
                         &schema,
@@ -785,6 +810,8 @@ impl Fuzzer {
                 }
             }
 
+            let in_transaction = !self.turso_conn.get_auto_commit();
+            generator.set_transaction_open(in_transaction);
             let stmt = generator.generate(&schema)?;
 
             // A generated expression can branch into several subqueries at
@@ -821,8 +848,13 @@ impl Fuzzer {
 
             let ivm_ref = ivm_state.as_ref();
             let oracle_result = std::panic::catch_unwind(|| {
-                let result =
-                    check_differential(&self.turso_conn, &self.sqlite_conn, &schema, &stmt);
+                let result = check_differential(
+                    &self.turso_conn,
+                    &self.sqlite_conn,
+                    &schema,
+                    &stmt,
+                    self.config.reexecution_check,
+                );
                 if result.is_fail() {
                     return result;
                 }
@@ -830,7 +862,7 @@ impl Fuzzer {
                 // maintenance runs at commit, but mid-transaction reads must
                 // also agree with the defining query (same uncommitted snapshot).
                 if let Some(ivm) = ivm_ref {
-                    let ivm_result = ivm.check_views(&self.turso_conn);
+                    let ivm_result = ivm.check_views(&self.turso_conn, &self.sqlite_conn);
                     if ivm_result.is_fail() {
                         return ivm_result;
                     }
@@ -898,7 +930,13 @@ impl Fuzzer {
                 }
             }
 
-            if stmt.is_ddl {
+            let rollback_ended_transaction = transaction_ended(&self.turso_conn, in_transaction);
+            unchecked_write |= stmt.is_ddl || stmt.mutates_data || rollback_ended_transaction;
+            if unchecked_write && self.turso_conn.get_auto_commit() {
+                unchecked_write = false;
+                self.run_integrity_check(stats, executed_sql, &format!("statement {i}"))?;
+            }
+            if stmt.is_ddl || rollback_ended_transaction {
                 schema = self.introspect_and_verify_schemas().map_err(|e| {
                     anyhow::anyhow!(
                         "Schema mismatch after DDL statement {i} ({}): {e}",
@@ -913,27 +951,28 @@ impl Fuzzer {
             }
         }
 
-        self.run_integrity_check(stats, executed_sql)?;
+        self.run_integrity_check(stats, executed_sql, "the last statement")?;
 
         *coverage_out = generator.take_coverage();
 
         Ok(())
     }
 
-    /// Run `PRAGMA integrity_check` on both databases and fail if either reports corruption.
+    /// Run `PRAGMA integrity_check` on both databases and fail if either
+    /// reports corruption. `after` names the statement the check follows, for
+    /// the failure message.
     fn run_integrity_check(
         &self,
         stats: &mut SimStats,
         executed_sql: &mut Vec<String>,
+        after: &str,
     ) -> Result<()> {
-        if self.config.mvcc {
-            tracing::info!("Skipping integrity check (not supported with MVCC)");
+        if !self.config.integrity_check || self.config.mvcc {
             return Ok(());
         }
-        tracing::info!("Running integrity check on both databases...");
+        tracing::debug!("Running integrity check after {after}");
 
         let sql = "PRAGMA integrity_check";
-        executed_sql.push(sql.to_string());
 
         let turso_result = DifferentialOracle::execute_turso(&self.turso_conn, sql);
         let sqlite_result = DifferentialOracle::execute_sqlite(&self.sqlite_conn, sql);
@@ -961,21 +1000,16 @@ impl Fuzzer {
             }
         };
 
-        if let Err(e) = check_ok(&turso_result, "Turso") {
-            stats.oracle_failures += 1;
-            executed_sql.push(format!("-- FAILED: {sql} ({e})"));
-            tracing::error!("{e}");
-            return Err(e);
+        for (result, db_name) in [(&turso_result, "Turso"), (&sqlite_result, "SQLite")] {
+            if let Err(e) = check_ok(result, db_name) {
+                let e = e.context(format!("integrity check after {after}"));
+                stats.oracle_failures += 1;
+                executed_sql.push(format!("-- FAILED: {sql} after {after} ({e:#})"));
+                executed_sql.push(sql.to_string());
+                tracing::error!("{e:#}");
+                return Err(e);
+            }
         }
-
-        if let Err(e) = check_ok(&sqlite_result, "SQLite") {
-            stats.oracle_failures += 1;
-            executed_sql.push(format!("-- FAILED: {sql} ({e})"));
-            tracing::error!("{e}");
-            return Err(e);
-        }
-
-        tracing::info!("Integrity check passed on both databases");
         Ok(())
     }
 
@@ -1162,6 +1196,8 @@ mod tests {
             recursive_cte_focus: false,
             weight_profile: WeightProfile::default(),
             ivm: false,
+            reexecution_check: true,
+            integrity_check: true,
         };
         let sim = Fuzzer::new(config);
         assert!(sim.is_ok());

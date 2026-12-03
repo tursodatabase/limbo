@@ -329,10 +329,8 @@ fn known_bug_g3_idx_read_of_null_row_after_peer_insert() {
 
 /// OV1: MVCC with the entries in memory ends the scan after the first `Next`.
 #[test]
-fn known_bug_ov1_idx_next_after_found_hit() {
-    known_bug("OV1", "disagree with the model: Mvcc/AllInMemory", || {
-        agrees_index(1, &[IOp::Found(0, vec![v(1)]), IOp::Next(0), IOp::Next(0)]);
-    });
+fn ov1_idx_next_after_found_hit() {
+    agrees_index(1, &[IOp::Found(0, vec![v(1)]), IOp::Next(0), IOp::Next(0)]);
 }
 
 #[test]

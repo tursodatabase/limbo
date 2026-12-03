@@ -1,10 +1,5 @@
 use crate::sync::Mutex;
 
-/// No-op callback for use with [`LogicalClock::get_timestamp`] when no
-/// action needs to be taken atomically alongside timestamp generation
-/// (e.g. for begin timestamps).
-pub fn no_op(_: u64) {}
-
 /// Logical clock.
 pub trait LogicalClock: Send + Sync {
     /// Generates the next timestamp, calls `f` with it, then returns it.
@@ -13,8 +8,6 @@ pub trait LogicalClock: Send + Sync {
     /// [`MvccClock`]) hold their internal lock across the `f` call, so
     /// that the timestamp is published (e.g. stored as `Preparing(ts)`)
     /// before any other caller can observe a timestamp.
-    ///
-    /// Pass [`no_op`] when no atomic side-effect is needed (begin timestamps).
     fn get_timestamp<F: FnOnce(u64)>(&self, f: F) -> u64;
     fn reset(&self, ts: u64);
 }
@@ -98,17 +91,6 @@ impl MvccClock {
         Self {
             inner: Mutex::new(0),
         }
-    }
-
-    /// Generate a begin timestamp. No side-effect needed alongside generation.
-    pub fn get_begin_timestamp(&self) -> u64 {
-        self.get_timestamp(no_op)
-    }
-
-    /// Generate a commit timestamp and call `f` with it while the lock is
-    /// held, atomically publishing the timestamp before releasing.
-    pub fn get_commit_timestamp<F: FnOnce(u64)>(&self, f: F) -> u64 {
-        self.get_timestamp(f)
     }
 }
 

@@ -2180,6 +2180,12 @@ impl WalCoordination for ShmWalCoordination {
             self.authority.release_writer(self.owner);
             return false;
         }
+        // The writer lock is held, so no transaction is in progress and every
+        // index entry above the published `max_frame` was left by a writer that
+        // died before committing or rolling back. Drop them (like SQLite's
+        // `walCleanupHash`) so the next appended frame stays monotonic.
+        self.authority
+            .rollback_frames(self.authority.snapshot().max_frame);
         true
     }
 
@@ -2960,6 +2966,18 @@ pub struct WalSharedMetadata {
     pub initialized: AtomicBool,
 }
 
+/// The last WAL frame that a checkpoint may copy into the database file, for one WAL generation.
+/// The sync engine sets it to its revert watermark: the frames after it hold local changes that
+/// a pull must still be able to read the older page versions of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckpointFrameCap {
+    /// Salts of the WAL header that `max_frame` counts frames of. `None` means the current WAL.
+    /// Every frame of a WAL with other salts was written after the cap was set, so for that WAL
+    /// the cap is 0.
+    pub wal_salt: Option<(u32, u32)>,
+    pub max_frame: u64,
+}
+
 /// Process-local coordination and caches layered around the shared WAL metadata.
 pub struct WalSharedRuntime {
     // Frame cache maps a Page to all the frames it has stored in WAL in ascending order.
@@ -3004,6 +3022,8 @@ pub struct WalSharedRuntime {
     /// Tracks how far the process-local `frame_cache` is known to be complete
     /// for overflow fallback in the current WAL generation.
     pub overflow_fallback_coverage: Arc<SpinLock<OverflowFallbackCoverage>>,
+    /// Every checkpoint of this WAL stops at this frame. See [`CheckpointFrameCap`].
+    pub checkpoint_frame_cap: SpinLock<Option<CheckpointFrameCap>>,
     #[cfg(test)]
     pub(crate) frames_compared: AtomicU64,
 }
@@ -4942,6 +4962,17 @@ impl WalFile {
         self.coordination.open_mode_name()
     }
 
+    /// The last frame of the current WAL that a checkpoint may copy, or `None` when there is
+    /// no cap. The caller holds the checkpoint lock, so the WAL header cannot change meanwhile.
+    fn checkpoint_frame_cap(&self) -> Option<u64> {
+        let cap = self.with_shared(|shared| *shared.runtime.checkpoint_frame_cap.lock())?;
+        let header = self.coordination.wal_header();
+        match cap.wal_salt {
+            Some(salt) if salt != (header.salt_1, header.salt_2) => Some(0),
+            _ => Some(cap.max_frame),
+        }
+    }
+
     fn with_shared<F, R>(&self, func: F) -> R
     where
         F: FnOnce(&WalFileShared) -> R,
@@ -5047,6 +5078,12 @@ impl WalFile {
                     } = mode
                     {
                         max_frame = max_frame.min(upper_bound);
+                    }
+                    // With a cap, FULL, RESTART and TRUNCATE copy the frames up to the cap and
+                    // then return Busy below, as they do when a reader holds an older snapshot.
+                    // The cap never moves the backfill position back.
+                    if let Some(cap) = self.checkpoint_frame_cap() {
+                        max_frame = max_frame.min(cap).max(nbackfills);
                     }
 
                     {
@@ -5979,6 +6016,7 @@ impl WalFileShared {
                 overflow_fallback_coverage: Arc::new(SpinLock::new(
                     OverflowFallbackCoverage::default(),
                 )),
+                checkpoint_frame_cap: SpinLock::new(None),
                 #[cfg(test)]
                 frames_compared: AtomicU64::new(0),
             },
@@ -6061,6 +6099,7 @@ impl WalFileShared {
                 overflow_fallback_coverage: Arc::new(SpinLock::new(
                     OverflowFallbackCoverage::default(),
                 )),
+                checkpoint_frame_cap: SpinLock::new(None),
                 #[cfg(test)]
                 frames_compared: AtomicU64::new(0),
             },
@@ -6104,6 +6143,7 @@ impl WalFileShared {
                 overflow_fallback_coverage: Arc::new(SpinLock::new(
                     OverflowFallbackCoverage::default(),
                 )),
+                checkpoint_frame_cap: SpinLock::new(None),
                 #[cfg(test)]
                 frames_compared: AtomicU64::new(0),
             },
@@ -8179,6 +8219,58 @@ pub mod test {
             vec![(7, 2), (9, 4)]
         );
         assert!(shm_path.exists());
+    }
+
+    #[cfg(host_shared_wal)]
+    #[test]
+    fn test_shm_coordination_new_writer_discards_frames_left_by_dead_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal_path = dir.path().join("test-dead-writer.db-wal");
+        let shm_path = dir.path().join("test-dead-writer.db-tshm");
+        let io = shared_wal_test_io();
+        let file = io
+            .open_file(wal_path.to_str().unwrap(), crate::OpenFlags::Create, false)
+            .unwrap();
+        let shared = WalFileShared::new_shared(file).unwrap();
+        set_shared_snapshot(
+            &shared,
+            WalSnapshot {
+                max_frame: 3,
+                nbackfills: 0,
+                last_checksum: (31, 37),
+                checkpoint_seq: 5,
+                transaction_count: 9,
+            },
+        );
+        let (authority, coordination) = make_test_shm_coordination(&shared, &shm_path);
+        coordination.cache_frame(7, 1);
+        coordination.cache_frame(9, 2);
+        coordination.cache_frame(7, 3);
+
+        // A writer that appended uncommitted frames 4..=6 and died: nothing
+        // published them, and nothing rolled the index back.
+        coordination.cache_frame(11, 4);
+        coordination.cache_frame(7, 5);
+        coordination.cache_frame(13, 6);
+        assert_eq!(authority.snapshot().max_frame, 3);
+
+        assert!(coordination.try_begin_write_tx());
+        assert_eq!(
+            authority.iter_latest_frames(0, u64::MAX),
+            vec![(7, 3), (9, 2)]
+        );
+        // Without the trim this panics: "frame ids must increase monotonically".
+        coordination.cache_frame(15, 4);
+        coordination.publish_commit(WalCommitState {
+            max_frame: 4,
+            last_checksum: (55, 89),
+            transaction_count: 10,
+        });
+        coordination.end_write_tx();
+
+        assert_eq!(coordination.find_frame(7, 0, 4, None), Some(3));
+        assert_eq!(coordination.find_frame(11, 0, 4, None), None);
+        assert_eq!(coordination.find_frame(15, 0, 4, None), Some(4));
     }
 
     #[cfg(host_shared_wal)]

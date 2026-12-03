@@ -1,8 +1,9 @@
 use crate::alloc::TursoIteratorExt;
 use crate::ast::{self, TableInternalId};
 use crate::dialect::{
-    AccessStatement, AddColumn, AlterColumn, CatalogCmd, CmdContext, DropColumn, NewOwner,
-    RenameColumn, RenameTable, RewrittenTrigger, RewrittenView, TempTriggerOfRenamedTable,
+    AccessStatement, AddColumn, AlterColumn, CatalogCmd, CmdContext, DropColumn,
+    DropColumnInTableForeignKey, NewOwner, RenameColumn, RenameTable, RewrittenTrigger,
+    RewrittenView, TempTriggerOfRenamedTable,
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::RelationKind;
@@ -26,7 +27,8 @@ use crate::{
     },
     schema::{
         collect_column_dependencies_of_expr, BTreeTable, CheckConstraint, Column, ColumnLayout,
-        ForeignKey, FromDefinitionFlags, Index, Schema, Table, EXPR_INDEX_SENTINEL,
+        ConstraintPlacement, ForeignKey, FromDefinitionFlags, Index, Schema, Table,
+        EXPR_INDEX_SENTINEL,
     },
     translate::{
         collate::key_collation,
@@ -320,8 +322,8 @@ fn emit_add_column_custom_type_default_check(
                 program,
                 column,
                 default_expr,
-                &original_btree.name,
-                default_reg,
+                &original_btree.name.to_ascii_lowercase(),
+                crate::translate::expr::DefaultTarget::Register(default_reg),
                 resolver,
             )
         })?;
@@ -419,7 +421,7 @@ fn emit_column_constraints_validation(
     let (new_column_idx, _) = resolved_table.get_column(new_column_name).ok_or_else(|| {
         LimboError::ParseError(format!(
             "new generated column unexpectedly missing from table {}",
-            resolved_table.name
+            resolved_table.name.to_ascii_lowercase()
         ))
     })?;
 
@@ -481,6 +483,7 @@ fn emit_column_constraints_validation(
             let type_passed = program.allocate_label();
             program.emit_insn(Insn::IsType {
                 reg: result_reg,
+                column: None,
                 target_pc: type_passed,
                 value_type,
             });
@@ -508,7 +511,7 @@ fn emit_column_constraints_validation(
                 std::slice::from_ref(column),
                 store_reg,
                 None,
-                &table.name,
+                &table.name.to_ascii_lowercase(),
                 &ColumnLayout::Identity { column_count: 1 },
             )?;
         }
@@ -522,7 +525,7 @@ fn emit_column_constraints_validation(
                 op: Operation::default_scan_for(&table),
                 unmatched_right_rows_plan: None,
                 table,
-                identifier: resolved_table.name.clone(),
+                identifier: resolved_table.name.to_ascii_lowercase(),
                 has_alias: false,
                 internal_id: program.table_reference_counter.next(),
                 join_info: None,
@@ -737,7 +740,7 @@ pub fn translate_alter_table(
             // The column is referenced in an expression index.
             // The column is named in the WHERE clause of a partial index.
             // The column is named in a table or column CHECK constraint not associated with the column being dropped.
-            // The column is used in a foreign key constraint.
+            // The column is named in a table-level foreign key constraint.
             // The column is used in the expression of a generated column.
             // The column appears in a trigger or view.
 
@@ -770,7 +773,7 @@ pub fn translate_alter_table(
                 if let Some((pos_in_index, indexed_col)) = maybe_indexed_col {
                     return Err(LimboError::ParseError(format!(
                         "cannot drop column \"{column_name}\": it is referenced in the index {}; position in index is {pos_in_index}, position in table is {}",
-                        index.name, indexed_col.pos_in_table
+                        index.name.as_str(), indexed_col.pos_in_table
                     )));
                 }
                 // Referenced in expression index
@@ -779,7 +782,7 @@ pub fn translate_alter_table(
                         if check_expr_references_column(expr, &col_normalized) {
                             return Err(LimboError::ParseError(format!(
                                 "error in index {} after drop column: no such column: {column_name}",
-                                index.name
+                                index.name.as_str()
                             )));
                         }
                     }
@@ -840,38 +843,36 @@ pub fn translate_alter_table(
                 }
             }
 
-            // Handle CHECK constraints:
-            // - Column-level CHECK constraints for the dropped column are silently removed
-            // - Table-level CHECK constraints referencing the dropped column cause an error
-            for check in &btree.check_constraints {
-                if check.column.is_some() {
-                    // Column-level constraint: will be removed below
-                    continue;
-                }
-                // Table-level constraint: check if it references the dropped column
-                if check_expr_references_column(&check.expr, &col_normalized) {
-                    return Err(LimboError::ParseError(format!(
-                        "error in table {table_name} after drop column: no such column: {column_name}"
-                    )));
-                }
-            }
-            // Remove column-level CHECK constraints for the dropped column
-            btree.check_constraints.retain(|c| {
-                c.column
-                    .as_ref()
-                    .is_none_or(|col| normalize_ident(col) != normalize_ident(column_name))
-            });
+            // SQLite finds the errors below when it parses the changed CREATE TABLE
+            // statement, and the order of the checks here gives the same error.
+            // A foreign key error stops the parse, so SQLite reports it first. The
+            // other errors come at the end of the statement, where the last error
+            // replaces the earlier ones. Thus "must have at least one non-generated
+            // column" replaces the errors for CHECK constraints and generated columns.
 
-            // Check if column is used in a foreign key constraint (child side)
-            // SQLite does not allow dropping a column that is part of a FK constraint
-            let column_name_norm = normalize_ident(column_name);
-            for fk in &btree.foreign_keys {
-                if fk.child_columns.contains(&column_name_norm) {
-                    return Err(LimboError::ParseError(format!(
-                        "error in table {table_name} after drop column: unknown column \"{column_name}\" in foreign key definition"
-                    )));
+            // A REFERENCES clause of the dropped column goes away with the
+            // column. A FOREIGN KEY table constraint on it refuses the drop or
+            // goes away too, as the dialect says.
+            match resolver.catalog.dialect.drop_column_in_table_foreign_key() {
+                DropColumnInTableForeignKey::Refuse => {
+                    if let Some(child) = btree
+                        .foreign_keys
+                        .iter()
+                        .filter(|fk| fk.placement == ConstraintPlacement::Table)
+                        .find_map(|fk| {
+                            fk.child_columns
+                                .iter()
+                                .find(|c| c.eq_ignore_ascii_case(column_name))
+                        })
+                    {
+                        return Err(LimboError::UndefinedColumn(format!(
+                            "error in table {table_name} after drop column: unknown column \"{child}\" in foreign key definition"
+                        )));
+                    }
                 }
+                DropColumnInTableForeignKey::DropConstraint => {}
             }
+            btree.drop_foreign_keys_of_column(column_name);
 
             // Must have at least one non-generated column after the drop
             {
@@ -887,6 +888,41 @@ pub fn translate_alter_table(
                     )));
                 }
             }
+
+            // Handle CHECK constraints as SQLite does:
+            // - CHECK constraints on the dropped column are removed with the column.
+            // - Any other CHECK constraint, table-level or on another column, that
+            //   references the dropped column causes an error.
+            // If the dropped column is named rowid, oid or _rowid_ and the table has a
+            // rowid, the name refers to the rowid after the drop. Then a CHECK constraint
+            // that uses the name stays valid, and SQLite allows the drop.
+            let name_means_rowid_after_drop = btree.has_rowid
+                && ROWID_STRS
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&col_normalized));
+            for check in &btree.check_constraints {
+                if check
+                    .column
+                    .as_ref()
+                    .is_some_and(|col| normalize_ident(col) == col_normalized)
+                {
+                    // Constraint on the dropped column: removed below
+                    continue;
+                }
+                if !name_means_rowid_after_drop
+                    && check_expr_references_column(&check.expr, &col_normalized)
+                {
+                    return Err(LimboError::ParseError(format!(
+                        "error in table {table_name} after drop column: no such column: {column_name}"
+                    )));
+                }
+            }
+            // Remove column-level CHECK constraints for the dropped column
+            btree.check_constraints.retain(|c| {
+                c.column
+                    .as_ref()
+                    .is_none_or(|col| normalize_ident(col) != normalize_ident(column_name))
+            });
 
             // Check if any generated column depends on the dropped column
             {
@@ -981,7 +1017,7 @@ pub fn translate_alter_table(
                     resolver.schema(),
                     namespace.id,
                     &table_name_norm,
-                    Some(&column_name_norm),
+                    Some(&col_normalized),
                 )
             } else {
                 Vec::new()
@@ -993,12 +1029,12 @@ pub fn translate_alter_table(
                 &owned_sequences,
                 schema::DroppedWithSequences::Column {
                     table: &table_name_norm,
-                    column: &column_name_norm,
+                    column: &col_normalized,
                 },
             )? {
                 return Err(LimboError::dependent_objects(
                     format!(
-                        "column {column_name_norm} of table {}",
+                        "column {col_normalized} of table {}",
                         resolver.with_schema(database_id, |schema| {
                             connection.dialect().relation_name_in_messages(
                                 connection,
@@ -1051,7 +1087,7 @@ pub fn translate_alter_table(
             program.emit_insn(Insn::DropColumn {
                 db: database_id,
                 namespace: namespace.id,
-                table: btree.name.clone(),
+                table: btree.name.to_ascii_lowercase(),
                 column_index: dropped_index,
             });
         }
@@ -1108,7 +1144,7 @@ pub fn translate_alter_table(
             if btree.columns().len() >= crate::types::MAX_COLUMN {
                 return Err(LimboError::ParseError(format!(
                     "too many columns on {}",
-                    btree.name
+                    btree.name.to_ascii_lowercase()
                 )));
             }
 
@@ -1166,7 +1202,12 @@ pub fn translate_alter_table(
                             .iter()
                             .filter_map(|c| c.name.as_deref())
                             .collect();
-                        validate_check_expr(expr, &btree.name, &column_names, &resolver.catalog)?;
+                        validate_check_expr(
+                            expr,
+                            btree.name.as_str(),
+                            &column_names,
+                            &resolver.catalog,
+                        )?;
                         btree.check_constraints.push(CheckConstraint::new(
                             constraint.name.as_ref(),
                             expr,
@@ -1455,10 +1496,12 @@ pub fn translate_alter_table(
             });
 
             program.emit_insn(Insn::RenameTable {
-                db: database_id,
-                namespace: namespace.id,
-                from: table_name.to_owned(),
-                to: new_name.to_owned(),
+                data: Box::new(crate::vdbe::insn::RenameTableData {
+                    db: database_id,
+                    namespace: namespace.id,
+                    from: table_name.to_owned(),
+                    to: new_name.to_owned(),
+                }),
             });
         }
         body @ (ast::AlterTableBody::AlterColumn { .. }
@@ -1519,7 +1562,7 @@ pub fn translate_alter_table(
                     old_column_name,
                     col_name,
                 )? {
-                    renamed_index_methods.push((index.name.clone(), attachment));
+                    renamed_index_methods.push((index.name.as_str().to_string(), attachment));
                 }
             }
 
@@ -1548,7 +1591,9 @@ pub fn translate_alter_table(
             // including an INTEGER PRIMARY KEY, would be lost.
             if !rename {
                 let old_column = &btree.columns()[column_index];
-                if old_column.primary_key() && btree.primary_key_is_inline {
+                if old_column.primary_key()
+                    && btree.primary_key_placement == Some(ConstraintPlacement::Column)
+                {
                     return Err(LimboError::ParseError(
                         "PRIMARY KEY constraint cannot be altered".to_string(),
                     ));
@@ -1589,7 +1634,7 @@ pub fn translate_alter_table(
                         // Switching between a rowid alias and a key with an automatic
                         // index would need that index created or dropped.
                         if old_column.primary_key()
-                            && !btree.primary_key_is_inline
+                            && btree.primary_key_placement != Some(ConstraintPlacement::Column)
                             && old_column.is_rowid_alias() != replacement_column.is_rowid_alias()
                         {
                             return Err(LimboError::ParseError(
@@ -1719,7 +1764,12 @@ pub fn translate_alter_table(
                     .collect();
                 for constraint in &definition.constraints {
                     if let ast::ColumnConstraint::Check { expr, .. } = &constraint.constraint {
-                        validate_check_expr(expr, &table.name, &column_names, &resolver.catalog)?;
+                        validate_check_expr(
+                            expr,
+                            table.name.as_str(),
+                            &column_names,
+                            &resolver.catalog,
+                        )?;
                     }
                 }
                 Some(table)
@@ -2236,7 +2286,7 @@ fn reject_change_of_indexed_column_order(
                     Some(_) if new_column.type_ordering().is_some() => {
                         return Err(LimboError::ParseError(format!(
                             "cannot ALTER COLUMN \"{column_name}\": index {} names a COLLATE for it, and the new type has its own order",
-                            index.name
+                            index.name.as_str()
                         )));
                     }
                     Some(_) => false,
@@ -2259,7 +2309,7 @@ fn reject_change_of_indexed_column_order(
             if order_changes {
                 return Err(LimboError::ParseError(format!(
                     "cannot ALTER COLUMN \"{column_name}\": it changes how the column sorts, and index {} is sorted by it",
-                    index.name
+                    index.name.as_str()
                 )));
             }
         }
@@ -2436,7 +2486,7 @@ fn validate_indexes_can_be_rewritten(
         {
             return Err(LimboError::ParseError(format!(
                 "cannot ALTER COLUMN \"{column_name}\": rebuilding affected custom index {} is not supported",
-                index.name
+                index.name.as_str()
             )));
         }
     }
@@ -2515,7 +2565,7 @@ fn emit_rewrite_table_rows(
 
     let non_virtual_column_count = layout.num_non_virtual_cols();
     let root_page = rewritten_table.root_page;
-    let table_name = rewritten_table.name.clone();
+    let table_name = rewritten_table.name.to_ascii_lowercase();
     let affinity_str = non_virtual_affinity_str(rewritten_table);
     let cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(original_btree.clone()));
 
@@ -2647,14 +2697,22 @@ fn emit_strict_column_conversion(
     )?;
     // An array converted to a column that is not an array becomes its text,
     // such as `{1,2}`. A column added by ADD COLUMN is not in the original table.
-    let was_array = original_table
+    let original_column = original_table
         .columns()
         .get(column_index)
-        .is_some_and(|column| column.is_array());
-    if was_array && !rewritten_table.columns()[column_index].is_array() {
-        program.emit_insn(Insn::ArrayDecode {
-            reg: layout.to_register(start_reg, column_index),
-        });
+        .filter(|column| column.is_array());
+    if let Some(column) = original_column {
+        if !rewritten_table.columns()[column_index].is_array() {
+            program.emit_insn(Insn::ArrayDecode {
+                reg: layout.to_register(start_reg, column_index),
+                element_output: crate::translate::expr::expr_type::column_type(
+                    column,
+                    original_table.is_strict,
+                    resolver.schema(),
+                )
+                .element_output(resolver.schema()),
+            });
+        }
     }
     let mut sources = vec![crate::dialect::CastSource::Unnamed; rewritten_table.columns().len()];
     sources[column_index] = value_source;
@@ -2673,7 +2731,7 @@ fn emit_strict_column_conversion(
         rewritten_table.columns(),
         start_reg,
         Some(&column_mask),
-        &rewritten_table.name,
+        &rewritten_table.name.to_ascii_lowercase(),
         layout,
     )?;
     program.emit_insn(Insn::TypeCheck {
@@ -2749,10 +2807,12 @@ fn translate_rename_virtual_table(
     });
 
     program.emit_insn(Insn::RenameTable {
-        db: database_id,
-        namespace: namespace.id,
-        from: old_name.to_owned(),
-        to: new_name_norm,
+        data: Box::new(crate::vdbe::insn::RenameTableData {
+            db: database_id,
+            namespace: namespace.id,
+            from: old_name.to_owned(),
+            to: new_name_norm,
+        }),
     });
 
     program.emit_insn(Insn::Close {
@@ -3415,7 +3475,11 @@ fn apply_expr_for_column_rename(
                     resolver,
                 )?;
             }
-            ast::Expr::InSelect { rhs, .. } => {
+            ast::Expr::InSelect {
+                rhs,
+                lhs: _lhs,
+                not: _not,
+            } => {
                 apply_select_for_column_rename(
                     mode,
                     rhs,
@@ -4788,7 +4852,11 @@ fn validate_expr_column_refs_after_drop(
                 altered_database_id,
             );
         }
-        ast::Expr::InSelect { lhs, rhs, .. } => {
+        ast::Expr::InSelect {
+            lhs,
+            rhs,
+            not: _not,
+        } => {
             let lhs_bad = validate_expr_column_refs_after_drop(
                 lhs,
                 visible_columns,
@@ -4852,7 +4920,11 @@ fn validate_expr_column_refs_after_drop(
                 )?;
                 Ok(WalkControl::SkipChildren)
             }
-            ast::Expr::InSelect { lhs, rhs, .. } => {
+            ast::Expr::InSelect {
+                lhs,
+                rhs,
+                not: _not,
+            } => {
                 bad = validate_expr_column_refs_after_drop(
                     lhs,
                     visible_columns,

@@ -352,24 +352,19 @@ you fix a bug, the test fails with "does not fail any more". Then remove the `kn
 wrapper: the body is a normal regression test. "WAL" means the B-tree path. An id with the
 prefix `IDX_` is the same bug as the id without it, found with an index cursor.
 
-SQL reachability: CL1 (issue 9285) and D1 are reproduced from SQL. D1: a one-pass `UPDATE` of
-a table with a `UNIQUE ON CONFLICT REPLACE` column scans, seeks, deletes and inserts with one
-table cursor; after the `Insert`, `Next` loses the rows that are in the B-tree (MVCC, rows
-checkpointed; `known_bug_d1_update_with_replace_conflict_then_next`, PR 12484). For G4, N1,
-N4, OV1, R1 and O1 about 100 hand-written statements and 2,100 random transactions (with and without
+SQL reachability: CL1 (issue 9285) is reproduced from SQL. D1, N1 and N4 no longer fail on
+main (e8d5d4c64d); their tests are normal regression tests now.
+For G4, OV1, R1 and O1 about 100 hand-written statements and 2,100 random transactions (with and without
 a checkpoint, compared with sqlite3 3.51.0) gave no difference. G4 is tracked in issue 8197,
 which says that no ordinary SQL reaches it. The translator uses two-pass plans (an
 ephemeral table) wherever one cursor would write and another would read the same tree.
 
 | Id | Engine | Bug |
 |---|---|---|
-| D1 | MVCC, checkpointed | After `Insert`, `Next` and `Prev` lose the position. From SQL: `INSERT INTO t VALUES (3,3,0)`, checkpoint, `INSERT INTO t VALUES (1,1,0),(2,2,0)`, then `UPDATE t SET u = CASE WHEN id = 1 THEN 2 ELSE u END, v = v + 1` with `u UNIQUE ON CONFLICT REPLACE` leaves row 3 at `v = 0` |
 | G4 | MVCC, checkpointed | After an overwrite by `Insert` on the same cursor, `Column` reads the old record |
 | R1 | all | `RowData` and `Column` disagree: on a null row, after `IdxInsert`, on a cursor without an entry, and with a pending `DeferredSeek` |
 | O1 | ephemeral | `OpenDup` rejects index cursors |
-| OV1 | MVCC | Index: an equality-only prefix seek, then `Next`, skips overlay keys or ends early. `Found` and `NotFound` hits reach it too: `Found (1)`, `Next`, `Next`: the second `Next` ends the scan (entries in memory) |
-| N1 | MVCC | `SeekRowid` or `NotExists` hit, then `Next`: rows are lost (overlay tests T1 to T3 show the cases) |
-| N4 | MVCC, checkpointed | `Delete` of a row written in this run, then `Next` or `Prev`: nothing is found |
+| OV1 | MVCC | Index: an equality-only prefix seek, then `Next`, ends early (entries in memory and checkpointed). `Found` then `Next` is fixed |
 | CL1 | MVCC | Index, NOCASE or RTRIM: `IdxDelete` of `('a', 1)` and `IdxInsert` of `('A', 1)` (equal under the collation, same rowid): a later read of the entry returns the old bytes `'a'`, not `'A'`. SQLite and WAL return the new bytes. Needs no checkpointed row. Reachable from SQL (`UPDATE t SET a='A'`, then a covering index scan): issue 9285 |
 | U1 | all | Undefined: `Next` or `Prev` in the wrong direction (D3). No engine refuses it with `unsupported` |
 | U2 | all | Undefined: `Next` or `Prev` after `Count`, `NewRowid`, `IdxDelete`. No engine refuses it |

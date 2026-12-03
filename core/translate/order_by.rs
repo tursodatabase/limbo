@@ -1,3 +1,4 @@
+use crate::schema::ident::Ident;
 use crate::translate::expr_context::ExprContext;
 use crate::{alloc::TursoVecExt, sync::Arc};
 
@@ -173,7 +174,7 @@ impl EmitOrderBy {
                 ))?;
             }
             let index = Arc::new(Index {
-                name: index_name,
+                name: Ident::new(index_name),
                 table_name: String::new(),
                 ephemeral: true,
                 root_page: 0,

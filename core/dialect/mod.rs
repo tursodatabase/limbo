@@ -30,8 +30,8 @@ pub use catalog::{
     CmdContext, CmdOrigin, CreateIndex, CreateMaterializedView, CreateSchema, CreateSequence,
     CreateTable, CreateTrigger, CreateType, CreateView, CreateVirtualTable, Dependent,
     DependentObject, DropColumn, DropIndex, DropSchema, DropSequence, DropTable, DropTrigger,
-    DropType, DropView, NewOwner, OwnerColumn, RelationName, RenameColumn, RenameTable,
-    RewrittenTrigger, RewrittenView, TableText, TempTriggerOfRenamedTable,
+    DropType, DropView, EnumLabelChange, NewOwner, OwnerColumn, RelationName, RenameColumn,
+    RenameTable, RewrittenTrigger, RewrittenView, TableText, TempTriggerOfRenamedTable,
 };
 
 use crate::ast::{self, Cmd, CreateTableBody, IdentityKind, Privilege, QualifiedName, Stmt};
@@ -59,7 +59,7 @@ pub struct ScalarFuncContext<'a> {
     /// Set by the first call of `statement_times` in the statement.
     pub statement_times: &'a Cell<Option<StatementTimes>>,
     /// The collation of the call site, for functions that compare arguments.
-    pub collation: CollationSeq,
+    pub collation: &'a CollationSeq,
 }
 
 impl ScalarFuncContext<'_> {
@@ -355,6 +355,16 @@ pub trait Dialect: Send + Sync + 'static {
     /// `json_each.value` and `json_each(t.x), t` is accepted. PostgreSQL only
     /// lets a function in FROM read the tables to its left.
     fn table_function_arguments_read_only_earlier_tables(&self) -> bool {
+        false
+    }
+
+    /// Whether the ON, USING or NATURAL condition of a join can only name the
+    /// tables listed since the last comma in FROM.
+    ///
+    /// In SQLite a comma is one more join operator, so the condition of
+    /// `a, b JOIN c ON ...` sees `a`. In PostgreSQL JOIN binds tighter than a
+    /// comma: the condition only sees `b` and `c`.
+    fn join_condition_reads_only_tables_since_comma(&self) -> bool {
         false
     }
 
@@ -746,6 +756,12 @@ pub trait Dialect: Send + Sync + 'static {
         LimboError::ParseError(undefined_operator_message(op, operand_types))
     }
 
+    /// What ALTER TABLE DROP COLUMN does with a `FOREIGN KEY (...)` table
+    /// constraint that names the dropped column.
+    fn drop_column_in_table_foreign_key(&self) -> DropColumnInTableForeignKey {
+        DropColumnInTableForeignKey::Refuse
+    }
+
     /// Decides a cast of `operand` to the type `target`, as written. `source`
     /// gives the type of the operand, and is only called by a dialect that
     /// needs it.
@@ -835,6 +851,8 @@ pub enum OperandType {
     /// A type registered in the schema, such as `smallint`, `date` or `uuid`.
     /// The name is exactly the type of the value.
     Registered(ast::Type),
+    /// An enum type registered in the schema. A domain over an enum is the enum.
+    Enum(ast::Type),
     /// FIXME(registered-types): The engine's own storage type of a value that has no registered type. One engine type stands for several types that the dialect tells apart: see [EngineType]. Once those types are registered, they are `Registered`, and this variant and the workarounds in `postgres/frontend/operators.rs` go away.
     Engine {
         ty: EngineType,
@@ -950,6 +968,17 @@ pub enum SortTermMatching {
     /// when output columns with different expressions share that name. Every ORDER BY
     /// term of a SELECT DISTINCT must be an output column.
     Sql92,
+}
+
+/// What ALTER TABLE DROP COLUMN does with a `FOREIGN KEY (...)` table
+/// constraint that names the dropped column. A `REFERENCES` clause in the
+/// definition of the column always goes away with the column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropColumnInTableForeignKey {
+    /// The statement fails, as in SQLite.
+    Refuse,
+    /// The constraint goes away with the column, as in PostgreSQL.
+    DropConstraint,
 }
 
 /// Refuses table SQL stored by the PostgreSQL frontend. The SQL comment that
