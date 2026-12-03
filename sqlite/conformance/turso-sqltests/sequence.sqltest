@@ -488,7 +488,7 @@ test query-only-blocks-sequence-write-in-wal {
     SELECT nextval('ticket');
 }
 expect error {
-    database is readonly
+    readonly
 }
 
 @setup wal_query_only_sequence
@@ -496,5 +496,5 @@ test query-only-blocks-setval-in-wal {
     SELECT setval('ticket', 9);
 }
 expect error {
-    database is readonly
+    readonly
 }

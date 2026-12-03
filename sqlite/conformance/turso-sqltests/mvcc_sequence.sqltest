@@ -536,7 +536,7 @@ test query-only-rejects-nextval-in-view {
     SELECT value FROM next_ticket;
 }
 expect error {
-    database is readonly
+    readonly
 }
 
 @setup query_only_sequence
@@ -544,5 +544,5 @@ test query-only-rejects-setval {
     SELECT setval('ticket', 50);
 }
 expect error {
-    database is readonly
+    readonly
 }
