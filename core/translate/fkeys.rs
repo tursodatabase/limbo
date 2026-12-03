@@ -178,7 +178,6 @@ fn emit_parent_key_change_probes(
     n_cols: usize,
     current_rowid_reg: usize,
     parent_table: &BTreeTable,
-    updated_positions: &ColumnMask,
     database_id: usize,
     resolver: &Resolver,
 ) -> Result<()> {
@@ -213,7 +212,6 @@ fn emit_parent_key_change_probes(
         n_cols,
         current_rowid_reg,
         parent_table,
-        updated_positions,
         database_id,
         resolver,
     )?;
@@ -423,9 +421,9 @@ pub(super) fn emit_skip_if_any_null(
 /// Child rows of a self-referential key that `table_scan_match_any` leaves out.
 #[derive(Clone, Copy)]
 pub enum SkipChildRowid {
-    /// Skip the row whose rowid is in this register. The row may match the
-    /// OLD parent key only because it has not been rewritten yet, while the
-    /// same statement changes its child key too.
+    /// Skip the row whose rowid is in this register: the row that the
+    /// statement deletes or updates. A deleted row needs no parent, and the
+    /// child-side checks of an UPDATE decide about the row's own references.
     Equal(usize),
     /// Skip each row whose rowid is less than or equal to the rowid in this
     /// register. DROP TABLE deletes rows in rowid order, so these rows are
@@ -618,7 +616,6 @@ pub fn emit_rowid_pk_change_check(
     old_rowid_reg: usize,
     new_rowid_reg: usize,
     parent_table: &BTreeTable,
-    updated_positions: &ColumnMask,
     database_id: usize,
     resolver: &Resolver,
 ) -> Result<()> {
@@ -630,7 +627,6 @@ pub fn emit_rowid_pk_change_check(
         1,
         old_rowid_reg,
         parent_table,
-        updated_positions,
         database_id,
         resolver,
     )
@@ -647,7 +643,6 @@ pub fn emit_parent_index_key_change_checks(
     incoming: &[&ResolvedFkRef],
     table_btree: &BTreeTable,
     index: &Index,
-    updated_positions: &ColumnMask,
     database_id: usize,
     resolver: &Resolver,
 ) -> Result<()> {
@@ -729,7 +724,6 @@ pub fn emit_parent_index_key_change_checks(
         idx_len,
         old_rowid_reg,
         table_btree,
-        updated_positions,
         database_id,
         resolver,
     )
@@ -745,45 +739,24 @@ pub fn emit_fk_parent_pk_change_counters(
     n_cols: usize,
     current_rowid_reg: usize,
     parent_table: &BTreeTable,
-    updated_positions: &ColumnMask,
     database_id: usize,
     resolver: &Resolver,
 ) -> Result<()> {
     for &fk_ref in incoming {
-        // Self-referential UPDATEs ask two different questions:
+        // A row of a self-referential table can be its own child. The scans
+        // run before the row is rewritten, so they would find this row with
+        // its OLD child key. They skip it: the child-side checks decide
+        // whether the NEW child key of this row has a parent, also when it
+        // references the OLD or the NEW parent key of the row itself.
         //
-        // 1. Does removing/changing the OLD parent key orphan a child row?
-        // 2. Does the NEW child key have a parent?
-        //
-        // The child-side code below answers question 2. This parent-side scan
-        // answers question 1 by looking for child rows that still point at the
-        // OLD parent key.
-        //
-        // A single row can be both the parent and the child:
-        //
-        //   UPDATE t SET id = 2, pid = 2 WHERE id = 1
-        //
-        // Before the physical rewrite, the scan still sees this row as
-        // `(id=1,pid=1)`. Counting that old self-reference would add a false
-        // violation because `pid` is being updated away in the same statement.
-        //
-        // Do not exclude the row when only the parent key changes. For
-        // `(id=1,pid=1)`, `UPDATE t SET id=2` leaves `(id=2,pid=1)`, and that
-        // is a real violation. With pre-rewrite FK checks, the NEW child probe
-        // can still see the old parent row in the table. The child-key-changed
-        // condition prevents that stale row from masking a parent-key-only
-        // orphan.
-        let self_exclude_rowid = if fk_ref.child_namespace == fk_ref.fk.parent_namespace
+        //   UPDATE t SET id = 2, pid = 2 WHERE id = 1   -- (1,1) to (2,2): valid
+        //   UPDATE t SET id = 2 WHERE id = 1            -- (1,1) to (2,1): violation
+        let self_exclude_rowid = (fk_ref.child_namespace == fk_ref.fk.parent_namespace
             && fk_ref
                 .child_table
                 .name
-                .eq_ignore_ascii_case(parent_table.name.as_str())
-            && fk_ref.child_key_changed(updated_positions, parent_table)
-        {
-            Some(current_rowid_reg)
-        } else {
-            None
-        };
+                .eq_ignore_ascii_case(parent_table.name.as_str()))
+        .then_some(current_rowid_reg);
         emit_fk_parent_key_probe(
             program,
             fk_ref,
@@ -801,7 +774,7 @@ pub fn emit_fk_parent_pk_change_counters(
             new_pk_start,
             n_cols,
             ParentProbePass::New,
-            None,
+            self_exclude_rowid,
             database_id,
             resolver,
         )?;
@@ -977,7 +950,8 @@ fn build_parent_key(
     Ok(())
 }
 
-/// Child-side FK maintenance for UPDATE/UPSERT, for each FK whose child columns change:
+/// Child-side FK maintenance for UPDATE/UPSERT, for each FK whose child
+/// columns change and each FK that references the table itself:
 ///  Pass 1 (OLD tuple): if OLD is non-NULL and parent is missing: decrement the counter (guarded).
 ///  Pass 2 (NEW tuple): if NEW is non-NULL and parent is missing: increment the counter.
 ///
@@ -1009,10 +983,14 @@ pub fn emit_fk_child_update_counters(
         return Ok(());
     }
 
-    let mut fk_refs = resolver.with_schema(database_id, |s| {
+    // Like SQLite, once an UPDATE changes a key of the table, it checks every
+    // foreign key that references the table itself, also one whose columns it
+    // does not change: `resolved_fks_for_child` returns them too. The row can
+    // reference its own OLD parent key, or it was already missing its parent
+    // before the statement.
+    let fk_refs = resolver.with_schema(database_id, |s| {
         s.resolved_fks_for_child(namespace.id, child_table_name, Some(updated_cols))
     })?;
-    fk_refs.retain(|fk_ref| fk_ref.child_key_changed(updated_cols, child_tbl));
     if fk_refs.is_empty() {
         return Ok(());
     }
@@ -1047,6 +1025,17 @@ pub fn emit_fk_child_update_counters(
                 .child_table
                 .name
                 .eq_ignore_ascii_case(fk_ref.fk.parent_table.as_str());
+        // The checks run before the row is rewritten, so the lookup of the
+        // parent of a self-reference can still find the OLD parent key of
+        // this row. SQLite deletes the OLD row before it checks the NEW row.
+        // When the UPDATE assigns the parent key, the OLD key of this row is
+        // therefore no parent: after the rewrite no row has it, unless a
+        // later row of the statement takes it and lowers the count.
+        //
+        //   t(id INTEGER PRIMARY KEY, par REFERENCES t), row (4, 3):
+        //   UPDATE t SET id = 3, par = 4
+        let old_key_of_row_is_missing =
+            is_self_ref && fk_ref.parent_key_may_change(updated_cols, child_tbl)?;
         for cname in &fk_ref.fk.child_columns {
             let (i, col) = child_tbl.get_column(cname).unwrap();
             let src = if col.is_rowid_alias() {
@@ -1059,6 +1048,44 @@ pub fn emit_fk_child_update_counters(
                 target_pc: fk_ok,
             });
         }
+
+        // Counts the violation of a NEW child key that has no parent.
+        let emit_missing_parent = |p: &mut ProgramBuilder| -> Result<()> {
+            let constraint_info = if is_deferred {
+                None
+            } else {
+                let regs = fk_ref
+                    .fk
+                    .child_columns
+                    .iter()
+                    .map(|name| {
+                        let (pos, col) = child_tbl.get_column(name).unwrap();
+                        if col.is_rowid_alias() {
+                            new_rowid_reg
+                        } else {
+                            layout.to_register(new_start_reg, pos)
+                        }
+                    })
+                    .collect();
+                Some(Box::new(fk_constraint_info(
+                    p, resolver, child_tbl, &fk_ref.fk, regs,
+                )?))
+            };
+            emit_fk_violation(p, is_deferred, constraint_info)
+        };
+        // The violation of a NEW child key that references the OLD parent key
+        // of its own row. ON UPDATE RESTRICT fails at once, also for a
+        // deferred key, as the parent-side check does for the other child
+        // rows. For the other actions, the row is a child row that is missing
+        // its parent: an ON UPDATE CASCADE, SET NULL or SET DEFAULT action
+        // then rewrites the child key, which cancels the violation.
+        let emit_references_own_old_key = |p: &mut ProgramBuilder| -> Result<()> {
+            if resolver.fk_action_is_restrict(fk_ref.fk.on_update) {
+                emit_fk_restrict_halt(p, None)
+            } else {
+                emit_missing_parent(p)
+            }
+        };
 
         // A child NEW-key check normally probes the parent table before this
         // row has been written. For a self-reference, the parent it needs may
@@ -1123,6 +1150,8 @@ pub fn emit_fk_child_update_counters(
                 extra_amount: 0,
             });
             let violation = program.allocate_label();
+            let references_own_old_key =
+                old_key_of_row_is_missing.then(|| program.allocate_label());
             program.emit_insn(Insn::MustBeInt {
                 reg: tmp,
                 target_pc: Some(violation),
@@ -1141,6 +1170,17 @@ pub fn emit_fk_child_update_counters(
                     collation: CollationSeq::for_internal_values(),
                 });
             }
+            // The key is not the NEW rowid, so a match with the OLD rowid
+            // means that the rowid changes.
+            if let Some(references_own_old_key) = references_own_old_key {
+                program.emit_insn(Insn::Eq {
+                    lhs: tmp,
+                    rhs: old_rowid_reg,
+                    target_pc: references_own_old_key,
+                    flags: CmpInsFlags::default(),
+                    collation: CollationSeq::for_internal_values(),
+                });
+            }
 
             program.emit_insn(Insn::NotExists {
                 cursor: pcur,
@@ -1151,30 +1191,16 @@ pub fn emit_fk_child_update_counters(
             program.emit_insn(Insn::Close { cursor_id: pcur });
             program.emit_insn(Insn::Goto { target_pc: fk_ok });
 
-            // missing: violation (immediate HALT or deferred +1)
+            // missing: violation
             program.preassign_label_to_next_insn(violation);
             program.emit_insn(Insn::Close { cursor_id: pcur });
-            let constraint_info = if is_deferred {
-                None
-            } else {
-                let regs = fk_ref
-                    .fk
-                    .child_columns
-                    .iter()
-                    .map(|name| {
-                        let (pos, col) = child_tbl.get_column(name).unwrap();
-                        if col.is_rowid_alias() {
-                            new_rowid_reg
-                        } else {
-                            layout.to_register(new_start_reg, pos)
-                        }
-                    })
-                    .collect();
-                Some(Box::new(fk_constraint_info(
-                    program, resolver, child_tbl, &fk_ref.fk, regs,
-                )?))
-            };
-            emit_fk_violation(program, is_deferred, constraint_info)?;
+            emit_missing_parent(program)?;
+            if let Some(references_own_old_key) = references_own_old_key {
+                program.emit_insn(Insn::Goto { target_pc: fk_ok });
+                program.preassign_label_to_next_insn(references_own_old_key);
+                program.emit_insn(Insn::Close { cursor_id: pcur });
+                emit_references_own_old_key(program)?;
+            }
         } else {
             let parent_tbl = resolver
                 .with_schema(database_id, |s| {
@@ -1213,37 +1239,33 @@ pub fn emit_fk_child_update_counters(
                 start
             };
 
-            // FOUND: ok; NOT FOUND: violation path
+            // FOUND: ok, unless it is the OLD key of this row; NOT FOUND: violation path
             index_probe(
                 program,
                 icur,
                 probe,
                 ncols,
-                |_p| Ok(()),
                 |p| {
-                    let constraint_info = if is_deferred {
-                        None
-                    } else {
-                        let regs = fk_ref
-                            .fk
-                            .child_columns
-                            .iter()
-                            .map(|name| {
-                                let (pos, col) = child_tbl.get_column(name).unwrap();
-                                if col.is_rowid_alias() {
-                                    new_rowid_reg
-                                } else {
-                                    layout.to_register(new_start_reg, pos)
-                                }
-                            })
-                            .collect();
-                        Some(Box::new(fk_constraint_info(
-                            p, resolver, child_tbl, &fk_ref.fk, regs,
-                        )?))
-                    };
-                    emit_fk_violation(p, is_deferred, constraint_info)?;
+                    if old_key_of_row_is_missing {
+                        let found_rowid = p.alloc_register();
+                        p.emit_insn(Insn::IdxRowId {
+                            cursor_id: icur,
+                            dest: found_rowid,
+                        });
+                        let other_row = p.allocate_label();
+                        p.emit_insn(Insn::Ne {
+                            lhs: found_rowid,
+                            rhs: old_rowid_reg,
+                            target_pc: other_row,
+                            flags: CmpInsFlags::default(),
+                            collation: CollationSeq::for_internal_values(),
+                        });
+                        emit_references_own_old_key(p)?;
+                        p.preassign_label_to_next_insn(other_row);
+                    }
                     Ok(())
                 },
+                &emit_missing_parent,
             )?;
             program.emit_insn(Insn::Goto { target_pc: fk_ok });
         }
@@ -1375,7 +1397,6 @@ pub fn emit_fk_update_parent_actions(
     start: usize,
     rowid_new_reg: usize,
     rowid_set_clause_reg: Option<usize>,
-    updated_positions: &ColumnMask,
     database_id: usize,
     resolver: &Resolver,
 ) -> Result<()> {
@@ -1398,7 +1419,6 @@ pub fn emit_fk_update_parent_actions(
                 old_rowid_reg,
                 rowid_set_clause_reg.unwrap_or(old_rowid_reg),
                 table_btree,
-                updated_positions,
                 database_id,
                 resolver,
             )?;
@@ -1415,7 +1435,6 @@ pub fn emit_fk_update_parent_actions(
             &check_fks,
             table_btree,
             index.as_ref(),
-            updated_positions,
             database_id,
             resolver,
         )?;

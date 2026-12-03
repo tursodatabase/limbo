@@ -2065,7 +2065,6 @@ fn emit_update_insns<'a>(
         &table_name,
         update_namespace,
         update_database_id,
-        &updated_column_indices,
         &affected_columns,
         &affected_parent_fks,
         has_parent_fk_checks,
@@ -2473,7 +2472,6 @@ fn emit_update_index_and_fk_checks(
     table_name: &str,
     update_namespace: NamespaceRef,
     update_database_id: usize,
-    updated_column_indices: &ColumnMask,
     affected_columns: &ColumnMask,
     affected_parent_fks: &[crate::schema::ResolvedFkRef],
     has_parent_fk_checks: bool,
@@ -2962,7 +2960,6 @@ fn emit_update_index_and_fk_checks(
                     start,
                     effective_rowid_reg,
                     rowid_set_clause_reg,
-                    updated_column_indices,
                     update_database_id,
                     &t_ctx.resolver,
                 )?;
