@@ -852,6 +852,28 @@ test table-domain-not-null-default-rejects-explicit-null {
 }
 expect error {}
 
+test table-domain-over-a-domain-with-a-quoted-name {
+    CREATE DOMAIN "order" AS int CHECK (VALUE > 0);
+    CREATE DOMAIN "my pos" AS int CHECK (VALUE > 0);
+    CREATE DOMAIN d1 AS "order";
+    CREATE DOMAIN d2 AS "my pos";
+    CREATE TABLE t (a d1, b d2);
+    INSERT INTO t VALUES (1, 2);
+    SELECT a, b FROM t;
+}
+expect {
+    1|2
+}
+
+test table-domain-over-a-domain-with-a-quoted-name-keeps-its-check {
+    CREATE DOMAIN "order" AS int CHECK (VALUE > 0);
+    CREATE DOMAIN d1 AS "order";
+    CREATE TABLE t (a d1);
+    INSERT INTO t VALUES (-1);
+}
+@sqlstate 23514
+expect error {}
+
 test table-add-column-function-default-fills-each-existing-row {
     CREATE TABLE t (x int);
     INSERT INTO t VALUES (1), (2);

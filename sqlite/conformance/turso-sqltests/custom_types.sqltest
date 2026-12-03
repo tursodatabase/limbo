@@ -32,6 +32,130 @@ expect {
     0
 }
 
+test drop-type-quoted-name {
+    CREATE TYPE "cents"(value integer) BASE integer ENCODE value * 100 DECODE value / 100;
+    DROP TYPE "cents";
+    CREATE TYPE "Cents2"(value integer) BASE integer ENCODE value * 100 DECODE value / 100;
+    DROP TYPE cents2;
+    CREATE TYPE [br] AS STRUCT(x INT);
+    DROP TYPE `BR`;
+    SELECT count(*) FROM __turso_internal_types;
+}
+expect {
+    0
+}
+
+@requires strict "uses STRICT tables"
+test create-type-quoted-name-with-space {
+    CREATE TYPE "my type"(value text) BASE text ENCODE value || '!' DECODE value;
+    CREATE TABLE t(a "my type") STRICT;
+    INSERT INTO t VALUES ('ab');
+    SELECT a FROM t;
+}
+expect {
+    ab!
+}
+
+test create-type-quoted-builtin-name {
+    CREATE TYPE "Blob" AS STRUCT(x INT);
+}
+expect error {
+    cannot create type "blob": name is a built-in type
+}
+
+test create-type-empty-quoted-name {
+    CREATE TYPE "" BASE integer ENCODE value*10 DECODE value/10;
+}
+expect error {
+    type name cannot be empty
+}
+
+test create-type-empty-single-quoted-name {
+    CREATE TYPE '' AS STRUCT(x INT);
+}
+expect error {
+    type name cannot be empty
+}
+
+test create-type-quoted-base-type {
+    CREATE TYPE c(value integer) BASE "INTEGER";
+    SELECT sql FROM __turso_internal_types WHERE name = 'c';
+}
+expect {
+    CREATE TYPE c(value integer) BASE integer
+}
+
+@requires strict "uses STRICT tables"
+test create-type-quoted-param-name-and-type {
+    CREATE TYPE c("value" "Integer", "my p" integer) BASE integer ENCODE value * 100 DECODE value / 100;
+    CREATE TABLE t(a c(3)) STRICT;
+    INSERT INTO t VALUES (5);
+    SELECT a, (SELECT sql FROM __turso_internal_types WHERE name = 'c') FROM t;
+}
+expect {
+    5|CREATE TYPE c(value integer, "my p" integer) BASE integer ENCODE value * 100 DECODE value / 100
+}
+
+test create-type-duplicate-param-name {
+    CREATE TYPE c(value integer, p integer, "P" integer) BASE integer ENCODE value DECODE value;
+}
+expect error {
+    type c has parameter "p" more than once
+}
+
+test create-type-bracket-quoted-param-type-and-base {
+    CREATE TYPE c(value [Integer]) BASE [integer] ENCODE value * 100 DECODE value / 100;
+    SELECT sql FROM __turso_internal_types WHERE name = 'c';
+}
+expect {
+    CREATE TYPE c(value integer) BASE integer ENCODE value * 100 DECODE value / 100
+}
+
+# A name keeps the quote characters that remain after its own quotes are
+# removed: "[int]" is the type [int], not INT.
+@requires strict "uses STRICT tables"
+test create-type-name-starting-with-quote {
+    CREATE TYPE "[int]" BASE text ENCODE 'x' || value DECODE substr(value, 2);
+    CREATE TABLE old(a INT) STRICT;
+    CREATE TABLE t(a "[int]") STRICT;
+    INSERT INTO t VALUES ('abc');
+    INSERT INTO old VALUES (5);
+    SELECT a, CAST('def' AS "[int]") FROM t;
+    SELECT a, typeof(a) FROM old;
+}
+expect {
+    abc|def
+    5|integer
+}
+
+test create-type-name-starting-with-doubled-quote {
+    CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100;
+    CREATE TYPE """cents"" x" AS STRUCT(x INT);
+    SELECT name FROM __turso_internal_types ORDER BY name;
+}
+expect {
+    "cents" x
+    cents
+}
+
+test drop-type-name-starting-with-quote {
+    CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100;
+    DROP TYPE IF EXISTS "[cents]";
+    DROP TYPE IF EXISTS '"cents"';
+    CREATE TYPE cents BASE integer ENCODE value DECODE value;
+}
+expect error {
+    type cents already exists
+}
+
+test create-type-param-type-starting-with-quote {
+    CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100;
+    CREATE TYPE c(value "[cents]") BASE integer ENCODE value DECODE value;
+}
+expect error {
+    type c takes values of type \[cents\], which is not INTEGER, REAL, TEXT, BLOB, ANY or a custom type
+}
+
 @requires strict "uses STRICT tables"
 test drop-type-if-exists {
     DROP TYPE IF EXISTS nonexistent;

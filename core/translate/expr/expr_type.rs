@@ -582,7 +582,7 @@ impl ColumnCustomType {
             _ => unreachable!("a column type has at most two parameters"),
         };
         ast::Type {
-            name: self.type_def.name.clone(),
+            name: crate::util::quote_identifier(&self.type_def.name),
             size,
             array_dimensions: 0,
         }
@@ -593,7 +593,7 @@ impl ColumnCustomType {
     /// arguments, as `varchar` does for `varchar(maxlen)`, which a CAST can't.
     fn from_type_name(type_name: &ast::Type, schema: &Schema) -> Self {
         let type_def = schema
-            .get_type_def_unchecked(&type_name.name)
+            .get_type_def_unchecked(&crate::util::dequote(&type_name.name))
             .unwrap_or_else(|| panic!("custom type {} must exist", type_name.name));
         Self {
             type_def: Arc::clone(type_def),
@@ -858,7 +858,7 @@ fn written_type_params(type_name: &ast::Type) -> Vec<Box<ast::Expr>> {
 /// The type a function returns. Unlike a CAST target, a custom type needs no
 /// arguments: `numeric_add` returns a numeric of any precision and scale.
 fn call_result_type(type_name: &ast::Type, schema: &Schema) -> ExprType {
-    match schema.get_type_def_unchecked(&type_name.name) {
+    match schema.get_type_def_unchecked(&crate::util::dequote(&type_name.name)) {
         Some(type_def) => ExprType::Custom {
             type_def: Arc::clone(type_def),
             params: Vec::new(),

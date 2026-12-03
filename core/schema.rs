@@ -2581,8 +2581,8 @@ impl Schema {
                 let rewritten = rewrite_value_to_column(&dc.check, &col_name);
                 let name = dc
                     .name
-                    .clone()
-                    .unwrap_or_else(|| format!("{}_{}", td.name, i));
+                    .as_ref()
+                    .map_or_else(|| format!("{}_{}", td.name, i), |n| n.as_str().to_string());
                 checks.try_push(CheckConstraint {
                     name: Some(name),
                     expr: *rewritten,
@@ -2668,12 +2668,12 @@ impl Schema {
                 let type_def = TypeDef::from_create_type(
                     &self.enum_ranks,
                     rank_source,
-                    &type_name,
+                    type_name.as_str(),
                     &body,
                     sql.to_string(),
                 )?;
                 self.type_registry
-                    .insert(type_registry_key(&type_name), Arc::new(type_def));
+                    .insert(type_registry_key(type_name.as_str()), Arc::new(type_def));
             }
             Ok(Some(Cmd::Stmt(Stmt::CreateDomain {
                 domain_name,
@@ -2684,15 +2684,15 @@ impl Schema {
                 ..
             }))) => {
                 let type_def = TypeDef::from_domain(
-                    &domain_name,
-                    &base_type,
+                    domain_name.as_str(),
+                    base_type.as_str(),
                     not_null,
                     &constraints,
                     default,
                     sql.to_string(),
                 );
                 self.type_registry
-                    .insert(type_registry_key(&domain_name), Arc::new(type_def));
+                    .insert(type_registry_key(domain_name.as_str()), Arc::new(type_def));
             }
             _ => {
                 return Err(crate::LimboError::ParseError(format!(
@@ -5228,10 +5228,11 @@ where
     Ok((order.len() == nodes.len()).then_some(order))
 }
 
-/// Type and domain names are stored as written, so `"my domain"` keeps its
-/// quotes, while a column's declared type is dequoted like SQLite does.
+/// The key of a type name, without quotes, in the type registry. It folds
+/// ASCII case only, as `normalize_ident` does for the names that CREATE and
+/// DROP store.
 pub(crate) fn type_registry_key(type_name: &str) -> String {
-    crate::util::dequote(type_name).to_lowercase()
+    normalize_ident(type_name)
 }
 
 impl TryClone for UniqueSet {

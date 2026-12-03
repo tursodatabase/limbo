@@ -213,7 +213,7 @@ pub enum Stmt {
         /// `IF NOT EXISTS`
         if_not_exists: bool,
         /// type name
-        type_name: String,
+        type_name: Name,
         /// type body
         body: CreateTypeBody,
     },
@@ -240,9 +240,9 @@ pub enum Stmt {
         /// `IF NOT EXISTS`
         if_not_exists: bool,
         /// domain name
-        domain_name: String,
+        domain_name: Name,
         /// base type (primitive or another domain/custom type)
-        base_type: String,
+        base_type: Name,
         /// default expression
         default: Option<Box<Expr>>,
         /// NOT NULL constraint
@@ -302,7 +302,7 @@ pub enum Stmt {
     /// `ALTER TYPE`
     AlterType {
         /// type name
-        type_name: String,
+        type_name: Name,
         /// what changes
         body: AlterTypeBody,
     },
@@ -311,14 +311,14 @@ pub enum Stmt {
         /// `IF EXISTS`
         if_exists: bool,
         /// type name
-        type_name: String,
+        type_name: Name,
     },
     /// `DROP DOMAIN`
     DropDomain {
         /// `IF EXISTS`
         if_exists: bool,
         /// domain name
-        domain_name: String,
+        domain_name: Name,
     },
     /// `INSERT`
     Insert {
@@ -1816,7 +1816,7 @@ pub struct TypeOperator {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TypeParam {
     pub name: String,
-    /// Type annotation. None means untyped (backward compat).
+    /// Type annotation, without quotes. None means untyped (backward compat).
     pub ty: Option<String>,
 }
 
@@ -1825,7 +1825,7 @@ pub struct TypeParam {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DomainConstraint {
     /// CONSTRAINT name (optional)
-    pub name: Option<String>,
+    pub name: Option<Name>,
     /// CHECK expression using `value` placeholder
     pub check: Box<Expr>,
 }

@@ -2893,14 +2893,7 @@ pub fn translate_create_type(
 ) -> Result<()> {
     let normalized_name = normalize_ident(type_name);
 
-    // Reject names that shadow SQLite base types
-    let is_base_type = turso_macros::match_ignore_ascii_case!(match normalized_name.as_bytes() {
-        b"INT" | b"INTEGER" | b"REAL" | b"TEXT" | b"BLOB" | b"ANY" => true,
-        _ => false,
-    });
-    if is_base_type {
-        bail_parse_error!("cannot create type \"{normalized_name}\": name is a built-in type");
-    }
+    check_new_type_name("type", &normalized_name)?;
 
     // Check if type already exists
     if resolver
@@ -2932,6 +2925,14 @@ pub fn translate_create_type(
         }
         if let Some(ref decode) = decode {
             validate_type_expr(decode, "DECODE", &resolver.catalog)?;
+        }
+        // ENCODE, DECODE and COERCE find a parameter by its normalized name,
+        // so `p` and `"P"` would be the same parameter.
+        for (i, param) in params.iter().enumerate() {
+            let name = normalize_ident(&param.name);
+            if params[..i].iter().any(|p| normalize_ident(&p.name) == name) {
+                bail_parse_error!("type {normalized_name} has parameter \"{name}\" more than once");
+            }
         }
         crate::schema::check_type_param_use(params, encode, decode)?;
         let type_def = TypeDef::from_create_type(
@@ -3076,7 +3077,7 @@ fn build_create_type_sql(name: &str, body: &ast::CreateTypeBody) -> Result<Strin
                 let param_strs: Vec<String> = params
                     .iter()
                     .map(|p| match &p.ty {
-                        Some(ty) => format!("{} {}", quote_ident(&p.name), ty),
+                        Some(ty) => format!("{} {}", quote_ident(&p.name), quote_ident(ty)),
                         None => quote_ident(&p.name),
                     })
                     .collect();
@@ -3118,7 +3119,7 @@ fn build_create_type_sql(name: &str, body: &ast::CreateTypeBody) -> Result<Strin
                     format!(
                         "{} {}",
                         quote_ident(f.name.as_str()),
-                        quote_ident(&f.field_type.name)
+                        quote_ident(&column_declared_type(&f.field_type.name))
                     )
                 })
                 .collect();
@@ -3148,7 +3149,7 @@ fn build_create_type_sql(name: &str, body: &ast::CreateTypeBody) -> Result<Strin
                     format!(
                         "{} {}",
                         quote_ident(f.name.as_str()),
-                        quote_ident(&f.field_type.name)
+                        quote_ident(&column_declared_type(&f.field_type.name))
                     )
                 })
                 .collect();
@@ -3262,7 +3263,7 @@ fn emit_type_sql(
 #[allow(clippy::too_many_arguments)]
 pub fn translate_create_domain(
     domain_name: &str,
-    base_type: &str,
+    base_type: &ast::Name,
     not_null: bool,
     constraints: &[ast::DomainConstraint],
     default: Option<Box<ast::Expr>>,
@@ -3273,14 +3274,7 @@ pub fn translate_create_domain(
 ) -> Result<()> {
     let normalized_name = normalize_ident(domain_name);
 
-    // Reject names that shadow SQLite base types
-    let is_base_type = turso_macros::match_ignore_ascii_case!(match normalized_name.as_bytes() {
-        b"INT" | b"INTEGER" | b"REAL" | b"TEXT" | b"BLOB" | b"ANY" => true,
-        _ => false,
-    });
-    if is_base_type {
-        bail_parse_error!("cannot create domain \"{normalized_name}\": name is a built-in type");
-    }
+    check_new_type_name("domain", &normalized_name)?;
 
     // Check if type/domain already exists
     if resolver
@@ -3296,7 +3290,7 @@ pub fn translate_create_domain(
     check_name_not_cast_to("domain", &normalized_name, resolver)?;
 
     // Validate base type exists — must be a primitive or a registered type
-    let base_normalized = normalize_ident(base_type);
+    let base_normalized = type_registry_key(base_type.as_str());
     let is_primitive = turso_macros::match_ignore_ascii_case!(match base_normalized.as_bytes() {
         b"INT" | b"INTEGER" | b"REAL" | b"TEXT" | b"BLOB" => true,
         _ => false,
@@ -3307,7 +3301,7 @@ pub fn translate_create_domain(
             .get_type_def_unchecked(&base_normalized)
             .is_none()
     {
-        bail_parse_error!("base type \"{base_type}\" does not exist");
+        bail_parse_error!("base type \"{base_normalized}\" does not exist");
     }
 
     // Validate no cycles — check if base type chain is acyclic
@@ -3339,7 +3333,11 @@ pub fn translate_create_domain(
 
     // Build the CREATE DOMAIN SQL for persistence
     let sql = {
-        let mut s = format!("CREATE DOMAIN {normalized_name} AS {base_type}");
+        let mut s = format!(
+            "CREATE DOMAIN {} AS {}",
+            crate::util::quote_identifier(&normalized_name),
+            base_type.as_ident()
+        );
         if let Some(ref def) = default {
             s.push_str(&format!(" DEFAULT {def}"));
         }
@@ -3362,6 +3360,19 @@ pub fn translate_create_domain(
         connection,
         program,
     )
+}
+
+/// Refuse a name that a new type or domain cannot have.
+fn check_new_type_name(kind: &str, normalized_name: &str) -> Result<()> {
+    // A column with no declared type has the empty type name, so a type
+    // with that name would apply to all such columns.
+    if normalized_name.is_empty() {
+        bail_parse_error!("{kind} name cannot be empty");
+    }
+    if crate::types::StrictType::named_unquoted(normalized_name).is_some() {
+        bail_parse_error!("cannot create {kind} \"{normalized_name}\": name is a built-in type");
+    }
+    Ok(())
 }
 
 /// Refuse a new type or domain whose name an existing type or stored
@@ -3838,6 +3849,6 @@ fn is_cast_to_type(expr: &ast::Expr, registry_key: &str) -> bool {
     matches!(
         expr,
         ast::Expr::Cast { type_name: Some(type_name), .. }
-            if type_registry_key(&type_name.name) == registry_key
+            if type_registry_key(&crate::util::dequote(&type_name.name)) == registry_key
     )
 }

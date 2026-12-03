@@ -384,6 +384,178 @@ expect error {
 }
 
 @requires custom_types "uses CREATE DOMAIN"
+test domain-drop-quoted-name {
+    CREATE DOMAIN "pos" AS integer CHECK (value > 0);
+    DROP DOMAIN pos;
+    CREATE DOMAIN pos AS text;
+    DROP DOMAIN "POS";
+    SELECT count(*) FROM __turso_internal_types;
+}
+expect {
+    0
+}
+
+# As in SQLite, only ASCII letters fold to one case in a name, so É and é
+# are two domains, and DROP finds the row of the one it names.
+@requires custom_types "uses CREATE DOMAIN"
+test domain-drop-non-ascii-name {
+    CREATE DOMAIN É AS integer CHECK (value > 0);
+    CREATE DOMAIN é AS text;
+    DROP DOMAIN é;
+    DROP DOMAIN É;
+    SELECT count(*) FROM __turso_internal_types;
+}
+expect {
+    0
+}
+
+@requires custom_types "uses CREATE DOMAIN"
+test domain-quoted-builtin-name {
+    CREATE TABLE old(a INT) STRICT;
+    CREATE DOMAIN "INT" AS text CHECK (value LIKE 'x%');
+}
+expect error {
+    cannot create domain "int": name is a built-in type
+}
+
+@requires custom_types "uses CREATE DOMAIN"
+test domain-quoted-builtin-name-mixed-case {
+    CREATE DOMAIN "Integer" AS integer;
+}
+expect error {
+    cannot create domain "integer": name is a built-in type
+}
+
+@requires custom_types "uses CREATE DOMAIN"
+test domain-empty-quoted-name {
+    CREATE DOMAIN "" AS integer CHECK (value > 0);
+}
+expect error {
+    domain name cannot be empty
+}
+
+@requires custom_types "uses CREATE DOMAIN"
+test domain-empty-backquoted-name {
+    CREATE DOMAIN `` AS integer;
+}
+expect error {
+    domain name cannot be empty
+}
+
+@requires custom_types "uses CREATE DOMAIN"
+test domain-quoted-builtin-base {
+    CREATE DOMAIN small AS "INT" CHECK (value < 10);
+    CREATE TABLE t1(x small) STRICT;
+    INSERT INTO t1 VALUES (5);
+    SELECT x, typeof(x) FROM t1;
+}
+expect {
+    5|integer
+}
+
+@requires custom_types "uses CREATE DOMAIN"
+test domain-quoted-constraint-name {
+    CREATE DOMAIN posint AS integer CONSTRAINT "must be positive" CHECK (value > 0);
+    CREATE TABLE t1(x posint) STRICT;
+    INSERT INTO t1 VALUES (-1);
+}
+expect error {
+    CHECK constraint failed: must be positive
+}
+
+@requires custom_types "uses CREATE DOMAIN"
+test domain-bracket-quoted-base {
+    CREATE TYPE [x y](value text) BASE text ENCODE value DECODE value;
+    CREATE DOMAIN d AS [x y];
+    CREATE DOMAIN e AS [integer] CHECK (value > 0);
+    CREATE TABLE t1(a d, b e) STRICT;
+    INSERT INTO t1 VALUES ('abc', 5);
+    SELECT a, b, typeof(b) FROM t1;
+}
+expect {
+    abc|5|integer
+}
+
+# A name keeps the quote characters that remain after its own quotes are
+# removed: "[int]" is the domain [int], not INT.
+@requires custom_types "uses CREATE DOMAIN"
+test domain-name-starting-with-quote {
+    CREATE TABLE old(a INT) STRICT;
+    CREATE DOMAIN "[int]" AS text CHECK (value LIKE 'x%');
+    CREATE TABLE t(a "[int]") STRICT;
+    INSERT INTO t VALUES ('xyz');
+    INSERT INTO old VALUES (5);
+    SELECT a, typeof(a) FROM t;
+    SELECT a, typeof(a) FROM old;
+}
+expect {
+    xyz|text
+    5|integer
+}
+
+@requires custom_types "uses CREATE DOMAIN"
+test domain-name-starting-with-quote-check-fail {
+    CREATE DOMAIN "[int]" AS text CHECK (value LIKE 'x%');
+    CREATE TABLE t(a "[int]") STRICT;
+    INSERT INTO t VALUES ('abc');
+}
+expect error {
+    CHECK constraint failed
+}
+
+@requires custom_types "uses CREATE DOMAIN"
+test domain-name-starting-with-doubled-quote {
+    CREATE DOMAIN pos AS integer CHECK (value > 0);
+    CREATE DOMAIN """pos""" AS text;
+    CREATE TABLE t(a """pos""") STRICT;
+    INSERT INTO t VALUES ('-1');
+    SELECT a, typeof(a) FROM t;
+}
+expect {
+    -1|text
+}
+
+# A column or CAST type "[pos]" names the type [pos], not the domain pos.
+@requires custom_types "uses CREATE DOMAIN"
+test domain-quoted-type-name-starting-with-quote {
+    CREATE DOMAIN pos AS integer CHECK (value > 0);
+    CREATE TABLE t(a "[pos]") STRICT;
+}
+expect error {
+    unknown datatype for t.a: "\[pos\]"
+}
+
+@requires custom_types "uses CREATE DOMAIN"
+test domain-cast-to-name-starting-with-quote {
+    CREATE DOMAIN pos AS integer CHECK (value > 0);
+    SELECT CAST('-5' AS "[pos]"), typeof(CAST('-5' AS "[pos]"));
+}
+expect {
+    -5|integer
+}
+
+@requires custom_types "uses CREATE DOMAIN"
+test domain-drop-name-starting-with-quote {
+    CREATE DOMAIN pos AS integer CHECK (value > 0);
+    DROP DOMAIN IF EXISTS "[pos]";
+    DROP DOMAIN IF EXISTS `'pos'`;
+    CREATE TABLE t(a pos) STRICT;
+    INSERT INTO t VALUES (-1);
+}
+expect error {
+    CHECK constraint failed
+}
+
+@requires custom_types "uses CREATE DOMAIN"
+test domain-base-starting-with-quote {
+    CREATE DOMAIN pos AS integer CHECK (value > 0);
+    CREATE DOMAIN d AS "[pos]";
+}
+expect error {
+    base type "\[pos\]" does not exist
+}
+
+@requires custom_types "uses CREATE DOMAIN"
 test domain-drop-table-dep-ok {
     CREATE DOMAIN drop_d AS integer;
     CREATE TABLE t1(x drop_d) STRICT;

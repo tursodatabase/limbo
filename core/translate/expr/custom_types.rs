@@ -665,8 +665,8 @@ pub(super) fn emit_domain_cast_constraints(
         for (i, dc) in td.domain_checks.iter().enumerate() {
             let constraint_name = dc
                 .name
-                .clone()
-                .unwrap_or_else(|| format!("{}_{}", td.name, i));
+                .as_ref()
+                .map_or_else(|| format!("{}_{}", td.name, i), |n| n.as_str().to_string());
 
             // `value` reads the CAST's result with the CAST's type, as a
             // column of the domain does, so `value < 100` on a domain over
@@ -977,7 +977,9 @@ fn emit_expr_with_bindings(
         for (name, bound_expr) in bindings {
             let reg = program.alloc_register();
             translate_expr(program, None, bound_expr, reg, resolver)?;
-            program.id_register_overrides.insert(name.to_string(), reg);
+            program
+                .id_register_overrides
+                .insert(normalize_ident(name), reg);
         }
         Ok(())
     })();

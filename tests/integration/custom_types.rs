@@ -607,6 +607,110 @@ mod tests {
         assert_eq!(rows, vec![("neg".to_string(),)]);
     }
 
+    /// Quoted type, domain and parameter names are stored without their
+    /// quotes, and parameter types keep their quotes as written, so the stored
+    /// SQL loads again after reopening and a DROP that spells the name
+    /// differently removes the stored row.
+    #[test]
+    fn test_quoted_type_names_persist_across_reopen() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("quoted_type_names_reopen.db");
+        let opts = turso_core::DatabaseOpts::new().with_custom_types(true);
+
+        {
+            let db = TempDatabase::new_with_existent_with_opts(&path, opts);
+            let conn = db.connect_limbo();
+            conn.execute(
+                "CREATE DOMAIN \"my dom\" AS integer CONSTRAINT \"is pos\" CHECK (value > 0)",
+            )
+            .unwrap();
+            conn.execute(
+                "CREATE TYPE \"My Cents\" BASE integer ENCODE value * 100 DECODE value / 100",
+            )
+            .unwrap();
+            conn.execute(
+                "CREATE TYPE \"Wrap\"(\"value\" \"my cents\") BASE \"integer\" ENCODE value + 1 DECODE value - 1",
+            )
+            .unwrap();
+            conn.execute("CREATE DOMAIN \"pos\" AS integer CHECK (value > 0)")
+                .unwrap();
+            conn.execute("CREATE TABLE t(a \"my dom\", b \"my cents\", c wrap) STRICT")
+                .unwrap();
+            conn.execute("DROP DOMAIN pos").unwrap();
+            conn.close().unwrap();
+        }
+
+        let db = TempDatabase::new_with_existent_with_opts(&path, opts);
+        let conn = db.connect_limbo();
+        let names: Vec<(String,)> =
+            conn.exec_rows("SELECT name FROM __turso_internal_types ORDER BY name");
+        assert_eq!(
+            names,
+            vec![
+                ("my cents".to_string(),),
+                ("my dom".to_string(),),
+                ("wrap".to_string(),)
+            ]
+        );
+        let err = conn.execute("INSERT INTO t VALUES (-1, 1, 1)").unwrap_err();
+        assert!(
+            err.to_string().contains("CHECK constraint failed: is pos"),
+            "{err}"
+        );
+        conn.execute("INSERT INTO t VALUES (1, 42, 7)").unwrap();
+        let rows: Vec<(i64, i64, i64)> = conn.exec_rows("SELECT a, b, c FROM t");
+        assert_eq!(rows, vec![(1, 42, 7)]);
+        conn.execute("CREATE DOMAIN pos AS text").unwrap();
+    }
+
+    /// Names fold ASCII case only, as in SQLite, so `É` and `é` are two
+    /// domains, and DROP removes the stored row of the one it names.
+    #[test]
+    fn test_non_ascii_domain_name_drop_persists_across_reopen() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("non_ascii_domain_drop.db");
+        let opts = turso_core::DatabaseOpts::new().with_custom_types(true);
+
+        {
+            let db = TempDatabase::new_with_existent_with_opts(&path, opts);
+            let conn = db.connect_limbo();
+            conn.execute("CREATE DOMAIN É AS integer CHECK (value > 0)")
+                .unwrap();
+            conn.execute("CREATE DOMAIN é AS text").unwrap();
+            conn.execute("DROP DOMAIN É").unwrap();
+            conn.close().unwrap();
+        }
+
+        let db = TempDatabase::new_with_existent_with_opts(&path, opts);
+        let conn = db.connect_limbo();
+        let names: Vec<(String,)> = conn.exec_rows("SELECT name FROM __turso_internal_types");
+        assert_eq!(names, vec![("é".to_string(),)]);
+        conn.execute("CREATE TABLE t(a É) STRICT").unwrap_err();
+        conn.execute("CREATE TABLE t(a é) STRICT").unwrap();
+        conn.execute("INSERT INTO t VALUES (-1)").unwrap();
+    }
+
+    /// ENCODE, DECODE and COERCE find `value` and the type parameters by
+    /// name, and a name is the same name in any ASCII case, quoted or not.
+    #[test]
+    fn test_type_param_names_ignore_case_and_quotes() {
+        let opts = turso_core::DatabaseOpts::new().with_custom_types(true);
+        let db = TempDatabase::builder().with_opts(opts).build();
+        let conn = db.connect_limbo();
+        conn.execute(
+            "CREATE TYPE c(value integer) BASE integer ENCODE \"Value\" * 100 DECODE VALUE / 100",
+        )
+        .unwrap();
+        conn.execute(
+            "CREATE TYPE s(value text, MaxLen integer) BASE text ENCODE value DECODE value COERCE substr(value, 1, maxlen)",
+        )
+        .unwrap();
+        conn.execute("CREATE TABLE t(a c, b s(2)) STRICT").unwrap();
+        conn.execute("INSERT INTO t VALUES (3, 'abc')").unwrap();
+        let rows: Vec<(i64, String)> = conn.exec_rows("SELECT a, b FROM t");
+        assert_eq!(rows, vec![(3, "ab".to_string())]);
+    }
+
     /// Indexes on custom-type columns must keep their order after reopening:
     /// the stored-value order of a user type, and numeric's own order, both for
     /// column indexes and for expression indexes.
