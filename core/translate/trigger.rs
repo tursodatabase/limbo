@@ -444,6 +444,7 @@ impl CrossDbCheckCtx<'_> {
                 | ast::Expr::Raise(..)
                 | ast::Expr::Unary(..)
                 | ast::Expr::Parameter(..)
+                | ast::Expr::Variable(..)
                 | ast::Expr::SubqueryResult { .. }
                 | ast::Expr::Default
                 | ast::Expr::Array { .. }

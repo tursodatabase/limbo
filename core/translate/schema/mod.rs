@@ -72,6 +72,7 @@ pub(crate) fn validate_default_expr(expr: &ast::Expr, col: &ColumnDefinition) ->
             | ast::Expr::Qualified(_, _)
             | ast::Expr::DoublyQualified(_, _, _)
             | ast::Expr::Parameter(_)
+            | ast::Expr::Variable(_)
             | ast::Expr::Raise(_, _)
             | ast::Expr::Exists(_)
             | ast::Expr::InSelect { .. }
@@ -632,6 +633,7 @@ fn validate_check_types_in_expr(
         | ast::Expr::DoublyQualified(_, _, _)
         | ast::Expr::Literal(_)
         | ast::Expr::Parameter(_)
+        | ast::Expr::Variable(_)
         | ast::Expr::Register { .. }
         | ast::Expr::AggregateOfEnclosingQuery { .. }
         | ast::Expr::Column { .. }

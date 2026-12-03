@@ -93,7 +93,7 @@ fn validate_stream_expr(
                     return Ok(WalkControl::SkipChildren);
                 }
             }
-            ast::Expr::Parameter(_) => {
+            ast::Expr::Parameter(_) | ast::Expr::Variable(_) => {
                 return Err(LimboError::ParseError(
                     "materialized views with bound parameters are not supported".to_string(),
                 ));

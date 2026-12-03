@@ -699,6 +699,10 @@ pub enum Expr {
     /// A parameter: a value that the statement gets from outside, such as
     /// `?1` or `:name`, or a NEW or OLD column in a trigger body.
     Parameter(Parameter),
+    /// A parameter that the program changes while it runs, such as a column
+    /// of NEW that a BEFORE trigger sets. It is read like an
+    /// [Expr::Parameter], but it is not a constant. Not SQL syntax.
+    Variable(Parameter),
     /// Subqueries from e.g. the WHERE clause are planned separately
     /// and their results will be placed in registers or in an ephemeral index
     /// pointed to by this type.

@@ -843,7 +843,7 @@ fn prepare_policy_expr(
             ast::Expr::Id(name) => {
                 *expr = policy_column(name, table)?;
             }
-            ast::Expr::Parameter(_) => {
+            ast::Expr::Parameter(_) | ast::Expr::Variable(_) => {
                 bail_parse_error!("there is no parameter $1")
             }
             ast::Expr::FunctionCall {

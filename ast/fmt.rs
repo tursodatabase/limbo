@@ -1240,7 +1240,7 @@ impl WriteSql for Expr {
                 op.write_sql(s, context)?;
                 sub_expr.write_sql(s, context)
             }
-            Self::Parameter(parameter) => match &parameter.kind {
+            Self::Parameter(parameter) | Self::Variable(parameter) => match &parameter.kind {
                 ParameterKind::Named(name) => s.text(name),
                 ParameterKind::Anonymous
                 | ParameterKind::Numbered

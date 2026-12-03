@@ -183,6 +183,7 @@ macro_rules! define_walk_expr {
                             | ast::Expr::Name(_)
                             | ast::Expr::Qualified(..)
                             | ast::Expr::Parameter(_)
+                            | ast::Expr::Variable(_)
                             | ast::Expr::Register { .. }
                             | ast::Expr::AggregateOfEnclosingQuery { .. }
                             | ast::Expr::Default => {}

@@ -62,10 +62,14 @@ pub(crate) fn get_expr_affinity(expr: &ast::Expr, metadata: &impl ExprProperties
             database: _database,
             table: _table,
         } => Affinity::Integer,
-        ast::Expr::Parameter(ast::Parameter {
-            kind: ast::ParameterKind::CallerColumn { is_rowid: true, .. },
-            ..
-        }) => Affinity::Integer,
+        ast::Expr::Parameter(parameter) | ast::Expr::Variable(parameter)
+            if matches!(
+                parameter.kind,
+                ast::ParameterKind::CallerColumn { is_rowid: true, .. }
+            ) =>
+        {
+            Affinity::Integer
+        }
         ast::Expr::Cast {
             type_name,
             expr: _expr,
@@ -133,6 +137,7 @@ pub(crate) fn get_expr_affinity(expr: &ast::Expr, metadata: &impl ExprProperties
         | ast::Expr::Subquery(_)
         | ast::Expr::Unary(..)
         | ast::Expr::Parameter(_)
+        | ast::Expr::Variable(_)
         | ast::Expr::SubqueryResult { .. }
         | ast::Expr::Default
         | ast::Expr::Array { .. }
@@ -169,7 +174,8 @@ pub(crate) fn expr_data_type(expr: &ast::Expr, metadata: &impl ExprProperties) -
         | ast::Expr::FunctionCallStar { .. }
         | ast::Expr::AggregateOfEnclosingQuery { .. }
         | ast::Expr::MergedColumn(_)
-        | ast::Expr::Parameter(_) => StorageClassMask::all(),
+        | ast::Expr::Parameter(_)
+        | ast::Expr::Variable(_) => StorageClassMask::all(),
         ast::Expr::Column { .. }
         | ast::Expr::RowId { .. }
         | ast::Expr::Cast { .. }

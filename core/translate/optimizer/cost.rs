@@ -55,6 +55,7 @@ pub fn where_node_steps(expr: &ast::Expr) -> usize {
         | ast::Expr::Parenthesized(_)
         | ast::Expr::Qualified(..)
         | ast::Expr::Parameter(_)
+        | ast::Expr::Variable(_)
         | ast::Expr::Default => 0,
         _ => 1,
     }

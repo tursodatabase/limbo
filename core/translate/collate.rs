@@ -884,7 +884,8 @@ pub(crate) fn check_expr_collation(expr: &Expr, context: &ExprContext<'_, '_>) -
         | Expr::RowId { .. }
         | Expr::Subquery(_)
         | Expr::Unary(..)
-        | Expr::Parameter(_) => Ok(()),
+        | Expr::Parameter(_)
+        | Expr::Variable(_) => Ok(()),
         Expr::Array { .. } | Expr::Subscript { .. } => {
             unreachable!("Array and Subscript are desugared into function calls by the parser")
         }
@@ -1279,7 +1280,7 @@ fn expr_collation_if_any(
             register,
             custom_type: _custom_type,
         } => Ok(metadata.register_collation(*register)),
-        Expr::Parameter(parameter) => parameter
+        Expr::Parameter(parameter) | Expr::Variable(parameter) => parameter
             .collation()
             .map(|name| catalog.resolve_collation(name))
             .transpose(),
@@ -1330,7 +1331,7 @@ pub(crate) fn can_have_collation(expr: &Expr) -> bool {
         | Expr::DoublyQualified(..)
         | Expr::Register { .. }
         | Expr::MergedColumn(_) => true,
-        Expr::Parameter(parameter) => parameter.collation().is_some(),
+        Expr::Parameter(parameter) | Expr::Variable(parameter) => parameter.collation().is_some(),
         Expr::Cast { expr, .. } | Expr::Unary(UnaryOperator::Positive, expr) => {
             can_have_collation(expr)
         }
@@ -1437,6 +1438,7 @@ fn for_each_operand<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
         | Expr::Qualified(..)
         | Expr::Subquery(_)
         | Expr::Parameter(_)
+        | Expr::Variable(_)
         | Expr::Default => {}
     }
 }

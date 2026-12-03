@@ -291,7 +291,9 @@ fn translate_expr_by_kind(
         ast::Expr::Unary(..) => {
             translate_unary_expr(program, referenced_tables, expr, target_register, resolver)
         }
-        ast::Expr::Parameter(_) => translate_parameter_expr(program, expr, target_register),
+        ast::Expr::Parameter(_) | ast::Expr::Variable(_) => {
+            translate_parameter_expr(program, expr, target_register)
+        }
         ast::Expr::Register { .. } => translate_register_expr(program, expr, target_register),
         // The value that the enclosing query computed for the aggregate. Like
         // SQLite (expr.c:5487, TK_AGG_FUNCTION), an aggregate whose query
@@ -3234,8 +3236,8 @@ fn translate_parameter_expr(
     expr: &ast::Expr,
     target_register: usize,
 ) -> Result<usize> {
-    let ast::Expr::Parameter(parameter) = expr else {
-        unreachable!("translate_parameter_expr expects Expr::Parameter");
+    let (ast::Expr::Parameter(parameter) | ast::Expr::Variable(parameter)) = expr else {
+        unreachable!("translate_parameter_expr expects Expr::Parameter or Expr::Variable");
     };
     match &parameter.kind {
         ast::ParameterKind::CallerColumn { .. } => {
