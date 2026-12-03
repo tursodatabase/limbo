@@ -43,8 +43,6 @@ pub(crate) fn builtin_types() -> Vec<Box<dyn Type>> {
         Box::new(Bigint),
         Box::new(Inet),
         Box::new(UncheckedText("cidr")),
-        Box::new(UncheckedText("macaddr")),
-        Box::new(UncheckedText("macaddr8")),
         Box::new(Bytea),
         Box::new(Numeric),
     ]
@@ -496,8 +494,7 @@ fn inet_encode(value: &Value, _params: &[Value]) -> Result<Value> {
     exec_validate_ipaddr(value)
 }
 
-/// A type that stores the text that was written and does not check it: cidr,
-/// macaddr and macaddr8.
+/// A type that stores the text that was written and does not check it: cidr.
 #[derive(Debug)]
 struct UncheckedText(&'static str);
 

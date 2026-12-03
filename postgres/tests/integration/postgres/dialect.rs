@@ -2162,15 +2162,18 @@ fn test_postgres_network_types(db: TempDatabase) {
     };
     assert_eq!(cidr.as_str(), "192.168.100.128/25");
 
-    let Value::Text(macaddr) = row.get_value(2) else {
-        panic!("expected text for macaddr");
+    let Value::Blob(macaddr) = row.get_value(2) else {
+        panic!("expected bytes for macaddr");
     };
-    assert_eq!(macaddr.as_str(), "08:00:2b:01:02:03");
+    assert_eq!(macaddr.as_slice(), [0x08, 0x00, 0x2b, 0x01, 0x02, 0x03]);
 
-    let Value::Text(macaddr8) = row.get_value(3) else {
-        panic!("expected text for macaddr8");
+    let Value::Blob(macaddr8) = row.get_value(3) else {
+        panic!("expected bytes for macaddr8");
     };
-    assert_eq!(macaddr8.as_str(), "08:00:2b:01:02:03:04:05");
+    assert_eq!(
+        macaddr8.as_slice(),
+        [0x08, 0x00, 0x2b, 0x01, 0x02, 0x03, 0x04, 0x05]
+    );
 }
 
 // =====================================================================

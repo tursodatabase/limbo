@@ -2576,8 +2576,24 @@ mod tests {
     #[test]
     fn test_pg_bytes_to_value_unknown_type_as_text() {
         // Unknown types should be treated as text
-        let val = pg_bytes_to_value(b"some-macaddr-value", &Type::MACADDR, None).unwrap();
-        assert_eq!(val, Value::from_text("some-macaddr-value".to_owned()));
+        let val = pg_bytes_to_value(b"some-cidr-value", &Type::CIDR, None).unwrap();
+        assert_eq!(val, Value::from_text("some-cidr-value".to_owned()));
+    }
+
+    #[test]
+    fn test_pg_bytes_to_value_macaddr_is_read_by_its_input() {
+        let six = Value::from_slice(&[0x08, 0x00, 0x2b, 0x01, 0x02, 0x03]).unwrap();
+        for text in [&b"08-00-2B-01-02-03"[..], b"0800.2b01.0203"] {
+            assert_eq!(pg_bytes_to_value(text, &Type::MACADDR, None).unwrap(), six);
+        }
+        let eight = Value::from_slice(&[0x08, 0x00, 0x2b, 0xff, 0xfe, 0x01, 0x02, 0x03]).unwrap();
+        assert_eq!(
+            pg_bytes_to_value(b"08002b010203", &Type::MACADDR8, None).unwrap(),
+            eight
+        );
+        for text in ["some-macaddr-value", "08:00:2b:01:02"] {
+            assert!(pg_bytes_to_value(text.as_bytes(), &Type::MACADDR, None).is_err());
+        }
     }
 
     #[test]

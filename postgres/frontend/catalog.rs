@@ -819,6 +819,7 @@ pub(crate) fn pg_type_oid(ty_str: &str) -> Option<i64> {
         "INET" => 869,
         "CIDR" => 650,
         "MACADDR" => 829,
+        "MACADDR8" => 774,
         "NAME" => 19,
         "OID" => 26,
         "REGCLASS" => 2205,

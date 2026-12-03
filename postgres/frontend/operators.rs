@@ -50,7 +50,10 @@ pub(crate) struct Operator {
 /// 5. An operand is of type bytea: the row of bytea takes the operands, and a
 ///    string literal is read as bytea. A comparison runs in the engine, and
 ///    `||` runs the function of the row (`byteacat`).
-/// 6. Otherwise the engine runs its own operator.
+/// 6. An operand is of type macaddr or macaddr8: the row of the type takes the
+///    operands, and a string literal is read as the type. An operand of
+///    another type finds no operator.
+/// 7. Otherwise the engine runs its own operator.
 ///
 /// `~~` is LIKE, and always has a function of the frontend that runs it: see
 /// `choose_like`.
@@ -71,6 +74,9 @@ pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<Oper
         }
     }
     // FIXME(pg-catalog): `OPERATORS` has the row of `||` for text and bytea only, and none for `@>`, where PostgreSQL has rows for arrays, jsonb and a text next to any non-array type. Until it has them all, the engine runs these operators when no operand is bytea.
+    if op == "||" && has_mac_address(&types) {
+        return mac_address_concatenation(&types);
+    }
     if matches!(op, "||" | "@>") && !has_bytea(&types) {
         return Ok(OperatorChoice::LeftToTheEngine);
     }
@@ -91,6 +97,11 @@ pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<Oper
     }
     if has_bytea(&types) {
         if let Some(choice) = bytea_operator_choice(op, &types) {
+            return choice;
+        }
+    }
+    if has_mac_address(&types) {
+        if let Some(choice) = mac_address_operator_choice(op, &types) {
             return choice;
         }
     }
@@ -425,6 +436,96 @@ fn bytea_operator_choice(op: &str, types: &[Option<Checked>]) -> Option<Result<O
         id: if bytea_is_left { 2780 } else { 2779 },
         operands: vec![text.clone(), text],
         cast_operands: vec![bytea_is_left, !bytea_is_left],
+        function: None,
+    })))
+}
+
+fn has_mac_address(types: &[Option<Checked>]) -> bool {
+    types
+        .iter()
+        .flatten()
+        .any(|ty| matches!(ty.oid, MACADDR | MACADDR8))
+}
+
+/// The choice of `||` when an operand is of type macaddr or macaddr8: the
+/// address is written as text and joined to a text, or to a string literal or
+/// parameter. Another type finds no operator.
+///
+/// FIXME(pg-catalog): PostgreSQL has the rows `anynonarray || text` (2780, `anytextcat`) and `text || anynonarray` (2779, `textanycat`) for this. See `bytea_operator_choice`.
+fn mac_address_concatenation(types: &[Option<Checked>]) -> Result<OperatorChoice> {
+    let [left, right] = types else {
+        return Ok(OperatorChoice::LeftToTheEngine);
+    };
+    let is_address = |ty: &Option<Checked>| {
+        ty.as_ref()
+            .is_some_and(|ty| matches!(ty.oid, MACADDR | MACADDR8))
+    };
+    let address_is_left = is_address(left);
+    let other = if address_is_left { right } else { left };
+    let joins_text = other
+        .as_ref()
+        .is_none_or(|ty| !is_address(other) && implicitly_casts(ty.oid, TEXT));
+    if !joins_text {
+        let names: Vec<String> = types
+            .iter()
+            .map(|ty| match ty {
+                Some(ty) => format_type(ty.oid, -1),
+                None => "unknown".to_string(),
+            })
+            .collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        return Err(undefined_operator_of("||", &names));
+    }
+    let text = ast::Type {
+        name: "text".to_string(),
+        size: None,
+        array_dimensions: 0,
+    };
+    Ok(OperatorChoice::Chosen(ChosenOperator {
+        id: if address_is_left { 2780 } else { 2779 },
+        operands: vec![text.clone(), text],
+        cast_operands: vec![address_is_left, !address_is_left],
+        function: None,
+    }))
+}
+
+/// The choice of the operator `op` when an operand is of type macaddr or
+/// macaddr8: the row of the type takes the operands, and a string literal or
+/// parameter is read as the type. An operand of another type finds no
+/// operator. `None` when the type has no row for `op`.
+fn mac_address_operator_choice(
+    op: &str,
+    types: &[Option<Checked>],
+) -> Option<Result<OperatorChoice>> {
+    let [left, right] = types else {
+        return None;
+    };
+    let ty = [left, right]
+        .into_iter()
+        .flatten()
+        .find(|ty| matches!(ty.oid, MACADDR | MACADDR8))?;
+    if [left, right]
+        .into_iter()
+        .flatten()
+        .any(|other| other.oid != ty.oid)
+    {
+        let names: Vec<String> = [left, right]
+            .into_iter()
+            .map(|operand| match operand {
+                Some(operand) => format_type(operand.oid, -1),
+                None => "unknown".to_string(),
+            })
+            .collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        return Some(Err(undefined_operator_of(op, &names)));
+    }
+    let row = OPERATORS
+        .iter()
+        .find(|row| row.name == op && row.left == ty.oid && row.right == ty.oid)?;
+    Some(Ok(OperatorChoice::Chosen(ChosenOperator {
+        id: row.oid,
+        operands: vec![ty.cast_to.clone(), ty.cast_to.clone()],
+        cast_operands: vec![],
         function: None,
     })))
 }
@@ -1067,7 +1168,7 @@ fn check_operator(op: &str, types: &[Option<i64>]) -> Result<()> {
 /// operand finds no operator. Only the comparisons of json and jsonb are
 /// decided here, and `jsonb - x` in `jsonb_operator_choice`. text[] is listed
 /// for the row of `jsonb - text[]`.
-const CHECKED_TYPES: [i64; 21] = [
+const CHECKED_TYPES: [i64; 23] = [
     BOOL,
     BYTEA,
     NAME,
@@ -1086,13 +1187,15 @@ const CHECKED_TYPES: [i64; 21] = [
     TIMESTAMP,
     TIMESTAMPTZ,
     UUID,
+    MACADDR,
+    MACADDR8,
     JSON,
     JSONB,
     TEXT_ARRAY,
 ];
 
 /// FIXME(pg-catalog): This hand-codes the implicit casts of pg_cast, which is not filled yet: a type is taken to cast implicitly to every type of its typcategory, and so varchar, which has no operators of its own, to text. A lookup in a pg_cast table replaces this.
-/// FIXME(pg-catalog): The engine gives the type text to a uuid, json, jsonb, inet, cidr or macaddr value that a cast or a function returns. So a text operand is taken to be of any string, network or user-defined type, and only its comparisons are decided: those types have other operators in pg_operator that are not rows here. A type for each value, from pg_type, replaces this.
+/// FIXME(pg-catalog): The engine gives the type text to a uuid, json, jsonb, inet or cidr value that a cast or a function returns. So a text operand is taken to be of any string, network or user-defined type, and only its comparisons are decided: those types have other operators in pg_operator that are not rows here. A type for each value, from pg_type, replaces this.
 /// Whether an operand of type `operand` may be given to an operator that
 /// takes `expected`. `None` is an operand that fits any type.
 fn fits(operand: Option<i64>, expected: i64) -> bool {
@@ -1175,6 +1278,8 @@ const REGCLASS: i64 = 2205;
 const REGTYPE: i64 = 2206;
 const FLOAT4: i64 = 700;
 const FLOAT8: i64 = 701;
+const MACADDR8: i64 = 774;
+const MACADDR: i64 = 829;
 const DATE: i64 = 1082;
 const TIMESTAMP: i64 = 1114;
 const TIMESTAMPTZ: i64 = 1184;
@@ -1385,6 +1490,12 @@ pub(crate) const OPERATORS: &[Operator] = operators![
     (1208, "!~~", NAME, TEXT, BOOL, 0, 1207, false, false),
     (1209, "~~", TEXT, TEXT, BOOL, 0, 1210, false, false),
     (1210, "!~~", TEXT, TEXT, BOOL, 0, 1209, false, false),
+    (1220, "=", MACADDR, MACADDR, BOOL, 1220, 1221, true, true),
+    (1221, "<>", MACADDR, MACADDR, BOOL, 1221, 1220, false, false),
+    (1222, "<", MACADDR, MACADDR, BOOL, 1224, 1225, false, false),
+    (1223, "<=", MACADDR, MACADDR, BOOL, 1225, 1224, false, false),
+    (1224, ">", MACADDR, MACADDR, BOOL, 1222, 1223, false, false),
+    (1225, ">=", MACADDR, MACADDR, BOOL, 1223, 1222, false, false),
     (1226, "~*", NAME, TEXT, BOOL, 0, 1227, false, false),
     (1227, "!~*", NAME, TEXT, BOOL, 0, 1226, false, false),
     (1228, "~*", TEXT, TEXT, BOOL, 0, 1229, false, false),
@@ -1474,6 +1585,12 @@ pub(crate) const OPERATORS: &[Operator] = operators![
     (3245, ">=", JSONB, JSONB, BOOL, 3244, 3242, false, false),
     (3285, "-", JSONB, TEXT, JSONB, 0, 0, false, false),
     (3286, "-", JSONB, INT4, JSONB, 0, 0, false, false),
+    (3362, "=", MACADDR8, MACADDR8, BOOL, 3362, 3363, true, true),
+    (3363, "<>", MACADDR8, MACADDR8, BOOL, 3363, 3362, false, false),
+    (3364, "<", MACADDR8, MACADDR8, BOOL, 3366, 3367, false, false),
+    (3365, "<=", MACADDR8, MACADDR8, BOOL, 3367, 3366, false, false),
+    (3366, ">", MACADDR8, MACADDR8, BOOL, 3364, 3365, false, false),
+    (3367, ">=", MACADDR8, MACADDR8, BOOL, 3365, 3364, false, false),
     (3398, "-", JSONB, TEXT_ARRAY, JSONB, 0, 0, false, false),
 ];
 
@@ -1651,6 +1768,81 @@ mod tests {
         assert!(refused(
             "*",
             &[engine(EngineType::Decimal), registered("uuid")]
+        ));
+    }
+
+    #[test]
+    fn a_comparison_of_a_mac_address_reads_a_literal_as_its_type() {
+        let literal = || OperandType::StringLiteral("08-00-2B-01-02-03".to_string());
+        for (ty, ops) in [
+            ("macaddr", [1220, 1221, 1222, 1223, 1224, 1225]),
+            ("macaddr8", [3362, 3363, 3364, 3365, 3366, 3367]),
+        ] {
+            for (op, id) in ["=", "<>", "<", "<=", ">", ">="].into_iter().zip(ops) {
+                assert_eq!(
+                    chosen_id(op, &[registered(ty), literal()]),
+                    Some(id),
+                    "{op}"
+                );
+                assert_eq!(
+                    chosen_id(op, &[literal(), registered(ty)]),
+                    Some(id),
+                    "{op}"
+                );
+                assert_eq!(chosen_id(op, &[registered(ty), registered(ty)]), Some(id));
+            }
+        }
+        let list = [registered("macaddr"), literal(), literal()];
+        let Some(OperatorChoice::Chosen(chosen)) = list_choice("=", &list) else {
+            panic!("a row takes macaddr and macaddr");
+        };
+        assert_eq!(chosen.id, 1220);
+        assert!(chosen.operands.iter().all(|ty| ty.name == "macaddr"));
+    }
+
+    #[test]
+    fn a_mac_address_is_joined_to_text_through_its_output() {
+        let literal = || OperandType::StringLiteral("x".to_string());
+        let text = || engine(EngineType::Text);
+        let Some(OperatorChoice::Chosen(chosen)) =
+            Some(choose_operator("||", &[registered("macaddr"), literal()]).unwrap())
+        else {
+            panic!("a row takes the address and the text");
+        };
+        assert_eq!(chosen.id, 2780);
+        assert_eq!(chosen.cast_operands, [true, false]);
+        assert_eq!(
+            chosen_id("||", &[text(), registered("macaddr8")]),
+            Some(2779)
+        );
+        let refused = choose_operator("||", &[registered("macaddr"), registered("macaddr")]);
+        assert!(refused.is_err());
+        assert!(
+            choose_operator("||", &[registered("macaddr"), engine(EngineType::Integer)]).is_err()
+        );
+    }
+
+    #[test]
+    fn a_mac_address_finds_no_operator_with_another_type_or_another_name() {
+        let literal = || OperandType::StringLiteral("1".to_string());
+        let refused = |op: &str, operands: &[OperandType]| {
+            let error = choose_operator(op, operands).expect_err("a refusal");
+            error.to_string().contains("operator does not exist")
+        };
+        let integer = || engine(EngineType::Integer);
+        assert!(refused("=", &[registered("macaddr"), integer()]));
+        assert!(refused(
+            "=",
+            &[registered("macaddr"), engine(EngineType::Text)]
+        ));
+        assert!(refused(
+            "=",
+            &[registered("macaddr"), registered("macaddr8")]
+        ));
+        assert!(refused("+", &[registered("macaddr"), literal()]));
+        assert!(refused(
+            "&",
+            &[registered("macaddr8"), registered("macaddr8")]
         ));
     }
 

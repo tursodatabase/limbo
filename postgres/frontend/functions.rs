@@ -2903,21 +2903,6 @@ fn hand_written_input_error(
                 ))
             }
         }
-        "macaddr" => {
-            let parts: Vec<&str> = trimmed.split(':').collect();
-            if parts.len() == 6
-                && parts
-                    .iter()
-                    .all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_hexdigit()))
-            {
-                None
-            } else {
-                Some((
-                    format!("invalid input syntax for type macaddr: \"{input}\""),
-                    "22P02".to_string(),
-                ))
-            }
-        }
         _ => return None,
     })
 }
