@@ -103,3 +103,12 @@ test jsonb-valid-999-nested-arrays-does-not-overflow {
 expect {
     1|1
 }
+
+test json-array-wraps-1000-deep-value {
+    SELECT
+        length(json_array(json(printf('%.1000c0%.1000c', '[', ']')))),
+        length(json_group_array(json(printf('%.1000c0%.1000c', '[', ']'))));
+}
+expect {
+    2003|2003
+}
