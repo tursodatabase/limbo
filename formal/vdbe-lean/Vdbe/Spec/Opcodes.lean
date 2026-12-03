@@ -310,8 +310,17 @@ def insn (hi : HashInfo) (noRowid : List Nat) (pseudo : List (Nat × Nat × Nat)
     pure #[br (.null r) [read r] (.pc t), br (.notNull r) [read r] next]
   -- IfNeg: r(reg) jump.
   | "IfNeg" => do ff ((f.r (← nat fs "reg")).jump (← off fs "target_pc"))
-  -- IfPos | DecrJumpZero: rw(reg) jump.
-  | "IfPos" | "DecrJumpZero" => do ff ((f.rw (← nat fs "reg")).jump (← off fs "target_pc"))
+  -- execute.rs op_if_pos: an integer above 0 jumps and subtracts
+  -- decrement_by, another integer falls through, and a value that is not an
+  -- integer is an error.
+  | "IfPos" => do
+    let r ← nat fs "reg"
+    let t ← off fs "target_pc"
+    let dec := if (← nat fs "decrement_by") == 0 then [] else [.write r]
+    pure #[br (.pos r) ([read r] ++ dec) (.pc t), br (.nonPos r) [read r] next,
+           br (.notInt r) [read r] .halt]
+  -- DecrJumpZero: rw(reg) jump.
+  | "DecrJumpZero" => do ff ((f.rw (← nat fs "reg")).jump (← off fs "target_pc"))
   -- MustBeInt: rw(reg), optional jump.
   | "MustBeInt" => do
     let g := f.rw (← nat fs "reg")

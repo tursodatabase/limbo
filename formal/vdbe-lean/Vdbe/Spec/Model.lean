@@ -102,6 +102,12 @@ inductive Cond where
   | null (r : Nat)
   /-- Register `r` holds a value that is not NULL. -/
   | notNull (r : Nat)
+  /-- Register `r` holds an integer above 0: the jump of `IfPos` (execute.rs
+  op_if_pos). -/
+  | pos (r : Nat)
+  /-- Register `r` holds an integer that is not above 0: the fall-through of
+  `IfPos`. -/
+  | nonPos (r : Nat)
   deriving Repr, BEq, Inhabited
 
 inductive Target where
@@ -140,7 +146,7 @@ def Store.upd (s : Store) (l : Loc) (v : Option Val) : Store :=
 def Cond.loc : Cond → Option Loc
   | .always => none
   | .ifJump r _ _ | .ifFall r _ _ | .isInt r | .notInt r
-  | .null r | .notNull r => some (.reg r)
+  | .null r | .notNull r | .pos r | .nonPos r => some (.reg r)
   | .flagSet l | .flagUnset l => some l
 
 /-- Whether condition `c` can hold when its location holds `v`. A value of
@@ -165,6 +171,10 @@ def Cond.on (c : Cond) (v : Option Val) : Bool :=
   | .notNull _, some .null => false
   | .notNull _, some _ => true
   | .null _, none | .notNull _, none => true
+  | .pos _, some (.int k) => decide (k > 0)
+  | .pos _, _ => false
+  | .nonPos _, some (.int k) => decide (k ≤ 0)
+  | .nonPos _, _ => false
 
 def Cond.holds (c : Cond) (s : Store) : Bool :=
   match c.loc with

@@ -231,6 +231,8 @@ theorem condMask_spec {c : Ctx} {p : Program} {g : Nat} {cd : Cond} {l : Loc}
   | notInt r => simp [Cond.loc] at hl; subst hl; exact gen rfl
   | null r => simp [Cond.loc] at hl; subst hl; exact gen rfl
   | notNull r => simp [Cond.loc] at hl; subst hl; exact gen rfl
+  | pos r => simp [Cond.loc] at hl; subst hl; exact gen rfl
+  | nonPos r => simp [Cond.loc] at hl; subst hl; exact gen rfl
   | flagSet l' =>
     simp [Cond.loc] at hl; subst hl
     cases l' with
