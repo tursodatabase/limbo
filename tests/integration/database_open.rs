@@ -1378,6 +1378,55 @@ fn page_codec_vacuum_into_preserves_encoded_database() {
     assert_eq!(count_test_rows(&output_conn), 1);
 }
 
+/// Built-in encryption cannot replace an external page codec, so VACUUM INTO refuses a
+/// destination with cipher and hexkey for a codec source, before it creates the file.
+#[cfg(feature = "fs")]
+#[test]
+fn page_codec_vacuum_into_refuses_built_in_encryption() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let path = temp_dir.path().join("codec-vacuum-into.db");
+    let output_path = temp_dir.path().join("codec-vacuum-into-encrypted.db");
+    let path = path.to_str().unwrap();
+    let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+    let codec: Arc<dyn PageCodec> = Arc::new(XorPageCodec {
+        mask: 0x4d,
+        reserved_bytes: 1,
+    });
+    let db = open_with_page_codec_with_opts_result(
+        io,
+        path,
+        codec.clone(),
+        DatabaseOpts::new().with_encryption(true),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec))
+        .unwrap();
+    conn.execute(
+        "create table test(id integer primary key, value text);
+         insert into test(value) values ('secret-value');",
+    )
+    .unwrap();
+
+    let err = conn
+        .execute(format!(
+            "VACUUM INTO 'file:{}?cipher=aegis256&hexkey={}'",
+            output_path.display(),
+            "01".repeat(32)
+        ))
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            LimboError::InvalidArgument(ref message)
+                if message == "built-in encryption cannot be combined with an external page codec"
+        ),
+        "{err}"
+    );
+    assert!(!output_path.exists());
+    assert_eq!(count_test_rows(&conn), 1);
+}
+
 #[cfg(feature = "fs")]
 #[test]
 fn page_codec_connection_uses_plain_internal_temp_database() {

@@ -536,8 +536,8 @@ fn emit_index_stats(
     });
     program.emit_insn(Insn::Function {
         constant_mask: 0,
-        start_reg: reg_chng,
-        dest: reg_accum,
+        start_reg: crate::vdbe::insn::to_u32(reg_chng),
+        dest: crate::vdbe::insn::to_u32(reg_accum),
         func: FuncCtx {
             func: Func::Scalar(ScalarFunc::StatInit),
             arg_count: 1,
@@ -589,7 +589,7 @@ fn emit_index_stats(
             rhs: reg_prev_base + i,
             target_pc: *lbl,
             flags: CmpInsFlags::default().null_eq(),
-            collation: index.columns[i].collation,
+            collation: index.columns[i].collation.clone(),
         });
         // If columns match, increment chng and continue to next column
         if i < n_cols - 1 {
@@ -625,8 +625,8 @@ fn emit_index_stats(
     program.preassign_label_to_next_insn(lbl_stat_push);
     program.emit_insn(Insn::Function {
         constant_mask: 0,
-        start_reg: reg_accum,
-        dest: reg_accum,
+        start_reg: crate::vdbe::insn::to_u32(reg_accum),
+        dest: crate::vdbe::insn::to_u32(reg_accum),
         func: FuncCtx {
             func: Func::Scalar(ScalarFunc::StatPush),
             arg_count: 2,
@@ -646,8 +646,8 @@ fn emit_index_stats(
     let reg_stat = program.alloc_register();
     program.emit_insn(Insn::Function {
         constant_mask: 0,
-        start_reg: reg_accum,
-        dest: reg_stat,
+        start_reg: crate::vdbe::insn::to_u32(reg_accum),
+        dest: crate::vdbe::insn::to_u32(reg_stat),
         func: FuncCtx {
             func: Func::Scalar(ScalarFunc::StatGet),
             arg_count: 1,

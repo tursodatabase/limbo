@@ -1,7 +1,9 @@
 use crate::acl::{acl_role_name, Privileges as AclPrivileges};
-use crate::catalog::role_name_by_oid;
+use crate::catalog::{regclass_text, role_name_by_oid};
 use crate::error::{sqlstate_error, sqlstate_error_with_hint};
-use crate::pg_type::{built_in_type_named, lookup_type_name, type_input, NamedTypeKind};
+use crate::pg_type::{
+    built_in_type_named, lookup_type_name, regtype_text, type_input, NamedTypeKind,
+};
 use crate::settings::{find_parameter, Parameter, SettingScope};
 use chrono::{DateTime, NaiveDateTime};
 use std::collections::HashSet;
@@ -19,12 +21,13 @@ use turso_core::{
 };
 use turso_pg_parser::datetime_unit::DatetimeUnit;
 use turso_pg_parser::sqlstate::{
-    SQLSTATE_DATETIME_FIELD_OVERFLOW, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR,
-    SQLSTATE_INVALID_DATETIME_FORMAT, SQLSTATE_INVALID_ESCAPE_SEQUENCE,
-    SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_INVALID_ROW_COUNT_IN_LIMIT_CLAUSE,
-    SQLSTATE_INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE, SQLSTATE_INVALID_TEXT_REPRESENTATION,
-    SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE, SQLSTATE_STATEMENT_TOO_COMPLEX,
-    SQLSTATE_UNDEFINED_FUNCTION, SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNTRANSLATABLE_CHARACTER,
+    SQLSTATE_ARRAY_SUBSCRIPT_ERROR, SQLSTATE_DATETIME_FIELD_OVERFLOW,
+    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_DATETIME_FORMAT,
+    SQLSTATE_INVALID_ESCAPE_SEQUENCE, SQLSTATE_INVALID_PARAMETER_VALUE,
+    SQLSTATE_INVALID_ROW_COUNT_IN_LIMIT_CLAUSE, SQLSTATE_INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE,
+    SQLSTATE_INVALID_TEXT_REPRESENTATION, SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+    SQLSTATE_STATEMENT_TOO_COMPLEX, SQLSTATE_UNDEFINED_FUNCTION, SQLSTATE_UNDEFINED_OBJECT,
+    SQLSTATE_UNTRANSLATABLE_CHARACTER,
 };
 
 /// Registers one native scalar function per name. Each body is a Rust
@@ -63,9 +66,56 @@ pub(crate) fn register_functions(options: OpenOptions) -> OpenOptions {
                 "array_to_json",
                 FunctionArity::OneOf(&[1, 2]),
                 true,
-                |_, args| exec_array_to_json(args),
+                |context, args| exec_array_to_json(context.connection, args),
             )
             .receiving_argument_types(),
+        )
+        .extension_function(
+            pg_scalar_function("to_json", FunctionArity::Exact(1), true, |context, args| {
+                exec_to_json(context.connection, args)
+            })
+            .receiving_argument_types(),
+        )
+        .extension_function(
+            pg_scalar_function(
+                "to_jsonb",
+                FunctionArity::Exact(1),
+                true,
+                |context, args| exec_to_jsonb(context.connection, args),
+            )
+            .receiving_argument_types(),
+        )
+        // `->`, `#>` and jsonb_extract_path() give a value of the type of the
+        // document, json or jsonb, so that to_json() and the casts of jsonb
+        // read it as that type.
+        .extension_function(
+            pg_scalar_function("jsonb_field", FunctionArity::Exact(2), true, |_, args| {
+                Ok(exec_jsonb_field(args[0].get_value(), args[1].get_value())?.into_value())
+            })
+            .returning_argument_type(0),
+        )
+        .extension_function(
+            pg_scalar_function(
+                "jsonb_extract_path",
+                FunctionArity::Variadic,
+                true,
+                |_, args| Ok(exec_jsonb_extract_path(args)?.into_value()),
+            )
+            .returning_argument_type(0),
+        )
+        .extension_function(
+            pg_scalar_function(
+                "jsonb_extract_path_op",
+                FunctionArity::Exact(2),
+                true,
+                |_, args| {
+                    Ok(
+                        exec_jsonb_extract_path_op(args[0].get_value(), args[1].get_value())?
+                            .into_value(),
+                    )
+                },
+            )
+            .returning_argument_type(0),
         )
         .extension_function(
             pg_scalar_function(
@@ -377,23 +427,15 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
         "json_strip_nulls"(FunctionArity::Exact(1), true) => {
             exec_json_strip_nulls(args[0].get_value())?
         },
-        "jsonb_field"(FunctionArity::Exact(2), true) => {
-            exec_jsonb_field(args[0].get_value(), args[1].get_value())?
-        },
         "jsonb_field_text"(FunctionArity::Exact(2), true) => {
             exec_jsonb_field_text(args[0].get_value(), args[1].get_value())?
         },
+        "jsonb_delete"(FunctionArity::Exact(2), true) => exec_jsonb_delete(&args[0], &args[1])?,
         "jsonb_contains"(FunctionArity::Exact(2), true) => {
             exec_jsonb_contains(args[0].get_value(), args[1].get_value())?
         },
-        "jsonb_extract_path"(FunctionArity::Variadic, true) => {
-            exec_jsonb_extract_path(args)?
-        },
         "jsonb_extract_path_text"(FunctionArity::Variadic, true) => {
             exec_jsonb_extract_path_text(args)?
-        },
-        "jsonb_extract_path_op"(FunctionArity::Exact(2), true) => {
-            exec_jsonb_extract_path_op(args[0].get_value(), args[1].get_value())?
         },
         "jsonb_extract_path_text_op"(FunctionArity::Exact(2), true) => {
             exec_jsonb_extract_path_text_op(args[0].get_value(), args[1].get_value())?
@@ -584,6 +626,18 @@ struct Json(String);
 
 impl ScalarReturn for Json {
     const TYPE: Option<ReturnType> = Some(ReturnType::Custom("json"));
+
+    fn into_value(self) -> Value {
+        Value::build_text(self.0)
+    }
+}
+
+/// A `jsonb` value in its text form. Returning one gives the function the
+/// type `jsonb`, as in PostgreSQL, instead of text.
+struct Jsonb(String);
+
+impl ScalarReturn for Jsonb {
+    const TYPE: Option<ReturnType> = Some(ReturnType::Custom("jsonb"));
 
     fn into_value(self) -> Value {
         Value::build_text(self.0)
@@ -1032,7 +1086,7 @@ pub(crate) fn quote_literal(text: &str) -> String {
 
 /// PostgreSQL's json_strip_nulls(json): drops object fields whose value is null,
 /// keeping number text and duplicate keys as the json type does.
-fn exec_json_strip_nulls(value: &Value) -> Result<Option<String>> {
+fn exec_json_strip_nulls(value: &Value) -> Result<Option<Json>> {
     let json = match value {
         Value::Null => return Ok(None),
         Value::Text(text) => text.as_str(),
@@ -1047,7 +1101,7 @@ fn exec_json_strip_nulls(value: &Value) -> Result<Option<String>> {
     serde_json::from_str::<serde::de::IgnoredAny>(json).map_err(|_| invalid_json())?;
     let mut stripped = String::with_capacity(json.len());
     copy_without_null_fields(json, &mut 0, 0, &mut stripped)?;
-    Ok(Some(stripped))
+    Ok(Some(Json(stripped)))
 }
 
 /// Appends the rows of PostgreSQL's json_each(json): the key of each member
@@ -1086,6 +1140,125 @@ pub(crate) fn exec_json_each(value: &Value, rows: &mut Vec<[Value; 2]>) -> Resul
         let key = key.expect("every member of an object has a key");
         rows.push([Value::build_text(key), Value::build_text(value.to_string())]);
     })
+}
+
+/// What `jsonb - x` deletes from a jsonb value.
+enum JsonDeletion {
+    /// The fields of an object with these names, or the string elements of
+    /// an array that are equal to one of them.
+    Keys(Vec<String>),
+    /// The element at this index of an array. A negative index counts from
+    /// the end.
+    Index(i32),
+}
+
+/// PostgreSQL's `jsonb - text`, `jsonb - integer` and `jsonb - text[]`, which
+/// are also its function jsonb_delete(): the jsonb value `json` without what
+/// `name` names (see `JsonDeletion`). A text array names each of its
+/// elements, and a NULL element names nothing. Only the top level counts.
+/// The dialect chooses the operator, and core gives this function the value
+/// of the right operand, whose kind chooses what is deleted.
+///
+/// A scalar fails with 22023, and an integer on an object too. An empty
+/// object or array gives the value unchanged.
+fn exec_jsonb_delete(json: &Register, name: &Register) -> Result<Option<Jsonb>> {
+    let json = match json.get_value() {
+        Value::Null => return Ok(None),
+        Value::Text(json) => json.as_str(),
+        // The operator gives the function a jsonb value, which reads as text.
+        other => {
+            return Err(undefined_function(
+                "jsonb_delete",
+                &[pg_type_name(other), "text"],
+            ));
+        }
+    };
+    let Some(deletion) = json_deletion(name.get_value())? else {
+        return Ok(None);
+    };
+    let mut document = read_json_document(json)?;
+    match (&mut document, deletion) {
+        (JsonNode::Null | JsonNode::Bool(_) | JsonNode::Number(_) | JsonNode::String(_), _) => {
+            return Err(sqlstate_error(
+                SQLSTATE_INVALID_PARAMETER_VALUE,
+                "cannot delete from scalar",
+                None,
+            ));
+        }
+        (JsonNode::Object(_), JsonDeletion::Index(_)) => {
+            return Err(sqlstate_error(
+                SQLSTATE_INVALID_PARAMETER_VALUE,
+                "cannot delete from object using integer index",
+                None,
+            ));
+        }
+        (JsonNode::Object(fields), JsonDeletion::Keys(keys)) => {
+            fields.retain(|(field_name, _)| !keys.contains(field_name))
+        }
+        (JsonNode::Array(elements), JsonDeletion::Keys(keys)) => elements.retain(
+            |element| !matches!(element, JsonNode::String(string) if keys.contains(string)),
+        ),
+        (JsonNode::Array(elements), JsonDeletion::Index(index)) => {
+            let count = elements.len() as i64;
+            let index = i64::from(index);
+            // An index before the first element deletes nothing, as one past
+            // the last does.
+            let index = if index < 0 { count + index } else { index };
+            if (0..count).contains(&index) {
+                elements.remove(index as usize);
+            }
+        }
+    }
+    let mut text = String::new();
+    write_jsonb_text(&document, &mut text);
+    Ok(Some(Jsonb(text)))
+}
+
+/// What the right operand `name` of `jsonb - name` deletes, or None for NULL.
+/// Its kind chooses, as its type does in PostgreSQL: a text is a key, an
+/// integer an index, and a text array a list of keys.
+fn json_deletion(name: &Value) -> Result<Option<JsonDeletion>> {
+    Ok(Some(match name {
+        Value::Null => return Ok(None),
+        Value::Text(name) => JsonDeletion::Keys(vec![name.as_str().to_string()]),
+        Value::Numeric(Numeric::Integer(index)) => match i32::try_from(*index) {
+            Ok(index) => JsonDeletion::Index(index),
+            // PostgreSQL has `jsonb - integer` and no `jsonb - bigint`.
+            Err(_) => return Err(undefined_operator("jsonb", "-", "bigint")),
+        },
+        Value::Numeric(Numeric::Float(_)) => {
+            return Err(undefined_operator("jsonb", "-", "numeric"));
+        }
+        Value::Blob(_) => {
+            let Some(elements) = turso_core::array_values_from_any(name) else {
+                return Err(undefined_operator("jsonb", "-", "bytea"));
+            };
+            let mut keys = Vec::with_capacity(elements.len());
+            for element in elements {
+                match element {
+                    Value::Null => {}
+                    Value::Text(key) => keys.push(key.as_str().to_string()),
+                    // An element that is an array: the array has more than one
+                    // dimension.
+                    Value::Blob(_) => {
+                        return Err(sqlstate_error(
+                            SQLSTATE_ARRAY_SUBSCRIPT_ERROR,
+                            "wrong number of array subscripts",
+                            None,
+                        ));
+                    }
+                    other => {
+                        return Err(undefined_operator(
+                            "jsonb",
+                            "-",
+                            &format!("{}[]", pg_type_name(&other)),
+                        ));
+                    }
+                }
+            }
+            JsonDeletion::Keys(keys)
+        }
+    }))
 }
 
 /// PostgreSQL's `json -> key` and `jsonb -> key`: the JSON text of the field
@@ -1716,7 +1889,7 @@ fn json_contains(json: &JsonNode, template: &JsonNode) -> bool {
 /// their type names, such as `boolean[]`, because an element's stored value
 /// doesn't tell its type: a boolean is stored as 1, and a bytea like a nested
 /// array, as a blob.
-fn exec_array_to_json(args: &[Register]) -> Result<Option<Json>> {
+fn exec_array_to_json(connection: &Connection, args: &[Register]) -> Result<Option<Json>> {
     let (args, types) = args.split_at(args.len() / 2);
     let array = args[0].get_value();
     let pretty = match args.get(1).map(Register::get_value) {
@@ -1737,12 +1910,10 @@ fn exec_array_to_json(args: &[Register]) -> Result<Option<Json>> {
     if matches!(array, Value::Null) {
         return Ok(None);
     }
-    let array_type = types[0].get_value().to_string();
-    let element_type = array_type.trim_end_matches("[]");
-    let dimensions = (array_type.len() - element_type.len()) / 2;
-    let element = JsonElement::of_type(element_type);
+    let (element, dimensions) = json_array_layout(&types[0].get_value().to_string());
     let mut json = String::new();
     write_json_array(
+        connection,
         array,
         &JsonArrayLayout {
             element,
@@ -1752,6 +1923,79 @@ fn exec_array_to_json(args: &[Register]) -> Result<Option<Json>> {
         &mut json,
     )?;
     Ok(Some(Json(json)))
+}
+
+/// `to_json(value)`: the value as JSON, written by its type as array_to_json
+/// writes an element, and an array as array_to_json writes it. After the
+/// argument comes its type name, because a stored value doesn't tell its type.
+fn exec_to_json(connection: &Connection, args: &[Register]) -> Result<Option<Json>> {
+    let [value, type_name] = args else {
+        unreachable!("to_json takes one argument and its type name");
+    };
+    let value = value.get_value();
+    if matches!(value, Value::Null) {
+        return Ok(None);
+    }
+    let mut json = String::new();
+    write_json_of_type(
+        connection,
+        value,
+        &type_name.get_value().to_string(),
+        &mut json,
+    )?;
+    Ok(Some(Json(json)))
+}
+
+/// `to_jsonb(value)`: the JSON that to_json gives, as a jsonb value. jsonb
+/// keeps one field of each name, orders the fields, and writes numbers as
+/// numeric does, so `to_jsonb(1e20::float8)` is `100000000000000000000`.
+fn exec_to_jsonb(connection: &Connection, args: &[Register]) -> Result<Option<Jsonb>> {
+    let Some(Json(json)) = exec_to_json(connection, args)? else {
+        return Ok(None);
+    };
+    Ok(Some(Jsonb(jsonb_text(&json)?)))
+}
+
+/// Writes `value`, whose type is `type_name`, as JSON. An array type such as
+/// `integer[]` gives a JSON array. When the type is not known, a blob that
+/// holds an array is written as an array too.
+fn write_json_of_type(
+    connection: &Connection,
+    value: &Value,
+    type_name: &str,
+    json: &mut String,
+) -> Result<()> {
+    let (element, dimensions) = json_array_layout(type_name);
+    if dimensions > 0 || (matches!(element, JsonElement::Unknown) && holds_array(value)) {
+        let layout = JsonArrayLayout {
+            element,
+            dimensions,
+            separator: ",",
+        };
+        return write_json_array(connection, value, &layout, json);
+    }
+    write_json_element(connection, value, element, json)
+}
+
+/// How the elements of a value of the type `type_name` are written as JSON,
+/// and the number of dimensions of the type, which is 0 for a type that is
+/// not an array. `integer[]` has one dimension, and so has int2vector.
+fn json_array_layout(type_name: &str) -> (JsonElement, usize) {
+    let element_type = type_name.trim_end_matches("[]");
+    let dimensions = (type_name.len() - element_type.len()) / 2;
+    // A type whose values are arrays, such as int2vector, says so where it
+    // is registered, and adds one dimension.
+    let element_of_values = crate::pg_type::BUILT_IN_TYPES
+        .iter()
+        .find(|ty| ty.name == element_type)
+        .and_then(|ty| match &ty.support {
+            crate::pg_type::Support::Registered(ty) => ty.array_element(),
+            crate::pg_type::Support::NotRegistered(_) => None,
+        });
+    match element_of_values {
+        Some(element) => (JsonElement::of_type(element), dimensions + 1),
+        None => (JsonElement::of_type(element_type), dimensions),
+    }
 }
 
 struct JsonArrayLayout {
@@ -1774,6 +2018,11 @@ enum JsonElement {
     Jsonb,
     /// `"\\x0102"`: the bytes in hex, as a string.
     Bytea,
+    /// The name of the relation that has the value as its oid, as a JSON
+    /// string.
+    RegClass,
+    /// The name of the type that has the value as its oid, as a JSON string.
+    RegType,
     /// A JSON string with a `T` between the date and the time.
     Timestamp,
     /// Like Timestamp, followed by the UTC offset `+00:00`.
@@ -1786,7 +2035,7 @@ enum JsonElement {
 }
 
 impl JsonElement {
-    // FIXME(pg-catalog): PostgreSQL also picks how to_json writes a value by type oid (json_categorize_type), so the named arms stay. The last arm stands in for the cast to json in pg_cast of a type that has one, and for the typoutput function in pg_type of the others. A pg_cast and pg_type lookup replaces that arm.
+    // FIXME(pg-catalog): PostgreSQL also picks how to_json writes a value by type oid (json_categorize_type), so the named arms stay, except those of regclass and regtype. These two arms and the last arm stand in for the cast to json in pg_cast of a type that has one, and for the typoutput function in pg_type of the others. A pg_cast and pg_type lookup replaces them.
     fn of_type(name: &str) -> Self {
         match name {
             "boolean" => Self::Boolean,
@@ -1797,6 +2046,8 @@ impl JsonElement {
             "jsonb" => Self::Jsonb,
             // A cast to bytea is a cast to blob, so a blob is a bytea.
             "bytea" | "blob" => Self::Bytea,
+            "regclass" => Self::RegClass,
+            "regtype" => Self::RegType,
             "timestamp" => Self::Timestamp,
             "timestamptz" => Self::Timestamptz,
             "anyarray" | "any" | "unknown" | "null" => Self::Unknown,
@@ -1805,11 +2056,17 @@ impl JsonElement {
     }
 }
 
-fn write_json_array(array: &Value, layout: &JsonArrayLayout, json: &mut String) -> Result<()> {
-    write_json_array_level(array, layout, layout.separator, 1, json)
+fn write_json_array(
+    connection: &Connection,
+    array: &Value,
+    layout: &JsonArrayLayout,
+    json: &mut String,
+) -> Result<()> {
+    write_json_array_level(connection, array, layout, layout.separator, 1, json)
 }
 
 fn write_json_array_level(
+    connection: &Connection,
     array: &Value,
     layout: &JsonArrayLayout,
     separator: &str,
@@ -1828,18 +2085,40 @@ fn write_json_array_level(
         match element {
             Value::Null => json.push_str("null"),
             // Only the outermost level gets line feeds, as in PostgreSQL.
-            _ if inner_level => write_json_array_level(element, layout, ",", level + 1, json)?,
-            _ => write_json_element(element, layout.element, json)?,
+            _ if inner_level => {
+                write_json_array_level(connection, element, layout, ",", level + 1, json)?
+            }
+            _ => write_json_element(connection, element, layout.element, json)?,
         }
     }
     json.push(']');
     Ok(())
 }
 
-fn write_json_element(element: &Value, kind: JsonElement, json: &mut String) -> Result<()> {
+fn write_json_element(
+    connection: &Connection,
+    element: &Value,
+    kind: JsonElement,
+    json: &mut String,
+) -> Result<()> {
     match (kind, element) {
+        // A regclass and a regtype are stored as the oid and written as the
+        // name, as their output functions write them.
+        (JsonElement::RegClass, Value::Numeric(Numeric::Integer(oid))) => {
+            write_json_string(&regclass_text(connection, *oid), json)
+        }
+        (JsonElement::RegType, Value::Numeric(Numeric::Integer(oid))) => {
+            write_json_string(&regtype_text(connection, *oid), json)
+        }
         (JsonElement::Boolean, Value::Numeric(Numeric::Integer(0))) => json.push_str("false"),
         (JsonElement::Boolean, Value::Numeric(_)) => json.push_str("true"),
+        // An array that a subquery gives has its elements in their text form,
+        // and the text of a boolean is `t` or `f`.
+        (JsonElement::Boolean, Value::Text(text)) => match parse_pg_bool(text.as_str()) {
+            Some(true) => json.push_str("true"),
+            Some(false) => json.push_str("false"),
+            None => write_json_string(text.as_str(), json),
+        },
         (JsonElement::Json, Value::Text(text)) => json.push_str(text.as_str()),
         // A jsonb value that a column stores is in the form jsonb_out writes
         // it. The value is read and written again all the same, so that a
@@ -2916,8 +3195,23 @@ mod tests {
             dimensions: 1,
             separator: ",",
         };
+        let (io, db) = crate::open_database(
+            ":memory:",
+            None,
+            turso_core::OpenFlags::default(),
+            turso_core::DatabaseOpts::new(),
+        )
+        .unwrap();
+        drop(io);
+        let connection = crate::PgConnection::connect(&db).unwrap();
         let mut json = String::new();
-        write_json_array(&Value::Blob(record.as_blob().clone()), &layout, &mut json).unwrap();
+        write_json_array(
+            connection.inner(),
+            &Value::Blob(record.as_blob().clone()),
+            &layout,
+            &mut json,
+        )
+        .unwrap();
         assert_eq!(json, r#"["Infinity","-Infinity",1.5]"#);
     }
 

@@ -523,7 +523,7 @@ test json-agg {
 expect {
     [1, 2, 3, 4]
 }
-@sqlstate 42601
+@sqlstate 42883
 expect @tursopg error {}
 
 # B-66: jsonb_agg
@@ -534,18 +534,6 @@ test jsonb-agg {
 }
 expect {
     [1, 2, 3, 4]
-}
-@sqlstate 42601
-expect @tursopg error {}
-
-# B-67: to_json(scalar)
-@setup t_id_s_n_arr_ia_j_ok_with_rows
-@compat-gap "function:to_json"
-test to-json-scalar {
-    SELECT to_json(s), to_jsonb(n) FROM t WHERE id = 1;
-}
-expect {
-    "abc"|10
 }
 @sqlstate 42883
 expect @tursopg error {}
@@ -592,7 +580,7 @@ test json-object-agg {
 expect {
     { "abc" : 10, "Abd" : null }
 }
-@sqlstate 42601
+@sqlstate 42883
 expect @tursopg error {}
 
 # B-72: coalesce(json_agg(...), '[]')
@@ -984,7 +972,7 @@ test jsonb-set-operators {
 expect {
     {"a": 2}|{"a": 1, "b": 2}|{"b": 2}
 }
-@sqlstate 42883
+@sqlstate 42601
 expect @tursopg error {}
 
 # B-123: jsonb_typeof / jsonb_array_length
@@ -1181,20 +1169,6 @@ expect {
 }
 expect @tursopg {
     {"a": 1}{"b": 2}
-}
-
-# B-129: jsonb - removes a key
-# B-122 also uses -.
-@compat-gap "operator:jsonb - text"
-test jsonb-removes-a-key {
-    SELECT '{"a":1,"b":2}'::jsonb - 'a';
-}
-expect {
-    {"b": 2}
-}
-@sqlstate 42883
-expect @tursopg error {
-    operator does not exist: jsonb - text
 }
 
 # B-130: 16 nested scalar subqueries

@@ -2,7 +2,7 @@ use crate::ast;
 use crate::ast::TableInternalId;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::{
-    bind_and_rewrite_expr, walk_expr, walk_expr_mut, BindingBehavior, WalkControl,
+    bind_and_rewrite_expr, walk_expr, walk_expr_mut, BindScope, WalkControl,
 };
 use crate::translate::plan::{ColumnUsedMask, JoinedTable, TableReferences};
 use crate::translate::planner::ROWID_STRS;
@@ -45,14 +45,25 @@ pub fn normalize_expr_for_index_matching(
         .position(|t| t.internal_id == table_reference.internal_id)
         .expect("table must exist in table_references");
     let columns = table_reference.table.columns();
+    let table_id = table_reference.internal_id;
+    // A column of another table (for example of an outer query) stays bound,
+    // so the expression cannot match an expression of this table's index.
     let mut normalize = |e: &mut ast::Expr| -> Result<WalkControl> {
         match e {
-            ast::Expr::Column { column, .. } => {
+            ast::Expr::Column {
+                column,
+                database: _database,
+                table,
+                is_rowid_alias: _is_rowid_alias,
+            } if *table == table_id => {
                 if let Some(name) = columns.get(*column).and_then(|c| c.name.as_ref()) {
                     *e = ast::Expr::Id(ast::Name::exact(name.clone()));
                 }
             }
-            ast::Expr::RowId { .. } => {
+            ast::Expr::RowId {
+                database: _database,
+                table,
+            } if *table == table_id => {
                 *e = ast::Expr::Id(ast::Name::exact(ROWID_STRS[0].to_string()));
             }
             _ => {}
@@ -118,9 +129,8 @@ pub fn expression_index_column_usage(
     bind_and_rewrite_expr(
         &mut bound_expr,
         Some(&mut binding_tables),
-        None,
+        &BindScope::default(),
         resolver,
-        BindingBehavior::ResultColumnsNotAllowed,
     )?;
 
     Ok(single_table_column_usage(&bound_expr)

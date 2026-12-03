@@ -11,7 +11,7 @@ use super::{
     expr::{
         bind_and_rewrite_expr, emit_constraint_values_decode, emit_stored_column,
         emit_table_column, emit_user_facing_column_value, translate_expr_no_constant_opt,
-        walk_expr, BindingBehavior, NoConstantOptReason, WalkControl,
+        walk_expr, BindScope, NoConstantOptReason, WalkControl,
     },
     group_by::GroupByMetadata,
     main_loop::{LeftJoinMetadata, LoopLabels, RightJoinMetadata, SemiAntiJoinMetadata},
@@ -1342,6 +1342,13 @@ pub fn prepare_cdc_if_necessary(
     let Some(cdc_btree) = turso_cdc_table.btree() else {
         crate::bail_parse_error!("no such table: {}", cdc_table);
     };
+    // A change to a table of an attached database writes its CDC row to the
+    // main database too, so the statement needs a write transaction there. A
+    // change to a table of the main database has recorded that write already,
+    // and a COMMIT record joins the open transaction.
+    if database_id != crate::MAIN_DB_ID {
+        program.begin_write_operation()?;
+    }
     let cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(cdc_btree.clone()));
     program.emit_insn(Insn::OpenWrite {
         cursor_id,
@@ -1583,7 +1590,7 @@ pub fn emit_cdc_insns(
     program.emit_insn(Insn::Function {
         constant_mask: 0,
         start_reg: 0,
-        dest: turso_cdc_registers + 1,
+        dest: crate::vdbe::insn::to_u32(turso_cdc_registers + 1),
         func: unixepoch_fn_ctx,
     });
 
@@ -1602,8 +1609,8 @@ pub fn emit_cdc_insns(
         };
         program.emit_insn(Insn::Function {
             constant_mask: 0,
-            start_reg: candidate_reg,
-            dest: turso_cdc_registers + 2,
+            start_reg: crate::vdbe::insn::to_u32(candidate_reg),
+            dest: crate::vdbe::insn::to_u32(turso_cdc_registers + 2),
             func: conn_txn_id_fn_ctx,
         });
         change_id_reg = Some(candidate_reg);
@@ -1707,7 +1714,7 @@ pub fn emit_cdc_commit_insns(
     program.emit_insn(Insn::Function {
         constant_mask: 0,
         start_reg: 0,
-        dest: regs + 1,
+        dest: crate::vdbe::insn::to_u32(regs + 1),
         func: unixepoch_fn_ctx,
     });
 
@@ -1722,8 +1729,8 @@ pub fn emit_cdc_commit_insns(
     };
     program.emit_insn(Insn::Function {
         constant_mask: 0,
-        start_reg: minus_one_reg,
-        dest: regs + 2,
+        start_reg: crate::vdbe::insn::to_u32(minus_one_reg),
+        dest: crate::vdbe::insn::to_u32(regs + 2),
         func: conn_txn_id_fn_ctx,
     });
 
@@ -1793,7 +1800,7 @@ pub fn emit_cdc_autocommit_commit(
     program.emit_insn(Insn::Function {
         constant_mask: 0,
         start_reg: 0,
-        dest: autocommit_reg,
+        dest: crate::vdbe::insn::to_u32(autocommit_reg),
         func: is_autocommit_fn_ctx,
     });
 
@@ -1815,8 +1822,8 @@ pub fn emit_cdc_autocommit_commit(
             let txn_id_reg = program.alloc_register();
             program.emit_insn(Insn::Function {
                 constant_mask: 0,
-                start_reg: minus_one_reg,
-                dest: txn_id_reg,
+                start_reg: crate::vdbe::insn::to_u32(minus_one_reg),
+                dest: crate::vdbe::insn::to_u32(txn_id_reg),
                 func: crate::function::FuncCtx {
                     func: Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
                     arg_count: 1,
@@ -1870,8 +1877,8 @@ pub fn emit_cdc_explicit_commit_insns(
     let txn_id_reg = program.alloc_register();
     program.emit_insn(Insn::Function {
         constant_mask: 0,
-        start_reg: minus_one_reg,
-        dest: txn_id_reg,
+        start_reg: crate::vdbe::insn::to_u32(minus_one_reg),
+        dest: crate::vdbe::insn::to_u32(txn_id_reg),
         func: crate::function::FuncCtx {
             func: Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
             arg_count: 1,
@@ -2068,6 +2075,22 @@ pub(crate) fn init_limit(
 /// Non-rowid target columns are allocated in target order, once per distinct column.
 /// Rowid-alias columns resolve to `rowid_reg`, so callers that need an unpacked contiguous key or record must
 /// materialize one from `DmlColumnContext::to_column_reg`.
+// DML code reads table columns only here or through emit_stored_column. A raw
+// read returns the stored bytes: it is wrong for a VIRTUAL generated column, and
+// it skips the ENCODE of a default for a row written before ADD COLUMN (PR 11087).
+#[turso_macros::funnel(
+    id = "table-column-read",
+    bans = ["Insn::Column { $$$ }", "$P.emit_column_or_rowid($$$)"],
+    scope = [
+        "core/translate/emitter/**/*.rs",
+        "core/translate/insert.rs",
+        "core/translate/update.rs",
+        "core/translate/delete.rs",
+        "core/translate/upsert.rs",
+        "core/translate/fkeys.rs",
+        "core/translate/alter.rs",
+    ],
+)]
 pub(crate) fn emit_columns_and_dependencies(
     program: &mut ProgramBuilder,
     table: &BTreeTable,
@@ -2179,9 +2202,8 @@ pub(crate) fn emit_index_column_value_old_image(
         bind_and_rewrite_expr(
             &mut expr,
             Some(table_references),
-            None,
+            &BindScope::default(),
             resolver,
-            BindingBehavior::ResultColumnsNotAllowed,
         )?;
 
         let self_table_context = SelfTableContext::ForSelect {
@@ -2355,9 +2377,8 @@ fn emit_check_constraint_bytecode(
             bind_and_rewrite_expr(
                 &mut rewritten_expr,
                 Some(&mut binding_tables),
-                None,
+                &BindScope::default(),
                 resolver,
-                BindingBehavior::ResultColumnsNotAllowed,
             )?;
         }
 

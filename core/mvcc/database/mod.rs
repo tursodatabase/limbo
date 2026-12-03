@@ -61,6 +61,7 @@ use std::ops::Bound;
 use strum::EnumCount;
 use tracing::instrument;
 use tracing::Level;
+use turso_macros::spec;
 
 pub mod checkpoint;
 #[cfg(not(nightly))]
@@ -1123,6 +1124,10 @@ impl<A: RowVersionAllocator> WriteSet<A> {
         Self::default()
     }
 
+    #[spec(
+        requires: self.entries.len() > 4096
+            || !self.entries.iter().any(|(_, chain)| Arc::ptr_eq(chain, &row_versions)),
+    )]
     fn push(&mut self, id: RowID, row_versions: RowVersions<A>) {
         self.entries.push((id, row_versions));
     }
@@ -1600,6 +1605,7 @@ impl std::fmt::Display for TransactionState {
 }
 
 impl AtomicTransactionState {
+    #[spec(requires: transaction_state_transition_is_legal(self.load(), state))]
     fn store(&self, state: TransactionState) {
         self.state.store(state.encode(), Ordering::Release);
     }
@@ -3207,6 +3213,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
     /// `MVCC_COMMIT_BATCH_SIZE` rowids per call, then yields. The transaction
     /// is already in the Committed state at this point; un-rewritten TxID
     /// references resolve via `txs[tx_id]` for visibility/conflict checks.
+    #[spec(
+        ensures: |out| !matches!(out, Ok(TransitionResult::Continue))
+            || !mvcc_store.store_has_txid_ref(self.tx_id),
+    )]
     fn step_rewrite_live_versions(
         &mut self,
         mvcc_store: &Arc<MvStore<Clock, A>>,
@@ -4219,9 +4229,12 @@ pub struct RowidAllocator {
     /// Only held during the first NewRowid for a table; after that, the
     /// fast path is lock-free (atomic CAS on max_rowid).
     lock: TursoRwLock,
-    /// Monotonically increasing counter. 0 = empty table (rowids start at 1).
-    /// Updated via atomic CAS — no RwLock needed on the fast path.
+    /// Largest rowid seen so far. It only grows. When `has_rowid` is false, it is
+    /// `NO_ROWID`. Updated via atomic CAS — no RwLock needed on the fast path.
     max_rowid: AtomicI64,
+    /// True after a rowid is known. It is set before `max_rowid` changes, so a
+    /// row with rowid `i64::MIN` is not taken as an empty table. Never reset.
+    has_rowid: AtomicBool,
     /// True after the first btree-max scan. Never reset to false.
     initialized: AtomicBool,
 }
@@ -4980,9 +4993,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         } else {
             table_id.into()
         };
-        if minimum <= self.next_table_id.load(Ordering::SeqCst) {
-            self.next_table_id.store(minimum - 1, Ordering::SeqCst);
-        }
+        // One atomic op: a passive checkpoint runs this while CREATE TABLE calls
+        // `get_next_table_id`, and a load+store can move the counter up and give an id twice.
+        self.next_table_id.fetch_min(minimum - 1, Ordering::SeqCst);
     }
 
     /// Insert a live `table_id -> root_page` binding (bootstrap/recovery, or an
@@ -5917,6 +5930,28 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         }
     }
 
+    #[spec(
+        requires: version_chain_well_formed(versions),
+        captures: versions.iter().map(RowVersion::end).collect::<Vec<_>>() as old_ends,
+        ensures: [
+            |out| out.is_err() || version_chain_well_formed(versions),
+            // Only `Ok(Some(id))` ends a version: the version `id`, which had no end.
+            |out| {
+                let changed: Vec<usize> = (0..versions.len())
+                    .filter(|&i| versions[i].end() != old_ends[i])
+                    .collect();
+                match out {
+                    Ok(Some(id)) => {
+                        changed.len() == 1
+                            && versions[changed[0]].id == *id
+                            && old_ends[changed[0]].is_none()
+                            && versions[changed[0]].end() == Some(TxTimestampOrID::TxID(tx.tx_id))
+                    }
+                    Ok(None) | Err(_) => changed.is_empty(),
+                }
+            },
+        ],
+    )]
     fn end_visible_version(
         &self,
         tx: &Transaction<A>,
@@ -7182,6 +7217,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         verify = "test",
         id = "rollback_transfers_frozen_write_set"
     )]
+    #[spec(ensures: !self.store_has_txid_ref(tx_id))]
     fn rollback_tx_inner(&self, tx_id: TxID, connection: Option<&Connection>, db: usize) {
         let tx_unlocked = self
             .txs
@@ -7308,6 +7344,13 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         }
     }
 
+    #[spec(
+        requires: version_chain_well_formed(versions),
+        ensures: [
+            !chain_has_version_written_by(versions, tx_id),
+            version_chain_well_formed(versions),
+        ],
+    )]
     fn rollback_version_chain(tx_id: u64, versions: &mut RowVersionChain<A>) -> (usize, bool) {
         let before = versions.len();
         let mut restores_rowid = false;
@@ -7430,6 +7473,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// a commit statement dropped mid-`RewriteLiveVersions` must finish
     /// publishing its timestamps before the tx is removed from `txs`, so no
     /// row version is left referencing a TxID that no longer resolves.
+    #[spec(ensures: !self.store_has_txid_ref(tx_id))]
     fn rewrite_live_versions_for_committed_tx(&self, tx_id: TxID, end_ts: u64) {
         let Some(tx_entry) = self.txs.get(&tx_id) else {
             return;
@@ -8270,6 +8314,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// without holding that lock. An `lwm` of `u64::MAX` is checked again
     /// against the open transactions, because a reader may have begun after
     /// the sample.
+    #[spec(requires: lwm == u64::MAX || lwm <= self.compute_lwm())]
     pub(crate) fn gc_chain_now(
         &self,
         versions: &mut RowVersionChain<A>,
@@ -8666,6 +8711,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// Truncate uses `ckpt_max` instead. Both require `materialized_at` before
     /// dropping a live copy: a `ckpt_max` above this version's begin says a
     /// checkpoint ran, not that this row reached a B-tree leaf.
+    #[spec(
+        captures: versions.to_vec() as old_versions,
+        ensures: gc_removed_only_dead_versions(&old_versions, versions, lwm),
+    )]
     fn gc_version_chain(
         versions: &mut RowVersionChain<A>,
         lwm: u64,
@@ -8972,6 +9021,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// Inserts a new row version into the internal data structure for versions,
     /// while making sure that the row version is inserted in the correct order.
     #[turso_macros::allocation_site(crate::alloc::MvStoreAllocationSite::RowVersionReserve)]
+    #[spec(
+        requires: version_chain_well_formed(versions),
+        ensures: |out| out.is_err() || version_chain_well_formed(versions),
+    )]
     pub fn insert_version_raw(
         &self,
         versions: &mut RowVersionChain<A>,
@@ -9481,6 +9534,17 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// already checkpointed. On success, reseeds the MVCC clock and sets the log
     /// writer offset so torn-tail bytes are overwritten. Returns true if any
     /// frames were replayed.
+    #[spec(
+        ensures: [
+            |out| !matches!(out, Ok(IOResult::Done(_))) || !self.has_open_transaction(),
+            |out| !matches!(out, Ok(IOResult::Done(_))) || self.store_version_chains_well_formed(),
+            |out| !matches!(out, Ok(IOResult::Done(_)))
+                || self.clock.peek() > self.store_max_timestamp(),
+            |out| !matches!(out, Ok(IOResult::Done(_)))
+                || self.last_committed_tx_ts.load(Ordering::SeqCst) >= self.store_max_timestamp(),
+            |out| !matches!(out, Ok(IOResult::Done(_))) || self.store_rowids_below_allocators(),
+        ],
+    )]
     pub fn maybe_recover_logical_log(
         &self,
         connection: &Arc<Connection>,
@@ -9752,6 +9816,49 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         "Replaying a committed logical-log transaction never aborts with a corruption error",
         id = "mvcc_recovery_total_on_committed_log",
         verify = "full"
+    )]
+    #[spec(
+        // Commit timestamps do not increase along the log: a transaction gets
+        // its timestamp before it takes the commit lock or joins a group
+        // commit batch. Thus the spec does not require an order of frames, and
+        // checks each version chain that the frame changes instead.
+        requires: frame
+            .first()
+            .is_some_and(|first| frame.iter().all(|op| op.commit_ts() == first.commit_ts())),
+        captures: [
+            ctx.max_commit_ts_seen.max(frame.first().map_or(0, ParsedOp::commit_ts))
+                as expected_max_commit_ts,
+            frame.first().is_some_and(|op| op.commit_ts() > ctx.replay_cutoff_ts) as replayed,
+            frame
+                .iter()
+                .filter_map(|op| match op {
+                    ParsedOp::UpsertTable { rowid, .. } | ParsedOp::DeleteTable { rowid, .. } => {
+                        Some(rowid.clone())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>() as table_rowids,
+            frame
+                .iter()
+                .filter_map(|op| match op {
+                    ParsedOp::UpsertTable { rowid, .. } => Some(rowid.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>() as upserted_rowids,
+        ],
+        ensures: [
+            |out| out.is_err() || ctx.max_commit_ts_seen == expected_max_commit_ts,
+            |out| out.is_err()
+                || !replayed
+                || upserted_rowids.iter().all(|rowid| self.rowid_below_allocator(rowid)),
+            |out| out.is_err()
+                || !replayed
+                || table_rowids.iter().all(|rowid| {
+                    self.rows
+                        .get(rowid)
+                        .is_none_or(|entry| version_chain_well_formed(&entry.value().read()))
+                }),
+        ],
     )]
     fn recover_process_frame(
         &self,
@@ -10371,10 +10478,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         schema_cookie: u32,
         preserved_table_valued_functions: &[Arc<crate::vtab::VirtualTable>],
     ) -> Result<Arc<Schema>> {
-        let mut fresh = connection
-            .db
-            .dialect()
-            .new_schema(connection.db.experimental_custom_types_enabled())?;
+        let mut fresh = connection.db.new_schema()?;
         fresh.schema_version = schema_cookie;
         Self::rehydrate_table_valued_functions(&mut fresh, preserved_table_valued_functions);
         let mut unbuilt = crate::schema::UnbuiltViewsAndIndexes::default();
@@ -10446,6 +10550,134 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .map_or(table_id, |root_page| root_page as i64)
     }
 
+    /// Spec helper: true when a version chain in the store still has a `TxID`
+    /// stamp of `tx_id`. It takes each chain lock for reading, one at a time.
+    /// It looks at most at `SPEC_STORE_SCAN_LIMIT` chains and returns false for
+    /// the rest, so that specs stay cheap on big stores.
+    #[cfg(anodized_panic)]
+    fn store_has_txid_ref(&self, tx_id: TxID) -> bool {
+        const SPEC_STORE_SCAN_LIMIT: usize = 100_000;
+        let table_chains = self.rows.iter().map(|entry| entry.value().clone());
+        let index_chains = self.index_rows.iter().flat_map(|index| {
+            index
+                .value()
+                .iter()
+                .map(|entry| entry.value().clone())
+                .collect::<Vec<_>>()
+        });
+        table_chains
+            .chain(index_chains)
+            .take(SPEC_STORE_SCAN_LIMIT)
+            .any(|chain| chain_has_version_written_by(&chain.read(), tx_id))
+    }
+
+    /// Spec helper: up to `SPEC_STORE_SCAN_LIMIT` version chains of the store.
+    /// The row id is `Some` for a table row and `None` for an index entry.
+    #[cfg(anodized_panic)]
+    fn spec_store_chains(&self) -> Vec<(Option<RowID>, RowVersions<A>)> {
+        const SPEC_STORE_SCAN_LIMIT: usize = 100_000;
+        let table_chains = self
+            .rows
+            .iter()
+            .map(|entry| (Some(entry.key().clone()), entry.value().clone()));
+        let index_chains = self.index_rows.iter().flat_map(|index| {
+            index
+                .value()
+                .iter()
+                .map(|entry| (None, entry.value().clone()))
+                .collect::<Vec<_>>()
+        });
+        table_chains
+            .chain(index_chains)
+            .take(SPEC_STORE_SCAN_LIMIT)
+            .collect()
+    }
+
+    /// Spec helper: true when a transaction is active or preparing.
+    #[cfg(anodized_panic)]
+    fn has_open_transaction(&self) -> bool {
+        self.txs.iter().any(|entry| {
+            matches!(
+                entry.value().state.load(),
+                TransactionState::Active | TransactionState::Preparing(_)
+            )
+        })
+    }
+
+    /// Spec helper: true when the committed lifetimes of each version chain
+    /// are well formed.
+    #[cfg(anodized_panic)]
+    fn store_version_chains_well_formed(&self) -> bool {
+        self.spec_store_chains()
+            .iter()
+            .all(|(_, chain)| version_chain_well_formed(&chain.read()))
+    }
+
+    /// Spec helper: the largest commit timestamp in a begin or end of a version
+    /// in the store, or 0 if there is none.
+    #[cfg(anodized_panic)]
+    fn store_max_timestamp(&self) -> u64 {
+        let timestamp = |ts: Option<TxTimestampOrID>| match ts {
+            Some(TxTimestampOrID::Timestamp(ts)) => ts,
+            _ => 0,
+        };
+        self.spec_store_chains()
+            .iter()
+            .flat_map(|(_, chain)| {
+                chain
+                    .read()
+                    .iter()
+                    .map(|rv| timestamp(rv.begin()).max(timestamp(rv.end())))
+                    .collect::<Vec<_>>()
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Spec helper: true when the rowid allocator of each table is at or above
+    /// the rowid of each table row that has a committed begin.
+    #[cfg(anodized_panic)]
+    fn store_rowids_below_allocators(&self) -> bool {
+        self.spec_store_chains().iter().all(|(rowid, chain)| {
+            let Some(rowid) = rowid else {
+                return true;
+            };
+            let committed = chain
+                .read()
+                .iter()
+                .any(|rv| matches!(rv.begin(), Some(TxTimestampOrID::Timestamp(_))));
+            !committed || self.rowid_below_allocator(rowid)
+        })
+    }
+
+    /// Spec helper: true when the rowid allocator of the table of `rowid`
+    /// exists and is at or above `rowid`. It does not create an allocator.
+    #[cfg(anodized_panic)]
+    fn rowid_below_allocator(&self, rowid: &RowID) -> bool {
+        let RowKey::Int(row_id) = rowid.row_id else {
+            return true;
+        };
+        self.table_id_to_last_rowid
+            .read()
+            .get(&rowid.table_id)
+            .is_some_and(|allocator| allocator.max_rowid.load(Ordering::SeqCst) >= row_id)
+    }
+
+    /// Spec helper: true when the table row `rowid` has a version in memory
+    /// that has a begin and no end, committed or not.
+    #[cfg(anodized_panic)]
+    pub(crate) fn table_rowid_has_live_version(&self, table_id: MVTableId, rowid: i64) -> bool {
+        self.rows
+            .get(&RowID::new(table_id, RowKey::Int(rowid)))
+            .is_some_and(|entry| {
+                entry
+                    .value()
+                    .read()
+                    .iter()
+                    .any(|rv| rv.begin().is_some() && rv.end().is_none())
+            })
+    }
+
     pub fn get_rowid_allocator(&self, table_id: &MVTableId) -> Arc<RowidAllocator> {
         // Every insert comes through here, so the common case, an allocator
         // that exists, must not take the map's write lock.
@@ -10457,7 +10689,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .or_insert_with(|| {
                 Arc::new(RowidAllocator {
                     lock: TursoRwLock::new(),
-                    max_rowid: AtomicI64::new(0),
+                    max_rowid: AtomicI64::new(RowidAllocator::NO_ROWID),
+                    has_rowid: AtomicBool::new(false),
                     initialized: AtomicBool::new(false),
                 })
             })
@@ -10565,7 +10798,81 @@ fn chain_has_version_written_by(versions: &[RowVersion], tx_id: TxID) -> bool {
     })
 }
 
+/// Spec helper: true when the committed lifetimes in `versions` are well formed.
+/// A version with a `Timestamp` begin has the lifetime `[begin, end)`, where an
+/// end that is not a `Timestamp` is infinite. Each lifetime has `begin <= end`
+/// (one transaction that inserts and deletes a row gives `begin == end`), and no
+/// two non-empty lifetimes overlap.
+#[cfg(anodized_panic)]
+fn version_chain_well_formed(versions: &[RowVersion]) -> bool {
+    let mut lifetimes = Vec::new();
+    for rv in versions {
+        let Some(TxTimestampOrID::Timestamp(begin)) = rv.begin() else {
+            continue;
+        };
+        let end = match rv.end() {
+            Some(TxTimestampOrID::Timestamp(end)) => end,
+            None | Some(TxTimestampOrID::TxID(_)) => u64::MAX,
+        };
+        if begin > end {
+            return false;
+        }
+        lifetimes.push((begin, end));
+    }
+    lifetimes.sort_unstable();
+    let mut covered_until = 0;
+    for (begin, end) in lifetimes {
+        if begin == end {
+            continue;
+        }
+        if begin < covered_until {
+            return false;
+        }
+        covered_until = end;
+    }
+    true
+}
+
+/// Spec helper: true when garbage collection removed only versions that no
+/// transaction can see. `before` is the chain before GC, `after` is the chain
+/// after GC. A removed version has no `TxID` stamp, and it is aborted garbage
+/// (no begin and no end), or it ended at or below `lwm`, or it was the last
+/// current version of an idle store (`lwm == u64::MAX`).
+#[cfg(anodized_panic)]
+fn gc_removed_only_dead_versions(before: &[RowVersion], after: &[RowVersion], lwm: u64) -> bool {
+    before
+        .iter()
+        .filter(|old| !after.iter().any(|new| new.id == old.id))
+        .all(|removed| match (removed.begin(), removed.end()) {
+            (Some(TxTimestampOrID::TxID(_)), _) | (_, Some(TxTimestampOrID::TxID(_))) => false,
+            (None, None) => true,
+            (_, Some(TxTimestampOrID::Timestamp(end))) => end <= lwm,
+            (Some(TxTimestampOrID::Timestamp(_)), None) => lwm == u64::MAX && after.is_empty(),
+        })
+}
+
+/// Spec helper: true when the change from `old` to `new` is a legal transaction
+/// state transition, or no change.
+#[cfg(anodized_panic)]
+fn transaction_state_transition_is_legal(old: TransactionState, new: TransactionState) -> bool {
+    use TransactionState::*;
+    match (old, new) {
+        (Active, Preparing(_)) => true,
+        (Preparing(old_ts), Committed(new_ts)) | (Committed(old_ts), Committed(new_ts)) => {
+            old_ts == new_ts
+        }
+        (Active | Preparing(_), Aborted) => true,
+        (Aborted, Terminated) => true,
+        _ => false,
+    }
+}
+
 impl RowidAllocator {
+    /// The value of `max_rowid` when no rowid is known. It is not 0, because an
+    /// explicit rowid can be 0 or negative, and such a rowid must raise `max_rowid`
+    /// too. `has_rowid` tells this value apart from a row with rowid `i64::MIN`.
+    const NO_ROWID: i64 = i64::MIN;
+
     /// Lock-free rowid allocation via atomic CAS.
     /// Returns None only when at i64::MAX (triggers random fallback).
     /// Returns Some((new_rowid, prev_rowid)) where prev_rowid is None if table was empty.
@@ -10576,13 +10883,15 @@ impl RowidAllocator {
                 tracing::trace!("get_next_rowid(max)");
                 return None;
             }
-            let next = cur + 1;
+            let empty = cur == Self::NO_ROWID && !self.has_rowid.load(Ordering::SeqCst);
+            let next = if empty { 1 } else { cur + 1 };
+            self.has_rowid.store(true, Ordering::SeqCst);
             if self
                 .max_rowid
                 .compare_exchange(cur, next, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
             {
-                let prev = if cur == 0 { None } else { Some(cur) };
+                let prev = (!empty).then_some(cur);
                 tracing::trace!("get_next_rowid({next})");
                 return Some((next, prev));
             }
@@ -10592,6 +10901,7 @@ impl RowidAllocator {
     /// Bump the counter to at least `rowid`. Used for user-specified rowids
     /// (e.g. INSERT INTO t(rowid,...) VALUES(1000,...)).
     pub fn insert_row_id_maybe_update(&self, rowid: i64) {
+        self.has_rowid.store(true, Ordering::SeqCst);
         loop {
             let cur = self.max_rowid.load(Ordering::SeqCst);
             if rowid <= cur {
@@ -10614,16 +10924,13 @@ impl RowidAllocator {
     /// Initialize from btree max. Called once per table, under lock.
     pub fn initialize(&self, rowid: Option<i64>) {
         tracing::trace!("initialize({rowid:?})");
+        if rowid.is_some() {
+            self.has_rowid.store(true, Ordering::SeqCst);
+        }
         let _ = self
             .max_rowid
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
-                let next = match rowid {
-                    // max_rowid starts at 0, but a B-tree whose largest rowid is
-                    // negative still needs to seed automatic allocation from that value.
-                    Some(rowid) if cur == 0 => rowid,
-                    Some(rowid) => cur.max(rowid),
-                    None => cur,
-                };
+                let next = rowid.map_or(cur, |rowid| cur.max(rowid));
                 (next != cur).then_some(next)
             });
         self.initialized.store(true, Ordering::SeqCst);

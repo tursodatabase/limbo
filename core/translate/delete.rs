@@ -4,15 +4,14 @@ use crate::schema::Table;
 use crate::security::policy::Command;
 use crate::sync::Arc;
 use crate::translate::emitter::Resolver;
-use crate::translate::expr::{process_returning_clause, walk_expr, WalkControl};
+use crate::translate::expand::CteScope;
+use crate::translate::expr::{process_returning_clause, walk_expr, BindScope, WalkControl};
 use crate::translate::optimizer::optimize_plan;
 use crate::translate::plan::{
     DeletePlan, DmlSafety, DmlSafetyReason, IterationDirection, JoinOrderMember, Operation, Plan,
     QueryDestination, ResultSetColumn, Scan, Search, SelectPlan,
 };
-use crate::translate::planner::{
-    collect_subquery_table_refs_in_expr, parse_where, plan_ctes_as_outer_refs,
-};
+use crate::translate::planner::parse_where;
 use crate::translate::subquery::{
     plan_subqueries_from_returning, plan_subqueries_from_select_plan,
     plan_subqueries_from_where_clause,
@@ -122,6 +121,13 @@ pub fn plan_delete(
     let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
     program.begin_write_on_database(database_id, schema_cookie)?;
 
+    let cte_scope = with
+        .map(|with| CteScope::new(with, None, &[], program))
+        .transpose()?;
+    let scope = BindScope {
+        ctes: cte_scope.as_ref(),
+        ..BindScope::default()
+    };
     let mut delete_plan = prepare_delete_plan(
         program,
         resolver,
@@ -130,7 +136,7 @@ pub fn plan_delete(
         where_clause,
         returning,
         indexed,
-        with,
+        &scope,
         connection,
         namespace,
     )?;
@@ -138,7 +144,7 @@ pub fn plan_delete(
     // Plan subqueries in the WHERE clause
     if let Plan::Delete(ref mut delete_plan_inner) = delete_plan {
         if let Some(ref mut rowset_plan) = delete_plan_inner.rowset_plan {
-            plan_subqueries_from_select_plan(program, rowset_plan, resolver, connection)?;
+            plan_subqueries_from_select_plan(program, rowset_plan, resolver, connection, &scope)?;
         } else {
             // Normal path: subqueries are in the DELETE plan's WHERE
             plan_subqueries_from_where_clause(
@@ -146,6 +152,7 @@ pub fn plan_delete(
                 &mut delete_plan_inner.non_from_clause_subqueries,
                 &mut delete_plan_inner.table_references,
                 &mut delete_plan_inner.where_clause,
+                &scope,
                 resolver,
                 connection,
             )?;
@@ -289,7 +296,7 @@ pub fn prepare_delete_plan(
     where_clause: Option<Box<Expr>>,
     mut returning: Vec<ResultColumn>,
     indexed: Option<crate::ast::Indexed>,
-    with: Option<With>,
+    scope: &BindScope,
     connection: &Arc<crate::Connection>,
     namespace: NamespaceRef,
 ) -> Result<Plan> {
@@ -307,7 +314,7 @@ pub fn prepare_delete_plan(
     } else {
         crate::bail_parse_error!("Table is neither a virtual table nor a btree table");
     };
-    let indexes = resolver.with_schema(database_id, |schema| {
+    let indexes: Vec<_> = resolver.with_schema(database_id, |schema| {
         schema
             .get_indices(namespace.id, table.name())
             .cloned()
@@ -331,36 +338,14 @@ pub fn prepare_delete_plan(
     }];
     let mut table_references = TableReferences::new(joined_tables, vec![]);
 
-    // Plan CTEs and add them as outer query references for subquery resolution.
-    // Only the CTEs use the names of the tables that the subqueries read, so
-    // these are collected only for a WITH clause.
-    let mut subquery_table_refs = Vec::new();
-    if with.is_some() {
-        if let Some(where_clause) = &where_clause {
-            collect_subquery_table_refs_in_expr(where_clause, &mut subquery_table_refs);
-        }
-        for column in &returning {
-            if let ResultColumn::Expr(expr, _) = column {
-                collect_subquery_table_refs_in_expr(expr, &mut subquery_table_refs);
-            }
-        }
-    }
-    plan_ctes_as_outer_refs(
-        with,
-        &subquery_table_refs,
-        resolver,
-        program,
-        &mut table_references,
-        connection,
-    )?;
-
     let mut where_predicates = vec![];
+    let has_where_clause = where_clause.is_some();
 
     // Parse the WHERE clause
     parse_where(
         where_clause,
         &mut table_references,
-        None,
+        scope,
         &mut where_predicates,
         resolver,
     )?;
@@ -372,6 +357,7 @@ pub fn prepare_delete_plan(
         &mut non_from_clause_subqueries,
         &mut table_references,
         &mut returning,
+        scope,
         resolver,
         connection,
     )?;
@@ -395,6 +381,27 @@ pub fn prepare_delete_plan(
             )
         })
         .unwrap_or(false);
+
+    let has_foreign_keys = connection.foreign_keys_enabled()
+        && btree_table_for_triggers.as_ref().is_some_and(|bt| {
+            resolver.with_schema(database_id, |s| {
+                s.has_foreign_keys(namespace.id, bt.name.as_str())
+            })
+        });
+    // SQLite erases the whole table with OP_Clear in this case. It does not
+    // call sqlite3WhereBegin() then, so it never checks whether it can use
+    // the INDEXED BY index.
+    let sqlite_erases_table_without_scan =
+        !has_where_clause && result_columns.is_empty() && !has_delete_triggers && !has_foreign_keys;
+    let joined_table = &mut table_references.joined_tables_mut()[0];
+    if let Some(ast::Indexed::IndexedBy(name)) = &joined_table.indexed {
+        let names_partial_index = indexes.iter().any(|index| {
+            index.where_clause.is_some() && index.name.eq_ignore_ascii_case(name.as_str())
+        });
+        if sqlite_erases_table_without_scan && names_partial_index {
+            joined_table.indexed = None;
+        }
+    }
 
     let mut safety = DmlSafety::default();
     if has_delete_triggers {
@@ -540,6 +547,7 @@ fn ensure_delete_uses_rowset(program: &mut ProgramBuilder, plan: &mut DeletePlan
             },
             alias: None,
             implicit_column_name: None,
+            written_name: None,
             contains_aggregates: false,
             values_condition_type: None,
         }],

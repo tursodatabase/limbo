@@ -62,11 +62,20 @@ pub(crate) fn default_text(
         return Some(printed.text);
     }
     let type_name = match PgType::of_column(declared_type) {
-        PgType::Text => "text",
-        PgType::Varchar => "character varying",
-        _ => return None,
+        PgType::Text => "text".to_string(),
+        PgType::Varchar => "character varying".to_string(),
+        _ => enum_type_name(conn, declared_type)?,
     };
     Some(format!("{}::{type_name}", printed.text))
+}
+
+/// The name that PostgreSQL prints for the enum type `declared_type`, or
+/// None when `declared_type` is not an enum.
+fn enum_type_name(conn: &Connection, declared_type: &str) -> Option<String> {
+    let schema = conn.current_schema();
+    let type_def = schema.get_type_def_unchecked(declared_type)?;
+    type_def.enum_values()?;
+    crate::catalog::custom_type_name(conn, crate::catalog::user_type_oid(&type_def.name))
 }
 
 /// FIXME(pg-catalog): This recomputes the PostgreSQL type of each printed expression by hand: it hand-codes the implicit pg_cast entries among smallint, integer, bigint and numeric (`number_rank`), and finds a boolean constant by the shape `CAST(1 AS boolean)` that the translator lowers `true` to. The typed expression tree of the binder, with its implicit casts from pg_cast, replaces this.

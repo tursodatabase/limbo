@@ -1,9 +1,10 @@
-//! The rows of `pg_enum` that `CREATE TYPE ... AS ENUM` and `DROP TYPE`
-//! write.
+//! The rows of `pg_enum` that `CREATE TYPE ... AS ENUM`, `ALTER TYPE` and
+//! `DROP TYPE` write.
 //!
 //! `pg_enum` is a catalog of [`crate::catalog_table`]: the statements of the
 //! engine write its stored table, and the user reads it through its overlay.
-//! An oid comes from the next rowid of the table, never below
+//! The oid of a label is the rowid of its row, so it is also the id that a
+//! column stores. An oid comes from the next rowid of the table, never below
 //! [`FIRST_NORMAL_OBJECT_ID`]. Under MVCC the rowid allocator of a table does
 //! not go back when a transaction is rolled back, so an oid that a
 //! rolled-back statement took is not given again.
@@ -15,12 +16,11 @@
 
 use std::sync::Arc;
 
-use turso_core::ast::{Cmd, CreateTypeBody, Expr, Literal, Stmt};
 use turso_core::namespace::NamespaceId;
 use turso_core::schema::Schema;
 use turso_core::{
-    to_u32, CmpInsFlags, CollationSeq, CursorType, InsertFlags, Insn, LimboError, ProgramBuilder,
-    RegisterOrLiteral, Result, MAIN_DB_ID,
+    to_u32, CmdContext, CmpInsFlags, CollationSeq, CursorType, EnumLabelChange, IdxInsertFlags,
+    InsertFlags, Insn, LimboError, ProgramBuilder, RegisterOrLiteral, Result, MAIN_DB_ID,
 };
 use turso_pg_catalog::{CatalogTable, PgEnum};
 
@@ -36,68 +36,37 @@ const LABEL_INDEX: &str = "pg_enum_typid_label_index";
 const SORTORDER_INDEX: &str = "pg_enum_typid_sortorder_index";
 const INDEX_KEY_LEN: usize = 3;
 
-/// Emits the rows of `pg_enum` for the type `type_name` that the statement
-/// `sql` creates. A type that is not an enum has none.
-pub(crate) fn emit_create_enum_labels(
+/// Emits what `change` does to the rows of `pg_enum` of the type `type_name`,
+/// and returns the registers of the oids of the labels it creates.
+pub(crate) fn emit_enum_labels(
     program: &mut ProgramBuilder,
-    schema: &Schema,
+    ctx: &CmdContext<'_>,
     type_name: &str,
-    sql: &str,
-) -> Result<()> {
-    let Some(labels) = labels_of_create_type(sql) else {
-        return Ok(());
-    };
-    let cursors = EnumCursors::open(program, schema)?;
+    change: EnumLabelChange<'_>,
+) -> Result<Vec<usize>> {
+    let cursors = EnumCursors::open(program, ctx.schema)?;
     let typid_reg = program.alloc_register();
     program.emit_int(user_type_oid(type_name), typid_reg);
-    for (position, label) in labels.iter().enumerate() {
-        cursors.insert_label(program, typid_reg, position as i64 + 1, label);
+    match change {
+        EnumLabelChange::Create { labels } => labels
+            .iter()
+            .enumerate()
+            .map(|(position, label)| {
+                cursors.insert_label(program, typid_reg, position as i64 + 1, label)
+            })
+            .collect(),
+        EnumLabelChange::Add { label, position } => {
+            let sortorder = position as i64 + 1;
+            cursors.shift_from(program, typid_reg, sortorder);
+            Ok(vec![
+                cursors.insert_label(program, typid_reg, sortorder, label)?
+            ])
+        }
+        EnumLabelChange::Rename { from, to } => {
+            cursors.rename_label(program, typid_reg, from, to);
+            Ok(Vec::new())
+        }
     }
-    Ok(())
-}
-
-/// The labels of the enum that the `CREATE TYPE` statement `sql` makes, as
-/// the translator of `CREATE TYPE ... AS ENUM` writes them in the check of
-/// the type.
-fn labels_of_create_type(sql: &str) -> Option<Vec<String>> {
-    let mut parser = turso_parser::parser::Parser::new(sql.as_bytes());
-    let Ok(Some(Cmd::Stmt(Stmt::CreateType {
-        body:
-            CreateTypeBody::CustomType {
-                encode: Some(encode),
-                ..
-            },
-        ..
-    }))) = parser.next_cmd()
-    else {
-        return None;
-    };
-    let Expr::Case {
-        when_then_pairs,
-        else_expr: Some(else_expr),
-        ..
-    } = *encode
-    else {
-        return None;
-    };
-    if !matches!(*else_expr, Expr::Raise(..)) {
-        return None;
-    }
-    let [(condition, _)] = when_then_pairs.as_slice() else {
-        return None;
-    };
-    let Expr::InList { rhs, .. } = condition.as_ref() else {
-        return None;
-    };
-    rhs.iter()
-        .map(|label| match label.as_ref() {
-            Expr::Literal(Literal::String(text)) => text
-                .strip_prefix('\'')
-                .and_then(|text| text.strip_suffix('\''))
-                .map(|text| text.replace("''", "'")),
-            _ => None,
-        })
-        .collect()
 }
 
 /// Emits the deletion of the rows of `pg_enum` of the type `type_name`. A
@@ -137,6 +106,7 @@ struct EnumCursors {
 struct EnumRow {
     typid: usize,
     sortorder: usize,
+    label: usize,
     rowid: usize,
     next: turso_core::BranchOffset,
 }
@@ -197,14 +167,15 @@ impl EnumCursors {
         }))
     }
 
-    /// Inserts the row of a new label at `sortorder`.
+    /// Inserts the row of a new label at `sortorder` and returns the register
+    /// of its oid.
     fn insert_label(
         &self,
         program: &mut ProgramBuilder,
         typid_reg: usize,
         sortorder: i64,
         label: &str,
-    ) {
+    ) -> Result<usize> {
         let oid_reg = program.alloc_register();
         program.emit_insn(Insn::NewRowid {
             cursor: self.table,
@@ -286,6 +257,76 @@ impl EnumCursors {
             INDEX_KEY_LEN,
             format!("enum label \"{label}\" has a sort order that is taken"),
         );
+        Ok(oid_reg)
+    }
+
+    /// Moves every label of the type from `sortorder` on one place later, so
+    /// that a label can take the place at `sortorder`. The index on the sort
+    /// order gets each new key without a check for a duplicate, because the
+    /// row that has the key gets a new one before the statement ends.
+    fn shift_from(&self, program: &mut ProgramBuilder, typid_reg: usize, sortorder: i64) {
+        let from_reg = program.alloc_register();
+        program.emit_insn(Insn::Real {
+            value: sortorder as f64,
+            dest: from_reg,
+        });
+        let one_reg = program.alloc_register();
+        program.emit_insn(Insn::Real {
+            value: 1.0,
+            dest: one_reg,
+        });
+        self.for_each_row(program, |program, row| {
+            row.skip_unless_type(program, typid_reg);
+            program.emit_insn(Insn::Lt {
+                lhs: row.sortorder,
+                rhs: from_reg,
+                target_pc: row.next,
+                flags: CmpInsFlags::default().jump_if_null(),
+                collation: CollationSeq::for_internal_values(),
+            });
+            self.delete_sortorder_key(program, row);
+            program.emit_insn(Insn::Add {
+                lhs: row.sortorder,
+                rhs: one_reg,
+                dest: row.sortorder,
+            });
+            self.replace_row(program, row);
+            self.insert_sortorder_key(program, row);
+        });
+    }
+
+    /// Gives the label `from` of the type the name `to`.
+    fn rename_label(&self, program: &mut ProgramBuilder, typid_reg: usize, from: &str, to: &str) {
+        let from_reg = program.emit_string8_new_reg(from.to_string());
+        self.for_each_row(program, |program, row| {
+            row.skip_unless_type(program, typid_reg);
+            program.emit_insn(Insn::Ne {
+                lhs: row.label,
+                rhs: from_reg,
+                target_pc: row.next,
+                flags: CmpInsFlags::default().jump_if_null(),
+                collation: CollationSeq::for_internal_values(),
+            });
+            program.emit_insn(Insn::IdxDelete {
+                start_reg: row.typid,
+                num_regs: INDEX_KEY_LEN,
+                cursor_id: self.label_index,
+                raise_error_if_no_matching_entry: true,
+            });
+            program.emit_insn(Insn::String8 {
+                value: to.to_string(),
+                dest: row.label,
+            });
+            self.replace_row(program, row);
+            emit_unique_index_insert(
+                program,
+                self.label_index,
+                &self.label_index_name,
+                row.typid,
+                INDEX_KEY_LEN,
+                format!("enum label \"{to}\" already exists"),
+            );
+        });
     }
 
     /// Runs `body` for each row of the table. The columns of the row are in
@@ -319,6 +360,7 @@ impl EnumCursors {
         program.emit_column_or_rowid(self.table, SORTORDER_COLUMN, sortorder_reg);
         let row = EnumRow {
             typid: key_reg,
+            label: key_reg + 1,
             rowid: key_reg + 2,
             sortorder: sortorder_reg,
             next,
@@ -370,6 +412,47 @@ impl EnumCursors {
             cursor_id: self.sortorder_index,
             raise_error_if_no_matching_entry: true,
         });
+    }
+
+    fn insert_sortorder_key(&self, program: &mut ProgramBuilder, row: &EnumRow) {
+        let key_reg = self.sortorder_key(program, row);
+        let record_reg = program.alloc_register();
+        program.emit_insn(Insn::MakeRecord {
+            start_reg: to_u32(key_reg),
+            count: to_u32(INDEX_KEY_LEN),
+            dest_reg: to_u32(record_reg),
+            index_name: Some(self.sortorder_index_name.clone()),
+            affinity_str: None,
+        });
+        program.emit_insn(Insn::IdxInsert {
+            cursor_id: self.sortorder_index,
+            record_reg,
+            unpacked_start: Some(key_reg),
+            unpacked_count: Some(to_u32(INDEX_KEY_LEN)),
+            flags: IdxInsertFlags::new(),
+        });
+    }
+
+    /// Writes the row in the registers of `row` over the row the cursor is
+    /// on.
+    fn replace_row(&self, program: &mut ProgramBuilder, row: &EnumRow) {
+        let row_reg = program.alloc_registers(COLUMN_COUNT);
+        program.emit_insn(Insn::Null {
+            dest: row_reg,
+            dest_end: None,
+        });
+        for (from, column) in [
+            (row.typid, TYPID_COLUMN),
+            (row.sortorder, SORTORDER_COLUMN),
+            (row.label, LABEL_COLUMN),
+        ] {
+            program.emit_insn(Insn::Copy {
+                src_reg: from,
+                dst_reg: row_reg + column,
+                extra_amount: 0,
+            });
+        }
+        self.write_row(program, row_reg, row.rowid);
     }
 
     fn write_row(&self, program: &mut ProgramBuilder, row_reg: usize, rowid_reg: usize) {

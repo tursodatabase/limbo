@@ -18,8 +18,8 @@ use crate::translate::{
     expr::expr_type::{column_type, type_of, type_ordering, ExprType, TypeEnv},
     expr::{
         bind_and_rewrite_expr, emit_stored_column, emit_table_column, translate_condition_expr,
-        translate_expr, unwrap_parens, walk_expr, walk_expr_mut, BindingBehavior,
-        ConditionMetadata, WalkControl,
+        translate_expr, unwrap_parens, walk_expr, walk_expr_mut, BindScope, ConditionMetadata,
+        WalkControl,
     },
     insert::format_unique_violation_desc,
     plan::{ColumnUsedMask, IterationDirection, JoinedTable, Operation, Scan, TableReferences},
@@ -575,7 +575,7 @@ pub(crate) fn emit_refill_index(
         let order_collations_nulls = idx
             .columns
             .iter()
-            .map(|c| (c.order, c.collation, c.nulls_order))
+            .map(|c| (c.order, c.collation.clone(), c.nulls_order))
             .try_collect()?;
         program.emit_insn(Insn::SorterOpen {
             data: Box::new(SorterOpenData {
@@ -825,7 +825,7 @@ fn resolve_reindex_targets(
     let normalized_name = normalize_ident(name.name.as_str());
     if name.namespace.is_none() {
         let collation = CollationSeq::new(&normalized_name).ok();
-        if let Some(collation) = collation {
+        if let Some(collation) = &collation {
             let targets = collect_reindex_targets_by_collation(resolver, connection, collation);
             if !targets.is_empty()
                 || !matches!(collation, CollationSeq::Text(TextCollation::Locale(_)))
@@ -873,7 +873,7 @@ fn collect_all_reindex_targets(
 fn collect_reindex_targets_by_collation(
     resolver: &CatalogContext,
     connection: &Arc<crate::Connection>,
-    collation: CollationSeq,
+    collation: &CollationSeq,
 ) -> Vec<ReindexTarget> {
     let mut targets = Vec::new();
     for (database_id, _, _) in connection.list_all_databases() {
@@ -1027,11 +1027,11 @@ fn reindex_unqualified_search_database_ids(connection: &Arc<crate::Connection>) 
 }
 
 /// Returns whether any indexed term explicitly uses `collation`.
-fn index_matches_collation(index: &Index, collation: CollationSeq) -> bool {
+fn index_matches_collation(index: &Index, collation: &CollationSeq) -> bool {
     index
         .columns
         .iter()
-        .any(|column| column.collation == collation)
+        .any(|column| column.collation == *collation)
 }
 
 pub fn resolve_sorted_columns(
@@ -1105,6 +1105,17 @@ fn resolve_sorted_columns_with_catalog(
                 GeneratedType::Virtual { expr, .. } => Some(expr.clone()),
                 GeneratedType::Stored { .. } | GeneratedType::NotGenerated => None,
             };
+            if resolver.is_some() && expr.is_some() {
+                if let ExprType::Custom { type_def, .. } = &ty {
+                    if schema.type_is_enum(type_def) {
+                        crate::bail_parse_error!(
+                            "cannot index the virtual column {} of enum type {}: the index would keep the texts of its labels, not their ids",
+                            column_name,
+                            type_def.name
+                        );
+                    }
+                }
+            }
             IndexColumn {
                 name: column_name,
                 order,
@@ -1120,6 +1131,16 @@ fn resolve_sorted_columns_with_catalog(
                 crate::bail_parse_error!("Error: invalid expression in CREATE INDEX: {}", sc.expr);
             }
             let ty = expression_type(unwrapped_expr, table, schema, syms)?;
+            if resolver.is_some() {
+                if let ExprType::Custom { type_def, .. } = &ty {
+                    if schema.type_is_enum(type_def) {
+                        crate::bail_parse_error!(
+                            "cannot index an expression of enum type {}: the index would keep the texts of its labels, not their ids",
+                            type_def.name
+                        );
+                    }
+                }
+            }
             let collation = key_collation(explicit_collation, &ty, schema)?;
             let expr = without_table_qualifiers(&sc.expr)?;
             IndexColumn {
@@ -1271,7 +1292,10 @@ fn resolve_index_column<'a>(
         Expr::Qualified(_, col) | Expr::DoublyQualified(_, _, col) => {
             table.get_column(col.as_str())?
         }
-        Expr::RowId { .. } => table.get_rowid_alias_column()?,
+        Expr::RowId {
+            database: _database,
+            table: _table,
+        } => table.get_rowid_alias_column()?,
         _ => return None,
     };
     let column_name = column
@@ -1357,8 +1381,18 @@ fn validate_index_expression(expr: &Expr, table: &BTreeTable) -> bool {
                     ok = false;
                 } else {
                     let argc = match e {
-                        Expr::FunctionCall { args, .. } => args.as_slice(),
-                        Expr::FunctionCallStar { .. } => &[] as &[Box<Expr>],
+                        Expr::FunctionCall {
+                            args,
+                            name: _name,
+                            distinctness: _distinctness,
+                            order_by: _order_by,
+                            within_group: _within_group,
+                            filter_over: _filter_over,
+                        } => args.as_slice(),
+                        Expr::FunctionCallStar {
+                            name: _name,
+                            filter_over: _filter_over,
+                        } => &[] as &[Box<Expr>],
                         _ => unreachable!(),
                     };
                     if !is_deterministic_fn(name.as_str(), argc) {
@@ -1404,9 +1438,8 @@ fn emit_index_column_value_from_cursor(
         bind_and_rewrite_expr(
             &mut expr,
             Some(table_references),
-            None,
+            &BindScope::default(),
             resolver,
-            BindingBehavior::ResultColumnsNotAllowed,
         )?;
         let self_table_context = SelfTableContext::ForSelect {
             table_ref_id,

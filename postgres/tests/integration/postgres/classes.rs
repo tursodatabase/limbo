@@ -1805,38 +1805,86 @@ fn oids_of(conn: &turso_pg::PgConnection, sql: &str) -> Vec<i64> {
 }
 
 #[test]
-fn pg_enum_is_a_stored_catalog_table_that_a_new_database_has_empty() {
+fn enum_labels_get_distinct_oids_in_every_connection_in_the_order_they_were_made() {
     let db = TempDatabase::builder().build();
-    let pg = db.connect_postgres();
-    assert_eq!(oids_of(&pg, "SELECT count(*) FROM pg_enum"), [0]);
+    let first = db.connect_postgres();
+    let second = db.connect_postgres();
 
-    let engine = db.connect_limbo();
-    let stored = engine
-        .prepare_engine_schema_statement(
-            "SELECT count(*) FROM sqlite_schema WHERE name IN ('pg_enum', 'pg_enum_typid_label_index', 'pg_enum_typid_sortorder_index')",
-        )
-        .unwrap()
-        .run_collect_rows()
+    first
+        .execute("CREATE TYPE mood AS ENUM ('sad', 'ok')")
         .unwrap();
-    assert_eq!(stored[0][0].as_int(), Some(3));
+    second.execute("CREATE TABLE one (id integer)").unwrap();
+    second
+        .execute("CREATE TYPE size AS ENUM ('s', 'm', 'l')")
+        .unwrap();
+    first
+        .execute("ALTER TYPE mood ADD VALUE 'happy' BEFORE 'ok'")
+        .unwrap();
+    first.execute("CREATE TABLE two (id integer)").unwrap();
+
+    let mood_oids = oids_of(
+        &first,
+        "SELECT oid FROM pg_enum WHERE enumtypid = 'mood'::regtype ORDER BY enumsortorder",
+    );
+    let size_oids = oids_of(
+        &second,
+        "SELECT oid FROM pg_enum WHERE enumtypid = 'size'::regtype ORDER BY enumsortorder",
+    );
+    let relation_oids = oids_of(
+        &first,
+        "SELECT oid FROM pg_class WHERE relname IN ('one', 'two')",
+    );
+    let (sad, happy, ok) = (mood_oids[0], mood_oids[1], mood_oids[2]);
+
+    let mut labels: Vec<i64> = [mood_oids.clone(), size_oids.clone()].concat();
+    labels.sort_unstable();
+    labels.dedup();
+    assert_eq!(labels.len(), 6, "{mood_oids:?} {size_oids:?}");
+    assert!(labels.iter().all(|oid| *oid >= 16384));
+    assert!(sad < ok && ok < size_oids[0], "{mood_oids:?} {size_oids:?}");
+    assert!(size_oids[0] < size_oids[1] && size_oids[1] < size_oids[2]);
+    assert!(size_oids[2] < happy, "a label added later gets a later oid");
+
+    let mut relations = relation_oids.clone();
+    relations.sort_unstable();
+    relations.dedup();
+    assert_eq!(relations.len(), 2, "{relation_oids:?}");
+}
+
+fn label_oid(conn: &turso_pg::PgConnection, label: &str) -> Option<i64> {
+    oids_of(
+        conn,
+        &format!("SELECT oid FROM pg_enum WHERE enumlabel = '{label}'"),
+    )
+    .first()
+    .copied()
 }
 
 #[test]
-fn create_type_writes_the_rows_of_its_labels_and_drop_type_removes_them() {
+fn an_oid_that_a_rolled_back_statement_took_is_not_given_again() {
     let db = TempDatabase::builder().build();
     let conn = db.connect_postgres();
-    conn.execute("CREATE TYPE mood AS ENUM ('a', 'it''s')")
+
+    conn.execute("BEGIN").unwrap();
+    conn.execute("CREATE TYPE rolled AS ENUM ('rolled_back')")
         .unwrap();
+    let rolled_back = label_oid(&conn, "rolled_back").unwrap();
+    conn.execute("ROLLBACK").unwrap();
+    assert_eq!(label_oid(&conn, "rolled_back"), None);
+
+    conn.execute("CREATE TYPE kept AS ENUM ('kept')").unwrap();
+    let kept = label_oid(&conn, "kept").unwrap();
+    assert!(kept > rolled_back, "{kept} {rolled_back}");
+}
+
+#[test]
+fn drop_type_removes_the_rows_of_its_labels_and_the_name_can_be_used_again() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TYPE mood AS ENUM ('a', 'b')").unwrap();
     conn.execute("CREATE TYPE other AS ENUM ('a', 'z')")
         .unwrap();
     assert_eq!(oids_of(&conn, "SELECT count(*) FROM pg_enum"), [4]);
-    assert_eq!(
-        oids_of(
-            &conn,
-            "SELECT count(*) FROM pg_enum WHERE enumlabel = 'it''s' AND enumsortorder = 2"
-        ),
-        [1]
-    );
 
     conn.execute("DROP TYPE mood").unwrap();
     assert_eq!(oids_of(&conn, "SELECT count(*) FROM pg_enum"), [2]);
@@ -1849,4 +1897,36 @@ fn create_type_writes_the_rows_of_its_labels_and_drop_type_removes_them() {
         ),
         [2]
     );
+}
+
+#[test]
+fn the_rows_of_pg_enum_and_their_oids_survive_a_reopen() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TYPE mood AS ENUM ('a', 'b')").unwrap();
+    conn.execute("ALTER TYPE mood ADD VALUE 'ab' AFTER 'a'")
+        .unwrap();
+    let before: Vec<i64> = ["a", "ab", "b"]
+        .iter()
+        .map(|label| label_oid(&conn, label).unwrap())
+        .collect();
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    let after: Vec<i64> = ["a", "ab", "b"]
+        .iter()
+        .map(|label| label_oid(&conn, label).unwrap())
+        .collect();
+    assert_eq!(before, after);
+    assert_eq!(
+        oids_of(
+            &conn,
+            "SELECT oid FROM pg_enum WHERE enumtypid = 'mood'::regtype ORDER BY enumsortorder"
+        ),
+        [before[0], before[1], before[2]]
+    );
+
+    conn.execute("ALTER TYPE mood ADD VALUE 'c'").unwrap();
+    assert!(label_oid(&conn, "c").unwrap() > *before.iter().max().unwrap());
 }

@@ -98,9 +98,9 @@ pub(crate) use arrays::{
 };
 pub(crate) use binary::{row_value_component_expr, row_value_len};
 pub(crate) use binding::check_custom_types;
-pub use binding::{bind_and_rewrite_expr, bind_and_rewrite_expr_except, BindingBehavior};
+pub use binding::{bind_and_rewrite_expr, rewrite_expr_leaving_names_unbound, BindScope};
 pub(super) use binding::{find_unqualified_column, lookup_unqualified_column};
-pub(crate) use columns::emit_encoded_default;
+pub(crate) use columns::{emit_encoded_default, DefaultTarget};
 pub use columns::{emit_stored_column, emit_table_column};
 pub use condition::translate_condition_expr;
 pub(crate) use custom_type_operators::{
@@ -126,9 +126,10 @@ pub(crate) use translator::is_sqlite_cast_to;
 pub use translator::{
     resolve_expr, translate_expr, translate_expr_no_constant_opt, NoConstantOptReason,
 };
+pub(crate) use utils::column_reference_name;
 pub use utils::{
-    as_binary_components, maybe_apply_affinity, sanitize_string, truth_test_rhs, unwrap_parens,
-    unwrap_parens_owned,
+    as_binary_components, maybe_apply_affinity, sanitize_string, skip_parens_and_collate,
+    truth_test_rhs, unwrap_parens, unwrap_parens_owned,
 };
 pub use vectors::expr_vector_size;
 pub(crate) use walk::expression_can_fail_on_input;

@@ -777,7 +777,12 @@ fn transform_match_to_fts_match(
     // Helper to extract table ID from a column expression
     fn get_table_id_from_expr(expr: &Expr) -> Option<TableInternalId> {
         match expr {
-            Expr::Column { table, .. } => Some(*table),
+            Expr::Column {
+                table,
+                database: _database,
+                column: _column,
+                is_rowid_alias: _is_rowid_alias,
+            } => Some(*table),
             Expr::Parenthesized(exprs) if !exprs.is_empty() => get_table_id_from_expr(&exprs[0]),
             _ => None,
         }
@@ -805,15 +810,22 @@ fn transform_match_to_fts_match(
 
     let mut match_without_fts = false;
     for term in where_clause.iter_mut() {
-        let _ = walk_expr_mut(&mut term.expr, &mut |e: &mut Expr| -> Result<WalkControl> {
+        walk_expr_mut(&mut term.expr, &mut |e: &mut Expr| -> Result<WalkControl> {
             match e {
                 Expr::Like {
                     lhs,
                     not,
                     op: LikeOperator::Match,
                     rhs,
-                    escape: _,
+                    escape,
                 } => {
+                    // fts_match() has no ESCAPE argument. SQLite also rejects MATCH with ESCAPE.
+                    if escape.is_some() {
+                        return Err(LimboError::ParseError(
+                            "wrong number of arguments to function MATCH()".to_string(),
+                        ));
+                    }
+
                     // Check if the specific table referenced by this MATCH has an FTS index
                     let has_fts = get_table_id_from_expr(lhs).is_some_and(table_has_fts_index);
 
@@ -853,7 +865,7 @@ fn transform_match_to_fts_match(
                 }
                 _ => Ok(WalkControl::Continue),
             }
-        });
+        })?;
     }
 
     if match_without_fts {
@@ -1200,12 +1212,15 @@ fn distinct_is_redundant(plan: &SelectPlan, resolver: &Resolver) -> Result<bool>
     let mut selected = Vec::new();
     for expr in exprs {
         match expr {
-            ast::Expr::RowId { table: t, .. } if *t == table.internal_id => return Ok(true),
+            ast::Expr::RowId {
+                table: t,
+                database: _database,
+            } if *t == table.internal_id => return Ok(true),
             ast::Expr::Column {
                 table: t,
                 column,
                 is_rowid_alias,
-                ..
+                database: _database,
             } if *t == table.internal_id => {
                 if *is_rowid_alias {
                     return Ok(true);
@@ -1965,6 +1980,7 @@ fn build_update_write_set_plan(
         },
         alias: None,
         implicit_column_name: None,
+        written_name: None,
         contains_aggregates: false,
         values_condition_type: None,
     });
@@ -2069,6 +2085,7 @@ fn update_from_set_result_columns(set_clauses: &[UpdateSetClause]) -> Vec<Result
             expr: set_clause.expr.as_ref().clone(),
             alias: Some(update_from_scratch_col_name(idx)),
             implicit_column_name: None,
+            written_name: None,
             contains_aggregates: false,
             values_condition_type: None,
         })
@@ -2361,30 +2378,31 @@ fn register_index_expression_usages_for_plan(
 ) -> Result<()> {
     table_references.reset_expression_index_usages();
 
-    let mut register = |expr: &ast::Expr| {
+    let mut register = |expr: &ast::Expr, where_term: Option<&WhereTerm>| {
         walk_expr(expr, &mut |part| {
-            table_references.register_expression_index_usage(part);
+            let whole_term = where_term.filter(|_| std::ptr::eq(part, expr));
+            table_references.register_expression_index_usage(part, whole_term);
             Ok(WalkControl::Continue)
         })
     };
 
     for rc in result_columns {
-        register(&rc.expr)?;
+        register(&rc.expr, None)?;
     }
     for (expr, _, _) in order_by {
-        register(expr)?;
+        register(expr, None)?;
     }
-    for where_term in where_clause {
-        register(&where_term.expr)?;
+    for where_term in where_clause.iter() {
+        register(&where_term.expr, Some(where_term))?;
     }
 
     if let Some(group_by) = group_by {
         for expr in &group_by.exprs {
-            register(expr)?;
+            register(expr, None)?;
         }
         if let Some(having) = &group_by.having {
             for expr in having {
-                register(expr)?;
+                register(expr, None)?;
             }
         }
     }
@@ -2644,13 +2662,16 @@ fn where_term_rejects_null_row(
         ast::Expr::InList {
             lhs,
             rhs: in_list_values,
-            ..
+            not: _not,
         } => !in_list_values.is_empty() && rejects(lhs),
 
         // `x NOT BETWEEN y AND z` can be TRUE for NULL x only when y or z is
         // NULL too, so it is enough that x rejects, or both bounds do.
         ast::Expr::Between {
-            lhs, start, end, ..
+            lhs,
+            start,
+            end,
+            not: _not,
         } => rejects(lhs) || (rejects(start) && rejects(end)),
 
         // NULL-propagating wrappers.
@@ -3193,8 +3214,8 @@ fn plan_unmatched_right_rows(
             params,
             resolver,
         )?;
-        // The main plan already checked the INDEXED BY index. The unmatched-row
-        // read follows the same hint, as in SQLite.
+        // The main plan already checked that the INDEXED BY index exists. The
+        // unmatched-row read follows the same hint, as in SQLite.
         if let Some(indexed) = &table.indexed {
             let forced_index = match indexed {
                 ast::Indexed::IndexedBy(name) => Some(
@@ -3204,6 +3225,16 @@ fn plan_unmatched_right_rows(
                 ),
                 ast::Indexed::NotIndexed => None,
             };
+            // The main plan can prove a partial index predicate with an ON
+            // term. This read has no ON terms, so it must prove the predicate
+            // again.
+            let forced_partial_index_unusable =
+                partial_index(forced_index.as_ref()).is_some_and(|index| {
+                    !can_use_partial_index(index, unmatched_table, &where_clause_for_unmatched_rows)
+                });
+            if forced_partial_index_unusable {
+                crate::bail_parse_error!("no query solution");
+            }
             keep_index_hint_candidates(
                 &mut constraints_for_unmatched_rows.candidates,
                 forced_index,
@@ -4025,13 +4056,19 @@ fn btree_search_operation(
 
 fn in_seek_source(in_expr: &Expr, affinity: Affinity) -> Result<InSeekSource> {
     match in_expr {
-        Expr::InList { rhs, .. } => Ok(InSeekSource::LiteralList {
+        Expr::InList {
+            rhs,
+            lhs: _lhs,
+            not: _not,
+        } => Ok(InSeekSource::LiteralList {
             values: rhs.iter().map(|e| *e.clone()).collect(),
             affinity,
         }),
         Expr::SubqueryResult {
             query_type: SubqueryType::In { cursor_id, .. },
-            ..
+            subquery_id: _subquery_id,
+            lhs: _lhs,
+            not_in: _not_in,
         } => Ok(InSeekSource::Subquery {
             cursor_id: *cursor_id,
         }),

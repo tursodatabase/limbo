@@ -48,10 +48,7 @@ use super::{
         AnalyzeCtx, Cost, IndexInfo,
     },
     join::JoinPlanningContext,
-    multi_index::{
-        consider_multi_index_intersection, consider_multi_index_union, MultiIndexBranchParams,
-        MultiIndexTableWork,
-    },
+    multi_index::{MultiIndexBranchParams, MultiIndexSearch, MultiIndexTableWork},
     order::{
         btree_access_order_consumed, subquery_intrinsic_order_consumed, ColumnTarget,
         EliminatesSortBy, OrderTarget, OrderTargetPurpose,
@@ -1145,22 +1142,24 @@ fn find_best_access_method_for_btree<'a>(
             return Ok(Some(best_access_method));
         }
 
-        if let Some(multi_idx_method) = consider_multi_index_union(
+        let multi_index_search = MultiIndexSearch {
             rhs_table,
+            lhs_mask,
             where_clause,
-            available_indexes,
             table_references,
+            available_indexes,
             subqueries,
             schema,
+            analyze_stats,
+            params,
+            resolver,
             input_cardinality,
             base_row_count,
-            params,
-            best_cost_with_filters,
-            lhs_mask,
-            analyze_stats,
-            resolver,
-            multi_index_work,
-        )? {
+            work: multi_index_work,
+        };
+        if let Some(multi_idx_method) =
+            multi_index_search.consider_multi_index_union(best_cost_with_filters)?
+        {
             replace_if_cheaper(
                 &mut best_access_method,
                 &mut best_cost_with_filters,
@@ -1174,22 +1173,9 @@ fn find_best_access_method_for_btree<'a>(
         if !has_two_local_constraint_terms(rhs_constraints, where_clause) {
             return Ok(Some(best_access_method));
         }
-        if let Some(multi_idx_and_method) = consider_multi_index_intersection(
-            rhs_table,
-            where_clause,
-            available_indexes,
-            table_references,
-            subqueries,
-            schema,
-            input_cardinality,
-            base_row_count,
-            params,
-            best_cost_with_filters,
-            lhs_mask,
-            analyze_stats,
-            resolver,
-            multi_index_work,
-        )? {
+        if let Some(multi_idx_and_method) =
+            multi_index_search.consider_multi_index_intersection(best_cost_with_filters)?
+        {
             replace_if_cheaper(
                 &mut best_access_method,
                 &mut best_cost_with_filters,
@@ -1808,14 +1794,18 @@ fn hash_keys_cover_unique_build_key(
             ast::Expr::Column {
                 table,
                 is_rowid_alias,
-                ..
+                database: _database,
+                column: _column,
             } if *table == build_table.internal_id => {
                 if *is_rowid_alias {
                     return true;
                 }
                 join_key_indices.push(join_key.where_clause_idx);
             }
-            ast::Expr::RowId { table, .. } if *table == build_table.internal_id => return true,
+            ast::Expr::RowId {
+                table,
+                database: _database,
+            } if *table == build_table.internal_id => return true,
             _ => {}
         }
     }

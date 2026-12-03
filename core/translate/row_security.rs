@@ -27,8 +27,9 @@ use crate::{
     translate::{
         emitter::{with_columns_in_registers, Resolver},
         expr::{
-            bind_and_rewrite_expr, translate_expr, translate_expr_no_constant_opt, walk_expr,
-            walk_expr_mut, BindingBehavior, NoConstantOptReason, WalkControl,
+            bind_and_rewrite_expr, translate_expr, translate_expr_no_constant_opt,
+            validate_function_tail, walk_expr, walk_expr_mut, BindScope, NoConstantOptReason,
+            WalkControl,
         },
         plan::{JoinInfo, JoinOrigin, JoinedTable, TableReferences, WhereTerm, WhereTermOrigin},
         planner::break_predicate_at_and_boundaries,
@@ -491,9 +492,8 @@ fn bind_policy_expr(
     bind_and_rewrite_expr(
         &mut expr,
         Some(&mut table_references),
-        None,
+        &BindScope::default(),
         resolver,
-        BindingBehavior::ResultColumnsNotAllowed,
     )?;
     Ok(expr)
 }
@@ -524,9 +524,8 @@ fn compute_scalar_selects_once(
         bind_and_rewrite_expr(
             &mut value,
             Some(table_references),
-            None,
+            &BindScope::default(),
             resolver,
-            BindingBehavior::ResultColumnsNotAllowed,
         )?;
         let register = program.alloc_register();
         program.emit_once_per_statement(|program| {
@@ -830,10 +829,29 @@ fn prepare_policy_expr(
             ast::Expr::Variable(_) => {
                 bail_parse_error!("there is no parameter $1")
             }
-            ast::Expr::FunctionCall { name, args, .. } => {
+            ast::Expr::FunctionCall {
+                name,
+                args,
+                distinctness: _distinctness,
+                order_by,
+                within_group: _within_group,
+                filter_over,
+            } => {
                 check_policy_function(name.as_str(), args.len(), resolver)?;
+                // Reject FILTER, OVER and ORDER BY on a scalar function now. Otherwise
+                // CREATE POLICY succeeds and every later statement on the table fails.
+                validate_function_tail(
+                    name.as_str(),
+                    args.len(),
+                    filter_over,
+                    !order_by.is_empty(),
+                    &resolver.catalog,
+                )?;
             }
-            ast::Expr::FunctionCallStar { name, .. } => {
+            ast::Expr::FunctionCallStar {
+                name,
+                filter_over: _filter_over,
+            } => {
                 check_policy_function(name.as_str(), 0, resolver)?;
             }
             _ => {}

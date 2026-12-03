@@ -920,6 +920,34 @@ test cast-bool-to-jsonb {
 @sqlstate 42846
 expect error {}
 
+# A cast to an array of json reads each element as json input.
+test cast-text-literal-to-json-array {
+    SELECT array_length('{"[1]","2"}'::json[], 1);
+}
+expect {
+    2
+}
+
+test cast-text-literal-to-json-array-checks-the-elements {
+    SELECT '{"[1]","x"}'::json[];
+}
+@sqlstate 22P02
+expect error {}
+
+# A cast to an array of jsonb reads each element as jsonb input.
+test cast-text-literal-to-jsonb-array {
+    SELECT array_length('{"[1]","2"}'::jsonb[], 1);
+}
+expect {
+    2
+}
+
+test cast-text-literal-to-jsonb-array-checks-the-elements {
+    SELECT '{"[1]","x"}'::jsonb[];
+}
+@sqlstate 22P02
+expect error {}
+
 test cast-text-literal-to-uuid {
     SELECT 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid;
 }
@@ -1159,15 +1187,12 @@ test cast-enum-to-int4 {
 @sqlstate 42846
 expect error {}
 
-@compat-gap "cast:int4 -> anyenum"
 test cast-int4-to-enum {
     CREATE TYPE mood AS ENUM ('sad', 'happy');
     SELECT 1::mood;
 }
 @sqlstate 42846
 expect error {}
-@sqlstate 22P02
-expect @tursopg error {}
 
 # Domains.
 
@@ -2628,7 +2653,6 @@ expect {
     happy
 }
 
-@compat-gap "cast:int4 -> anyenum"
 test assign-int4-to-enum-column {
     CREATE TYPE mood AS ENUM ('sad', 'happy');
     CREATE TABLE t (c mood);
@@ -2637,8 +2661,6 @@ test assign-int4-to-enum-column {
 }
 @sqlstate 42804
 expect error {}
-@sqlstate 22P02
-expect @tursopg error {}
 
 test assign-enum-to-text-column {
     CREATE TYPE mood AS ENUM ('sad', 'happy');
@@ -2650,7 +2672,6 @@ expect {
     happy
 }
 
-@compat-gap "cast:anyenum -> int4"
 test assign-enum-to-int4-column {
     CREATE TYPE mood AS ENUM ('sad', 'happy');
     CREATE TABLE t (c int);
@@ -2659,8 +2680,6 @@ test assign-enum-to-int4-column {
 }
 @sqlstate 42804
 expect error {}
-@sqlstate 23000
-expect @tursopg error {}
 
 test assign-int4-to-domain-column {
     CREATE DOMAIN posint AS int CHECK (VALUE > 0);

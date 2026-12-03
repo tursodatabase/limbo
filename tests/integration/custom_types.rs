@@ -7,6 +7,142 @@ mod tests {
     use turso_core::SessionRole;
     use turso_sqlite::SqliteDialect;
 
+    fn enum_database(mvcc: bool, create_type: &str) -> TempDatabase {
+        let db = TempDatabase::builder()
+            .with_opts(turso_core::DatabaseOpts::new().with_custom_types(true))
+            .with_mvcc(mvcc)
+            .build();
+        let conn = db.connect_limbo();
+        conn.execute(create_type).unwrap();
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, m mood) STRICT")
+            .unwrap();
+        conn.execute("CREATE INDEX t_m ON t (m)").unwrap();
+        conn.execute("INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+            .unwrap();
+        db
+    }
+
+    fn labels_in_order(conn: &Arc<turso_core::Connection>) -> Vec<String> {
+        let rows: Vec<(String,)> = conn.exec_rows("SELECT m FROM t ORDER BY m, id");
+        rows.into_iter().map(|(label,)| label).collect()
+    }
+
+    fn integrity_check(conn: &Arc<turso_core::Connection>) -> Vec<String> {
+        let rows: Vec<(String,)> = conn.exec_rows("PRAGMA integrity_check");
+        rows.into_iter().map(|(line,)| line).collect()
+    }
+
+    #[test]
+    fn a_text_that_is_not_a_label_fails_with_the_type_and_the_label() {
+        let db = enum_database(false, "CREATE TYPE mood AS ENUM ('a', 'b', 'c')");
+        let conn = db.connect_limbo();
+        let error = conn.execute("INSERT INTO t VALUES (4, 'd')").unwrap_err();
+        let turso_core::LimboError::InvalidEnumLabel(invalid) = error else {
+            panic!("expected an invalid enum label, got {error:?}");
+        };
+        assert_eq!(
+            (invalid.type_name.as_str(), invalid.label.as_str()),
+            ("mood", "d")
+        );
+    }
+
+    #[test]
+    fn two_databases_with_one_enum_identity_keep_their_own_order() {
+        for mvcc in [false, true] {
+            let forward = enum_database(
+                mvcc,
+                "CREATE TYPE mood AS ENUM ('a' = 1, 'b' = 2, 'c' = 3) IDENTITY 7",
+            );
+            let backward = enum_database(
+                mvcc,
+                "CREATE TYPE mood AS ENUM ('c' = 3, 'b' = 2, 'a' = 1) IDENTITY 7",
+            );
+            let (forward, backward) = (forward.connect_limbo(), backward.connect_limbo());
+            assert_eq!(labels_in_order(&forward), ["a", "b", "c"], "mvcc={mvcc}");
+            assert_eq!(labels_in_order(&backward), ["c", "b", "a"], "mvcc={mvcc}");
+            let above_a: Vec<(i64,)> =
+                forward.exec_rows("SELECT id FROM t WHERE m > 'a' ORDER BY id");
+            assert_eq!(above_a, [(2,), (3,)], "mvcc={mvcc}");
+            let above_c: Vec<(i64,)> =
+                backward.exec_rows("SELECT id FROM t WHERE m > 'c' ORDER BY id");
+            assert_eq!(above_c, [(1,), (2,)], "mvcc={mvcc}");
+            forward.execute("INSERT INTO t VALUES (4, 'a')").unwrap();
+            backward.execute("INSERT INTO t VALUES (4, 'a')").unwrap();
+            assert_eq!(integrity_check(&forward), ["ok"], "mvcc={mvcc}");
+            assert_eq!(integrity_check(&backward), ["ok"], "mvcc={mvcc}");
+        }
+    }
+
+    #[test]
+    fn two_copies_of_an_enum_that_were_altered_apart_keep_their_own_order() {
+        for mvcc in [false, true] {
+            let one = enum_database(
+                mvcc,
+                "CREATE TYPE mood AS ENUM ('a' = 1, 'b' = 2, 'c' = 3) IDENTITY 9",
+            );
+            let two = enum_database(
+                mvcc,
+                "CREATE TYPE mood AS ENUM ('a' = 1, 'b' = 2, 'c' = 3) IDENTITY 9",
+            );
+            let (one, two) = (one.connect_limbo(), two.connect_limbo());
+            one.execute("ALTER TYPE mood ADD VALUE 'x' BEFORE 'a'")
+                .unwrap();
+            one.execute("INSERT INTO t VALUES (4, 'x'), (5, 'x')")
+                .unwrap();
+            two.execute("ALTER TYPE mood ADD VALUE 'y' AFTER 'c'")
+                .unwrap();
+            two.execute("INSERT INTO t VALUES (4, 'y'), (5, 'y')")
+                .unwrap();
+            two.execute("ALTER TYPE mood ADD VALUE 'w' BEFORE 'b'")
+                .unwrap();
+            two.execute("INSERT INTO t VALUES (6, 'w')").unwrap();
+            one.execute("INSERT INTO t VALUES (6, 'c')").unwrap();
+            assert_eq!(
+                labels_in_order(&one),
+                ["x", "x", "a", "b", "c", "c"],
+                "mvcc={mvcc}"
+            );
+            assert_eq!(
+                labels_in_order(&two),
+                ["a", "w", "b", "c", "y", "y"],
+                "mvcc={mvcc}"
+            );
+            let below_a: Vec<(i64,)> = one.exec_rows("SELECT id FROM t WHERE m < 'a' ORDER BY id");
+            assert_eq!(below_a, [(4,), (5,)], "mvcc={mvcc}");
+            one.execute("DELETE FROM t WHERE id = 4").unwrap();
+            two.execute("DELETE FROM t WHERE id = 4").unwrap();
+            assert_eq!(integrity_check(&one), ["ok"], "mvcc={mvcc}");
+            assert_eq!(integrity_check(&two), ["ok"], "mvcc={mvcc}");
+        }
+    }
+
+    #[test]
+    fn a_label_added_after_a_rolled_back_one_is_found_through_an_index() {
+        for mvcc in [false, true] {
+            let db = enum_database(
+                mvcc,
+                "CREATE TYPE mood AS ENUM ('a' = 1, 'b' = 2, 'c' = 3) IDENTITY 11",
+            );
+            let conn = db.connect_limbo();
+            conn.execute("BEGIN").unwrap();
+            conn.execute("ALTER TYPE mood ADD VALUE 'x' BEFORE 'b'")
+                .unwrap();
+            conn.execute("INSERT INTO t VALUES (7, 'x')").unwrap();
+            conn.execute("ROLLBACK").unwrap();
+            conn.execute("ALTER TYPE mood ADD VALUE 'y' BEFORE 'b'")
+                .unwrap();
+            conn.execute("INSERT INTO t VALUES (7, 'y')").unwrap();
+            let through_the_index: Vec<(i64, String)> =
+                conn.exec_rows("SELECT id, m FROM t INDEXED BY t_m WHERE m = 'y'");
+            assert_eq!(through_the_index, [(7, "y".to_string())], "mvcc={mvcc}");
+            let in_order: Vec<(String,)> =
+                conn.exec_rows("SELECT m FROM t INDEXED BY t_m ORDER BY m, id");
+            let in_order: Vec<String> = in_order.into_iter().map(|(label,)| label).collect();
+            assert_eq!(in_order, ["a", "y", "b", "c"], "mvcc={mvcc}");
+            assert_eq!(integrity_check(&conn), ["ok"], "mvcc={mvcc}");
+        }
+    }
+
     #[test]
     fn builtin_types_read_as_the_kind_their_decode_gives() {
         let db = TempDatabase::builder()
@@ -311,37 +447,6 @@ mod tests {
     /// a database. Without this, SELECT returns raw encoded values and PRAGMA
     /// list_types omits user-defined types.
     #[test]
-    fn test_create_type_as_enum_is_refused_as_not_supported() {
-        let opts = turso_core::DatabaseOpts::new().with_custom_types(true);
-        let db = TempDatabase::builder().with_opts(opts).build();
-        let conn = db.connect_limbo();
-        let error = conn
-            .execute("CREATE TYPE mood AS ENUM ('sad' = 3, 'ok')")
-            .unwrap_err();
-        let turso_core::LimboError::Dialect(error) = error else {
-            panic!("expected a dialect error, got {error:?}");
-        };
-        assert_eq!(error.code, "0A000");
-        assert_eq!(
-            error.message,
-            "CREATE TYPE ... AS ENUM is not supported yet"
-        );
-    }
-
-    #[test]
-    fn test_refused_create_type_as_enum_leaves_the_transaction_usable() {
-        let opts = turso_core::DatabaseOpts::new().with_custom_types(true);
-        let db = TempDatabase::builder().with_opts(opts).build();
-        let conn = db.connect_limbo();
-        conn.execute("BEGIN").unwrap();
-        conn.execute("CREATE TYPE mood AS ENUM ('sad')")
-            .unwrap_err();
-        conn.execute("CREATE TABLE t(x)").unwrap();
-        conn.execute("COMMIT").unwrap();
-        conn.execute("INSERT INTO t VALUES (1)").unwrap();
-    }
-
-    #[test]
     fn test_custom_types_persist_across_reopen() {
         let temp_dir = TempDir::new().unwrap();
         let path = temp_dir.path().join("custom_types_reopen.db");
@@ -386,6 +491,120 @@ mod tests {
 
             conn.close().unwrap();
         }
+    }
+
+    /// The types table declares `name TEXT PRIMARY KEY`, so SQLite expects
+    /// its automatic index in `sqlite_schema` with one entry per type, after
+    /// each CREATE and DROP of a type or domain.
+    #[test]
+    fn test_types_table_has_its_primary_key_index() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("types_table_index.db");
+        {
+            let db = TempDatabase::new_with_existent_with_opts(
+                &path,
+                turso_core::DatabaseOpts::new().with_custom_types(true),
+            );
+            let conn = db.connect_limbo();
+            for sql in [
+                "CREATE DOMAIN pos AS integer CHECK (value > 0)",
+                "CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100",
+                "CREATE DOMAIN short AS text",
+                "DROP DOMAIN pos",
+                "DROP TYPE cents",
+                "CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100",
+            ] {
+                conn.execute(sql).unwrap();
+            }
+            conn.close().unwrap();
+        }
+        let sqlite = rusqlite::Connection::open(&path).unwrap();
+        let index_names: Vec<String> = sqlite
+            .prepare("SELECT name FROM sqlite_schema WHERE type = 'index'")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            index_names,
+            vec!["sqlite_autoindex___turso_internal_types_1"]
+        );
+        let integrity: String = sqlite
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        for (name, count) in [("pos", 0), ("cents", 1), ("short", 1)] {
+            let found: i64 = sqlite
+                .query_row(
+                    "SELECT count(*) FROM __turso_internal_types WHERE name = ?1",
+                    [name],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(found, count, "{name}");
+        }
+    }
+
+    /// The index of the types table keeps names unique even for a row that
+    /// the schema of the connection does not know.
+    #[test]
+    fn test_create_type_fails_when_types_table_has_its_name() {
+        let db = TempDatabase::builder()
+            .with_opts(turso_core::DatabaseOpts::new().with_custom_types(true))
+            .build();
+        let conn = db.connect_limbo();
+        conn.execute("CREATE DOMAIN a AS integer").unwrap();
+        conn.start_nested();
+        let stmt = conn.prepare("UPDATE __turso_internal_types SET name = 'b'");
+        conn.end_nested();
+        stmt.unwrap().run_ignore_rows().unwrap();
+
+        let err = conn.execute("CREATE DOMAIN b AS text").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("UNIQUE constraint failed: __turso_internal_types.name"),
+            "{err}"
+        );
+        let rows: Vec<(String,)> = conn.exec_rows("SELECT name FROM __turso_internal_types");
+        assert_eq!(rows, vec![("b".to_string(),)]);
+        let integrity: Vec<(String,)> = conn.exec_rows("PRAGMA integrity_check");
+        assert_eq!(integrity, vec![("ok".to_string(),)]);
+    }
+
+    /// A types table that an older version created has no index. Types are
+    /// still created and dropped in it, and the file stays as it was.
+    #[test]
+    fn test_types_table_without_index_from_older_version() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("types_table_without_index.db");
+        // Write the file with SQLite and not with Turso: SQLite cannot update
+        // the page checksums that Turso writes with the `checksum` feature.
+        // SQLite makes the index of a PRIMARY KEY, so create the table without
+        // it and then change its SQL to what older versions wrote.
+        {
+            let sqlite = rusqlite::Connection::open(&path).unwrap();
+            sqlite
+                .execute_batch(
+                    "CREATE TABLE __turso_internal_types(name TEXT, sql TEXT);
+                     INSERT INTO __turso_internal_types
+                      VALUES ('pos', 'CREATE DOMAIN pos AS integer');
+                     PRAGMA writable_schema = ON;
+                     UPDATE sqlite_schema
+                      SET sql = 'CREATE TABLE __turso_internal_types(name TEXT PRIMARY KEY, sql TEXT)'
+                      WHERE name = '__turso_internal_types';",
+                )
+                .unwrap();
+        }
+        let db = TempDatabase::new_with_existent_with_opts(
+            &path,
+            turso_core::DatabaseOpts::new().with_custom_types(true),
+        );
+        let conn = db.connect_limbo();
+        conn.execute("CREATE DOMAIN neg AS integer").unwrap();
+        conn.execute("DROP DOMAIN pos").unwrap();
+        let rows: Vec<(String,)> = conn.exec_rows("SELECT name FROM __turso_internal_types");
+        assert_eq!(rows, vec![("neg".to_string(),)]);
     }
 
     /// Indexes on custom-type columns must keep their order after reopening:

@@ -14,7 +14,7 @@ use crate::IO;
 use crate::{
     schema::{Column, Index, Schema, Table, Trigger, Type},
     types::{Value, ValueType},
-    LimboError, OpenFlags, Result,
+    EncryptionOpts, LimboError, OpenFlags, Result,
 };
 use either::Either;
 use rustc_hash::FxHashMap as HashMap;
@@ -1022,6 +1022,22 @@ impl<'a> OpenOptions<'a> {
         Ok(opts)
     }
 
+    pub fn encryption_opts(&self) -> Result<Option<EncryptionOpts>> {
+        match (&self.cipher, &self.hexkey) {
+            (Some(cipher), Some(hexkey)) => Ok(Some(EncryptionOpts {
+                cipher: cipher.clone(),
+                hexkey: hexkey.clone(),
+            })),
+            (Some(_), None) => Err(LimboError::InvalidArgument(
+                "hexkey is required when cipher is provided".to_string(),
+            )),
+            (None, Some(_)) => Err(LimboError::InvalidArgument(
+                "cipher is required when hexkey is provided".to_string(),
+            )),
+            (None, None) => Ok(None),
+        }
+    }
+
     pub fn get_flags(&self) -> Result<OpenFlags> {
         // Only use modeof if we're in a mode that can create files
         if self.mode != OpenMode::ReadWriteCreate && self.modeof.is_some() {
@@ -1416,14 +1432,14 @@ pub fn parse_pragma_bool(expr: &Expr) -> Result<bool> {
     ))
 }
 
-/// Extract column name from an expression (e.g., for SELECT clauses)
-pub fn extract_column_name_from_expr(expr: impl AsRef<ast::Expr>) -> Option<String> {
-    match expr.as_ref() {
-        ast::Expr::Id(name) => Some(name.as_str().to_string()),
-        ast::Expr::DoublyQualified(_, _, name) | ast::Expr::Qualified(_, name) => {
-            Some(normalize_ident(name.as_str()))
-        }
-        _ => None,
+/// Extract column name from an expression (e.g., for SELECT clauses).
+/// Like SQLite's sqlite3ColumnsFromExprList(), it looks through parentheses
+/// and COLLATE, so `(x)` and `x COLLATE nocase` are named x.
+pub fn extract_column_name_from_expr(expr: &ast::Expr) -> Option<String> {
+    let name = crate::translate::expr::column_reference_name(expr)?;
+    match crate::translate::expr::skip_parens_and_collate(expr) {
+        ast::Expr::Id(_) => Some(name.as_str().to_string()),
+        _ => Some(normalize_ident(name.as_str())),
     }
 }
 
@@ -1708,6 +1724,7 @@ pub fn visit_stmt<V: AstVisitor>(stmt: &ast::Stmt, visitor: &mut V) -> Result<()
             ..
         } => visit_select(select, visitor)?,
         ast::Stmt::AlterTable(_)
+        | ast::Stmt::AlterType { .. }
         | ast::Stmt::Analyze { .. }
         | ast::Stmt::Begin { .. }
         | ast::Stmt::Commit { .. }
@@ -2077,14 +2094,26 @@ pub fn validate_select_for_views(
         match expr {
             ast::Expr::FunctionCall {
                 name,
+                args,
                 order_by,
                 filter_over,
                 ..
             } if !order_by.is_empty() && filter_over.over_clause.is_some() => {
-                crate::bail_parse_error!(
-                    "ORDER BY may not be used with non-aggregate {}()",
-                    name.as_str()
-                );
+                // SQLite gives this message for each function. The error
+                // has its own kind when the function is not an aggregate.
+                return match crate::translate::expr::validate_function_tail(
+                    name.as_str(),
+                    args.len(),
+                    filter_over,
+                    true,
+                    &resolver.catalog,
+                ) {
+                    Err(err @ LimboError::InvalidFunctionType { .. }) => Err(err),
+                    _ => Err(LimboError::ParseError(format!(
+                        "ORDER BY may not be used with non-aggregate {}()",
+                        name.as_str()
+                    ))),
+                };
             }
             ast::Expr::Subquery(subquery) | ast::Expr::Exists(subquery) => {
                 visit_select(
@@ -2532,6 +2561,41 @@ pub mod tests {
         let opts = OpenOptions::parse(uri).unwrap();
         assert_eq!(opts.path, "/home/user/db.sqlite");
         assert_eq!(opts.authority, None);
+    }
+
+    #[test]
+    fn test_uri_encryption_opts_none() {
+        for uri in ["test.db", "file:test.db?mode=ro"] {
+            let opts = OpenOptions::parse(uri).unwrap();
+            assert!(opts.encryption_opts().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn test_uri_encryption_opts_pair() {
+        let opts = OpenOptions::parse("file:test.db?cipher=aegis%32%35%36&hexkey=0011%32%32%33%33")
+            .unwrap();
+        let encryption_opts = opts.encryption_opts().unwrap().unwrap();
+        assert_eq!(encryption_opts.cipher, "aegis256");
+        assert_eq!(encryption_opts.hexkey, "00112233");
+    }
+
+    #[test]
+    fn test_uri_encryption_opts_incomplete() {
+        for (uri, expected) in [
+            (
+                "file:test.db?cipher=aegis256",
+                "hexkey is required when cipher is provided",
+            ),
+            (
+                "file:test.db?hexkey=00112233",
+                "cipher is required when hexkey is provided",
+            ),
+        ] {
+            let opts = OpenOptions::parse(uri).unwrap();
+            let err = opts.encryption_opts().unwrap_err();
+            assert!(matches!(err, LimboError::InvalidArgument(ref message) if message == expected));
+        }
     }
 
     #[test]

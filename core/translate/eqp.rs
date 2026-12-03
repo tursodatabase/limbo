@@ -947,7 +947,7 @@ pub fn program_plan_json(program: &Program) -> String {
     let nodes = top.key("nodes");
     nodes.push('[');
     let mut first = true;
-    for (insn, _) in &program.insns {
+    for insn in &program.insns {
         let Insn::Explain { p1, p2, detail } = insn else {
             continue;
         };

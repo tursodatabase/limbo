@@ -13,6 +13,7 @@ use crate::translate::emitter::{Resolver, TranslateCtx};
 use crate::translate::expr::expr_type::{
     type_of, without_domain, without_wrappers, BuiltinType, ExprType, TypeEnv,
 };
+use crate::translate::expr::BindScope;
 use crate::translate::expr::{
     custom_operator_call, emit_operator_call_on_registers,
     expr_contains_nondeterministic_scalar_function, translate_expr, translate_expr_no_constant_opt,
@@ -107,6 +108,7 @@ pub fn plan_windows(
     plan: &mut SelectPlan,
     resolver: &Resolver,
     connection: &Arc<Connection>,
+    scope: &BindScope,
     windows: &mut Vec<Window>,
 ) -> crate::Result<()> {
     // Remove named windows that are not referenced by any function, as they can be ignored.
@@ -120,7 +122,7 @@ pub fn plan_windows(
         );
     }
 
-    prepare_window_subquery(program, plan, resolver, connection, windows, 0)
+    prepare_window_subquery(program, plan, resolver, connection, scope, windows, 0)
 }
 
 /// Plans the subquery of the first window in `windows`, and the subqueries of
@@ -135,6 +137,7 @@ fn prepare_window_subquery(
     outer_plan: &mut SelectPlan,
     resolver: &Resolver,
     connection: &Arc<Connection>,
+    scope: &BindScope,
     windows: &mut Vec<Window>,
     processed_window_count: usize,
 ) -> crate::Result<()> {
@@ -143,7 +146,7 @@ fn prepare_window_subquery(
         // raw subquery expressions pushed down from outer window layers.
         // Plan them now so they become SubqueryResult nodes with entries in
         // non_from_clause_subqueries.
-        plan_subqueries_from_select_plan(program, outer_plan, resolver, connection)?;
+        plan_subqueries_from_select_plan(program, outer_plan, resolver, connection, scope)?;
         return Ok(());
     }
 
@@ -162,6 +165,7 @@ fn prepare_window_subquery(
         &mut inner_plan,
         resolver,
         connection,
+        scope,
         windows,
         processed_window_count + 1,
     )?;
@@ -273,6 +277,7 @@ fn split_window_layer(
             expr: Expr::Literal(Literal::Numeric("0".to_string())),
             alias: None,
             implicit_column_name: None,
+            written_name: None,
             contains_aggregates: false,
             values_condition_type: None,
         });
@@ -499,9 +504,10 @@ fn rewrite_expr_referencing_current_window(
         Expr::FunctionCall {
             args,
             order_by,
-            within_group: _,
+            within_group: _within_group,
             filter_over,
-            ..
+            name: _name,
+            distinctness: _distinctness,
         } => {
             let evaluate_args_after_buffer = window_function_uses_subtypes(func);
             for arg in args.iter_mut() {
@@ -517,7 +523,10 @@ fn rewrite_expr_referencing_current_window(
             );
             filter_over
         }
-        Expr::FunctionCallStar { filter_over, .. } => filter_over,
+        Expr::FunctionCallStar {
+            filter_over,
+            name: _name,
+        } => filter_over,
         _ => unreachable!("only functions can reference windows"),
     };
 
@@ -636,6 +645,7 @@ fn push_new_subquery_column(
         expr: subquery_expr,
         alias: None,
         implicit_column_name: None,
+        written_name: None,
         contains_aggregates,
         values_condition_type: None,
     });
@@ -2028,7 +2038,12 @@ fn collect_expressions_referencing_subquery<'a>(
                             return Ok(WalkControl::SkipChildren);
                         }
                     }
-                    Expr::Column { column, table, .. } => {
+                    Expr::Column {
+                        column,
+                        table,
+                        database: _database,
+                        is_rowid_alias: _is_rowid_alias,
+                    } => {
                         turso_assert_eq!(
                             table,
                             subquery_id,
@@ -2138,7 +2153,12 @@ fn emit_load_order_by_columns(
         // here by copying the values into an array of registers.
         for (i, (expr, _, _)) in window.order_by.iter().enumerate() {
             match expr {
-                Expr::Column { column, .. } => {
+                Expr::Column {
+                    column,
+                    database: _database,
+                    table: _table,
+                    is_rowid_alias: _is_rowid_alias,
+                } => {
                     program.emit_insn(Insn::Copy {
                         src_reg: registers.src_columns_start + column,
                         dst_reg: reg_new_order_by_columns_start + i,
@@ -2728,7 +2748,7 @@ fn emit_window_range_test(
             reg2,
             target_pc,
             crate::vdbe::insn::CmpInsFlags::default(),
-            collation,
+            collation.clone(),
         );
     }
     if let Some(call) = &type_arithmetic {
@@ -3399,8 +3419,18 @@ fn emit_function_step(
         }
         let acc_reg = acc_start + i;
         let args: Vec<Expr> = match func.current_expr() {
-            Expr::FunctionCall { args, .. } => args.iter().map(|a| (**a).clone()).collect(),
-            Expr::FunctionCallStar { .. } => vec![],
+            Expr::FunctionCall {
+                args,
+                name: _name,
+                distinctness: _distinctness,
+                order_by: _order_by,
+                within_group: _within_group,
+                filter_over: _filter_over,
+            } => args.iter().map(|a| (**a).clone()).collect(),
+            Expr::FunctionCallStar {
+                name: _name,
+                filter_over: _filter_over,
+            } => vec![],
             _ => unreachable!("window functions are FunctionCall or FunctionCallStar expressions"),
         };
 
@@ -3553,8 +3583,18 @@ fn emit_function_inverse(
     for (i, func) in window.functions.iter().enumerate() {
         let acc_reg = acc_start + i;
         let args: Vec<Expr> = match func.current_expr() {
-            Expr::FunctionCall { args, .. } => args.iter().map(|a| (**a).clone()).collect(),
-            Expr::FunctionCallStar { .. } => vec![],
+            Expr::FunctionCall {
+                args,
+                name: _name,
+                distinctness: _distinctness,
+                order_by: _order_by,
+                within_group: _within_group,
+                filter_over: _filter_over,
+            } => args.iter().map(|a| (**a).clone()).collect(),
+            Expr::FunctionCallStar {
+                name: _name,
+                filter_over: _filter_over,
+            } => vec![],
             _ => unreachable!("window functions are FunctionCall or FunctionCallStar expressions"),
         };
 
@@ -3672,7 +3712,14 @@ fn emit_lag_lead_lookup(
         let result_reg = acc_result_start + i;
 
         let args: Vec<&Expr> = match func.current_expr() {
-            Expr::FunctionCall { args, .. } => args.iter().map(|a| a.as_ref()).collect(),
+            Expr::FunctionCall {
+                args,
+                name: _name,
+                distinctness: _distinctness,
+                order_by: _order_by,
+                within_group: _within_group,
+                filter_over: _filter_over,
+            } => args.iter().map(|a| a.as_ref()).collect(),
             _ => unreachable!("lag / lead are always Expr::FunctionCall"),
         };
 
@@ -3809,7 +3856,14 @@ fn emit_first_value_nth_value_lookup(
         let result_reg = acc_result_start + i;
 
         let args: Vec<&Expr> = match func.current_expr() {
-            Expr::FunctionCall { args, .. } => args.iter().map(|a| a.as_ref()).collect(),
+            Expr::FunctionCall {
+                args,
+                name: _name,
+                distinctness: _distinctness,
+                order_by: _order_by,
+                within_group: _within_group,
+                filter_over: _filter_over,
+            } => args.iter().map(|a| a.as_ref()).collect(),
             _ => unreachable!("first_value / nth_value are always Expr::FunctionCall"),
         };
         let arg_value_col = match args.first() {

@@ -2,7 +2,7 @@ use crate::ast::SortOrder;
 use crate::translate::collate::CollationSeq;
 use crate::vdbe::{
     builder::CursorType,
-    insn::{ClearBtreeCount, IntegrityCkData, RegisterOrLiteral, SorterOpenData},
+    insn::{ClearBtreeCount, IntegrityCkData, RegisterOrLiteral, SorterOpenData, TypeText},
 };
 use crate::HashSet;
 
@@ -40,9 +40,9 @@ impl ExplainInfo {
             .map(|(_, comment)| *comment)
     }
 
-    pub(crate) fn build_ephemeral_cursors(&mut self, insns: &[(Insn, usize)]) {
+    pub(crate) fn build_ephemeral_cursors(&mut self, insns: &[Insn]) {
         self.ephemeral_cursors.clear();
-        for (insn, _) in insns {
+        for insn in insns {
             match insn {
                 Insn::OpenEphemeral { cursor_id, .. } => {
                     self.ephemeral_cursors.insert(*cursor_id);
@@ -812,13 +812,14 @@ pub fn insn_to_row(
                 array_reg,
                 index_reg,
                 dest,
+                subscript,
             } => (
                 "ArrayElement",
                 *array_reg as i64,
                 *index_reg as i64,
                 *dest as i64,
                 Value::build_text(""),
-                0,
+                subscript.is_some() as i64,
                 String::new(),
             ),
             Insn::ArrayLength { reg, dest } => (
@@ -1532,9 +1533,10 @@ pub fn insn_to_row(
                             SortOrder::Asc => "",
                             SortOrder::Desc => "-",
                         };
-                        let coll_str = match *collation {
-                            CollationSeq::BINARY => format!("{sign}B"),
-                            coll => format!("{sign}{coll}"),
+                        let coll_str = if *collation == CollationSeq::BINARY {
+                            format!("{sign}B")
+                        } else {
+                            format!("{sign}{collation}")
                         };
                         match nulls {
                             Some(crate::ast::NullsOrder::First) => format!("{coll_str} NF"),
@@ -1676,14 +1678,14 @@ pub fn insn_to_row(
                 0,
                 if func.arg_count == 0 {
                     format!("r[{dest}]=func()")
-                } else if *start_reg == *start_reg + func.arg_count - 1 {
+                } else if func.arg_count == 1 {
                     format!("r[{dest}]=func(r[{start_reg}])")
                 } else {
                     format!(
                         "r[{}]=func(r[{}..{}])",
                         dest,
                         start_reg,
-                        start_reg + func.arg_count - 1
+                        *start_reg as usize + func.arg_count - 1
                     )
                 },
             ),
@@ -2041,23 +2043,19 @@ pub fn insn_to_row(
                 0,
                 format!("DROP SCHEMA id={}", namespace.as_u32()),
             ),
-            Insn::SequenceComputeNext {
-                db,
-                namespace: _,
-                seq_name,
-                in_value_reg,
-                in_is_called_reg,
-                was_empty_reg,
-                out_value_reg,
-            } => (
+            Insn::SequenceComputeNext { data } => (
                 "SequenceComputeNext",
-                *db as i64,
+                data.db as i64,
                 0,
-                *out_value_reg as i64,
-                Value::build_text(seq_name.clone()),
+                data.out_value_reg as i64,
+                Value::build_text(data.seq_name.clone()),
                 0,
                 format!(
-                    "r[{out_value_reg}] = next(r[{in_value_reg}], is_called=r[{in_is_called_reg}], empty=r[{was_empty_reg}])"
+                    "r[{}] = next(r[{}], is_called=r[{}], empty=r[{}])",
+                    data.out_value_reg,
+                    data.in_value_reg,
+                    data.in_is_called_reg,
+                    data.was_empty_reg
                 ),
             ),
             Insn::SetSequenceCurrval {
@@ -2137,15 +2135,26 @@ pub fn insn_to_row(
                     "commit inner tx; r[{status_reg}] = 0=Ok | 1=ConflictRetry"
                 ),
             ),
-            Insn::AddType { db, sql } => (
-                "AddType",
-                *db as i64,
-                0,
-                0,
-                Value::build_text(sql.clone()),
-                0,
-                "ADD TYPE".to_string(),
-            ),
+            Insn::AddType { db, sql } => match sql {
+                TypeText::Literal(sql) => (
+                    "AddType",
+                    *db as i64,
+                    0,
+                    0,
+                    Value::build_text(sql.clone()),
+                    0,
+                    "ADD TYPE".to_string(),
+                ),
+                TypeText::Register(reg) => (
+                    "AddType",
+                    *db as i64,
+                    *reg as i64,
+                    0,
+                    Value::Null,
+                    0,
+                    format!("ADD TYPE r[{reg}]"),
+                ),
+            },
             Insn::CatalogApply {
                 db,
                 apply,
@@ -2603,19 +2612,14 @@ pub fn insn_to_row(
                 0,
                 format!("affinity(r[{}]={:?})", *reg, affinity),
             ),
-            Insn::RenameTable {
-                db: _,
-                namespace: _,
-                from,
-                to,
-            } => (
+            Insn::RenameTable { data } => (
                 "RenameTable",
                 0,
                 0,
                 0,
                 Value::build_text(""),
                 0,
-                format!("rename_table({from}, {to})"),
+                format!("rename_table({}, {})", data.from, data.to),
             ),
             Insn::DropColumn {
                 db: _,

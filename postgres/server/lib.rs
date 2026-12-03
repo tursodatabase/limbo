@@ -119,7 +119,7 @@ impl TursoPgServer {
                                 if let Err(e) = process_socket(socket, None, factory).await {
                                     error!("Error processing connection from {}: {}", addr, e);
                                 }
-                                if let Err(e) = session.close() {
+                                if let Err(e) = run_blocking(|| session.close()) {
                                     error!("Error closing the session of {}: {}", addr, e);
                                 }
                             });
@@ -304,12 +304,13 @@ impl SimpleQueryHandler for TursoPgHandler {
             let mut stmt = conn.prepare(sql).map_err(pg_error)?;
             let parsed = parse_statement(sql)?;
 
-            if stmt.result_kind() != StatementResultKind::Rows {
-                responses.push(execute_non_query(&mut stmt, &parsed)?);
+            let response = if stmt.result_kind() != StatementResultKind::Rows {
+                execute_non_query(&mut stmt, &parsed)?
             } else {
                 let header = Arc::new(build_field_info(&stmt, &Format::UnifiedText)?);
-                responses.push(execute_query(&mut stmt, header)?);
-            }
+                execute_query(&mut stmt, header)?
+            };
+            responses.push(response);
         }
 
         Ok(responses)
@@ -374,10 +375,7 @@ where
     PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
 {
     let mut stmt = conn.prepare_copy_to_stdout(copy).map_err(pg_error)?;
-    let mut has_row = stmt
-        .run_one_step_blocking(|| Ok(()), || Ok(()))
-        .map_err(pg_error)?
-        .is_some();
+    let mut has_row = step_statement(&mut stmt).map_err(pg_error)?;
     let encoder = turso_pg::CopyTextEncoder::new(&stmt);
     let column_count = i16::try_from(stmt.num_columns())
         .map_err(|error| PgWireError::UserError(Box::new(error_info(&error.to_string()))))?;
@@ -396,10 +394,7 @@ where
             .send(PgWireBackendMessage::CopyData(CopyData::new(data.into())))
             .await?;
         row_count += 1;
-        has_row = stmt
-            .run_one_step_blocking(|| Ok(()), || Ok(()))
-            .map_err(pg_error)?
-            .is_some();
+        has_row = step_statement(&mut stmt).map_err(pg_error)?;
     }
     client
         .send(PgWireBackendMessage::CopyDone(CopyDone::new()))
@@ -747,13 +742,15 @@ enum BinaryEncoding {
     Bytea,
     /// Four bytes, the oid as an unsigned number: regclass and regtype.
     OidAlias,
+    /// The byte 1, which is the version of the format, and then the text.
+    Jsonb,
 }
 
 impl BinaryEncoding {
     /// None for a type whose binary format tursopg neither reads nor writes.
     fn of(pg_type: &Type) -> Option<Self> {
         match *pg_type {
-            Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME => Some(Self::Text),
+            Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::JSON => Some(Self::Text),
             Type::BOOL => Some(Self::Bool),
             Type::INT2 => Some(Self::Int2),
             Type::INT4 => Some(Self::Int4),
@@ -761,6 +758,7 @@ impl BinaryEncoding {
             Type::FLOAT8 => Some(Self::Float8),
             Type::BYTEA => Some(Self::Bytea),
             Type::REGCLASS | Type::REGTYPE => Some(Self::OidAlias),
+            Type::JSONB => Some(Self::Jsonb),
             _ => None,
         }
     }
@@ -868,7 +866,7 @@ fn execute_query(
     let connection = stmt.connection().clone();
     let mut encode_failed = false;
 
-    let result = stmt.run_with_row_callback(|row| {
+    let on_row = |row: &turso_core::Row| {
         let mut encoder = DataRowEncoder::new(header_clone.clone());
         for (i, val) in row.get_values().enumerate() {
             let (pg_type, format) = header_clone
@@ -889,7 +887,8 @@ fn execute_query(
         }
         rows.push(encoder.finish());
         Ok(())
-    });
+    };
+    let result = run_statement(stmt, on_row);
     if encode_failed {
         stop_statement(stmt)?;
     }
@@ -904,7 +903,8 @@ fn execute_query(
 /// that an autocommit `INSERT ... RETURNING` has already written.
 fn stop_statement(stmt: &mut turso_pg::Statement) -> PgWireResult<()> {
     stmt.interrupt();
-    match stmt.run_ignore_rows() {
+    let result = run_statement(stmt, |_| Ok(()));
+    match result {
         Err(error) if matches!(error.core_error(), turso_core::LimboError::Interrupt) => Ok(()),
         Err(error) => Err(pg_error(error)),
         Ok(()) => unreachable!("a statement interrupted after returning a row ran to its end"),
@@ -916,16 +916,40 @@ fn execute_non_query(
     stmt: &mut turso_pg::Statement,
     parsed: &ParseResult,
 ) -> PgWireResult<Response> {
-    stmt.run_ignore_rows().map_err(pg_error)?;
+    run_statement(stmt, |_| Ok(())).map_err(pg_error)?;
 
     let affected = stmt.n_change() as usize;
     // A COMMIT that ended an aborted block performed a rollback; its tag
     // cannot come from the statement text.
     let tag = match stmt.command_tag_override() {
         Some(tag) => Tag::new(tag),
-        None => wire_tag(CommandTag::of(parsed), affected),
+        None => wire_tag(
+            stmt.executed_command_tag()
+                .unwrap_or_else(|| CommandTag::of(parsed)),
+            affected,
+        ),
     };
     Ok(Response::Execution(tag))
+}
+
+/// Runs `stmt` to its end and gives each row to `on_row`. The run can block on
+/// I/O, so it runs inside run_blocking.
+#[turso_macros::funnel(id = "pg-nonblocking-step")]
+fn run_statement(
+    stmt: &mut turso_pg::Statement,
+    on_row: impl FnMut(&turso_core::Row) -> turso_pg::Result<()>,
+) -> turso_pg::Result<()> {
+    run_blocking(|| stmt.run_with_row_callback(on_row))
+}
+
+/// Runs `stmt` until its next row and returns true if it returned a row. The
+/// run can block on I/O, so it runs inside run_blocking.
+#[turso_macros::funnel(id = "pg-nonblocking-step")]
+fn step_statement(stmt: &mut turso_pg::Statement) -> turso_pg::Result<bool> {
+    run_blocking(|| {
+        stmt.run_one_step_blocking(|| Ok(()), || Ok(()))
+            .map(|row| row.is_some())
+    })
 }
 
 fn wire_tag(tag: CommandTag, affected_rows: usize) -> Tag {
@@ -1028,7 +1052,8 @@ fn binary_parameter_value(
             | BinaryEncoding::Int4
             | BinaryEncoding::Int8
             | BinaryEncoding::Float8
-            | BinaryEncoding::OidAlias,
+            | BinaryEncoding::OidAlias
+            | BinaryEncoding::Jsonb,
         )
         | None => Err(binary_not_supported(&format!("parameter ${n}"), pg_type)),
     }
@@ -1127,7 +1152,7 @@ fn encode_binary(
     connection: &Arc<turso_core::Connection>,
 ) -> turso_core::Result<()> {
     use turso_core::Numeric::{Float, Integer};
-    use BinaryEncoding::{Bool, Bytea, Float8, Int2, Int4, Int8, OidAlias, Text};
+    use BinaryEncoding::{Bool, Bytea, Float8, Int2, Int4, Int8, Jsonb, OidAlias, Text};
     let encoding = BinaryEncoding::of(pg_type)
         .expect("build_field_info refuses binary format for a type without a binary encoding");
     let written = match (encoding, val) {
@@ -1155,6 +1180,20 @@ fn encode_binary(
             ),
             Err(_) => return Err(binary_value_not_supported(pg_type)),
         },
+        (Jsonb, _) => {
+            let text = turso_pg::value_text(val, text_type, connection);
+            let text = text
+                .as_deref()
+                .expect("a value that is not NULL has a text");
+            let bytes = [&[1], text.as_bytes()].concat();
+            // pgwire writes a byte slice as it is for Type::BYTEA.
+            encoder.encode_field_with_type_and_format(
+                &bytes.as_slice(),
+                &Type::BYTEA,
+                FieldFormat::Binary,
+                &FormatOptions::default(),
+            )
+        }
         (Bool | Int2 | Int4 | Int8 | OidAlias, Value::Numeric(Float(_)))
         | (Bytea, Value::Numeric(_))
         | (Bool | Int2 | Int4 | Int8 | Float8 | Bytea | OidAlias, Value::Text(_))
@@ -1182,7 +1221,8 @@ fn sqlite_type_to_pg_type(type_str: &str) -> Type {
         "BIGINT" | "INT8" | "BIGSERIAL" => Type::INT8,
         "REAL" | "FLOAT" | "FLOAT4" | "FLOAT8" | "DOUBLE" | "DOUBLE PRECISION" | "NUMERIC"
         | "DECIMAL" => Type::FLOAT8,
-        "TEXT" | "VARCHAR" | "CHAR" | "CHARACTER VARYING" | "CHARACTER" | "NAME" => Type::TEXT,
+        "TEXT" | "VARCHAR" | "CHAR" | "CHARACTER VARYING" | "CHARACTER" => Type::TEXT,
+        "NAME" => Type::NAME,
         "BLOB" | "BYTEA" => Type::BYTEA,
         "BOOLEAN" | "BOOL" => Type::BOOL,
         "REGCLASS" => Type::REGCLASS,
@@ -1293,6 +1333,18 @@ where
     }
     client.flush().await?;
     Ok(())
+}
+
+/// Runs synchronous work, such as a statement, from an async handler. On a
+/// multi-thread runtime, block_in_place lets tokio move the other tasks of
+/// this worker to a different thread meanwhile. block_in_place panics on a
+/// current-thread runtime, so there the work runs in place.
+fn run_blocking<R>(work: impl FnOnce() -> R) -> R {
+    let flavor = tokio::runtime::Handle::try_current().map(|handle| handle.runtime_flavor());
+    match flavor {
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(work),
+        _ => work(),
+    }
 }
 
 #[cfg(test)]
@@ -1531,7 +1583,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
         std::thread::spawn(move || {
-            tokio::runtime::Builder::new_current_thread()
+            tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
                 .unwrap()
@@ -1702,6 +1754,20 @@ mod tests {
                 b"\0\0\0\x08\x3f\xf0\0\0\0\0\0\0",
                 b"\0\0\0\x011",
             ),
+            // The binary format of json is its text, and that of jsonb is
+            // the version byte 1 and then its text.
+            (
+                "SELECT '{\"a\":{\"b\":1}}'::json -> 'a'",
+                Type::JSON,
+                b"\0\0\0\x07{\"b\":1}",
+                b"\0\0\0\x07{\"b\":1}",
+            ),
+            (
+                "SELECT '{\"a\":{\"b\":1}}'::jsonb -> 'a'",
+                Type::JSONB,
+                b"\0\0\0\x09\x01{\"b\": 1}",
+                b"\0\0\0\x08{\"b\": 1}",
+            ),
         ] {
             for (format, expected) in [(Format::UnifiedBinary, binary), (Format::UnifiedText, text)]
             {
@@ -1868,6 +1934,28 @@ mod tests {
         // PostgreSQL 18 returns one row with count 1.
         let error = stmt.run_collect_rows().unwrap_err();
         assert_eq!(error.sqlstate, "22007");
+    }
+
+    /// PostgreSQL reads the text '1' of an untyped parameter on the right of
+    /// jsonb `-` as text, and deletes the string element "1". tursopg binds
+    /// the number-like text as a number, but the choice of the operator casts
+    /// the parameter to text, so `-` deletes the string element "1" too.
+    #[test]
+    fn untyped_number_like_parameter_of_jsonb_minus_deletes_a_key() {
+        let conn = memory_connection();
+        let mut portal = Portal::<String>::default();
+        portal.statement = Arc::new(StoredStatement::new(
+            String::new(),
+            String::new(),
+            vec![None],
+        ));
+        portal.parameters = vec![Some(b"1".to_vec().into())];
+        let mut stmt = conn.prepare(r#"SELECT '["1","b"]'::jsonb - $1"#).unwrap();
+        bind_portal_parameters(&mut stmt, &portal).unwrap();
+        // The parameter is text, as in PostgreSQL, so it deletes the string
+        // "1" and not the element at index 1.
+        let rows = stmt.run_collect_rows().unwrap();
+        assert_eq!(rows, [[Value::from_text(r#"["b"]"#)]]);
     }
 
     #[test]

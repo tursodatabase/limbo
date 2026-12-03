@@ -399,7 +399,7 @@ impl Statement {
     #[cfg(feature = "test_helper")]
     pub fn set_hash_build_mem_budget(&mut self, bytes: usize) -> usize {
         let mut hash_builds = 0;
-        for (insn, _) in &mut Arc::make_mut(&mut self.program.prepared).insns {
+        for insn in &mut Arc::make_mut(&mut self.program.prepared).insns {
             if let vdbe::insn::Insn::HashBuild { data } = insn {
                 data.mem_budget = bytes;
                 hash_builds += 1;
@@ -420,12 +420,12 @@ impl Statement {
         let instructions = program
             .insns
             .iter()
-            .filter(|(insn, _)| match insn {
+            .filter(|insn| match insn {
                 Insn::Function { func, .. } => func.func.needs_collation(),
                 Insn::AggStep { data } => data.func.compares_values(),
                 _ => true,
             })
-            .flat_map(|(insn, _)| {
+            .flat_map(|insn| {
                 insn.collations()
                     .into_iter()
                     .map(move |collation| (format!("{insn:?}"), collation))
@@ -441,7 +441,7 @@ impl Statement {
                 index.columns.iter().map(move |column| {
                     (
                         format!("key {} of index {}", column.name, index.name.as_str()),
-                        column.collation,
+                        column.collation.clone(),
                     )
                 })
             });
@@ -1295,13 +1295,12 @@ impl Statement {
                 let full = self.connection.get_full_column_names();
                 let short = self.connection.get_short_column_names();
 
-                // 2. For column references, apply full/short column name logic.
-                match &column.expr {
-                    crate::ast::Expr::Column {
-                        table,
-                        column: col_idx,
-                        ..
-                    } => {
+                // 2. For column and rowid references, apply full/short column name logic.
+                let reference =
+                    crate::translate::expr::unwrap_parens(&column.expr).unwrap_or(&column.expr);
+                match reference {
+                    crate::ast::Expr::Column { table, .. }
+                    | crate::ast::Expr::RowId { table, .. } => {
                         if full {
                             // full_column_names=ON: use REAL_TABLE_NAME.COLUMN
                             if let Some((_, table_ref)) = self
@@ -1309,10 +1308,16 @@ impl Statement {
                                 .table_references
                                 .find_table_by_internal_id(*table)
                             {
-                                let col_name = table_ref
-                                    .get_column_at(*col_idx)
-                                    .and_then(|c| c.name.as_deref())
-                                    .unwrap_or("?");
+                                let col_name = match reference {
+                                    crate::ast::Expr::Column {
+                                        column: col_idx, ..
+                                    } => table_ref
+                                        .get_column_at(*col_idx)
+                                        .and_then(|c| c.name.as_deref()),
+                                    // The rowid alias column, else rowid.
+                                    _ => column.name(&self.program.table_references),
+                                }
+                                .unwrap_or("?");
                                 return Cow::Owned(format!(
                                     "{}.{}",
                                     table_ref.legacy_name(),

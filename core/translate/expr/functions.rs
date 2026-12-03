@@ -60,8 +60,8 @@ pub(super) fn translate_like_base(
             let constant_mask = i32::from(matches!(rhs.as_ref(), ast::Expr::Literal(_)));
             program.emit_insn(Insn::Function {
                 constant_mask,
-                start_reg,
-                dest: target_register,
+                start_reg: crate::vdbe::insn::to_u32(start_reg),
+                dest: crate::vdbe::insn::to_u32(target_register),
                 func: FuncCtx {
                     func: Func::Scalar(func),
                     arg_count,
@@ -92,8 +92,8 @@ pub(super) fn translate_like_base(
             translate_expr(program, referenced_tables, lhs, start_reg + 1, resolver)?;
             program.emit_insn(Insn::Function {
                 constant_mask: 0,
-                start_reg,
-                dest: target_register,
+                start_reg: crate::vdbe::insn::to_u32(start_reg),
+                dest: crate::vdbe::insn::to_u32(target_register),
                 func: FuncCtx {
                     func,
                     arg_count,
@@ -127,8 +127,8 @@ pub(super) fn translate_function(
 
     program.emit_insn(Insn::Function {
         constant_mask: 0,
-        start_reg,
-        dest: target_register,
+        start_reg: crate::vdbe::insn::to_u32(start_reg),
+        dest: crate::vdbe::insn::to_u32(target_register),
         func: func_ctx,
     });
 
@@ -276,8 +276,8 @@ pub(super) fn translate_sequence_function(
         // mutates any in-memory atomic.
         program.emit_insn(Insn::Function {
             constant_mask: 0,
-            start_reg,
-            dest: target_register,
+            start_reg: crate::vdbe::insn::to_u32(start_reg),
+            dest: crate::vdbe::insn::to_u32(target_register),
             func: func_ctx,
         });
 

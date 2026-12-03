@@ -74,6 +74,14 @@ pub struct DialectError {
     pub hint: Option<String>,
 }
 
+/// A text that is not a label of an enum type. `type_name` is the name of
+/// the type without quotes.
+#[derive(Debug, Clone)]
+pub struct InvalidEnumLabel {
+    pub type_name: String,
+    pub label: String,
+}
+
 /// A DROP that was refused because other objects depend on what it drops.
 #[derive(Debug, Clone)]
 pub struct DependentObjects {
@@ -93,6 +101,15 @@ pub struct WrongObjectType {
     pub kind: &'static str,
     /// The kind of object that the DROP expects, such as `domain`.
     pub expected: &'static str,
+}
+
+/// A clause of a function call that only an aggregate or a window function
+/// takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AggregateClause {
+    OrderBy,
+    Filter,
+    Over,
 }
 
 #[derive(Debug, Clone, Error, miette::Diagnostic)]
@@ -123,6 +140,14 @@ pub enum LimboError {
     /// is the one that SQLite gives.
     #[error("{0}")]
     UndefinedColumn(String),
+    /// A call gives function `name` a clause that a function of its type
+    /// does not take, such as ORDER BY to a function that is not an
+    /// aggregate. The message is the one that SQLite gives.
+    #[error("{}", invalid_function_type_message(.name, .clause))]
+    InvalidFunctionType {
+        name: String,
+        clause: AggregateClause,
+    },
     /// Boxed: the parser error is ~96 bytes inline and would dominate
     /// `LimboError`'s size, which rides in every hot-path `Result`.
     #[error(transparent)]
@@ -190,6 +215,9 @@ pub enum LimboError {
     DivisionByZero,
     #[error("invalid input syntax for type numeric: \"{0}\"")]
     InvalidTextRepresentation(String),
+    /// A text that is not a label of an enum type.
+    #[error("invalid input value for enum {}: \"{}\"", crate::util::quote_identifier(&.0.type_name), .0.label)]
+    InvalidEnumLabel(Box<InvalidEnumLabel>),
     /// A number does not fit its type, such as a numeric with too many digits.
     #[error("{0}")]
     NumberOutOfRange(String),
@@ -349,6 +377,16 @@ impl LimboError {
             _ => return self.sqlite_result_code(),
         };
         code as i32
+    }
+}
+
+fn invalid_function_type_message(name: &str, clause: &AggregateClause) -> String {
+    match clause {
+        AggregateClause::OrderBy => {
+            format!("ORDER BY may not be used with non-aggregate {name}()")
+        }
+        AggregateClause::Filter => format!("FILTER may not be used with non-aggregate {name}()"),
+        AggregateClause::Over => format!("{name}() may not be used as a window function"),
     }
 }
 

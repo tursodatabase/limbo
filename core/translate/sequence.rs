@@ -312,13 +312,15 @@ pub fn emit_disk_read_nextval(
     program.preassign_label_to_next_insn(have_row_label);
 
     program.emit_insn(Insn::SequenceComputeNext {
-        db: database_id,
-        namespace: namespace.id,
-        seq_name: seq_name.to_string(),
-        in_value_reg: col_base,
-        in_is_called_reg: col_base + 1,
-        was_empty_reg,
-        out_value_reg: target_register,
+        data: Box::new(crate::vdbe::insn::SequenceComputeNextData {
+            db: database_id,
+            namespace: namespace.id,
+            seq_name: seq_name.to_string(),
+            in_value_reg: col_base,
+            in_is_called_reg: col_base + 1,
+            was_empty_reg,
+            out_value_reg: target_register,
+        }),
     });
 
     program.emit_insn(Insn::Copy {
@@ -1407,6 +1409,7 @@ pub(crate) fn bind_sequence_names_in_stored_expressions(
         | ast::Stmt::DropTable { .. }
         | ast::Stmt::DropTrigger { .. }
         | ast::Stmt::DropView { .. }
+        | ast::Stmt::AlterType { .. }
         | ast::Stmt::DropType { .. }
         | ast::Stmt::DropDomain { .. }
         | ast::Stmt::Insert { .. }

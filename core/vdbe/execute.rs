@@ -55,7 +55,7 @@ use crate::vdbe::affinity::{
 use crate::vdbe::hash_table::{
     HashEntry, HashInsertResult, HashTable, HashTableConfig, PendingHashInsert, DEFAULT_MEM_BUDGET,
 };
-use crate::vdbe::insn::{AlterColumnData, ConstraintInfo, InsertFlags};
+use crate::vdbe::insn::{AlterColumnData, ConstraintInfo, InsertFlags, TypeText};
 use crate::vdbe::metrics::HashJoinMetrics;
 use crate::vdbe::vacuum::VacuumInPlaceOpContext;
 use crate::vdbe::value::ComparisonOp;
@@ -175,12 +175,11 @@ use crate::vdbe::vacuum::{
 use crate::{
     function::JsonFunc, json, json::append_dbtype_as_jsonb, json::ensure_blob_arg_is_jsonb,
     json::get_json, json::is_json_valid, json::json_array, json::json_array_length,
-    json::json_arrow_extract, json::json_arrow_shift_extract, json::json_error_position,
-    json::json_extract, json::json_from_raw_bytes_agg, json::json_insert, json::json_object,
-    json::json_patch, json::json_quote, json::json_remove, json::json_replace, json::json_set,
-    json::json_type, json::jsonb, json::jsonb_array, json::jsonb_extract, json::jsonb_insert,
-    json::jsonb_object, json::jsonb_patch, json::jsonb_remove, json::jsonb_replace,
-    json::jsonb_set, json::raw_jsonb_element_len, json::Conv, vdbe::value::sqlite_text_prefix,
+    json::json_arrow_extract, json::json_arrow_shift_extract, json::json_edit,
+    json::json_error_position, json::json_extract, json::json_from_raw_bytes_agg,
+    json::json_object, json::json_patch, json::json_quote, json::json_remove, json::json_type,
+    json::jsonb, json::raw_jsonb_element_len, json::Conv, json::OutputVariant,
+    json::PathOperationMode, vdbe::value::sqlite_text_prefix,
 };
 
 use super::{Program, ProgramState, Register};
@@ -1046,7 +1045,7 @@ macro_rules! comparison_opcode {
                 Register::Value(rhs_value @ Value::Text(r)),
             ) = (&state.registers[*lhs], &state.registers[*rhs])
             {
-                if texts_compare_as_bytes(lhs_value, rhs_value, *flags, *collation) {
+                if texts_compare_as_bytes(lhs_value, rhs_value, *flags, collation) {
                     state.pc = if comparison_matches_order($op, l.as_str().cmp(r.as_str())) {
                         target_pc
                     } else {
@@ -1076,7 +1075,7 @@ macro_rules! comparison_opcode {
                     return Ok(InsnFunctionStepResult::Step);
                 }
             }
-            op_comparison_slow(state, *lhs, *rhs, target_pc, *flags, *collation, $op)
+            op_comparison_slow(state, *lhs, *rhs, target_pc, *flags, collation, $op)
         }
     };
 }
@@ -1101,9 +1100,9 @@ fn texts_compare_as_bytes(
     lhs: &Value,
     rhs: &Value,
     flags: crate::vdbe::insn::CmpInsFlags,
-    collation: CollationSeq,
+    collation: &CollationSeq,
 ) -> bool {
-    if collation != CollationSeq::BINARY {
+    if *collation != CollationSeq::BINARY {
         return false;
     }
     !flags.get_affinity().is_numeric()
@@ -1138,7 +1137,7 @@ fn op_comparison_slow(
     rhs: usize,
     target_pc: crate::vdbe::InsnReference,
     flags: crate::vdbe::insn::CmpInsFlags,
-    collation: CollationSeq,
+    collation: &CollationSeq,
     op: ComparisonOp,
 ) -> InsnResult {
     let null_eq = flags.has_nulleq();
@@ -1192,10 +1191,18 @@ fn op_comparison_slow(
     // converted values are only compared, and the registers keep their values:
     // other instructions read them too, such as the other uses of a constant,
     // or the record of a row that a CHECK constraint compares a column of.
-    let (new_lhs, new_rhs) = (
-        affinity.convert_for_compare(lhs_value),
-        affinity.convert_for_compare(rhs_value),
+    let converts_operands = !matches!(
+        collation,
+        CollationSeq::Type(ordering) if ordering.compares_operands_unconverted()
     );
+    let (new_lhs, new_rhs) = if converts_operands {
+        (
+            affinity.convert_for_compare(lhs_value),
+            affinity.convert_for_compare(rhs_value),
+        )
+    } else {
+        (None, None)
+    };
 
     let lhs_for_compare = new_lhs
         .as_ref()
@@ -3079,6 +3086,7 @@ pub fn op_array_element(
             array_reg,
             index_reg,
             dest,
+            subscript: type_subscript,
         },
         insn
     );
@@ -3111,6 +3119,9 @@ pub fn op_array_element(
             },
             Err(_) => Value::Null,
         },
+        Value::Text(text) => (*type_subscript)
+            .and_then(|element_of| element_of(text.as_str(), *subscript))
+            .map_or(Value::Null, Value::build_text),
         _ => Value::Null,
     };
 
@@ -3893,22 +3904,6 @@ pub fn halt(
     // counted in n_active_root_statements here.
     let can_autocommit_now = state.can_autocommit_now(connection, true);
 
-    // Check if we're resuming from a FAIL commit I/O wait.
-    // If pending_fail_error is set, we were in the middle of committing partial changes
-    // for FAIL mode and need to continue the commit, then return the stored error.
-    if let Some(pending_error) = state.pending_fail_error.take() {
-        match program.commit_txn(connection, pager.clone(), state, mv_store.as_ref(), false)? {
-            IOResult::Done(_) => {
-                index_method_on_transaction_committed_all(state, connection);
-                return Err(pending_error.into());
-            }
-            IOResult::IO(io) => {
-                state.pending_fail_error = Some(pending_error); // put it back and wait
-                return Ok(state.suspend_on_io(io));
-            }
-        }
-    }
-
     if err_code > 0 {
         vtab_rollback_all(connection)?;
     }
@@ -3957,50 +3952,10 @@ pub fn halt(
         if let Some(resolve_type) = on_error {
             return Err(LimboError::Raise(resolve_type, Box::new(error)).into());
         }
-        // For FAIL mode with autocommit, commit partial changes before returning error.
-        // This matches SQLite behavior where FAIL keeps changes made before the error.
-        // Note: ON CONFLICT FAIL does NOT apply to FK violations, so we check for those first.
-        if program.resolve_type == ResolveType::Fail && can_autocommit_now {
-            // Check for immediate FK violations - FK errors don't respect ON CONFLICT
-            if connection.foreign_keys_enabled()
-                && state.get_fk_immediate_violations_during_stmt() > 0
-            {
-                return Err(state.immediate_foreign_key_error().into());
-            }
-
-            // Maintain materialized views with the kept rows and stage every
-            // custom index before releasing the statement savepoint, then
-            // commit the partial FAIL changes. Yielding for
-            // I/O here is safe because Halt is re-entrant: the whole opcode
-            // runs again on resume, recomputes the same outcome from the same
-            // registers, and `pending_fail_error` carries the decided error
-            // across resumes further down. `halt_in_progress` keeps
-            // interrupt, deadline, and progress-handler requests from
-            // replacing the outcome while the staged work is in flight.
-            return_if_io!(
-                state,
-                program.maintain_views_for_kept_changes(state, connection, pager)
-            );
-            vtab_commit_all(connection)?;
-            return_if_io!(state, index_method_stage_statement_all(state));
-            state.end_statement(connection, pager, EndStatement::ReleaseSavepoint)?;
-
-            // Commit the transaction with partial changes
-            match program.commit_txn(connection, pager.clone(), state, mv_store.as_ref(), false)? {
-                IOResult::Done(_) => {
-                    index_method_on_transaction_committed_all(state, connection);
-                    return Err(error.into());
-                }
-                IOResult::IO(io) => {
-                    // store the error for reentrancy
-                    state.pending_fail_error = Some(error);
-                    return Ok(state.suspend_on_io(io));
-                }
-            }
-        }
-
-        // For non-FAIL modes (or non-autocommit), just return the error.
-        // abort() will handle rollback based on resolve_type.
+        // abort() applies the resolve type. A FAIL error keeps the changes
+        // made before it, unless a foreign key violation replaces it, and the
+        // dispatch loop commits them in autocommit mode (see
+        // `Program::finish_pending_fail`).
         return Err(error.into());
     }
 
@@ -4060,30 +4015,8 @@ pub fn halt(
             }
         }
         if can_autocommit_now {
-            vtab_commit_all(connection)?;
-            return_if_io!(state, index_method_stage_statement_all(state));
-            state.end_statement(connection, pager, EndStatement::ReleaseSavepoint)?;
-            // Sequence backing-table compaction and sqlite_sequence sync
-            // are emitted as straight-line bytecode inside the
-            // nextval / advance_past / setval translators
-            // (`core/translate/sequence.rs`,
-            // `core/translate/expr/functions.rs`). By the time we reach
-            // the commit the backing tables are already single-row and
-            // `sqlite_sequence` is already in sync, so the commit does
-            // not invoke a sequence flush — keeping op_halt within the
-            // vdbe async contract.
-            let result =
-                program.commit_txn(connection, pager.clone(), state, mv_store.as_ref(), false);
-            let result = state.done_or_suspend(result);
-            // Apply deferred CDC state and reset CDC txn ID after successful commit
-            if matches!(result, Ok(InsnFunctionStepResult::Done)) {
-                index_method_on_transaction_committed_all(state, connection);
-                if let Some(cdc_info) = state.pending_cdc_info.take() {
-                    connection.set_capture_data_changes_info(cdc_info);
-                }
-                connection.set_cdc_transaction_id(-1);
-            }
-            result
+            let result = program.commit_kept_changes(state, connection, pager);
+            state.done_or_suspend(result)
         } else {
             // Another root statement may own the implicit autocommit
             // transaction. This statement can finish, but must not commit or
@@ -4465,7 +4398,7 @@ pub fn op_halt(
     // (used by RAISE with expression-based error messages). Each statement
     // ends with a Halt, so the static description is borrowed, not copied.
     let desc = if let Some(reg) = description_reg {
-        std::borrow::Cow::Owned(state.registers[*reg].get_value().to_string())
+        std::borrow::Cow::Owned(state.registers[*reg as usize].get_value().to_string())
     } else {
         std::borrow::Cow::Borrowed(description.as_str())
     };
@@ -7839,7 +7772,7 @@ fn update_agg_payload(
     arg: &Value,                // first argument
     maybe_arg2: Option<&Value>, // for GroupConcat/StringAgg, JsonGroupObject/JsonbGroupObject,
     payload: &mut crate::alloc::Vec<Value>,
-    collation: CollationSeq,
+    collation: &CollationSeq,
     counts_infinite_inputs: bool,
 ) -> Result<()> {
     match func {
@@ -8540,7 +8473,7 @@ fn finalize_agg_payload(
     func: &AggFunc,
     payload: &mut [Value],
     take_first: bool,
-    collation: Option<CollationSeq>,
+    collation: Option<&CollationSeq>,
 ) -> Result<Value> {
     let val = match func {
         AggFunc::Count | AggFunc::Count0 => payload[0].clone(),
@@ -8735,13 +8668,16 @@ fn first_payload_value(payload: &mut [Value], take: bool) -> Value {
 /// Most frequent value of an ordered set (`mode() WITHIN GROUP (ORDER BY x)`).
 /// Ties are broken by the smallest value, matching PostgreSQL (the first value the
 /// ascending ordering would return).
-fn ordered_set_collation(func: &AggFunc, collation: Option<CollationSeq>) -> Result<CollationSeq> {
+fn ordered_set_collation<'a>(
+    func: &AggFunc,
+    collation: Option<&'a CollationSeq>,
+) -> Result<&'a CollationSeq> {
     collation.ok_or_else(|| {
         LimboError::InternalError(format!("{func}() was finalized without a collation"))
     })
 }
 
-fn ordered_set_mode(values: &[Value], collation: CollationSeq) -> Value {
+fn ordered_set_mode(values: &[Value], collation: &CollationSeq) -> Value {
     // NULLs were already dropped at step time.
     let mut sorted: Vec<Value> = values.to_vec();
     sorted.sort_by(|a, b| collation.compare(a.as_value_ref(), b.as_value_ref()));
@@ -8799,7 +8735,7 @@ fn ordered_set_percentile_cont(values: &[Value], fraction: f64) -> Value {
 /// Discrete percentile of an ordered set: returns the actual element (in its original
 /// type) at the position PostgreSQL would select — the smallest value whose cumulative
 /// distribution (`row / n`) is at least `fraction`.
-fn ordered_set_percentile_disc(values: &[Value], fraction: f64, collation: CollationSeq) -> Value {
+fn ordered_set_percentile_disc(values: &[Value], fraction: f64, collation: &CollationSeq) -> Value {
     let mut sorted: Vec<Value> = values.to_vec();
     sorted.sort_by(|a, b| collation.compare(a.as_value_ref(), b.as_value_ref()));
     let n = sorted.len();
@@ -9943,7 +9879,7 @@ fn op_agg_step_min_max(
 ) -> InsnResult {
     let keeps_best = match state.registers.read_and_aggregate(data.col, data.acc_reg) {
         Some((Register::Value(arg), AggContext::Builtin(payload))) => match payload.first_mut() {
-            Some(best) => Some(step_min_max(is_max, arg, best, data.collation)?),
+            Some(best) => Some(step_min_max(is_max, arg, best, &data.collation)?),
             None => None,
         },
         _ => None,
@@ -9972,7 +9908,7 @@ fn step_min_max(
     is_max: bool,
     arg: &Value,
     best: &mut Value,
-    collation: CollationSeq,
+    collation: &CollationSeq,
 ) -> Result<bool> {
     // Two integers under a text collation compare as integers, and the copy
     // of an integer does not allocate.
@@ -10066,8 +10002,6 @@ fn op_agg_step_slow(
         *state.registers.write(*acc_reg) = Register::Aggregate(AggContext::Builtin(payload));
     }
 
-    let collation = *collation;
-
     // Step the aggregate
     match func {
         AggFunc::External(_) => {
@@ -10140,7 +10074,7 @@ fn step_builtin_agg(
     acc_slot: &mut Register,
     acc_reg: usize,
     arg2: Option<&Value>,
-    collation: CollationSeq,
+    collation: &CollationSeq,
     connection: &Connection,
 ) -> Result<()> {
     let arg = arg_reg.get_value();
@@ -10185,13 +10119,13 @@ pub fn op_agg_final(
             register,
             func,
             collation,
-        } => (*register, *register, func, *collation),
+        } => (*register, *register, func, collation),
         Insn::AggValue {
             acc_reg,
             dest_reg,
             func,
             collation,
-        } => (*acc_reg, *dest_reg, func, *collation),
+        } => (*acc_reg, *dest_reg, func, collation),
         _ => unreachable!("unexpected Insn {:?}", insn),
     };
 
@@ -10227,7 +10161,12 @@ pub fn op_agg_final(
                     }
                     // A result that replaces the accumulator can take the
                     // first payload value: the payload is not used again.
-                    _ => finalize_agg_payload(func, payload, acc_reg == dest_reg, collation)?,
+                    _ => finalize_agg_payload(
+                        func,
+                        payload,
+                        acc_reg == dest_reg,
+                        collation.as_ref(),
+                    )?,
                 },
             };
             value.check_length_limit()?;
@@ -10336,7 +10275,7 @@ pub fn op_sorter_open(
     for (ord, coll, nulls) in order_collations_nulls.iter() {
         // Preallocated for every ORDER BY term above, so these pushes cannot grow the vectors.
         order.push(*ord);
-        collations.push(*coll);
+        collations.push(coll.clone());
         nulls_orders.push(*nulls);
     }
     let temp_store = connection.get_temp_store();
@@ -10738,6 +10677,8 @@ pub fn op_function(
         },
         insn
     );
+    let start_reg = &(*start_reg as usize);
+    let dest = &(*dest as usize);
     let arg_count = func.arg_count;
 
     match &func.func {
@@ -10768,39 +10709,24 @@ pub fn op_function(
                 let reg_values =
                     registers_to_ref_values(&state.registers[*start_reg..*start_reg + arg_count]);
 
-                let json_func = match json_func {
-                    JsonFunc::JsonArray => json_array,
-                    JsonFunc::JsonObject => json_object,
-                    JsonFunc::JsonbArray => jsonb_array,
-                    JsonFunc::JsonbObject => jsonb_object,
+                let json_result = match json_func {
+                    JsonFunc::JsonArray => json_array(reg_values, OutputVariant::ElementType),
+                    JsonFunc::JsonObject => json_object(reg_values, OutputVariant::String),
+                    JsonFunc::JsonbArray => json_array(reg_values, OutputVariant::Binary),
+                    JsonFunc::JsonbObject => json_object(reg_values, OutputVariant::Binary),
                     _ => unreachable!(),
                 };
-                let json_result = json_func(reg_values);
 
                 match json_result {
                     Ok(json) => state.registers.set_value(*dest, json),
                     Err(e) => return Err(e.into()),
                 }
             }
-            JsonFunc::JsonExtract => {
-                let result = match arg_count {
-                    0 => Ok(Value::Null),
-                    _ => {
-                        let val = &state.registers[*start_reg];
-                        let reg_values = registers_to_ref_values(
-                            &state.registers[*start_reg + 1..*start_reg + arg_count],
-                        );
-
-                        json_extract(val.get_value(), reg_values, &state.json_cache)
-                    }
+            JsonFunc::JsonExtract | JsonFunc::JsonbExtract => {
+                let container_output = match json_func {
+                    JsonFunc::JsonbExtract => OutputVariant::Binary,
+                    _ => OutputVariant::ElementType,
                 };
-
-                match result {
-                    Ok(json) => state.registers.set_value(*dest, json),
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            JsonFunc::JsonbExtract => {
                 let result = match arg_count {
                     0 => Ok(Value::Null),
                     _ => {
@@ -10809,7 +10735,12 @@ pub fn op_function(
                             &state.registers[*start_reg + 1..*start_reg + arg_count],
                         );
 
-                        jsonb_extract(val.get_value(), reg_values, &state.json_cache)
+                        json_extract(
+                            val.get_value(),
+                            reg_values,
+                            &state.json_cache,
+                            container_output,
+                        )
                     }
                 };
 
@@ -10880,89 +10811,65 @@ pub fn op_function(
                     .registers
                     .set_value(*dest, is_json_valid(json_value.get_value(), flags_value)?);
             }
-            JsonFunc::JsonPatch => {
+            JsonFunc::JsonPatch | JsonFunc::JsonbPatch => {
                 assert_eq!(arg_count, 2);
                 assert!(*start_reg + 1 < state.registers.len());
+                let output = match json_func {
+                    JsonFunc::JsonbPatch => OutputVariant::Binary,
+                    _ => OutputVariant::String,
+                };
                 let target = &state.registers[*start_reg];
                 let patch = &state.registers[*start_reg + 1];
                 state.registers.set_value(
                     *dest,
-                    json_patch(target.get_value(), patch.get_value(), &state.json_cache)?,
+                    json_patch(
+                        target.get_value(),
+                        patch.get_value(),
+                        &state.json_cache,
+                        output,
+                    )?,
                 );
             }
-            JsonFunc::JsonbPatch => {
-                assert_eq!(arg_count, 2);
-                assert!(*start_reg + 1 < state.registers.len());
-                let target = &state.registers[*start_reg];
-                let patch = &state.registers[*start_reg + 1];
-                state.registers.set_value(
-                    *dest,
-                    jsonb_patch(target.get_value(), patch.get_value(), &state.json_cache)?,
-                );
-            }
-            JsonFunc::JsonRemove => {
+            JsonFunc::JsonRemove | JsonFunc::JsonbRemove => {
+                let output = match json_func {
+                    JsonFunc::JsonbRemove => OutputVariant::Binary,
+                    _ => OutputVariant::String,
+                };
                 let json = json_remove(
                     registers_to_ref_values(&state.registers[*start_reg..*start_reg + arg_count]),
                     &state.json_cache,
+                    output,
                 )?;
                 state.registers.set_value(*dest, json);
             }
-            JsonFunc::JsonbRemove => {
-                let json = jsonb_remove(
-                    registers_to_ref_values(&state.registers[*start_reg..*start_reg + arg_count]),
-                    &state.json_cache,
-                )?;
-                state.registers.set_value(*dest, json);
-            }
-            JsonFunc::JsonReplace => {
+            JsonFunc::JsonSet
+            | JsonFunc::JsonbSet
+            | JsonFunc::JsonReplace
+            | JsonFunc::JsonbReplace
+            | JsonFunc::JsonInsert
+            | JsonFunc::JsonbInsert => {
+                use OutputVariant::{Binary, String};
+                use PathOperationMode::{InsertNew, ReplaceExisting, Upsert};
+                let (name, mode, output) = match json_func {
+                    JsonFunc::JsonSet => ("json_set", Upsert, String),
+                    JsonFunc::JsonbSet => ("json_set", Upsert, Binary),
+                    JsonFunc::JsonReplace => ("json_replace", ReplaceExisting, String),
+                    JsonFunc::JsonbReplace => ("json_replace", ReplaceExisting, Binary),
+                    JsonFunc::JsonInsert => ("json_insert", InsertNew, String),
+                    JsonFunc::JsonbInsert => ("json_insert", InsertNew, Binary),
+                    _ => unreachable!(),
+                };
                 if arg_count % 2 == 0 {
-                    return Err(LimboError::SqlError(
-                        "json_replace() needs an odd number of arguments".to_string(),
-                    )
+                    return Err(LimboError::SqlError(format!(
+                        "{name}() needs an odd number of arguments"
+                    ))
                     .into());
                 }
-                let json = json_replace(
+                let json = json_edit(
                     registers_to_ref_values(&state.registers[*start_reg..*start_reg + arg_count]),
                     &state.json_cache,
-                )?;
-                state.registers.set_value(*dest, json);
-            }
-            JsonFunc::JsonbReplace => {
-                if arg_count % 2 == 0 {
-                    return Err(LimboError::SqlError(
-                        "json_replace() needs an odd number of arguments".to_string(),
-                    )
-                    .into());
-                }
-                let json = jsonb_replace(
-                    registers_to_ref_values(&state.registers[*start_reg..*start_reg + arg_count]),
-                    &state.json_cache,
-                )?;
-                state.registers.set_value(*dest, json);
-            }
-            JsonFunc::JsonInsert => {
-                if arg_count % 2 == 0 {
-                    return Err(LimboError::SqlError(
-                        "json_insert() needs an odd number of arguments".to_string(),
-                    )
-                    .into());
-                }
-                let json = json_insert(
-                    registers_to_ref_values(&state.registers[*start_reg..*start_reg + arg_count]),
-                    &state.json_cache,
-                )?;
-                state.registers.set_value(*dest, json);
-            }
-            JsonFunc::JsonbInsert => {
-                if arg_count % 2 == 0 {
-                    return Err(LimboError::SqlError(
-                        "json_insert() needs an odd number of arguments".to_string(),
-                    )
-                    .into());
-                }
-                let json = jsonb_insert(
-                    registers_to_ref_values(&state.registers[*start_reg..*start_reg + arg_count]),
-                    &state.json_cache,
+                    mode,
+                    output,
                 )?;
                 state.registers.set_value(*dest, json);
             }
@@ -10992,40 +10899,6 @@ pub fn op_function(
 
                 let json_str = get_json(json_value.get_value(), Some(indent))?;
                 state.registers.set_value(*dest, json_str);
-            }
-            JsonFunc::JsonSet => {
-                if arg_count % 2 == 0 {
-                    return Err(LimboError::SqlError(
-                        "json_set() needs an odd number of arguments".to_string(),
-                    )
-                    .into());
-                }
-                let reg_values =
-                    registers_to_ref_values(&state.registers[*start_reg..*start_reg + arg_count]);
-
-                let json_result = json_set(reg_values, &state.json_cache);
-
-                match json_result {
-                    Ok(json) => state.registers.set_value(*dest, json),
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            JsonFunc::JsonbSet => {
-                if arg_count % 2 == 0 {
-                    return Err(LimboError::SqlError(
-                        "json_set() needs an odd number of arguments".to_string(),
-                    )
-                    .into());
-                }
-                let reg_values =
-                    registers_to_ref_values(&state.registers[*start_reg..*start_reg + arg_count]);
-
-                let json_result = jsonb_set(reg_values, &state.json_cache);
-
-                match json_result {
-                    Ok(json) => state.registers.set_value(*dest, json),
-                    Err(e) => return Err(e.into()),
-                }
             }
             JsonFunc::JsonQuote => {
                 let json_value = &state.registers[*start_reg];
@@ -11122,7 +10995,7 @@ pub fn op_function(
                 io: pager.io.as_ref(),
                 clock: &clock,
                 statement_times: Cell::from_mut(&mut state.statement_times),
-                collation: func.collation,
+                collation: &func.collation,
             };
             let value = connection.dialect_ref().call_scalar(
                 &context,
@@ -11195,7 +11068,7 @@ pub fn op_function(
                 io: pager.io.as_ref(),
                 clock: &clock,
                 statement_times: Cell::from_mut(&mut state.statement_times),
-                collation: func.collation,
+                collation: &func.collation,
             };
             let value = return_if_io!(
                 state,
@@ -14848,10 +14721,22 @@ pub fn op_add_type(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(AddType { db, sql }, insn);
+    let sql = match sql {
+        TypeText::Literal(sql) => sql.clone(),
+        TypeText::Register(reg) => match state.registers[*reg].get_value() {
+            Value::Text(text) => text.as_str().to_string(),
+            other => {
+                return Err(LimboError::InternalError(format!(
+                    "the text of a type is not text: {other:?}"
+                ))
+                .into())
+            }
+        },
+    };
     let conn = connection.clone();
     let syms = conn.syms.read();
     conn.with_database_schema_mut(*db, |schema| {
-        schema.add_type_from_sql(conn.dialect().as_ref(), sql, &syms)
+        schema.add_type_from_sql(conn.dialect().as_ref(), &sql, &syms)
     })??;
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
@@ -14901,18 +14786,16 @@ pub fn op_sequence_compute_next(
     connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
-    load_insn!(
-        SequenceComputeNext {
-            db,
-            namespace,
-            seq_name,
-            in_value_reg,
-            in_is_called_reg,
-            was_empty_reg,
-            out_value_reg,
-        },
-        insn
-    );
+    load_insn!(SequenceComputeNext { data }, insn);
+    let crate::vdbe::insn::SequenceComputeNextData {
+        db,
+        namespace,
+        seq_name,
+        in_value_reg,
+        in_is_called_reg,
+        was_empty_reg,
+        out_value_reg,
+    } = data.as_ref();
 
     let seq = connection
         .with_schema(*db, |s| s.get_sequence(*namespace, seq_name).cloned())
@@ -17428,15 +17311,13 @@ pub fn op_rename_table(
     connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
-    load_insn!(
-        RenameTable {
-            db,
-            namespace,
-            from,
-            to
-        },
-        insn
-    );
+    load_insn!(RenameTable { data }, insn);
+    let crate::vdbe::insn::RenameTableData {
+        db,
+        namespace,
+        from,
+        to,
+    } = data.as_ref();
 
     let normalized_from = normalize_ident(from.as_str());
     let normalized_to = normalize_ident(to.as_str());
@@ -17807,6 +17688,7 @@ pub fn op_drop_column(
                 .as_ref()
                 .is_none_or(|col| normalize_ident(col) != normalize_ident(&col_name))
         });
+        btree.drop_foreign_keys_of_column(&column_name);
 
         btree.shift_generated_column_indices_after_drop(*column_index)?;
         Ok(())
@@ -20309,20 +20191,32 @@ fn op_vacuum_into_inner(
                 };
                 let dest_path = dest_path.as_str().to_string();
                 let target = crate::util::OpenOptions::parse(&dest_path)?;
-                if target.cipher.is_some() || target.hexkey.is_some() {
-                    return Err(LimboError::InvalidArgument(
-                        "VACUUM INTO does not support the cipher and hexkey URI parameters"
-                            .to_string(),
-                    )
-                    .into());
-                }
+                let encryption_opts = target.encryption_opts()?;
+                let source_db = connection.get_source_database(source_db_id);
+                // Mirror source feature flags to the output so schema replay
+                // can resolve custom types, generated columns, vtab modules, etc.
+                // A connection opens an encrypted database only with its cipher and key, so the
+                // copy of an encrypted source does not need the encryption opt-in.
+                let output_opts = vacuum_target_opts_from_source(&source_db).with_encryption(
+                    connection.db.experimental_encryption_enabled()
+                        || source_db.encryption_cipher() != CipherMode::None,
+                );
+                // Check the options as the open of the destination does, before the source
+                // transaction starts. Keep the cipher and the key that the check parsed.
+                let encryption = encryption_opts
+                    .as_ref()
+                    .map(|encryption| {
+                        crate::Database::validate_encryption_opts(&output_opts, encryption)
+                    })
+                    .transpose()?;
                 let output_in_memory = target.path.is_empty()
                     || target.path == crate::util::MEMORY_PATH
                     || target.mode == crate::util::OpenMode::Memory;
                 if !output_in_memory {
                     if target.mode != crate::util::OpenMode::ReadWriteCreate {
                         return Err(LimboError::InvalidArgument(format!(
-                            "unable to open database: {dest_path}"
+                            "unable to open database: {}",
+                            target.path
                         ))
                         .into());
                     }
@@ -20340,7 +20234,6 @@ fn op_vacuum_into_inner(
                 // async work starts with the schema scan in vacuum_target_build_step.
                 // Spelled BEGIN DEFERRED so a non-SQLite dialect (postgres maps
                 // plain BEGIN to BEGIN CONCURRENT) cannot reinterpret it.
-                let source_db = connection.get_source_database(source_db_id);
                 connection.execute("BEGIN DEFERRED")?;
                 state.auto_txn_cleanup = TxnCleanup::RollbackTxn;
                 let page_size: u32 = extract_pragma_int(
@@ -20377,9 +20270,13 @@ fn op_vacuum_into_inner(
                         .io
                         .block(|| pager.with_header(|header| header.reserved_space))?
                 };
+                let (encryption_key, reserved_bytes) = match encryption {
+                    Some((cipher_mode, key)) => (Some(key), cipher_mode.metadata_size() as u8),
+                    None => (None, reserved_space),
+                };
                 // Like SQLite, a valid size from the last PRAGMA page_size wins over the
                 // source's, except when the source is in memory. A 512-byte page has too
-                // little usable space for more than 32 reserved bytes, so SQLite uses 1024.
+                // little usable space for more than 32 reserved bytes, so use 1024.
                 let next_page_size = connection.next_page_size.load(Ordering::SeqCst);
                 let page_size =
                     if PageSize::new(next_page_size).is_some() && !source_db.is_in_memory_db() {
@@ -20387,15 +20284,18 @@ fn op_vacuum_into_inner(
                     } else {
                         page_size
                     };
-                let page_size = if reserved_space > 32 && page_size == 512 {
+                let page_size = if reserved_bytes > 32 && page_size == 512 {
                     1024
                 } else {
                     page_size
                 };
-
-                // Mirror source feature flags to the output so schema replay
-                // can resolve custom types, generated columns, vtab modules, etc.
-                let output_opts = vacuum_target_opts_from_source(&source_db);
+                // Built-in encryption fixes the page layout when the database is opened, so
+                // the open gets the page size. Plaintext and external-codec destinations keep
+                // the prior open-then-reset behavior, including for a live empty database in
+                // the process-wide registry.
+                let open_page_size = encryption_key
+                    .is_some()
+                    .then(|| PageSize::new(page_size).expect("valid vacuum page size"));
 
                 let (io, dest_path): (Arc<dyn crate::IO>, String) = if output_in_memory {
                     (
@@ -20411,34 +20311,31 @@ fn op_vacuum_into_inner(
                     (Arc::new(crate::io::PlatformIO::new()?), target.path)
                 };
                 let page_codec = source_pager.page_codec_external();
-                let output_db = match &page_codec {
-                    Some(codec) => crate::Database::open(
-                        io,
-                        &dest_path,
-                        crate::OpenOptions::new(source_db.dialect())
-                            .flags(OpenFlags::Create)
-                            .db_opts(output_opts)
-                            .page_codec(codec.clone()),
-                    )?,
-                    None => crate::Database::open_file_with_flags(
-                        io,
-                        &dest_path,
-                        OpenFlags::Create,
-                        output_opts,
-                        None,
-                        source_db.dialect(),
-                    )?,
+                let output_open_options = crate::OpenOptions::new(source_db.dialect())
+                    .flags(OpenFlags::Create)
+                    .db_opts(output_opts)
+                    .encryption(encryption_opts);
+                let output_open_options = match open_page_size {
+                    Some(page_size) => output_open_options.page_size(page_size),
+                    None => output_open_options,
                 };
+                let output_db = crate::Database::open(
+                    io,
+                    &dest_path,
+                    output_open_options.page_codec(page_codec.clone()),
+                )?;
                 let output_conn = match page_codec {
                     Some(codec) => output_db
                         .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec))?,
-                    None => output_db.connect(ConnectOpts::new(SessionRole::Superuser))?,
+                    None => output_db.connect(
+                        ConnectOpts::new(SessionRole::Superuser)
+                            .with_encryption_key(encryption_key),
+                    )?,
                 };
-                output_conn.reset_page_size(MAIN_DB_ID, page_size)?;
-                // set reserved_space on output to match source
-                // this is important for databases using encryption or checksums
-                // must be set before page 1 is allocated (before any schema operations)
-                output_conn.set_reserved_bytes(reserved_space)?;
+                if open_page_size.is_none() {
+                    output_conn.reset_page_size(MAIN_DB_ID, page_size)?;
+                }
+                output_conn.set_reserved_bytes(reserved_bytes)?;
 
                 mirror_symbols(connection, &output_conn);
                 let source_custom_types = capture_custom_types(connection, source_db_id);
@@ -21131,7 +21028,7 @@ mod tests {
             &Value::Null,
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();
@@ -21146,7 +21043,7 @@ mod tests {
             &Value::from_i64(42),
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();
@@ -21169,7 +21066,7 @@ mod tests {
             &Value::from_i64(10),
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();
@@ -21180,7 +21077,7 @@ mod tests {
             &Value::from_i64(5),
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();
@@ -21203,7 +21100,7 @@ mod tests {
             &Value::Null,
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();
@@ -21219,7 +21116,7 @@ mod tests {
             &Value::from_i64(5),
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();
@@ -21231,7 +21128,7 @@ mod tests {
             &Value::from_i64(3),
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();
@@ -21243,7 +21140,7 @@ mod tests {
             &Value::from_i64(10),
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();
@@ -21265,7 +21162,7 @@ mod tests {
             &Value::from_i64(10),
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();
@@ -21277,7 +21174,7 @@ mod tests {
             &Value::from_i64(20),
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();
@@ -21335,7 +21232,7 @@ mod tests {
             &Value::from_i64(9007199254740994),
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();
@@ -21344,7 +21241,7 @@ mod tests {
             &Value::from_i64(-9007199254740993),
             None,
             &mut payload,
-            CollationSeq::BINARY,
+            &CollationSeq::BINARY,
             false,
         )
         .unwrap();

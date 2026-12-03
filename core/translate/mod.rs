@@ -17,6 +17,7 @@ pub(crate) mod delete;
 pub(crate) mod display;
 pub(crate) mod emitter;
 pub mod eqp;
+pub(crate) mod expand;
 pub(crate) mod expr;
 pub(crate) mod expr_context;
 pub(crate) mod expression_index;
@@ -291,6 +292,7 @@ fn translate_statement(
     let is_write = matches!(
         *stmt,
         ast::Stmt::AlterTable { .. }
+            | ast::Stmt::AlterType { .. }
             | ast::Stmt::Analyze { .. }
             | ast::Stmt::CreateIndex { .. }
             | ast::Stmt::CreateTable { .. }
@@ -345,9 +347,24 @@ fn translate_statement(
         && !program.flags.is_subprogram()
     {
         match &*stmt {
-            ast::Stmt::Insert { .. } => Some("rows inserted"),
-            ast::Stmt::Update { .. } => Some("rows updated"),
-            ast::Stmt::Delete { .. } => Some("rows deleted"),
+            ast::Stmt::Insert {
+                with: _with,
+                or_conflict: _or_conflict,
+                tbl_name: _tbl_name,
+                columns: _columns,
+                body: _body,
+                returning: _returning,
+                overriding_system_value: _overriding_system_value,
+            } => Some("rows inserted"),
+            ast::Stmt::Update(_) => Some("rows updated"),
+            ast::Stmt::Delete {
+                with: _with,
+                tbl_name: _tbl_name,
+                indexed: _indexed,
+                where_clause: _where_clause,
+                returning: _returning,
+                truncate: _truncate,
+            } => Some("rows deleted"),
             _ => None,
         }
     } else {
@@ -367,13 +384,24 @@ fn translate_statement(
     // UPDATE or SELECT. Each kind of statement is translated in a function
     // that is not inlined, so that the values of the other kinds are not in
     // the stack frame of this function.
-    match *stmt {
-        ast::Stmt::Delete { .. } => {
-            translate_delete_statement(stmt, resolver, program, connection)?
-        }
-        ast::Stmt::Insert { .. } => {
-            translate_insert_statement(stmt, resolver, program, connection)?
-        }
+    match &*stmt {
+        ast::Stmt::Delete {
+            with: _with,
+            tbl_name: _tbl_name,
+            indexed: _indexed,
+            where_clause: _where_clause,
+            returning: _returning,
+            truncate: _truncate,
+        } => translate_delete_statement(stmt, resolver, program, connection)?,
+        ast::Stmt::Insert {
+            with: _with,
+            or_conflict: _or_conflict,
+            tbl_name: _tbl_name,
+            columns: _columns,
+            body: _body,
+            returning: _returning,
+            overriding_system_value: _overriding_system_value,
+        } => translate_insert_statement(stmt, resolver, program, connection)?,
         ast::Stmt::Update(_) => translate_update_statement(stmt, resolver, program, connection)?,
         ast::Stmt::Select(_) => translate_select_statement(stmt, resolver, program, connection)?,
         _ => translate_other_statement(
@@ -596,6 +624,12 @@ fn translate_other_statement(
     match *stmt {
         ast::Stmt::AlterTable(alter) => {
             translate_alter_table(alter, resolver, program, connection, input)?;
+        }
+        ast::Stmt::AlterType { type_name, body } => {
+            if !connection.experimental_custom_types_enabled() {
+                bail_parse_error!("Custom types require --experimental-custom-types flag");
+            }
+            schema::translate_alter_type(&type_name, &body, resolver, connection, program)?
         }
         ast::Stmt::Analyze { name } => translate_analyze(name, resolver, program)?,
         ast::Stmt::Attach { expr, db_name, key } => {
@@ -884,6 +918,7 @@ fn translate_other_statement(
 fn stmt_kind(stmt: &ast::Stmt) -> &'static str {
     match stmt {
         ast::Stmt::AlterTable(_) => "alter_table",
+        ast::Stmt::AlterType { .. } => "alter_type",
         ast::Stmt::Analyze { .. } => "analyze",
         ast::Stmt::Attach { .. } => "attach",
         ast::Stmt::Begin { .. } => "begin",
@@ -914,7 +949,7 @@ fn stmt_kind(stmt: &ast::Stmt) -> &'static str {
         ast::Stmt::Rollback { .. } => "rollback",
         ast::Stmt::Savepoint { .. } => "savepoint",
         ast::Stmt::Select { .. } => "select",
-        ast::Stmt::Update { .. } => "update",
+        ast::Stmt::Update(_) => "update",
         ast::Stmt::Vacuum { .. } => "vacuum",
         ast::Stmt::Optimize { .. } => "optimize",
         ast::Stmt::CreateSequence { .. } => "create_sequence",
@@ -946,18 +981,10 @@ mod tests {
     fn view_expansion_restores_context_after_errors() {
         let mut program =
             ProgramBuilder::new(QueryMode::Normal, None, ProgramBuilderOpts::new(0, 0, 0));
-        program.push_cte_being_defined("caller".into());
 
         let result = program.with_view_expansion(0, "v", |program| {
-            assert!(!program.is_cte_being_defined("caller"));
-            program.push_cte_being_defined("outer_view".into());
-
             // The same view name in another schema is not a circular reference.
-            program.with_view_expansion(1, "v", |program| {
-                assert!(!program.is_cte_being_defined("outer_view"));
-                Ok(())
-            })?;
-            assert!(program.is_cte_being_defined("outer_view"));
+            program.with_view_expansion(1, "v", |_| Ok(()))?;
 
             // An indirect circular reference must unwind both expansion scopes.
             program.with_view_expansion(0, "nested", |program| {
@@ -972,8 +999,6 @@ mod tests {
             matches!(result, Err(crate::LimboError::ParseError(ref message))
             if message == "view v is circularly defined")
         );
-        assert!(program.is_cte_being_defined("caller"));
-        assert!(!program.is_cte_being_defined("outer_view"));
 
         // Both names can be expanded again after the failed expansion.
         program
@@ -981,7 +1006,6 @@ mod tests {
                 program.with_view_expansion(0, "nested", |_| Ok(()))
             })
             .unwrap();
-        assert!(program.is_cte_being_defined("caller"));
     }
 
     /// Verify that REGEXP produces the correct error when no regexp function is registered.

@@ -1,3 +1,4 @@
+use super::descriptions::integrity_check;
 use crate::common::TempDatabase;
 use turso_core::{Numeric, StepResult, Value};
 use turso_pg::PgConnection;
@@ -969,6 +970,84 @@ fn test_pg_jsonb_arrows_with_parameters(db: TempDatabase) {
         stmt.run_collect_rows().unwrap(),
         vec![vec![Value::build_text("6")]]
     );
+}
+
+#[turso_macros::test(mvcc)]
+fn test_pg_jsonb_delete_with_parameters(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE items (id int PRIMARY KEY, data jsonb)")
+        .unwrap();
+    conn.execute(r#"INSERT INTO items VALUES (1, '{"a":1,"b":2}'), (2, '["x","y"]')"#)
+        .unwrap();
+    let param = |index| std::num::NonZero::new(index).unwrap();
+
+    // A parameter on the right of - is text, as in PostgreSQL, also when its
+    // value is a number. A cast chooses another row.
+    for (sql, value, expected) in [
+        (
+            "SELECT data - $1 FROM items WHERE id = 1",
+            Value::build_text("a"),
+            r#"{"b": 2}"#,
+        ),
+        (
+            "SELECT data - $1 FROM items WHERE id = 2",
+            Value::from_i64(1),
+            r#"["x", "y"]"#,
+        ),
+        (
+            "SELECT data - $1::int FROM items WHERE id = 2",
+            Value::from_i64(-1),
+            r#"["x"]"#,
+        ),
+        (
+            "SELECT data - $1::text[] FROM items WHERE id = 1",
+            Value::build_text("{a,b}"),
+            "{}",
+        ),
+    ] {
+        let mut stmt = conn.prepare(sql).unwrap();
+        stmt.bind_at(param(1), value.clone()).unwrap();
+        assert_eq!(
+            stmt.run_collect_rows().unwrap(),
+            vec![vec![Value::build_text(expected)]],
+            "{sql} with $1 = {value}"
+        );
+    }
+}
+
+/// The PostgreSQL dialect chooses the function of `-` each time a statement
+/// is translated, also for the index expressions of the schema that a reopen
+/// reads. An index on the result of `-` stays valid through writes and the
+/// reopen.
+#[turso_macros::test]
+fn test_pg_jsonb_delete_in_index_expression(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE items (id int PRIMARY KEY, data jsonb)")
+        .unwrap();
+    conn.execute("CREATE INDEX items_rest ON items ((data - 'a'))")
+        .unwrap();
+    conn.execute(r#"INSERT INTO items VALUES (1, '{"a":1,"b":2}'), (2, '{"a":3,"c":4}')"#)
+        .unwrap();
+    conn.execute(r#"UPDATE items SET data = '{"a":3,"c":4,"d":5}' WHERE id = 2"#)
+        .unwrap();
+    conn.execute("DELETE FROM items WHERE id = 1").unwrap();
+    assert_eq!(integrity_check(&conn), ["ok"]);
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    assert_eq!(
+        query_integer(
+            &conn,
+            r#"SELECT id FROM items WHERE data - 'a' = '{"c":4,"d":5}'"#
+        ),
+        vec![2]
+    );
+    assert_eq!(
+        query_text(&conn, "SELECT data - 'c' FROM items"),
+        vec![r#"{"a": 3, "d": 5}"#.to_string()]
+    );
+    assert_eq!(integrity_check(&conn), ["ok"]);
 }
 
 #[turso_macros::test(mvcc)]

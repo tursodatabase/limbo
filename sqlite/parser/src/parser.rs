@@ -5,15 +5,15 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 use turso_ast::error::Error;
 use turso_ast::{
-    check::ColumnCount, AlterTable, AlterTableBody, As, Cmd, ColumnConstraint, ColumnDefinition,
-    CommonTableExpr, CompoundOperator, CompoundSelect, CreateTableBody, CreateTypeBody,
-    CreateVirtualTable, DeferSubclause, Distinctness, DomainConstraint, EnumLabel, EqpFormat, Expr,
-    ForeignKeyClause, FrameBound, FrameClause, FrameExclude, FrameMode, FromClause, FunctionTail,
-    GeneratedColumnType, GroupBy, Indexed, IndexedColumn, InitDeferredPred, InsertBody,
-    JoinConstraint, JoinOperator, JoinType, JoinedSelectTable, LikeOperator, Limit, Literal,
-    Materialized, Name, NamedColumnConstraint, NamedTableConstraint, NullsOrder, OneSelect,
-    Operator, Over, PragmaBody, PragmaValue, QualifiedName, RefAct, RefArg, ResolveType,
-    ResultColumn, Select, SelectBody, SelectDistinctness, SelectTable, Set, SortOrder,
+    check::ColumnCount, AlterTable, AlterTableBody, AlterTypeBody, As, Cmd, ColumnConstraint,
+    ColumnDefinition, CommonTableExpr, CompoundOperator, CompoundSelect, CreateTableBody,
+    CreateTypeBody, CreateVirtualTable, DeferSubclause, Distinctness, DomainConstraint, EnumLabel,
+    EnumPosition, EqpFormat, Expr, ForeignKeyClause, FrameBound, FrameClause, FrameExclude,
+    FrameMode, FromClause, FunctionTail, GeneratedColumnType, GroupBy, Indexed, IndexedColumn,
+    InitDeferredPred, InsertBody, JoinConstraint, JoinOperator, JoinType, JoinedSelectTable,
+    LikeOperator, Limit, Literal, Materialized, Name, NamedColumnConstraint, NamedTableConstraint,
+    NullsOrder, OneSelect, Operator, Over, PragmaBody, PragmaValue, QualifiedName, RefAct, RefArg,
+    ResolveType, ResultColumn, Select, SelectBody, SelectDistinctness, SelectTable, Set, SortOrder,
     SortedColumn, Stmt, TableConstraint, TableOptions, TransactionType, TriggerCmd, TriggerEvent,
     TriggerTime, Type, TypeField, TypeOperator, TypeParam, TypeSize, UnaryOperator, Update, Upsert,
     UpsertDo, UpsertIndex, Variable, Window, WindowDef, With, MAX_ARRAY_DIMENSIONS,
@@ -4629,8 +4629,59 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Parses `ALTER TYPE name ADD VALUE ...` or `ALTER TYPE name RENAME VALUE
+    /// ...`, after ALTER.
+    fn parse_alter_type(&mut self) -> Result<Stmt> {
+        eat_assert!(self, TK_TYPE);
+        let name_tok = eat_expect!(self, TK_ID);
+        let type_name = from_bytes(name_tok.as_bytes());
+        let tok = eat_expect!(self, TK_ADD, TK_RENAME);
+        let value = eat_expect!(self, TK_ID);
+        if !from_bytes_as_str(value.as_bytes()).eq_ignore_ascii_case("VALUE") {
+            return Err(Error::ParseError("expected VALUE".to_owned()));
+        }
+        let label = |parser: &mut Self| -> Result<String> {
+            let tok = eat_expect!(parser, TK_STRING);
+            Ok(Name::from_bytes(tok.as_bytes()).as_str().to_owned())
+        };
+        let body = match tok.token_type {
+            TK_ADD => {
+                let if_not_exists = self.parse_if_not_exists()?;
+                let new_label = label(self)?;
+                let position = match self.peek()? {
+                    Some(tok) if tok.token_type == TK_BEFORE => {
+                        eat_assert!(self, TK_BEFORE);
+                        Some(EnumPosition::Before(label(self)?))
+                    }
+                    Some(tok) if tok.token_type == TK_AFTER => {
+                        eat_assert!(self, TK_AFTER);
+                        Some(EnumPosition::After(label(self)?))
+                    }
+                    _ => None,
+                };
+                AlterTypeBody::AddValue {
+                    label: new_label,
+                    if_not_exists,
+                    position,
+                }
+            }
+            _ => {
+                let from = label(self)?;
+                eat_expect!(self, TK_TO);
+                AlterTypeBody::RenameValue {
+                    from,
+                    to: label(self)?,
+                }
+            }
+        };
+        Ok(Stmt::AlterType { type_name, body })
+    }
+
     fn parse_alter(&mut self) -> Result<Stmt> {
         eat_assert!(self, TK_ALTER);
+        if matches!(self.peek()?, Some(tok) if tok.token_type == TK_TYPE) {
+            return self.parse_alter_type();
+        }
         eat_expect!(self, TK_TABLE);
         let tbl_name = self.parse_fullname(false)?;
         let tok = eat_expect!(self, TK_ADD, TK_DROP, TK_RENAME, TK_ALTER);
@@ -13851,6 +13902,72 @@ mod tests {
             .next()
             .unwrap()
             .is_err());
+    }
+
+    #[test]
+    fn test_alter_type_add_value_and_rename_value() {
+        for (sql, expected) in [
+            (
+                "ALTER TYPE mood ADD VALUE 'meh'",
+                AlterTypeBody::AddValue {
+                    label: "meh".to_string(),
+                    if_not_exists: false,
+                    position: None,
+                },
+            ),
+            (
+                "ALTER TYPE mood ADD VALUE IF NOT EXISTS 'it''s' BEFORE 'ok'",
+                AlterTypeBody::AddValue {
+                    label: "it's".to_string(),
+                    if_not_exists: true,
+                    position: Some(EnumPosition::Before("ok".to_string())),
+                },
+            ),
+            (
+                "ALTER TYPE mood ADD VALUE 'meh' AFTER 'sad'",
+                AlterTypeBody::AddValue {
+                    label: "meh".to_string(),
+                    if_not_exists: false,
+                    position: Some(EnumPosition::After("sad".to_string())),
+                },
+            ),
+            (
+                "ALTER TYPE mood RENAME VALUE 'sad' TO 'blue'",
+                AlterTypeBody::RenameValue {
+                    from: "sad".to_string(),
+                    to: "blue".to_string(),
+                },
+            ),
+        ] {
+            let cmd = Parser::new(sql.as_bytes()).next().unwrap().unwrap();
+            let Cmd::Stmt(Stmt::AlterType { type_name, body }) = &cmd else {
+                panic!("expected AlterType for {sql}");
+            };
+            assert_eq!(type_name, "mood");
+            assert_eq!(*body, expected, "{sql}");
+            let again = Parser::new(cmd.to_string().as_bytes())
+                .next()
+                .unwrap()
+                .unwrap();
+            assert_eq!(cmd, again, "{sql}");
+        }
+    }
+
+    #[test]
+    fn test_alter_type_rejects_other_forms() {
+        for sql in [
+            "ALTER TYPE mood ADD 'meh'",
+            "ALTER TYPE mood ADD VALUE meh",
+            "ALTER TYPE mood ADD VALUE 'a' BEFORE",
+            "ALTER TYPE mood RENAME VALUE 'a'",
+            "ALTER TYPE mood RENAME TO other",
+            "ALTER TYPE mood DROP VALUE 'a'",
+        ] {
+            assert!(
+                Parser::new(sql.as_bytes()).next().unwrap().is_err(),
+                "{sql} was accepted"
+            );
+        }
     }
 
     #[test]

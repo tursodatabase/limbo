@@ -62,6 +62,15 @@ pub(crate) fn register_catalog_tables(mut options: OpenOptions) -> OpenOptions {
     options
 }
 
+/// The columns of the catalog `name` of [`CATALOG_TABLES`] that have the type
+/// `name`. Empty for a name that is not one of the catalogs.
+pub(crate) fn name_columns(name: &str) -> &'static [&'static str] {
+    CATALOG_TABLES
+        .iter()
+        .find(|catalog| catalog.name() == name)
+        .map_or(&[], |catalog| catalog.name_columns)
+}
+
 /// Whether `name` is the name of a catalog of [`CATALOG_TABLES`].
 pub(crate) fn is_catalog_table(name: &str) -> bool {
     CATALOG_TABLES
@@ -101,6 +110,8 @@ pub(crate) struct Catalog {
     /// The catalog as core reads its `CREATE TABLE`: its name, its columns
     /// and its rowid.
     table: BTreeTable,
+    /// The columns that have the type `name`.
+    name_columns: &'static [&'static str],
     /// The oid of the catalog in `pg_class`, the `tableoid` of its rows.
     table_oid: i64,
     rows: &'static dyn BuiltinRows,
@@ -151,6 +162,7 @@ impl Catalog {
             .collect();
         Self {
             table,
+            name_columns: C::NAME_COLUMNS,
             table_oid: i64::from(C::OID),
             rows: C::ROWS,
             create_sql,
@@ -342,13 +354,20 @@ impl VirtualTableModule for CatalogVTab {
     type Table = Self;
 
     /// The `CREATE TABLE` statement of the catalog, with the column
-    /// `tableoid` after its columns.
+    /// `tableoid` after its columns. A catalog with a `name` column is
+    /// STRICT, so that the column has the type `name`.
     fn schema(&self, _args: &[Value]) -> Result<String> {
-        let create_sql = self.0.table.to_sql();
-        Ok(format!(
-            "{}, tableoid INTEGER HIDDEN)",
-            &create_sql[..create_sql.len() - 1]
-        ))
+        let mut create_sql = self.0.table.to_sql();
+        create_sql.truncate(create_sql.len() - 1);
+        for column in self.0.name_columns {
+            create_sql = create_sql.replace(&format!(" {column} TEXT"), &format!(" {column} name"));
+        }
+        let strict = if self.0.name_columns.is_empty() {
+            ""
+        } else {
+            " STRICT"
+        };
+        Ok(format!("{create_sql}, tableoid INTEGER HIDDEN){strict}"))
     }
 
     fn create(&self, _args: &[Value]) -> Result<Self::Table> {

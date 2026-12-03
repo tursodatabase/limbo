@@ -204,13 +204,20 @@ impl EncryptionOpts {
     /// Checks that the cipher name is known, that the key is valid hex, and that the key has the
     /// size that the cipher needs. It does not check the key against a database.
     ///
-    /// The open functions of [`Database`] call this before they open or create the database file,
-    /// so that invalid options do not leave a new, empty file. A caller that opens the file itself
-    /// and then gives the storage to [`Database::open_async`] must call it first.
+    /// The open functions of [`Database`] do this check before they open or create the database
+    /// file, so that invalid options do not leave a new, empty file. A caller that opens the file
+    /// itself and then gives the storage to [`Database::open_async`] must call it first.
     pub fn validate(&self) -> Result<()> {
+        self.parse().map(|_| ())
+    }
+
+    /// Parses the cipher name and the hex key, and checks that the key has the size that the
+    /// cipher needs. It does not check the key against a database.
+    pub(crate) fn parse(&self) -> Result<(CipherMode, EncryptionKey)> {
         let cipher = CipherMode::try_from(self.cipher.as_str())?;
         let key = EncryptionKey::from_hex_string(&self.hexkey)?;
-        cipher.check_key_size(&key)
+        cipher.check_key_size(&key)?;
+        Ok((cipher, key))
     }
 }
 
@@ -807,6 +814,9 @@ pub struct Database<
     pub(crate) mv_store: ArcSwapOption<mvcc::MvStore<mvcc::MvccClock, A>>,
     pub(crate) allocators: DatabaseAllocators<A, F>,
     pub(crate) schema: Arc<Mutex<Arc<Schema>>>,
+    /// The ranks of the enum types of this database, shared by all of its
+    /// schemas.
+    pub(crate) enum_ranks: Arc<crate::type_ordering::EnumRanks>,
     pub db_file: Arc<dyn DatabaseStorage>,
     pub path: String,
     wal_path: String,
@@ -977,14 +987,18 @@ impl Database {
             .map(|options| EncryptionKey::from_hex_string(&options.hexkey))
             .transpose()?;
 
+        let enum_ranks = Arc::new(crate::type_ordering::EnumRanks::default());
         let db = Database {
             mv_store,
             allocators,
             path,
             wal_path,
-            schema: Arc::new(Mutex::new(Arc::new(
-                dialect.new_schema(enable_custom_types)?,
-            ))),
+            schema: Arc::new(Mutex::new(Arc::new({
+                let mut schema = dialect.new_schema(enable_custom_types)?;
+                schema.set_enum_ranks(Arc::clone(&enum_ranks));
+                schema
+            }))),
+            enum_ranks,
             _shared_page_cache: shared_page_cache,
             shared_wal,
             #[cfg(host_shared_wal)]
@@ -1148,16 +1162,26 @@ impl Database {
             ));
         }
         if let Some(encryption) = &options.encryption {
-            if !options.db_opts.enable_encryption {
-                return Err(LimboError::InvalidArgument(
-                    "encryption is an opt in feature".into(),
-                ));
-            }
-            // The open parses the cipher and the key only after it has opened the file. Check
-            // them here, before the file is created, so that invalid options leave no empty file.
-            encryption.validate()?;
+            Self::validate_encryption_opts(&options.db_opts, encryption)?;
         }
         Ok(())
+    }
+
+    /// Checks the encryption options of a database that is not open yet: the opt-in first, and
+    /// then the cipher and the key. Returns the cipher and the key that it parsed. VACUUM INTO
+    /// uses it for its destination, so that both report the same error for the same options.
+    pub(crate) fn validate_encryption_opts(
+        db_opts: &DatabaseOpts,
+        encryption: &EncryptionOpts,
+    ) -> Result<(CipherMode, EncryptionKey)> {
+        if !db_opts.enable_encryption {
+            return Err(LimboError::InvalidArgument(
+                "encryption is an opt in feature".into(),
+            ));
+        }
+        // The open parses the cipher and the key only after it has opened the file. Check
+        // them here, before the file is created, so that invalid options leave no empty file.
+        encryption.parse()
     }
 
     #[cfg(feature = "fs")]
@@ -1308,6 +1332,15 @@ impl Database {
                             .to_string(),
                     ));
                 }
+                // The caller's opt-in was checked before the registry lookup. A plaintext
+                // database refuses every key, so name that cause before the opt-in of the
+                // open database.
+                let current = self.pager_state.encryption_cipher();
+                if current == CipherMode::None {
+                    return Err(LimboError::InvalidArgument(
+                        "database is already open without encryption".into(),
+                    ));
+                }
                 if !self.opts.enable_encryption {
                     return Err(LimboError::InvalidArgument(
                         "encryption is an opt in feature".to_string(),
@@ -1315,12 +1348,6 @@ impl Database {
                 }
                 let cipher = CipherMode::try_from(options.cipher.as_str())?;
                 let key = EncryptionKey::from_hex_string(&options.hexkey)?;
-                let current = self.pager_state.encryption_cipher();
-                if current == CipherMode::None {
-                    return Err(LimboError::InvalidArgument(
-                        "database is already open without encryption".into(),
-                    ));
-                }
                 if current != cipher {
                     return Err(LimboError::InvalidArgument(
                         "encryption cipher does not match the database".into(),
@@ -1899,7 +1926,6 @@ impl Database {
                     let dialect = conn.dialect();
                     let result = schema.make_from_btree(
                         &mut state.make_from_btree_state,
-                        None,
                         pager,
                         &syms,
                         dialect.as_ref(),
@@ -4039,6 +4065,16 @@ impl Database {
         let mut schema_ref = self.schema.lock();
         let schema = Schema::try_make_mut(&mut schema_ref)?;
         f(schema)
+    }
+
+    /// An empty schema for this database, which shares the ranks of its enum
+    /// types with the others.
+    pub(crate) fn new_schema(&self) -> Result<Schema> {
+        let mut schema = self
+            .dialect
+            .new_schema(self.experimental_custom_types_enabled())?;
+        schema.set_enum_ranks(Arc::clone(&self.enum_ranks));
+        Ok(schema)
     }
 
     pub(crate) fn replace_schema(&self, schema: Arc<Schema>) {

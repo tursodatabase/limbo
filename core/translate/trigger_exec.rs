@@ -404,7 +404,11 @@ fn rewrite_trigger_expr_single_for_subprogram(
             rewrite_expressions_in_select_for_subprogram(select, ctx)?;
             return Ok(());
         }
-        Expr::InSelect { rhs, .. } => {
+        Expr::InSelect {
+            rhs,
+            lhs: _lhs,
+            not: _not,
+        } => {
             rewrite_expressions_in_select_for_subprogram(rhs, ctx)?;
             return Ok(());
         }
@@ -1164,8 +1168,17 @@ where
             }
 
             for col in columns {
-                if let ast::ResultColumn::Expr(expr, _) = col {
+                if let ast::ResultColumn::Expr(expr, alias) = col {
+                    let written_name = expr::column_reference_name(expr).cloned();
                     rewrite_expression_tree(expr, rewrite_expr)?;
+                    // A FROM subquery names its column by the name of a column
+                    // reference as written, also after the rewrite replaced it.
+                    if let Some(name) = written_name {
+                        let has_alias = alias.as_ref().is_some_and(ast::As::is_explicit);
+                        if !has_alias && expr::column_reference_name(expr).is_none() {
+                            *alias = Some(ast::As::ReplacedColumnName(name));
+                        }
+                    }
                 }
             }
 
@@ -1327,7 +1340,11 @@ fn rewrite_trigger_expr_single_for_when_clause(
             rewrite_expressions_in_select_for_when_clause(select, ctx, column_types)?;
             return Ok(());
         }
-        Expr::InSelect { rhs, .. } => {
+        Expr::InSelect {
+            rhs,
+            lhs: _lhs,
+            not: _not,
+        } => {
             rewrite_expressions_in_select_for_when_clause(rhs, ctx, column_types)?;
             return Ok(());
         }

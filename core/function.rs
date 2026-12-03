@@ -1106,6 +1106,7 @@ pub enum ScalarFunc {
     IntToBoolean,
     ValidateIpAddr,
     TemporalEncode,
+    EnumInvalidLabel,
     // Numeric type functions
     NumericEncode,
     NumericFit,
@@ -1239,6 +1240,7 @@ impl Deterministic for ScalarFunc {
             | ScalarFunc::IntToBoolean
             | ScalarFunc::ValidateIpAddr
             | ScalarFunc::TemporalEncode
+            | ScalarFunc::EnumInvalidLabel
             | ScalarFunc::NumericEncode
             | ScalarFunc::NumericFit
             | ScalarFunc::NumericDecode
@@ -1376,6 +1378,7 @@ impl ScalarFunc {
             | Self::Lpad
             | Self::Rpad
             | Self::TemporalEncode
+            | Self::EnumInvalidLabel
             | Self::IntToBoolean
             | Self::ValidateIpAddr
             | Self::NumericDecode
@@ -1507,6 +1510,7 @@ impl ScalarFunc {
             | Self::IntToBoolean
             | Self::ValidateIpAddr
             | Self::TemporalEncode
+            | Self::EnumInvalidLabel
             | Self::NumericEncode
             | Self::NumericFit
             | Self::NumericDecode
@@ -1644,6 +1648,7 @@ impl Display for ScalarFunc {
             Self::IntToBoolean => "int_to_boolean",
             Self::ValidateIpAddr => "validate_ipaddr",
             Self::TemporalEncode => "temporal_encode",
+            Self::EnumInvalidLabel => "enum_invalid_label",
             Self::NumericEncode => "numeric_encode",
             Self::NumericFit => "numeric_fit",
             Self::NumericDecode => "numeric_decode",
@@ -1799,6 +1804,7 @@ impl ScalarFunc {
             | Self::NumericDecode
             | Self::NumericNeg => &[1],
             Self::TemporalEncode
+            | Self::EnumInvalidLabel
             | Self::NumericAdd
             | Self::NumericSub
             | Self::NumericMul
@@ -2118,9 +2124,10 @@ pub enum ResultType {
     /// The first argument, unchanged: `nullif(x, y)` and `likely(x)` return x.
     FirstArgument,
     /// FIXME(pg-catalog): HACK. Only `ExternalFunc::returning_argument_type`
-    /// gives it, for pg_timestamp_plus_interval (index 0) and date_trunc
-    /// (index 1); a pg_proc and pg_operator lookup replaces it. The argument
-    /// at this index, unchanged.
+    /// gives it, for pg_timestamp_plus_interval (index 0), date_trunc
+    /// (index 1), and jsonb_field, jsonb_extract_path and
+    /// jsonb_extract_path_op (index 0); a pg_proc and pg_operator lookup
+    /// replaces it. The argument at this index, unchanged.
     Argument(usize),
     /// One of the arguments, unchanged: `coalesce`, `ifnull`, `min`, `max`.
     OneOfTheArguments,
