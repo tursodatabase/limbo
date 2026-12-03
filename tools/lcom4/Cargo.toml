@@ -8,8 +8,9 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 publish = false
-description = "Measure LCOM4 (lack of cohesion of methods) for the structs of a Rust crate"
+description = "Measure LCOM4 (lack of cohesion of methods) for the structs of a Rust crate, and find data clumps"
 
 [dependencies]
 proc-macro2 = { version = "1", features = ["span-locations"] }
+quote = "1"
 syn = { version = "2", features = ["full", "visit"] }

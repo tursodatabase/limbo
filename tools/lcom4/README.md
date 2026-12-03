@@ -6,6 +6,8 @@ For each struct, the tool makes a graph. The nodes are the methods of the struct
 
 The tool found `ProcessLocalOwnershipState` in `core/storage/shared_wal_coordination.rs`, which had 4 groups. [Pull request 13075](https://github.com/tursodatabase/turso/pull/13075) split it.
 
+With `--clumps`, the tool finds data clumps instead: groups of fields or parameters that occur together in many places. See "Data clumps".
+
 The crate has its own workspace. Thus it does not change the builds, the lock file or the CI jobs of the main workspace.
 
 ## Usage
@@ -151,6 +153,92 @@ A struct with fewer than 20 grouped nodes has no hubs. In a small struct, the fi
 - It reads all `cfg` branches together, not the code of one target.
 - It reads one directory tree. Impl blocks outside that tree do not count.
 - It skips enums, and structs with no fields.
+
+## Data clumps
+
+A data clump is a group of fields or parameters that occur together in many places. Martin Fowler names this smell in "Refactoring". Such a group is a type that the code does not have. Sometimes the code has the type, but the functions do not take it.
+
+Scan `core` and print the 20 best families of clumps:
+
+```bash
+cargo run --release --manifest-path tools/lcom4/Cargo.toml -- core --clumps --top=20
+```
+
+Print the places of the family in row 3, and of each family with an item called `schema`:
+
+```bash
+cargo run --release --manifest-path tools/lcom4/Cargo.toml -- core --clumps --top=0 --detail=3 --detail=schema
+```
+
+| Flag | Effect |
+|---|---|
+| `--clumps` | Find data clumps, not LCOM4. |
+| `--min-items=N` | A clump has N items or more. The default is 3. |
+| `--min-places=N` | A clump occurs in N places or more. The default is 3. |
+| `--sort=items` | Put the clumps with the most items first. This is the default. These clumps give small changes. |
+| `--sort=saved` | Put the clumps that remove the most declarations first. These clumps give large changes. |
+| `--sort=fixes` | Put the clumps that remove the most allowances of clippy's `too_many_arguments` lint first. |
+| `--tests=include` | Also use test code: `#[test]` functions and items with `#[cfg(test)]`. |
+| `--variants=include` | Also use the enum variants with named fields as places. |
+| `--top=N` | Print the N best families. The default is 30. |
+| `--detail=RANK`, `--detail=ITEM` | Print the family in row RANK, or each family with an item called ITEM. You can give this flag more than one time. |
+| `--format=json` | Print all families as one JSON array, the best first. |
+
+### Output
+
+```text
+files=309 places=9627 items=6177 clumps=697 families=354 parse_errors=0
+rank saved places items long fixes variants  where                             items
+   1    33      3    12    2     2       20  struct JoinSearch, 2 fns          schema: Schema, analyze_stats: AnalyzeStats, ...
+   2    30      3    11    2     1       20  struct MultiIndexSearch, 2 fns    schema: Schema, analyze_stats: AnalyzeStats, ...
+   3    24      3     9    3     1       11  3 fns                             schema: Schema, analyze_stats: AnalyzeStats, ...
+   4    28      4     8    4     2        2  4 fns                             table_references: TableReferences, ...
+   5    21      3     8    3     3        5  3 fns                             dialect: dyn Dialect, io: dyn IO, ...
+```
+
+This output is for `core` at commit 1e0bf4c2. Each row is the best clump of one family.
+
+| Column | Meaning |
+|---|---|
+| `saved` | The number of declarations that one new type removes: places × (items − 1). |
+| `places` | The number of places that have all items of the clump. |
+| `items` | The number of items in the clump. |
+| `long` | The number of functions in the places that allow clippy's `too_many_arguments` lint. |
+| `fixes` | The number of these functions that have 7 parameters or fewer if one type replaces the items. These functions do not need the allowance after the change. |
+| `variants` | The number of other clumps in the family. See "Families". |
+| `where` | The kinds of the places. One struct is given by name: it holds the items, so the functions can take it. |
+
+`--detail` prints each place with the number of its parameters. `long` marks a function that allows the lint. Then it prints the dependents and the variants of the family.
+
+With `--format=json`, each family is one object with the keys `clump` and `variants`. Each clump has the keys `saved`, `long`, `fixes`, `items` (each with `name` and `type`), `names`, `places` and `dependents`. Each place has the keys `kind`, `name`, `file`, `line`, `params` and `long`.
+
+### Places and items
+
+A place is the parameter list of a function, or the named fields of a struct. With `--variants=include`, the named fields of an enum variant are a place too.
+
+- The receiver of a method is not an item.
+- The methods of a trait impl block are not places. They have the parameters of the trait method, and the method of the trait is the place.
+- The copies of one function with different `cfg` attributes are one place.
+
+An item is a name and a type. Two items are one item if they have the same name and the same type key. The type key has no references, no lifetimes, no `Arc`, `Rc` or `Box`, and only the last segment of each path. Thus `pager: Arc<Pager>` and `pager: &Pager` are one item. A leading `_` is not part of the name.
+
+### Search
+
+A clump is a group of `--min-items` items or more that occur together in `--min-places` places or more. The tool finds only closed groups: no other item occurs in all places of the group. Each closed group is the intersection of the items of two or more places. Thus the tool starts with the items of each place. Then it intersects each group with each place until it finds no new group.
+
+If a struct holds the items of a clump, the functions of its impl blocks are dependents, not places. A constructor often takes the fields of its struct, and this is not a clump.
+
+### Families
+
+A clump that is a subset or a superset of a better clump goes into the family of that clump. The clumps of a family are variants of one change, for example a type with 3 items or the same type with 2 more items. The table shows only the best clump of each family. `--detail` shows the variants. A `+` adds items to the best clump, and a `-` removes items from it.
+
+### Limits
+
+- A clump is a lead, not a result. Fowler gives a test: remove one item from the clump. If the other items lose their meaning, the items are one concept.
+- Some clumps are an interface by design. For example, each `op_*` function of the VDBE has the same parameters, because the VDBE calls these functions through one function pointer type.
+- Two items with the same meaning but different names or types are different items.
+- The tool does not read the call sites. Thus it does not count the arguments that a change removes from the calls.
+- It does not expand macros.
 
 ## Tests
 

@@ -4,6 +4,10 @@
 //! and the functions that read its fields through a parameter. Two nodes connect
 //! if they use the same field, or if one calls the other. LCOM4 is the number of
 //! connected groups. README.md gives the rules and limits.
+//!
+//! With `--clumps`, the tool finds data clumps instead. See `clumps.rs`.
+
+mod clumps;
 
 use proc_macro2::{Delimiter, Ident, TokenStream, TokenTree};
 use std::cmp::Reverse;
@@ -15,7 +19,11 @@ use syn::{Expr, ImplItem, ImplItemFn, Item, Member};
 const USAGE: &str = "usage: lcom4 <dir> [--accessors=exclude|include] [--traits=all|none] \
                      [--skip-trait=NAME]... [--whole-self=opaque|all] \
                      [--free-fns=module|all|none] [--hub=PERCENT] [--top=N] \
-                     [--detail=NAME]... [--format=table|json]";
+                     [--detail=NAME]... [--format=table|json]\n       \
+                     lcom4 <dir> --clumps [--min-items=N] [--min-places=N] \
+                     [--variants=exclude|include] [--tests=exclude|include] \
+                     [--sort=items|saved|fixes] \
+                     [--top=N] [--detail=RANK|ITEM]... [--format=table|json]";
 
 /// The calls on `self` that use no field: the methods of `Clone`, `Debug`,
 /// `Display`, `PartialEq`, `PartialOrd`, `Ord`, `Hash` and `Drop`, and of their
@@ -72,6 +80,9 @@ struct Args {
     /// Print all structs as JSON, not the table and the details.
     json: bool,
     rules: Rules,
+    /// Find data clumps, not the LCOM4 of the structs.
+    clumps: bool,
+    clump_rules: clumps::ClumpRules,
 }
 
 /// The rules that the command line can change.
@@ -302,6 +313,18 @@ fn main() {
         }
     };
     let sources = read_sources(&args.root);
+    if args.clumps {
+        let scan = clumps::scan(&sources, &args.clump_rules);
+        if args.json {
+            clumps::print_json(&scan);
+            return;
+        }
+        clumps::print_table(&scan, args.top);
+        for selector in &args.detail {
+            clumps::print_detail(&scan, selector);
+        }
+        return;
+    }
     let reports = scan(&sources, &args.rules);
     if args.json {
         print_json(&reports);
@@ -320,8 +343,18 @@ impl Args {
         let mut detail = vec![];
         let mut json = false;
         let mut rules = Rules::default();
+        let mut clumps = false;
+        let mut clump_rules = clumps::ClumpRules::default();
         for arg in args {
             match arg.as_str() {
+                "--clumps" => clumps = true,
+                "--variants=exclude" => clump_rules.variants = false,
+                "--variants=include" => clump_rules.variants = true,
+                "--tests=exclude" => clump_rules.tests = false,
+                "--tests=include" => clump_rules.tests = true,
+                "--sort=saved" => clump_rules.sort = clumps::ClumpSort::Saved,
+                "--sort=items" => clump_rules.sort = clumps::ClumpSort::Items,
+                "--sort=fixes" => clump_rules.sort = clumps::ClumpSort::Fixes,
                 "--accessors=exclude" => rules.exclude_accessors = true,
                 "--accessors=include" => rules.exclude_accessors = false,
                 "--format=table" => json = false,
@@ -338,6 +371,10 @@ impl Args {
                         top = n.parse().map_err(|_| format!("not a number: {arg}"))?;
                     } else if let Some(name) = arg.strip_prefix("--detail=") {
                         detail.push(name.to_string());
+                    } else if let Some(n) = arg.strip_prefix("--min-items=") {
+                        clump_rules.min_items = at_least_two(n, &arg)?;
+                    } else if let Some(n) = arg.strip_prefix("--min-places=") {
+                        clump_rules.min_places = at_least_two(n, &arg)?;
                     } else if let Some(name) = arg.strip_prefix("--skip-trait=") {
                         rules.skip_traits.insert(name.to_string());
                     } else if let Some(percent) = arg.strip_prefix("--hub=") {
@@ -363,7 +400,17 @@ impl Args {
             detail,
             json,
             rules,
+            clumps,
+            clump_rules,
         })
+    }
+}
+
+/// A clump needs two items or more, in two places or more.
+fn at_least_two(n: &str, arg: &str) -> Result<usize, String> {
+    match n.parse() {
+        Ok(n) if n >= 2 => Ok(n),
+        _ => Err(format!("not a number of 2 or more: {arg}")),
     }
 }
 
