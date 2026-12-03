@@ -187,6 +187,15 @@ pub fn resolve_window_and_aggregate_functions(
                     _ => {}
                 }
                 if !order_by.is_empty() {
+                    // SQLite reports a function that does not exist before
+                    // the ORDER BY in its call.
+                    if resolver
+                        .catalog
+                        .resolve_function(name.as_str(), args_count)?
+                        .is_none()
+                    {
+                        crate::bail_parse_error!("no such function: {}", name.as_str());
+                    }
                     crate::bail_parse_error!(
                         "ORDER BY may not be used with non-aggregate {}()",
                         name.as_str()

@@ -169,6 +169,27 @@ expect error {
     ORDER BY may not be used with non-aggregate abs()
 }
 
+test order-by-in-a-call-of-a-function-that-does-not-exist {
+    SELECT nosuch(1 ORDER BY 1);
+}
+expect error {
+    no such function: nosuch
+}
+
+test order-by-in-a-call-of-a-function-that-does-not-exist-in-exists {
+    SELECT EXISTS (SELECT nosuch(1 ORDER BY 1));
+}
+expect error {
+    no such function: nosuch
+}
+
+test order-by-and-over-in-a-call-of-a-function-that-does-not-exist {
+    SELECT nosuch(1 ORDER BY 1) OVER ();
+}
+expect error {
+    ORDER BY may not be used with non-aggregate nosuch()
+}
+
 test ordered-window-error-names-function {
     SELECT group_concat(1 ORDER BY 1) OVER ();
 }
