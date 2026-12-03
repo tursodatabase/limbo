@@ -658,6 +658,81 @@ def checkInv (c : Ctx) (p : Program) (inv : Inv) : Bool :=
 def checkCert (p : Program) (c : Ctx) (inv : Inv) : Bool :=
   c.wf p && checkInv c p inv
 
+/-- Successor `tb` of a state with rank `r` is out of the program, or a state
+of the invariant at `tb.1` covers it and has a smaller rank. -/
+def rankOk (inv : Inv) (rk : Array (Array Nat)) (n r : Nat) (tb : Nat × Abs) : Bool :=
+  decide (tb.1 ≥ n) || (List.range inv[tb.1]!.size).any fun j =>
+    leq tb.2 inv[tb.1]![j]! && decide (rk[tb.1]![j]! < r)
+
+/-- The trusted check of a rank certificate: `rk[pc][i]` is the rank of the
+state `inv[pc][i]`. Each step of a branch without `fuel` goes to a state with
+a smaller rank. So a run without fuel steps is finite. -/
+def checkRank (c : Ctx) (p : Program) (inv : Inv) (rk : Array (Array Nat)) : Bool :=
+  (List.range p.code.size).all fun pc =>
+    (List.range inv[pc]!.size).all fun i =>
+      p.code[pc]!.toList.all fun b =>
+        b.fuel || match stepBranch c pc inv[pc]![i]! none b with
+          | .ok (ss, es) => es.isEmpty && ss.all (rankOk inv rk p.code.size rk[pc]![i]!)
+          | .error _ => false
+
+/-- The trusted check of termination. `Vdbe.Sound.checkHalt_sound` proves
+that `true` implies `Halts p`. -/
+def checkHalt (p : Program) (c : Ctx) (inv : Inv) (rk : Array (Array Nat)) : Bool :=
+  checkCert p c inv && checkRank c p inv rk
+
+/-- Not trusted: computes a rank certificate for `checkRank`. The graph has a
+node for each state of `inv` and an edge for each step of a branch without
+`fuel`, to the first state that covers the successor. The rank of a node is
+the length of the longest path from it. A cycle gives an error with the pcs
+of the cycle. -/
+def rankSearch (c : Ctx) (p : Program) (inv : Inv) : Except (List Nat) (Array (Array Nat)) :=
+  Id.run do
+  let n := p.code.size
+  let mut base : Array Nat := #[]
+  let mut pcOf : Array Nat := #[]
+  for pc in [0:n] do
+    base := base.push pcOf.size
+    for _ in inv[pc]! do pcOf := pcOf.push pc
+  let m := pcOf.size
+  let mut adj : Array (Array Nat) := Array.replicate m #[]
+  for pc in [0:n] do
+    for i in [0:inv[pc]!.size] do
+      let mut es : Array Nat := #[]
+      for b in p.code[pc]! do
+        if b.fuel then continue
+        let .ok (ss, _) := stepBranch c pc inv[pc]![i]! none b | return .error [pc]
+        for (t, a') in ss do
+          if t ≥ n then continue
+          match inv[t]!.findIdx? (leq a' ·) with
+          | some j => es := es.push (base[t]! + j)
+          | none => return .error [pc, t]
+      adj := adj.set! (base[pc]! + i) es
+  -- Depth-first search: 1 is on the stack, 2 is done.
+  let mut color : Array Nat := Array.replicate m 0
+  let mut rank : Array Nat := Array.replicate m 0
+  for root in [0:m] do
+    if color[root]! != 0 then continue
+    color := color.set! root 1
+    let mut stack : Array (Nat × Nat) := #[(root, 0)]
+    while !stack.isEmpty do
+      let (u, k) := stack.back!
+      if k < adj[u]!.size then
+        stack := stack.set! (stack.size - 1) (u, k + 1)
+        let v := adj[u]![k]!
+        if color[v]! == 1 then
+          let path := stack.map (·.1)
+          let from_ := (path.findIdx? (· == v)).getD 0
+          return .error ((path.extract from_ path.size).toList.map (pcOf[·]!))
+        if color[v]! == 0 then
+          color := color.set! v 1
+          stack := stack.push (v, 0)
+      else
+        stack := stack.pop
+        color := color.set! u 2
+        rank := rank.set! u (adj[u]!.foldl (fun r v => max r (rank[v]! + 1)) 0)
+  return .ok ((Array.range n).map fun pc =>
+    (Array.range inv[pc]!.size).map fun i => rank[base[pc]! + i]!)
+
 /-- Not trusted: the sink errors of an invariant, or the reason why it is not
 inductive. The runner uses it only to explain a result that is not "accept". -/
 def report (c : Ctx) (p : Program) (inv : Inv) : Except String (Array (Nat × Nat)) := do
@@ -700,6 +775,18 @@ def tiers : List (Nat × Bool × Bool) :=
 with more states when a certificate fails. -/
 def check (p : Program) : Bool := tiers.any (checkWith p)
 
+def checkHaltWith (p : Program) (t : Nat × Bool × Bool) : Bool :=
+  let c := buildCtx p
+  match search defaultFuel t.1 c p t.2.1 t.2.2 with
+  | .ok (inv, _) =>
+    match rankSearch c p inv with
+    | .ok rk => checkHalt p c inv rk
+    | .error _ => false
+  | .error _ => false
+
+/-- The termination decider: `true` means `Halts p`. -/
+def checkHaltAll (p : Program) : Bool := tiers.any (checkHaltWith p)
+
 /-- The search with a fuel budget that all tiers share. It returns the first
 certificate that `checkCert` accepts, else the result of the first search. The
 flag is the result of `checkCert`, so the runner does not check again. The
@@ -719,5 +806,31 @@ def searchAll (p : Program) (fuel : Nat := defaultFuel) (ts : List (Nat × Bool 
       left := l
       if first.isNone then first := some (.error e)
   return first.getD (.error "no tiers")
+
+/-- `searchAll` that also looks for a rank certificate. It goes on with the
+next tiers while `checkRank` rejects. The flag is the result of `checkRank`
+on a certificate that `checkCert` accepts. The list is the first cycle that
+`rankSearch` found. -/
+def searchHalt (p : Program) (fuel : Nat := defaultFuel) (ts : List (Nat × Bool × Bool) := tiers) :
+    Except String (Ctx × Inv × Bool) × Bool × List Nat := Id.run do
+  let c := buildCtx p
+  let mut left := fuel
+  let mut first : Option (Except String (Ctx × Inv × Bool)) := none
+  let mut safe : Option (Except String (Ctx × Inv × Bool)) := none
+  let mut cycle : List Nat := []
+  for t in ts do
+    match search left t.1 c p t.2.1 t.2.2 with
+    | .ok (inv, l) =>
+      left := l
+      if checkCert p c inv then
+        if safe.isNone then safe := some (.ok (c, inv, true))
+        match rankSearch c p inv with
+        | .ok rk => if checkRank c p inv rk then return (safe.getD (.ok (c, inv, true)), true, [])
+        | .error cy => if cycle.isEmpty then cycle := cy
+      if first.isNone then first := some (.ok (c, inv, false))
+    | .error (e, l) =>
+      left := l
+      if first.isNone then first := some (.error e)
+  return ((safe <|> first).getD (.error "no tiers"), false, cycle)
 
 end Vdbe.Decider

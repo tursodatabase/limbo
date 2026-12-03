@@ -1,4 +1,4 @@
-import Vdbe.Proof.Sound.Main
+import Vdbe.Proof.Sound.Halt
 
 /-!
 # Three corpus programs that the kernel proves safe
@@ -11,6 +11,9 @@ and invariant that `search` found. The kernel evaluates `checkCert` on them
 - `coro` (index 21385): `SELECT column1 FROM (VALUES(123));`, a coroutine.
 - `gosub` (index 3195): `WITH t AS MATERIALIZED (SELECT 1 as x, 2 as y) SELECT x, y FROM t;`, Gosub and Return.
 - `once` (index 20875): `select likely(12.34)`, a Once flag.
+
+`once_halts` also proves that `once` halts, with a rank certificate from
+`rankSearch`.
 -/
 
 namespace Vdbe.Corpus
@@ -39,5 +42,8 @@ def once_inv : Vdbe.Decider.Inv :=
 theorem coro_safe : Safe coro := Sound.checkCert_sound (c := coro_ctx) (inv := coro_inv) (by decide +kernel)
 theorem gosub_safe : Safe gosub := Sound.checkCert_sound (c := gosub_ctx) (inv := gosub_inv) (by decide +kernel)
 theorem once_safe : Safe once := Sound.checkCert_sound (c := once_ctx) (inv := once_inv) (by decide +kernel)
+theorem once_halts : Halts once :=
+  Sound.checkHalt_sound (c := once_ctx) (inv := once_inv) (rk := #[#[5], #[3], #[2], #[1], #[0], #[4]])
+    (by decide +kernel)
 
 end Vdbe.Corpus
