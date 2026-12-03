@@ -1034,6 +1034,14 @@ fn test_errors_on_zero_divisor_dialect() {
 
     struct DivisionRaisesErrorDialect;
     impl Dialect for DivisionRaisesErrorDialect {
+        fn type_of(
+            &self,
+            expr: &turso_core::ast::Expr,
+            typer: &turso_core::dialect::ExprTyper,
+        ) -> turso_core::dialect::ExprType {
+            turso_core::dialect::sqlite_type_of(expr, typer)
+        }
+
         fn name(&self) -> &'static str {
             SqliteDialect.name()
         }

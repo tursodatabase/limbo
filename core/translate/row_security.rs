@@ -981,6 +981,14 @@ mod tests {
     });
 
     impl Dialect for RowSecurityInSchemasWithState {
+        fn type_of(
+            &self,
+            expr: &crate::ast::Expr,
+            typer: &crate::dialect::ExprTyper,
+        ) -> crate::dialect::ExprType {
+            crate::dialect::sqlite_type_of(expr, typer)
+        }
+
         fn name(&self) -> &'static str {
             "row-security-in-schemas-with-state"
         }

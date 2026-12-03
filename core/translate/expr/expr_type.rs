@@ -24,7 +24,7 @@ use crate::{Result, SymbolTable};
 /// Type parameters are kept as written, in the same form as `Column::ty_params`.
 #[allow(clippy::vec_box)]
 #[derive(Debug, Clone)]
-pub(crate) enum ExprType {
+pub enum ExprType {
     /// A type created with CREATE TYPE or CREATE DOMAIN. `params` are the type's
     /// arguments as written, such as `10, 2` in `numeric(10, 2)`.
     Custom {
@@ -331,8 +331,43 @@ impl<'a> TypeEnv<'a> {
     }
 }
 
+/// The type of `expr`, as the dialect of the statement gives it. An
+/// expression read without a statement, such as an index expression or the body
+/// of a type, is typed by the rules of SQLite: the schema is read without a
+/// dialect.
 pub(crate) fn type_of(expr: &ast::Expr, env: &TypeEnv) -> ExprType {
     let expr = without_wrappers(expr);
+    match env.resolver() {
+        Some(resolver) => resolver.catalog.dialect.type_of(expr, &ExprTyper { env }),
+        None => sqlite_rules(expr, env),
+    }
+}
+
+/// What a dialect may ask while it types an expression.
+pub struct ExprTyper<'a, 'e> {
+    env: &'a TypeEnv<'e>,
+}
+
+impl ExprTyper<'_, '_> {
+    /// The type of the sub-expression `expr`, as the dialect gives it.
+    pub fn type_of(&self, expr: &ast::Expr) -> ExprType {
+        type_of(expr, self.env)
+    }
+
+    /// The schema that the expression is read in.
+    pub fn schema(&self) -> &Schema {
+        self.env.schema()
+    }
+}
+
+/// The type of `expr` by the rules of SQLite.
+pub fn sqlite_type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
+    sqlite_rules(without_wrappers(expr), typer.env)
+}
+
+/// The type of `expr` by the rules of SQLite. `expr` has no wrappers (see
+/// [without_wrappers]).
+fn sqlite_rules(expr: &ast::Expr, env: &TypeEnv) -> ExprType {
     match expr {
         ast::Expr::Literal(literal) => literal_type(literal),
         ast::Expr::Column { table, column, .. } => {

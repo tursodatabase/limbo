@@ -9710,6 +9710,14 @@ mod tests {
     }
 
     impl crate::dialect::Dialect for StoredViewsDialect {
+        fn type_of(
+            &self,
+            expr: &crate::ast::Expr,
+            typer: &crate::dialect::ExprTyper,
+        ) -> crate::dialect::ExprType {
+            crate::dialect::sqlite_type_of(expr, typer)
+        }
+
         fn name(&self) -> &'static str {
             "stored-views"
         }

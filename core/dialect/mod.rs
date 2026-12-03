@@ -837,6 +837,12 @@ pub trait Dialect: Send + Sync + 'static {
         None
     }
 
+    /// The type of the expression `expr`. The answer is final: the dialect
+    /// has no type to fall back on, and types the sub-expressions of `expr`
+    /// itself through `typer`. `expr` has no parentheses, unary plus or
+    /// COLLATE around it.
+    fn type_of(&self, expr: &ast::Expr, typer: &ExprTyper) -> ExprType;
+
     /// Chooses the operator `op` for operands of the given types: one type
     /// for a prefix operator, two for the others. `op` is an arithmetic, bit
     /// or comparison operator, `||`, `~~` (LIKE), `@>` or `&&`. An error refuses the
@@ -1018,6 +1024,8 @@ pub struct OperatorFunction {
     /// The type of the value the function returns.
     pub result: ast::Type,
 }
+
+pub use crate::translate::expr::expr_type::{sqlite_type_of, BuiltinType, ExprType, ExprTyper};
 
 /// What a dialect decided for the call of a function.
 #[derive(Debug, Clone)]

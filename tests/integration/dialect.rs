@@ -55,6 +55,14 @@ struct TestDialect {
 }
 
 impl Dialect for TestDialect {
+    fn type_of(
+        &self,
+        expr: &turso_core::ast::Expr,
+        typer: &turso_core::dialect::ExprTyper,
+    ) -> turso_core::dialect::ExprType {
+        turso_core::dialect::sqlite_type_of(expr, typer)
+    }
+
     fn name(&self) -> &'static str {
         "test"
     }
@@ -166,6 +174,14 @@ impl StrictTestDialect {
 }
 
 impl Dialect for StrictTestDialect {
+    fn type_of(
+        &self,
+        expr: &turso_core::ast::Expr,
+        typer: &turso_core::dialect::ExprTyper,
+    ) -> turso_core::dialect::ExprType {
+        turso_core::dialect::sqlite_type_of(expr, typer)
+    }
+
     fn name(&self) -> &'static str {
         "strict-test"
     }
@@ -560,6 +576,14 @@ fn create_table_stores_dialect_formatted_sql() {
 struct NoFunctionsDialect;
 
 impl Dialect for NoFunctionsDialect {
+    fn type_of(
+        &self,
+        expr: &turso_core::ast::Expr,
+        typer: &turso_core::dialect::ExprTyper,
+    ) -> turso_core::dialect::ExprType {
+        turso_core::dialect::sqlite_type_of(expr, typer)
+    }
+
     fn name(&self) -> &'static str {
         "nofuncs"
     }
@@ -633,6 +657,14 @@ impl Dialect for NoFunctionsDialect {
 struct ShoutingUpperDialect;
 
 impl Dialect for ShoutingUpperDialect {
+    fn type_of(
+        &self,
+        expr: &turso_core::ast::Expr,
+        typer: &turso_core::dialect::ExprTyper,
+    ) -> turso_core::dialect::ExprType {
+        turso_core::dialect::sqlite_type_of(expr, typer)
+    }
+
     fn name(&self) -> &'static str {
         "shouting"
     }
@@ -740,6 +772,14 @@ fn dialect_owns_builtin_scalar_function_behavior() {
 struct NoMinusForTextDialect;
 
 impl Dialect for NoMinusForTextDialect {
+    fn type_of(
+        &self,
+        expr: &turso_core::ast::Expr,
+        typer: &turso_core::dialect::ExprTyper,
+    ) -> turso_core::dialect::ExprType {
+        turso_core::dialect::sqlite_type_of(expr, typer)
+    }
+
     fn name(&self) -> &'static str {
         "no-minus-for-text"
     }
@@ -1552,6 +1592,14 @@ fn schema_of_a_dialect_that_adds_to_the_builder_keeps_its_namespace_support() {
 struct NamespacesAndOwnBuilderDialect;
 
 impl Dialect for NamespacesAndOwnBuilderDialect {
+    fn type_of(
+        &self,
+        expr: &turso_core::ast::Expr,
+        typer: &turso_core::dialect::ExprTyper,
+    ) -> turso_core::dialect::ExprType {
+        turso_core::dialect::sqlite_type_of(expr, typer)
+    }
+
     fn name(&self) -> &'static str {
         "namespaces-and-own-builder"
     }
@@ -1734,6 +1782,14 @@ struct DialectWithCatalog<C> {
 }
 
 impl<C: turso_core::Catalog + 'static> Dialect for DialectWithCatalog<C> {
+    fn type_of(
+        &self,
+        expr: &turso_core::ast::Expr,
+        typer: &turso_core::dialect::ExprTyper,
+    ) -> turso_core::dialect::ExprType {
+        turso_core::dialect::sqlite_type_of(expr, typer)
+    }
+
     fn name(&self) -> &'static str {
         "catalog-test"
     }

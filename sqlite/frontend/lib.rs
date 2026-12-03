@@ -16,6 +16,14 @@ pub use turso_core::dialect::{SQLITE_VERSION, SQLITE_VERSION_NUMBER};
 pub struct SqliteDialect;
 
 impl Dialect for SqliteDialect {
+    fn type_of(
+        &self,
+        expr: &turso_core::ast::Expr,
+        typer: &turso_core::dialect::ExprTyper,
+    ) -> turso_core::dialect::ExprType {
+        turso_core::dialect::sqlite_type_of(expr, typer)
+    }
+
     fn name(&self) -> &'static str {
         "sqlite"
     }
