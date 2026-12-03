@@ -96,9 +96,7 @@ theorem checkHaltWith_sound (p : Program) (t : Nat × Bool × Bool) :
   intro h
   simp only [checkHaltWith] at h
   split at h
-  · split at h
-    · exact checkHalt_sound h
-    · cases h
+  · exact checkHalt_sound h
   · cases h
 
 theorem checkHaltAll_sound (p : Program) : checkHaltAll p = true → Halts p := by

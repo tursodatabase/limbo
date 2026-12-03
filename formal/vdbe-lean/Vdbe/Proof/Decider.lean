@@ -525,11 +525,15 @@ When no state has these values, it adds `b` while there are fewer than
 `4 * cap` states, else it joins all states. With `near`, it joins `b` only
 into the state whose guards differ from those of `b` in the fewest places.
 This keeps the relations of the other states, but the search can need more
-steps. -/
+steps. It never joins `b` into a state whose values differ from those of `b` in
+a guard of `split`; when no state has the same values in these guards, it adds
+`b`. `split` is the bitset of the guards that `haltCert` keeps apart. -/
 def addState (c : Ctx) (intM nullM : Array Nat) (cap : Nat) (near : Bool) (key : Array Nat)
-    (ds : Array Abs) (b : Abs) : Option (Array Abs) :=
+    (split : Nat) (ds : Array Abs) (b : Abs) : Option (Array Abs) :=
   let nj (x y : Abs) : Abs := (normalize c (join x y)).getD (join x y)
   let same (x : Abs) : Bool := x.ge.isEqv b.ge fun e f => e.pv == f.pv
+  let sameSplit (x : Abs) : Bool := split == 0 ||
+    (bits split).all fun g => x.ge[g]!.pv == b.ge[g]!.pv
   -- The innermost subroutine whose guard holds only return addresses (it is
   -- surely called) or only the values of `nullM` (it surely runs inline).
   let active (x : Abs) : Option (Nat × Nat) := key.findSome? fun g =>
@@ -546,8 +550,9 @@ def addState (c : Ctx) (intM nullM : Array Nat) (cap : Nat) (near : Bool) (key :
       let anyK := ks.any id
       if !anyK && ds.size < 4 * cap then some (ds.push b)
       else
-        let inPart (i : Nat) : Bool := !anyK || ks[i]!
-        if !near then Id.run do
+        let inPart (i : Nat) : Bool := (!anyK || ks[i]!) && sameSplit ds[i]!
+        if !(List.range ds.size).any inPart then some (ds.push b)
+        else if !near then Id.run do
           let mut rest := #[]
           let mut acc := b
           for h : i in [0:ds.size] do
@@ -571,7 +576,7 @@ number of states for each pc. `near` selects the join of `addState`. With
 `nullKey`, `addState` also uses a return guard that holds only NULL as the call
 of a state. -/
 def search (fuel : Nat) (mul : Nat) (c : Ctx) (p : Program) (near : Bool := false)
-    (nullKey : Bool := false) :
+    (nullKey : Bool := false) (split : Nat := 0) :
     Except (String × Nat) (Inv × Nat) := do
   let n := p.code.size
   let mut inv : Inv := Array.replicate n #[]
@@ -612,7 +617,7 @@ def search (fuel : Nat) (mul : Nat) (c : Ctx) (p : Program) (near : Bool := fals
       for (t, b) in ss do
         if t ≥ n then continue
         fuel := fuel - min fuel inv[t]!.size
-        if let some ds' := addState c intM nullM caps[t]! near keys[t]! inv[t]! b then
+        if let some ds' := addState c intM nullM caps[t]! near keys[t]! split inv[t]! b then
           inv := inv.set! t ds'
           wl := wl.insert t
   return (inv, fuel)
@@ -775,14 +780,60 @@ def tiers : List (Nat × Bool × Bool) :=
 with more states when a certificate fails. -/
 def check (p : Program) : Bool := tiers.any (checkWith p)
 
+/-- The bitset of the guards that the branches at `pcs` test. -/
+def cycleGuards (c : Ctx) (p : Program) (pcs : List Nat) : Nat :=
+  pcs.foldl (fun m pc => (p.code[pc]?.getD #[]).foldl (fun m b =>
+    (guardLocs b).foldl (fun m l => match c.gOf l with
+      | some g => m ||| bit g
+      | none => m) m) m) 0
+
+/-- The result of `haltCert`. -/
+structure HaltRes where
+  /-- The result of the first search. -/
+  first : Option (Except String Inv)
+  /-- The first invariant that `checkCert` accepts. -/
+  safe : Option Inv
+  /-- An invariant and a rank certificate that `checkRank` accepts. -/
+  cert : Option (Inv × Array (Array Nat))
+  /-- The first cycle that `rankSearch` found. -/
+  cycle : List Nat
+  /-- The fuel that is left. -/
+  fuel : Nat
+
+/-- The number of searches of `haltCert` for one tier. -/
+def haltRounds : Nat := 4
+
+/-- Not trusted: searches for a certificate of `checkHalt` with tier `t`. When
+`rankSearch` finds a cycle, the join of the search can be the cause: a flag
+that holds 0 on the first pass of a loop and 1 on the second pass looks like
+it can hold 0 again. Thus it searches again and keeps apart the states that
+differ in a guard that a branch on the cycle tests. It stops when the cycle
+adds no guard. -/
+def haltCert (c : Ctx) (p : Program) (fuel : Nat) (t : Nat × Bool × Bool) : HaltRes := Id.run do
+  let mut r : HaltRes := { first := none, safe := none, cert := none, cycle := [], fuel }
+  let mut split := 0
+  for _ in [0:haltRounds] do
+    match search r.fuel t.1 c p t.2.1 t.2.2 split with
+    | .error (e, l) =>
+      return { r with fuel := l, first := r.first <|> some (.error e) }
+    | .ok (inv, l) =>
+      r := { r with fuel := l, first := r.first <|> some (.ok inv) }
+      if !checkCert p c inv then return r
+      r := { r with safe := r.safe <|> some inv }
+      match rankSearch c p inv with
+      | .ok rk => return if checkRank c p inv rk then { r with cert := some (inv, rk) } else r
+      | .error cy =>
+        if r.cycle.isEmpty then r := { r with cycle := cy }
+        let s := split ||| cycleGuards c p cy
+        if s == split then return r
+        split := s
+  return r
+
 def checkHaltWith (p : Program) (t : Nat × Bool × Bool) : Bool :=
   let c := buildCtx p
-  match search defaultFuel t.1 c p t.2.1 t.2.2 with
-  | .ok (inv, _) =>
-    match rankSearch c p inv with
-    | .ok rk => checkHalt p c inv rk
-    | .error _ => false
-  | .error _ => false
+  match (haltCert c p defaultFuel t).cert with
+  | some (inv, rk) => checkHalt p c inv rk
+  | none => false
 
 /-- The termination decider: `true` means `Halts p`. -/
 def checkHaltAll (p : Program) : Bool := tiers.any (checkHaltWith p)
@@ -807,10 +858,10 @@ def searchAll (p : Program) (fuel : Nat := defaultFuel) (ts : List (Nat × Bool 
       if first.isNone then first := some (.error e)
   return first.getD (.error "no tiers")
 
-/-- `searchAll` that also looks for a rank certificate. It goes on with the
-next tiers while `checkRank` rejects. The flag is the result of `checkRank`
-on a certificate that `checkCert` accepts. The list is the first cycle that
-`rankSearch` found. -/
+/-- `searchAll` that also looks for a rank certificate with `haltCert`. It
+goes on with the next tiers while `checkRank` rejects. The flag is the result of
+`checkRank` on a certificate that `checkCert` accepts. The list is the first
+cycle that `rankSearch` found. -/
 def searchHalt (p : Program) (fuel : Nat := defaultFuel) (ts : List (Nat × Bool × Bool) := tiers) :
     Except String (Ctx × Inv × Bool) × Bool × List Nat := Id.run do
   let c := buildCtx p
@@ -819,18 +870,15 @@ def searchHalt (p : Program) (fuel : Nat := defaultFuel) (ts : List (Nat × Bool
   let mut safe : Option (Except String (Ctx × Inv × Bool)) := none
   let mut cycle : List Nat := []
   for t in ts do
-    match search left t.1 c p t.2.1 t.2.2 with
-    | .ok (inv, l) =>
-      left := l
-      if checkCert p c inv then
-        if safe.isNone then safe := some (.ok (c, inv, true))
-        match rankSearch c p inv with
-        | .ok rk => if checkRank c p inv rk then return (safe.getD (.ok (c, inv, true)), true, [])
-        | .error cy => if cycle.isEmpty then cycle := cy
-      if first.isNone then first := some (.ok (c, inv, false))
-    | .error (e, l) =>
-      left := l
-      if first.isNone then first := some (.error e)
+    let r := haltCert c p left t
+    left := r.fuel
+    if safe.isNone then safe := r.safe.map fun inv => .ok (c, inv, true)
+    if let some (inv, _) := r.cert then return (safe.getD (.ok (c, inv, true)), true, [])
+    if cycle.isEmpty then cycle := r.cycle
+    if first.isNone then
+      first := r.first.map fun
+        | .ok inv => .ok (c, inv, false)
+        | .error e => .error e
   return ((safe <|> first).getD (.error "no tiers"), false, cycle)
 
 end Vdbe.Decider
