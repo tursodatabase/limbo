@@ -161,3 +161,15 @@ test a-delete-finds-a-name-by-a-long-text {
 expect {
     0
 }
+
+test a-name-takes-a-collation {
+    CREATE TABLE coll (n name);
+    INSERT INTO coll VALUES ('b'), ('a');
+    SELECT n FROM coll ORDER BY n COLLATE "C";
+    SELECT relname FROM pg_class WHERE relname = 'pg_class' COLLATE "C";
+}
+expect {
+    a
+    b
+    pg_class
+}
