@@ -2463,6 +2463,26 @@ impl WriteSql for TriggerCmd {
                 Ok(())
             }
             Self::Select(select) => select.write_sql(s, context),
+            Self::Assign { column, value } => {
+                let column = format!("'{}'", column.as_str().replace('\'', "''"));
+                let call = Expr::FunctionCall {
+                    name: Name::exact(TRIGGER_ASSIGN_FUNCTION.to_string()),
+                    distinctness: None,
+                    args: vec![
+                        Box::new(Expr::Literal(Literal::String(column))),
+                        value.clone(),
+                    ],
+                    order_by: vec![],
+                    within_group: vec![],
+                    filter_over: FunctionTail {
+                        filter_clause: None,
+                        over_clause: None,
+                    },
+                    schema_expr: Default::default(),
+                };
+                s.keyword("SELECT")?;
+                call.write_sql(s, context)
+            }
         }
     }
 }

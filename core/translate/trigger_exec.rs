@@ -4,8 +4,11 @@ use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{BTreeTable, Column, Trigger};
 use crate::sync::Arc;
 use crate::translate::collate::column_collation;
+use crate::translate::emitter::new_values::emit_converted_value;
 use crate::translate::emitter::RegisterColumn;
 use crate::translate::expr::WalkControl;
+use crate::translate::plan::{ColumnMask, QueryDestination};
+use crate::translate::select::translate_select;
 use crate::translate::subquery::{
     emit_non_from_clause_subquery, plan_subqueries_in_expr_without_from_clause,
 };
@@ -193,6 +196,10 @@ struct TriggerSubprogramContext<'a> {
     override_conflict: Option<ast::ResolveType>,
     /// Database name for the trigger's database (used to qualify unqualified table names in body)
     db_name: Option<ast::Name>,
+    /// The columns of NEW that the body sets with [ast::TriggerCmd::Assign].
+    /// A read of such a column is an [Expr::Variable], because its value
+    /// changes while the program runs.
+    assigned_columns: ColumnMask,
 }
 
 /// The parameter that stands for NEW.x or OLD.x. It carries the custom type
@@ -201,7 +208,7 @@ struct TriggerSubprogramContext<'a> {
 fn parameter_from_index(
     index: NonZero<usize>,
     column: Option<(&Column, Option<&ast::Type>)>,
-) -> Expr {
+) -> ast::Parameter {
     let nz = u32::try_from(index.get())
         .ok()
         .and_then(std::num::NonZeroU32::new)
@@ -209,14 +216,14 @@ fn parameter_from_index(
     match column {
         Some((column, custom_type)) => {
             let collation = column_collation(column).map(|collation| collation.name());
-            Expr::Parameter(ast::Parameter::for_column(
+            ast::Parameter::for_column(
                 nz,
                 custom_type.cloned(),
                 collation.as_deref(),
                 column.is_rowid_alias(),
-            ))
+            )
         }
-        None => Expr::Parameter(ast::Parameter::for_column(nz, None, None, true)),
+        None => ast::Parameter::for_column(nz, None, None, true),
     }
 }
 
@@ -382,6 +389,9 @@ fn trigger_cmd_to_stmt_for_subprogram(
             rewrite_expressions_in_select_for_subprogram(&mut select_clone, subprogram_ctx)?;
             Ok(Box::new(ast::Stmt::Select(select_clone)))
         }
+        ast::TriggerCmd::Assign { .. } => {
+            unreachable!("execute_trigger_commands emits an assignment, which is not a statement")
+        }
     }
 }
 
@@ -425,14 +435,19 @@ fn rewrite_trigger_expr_single_for_subprogram(
                 if let Some((idx, col_def)) = ctx.table.get_column(&col) {
                     // A rowid alias column reads the rowid parameter.
                     let column = (!col_def.is_rowid_alias()).then_some(idx);
-                    *e = parameter_from_index(
+                    let parameter = parameter_from_index(
                         param_alloc.param(row, column),
                         Some((col_def, ctx.column_types[idx].as_deref())),
                     );
+                    *e = if row == TriggerRow::New && ctx.assigned_columns.get(idx) {
+                        Expr::Variable(parameter)
+                    } else {
+                        Expr::Parameter(parameter)
+                    };
                     return Ok(());
                 }
                 if ROWID_STRS.iter().any(|s| s.eq_ignore_ascii_case(&col)) {
-                    *e = parameter_from_index(param_alloc.param(row, None), None);
+                    *e = Expr::Parameter(parameter_from_index(param_alloc.param(row, None), None));
                     return Ok(());
                 }
                 bail_parse_error!("no such column: {}.{}", ns, col);
@@ -506,6 +521,7 @@ fn execute_trigger_commands(
         ),
         override_conflict: ctx.override_conflict,
         db_name,
+        assigned_columns: trigger_assigned_columns(trigger, &ctx.table)?,
     };
     // The compilation of nested triggers recurses one time for each level, so
     // new_program_builder makes the large builder in its own stack frame, and
@@ -550,6 +566,21 @@ fn execute_trigger_commands(
     let mut body_may_abort = false;
     resolver.with_trigger_scope(trigger_namespace, trigger.name.clone(), |resolver| {
         for command in trigger.commands.iter() {
+            if let ast::TriggerCmd::Assign { column, value } = command {
+                // As for a SELECT, the builder records the function calls and
+                // RAISE(ABORT) expressions of the value that may abort.
+                subprogram_builder.set_may_abort(false);
+                emit_trigger_assignment(
+                    column,
+                    value,
+                    &subprogram_ctx,
+                    resolver,
+                    &mut subprogram_builder,
+                    connection,
+                )?;
+                body_may_abort |= subprogram_builder.may_abort();
+                continue;
+            }
             let stmt = trigger_cmd_to_stmt_for_subprogram(command, &subprogram_ctx)?;
             // The translation of an INSERT, UPDATE or DELETE sets the flag from
             // its own analysis, or keeps this conservative value. A SELECT
@@ -589,6 +620,98 @@ fn execute_trigger_commands(
         ignore_jump_target,
     )?;
     Ok(true)
+}
+
+/// The columns of `table` that the [ast::TriggerCmd::Assign] commands of
+/// `trigger` set.
+pub(crate) fn trigger_assigned_columns(
+    trigger: &Trigger,
+    table: &BTreeTable,
+) -> Result<ColumnMask> {
+    let mut columns = ColumnMask::default();
+    for command in &trigger.commands {
+        let ast::TriggerCmd::Assign { column, .. } = command else {
+            continue;
+        };
+        let (index, _) = assigned_column(table, column)?;
+        columns.set(index)?;
+    }
+    Ok(columns)
+}
+
+/// Emits `NEW.column := value` of a trigger body, for
+/// [execute_trigger_commands]. It computes `value` into a register of the
+/// program, as a SELECT computes a scalar subquery, so the value can have
+/// subqueries, and converts it to the type of the column. Then it copies the
+/// value into the register of the caller that holds the column. A later read
+/// of the column in the program reads that register, so it sees the new value.
+fn emit_trigger_assignment(
+    column: &ast::Name,
+    value: &ast::Expr,
+    ctx: &TriggerSubprogramContext,
+    resolver: &Resolver,
+    program: &mut ProgramBuilder,
+    connection: &Arc<crate::Connection>,
+) -> Result<()> {
+    let (index, _) = assigned_column(&ctx.table, column)?;
+    let parameter = {
+        let mut param_alloc = ctx.param_alloc.borrow_mut();
+        if !param_alloc.has_row(TriggerRow::New) {
+            return Err(TriggerRow::New.not_available_error());
+        }
+        param_alloc.param(TriggerRow::New, Some(index))
+    };
+    let mut select = ast::Select {
+        with: None,
+        body: ast::SelectBody {
+            select: ast::OneSelect::Select {
+                distinctness: None,
+                columns: vec![ast::ResultColumn::Expr(Box::new(value.clone()), None)],
+                from: None,
+                where_clause: None,
+                group_by: None,
+                window_clause: vec![],
+            },
+            compounds: vec![],
+        },
+        order_by: vec![],
+        limit: None,
+    };
+    rewrite_expressions_in_select_for_subprogram(&mut select, ctx)?;
+    // The statement converts the row that NEW reads to the column types
+    // before the triggers run. PostgreSQL converts an assigned value at the
+    // assignment, so NEW keeps values of the column types.
+    let value_reg = emit_converted_value(program, resolver, &ctx.table, index, |program, reg| {
+        translate_select(
+            select,
+            resolver,
+            program,
+            QueryDestination::RowValueSubqueryResult {
+                result_reg_start: reg,
+                num_regs: 1,
+                row_count_reg: None,
+            },
+            connection,
+        )
+        .map(|_| ())
+    })?;
+    program.emit_insn(Insn::SetParam {
+        index: parameter,
+        src: value_reg,
+    });
+    Ok(())
+}
+
+/// The index and the definition of the column of `table` that an
+/// [ast::TriggerCmd::Assign] sets.
+pub(crate) fn assigned_column<'a>(
+    table: &'a BTreeTable,
+    column: &ast::Name,
+) -> Result<(usize, &'a Column)> {
+    let Some(found) = table.get_column(&normalize_ident(column.as_str())) else {
+        bail_parse_error!("no such column: NEW.{}", column.as_str());
+    };
+    Ok(found)
 }
 
 /// Emits the Program instruction that runs a built trigger program, for
@@ -986,6 +1109,7 @@ fn trigger_command_kind(command: &ast::TriggerCmd) -> &'static str {
         ast::TriggerCmd::Update { .. } => "update",
         ast::TriggerCmd::Delete { .. } => "delete",
         ast::TriggerCmd::Select(_) => "select",
+        ast::TriggerCmd::Assign { .. } => "assign",
     }
 }
 

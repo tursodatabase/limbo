@@ -1297,6 +1297,61 @@ pub fn sql_is_create_virtual_table(dialect: &dyn Dialect, sql: &str) -> bool {
     )
 }
 
+/// Turns each `SELECT test_assign('column', value)` command of a CREATE
+/// TRIGGER statement into an [ast::TriggerCmd::Assign]. The SQL text of a
+/// trigger has this call in place of an assignment to NEW (see
+/// [ast::TRIGGER_ASSIGN_FUNCTION]). A dialect whose triggers can assign to NEW
+/// calls this in `parse` and in `parse_internal`, because the schema reads a
+/// trigger back from its SQL text.
+pub fn parse_trigger_assignments(cmd: &mut Cmd) {
+    let Cmd::Stmt(Stmt::CreateTrigger { commands, .. }) = cmd else {
+        return;
+    };
+    for command in commands.iter_mut() {
+        if let Some((column, value)) = trigger_assignment_call(command) {
+            *command = ast::TriggerCmd::Assign { column, value };
+        }
+    }
+}
+
+/// The column and the value of a `SELECT test_assign('column', value)`
+/// command, or None for any other command.
+fn trigger_assignment_call(command: &ast::TriggerCmd) -> Option<(ast::Name, Box<ast::Expr>)> {
+    let ast::TriggerCmd::Select(select) = command else {
+        return None;
+    };
+    let ast::Expr::FunctionCall {
+        name,
+        distinctness: None,
+        args,
+        order_by,
+        within_group,
+        filter_over,
+        schema_expr: _,
+    } = crate::util::single_value_of(select)?
+    else {
+        return None;
+    };
+    if !name
+        .as_str()
+        .eq_ignore_ascii_case(ast::TRIGGER_ASSIGN_FUNCTION)
+        || !order_by.is_empty()
+        || !within_group.is_empty()
+        || filter_over.filter_clause.is_some()
+        || filter_over.over_clause.is_some()
+    {
+        return None;
+    }
+    let [column, value] = args.as_slice() else {
+        return None;
+    };
+    let ast::Expr::Literal(ast::Literal::String(column)) = column.as_ref() else {
+        return None;
+    };
+    let column = crate::translate::expr::sanitize_string(column);
+    Some((ast::Name::exact(column), value.clone()))
+}
+
 /// Parse the first statement in SQL that core keeps, which is SQLite syntax.
 pub fn parse_statement(dialect: &(impl Dialect + ?Sized), sql: &str) -> Result<Option<Cmd>> {
     Ok(dialect.parse_internal(sql)?.0)
