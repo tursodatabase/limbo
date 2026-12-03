@@ -1,5 +1,6 @@
 use super::*;
 use crate::dialect::CastDecision;
+use crate::translate::result_row::emit_array_as_text;
 use crate::types::StrictType;
 
 /// Reason why [translate_expr_no_constant_opt()] was called.
@@ -887,7 +888,7 @@ fn translate_cast_expr(
     )?;
     let operand = match &applied {
         CastDecision::Applied(operand) => operand,
-        CastDecision::EngineRules => &**expr,
+        CastDecision::EngineRules | CastDecision::Output => &**expr,
     };
     let type_name = type_name.as_ref();
     // A CAST to a custom type gives the value a column of the type reads, after
@@ -906,6 +907,13 @@ fn translate_cast_expr(
         let source = type_of(expr, &TypeEnv::new(referenced_tables, resolver));
         let target = custom_type_cast_chain(tn, resolver.schema())?;
         check_cast_from_text_input_type(&source, target.as_ref(), tn, resolver)?;
+    }
+
+    if matches!(applied, CastDecision::Output) {
+        let source = type_of(expr, &TypeEnv::new(referenced_tables, resolver));
+        turso_assert!(source.is_array(), "an Output cast has an array operand");
+        emit_array_as_text(program, target_register, &source, resolver);
+        return Ok(target_register);
     }
 
     let cast_type_name = type_name.as_ref().map(|tn| crate::util::dequote(&tn.name));

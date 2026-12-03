@@ -956,6 +956,9 @@ pub enum CastDecision {
     Applied(ast::Expr),
     /// The dialect leaves the cast to the rules of the engine.
     EngineRules,
+    /// The cast writes the operand as text with the OUTPUT of its type, which
+    /// PostgreSQL calls an I/O conversion. The operand is an array.
+    Output,
 }
 
 /// How an ORDER BY or DISTINCT ON term is matched to the output columns.

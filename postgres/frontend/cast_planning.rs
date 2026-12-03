@@ -23,6 +23,9 @@ pub(crate) fn apply_cast(
     context: CastContext,
 ) -> Result<CastDecision> {
     check_enum_cast(source, target, context)?;
+    if is_array_to_string(source, target, context)? {
+        return Ok(CastDecision::Output);
+    }
     let Some(cast) = table_cast(source, target, context)? else {
         return Ok(CastDecision::EngineRules);
     };
@@ -121,6 +124,28 @@ fn type_in_message(ty: &TypeRef) -> String {
         _ => crate::catalog::pg_type_oid(ty.name())
             .map_or_else(|| ty.name().to_string(), |oid| format_type(oid, -1)),
     }
+}
+
+/// Whether a CAST of an array to a string type is an I/O conversion, which
+/// writes the array with the output of its type. pg_cast has no row for it.
+fn is_array_to_string(
+    source: &dyn Fn() -> CastSource,
+    target: &TypeRef,
+    context: CastContext,
+) -> Result<bool> {
+    if context != CastContext::Explicit || target.array_dimensions > 0 {
+        return Ok(false);
+    }
+    let CastSource::Typed(source) = source() else {
+        return Ok(false);
+    };
+    if source.array_dimensions == 0 {
+        return Ok(false);
+    }
+    Ok(matches!(
+        cast_rule(target, NamePlace::CastTarget)?,
+        CastRule::Table(target) if target.is_string()
+    ))
 }
 
 /// Whether `expr` is an integer written in the statement that PostgreSQL types

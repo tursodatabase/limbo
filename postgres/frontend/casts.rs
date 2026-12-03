@@ -52,7 +52,7 @@ pub(crate) enum CastType {
 impl CastType {
     /// Whether the type is one of the string types, which a value of any type
     /// casts to through its text.
-    fn is_string(self) -> bool {
+    pub(crate) fn is_string(self) -> bool {
         matches!(self, Self::Text | Self::Name)
     }
 

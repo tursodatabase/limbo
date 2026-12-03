@@ -13,7 +13,7 @@ use crate::ast;
 use super::{
     emitter::{LimitCtx, Resolver},
     expr::{
-        expr_type::{type_of, TypeEnv},
+        expr_type::{type_of, ExprType, TypeEnv},
         translate_expr, translate_expr_no_constant_opt, NoConstantOptReason,
     },
     expr_context::ExprContext,
@@ -590,12 +590,23 @@ pub(crate) fn emit_array_decode_for_results(
     let env = TypeEnv::new(Some(table_references), resolver);
     for (i, rc) in result_columns.iter().enumerate() {
         let ty = type_of(&rc.expr, &env);
-        if ty.is_array() {
-            program.emit_insn(Insn::ArrayDecode {
-                reg: start_reg + i,
-                element_output: ty.element_output(resolver.schema()),
-            });
-        }
+        emit_array_as_text(program, start_reg + i, &ty, resolver);
     }
     Ok(())
+}
+
+/// Replaces the array in `reg`, of type `ty`, with its text. Does nothing when
+/// `ty` is not an array.
+pub(crate) fn emit_array_as_text(
+    program: &mut ProgramBuilder,
+    reg: usize,
+    ty: &ExprType,
+    resolver: &Resolver,
+) {
+    if ty.is_array() {
+        program.emit_insn(Insn::ArrayDecode {
+            reg,
+            element_output: ty.element_output(resolver.schema()),
+        });
+    }
 }
