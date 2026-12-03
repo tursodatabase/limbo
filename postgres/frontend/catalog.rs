@@ -5,7 +5,6 @@ use crate::pg_type::{
 };
 use crate::roles::{connection_roles, schema_roles, Role, RoleCatalog};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
-use std::borrow::Cow;
 use std::fmt::{self, Debug, Display, Formatter};
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -282,7 +281,10 @@ impl Dialect for PostgresDialect {
         // random() is a native function (see functions.rs) because it returns
         // a double, not SQLite's integer. Skipping the builtin lets that one
         // be found.
-        if name.eq_ignore_ascii_case("random") {
+        if ["random", "concat", "concat_ws"]
+            .iter()
+            .any(|native| name.eq_ignore_ascii_case(native))
+        {
             return Ok(None);
         }
         turso_core::dialect::resolve_builtin_function(name, arg_count)
@@ -294,14 +296,6 @@ impl Dialect for PostgresDialect {
         func: &ScalarFunc,
         args: &[Register],
     ) -> Result<Value> {
-        // PostgreSQL joins every argument that is not NULL, so an empty one
-        // keeps its place and its separator: 'concat_ws(",", "", "a")' is
-        // ",a". The shared implementation follows SQLite instead, where the
-        // separator only goes after content, so concat_ws alone needs the
-        // PostgreSQL rule here.
-        if matches!(func, ScalarFunc::ConcatWs) {
-            return Ok(concat_ws_joining_empty_arguments(args));
-        }
         crate::function_choice::reject_stored_numeric(&func.to_string(), args)?;
         call_builtin_scalar(context, func, args)
     }
@@ -666,23 +660,6 @@ impl Dialect for PostgresDialect {
     fn json_contains_function(&self) -> Option<&'static str> {
         Some("jsonb_contains")
     }
-}
-
-/// `concat_ws(separator, ...)` with PostgreSQL's rule: every argument that is
-/// not NULL takes part in the join, an empty one included, so an empty leading
-/// argument still gets a separator before the argument after it.
-fn concat_ws_joining_empty_arguments(args: &[Register]) -> Value {
-    let Some((separator, arguments)) = args.split_first() else {
-        return Value::Null;
-    };
-    let Some(separator) = separator.get_value().cast_text_ref() else {
-        return Value::Null;
-    };
-    let parts: Vec<Cow<'_, str>> = arguments
-        .iter()
-        .filter_map(|argument| argument.get_value().cast_text_ref())
-        .collect();
-    Value::build_text(parts.join(&separator))
 }
 
 pub fn encode_pg_schema_sql(sql: &str) -> String {

@@ -131,7 +131,7 @@ pub(crate) fn choose_function(
         return choose_numeric_call(&name, windowed, args);
     }
     Ok(match name.as_str() {
-        "concat" | "concat_ws" | "format" => cast_numbers_to_text(args, &name),
+        "format" => cast_numbers_to_text(args, &name),
         "sum" => aggregate_of_floats(args, None),
         "avg" if windowed => aggregate_of_floats(args, Some("float8")),
         "avg" => match choose_numeric_aggregate(&name, &args) {

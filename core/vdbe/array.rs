@@ -226,6 +226,21 @@ pub(crate) fn serialize_array_from_blob(
     Ok(result)
 }
 
+/// The PostgreSQL text of the array `array`, as `array_out` writes it, with
+/// each element written by `element_output` when there is one. None when
+/// `array` is not an array.
+pub fn array_text(
+    array: &Value,
+    dialect: &dyn Dialect,
+    element_output: Option<TextOutput>,
+) -> Option<Result<String>> {
+    match array {
+        Value::Blob(blob) if blob.is_empty() => Some(Ok("{}".to_string())),
+        Value::Blob(blob) => Some(serialize_array_from_blob(blob, dialect, element_output)),
+        _ => None,
+    }
+}
+
 /// Formats texts as an array literal in the same format, such as
 /// `{a,"b c"}`.
 pub fn text_array_literal<'a>(elements: impl IntoIterator<Item = &'a str>) -> String {

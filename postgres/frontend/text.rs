@@ -47,17 +47,48 @@ impl TextType {
         }
         std::iter::once(info.declared_name.as_str())
             .chain(info.base_type.as_deref())
-            .find_map(
-                |name| match (name.to_ascii_uppercase().as_str(), info.array_dimensions) {
-                    ("TIMESTAMPTZ", 0) => Some(TextType::TimestampTz),
-                    ("REGCLASS", 0) => Some(TextType::RegClass),
-                    ("REGTYPE", 0) => Some(TextType::RegType),
-                    ("INT2VECTOR" | "OIDVECTOR", 0) => Some(TextType::Vector),
-                    _ => None,
-                },
-            )
+            .find_map(|name| match info.array_dimensions {
+                0 => Self::of_special_name(name),
+                _ => None,
+            })
             .unwrap_or(TextType::Plain)
     }
+
+    fn of_special_name(name: &str) -> Option<Self> {
+        match name.to_ascii_uppercase().as_str() {
+            "TIMESTAMPTZ" => Some(TextType::TimestampTz),
+            "REGCLASS" => Some(TextType::RegClass),
+            "REGTYPE" => Some(TextType::RegType),
+            "INT2VECTOR" | "OIDVECTOR" => Some(TextType::Vector),
+            _ => None,
+        }
+    }
+}
+
+/// Writes `value`, a value of the type named `type_name` such as `float8` or
+/// `mood[]`, as the output function of that type does. None for NULL.
+pub(crate) fn output_function_call(
+    connection: &Arc<Connection>,
+    value: &Value,
+    type_name: &str,
+) -> turso_core::Result<Option<String>> {
+    if matches!(value, Value::Null) {
+        return Ok(None);
+    }
+    let element_type = type_name.trim_end_matches("[]");
+    let is_array = element_type.len() != type_name.len();
+    let output = connection.current_schema().type_output(element_type, true);
+    if is_array {
+        let written = turso_core::array_text(value, connection.dialect().as_ref(), output.clone());
+        if let Some(text) = written {
+            return text.map(Some);
+        }
+    }
+    let text_type = match output {
+        Some(output) => TextType::Output(output),
+        None => TextType::of_special_name(element_type).unwrap_or(TextType::Plain),
+    };
+    Ok(value_text(value, &text_type, connection).map(Cow::into_owned))
 }
 
 /// The PostgreSQL text of `value` in a column of type `text_type`, or `None`
