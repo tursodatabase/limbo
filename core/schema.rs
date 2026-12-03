@@ -2482,6 +2482,7 @@ impl Schema {
             .flatten()?
             .base_type()?
             .output
+            .clone()
     }
 
     /// The type that a comparison and the other conditions give a value of,

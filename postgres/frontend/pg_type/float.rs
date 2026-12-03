@@ -40,7 +40,9 @@ impl Type for Float8 {
     }
 
     fn output(&self) -> Option<TextOutput> {
-        Some(|value| float_output(value, float8_text))
+        Some(TextOutput::from_fn(|value| {
+            float_output(value, float8_text)
+        }))
     }
 
     fn coerce(&self) -> Option<Conversion> {
@@ -72,7 +74,9 @@ impl Type for Float4 {
     }
 
     fn output(&self) -> Option<TextOutput> {
-        Some(|value| float_output(value, |number| float4_text(number as f32)))
+        Some(TextOutput::from_fn(|value| {
+            float_output(value, |number| float4_text(number as f32))
+        }))
     }
 
     fn coerce(&self) -> Option<Conversion> {

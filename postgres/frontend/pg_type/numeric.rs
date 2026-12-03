@@ -44,7 +44,7 @@ impl Type for NumericType {
     }
 
     fn output(&self) -> Option<TextOutput> {
-        Some(numeric_output)
+        Some(TextOutput::from_fn(numeric_output))
     }
 
     fn params_optional(&self) -> bool {

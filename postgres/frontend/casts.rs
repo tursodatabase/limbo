@@ -639,7 +639,7 @@ fn to_text(connection: &Arc<Connection>, value: &Value, source: CastType) -> Res
             }
         }
         (Value::Text(_), CastType::TimestampTz) => {
-            match value_text(value, TextType::TimestampTz, connection) {
+            match value_text(value, &TextType::TimestampTz, connection) {
                 Some(text) => text.into_owned(),
                 None => return Ok(value.clone()),
             }
