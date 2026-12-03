@@ -885,3 +885,29 @@ test orderby_column_fixed_by_equality_of_stored_values_no_sorter {
 expect {
     1|0|0|SCAN s
 }
+
+# A name inside a larger ORDER BY term is a table column before it is an alias.
+@cross-check-integrity
+test orderby_expression_reads_column_before_alias {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20), (3, 5);
+    SELECT a, -b AS b FROM t ORDER BY b + 0;
+}
+expect {
+    3|-5
+    1|-10
+    2|-20
+}
+
+# A term that is only a name, ignoring COLLATE, is an alias before it is a column.
+@cross-check-integrity
+test orderby_name_with_collate_reads_alias_before_column {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20), (3, 5);
+    SELECT a, -b AS b FROM t ORDER BY b COLLATE nocase;
+}
+expect {
+    2|-20
+    1|-10
+    3|-5
+}

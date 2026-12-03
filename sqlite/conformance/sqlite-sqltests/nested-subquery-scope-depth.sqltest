@@ -102,3 +102,198 @@ test nested-shadowed-table-alias-same-column {
 expect {
     2
 }
+
+# A subquery can name the result aliases of the queries that enclose it.
+
+setup aliases {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 2), (3, 4);
+    CREATE TABLE s(c);
+    INSERT INTO s VALUES (10), (30);
+    CREATE TABLE w(x);
+    INSERT INTO w VALUES (99);
+}
+
+@setup aliases
+test where-subquery-reads-outer-alias {
+    SELECT a AS x FROM t WHERE EXISTS (SELECT 1 FROM t u WHERE u.a = x);
+}
+expect {
+    1
+    3
+}
+
+@setup aliases
+test subquery-two-levels-down-reads-outer-alias {
+    SELECT a AS x FROM t
+    WHERE EXISTS (SELECT 1 FROM t u WHERE EXISTS (SELECT 1 FROM t v WHERE v.a = x));
+}
+expect {
+    1
+    3
+}
+
+@setup aliases
+test outer-alias-of-expression {
+    SELECT a + b AS x FROM t WHERE EXISTS (SELECT 1 FROM s WHERE c > x * 5);
+}
+expect {
+    3
+}
+
+@setup aliases
+test outer-alias-of-rowid {
+    SELECT rowid AS r, a FROM t WHERE EXISTS (SELECT 1 FROM t u WHERE u.a = r);
+}
+expect {
+    1|1
+}
+
+@setup aliases
+test inner-table-column-wins-over-outer-alias {
+    SELECT a AS b FROM t WHERE EXISTS (SELECT 1 FROM t u WHERE u.a = b);
+}
+expect {
+}
+
+@setup aliases
+test own-alias-wins-over-outer-table-column {
+    SELECT b FROM t WHERE EXISTS (SELECT c AS b FROM s WHERE b = 10);
+}
+expect {
+    2
+    4
+}
+
+@setup aliases
+test own-alias-of-middle-query-wins-over-outer-table-column {
+    SELECT x FROM w WHERE EXISTS (SELECT a AS x FROM t WHERE EXISTS (SELECT 1 WHERE x = 1));
+}
+expect {
+    99
+}
+
+@setup aliases
+test select-list-subquery-cannot-read-alias {
+    SELECT a AS x, (SELECT x + 100) AS y FROM t;
+}
+expect error {
+    no such column: x
+}
+
+@setup aliases
+test having-subquery-reads-outer-alias {
+    SELECT a AS x FROM t GROUP BY a HAVING EXISTS (SELECT 1 FROM t u WHERE u.a = x);
+}
+expect {
+    1
+    3
+}
+
+@setup aliases
+test group-by-subquery-reads-outer-alias {
+    SELECT a AS x FROM t GROUP BY (SELECT x) ORDER BY x;
+}
+expect {
+    1
+    3
+}
+
+@setup aliases
+test order-by-subquery-reads-outer-alias {
+    SELECT a AS x FROM t ORDER BY (SELECT -x);
+}
+expect {
+    3
+    1
+}
+
+@setup aliases
+test join-on-subquery-reads-outer-alias {
+    SELECT t.a AS x FROM t JOIN t u ON EXISTS (SELECT 1 WHERE u.a = x);
+}
+expect {
+    1
+    3
+}
+
+@setup aliases
+test from-subquery-inside-exists-reads-outer-alias {
+    SELECT a AS x FROM t WHERE EXISTS (SELECT * FROM (SELECT x) WHERE 1);
+}
+expect {
+    1
+    3
+}
+
+@setup aliases
+test scalar-subquery-reads-outer-alias {
+    SELECT a AS x FROM t WHERE (SELECT count(*) FROM s WHERE c > x) = 2;
+}
+expect {
+    1
+    3
+}
+
+# SQLite computes an aggregate alias inside the subquery from the enclosing
+# group. Turso refuses it instead of returning a wrong result.
+@skip-if sqlite "SQLite supports aggregate aliases in HAVING subqueries"
+@setup aliases
+test having-subquery-cannot-read-aggregate-alias {
+    SELECT count(*) AS n FROM t GROUP BY a HAVING EXISTS (SELECT 1 FROM t u WHERE u.a = n);
+}
+expect error {
+    no such column: n
+}
+
+@setup aliases
+test from-subquery-of-scalar-subquery-reads-outer-alias {
+    SELECT a * 2 AS k FROM t WHERE (SELECT x FROM (SELECT k AS x)) > 3;
+}
+expect {
+    6
+}
+
+# SQLite binds the GROUP BY and ORDER BY of each SELECT without the enclosing
+# queries (resolve.c: "The ORDER BY and GROUP BY clauses may not refer to
+# terms in outer queries"), so they cannot name an alias of an enclosing query.
+@setup aliases
+test subquery-order-by-cannot-read-outer-alias {
+    SELECT a AS x FROM t WHERE (SELECT c FROM s ORDER BY x) = 10;
+}
+expect error {
+    no such column: x
+}
+
+@setup aliases
+test subquery-order-by-expression-cannot-read-outer-alias {
+    SELECT a AS x FROM t WHERE (SELECT c FROM s ORDER BY abs(c - x)) = 10;
+}
+expect error {
+    no such column: x
+}
+
+@setup aliases
+test subquery-of-subquery-order-by-cannot-read-outer-alias {
+    SELECT a AS x FROM t WHERE (SELECT c FROM s ORDER BY (SELECT x)) = 10;
+}
+expect error {
+    no such column: x
+}
+
+@setup aliases
+test subquery-group-by-cannot-read-outer-alias {
+    SELECT a AS x FROM t WHERE (SELECT max(c) FROM s GROUP BY x) = 30;
+}
+expect error {
+    no such column: x
+}
+
+@setup aliases
+test subquery-order-by-reads-own-alias {
+    SELECT a AS x FROM t WHERE (SELECT c AS x FROM s ORDER BY x) = 10;
+}
+expect {
+    1
+    3
+}

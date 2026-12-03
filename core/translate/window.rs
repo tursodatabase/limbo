@@ -13,6 +13,7 @@ use crate::translate::emitter::{Resolver, TranslateCtx};
 use crate::translate::expr::expr_type::{
     type_of, without_domain, without_wrappers, BuiltinType, ExprType, TypeEnv,
 };
+use crate::translate::expr::BindScope;
 use crate::translate::expr::{
     custom_operator_call, emit_operator_call_on_registers,
     expr_contains_nondeterministic_scalar_function, translate_expr, translate_expr_no_constant_opt,
@@ -107,6 +108,7 @@ pub fn plan_windows(
     plan: &mut SelectPlan,
     resolver: &Resolver,
     connection: &Arc<Connection>,
+    scope: &BindScope,
     windows: &mut Vec<Window>,
 ) -> crate::Result<()> {
     // Remove named windows that are not referenced by any function, as they can be ignored.
@@ -120,7 +122,7 @@ pub fn plan_windows(
         );
     }
 
-    prepare_window_subquery(program, plan, resolver, connection, windows, 0)
+    prepare_window_subquery(program, plan, resolver, connection, scope, windows, 0)
 }
 
 /// Plans the subquery of the first window in `windows`, and the subqueries of
@@ -135,6 +137,7 @@ fn prepare_window_subquery(
     outer_plan: &mut SelectPlan,
     resolver: &Resolver,
     connection: &Arc<Connection>,
+    scope: &BindScope,
     windows: &mut Vec<Window>,
     processed_window_count: usize,
 ) -> crate::Result<()> {
@@ -143,7 +146,7 @@ fn prepare_window_subquery(
         // raw subquery expressions pushed down from outer window layers.
         // Plan them now so they become SubqueryResult nodes with entries in
         // non_from_clause_subqueries.
-        plan_subqueries_from_select_plan(program, outer_plan, resolver, connection)?;
+        plan_subqueries_from_select_plan(program, outer_plan, resolver, connection, scope)?;
         return Ok(());
     }
 
@@ -162,6 +165,7 @@ fn prepare_window_subquery(
         &mut inner_plan,
         resolver,
         connection,
+        scope,
         windows,
         processed_window_count + 1,
     )?;

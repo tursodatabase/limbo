@@ -13,8 +13,7 @@ use crate::translate::{
     emitter::Resolver,
     expr::{
         expr_contains_function_that_changes_within_statement,
-        expr_contains_nondeterministic_scalar_function, expr_vector_size, BindingBehavior,
-        WalkControl,
+        expr_contains_nondeterministic_scalar_function, expr_vector_size, BindScope, WalkControl,
     },
     plan::{NonFromClauseSubquery, SubqueryState},
 };
@@ -26,7 +25,7 @@ use crate::{
 };
 use crate::{
     function::{AccumulatorFunc, AggFunc, WindowFunc},
-    translate::expr::{bind_and_rewrite_expr, bind_and_rewrite_expr_except},
+    translate::expr::bind_and_rewrite_expr,
 };
 
 /// Valid ways to refer to the rowid of a btree table.
@@ -724,7 +723,7 @@ fn build_ordered_set_aggregate(
 pub fn parse_where(
     where_clause: Option<Box<Expr>>,
     table_references: &mut TableReferences,
-    result_columns: Option<&[ResultSetColumn]>,
+    scope: &BindScope,
     out_where_clause: &mut Vec<WhereTerm>,
     resolver: &Resolver,
 ) -> Result<()> {
@@ -733,13 +732,7 @@ pub fn parse_where(
         break_predicate_at_and_boundaries(*where_expr, out_where_clause);
         for expr in out_where_clause[start_idx..].iter_mut() {
             rewrite_between_exprs(&mut expr.expr, Some(resolver))?;
-            bind_and_rewrite_expr(
-                &mut expr.expr,
-                Some(table_references),
-                result_columns,
-                resolver,
-                BindingBehavior::TryCanonicalColumnsFirst,
-            )?;
+            bind_and_rewrite_expr(&mut expr.expr, Some(table_references), scope, resolver)?;
         }
         // BETWEEN in WHERE is rewritten to binary terms here so each side can be
         // considered independently by constraint extraction and range planning.
@@ -771,6 +764,91 @@ pub fn parse_where(
     } else {
         Ok(())
     }
+}
+
+/// Binds the names of the ON terms in `where_terms`. They can name the tables
+/// that [TableReferences::tables_hidden_from_term] does not hide, and in
+/// SQLite also `aliases` and the tables to the right of their join. `scope`
+/// is the scope of the SELECT core without its aliases.
+///
+/// Like SQLite, a term of an outer join, or of any join in a FROM clause that
+/// has a RIGHT or FULL join, cannot name a table to the right of its join.
+pub(crate) fn bind_join_conditions(
+    where_terms: &mut [WhereTerm],
+    table_references: &mut TableReferences,
+    aliases: &[ResultSetColumn],
+    scope: &BindScope,
+    resolver: &Resolver,
+) -> Result<()> {
+    let reads_only_tables_since_comma = resolver
+        .catalog
+        .dialect
+        .join_condition_reads_only_tables_since_comma();
+    let has_right_or_full_join = table_references.joined_tables().iter().any(|table| {
+        table
+            .join_info
+            .as_ref()
+            .is_some_and(JoinInfo::keeps_right_rows)
+    });
+    for term in where_terms.iter_mut() {
+        let WhereTermOrigin::Join(join) = term.origin else {
+            continue;
+        };
+        let tables_to_the_right: Vec<TableInternalId> = table_references
+            .joined_tables()
+            .iter()
+            .skip_while(|table| table.internal_id != join.right_table())
+            .skip(1)
+            .map(|table| table.internal_id)
+            .collect();
+        let mut hidden_tables = table_references
+            .tables_hidden_from_term(term.origin)
+            .to_vec();
+        if reads_only_tables_since_comma {
+            hidden_tables.extend_from_slice(&tables_to_the_right);
+        } else {
+            // LATERAL is not SQLite syntax. Like PostgreSQL, an ON term cannot
+            // read a LATERAL subquery to its right.
+            hidden_tables.extend(
+                table_references
+                    .joined_tables()
+                    .iter()
+                    .filter(|table| {
+                        tables_to_the_right.contains(&table.internal_id)
+                            && table.join_info.as_ref().is_some_and(|join| join.lateral)
+                    })
+                    .map(|table| table.internal_id),
+            );
+        }
+        let term_scope = BindScope {
+            aliases: if reads_only_tables_since_comma {
+                &[]
+            } else {
+                aliases
+            },
+            hidden_tables: &hidden_tables,
+            ..*scope
+        };
+        bind_and_rewrite_expr(
+            &mut term.expr,
+            Some(table_references),
+            &term_scope,
+            resolver,
+        )?;
+        if join.is_outer() || has_right_or_full_join {
+            let mut names_table_to_the_right = false;
+            walk_expr(&term.expr, &mut |expr: &Expr| {
+                if let Expr::Column { table, .. } | Expr::RowId { table, .. } = expr {
+                    names_table_to_the_right |= tables_to_the_right.contains(table);
+                }
+                Ok(WalkControl::Continue)
+            })?;
+            if names_table_to_the_right {
+                crate::bail_parse_error!("ON clause references tables to its right");
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn rewrite_between_exprs(expr: &mut Expr, resolver: Option<&Resolver<'_>>) -> Result<()> {
@@ -1175,10 +1253,12 @@ fn loop_index_for_table_row(
         })
 }
 
+/// Binds the table-function arguments and adds them to `out_where_clause`.
+/// `scope` is the scope of a WHERE term of the query.
 pub(crate) fn append_vtab_predicates_to_where_clause(
     vtab_predicates: &mut Vec<Expr>,
     table_references: &mut TableReferences,
-    result_columns: &[ResultSetColumn],
+    scope: &BindScope,
     out_where_clause: &mut Vec<WhereTerm>,
     resolver: &Resolver,
 ) -> Result<()> {
@@ -1194,14 +1274,16 @@ pub(crate) fn append_vtab_predicates_to_where_clause(
         } else {
             Vec::new()
         };
-        bind_and_rewrite_expr_except(
-            &mut expr,
-            Some(table_references),
-            (!reads_only_earlier_tables).then_some(result_columns),
-            resolver,
-            BindingBehavior::TryCanonicalColumnsFirst,
-            &hidden_tables,
-        )?;
+        let argument_scope = if reads_only_earlier_tables {
+            BindScope {
+                aliases: &[],
+                hidden_tables: &hidden_tables,
+                ..*scope
+            }
+        } else {
+            *scope
+        };
+        bind_and_rewrite_expr(&mut expr, Some(table_references), &argument_scope, resolver)?;
 
         // SQLite treats a table-function argument as an ON term for that table.
         // This keeps the term with the table when a later RIGHT JOIN adds NULL rows.
@@ -1309,21 +1391,10 @@ pub fn parse_limit(
     mut limit: Limit,
     resolver: &Resolver,
 ) -> Result<(Option<Box<Expr>>, Option<Box<Expr>>)> {
-    bind_and_rewrite_expr(
-        &mut limit.expr,
-        None,
-        None,
-        resolver,
-        BindingBehavior::TryResultColumnsFirst,
-    )?;
+    // Like SQLite, LIMIT and OFFSET cannot name any column or alias.
+    bind_and_rewrite_expr(&mut limit.expr, None, &BindScope::default(), resolver)?;
     if let Some(ref mut off_expr) = limit.offset {
-        bind_and_rewrite_expr(
-            off_expr,
-            None,
-            None,
-            resolver,
-            BindingBehavior::TryResultColumnsFirst,
-        )?;
+        bind_and_rewrite_expr(off_expr, None, &BindScope::default(), resolver)?;
     }
     Ok((Some(limit.expr), limit.offset))
 }

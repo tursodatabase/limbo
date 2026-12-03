@@ -572,3 +572,34 @@ expect {
     0|0|0
     0
 }
+
+# An alias hides the name of the DELETE target, as in SQLite: `t.a` names no
+# column, also in a subquery.
+@cross-check-integrity
+test delete-alias-hides-table-name-in-where {
+    CREATE TABLE t(a, b);
+    DELETE FROM t AS x WHERE t.a = 1;
+}
+expect error {
+    no such column: t.a
+}
+
+@cross-check-integrity
+test delete-alias-hides-table-name-in-correlated-subquery {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(a, c);
+    DELETE FROM t AS x WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a);
+}
+expect error {
+    no such column: t.a
+}
+
+@cross-check-integrity
+test delete-alias-hides-table-name-in-in-subquery {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(a, c);
+    DELETE FROM t AS x WHERE x.a IN (SELECT a FROM u WHERE u.a = t.a);
+}
+expect error {
+    no such column: t.a
+}
