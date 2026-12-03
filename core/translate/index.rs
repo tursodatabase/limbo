@@ -260,7 +260,9 @@ pub fn translate_create_index(
                             col.name
                         );
                     }
-                    if column.type_ordering().is_none() && !type_def.is_sortable() {
+                    if column.type_ordering().is_none()
+                        && !resolver.schema().type_is_sortable(type_def)
+                    {
                         bail_parse_error!(
                             "cannot create index on column '{}' of type '{}': type does not declare OPERATOR '<'",
                             col.name,

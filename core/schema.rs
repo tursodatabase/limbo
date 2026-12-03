@@ -708,10 +708,12 @@ impl TypeDef {
     /// Whether ORDER BY and CREATE INDEX accept values of the type. A type
     /// with its own order sorts in it. Otherwise values sort by their stored
     /// value, which only keeps the order of the decoded values when the type
-    /// says so with OPERATOR '<' (or has no DECODE, so the two are the same).
+    /// says so with OPERATOR '<', or has no DECODE and computes with decoded
+    /// values, so the two are the same.
     pub fn is_sortable(&self) -> bool {
         self.ordering().is_some()
-            || self.decode().is_none()
+            || (self.decode().is_none()
+                && self.representation == crate::types::Representation::Decoded)
             || self.operators().iter().any(|op| op.op == "<")
     }
 
@@ -2310,6 +2312,21 @@ impl Schema {
         self.resolve_type_unchecked(&type_def.name)
             .ok()??
             .ordering()
+    }
+
+    /// Whether ORDER BY and CREATE INDEX accept values of `type_def`. A domain
+    /// over a type that computes with stored values is as sortable as that
+    /// type.
+    pub fn type_is_sortable(&self, type_def: &TypeDef) -> bool {
+        if !type_def.is_domain {
+            return type_def.is_sortable();
+        }
+        self.resolve_type_unchecked(&type_def.name)
+            .ok()
+            .flatten()
+            .and_then(|resolved| resolved.base_type().cloned())
+            .filter(|base| base.representation == crate::types::Representation::Encoded)
+            .map_or_else(|| type_def.is_sortable(), |base| base.is_sortable())
     }
 
     /// Whether `type_def` is an enum type, or a domain over one.
@@ -9729,6 +9746,36 @@ mod tests {
         fn representation(&self) -> crate::types::Representation {
             crate::types::Representation::Encoded
         }
+    }
+
+    #[derive(Debug)]
+    struct EncodedWithoutOrder;
+
+    impl crate::types::Type for EncodedWithoutOrder {
+        fn name(&self) -> &str {
+            "encoded_without_order"
+        }
+
+        fn params(&self) -> std::vec::Vec<ast::TypeParam> {
+            std::vec![ast::TypeParam {
+                name: "value".to_string(),
+                ty: Some("any".to_string()),
+            }]
+        }
+
+        fn base(&self) -> &str {
+            "text"
+        }
+
+        fn representation(&self) -> crate::types::Representation {
+            crate::types::Representation::Encoded
+        }
+    }
+
+    #[test]
+    fn a_type_that_computes_with_stored_values_is_sorted_only_if_it_says_so() {
+        let type_def = TypeDef::builtin(&EncodedWithoutOrder).unwrap();
+        assert!(!type_def.is_sortable());
     }
 
     #[test]

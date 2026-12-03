@@ -104,7 +104,9 @@ impl EmitOrderBy {
             if let Some((col, type_def)) =
                 result_column_custom_type_info(expr, referenced_tables, t_ctx.resolver.schema())
             {
-                if col.type_ordering().is_none() && !type_def.is_sortable() {
+                if col.type_ordering().is_none()
+                    && !t_ctx.resolver.schema().type_is_sortable(&type_def)
+                {
                     crate::bail_parse_error!(
                         "cannot ORDER BY column '{}' of type '{}': type does not declare OPERATOR '<'",
                         col.name.as_deref().unwrap_or("?"),
