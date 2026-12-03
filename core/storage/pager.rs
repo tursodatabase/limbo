@@ -1225,8 +1225,8 @@ impl Page {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
 /// The state of the current pager cache commit.
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum CommitState {
     /// Prepare WAL header for commit if needed
     PrepareWal,
@@ -1237,9 +1237,15 @@ enum CommitState {
     /// Scan all dirty pages and issue concurrent reads for evicted (spilled) pages.
     ScanAndIssueReads { db_size: u32 },
     /// Wait for all batched reads of evicted pages to complete.
-    WaitBatchedReads { db_size: u32 },
-    /// Collect pages (now all available) and prepare WAL frames.
-    PrepareFrames { db_size: u32 },
+    WaitBatchedReads { db_size: u32, page_count: usize },
+    /// Collect pages (now all available) and prepare WAL frames, one batch of at most
+    /// IOV_MAX pages for each step. `page_count` is the number of dirty pages that
+    /// ScanAndIssueReads found, and `cursor` is the number of pages already prepared.
+    PrepareFrames {
+        db_size: u32,
+        page_count: usize,
+        cursor: usize,
+    },
     /// All frames prepared, writes are in flight
     WaitWrites,
     /// Wait for the WAL fsync that makes the commit durable. Every commit
@@ -1260,7 +1266,7 @@ enum CommitState {
 }
 
 #[derive(Debug, Default)]
-struct CheckpointState {
+struct PagerCheckpointState {
     phase: CheckpointPhase,
     /// The checkpoint result, set after WAL checkpoint completes
     result: Option<CheckpointResult>,
@@ -1272,7 +1278,6 @@ struct CheckpointState {
 
 #[derive(Clone, Debug)]
 struct PendingCheckpointDbIdentityRead {
-    max_frame: u64,
     header_buf: Arc<Buffer>,
     bytes_read: Arc<AtomicUsize>,
     read_page: bool,
@@ -1292,15 +1297,18 @@ enum CheckpointPhase {
     TruncateDbFile {
         sync_mode: crate::SyncMode,
         clear_page_cache: bool,
-        /// Whether we've invalidated page 1 from cache (needed because checkpoint may write
-        /// pages directly from WALto DB file, so cached page 1 of the checkpointer connection may have stale database_size)
-        page1_invalidated: bool,
+        /// Read of the database header from the DB file. The checkpointer must not read
+        /// page 1 through the pager: its connection can hold an old WAL snapshot, and
+        /// page 1 in that snapshot can have an old database_size.
+        db_header_read: Option<PendingCheckpointDbIdentityRead>,
     },
     /// Sync the database file after checkpoint (if sync_mode != Off and we backfilled any frames from the WAL).
     SyncDbFile { clear_page_cache: bool },
     /// Read the synced database header before installing the durable backfill proof.
     ReadDbIdentity {
         clear_page_cache: bool,
+        /// The backfill that the durable proof covers.
+        max_frame: u64,
         read: PendingCheckpointDbIdentityRead,
     },
     /// Wait for backend-specific durable proof sync to finish before publishing nbackfills.
@@ -1313,6 +1321,9 @@ enum CheckpointPhase {
         clear_page_cache: bool,
         max_frame: u64,
     },
+    /// Start a new WAL generation (only for RESTART and TRUNCATE checkpoint modes).
+    /// This must happen AFTER SyncDbFile: the restart makes the old WAL frames invalid.
+    RestartLog { clear_page_cache: bool },
     /// Truncate the WAL file after DB file is safely synced (only for TRUNCATE checkpoint mode).
     /// This must happen AFTER SyncDbFile to ensure data durability.
     TruncateWalFile { clear_page_cache: bool },
@@ -1346,7 +1357,6 @@ struct CommitInfo {
     state: CommitState,
     collected_pages: Vec<PageRef>,
     page_sources: Vec<PageSource>,
-    page_source_cursor: usize,
     prepared_frames: Vec<PreparedFrames>,
 }
 
@@ -1359,15 +1369,14 @@ enum PageSource {
 }
 
 impl CommitInfo {
-    fn reset(&mut self) {
+    /// Clears the completions and the page lists. Pager::reset_commit_info resets the
+    /// other fields.
+    fn reset_io(&mut self) {
         self.group = None;
         self.completion_group = None;
         self.pending_sync = None;
-        self.state = CommitState::PrepareWal;
         self.collected_pages.clear();
         self.page_sources.clear();
-        self.prepared_frames.clear();
-        self.page_source_cursor = 0;
     }
 
     /// Clear and reserve space for n pages in each vector.
@@ -1727,7 +1736,7 @@ pub struct Pager {
     subjournal: RwLock<Option<Subjournal>>,
     savepoints: Arc<RwLock<Vec<Savepoint>>>,
     commit_info: RwLock<CommitInfo>,
-    checkpoint_state: RwLock<CheckpointState>,
+    checkpoint_state: RwLock<PagerCheckpointState>,
     syncing: Arc<AtomicBool>,
     auto_vacuum_mode: AtomicU8,
     /// The state of the current allocate page operation.
@@ -2044,10 +2053,9 @@ impl Pager {
                 collected_pages: Vec::new(),
                 prepared_frames: Vec::new(),
                 page_sources: Vec::new(),
-                page_source_cursor: 0,
             }),
             syncing: Arc::new(AtomicBool::new(false)),
-            checkpoint_state: RwLock::new(CheckpointState::default()),
+            checkpoint_state: RwLock::new(PagerCheckpointState::default()),
             buffer_pool,
             auto_vacuum_mode: AtomicU8::new(AutoVacuumMode::None.into()),
             allocate_page1_state,
@@ -4656,11 +4664,9 @@ impl Pager {
         sync_mode: SyncMode,
         data_sync_retry: bool,
     ) -> IOResultOr<()> {
-        {
-            let mut commit_info = self.commit_info.write();
-            if commit_info.state == CommitState::PrepareWal {
-                commit_info.reset();
-            }
+        let state = self.commit_info.read().state;
+        if state == CommitState::PrepareWal {
+            self.reset_commit_info();
         }
 
         // Wait for spill writes before publishing frames
@@ -4675,13 +4681,26 @@ impl Pager {
             data_sync_retry,
         );
         if result.is_err() {
-            self.commit_info.write().reset();
+            self.commit_wal_failed();
         }
         result
     }
 
+    /// Resets the commit state after a commit step failed.
+    fn commit_wal_failed(&self) {
+        self.reset_commit_info();
+    }
+
     pub fn commit_wal_end(&self) {
-        self.commit_info.write().reset();
+        self.reset_commit_info();
+    }
+
+    /// Resets the commit state machine to PrepareWal.
+    fn reset_commit_info(&self) {
+        let mut commit_info = self.commit_info.write();
+        commit_info.reset_io();
+        commit_info.state = CommitState::PrepareWal;
+        commit_info.prepared_frames.clear();
     }
 
     #[instrument(skip_all, level = Level::DEBUG)]
@@ -4702,188 +4721,23 @@ impl Pager {
             let state = self.commit_info.read().state;
             trace!(?state);
 
-            match state {
-                CommitState::PrepareWal => {
-                    let page_sz = self.get_page_size_unchecked();
-                    let c = wal.prepare_wal_start(page_sz)?;
-                    let Some(c) = c else {
-                        self.commit_info.write().state = CommitState::GetDbSize;
-                        continue;
-                    };
-                    self.commit_info.write().state = CommitState::PrepareWalSync;
-                    if !c.succeeded() {
-                        io_yield_one!(c);
-                    }
-                }
-                CommitState::PrepareWalSync => {
-                    let c = wal.prepare_wal_finish(self.get_sync_type())?;
-                    self.commit_info.write().state = CommitState::GetDbSize;
-                    if !c.succeeded() {
-                        io_yield_one!(c);
-                    }
-                }
-                CommitState::GetDbSize => {
-                    let db_size = return_if_io!(self.with_header(|h| h.database_size));
-                    self.commit_info.write().state = CommitState::ScanAndIssueReads {
-                        db_size: db_size.get(),
-                    };
-                }
+            let step = match state {
+                CommitState::PrepareWal => self.commit_phase_prepare_wal(wal),
+                CommitState::PrepareWalSync => self.commit_phase_prepare_wal_sync(wal),
+                CommitState::GetDbSize => self.commit_phase_get_db_size(),
                 CommitState::ScanAndIssueReads { db_size } => {
-                    let mut commit_info = self.commit_info.write();
-                    let dirty_pages = self.dirty_pages.read();
-
-                    if dirty_pages.is_empty() {
-                        // No dirty pages to flush, but that does not mean the
-                        // WAL is clean: frames written through
-                        // write_frame_raw() bypass dirty-page tracking, and
-                        // callers (e.g. the sync engine ending a raw-insert
-                        // session) treat this commit as their durability
-                        // barrier. WaitSync fsyncs if the WAL is dirty.
-                        commit_info.state = CommitState::WaitSync;
-                        continue;
-                    }
-                    commit_info.initialize(dirty_pages.len() as usize);
-                    let mut cache = self.page_cache.write();
-
-                    for page_id in dirty_pages.iter() {
-                        let page_id = page_id as usize;
-                        let page_key = PageCacheKey::new(page_id);
-                        if cache.peek(&page_key, false).is_some() {
-                            commit_info.page_sources.push(PageSource::Cached(page_id));
-                        } else {
-                            let group = commit_info
-                                .group
-                                .as_mut()
-                                .expect("initialize() created the group");
-                            let (page, _completion) =
-                                self.read_page_no_cache(page_id as i64, None, false, Some(group))?;
-                            commit_info.page_sources.push(PageSource::Evicted(page));
-                        }
-                    }
-                    drop(cache);
-                    drop(dirty_pages);
-                    let issued_reads = !commit_info
-                        .group
-                        .as_ref()
-                        .expect("initialize() created the group")
-                        .is_empty();
-                    if issued_reads {
-                        // WaitBatchedReads also catches a read that failed
-                        // before we got here: the group keeps its error.
-                        commit_info.state = CommitState::WaitBatchedReads { db_size };
-                        continue;
-                    }
-                    commit_info.state = CommitState::PrepareFrames { db_size };
+                    self.commit_phase_scan_and_issue_reads(db_size)
                 }
-                CommitState::WaitBatchedReads { db_size } => {
-                    let reads = self.commit_completion();
-                    if !reads.finished() {
-                        io_yield_one!(reads);
-                    }
-                    let mut commit_info = self.commit_info.write();
-                    if !reads.succeeded() {
-                        return Err(LimboError::CompletionError(reads.get_error().unwrap_or(
-                            CompletionError::IOError(std::io::ErrorKind::Other, "read"),
-                        ))
-                        .into());
-                    }
-                    // All reads complete and successful, proceed to frame preparation
-                    commit_info.completion_group = None;
-                    commit_info.state = CommitState::PrepareFrames { db_size };
-                }
-                CommitState::PrepareFrames { db_size } => {
-                    let page_sz = self.get_page_size_unchecked();
-                    let mut commit_info = self.commit_info.write();
-                    let mut cache = self.page_cache.write();
-
-                    'inner: loop {
-                        let cursor = commit_info.page_source_cursor;
-                        if cursor >= commit_info.page_sources.len() {
-                            break 'inner;
-                        }
-
-                        let total = commit_info.page_sources.len();
-                        let is_last = cursor + 1 >= total;
-                        // Linear consumption, no lookup required
-                        let page = match &commit_info.page_sources[cursor] {
-                            PageSource::Cached(page_id) => {
-                                let page_key = PageCacheKey::new(*page_id);
-                                cache
-                                    .get(&page_key)?
-                                    .expect("page evicted between scan and prepare")
-                            }
-                            PageSource::Evicted(page) => page.clone(),
-                        };
-                        // Defensive check: prepare_frames will read page contents,
-                        // which panics if the buffer is not loaded. If we got here
-                        // with an unloaded page (e.g. an evicted dirty page whose
-                        // backing WAL frame was truncated by a savepoint rollback),
-                        // surface an internal error instead of panicking.
-                        if !page.is_loaded() {
-                            return Err(LimboError::InternalError(format!(
-                                "dirty page {} has no buffer loaded at commit time",
-                                page.get().id()
-                            ))
-                            .into());
-                        }
-                        turso_assert!(
-                            page.get().overflow_cells.is_empty(),
-                            "dirty page still has overflow cells at commit time",
-                            { "page_id": page.get().id() }
-                        );
-                        commit_info.page_source_cursor += 1;
-                        commit_info.collected_pages.push(page);
-
-                        if commit_info.collected_pages.len() == IOV_MAX || is_last {
-                            self.prepare_collected_frames(
-                                &mut commit_info,
-                                wal,
-                                page_sz,
-                                db_size,
-                                is_last,
-                            )?;
-                        }
-                    }
-                    drop(cache);
-                    if commit_info.prepared_frames.is_empty() {
-                        turso_assert!(
-                            self.dirty_pages.read().is_empty(),
-                            "dirty pages must be empty if no frames prepared"
-                        );
-                        return Ok(IOResult::Done(()));
-                    }
-                    // Submit all WAL writes
-                    let wal_file = wal.wal_file()?;
-                    let mut batch = WriteBatch::new(wal_file);
-                    for prepared in &commit_info.prepared_frames {
-                        batch.writev(prepared.offset, &prepared.bufs);
-                    }
-                    let mut group = CompletionGroup::new(|_| {});
-                    batch.submit(Some(&mut group))?;
-                    commit_info.group = Some(group);
-                    commit_info.completion_group = None;
-                    commit_info.state = CommitState::WaitWrites;
-                }
-                CommitState::WaitWrites => {
-                    let writes = self.commit_completion();
-                    if !writes.finished() {
-                        io_yield_one!(writes);
-                    }
-                    let mut commit_info = self.commit_info.write();
-                    if !writes.succeeded() {
-                        commit_info.completion_group = None;
-                        commit_info.prepared_frames.clear();
-                        return Err(LimboError::CompletionError(CompletionError::IOError(
-                            std::io::ErrorKind::Other,
-                            "write",
-                        ))
-                        .into());
-                    }
-                    commit_info.completion_group = None;
-                    // All writes complete; WaitSync submits the WAL fsync if
-                    // one is owed.
-                    commit_info.state = CommitState::WaitSync;
-                }
+                CommitState::WaitBatchedReads {
+                    db_size,
+                    page_count,
+                } => self.commit_phase_wait_batched_reads(db_size, page_count),
+                CommitState::PrepareFrames {
+                    db_size,
+                    page_count,
+                    cursor,
+                } => self.commit_phase_prepare_frames(wal, db_size, page_count, cursor),
+                CommitState::WaitWrites => self.commit_phase_wait_writes(),
                 // To protect against partial writes, we MUST ensure that all write Completions
                 // finish before submitting the fsync. It is possible that a partial write will
                 // cause an IO backend to resubmit the write (particularly with io_uring) and we
@@ -4892,99 +4746,407 @@ impl Pager {
                 // to ensure durability in the case of partial writes is to ensure the pwritev
                 // completes before the fsync is submitted.
                 CommitState::WaitSync => {
-                    // A pending fsync means a previous entry into this state
-                    // already submitted it; wait on it instead of submitting
-                    // a second one.
-                    let pending = self.commit_info.read().pending_sync.clone();
-                    let need_fsync =
-                        !self.commit_info.read().prepared_frames.is_empty() || wal.is_dirty();
-                    let sync_c = match pending {
-                        Some(c) => Some(c),
-                        None if sync_mode == SyncMode::Full && need_fsync => {
-                            let sync_c = wal.sync(self.get_sync_type())?;
-                            self.commit_info.write().pending_sync = Some(sync_c.clone());
-                            Some(sync_c)
-                        }
-                        None => None,
-                    };
-                    if let Some(sync_c) = sync_c {
-                        // Wait for fsync to complete
-                        if !sync_c.finished() {
-                            io_yield_one!(sync_c);
-                        }
-                        // Check for fsync error as we might need to panic on data_sync_retry=off
-                        let mut commit_info = self.commit_info.write();
-                        if !sync_c.succeeded() {
-                            commit_info.pending_sync = None;
-                            commit_info.prepared_frames.clear();
-
-                            if !data_sync_retry {
-                                panic!(
-                                    "fsync error (data_sync_retry=off): {:?}",
-                                    sync_c.get_error()
-                                );
-                            }
-                            return Err(LimboError::CompletionError(CompletionError::IOError(
-                                std::io::ErrorKind::Other,
-                                "sync",
-                            ))
-                            .into());
-                        }
-                        commit_info.pending_sync = None;
-                    }
-                    let mut commit_info = self.commit_info.write();
-                    if commit_info.prepared_frames.is_empty() {
-                        // Nothing to publish: the frames this fsync covered
-                        // published themselves via finish_append_frames_commit()
-                        // when they were appended.
-                        return Ok(IOResult::Done(()));
-                    }
-                    commit_info.state = CommitState::WalCommitDone;
+                    self.commit_phase_wait_sync(wal, sync_mode == SyncMode::Full, data_sync_retry)
                 }
-                CommitState::WalCommitDone => {
-                    // all I/O complete, NOW it's safe to advance WAL state
-                    let mut commit_info = self.commit_info.write();
-                    wal.commit_prepared_frames(&commit_info.prepared_frames);
-                    wal.finalize_committed_pages(&commit_info.prepared_frames);
-                    wal.finish_append_frames_commit()?;
-                    self.dirty_pages.write().clear();
-                    commit_info.prepared_frames.clear();
-
-                    let need_checkpoint = allowed_auto_actions.contains(WalAutoActions::Checkpoint)
-                        && wal.should_checkpoint(checkpoint_threshold);
-                    if need_checkpoint {
-                        commit_info.state = CommitState::AutoCheckpoint;
-                    }
-                    return Ok(IOResult::Done(()));
-                }
+                CommitState::WalCommitDone => self.commit_phase_wal_commit_done(
+                    wal,
+                    allowed_auto_actions,
+                    checkpoint_threshold,
+                ),
                 CommitState::AutoCheckpoint => panic!("checkpoint must be handled externally"),
+            };
+            match step? {
+                IOResult::Done(Some(())) => return Ok(IOResult::Done(())),
+                IOResult::Done(None) => {}
+                IOResult::IO(io) => return Ok(IOResult::IO(io)),
             }
         }
     }
 
-    /// Prepare collected pages as WAL frames without submitting I/O.
-    fn prepare_collected_frames(
-        &self,
-        commit_info: &mut CommitInfo,
-        wal: &Arc<dyn Wal>,
-        page_sz: PageSize,
-        db_size: u32,
-        is_commit_frame: bool,
-    ) -> Result<()> {
-        let pages = std::mem::take(&mut commit_info.collected_pages);
-        if pages.is_empty() {
-            return Ok(());
+    /// One step of commit_wal_inner in CommitState::PrepareWal. It returns `Done(None)` when
+    /// commit_wal_inner must run the step of the next state, and `Done(Some(()))` when the
+    /// commit is done.
+    fn commit_phase_prepare_wal(&self, wal: &Arc<dyn Wal>) -> IOResultOr<Option<()>> {
+        let page_sz = self.get_page_size_unchecked();
+        let c = wal.prepare_wal_start(page_sz)?;
+        let Some(c) = c else {
+            self.commit_info.write().state = CommitState::GetDbSize;
+            return Ok(IOResult::Done(None));
+        };
+        self.commit_info.write().state = CommitState::PrepareWalSync;
+        if !Self::completion_succeeded(&c) {
+            io_yield_one!(c);
         }
-        let commit_flag = if is_commit_frame { Some(db_size) } else { None };
+        Ok(IOResult::Done(None))
+    }
+
+    /// Whether the completion finished without an error. The model does not keep completions:
+    /// the next phase waits for the pending I/O of the connection.
+    fn completion_succeeded(c: &Completion) -> bool {
+        c.succeeded()
+    }
+
+    /// One step of commit_wal_inner in CommitState::PrepareWalSync.
+    fn commit_phase_prepare_wal_sync(&self, wal: &Arc<dyn Wal>) -> IOResultOr<Option<()>> {
+        let c = wal.prepare_wal_finish(self.get_sync_type())?;
+        self.commit_info.write().state = CommitState::GetDbSize;
+        if !Self::completion_succeeded(&c) {
+            io_yield_one!(c);
+        }
+        Ok(IOResult::Done(None))
+    }
+
+    /// One step of commit_wal_inner in CommitState::GetDbSize.
+    fn commit_phase_get_db_size(&self) -> IOResultOr<Option<()>> {
+        let db_size = return_if_io!(self.commit_db_size());
+        self.commit_info.write().state = CommitState::ScanAndIssueReads { db_size };
+        Ok(IOResult::Done(None))
+    }
+
+    /// The database size in pages, from the database header.
+    fn commit_db_size(&self) -> IOResultOr<u32> {
+        let db_size = return_if_io!(self.with_header(|h| h.database_size));
+        Ok(IOResult::Done(db_size.get()))
+    }
+
+    /// One step of commit_wal_inner in CommitState::ScanAndIssueReads.
+    fn commit_phase_scan_and_issue_reads(&self, db_size: u32) -> IOResultOr<Option<()>> {
+        let page_count = self.dirty_pages.read().len() as usize;
+        if page_count == 0 {
+            // No dirty pages to flush, but that does not mean the
+            // WAL is clean: frames written through
+            // write_frame_raw() bypass dirty-page tracking, and
+            // callers (e.g. the sync engine ending a raw-insert
+            // session) treat this commit as their durability
+            // barrier. WaitSync fsyncs if the WAL is dirty.
+            self.commit_info.write().state = CommitState::WaitSync;
+            return Ok(IOResult::Done(None));
+        }
+        let issued_reads = self.issue_page_source_reads(page_count)?;
+        if issued_reads {
+            // WaitBatchedReads also catches a read that failed
+            // before we got here: the group keeps its error.
+            self.commit_info.write().state = CommitState::WaitBatchedReads {
+                db_size,
+                page_count,
+            };
+            return Ok(IOResult::Done(None));
+        }
+        self.commit_info.write().state = CommitState::PrepareFrames {
+            db_size,
+            page_count,
+            cursor: 0,
+        };
+        Ok(IOResult::Done(None))
+    }
+
+    /// Fills `page_sources` with one entry for each of the `page_count` dirty pages and
+    /// issues reads for the pages that are not in the page cache. It returns true when it
+    /// issued reads.
+    fn issue_page_source_reads(&self, page_count: usize) -> Result<bool> {
+        let mut commit_info = self.commit_info.write();
+        let dirty_pages = self.dirty_pages.read();
+        commit_info.initialize(page_count);
+        let mut cache = self.page_cache.write();
+
+        for page_id in dirty_pages.iter() {
+            let page_id = page_id as usize;
+            let page_key = PageCacheKey::new(page_id);
+            if cache.peek(&page_key, false).is_some() {
+                commit_info.page_sources.push(PageSource::Cached(page_id));
+            } else {
+                let group = commit_info
+                    .group
+                    .as_mut()
+                    .expect("initialize() created the group");
+                let (page, _completion) =
+                    self.read_page_no_cache(page_id as i64, None, false, Some(group))?;
+                commit_info.page_sources.push(PageSource::Evicted(page));
+            }
+        }
+        Ok(!commit_info
+            .group
+            .as_ref()
+            .expect("initialize() created the group")
+            .is_empty())
+    }
+
+    /// One step of commit_wal_inner in CommitState::WaitBatchedReads.
+    fn commit_phase_wait_batched_reads(
+        &self,
+        db_size: u32,
+        page_count: usize,
+    ) -> IOResultOr<Option<()>> {
+        if let Some(c) = self.wait_commit_reads()? {
+            io_yield_one!(c);
+        }
+        // All reads complete and successful, proceed to frame preparation
+        self.commit_info.write().state = CommitState::PrepareFrames {
+            db_size,
+            page_count,
+            cursor: 0,
+        };
+        Ok(IOResult::Done(None))
+    }
+
+    /// Waits for the reads that ScanAndIssueReads issued. It returns the completion to wait
+    /// for, or None when all reads finished without an error.
+    fn wait_commit_reads(&self) -> Result<Option<Completion>> {
+        let reads = self.commit_completion();
+        if !reads.finished() {
+            return Ok(Some(reads));
+        }
+        let mut commit_info = self.commit_info.write();
+        if !reads.succeeded() {
+            return Err(LimboError::CompletionError(reads.get_error().unwrap_or(
+                CompletionError::IOError(std::io::ErrorKind::Other, "read"),
+            )));
+        }
+        commit_info.completion_group = None;
+        Ok(None)
+    }
+
+    /// One step of commit_wal_inner in CommitState::PrepareFrames. It prepares the frames
+    /// of one batch, and submits the writes of all frames after the last batch.
+    fn commit_phase_prepare_frames(
+        &self,
+        wal: &Arc<dyn Wal>,
+        db_size: u32,
+        page_count: usize,
+        cursor: usize,
+    ) -> IOResultOr<Option<()>> {
+        turso_assert!(
+            cursor < page_count,
+            "PrepareFrames needs a page that is not prepared"
+        );
+        let page_sz = self.get_page_size_unchecked();
+        let batch_len = (page_count - cursor).min(IOV_MAX);
+        let pages = self.collect_commit_pages(cursor, batch_len)?;
+        let is_last = cursor + batch_len == page_count;
+        let commit_flag = if is_last { Some(db_size) } else { None };
+        // Chain from previous batch if any
+        let prepared = wal.prepare_frames(
+            &pages,
+            batch_len,
+            page_sz,
+            commit_flag,
+            self.commit_info.read().prepared_frames.last(),
+        )?;
+        self.commit_info.write().prepared_frames.push(prepared);
+        if !is_last {
+            self.commit_info.write().state = CommitState::PrepareFrames {
+                db_size,
+                page_count,
+                cursor: cursor + batch_len,
+            };
+            return Ok(IOResult::Done(None));
+        }
+        let last_frame = self
+            .commit_info
+            .read()
+            .prepared_frames
+            .last()
+            .expect("the last batch was just prepared")
+            .final_max_frame;
+        self.submit_commit_frames(wal, last_frame, &self.dirty_pages.read())?;
+        self.commit_info.write().state = CommitState::WaitWrites;
+        Ok(IOResult::Done(None))
+    }
+
+    /// Submits the writes of all prepared frames. In the model the write covers the frames
+    /// up to `_last_frame`, one frame for each page of `_pages`.
+    fn submit_commit_frames(
+        &self,
+        log: &Arc<dyn Wal>,
+        _last_frame: u64,
+        _pages: &RoaringBitmap,
+    ) -> Result<()> {
+        let mut commit_info = self.commit_info.write();
+        let wal_file = log.wal_file()?;
+        let mut batch = WriteBatch::new(wal_file);
+        for prepared in &commit_info.prepared_frames {
+            batch.writev(prepared.offset, &prepared.bufs);
+        }
+        let mut group = CompletionGroup::new(|_| {});
+        batch.submit(Some(&mut group))?;
+        commit_info.group = Some(group);
+        commit_info.completion_group = None;
+        Ok(())
+    }
+
+    /// One step of commit_wal_inner in CommitState::WaitWrites.
+    fn commit_phase_wait_writes(&self) -> IOResultOr<Option<()>> {
+        if let Some(c) = self.wait_commit_writes()? {
+            io_yield_one!(c);
+        }
+        // All writes complete; WaitSync submits the WAL fsync if
+        // one is owed.
+        self.commit_info.write().state = CommitState::WaitSync;
+        Ok(IOResult::Done(None))
+    }
+
+    /// Waits for the frame writes that PrepareFrames submitted. It returns the completion to
+    /// wait for, or None when all writes finished without an error.
+    fn wait_commit_writes(&self) -> Result<Option<Completion>> {
+        let writes = self.commit_completion();
+        if !writes.finished() {
+            return Ok(Some(writes));
+        }
+        let mut commit_info = self.commit_info.write();
+        commit_info.completion_group = None;
+        if !writes.succeeded() {
+            commit_info.prepared_frames.clear();
+            return Err(LimboError::CompletionError(CompletionError::IOError(
+                std::io::ErrorKind::Other,
+                "write",
+            )));
+        }
+        Ok(None)
+    }
+
+    /// One step of commit_wal_inner in CommitState::WaitSync.
+    fn commit_phase_wait_sync(
+        &self,
+        wal: &Arc<dyn Wal>,
+        full_sync: bool,
+        data_sync_retry: bool,
+    ) -> IOResultOr<Option<()>> {
+        let need_fsync =
+            full_sync && (!self.commit_info.read().prepared_frames.is_empty() || wal.is_dirty());
+        // A pending fsync means a previous entry into this state
+        // already submitted it; wait on it instead of submitting
+        // a second one.
+        if need_fsync || self.commit_sync_pending() {
+            if let Some(c) = self.sync_commit_wal(wal, data_sync_retry)? {
+                io_yield_one!(c);
+            }
+        }
+        if self.commit_info.read().prepared_frames.is_empty() {
+            // Nothing to publish: the frames this fsync covered
+            // published themselves via finish_append_frames_commit()
+            // when they were appended.
+            return Ok(IOResult::Done(Some(())));
+        }
+        self.commit_info.write().state = CommitState::WalCommitDone;
+        Ok(IOResult::Done(None))
+    }
+
+    /// Whether WaitSync has submitted an fsync that it has not waited for yet.
+    fn commit_sync_pending(&self) -> bool {
+        self.commit_info.read().pending_sync.is_some()
+    }
+
+    /// Submits the WAL fsync of the commit, or waits for the one that is in flight. It
+    /// returns the completion to wait for, or None when the fsync finished without an error.
+    /// It panics on an fsync error when `data_sync_retry` is off.
+    fn sync_commit_wal(
+        &self,
+        log: &Arc<dyn Wal>,
+        data_sync_retry: bool,
+    ) -> Result<Option<Completion>> {
+        let pending = self.commit_info.read().pending_sync.clone();
+        let sync_c = match pending {
+            Some(c) => c,
+            None => {
+                let sync_c = log.sync(self.get_sync_type())?;
+                self.commit_info.write().pending_sync = Some(sync_c.clone());
+                sync_c
+            }
+        };
+        if !sync_c.finished() {
+            return Ok(Some(sync_c));
+        }
+        // Check for fsync error as we might need to panic on data_sync_retry=off
+        let mut commit_info = self.commit_info.write();
+        commit_info.pending_sync = None;
+        if !sync_c.succeeded() {
+            commit_info.prepared_frames.clear();
+            if !data_sync_retry {
+                panic!(
+                    "fsync error (data_sync_retry=off): {:?}",
+                    sync_c.get_error()
+                );
+            }
+            return Err(LimboError::CompletionError(CompletionError::IOError(
+                std::io::ErrorKind::Other,
+                "sync",
+            )));
+        }
+        Ok(None)
+    }
+
+    /// One step of commit_wal_inner in CommitState::WalCommitDone.
+    fn commit_phase_wal_commit_done(
+        &self,
+        wal: &Arc<dyn Wal>,
+        allowed_auto_actions: WalAutoActions,
+        checkpoint_threshold: u32,
+    ) -> IOResultOr<Option<()>> {
+        // all I/O complete, NOW it's safe to advance WAL state
+        {
+            let commit_info = self.commit_info.read();
+            wal.commit_prepared_frames(&commit_info.prepared_frames);
+            wal.finalize_committed_pages(&commit_info.prepared_frames);
+        }
+        wal.finish_append_frames_commit()?;
+        self.dirty_pages.write().clear();
+        self.commit_info.write().prepared_frames.clear();
+        if self.auto_checkpoint_due(wal, allowed_auto_actions, checkpoint_threshold) {
+            self.commit_info.write().state = CommitState::AutoCheckpoint;
+        }
+        Ok(IOResult::Done(Some(())))
+    }
+
+    /// Whether the commit must run an automatic checkpoint.
+    fn auto_checkpoint_due(
+        &self,
+        wal: &Arc<dyn Wal>,
+        allowed_auto_actions: WalAutoActions,
+        checkpoint_threshold: u32,
+    ) -> bool {
+        allowed_auto_actions.contains(WalAutoActions::Checkpoint)
+            && wal.should_checkpoint(checkpoint_threshold)
+    }
+
+    /// Returns the pages of the page sources `start..start + len`, each marked as write
+    /// pending.
+    fn collect_commit_pages(&self, start: usize, len: usize) -> Result<Vec<PageRef>> {
+        let mut commit_info = self.commit_info.write();
+        let mut cache = self.page_cache.write();
+        for cursor in start..start + len {
+            // Linear consumption, no lookup required
+            let page = match &commit_info.page_sources[cursor] {
+                PageSource::Cached(page_id) => {
+                    let page_key = PageCacheKey::new(*page_id);
+                    cache
+                        .get(&page_key)?
+                        .expect("page evicted between scan and prepare")
+                }
+                PageSource::Evicted(page) => page.clone(),
+            };
+            // Defensive check: prepare_frames will read page contents,
+            // which panics if the buffer is not loaded. If we got here
+            // with an unloaded page (e.g. an evicted dirty page whose
+            // backing WAL frame was truncated by a savepoint rollback),
+            // surface an internal error instead of panicking.
+            if !page.is_loaded() {
+                return Err(LimboError::InternalError(format!(
+                    "dirty page {} has no buffer loaded at commit time",
+                    page.get().id()
+                )));
+            }
+            turso_assert!(
+                page.get().overflow_cells.is_empty(),
+                "dirty page still has overflow cells at commit time",
+                { "page_id": page.get().id() }
+            );
+            commit_info.collected_pages.push(page);
+        }
+        let pages = std::mem::take(&mut commit_info.collected_pages);
         for page in &pages {
             page.set_write_pending();
         }
-        // Chain from previous batch if any
-        let prev = commit_info.prepared_frames.last();
-        let prepared = wal.prepare_frames(&pages, page_sz, commit_flag, prev)?;
-        tracing::debug!("prepare_collected_frames: offset={}", prepared.offset);
-        commit_info.prepared_frames.push(prepared);
-        Ok(())
+        Ok(pages)
     }
 
     /// The completion for the reads or writes of the current commit step.
@@ -5173,6 +5335,7 @@ impl Pager {
         self.cleanup_after_checkpoint_failure();
     }
 
+    /// In the model, this step runs after a checkpoint step failed.
     pub fn cleanup_after_checkpoint_failure(&self) {
         self.reset_checkpoint_state();
         if let Some(wal) = self.wal.as_ref() {
@@ -5184,35 +5347,31 @@ impl Pager {
         let state = self.checkpoint_state.read();
         let result = state.result.as_ref().expect("result should be set");
         let mode = state.mode.expect("mode should be set");
-        if result.wal_checkpoint_backfilled > 0
-            && !matches!(
-                mode,
-                CheckpointMode::Restart | CheckpointMode::Truncate { .. }
-            )
-        {
-            // if we are using a custom codec, then we might have to read the whole page 1 so that
-            // it can be decoded. Otherwise reading the header is enough.
-            let read_page = self.io_ctx.read().has_codec_transform();
-            let read_size = if read_page {
-                self.get_page_size_unchecked().get() as usize
-            } else {
-                PageSize::MIN as usize
-            };
+        if result.wal_checkpoint_backfilled > 0 {
             return CheckpointPhase::ReadDbIdentity {
                 clear_page_cache,
-                read: PendingCheckpointDbIdentityRead {
-                    max_frame: result.wal_total_backfilled,
-                    header_buf: Arc::new(Buffer::new_temporary(read_size)),
-                    bytes_read: Arc::new(AtomicUsize::new(usize::MAX)),
-                    read_page,
-                    completion: None,
-                },
+                max_frame: result.wal_total_backfilled,
+                read: self.new_db_identity_read(),
             };
         }
-        if matches!(mode, CheckpointMode::Truncate { .. }) {
-            CheckpointPhase::TruncateWalFile { clear_page_cache }
+        phase_after_durable_backfill(mode, clear_page_cache)
+    }
+
+    /// The pending read of the database identity for a backfill up to `max_frame`.
+    fn new_db_identity_read(&self) -> PendingCheckpointDbIdentityRead {
+        // if we are using a custom codec, then we might have to read the whole page 1 so that
+        // it can be decoded. Otherwise reading the header is enough.
+        let read_page = self.io_ctx.read().has_codec_transform();
+        let read_size = if read_page {
+            self.get_page_size_unchecked().get() as usize
         } else {
-            CheckpointPhase::Finalize { clear_page_cache }
+            PageSize::MIN as usize
+        };
+        PendingCheckpointDbIdentityRead {
+            header_buf: Arc::new(Buffer::new_temporary(read_size)),
+            bytes_read: Arc::new(AtomicUsize::new(usize::MAX)),
+            read_page,
+            completion: None,
         }
     }
 
@@ -5271,125 +5430,156 @@ impl Pager {
             // This is important because we need to be careful not to e.g. clone and drop the checkpoint result which
             // causes a drop of CheckpointLocks prematurely and results in a panic.
             let phase = self.checkpoint_state.read().phase.clone();
-            match phase {
+            let step = match phase {
                 CheckpointPhase::NotCheckpointing => {
-                    let mut state = self.checkpoint_state.write();
-                    state.phase = CheckpointPhase::Checkpoint {
-                        mode,
-                        sync_mode,
-                        clear_page_cache,
-                    };
-                    state.mode = Some(mode);
-                    state.lock_source = lock_source;
+                    self.checkpoint_phase_start(mode, sync_mode, clear_page_cache, lock_source)
                 }
                 CheckpointPhase::Checkpoint {
                     mode,
                     sync_mode,
                     clear_page_cache,
-                } => {
-                    let checkpoint_lock_source = self.checkpoint_state.read().lock_source;
-                    let res = return_if_io!(match checkpoint_lock_source {
-                        CheckpointLockSource::Acquire => wal.checkpoint(self, mode, sync_mode),
-                        CheckpointLockSource::HeldByCaller => {
-                            wal.vacuum_checkpoint_with_held_lock(self, sync_mode)
-                        }
-                    });
-                    let mut state = self.checkpoint_state.write();
-                    if matches!(mode, CheckpointMode::Truncate { .. })
-                        // `should_truncate` will be true for successful truncate checkpoint
-                        && res.should_truncate()
-                    {
-                        state.phase = CheckpointPhase::TruncateDbFile {
-                            sync_mode,
-                            clear_page_cache,
-                            page1_invalidated: false,
-                        };
-                    } else if res.wal_checkpoint_backfilled == 0
-                        || sync_mode == crate::SyncMode::Off
-                    {
-                        state.phase = CheckpointPhase::Finalize { clear_page_cache };
-                    } else {
-                        state.phase = CheckpointPhase::SyncDbFile { clear_page_cache };
-                    }
-                    state.result = Some(res);
-                }
+                } => self.checkpoint_phase_checkpoint(wal, mode, sync_mode, clear_page_cache),
                 CheckpointPhase::TruncateDbFile {
                     sync_mode,
                     clear_page_cache,
-                    page1_invalidated,
-                } => {
-                    let should_skip_truncate_db_file = {
-                        let state = self.checkpoint_state.read();
-                        turso_assert!(
-                            matches!(state.mode, Some(CheckpointMode::Truncate { .. })),
-                            "mode should be truncate in CheckpointPhase::TruncateDbFile"
-                        );
-                        let result = state.result.as_ref().expect("result should be set");
-                        // Skip if we already sent truncate
-                        result.db_truncate_sent
-                    };
+                    db_header_read,
+                } => self.checkpoint_phase_truncate_db_file(
+                    sync_mode,
+                    clear_page_cache,
+                    db_header_read,
+                ),
+                CheckpointPhase::SyncDbFile { clear_page_cache } => {
+                    self.checkpoint_phase_sync_db_file(clear_page_cache)
+                }
+                CheckpointPhase::ReadDbIdentity {
+                    clear_page_cache,
+                    max_frame,
+                    read,
+                } => self.checkpoint_phase_read_db_identity(wal, clear_page_cache, max_frame, read),
+                CheckpointPhase::SyncBackfillProof {
+                    clear_page_cache,
+                    max_frame,
+                } => self.checkpoint_phase_sync_backfill_proof(clear_page_cache, max_frame),
+                CheckpointPhase::PublishBackfill {
+                    clear_page_cache,
+                    max_frame,
+                } => self.checkpoint_phase_publish_backfill(wal, clear_page_cache, max_frame),
+                CheckpointPhase::RestartLog { clear_page_cache } => {
+                    self.checkpoint_phase_restart_log(wal, clear_page_cache)
+                }
+                CheckpointPhase::TruncateWalFile { clear_page_cache } => {
+                    self.checkpoint_phase_truncate_wal_file(wal, clear_page_cache)
+                }
+                CheckpointPhase::Finalize { clear_page_cache } => {
+                    self.checkpoint_phase_finalize(clear_page_cache)
+                }
+            };
+            match step? {
+                IOResult::Done(Some(r)) => return Ok(IOResult::Done(r)),
+                IOResult::Done(None) => {}
+                IOResult::IO(io) => return Ok(IOResult::IO(io)),
+            }
+        }
+    }
 
-                    if should_skip_truncate_db_file {
-                        let mut state = self.checkpoint_state.write();
-                        if sync_mode == crate::SyncMode::Off {
-                            // Skip DB sync, proceed to WAL truncation
-                            state.phase = CheckpointPhase::TruncateWalFile { clear_page_cache };
-                        } else {
-                            // Sync DB first, then SyncDbFile will transition to TruncateWalFile
-                            state.phase = CheckpointPhase::SyncDbFile { clear_page_cache };
-                        }
-                        continue;
-                    }
-                    // Invalidate page 1 (header) in cache before reading - checkpoint potentially wrote pages
-                    // directly to DB file from the WAL, so the checkpointer connections' page 1 may have stale database_size.
-                    if !page1_invalidated {
-                        let page1_key = PageCacheKey::new(DatabaseHeader::PAGE_ID);
-                        self.page_cache.write().delete(page1_key)?;
-                        let mut state = self.checkpoint_state.write();
-                        state.phase = CheckpointPhase::TruncateDbFile {
-                            sync_mode,
-                            clear_page_cache,
-                            page1_invalidated: true,
-                        };
-                    }
+    /// One step of checkpoint_inner in CheckpointPhase::NotCheckpointing. It returns `Done(None)`
+    /// when checkpoint_inner must run the step of the next phase.
+    fn checkpoint_phase_start(
+        &self,
+        mode: CheckpointMode,
+        sync_mode: crate::SyncMode,
+        clear_page_cache: bool,
+        lock_source: CheckpointLockSource,
+    ) -> IOResultOr<Option<CheckpointResult>> {
+        let mut state = self.checkpoint_state.write();
+        state.phase = CheckpointPhase::Checkpoint {
+            mode,
+            sync_mode,
+            clear_page_cache,
+        };
+        state.mode = Some(mode);
+        state.lock_source = lock_source;
+        Ok(IOResult::Done(None))
+    }
 
-                    // Truncate the database file unless already at correct size
-                    let db_size =
-                        return_if_io!(self.with_header(|header| header.database_size)).get();
-                    let page_size = self.get_page_size().unwrap_or_default();
-                    let expected = db_size as u64 * page_size.get() as u64;
-                    let should_skip_db_truncate = match self.db_file.size() {
-                        Ok(current_size) => expected >= current_size,
-                        Err(err) => {
-                            // e.g. file.size() is not supported in web worker environment, so we should
-                            // skip the truncate if we can't check the size.
-                            tracing::debug!(
-                                "checkpoint(TRUNCATE): db_file.size unavailable, skipping db truncate pre-check: {err}"
-                            );
-                            true
-                        }
-                    };
-                    if should_skip_db_truncate {
-                        // No DB truncation needed (or unsupported size pre-check), move to next phase.
-                        let mut state = self.checkpoint_state.write();
-                        if sync_mode == crate::SyncMode::Off {
-                            // Skip DB sync, proceed to WAL truncation
-                            state.phase = CheckpointPhase::TruncateWalFile { clear_page_cache };
-                        } else {
-                            // Sync DB first, then SyncDbFile will transition to TruncateWalFile
-                            state.phase = CheckpointPhase::SyncDbFile { clear_page_cache };
-                        }
-                        continue;
+    /// One step of checkpoint_inner in CheckpointPhase::Checkpoint. It returns `Done(None)`
+    /// when checkpoint_inner must run the step of the next phase.
+    // The guard binds `mode` and replaces the `args` value.
+    fn checkpoint_phase_checkpoint(
+        &self,
+        wal: &Arc<dyn Wal>,
+        mode: CheckpointMode,
+        sync_mode: crate::SyncMode,
+        clear_page_cache: bool,
+    ) -> IOResultOr<Option<CheckpointResult>> {
+        let lock_source = self.checkpoint_state.read().lock_source;
+        // One WAL checkpoint step per call: the pager stays in this phase until the WAL
+        // checkpoint state machine returns its result.
+        let Some(res) = return_if_io!(wal.checkpoint_step(self, mode, lock_source, sync_mode))
+        else {
+            return Ok(IOResult::Done(None));
+        };
+        let mut state = self.checkpoint_state.write();
+        if matches!(mode, CheckpointMode::Truncate { .. })
+            // `should_truncate` will be true for successful truncate checkpoint
+            && res.should_truncate()
+        {
+            state.phase = CheckpointPhase::TruncateDbFile {
+                sync_mode,
+                clear_page_cache,
+                db_header_read: None,
+            };
+        } else if res.wal_checkpoint_backfilled == 0 || sync_mode == crate::SyncMode::Off {
+            state.phase = phase_after_durable_backfill(mode, clear_page_cache);
+        } else {
+            state.phase = CheckpointPhase::SyncDbFile { clear_page_cache };
+        }
+        state.result = Some(res);
+        Ok(IOResult::Done(None))
+    }
+
+    /// One step of checkpoint_inner in CheckpointPhase::TruncateDbFile. It returns `Done(None)`
+    /// when checkpoint_inner must run the step of the next phase.
+    fn checkpoint_phase_truncate_db_file(
+        &self,
+        sync_mode: crate::SyncMode,
+        clear_page_cache: bool,
+        db_header_read: Option<PendingCheckpointDbIdentityRead>,
+    ) -> IOResultOr<Option<CheckpointResult>> {
+        let should_skip_truncate_db_file = {
+            let state = self.checkpoint_state.read();
+            turso_assert!(
+                matches!(state.mode, Some(CheckpointMode::Truncate { .. })),
+                "mode should be truncate in CheckpointPhase::TruncateDbFile"
+            );
+            let result = state.result.as_ref().expect("result should be set");
+            // Skip if we already sent truncate
+            result.db_truncate_sent
+        };
+
+        if !should_skip_truncate_db_file {
+            if let Some(current_size) = self.db_file_size_above_one_page() {
+                // All frames are backfilled and this connection holds the writer lock, so
+                // page 1 in the DB file is current. Read it from the DB file, not through
+                // the WAL snapshot of this connection, which can be older than the WAL.
+                let mut read = match db_header_read {
+                    Some(read) => read,
+                    None => {
+                        self.invalidate_cached_page1()?;
+                        self.new_db_identity_read()
                     }
-                    let c = self.db_file.truncate(
-                        expected as usize,
-                        Completion::new_trunc(move |_| {
-                            tracing::trace!(
-                                "Database file truncated to expected size: {} bytes",
-                                expected
-                            );
-                        }),
-                    )?;
+                };
+                if let Some(c) = self.read_db_identity(&mut read)? {
+                    self.checkpoint_state.write().phase = CheckpointPhase::TruncateDbFile {
+                        sync_mode,
+                        clear_page_cache,
+                        db_header_read: Some(read),
+                    };
+                    io_yield_one!(c);
+                }
+                let (db_size, _) = self.db_identity(&read)?;
+                if let Some(len) = self.db_file_truncate_len(db_size, current_size) {
+                    let c = self.truncate_db_file(len)?;
                     self.checkpoint_state
                         .write()
                         .result
@@ -5398,230 +5588,351 @@ impl Pager {
                         .db_truncate_sent = true;
                     io_yield_one!(c);
                 }
-                CheckpointPhase::SyncDbFile { clear_page_cache } => {
-                    let need_sync_db_file = {
-                        let state = self.checkpoint_state.read();
-                        let result = state.result.as_ref().expect("result should be set");
-                        !result.db_sync_sent
-                    };
-
-                    if !need_sync_db_file {
-                        turso_assert!(
-                            !self.syncing.load(Ordering::SeqCst),
-                            "syncing should be done"
-                        );
-                        self.checkpoint_state.write().phase =
-                            self.next_post_sync_checkpoint_phase(clear_page_cache);
-                        continue;
-                    }
-
-                    let c = sqlite3_ondisk::begin_sync(
-                        self.db_file.as_ref(),
-                        self.syncing.clone(),
-                        self.get_sync_type(),
-                    )?;
-                    self.checkpoint_state
-                        .write()
-                        .result
-                        .as_mut()
-                        .expect("result should be set")
-                        .db_sync_sent = true;
-                    io_yield_one!(c);
-                }
-                CheckpointPhase::ReadDbIdentity {
-                    clear_page_cache,
-                    mut read,
-                } => {
-                    if read.completion.is_none() {
-                        let header_buf = read.header_buf.clone();
-                        let bytes_read = read.bytes_read.clone();
-                        let completion = Completion::new_read(header_buf, {
-                            Box::new(move |res| {
-                                if let Ok((_buf, count)) = res {
-                                    bytes_read.store(count as usize, Ordering::Release);
-                                }
-                                None
-                            })
-                        });
-                        let c = if read.read_page {
-                            self.db_file.read_page(
-                                DatabaseHeader::PAGE_ID,
-                                &self.io_ctx.read(),
-                                completion,
-                            )?
-                        } else {
-                            self.db_file.read_header(completion)?
-                        };
-                        read.completion = Some(c.clone());
-                        self.checkpoint_state.write().phase = CheckpointPhase::ReadDbIdentity {
-                            clear_page_cache,
-                            read,
-                        };
-                        io_yield_one!(c);
-                    }
-
-                    let completion = read
-                        .completion
-                        .as_ref()
-                        .expect("database identity read completion should be set");
-                    if !completion.finished() {
-                        io_yield_one!(completion.clone());
-                    }
-                    if !completion.succeeded() {
-                        return Err(completion
-                            .get_error()
-                            .expect("finished database identity read should have an error")
-                            .into());
-                    }
-                    let bytes_read = read.bytes_read.load(Ordering::Acquire);
-                    turso_assert!(
-                        bytes_read != usize::MAX,
-                        "successful database identity read must record the byte count"
-                    );
-                    if read.read_page && bytes_read != read.header_buf.len() {
-                        return Err(CompletionError::ShortRead {
-                            page_idx: DatabaseHeader::PAGE_ID,
-                            expected: read.header_buf.len(),
-                            actual: bytes_read,
-                        }
-                        .into());
-                    }
-                    if bytes_read < DatabaseHeader::SIZE {
-                        return Err(LimboError::Corrupt(
-                            "database header unreadable after checkpoint sync".into(),
-                        )
-                        .into());
-                    }
-                    let (db_size_pages, db_header_crc32c) =
-                        super::wal::database_identity_from_header_bytes(
-                            &read.header_buf.as_slice()[..DatabaseHeader::SIZE],
-                        )?;
-                    if let Some(c) = wal.install_durable_backfill_proof(
-                        read.max_frame,
-                        db_size_pages,
-                        db_header_crc32c,
-                        self.get_sync_type(),
-                    )? {
-                        self.checkpoint_state.write().phase = CheckpointPhase::SyncBackfillProof {
-                            clear_page_cache,
-                            max_frame: read.max_frame,
-                        };
-                        io_yield_one!(c);
-                    }
-                    self.checkpoint_state.write().phase = CheckpointPhase::PublishBackfill {
-                        clear_page_cache,
-                        max_frame: read.max_frame,
-                    };
-                    continue;
-                }
-                CheckpointPhase::SyncBackfillProof {
-                    clear_page_cache,
-                    max_frame,
-                } => {
-                    self.checkpoint_state.write().phase = CheckpointPhase::PublishBackfill {
-                        clear_page_cache,
-                        max_frame,
-                    };
-                    continue;
-                }
-                CheckpointPhase::PublishBackfill {
-                    clear_page_cache,
-                    max_frame,
-                } => {
-                    {
-                        let state = self.checkpoint_state.read();
-                        let result = state.result.as_ref().expect("result should be set");
-                        turso_assert!(
-                            result.wal_checkpoint_backfilled > 0,
-                            "PublishBackfill phase requires frames backfilled during checkpoint",
-                            {
-                                "publish_backfill": max_frame,
-                                "wal_max_frame": result.wal_max_frame,
-                                "wal_total_backfilled": result.wal_total_backfilled,
-                                "wal_checkpoint_backfilled": result.wal_checkpoint_backfilled
-                            }
-                        );
-                        turso_assert!(
-                            max_frame == result.wal_total_backfilled,
-                            "PublishBackfill target must match checkpoint result",
-                            {
-                                "publish_backfill": max_frame,
-                                "wal_total_backfilled": result.wal_total_backfilled
-                            }
-                        );
-                        turso_assert!(
-                            result.wal_total_backfilled <= result.wal_max_frame,
-                            "checkpoint result cannot backfill beyond WAL max frame",
-                            {
-                                "wal_total_backfilled": result.wal_total_backfilled,
-                                "wal_max_frame": result.wal_max_frame
-                            }
-                        );
-                    }
-                    wal.publish_backfill(max_frame);
-                    let next_phase = {
-                        let state = self.checkpoint_state.read();
-                        if matches!(state.mode, Some(CheckpointMode::Truncate { .. })) {
-                            CheckpointPhase::TruncateWalFile { clear_page_cache }
-                        } else {
-                            CheckpointPhase::Finalize { clear_page_cache }
-                        }
-                    };
-                    self.checkpoint_state.write().phase = next_phase;
-                    continue;
-                }
-                CheckpointPhase::TruncateWalFile { clear_page_cache } => {
-                    // Truncate WAL file after DB is safely synced - this ensures data durability.
-                    // If crash occurred after WAL truncate but before DB sync, data would be lost.
-                    let need_wal_truncate = {
-                        let state = self.checkpoint_state.read();
-                        turso_assert!(
-                            matches!(state.mode, Some(CheckpointMode::Truncate { .. })),
-                            "mode should be truncate in CheckpointPhase::TruncateWalFile"
-                        );
-                        let result = state.result.as_ref().expect("result should be set");
-                        !result.wal_truncate_sent || !result.wal_sync_sent
-                    };
-
-                    if !need_wal_truncate {
-                        self.checkpoint_state.write().phase =
-                            CheckpointPhase::Finalize { clear_page_cache };
-                        continue;
-                    }
-
-                    // Call WAL truncate
-                    return_if_io!(wal.truncate_wal(
-                        self.checkpoint_state
-                            .write()
-                            .result
-                            .as_mut()
-                            .expect("result should be set"),
-                        self.get_sync_type(),
-                    ));
-                }
-                CheckpointPhase::Finalize { clear_page_cache } => {
-                    let mut state = self.checkpoint_state.write();
-                    let mut res = state.result.take().expect("result should be set");
-                    state.phase = CheckpointPhase::NotCheckpointing;
-                    state.mode = None;
-                    state.lock_source = CheckpointLockSource::Acquire;
-
-                    // Clear page cache only if requested (explicit checkpoints do this, auto-checkpoint does not)
-                    if clear_page_cache {
-                        self.invalidate_all_cursors();
-                        self.page_cache.write().clear(false).map_err(|e| {
-                            res.release_guard();
-                            LimboError::InternalError(format!("Failed to clear page cache: {e:?}"))
-                        })?;
-                    }
-
-                    // Release checkpoint guard
-                    res.release_guard();
-
-                    return Ok(IOResult::Done(res));
-                }
             }
         }
+        let mut state = self.checkpoint_state.write();
+        if sync_mode == crate::SyncMode::Off {
+            // Skip DB sync, proceed to WAL restart and truncation
+            state.phase = CheckpointPhase::RestartLog { clear_page_cache };
+        } else {
+            // Sync DB first, then SyncDbFile will transition to RestartLog
+            state.phase = CheckpointPhase::SyncDbFile { clear_page_cache };
+        }
+        Ok(IOResult::Done(None))
+    }
+
+    /// Removes page 1 from the page cache.
+    fn invalidate_cached_page1(&self) -> Result<()> {
+        let page1_key = PageCacheKey::new(DatabaseHeader::PAGE_ID);
+        self.page_cache.write().delete(page1_key)?;
+        Ok(())
+    }
+
+    /// The size in bytes of the DB file, or None when the DB file holds one page or less or
+    /// its size is not known.
+    fn db_file_size_above_one_page(&self) -> Option<u64> {
+        let page_size = self.get_page_size().unwrap_or_default();
+        match self.db_file.size() {
+            // The database has at least one page, so a DB file of one page or less (for
+            // example, an empty file that no checkpoint wrote yet) has nothing to truncate,
+            // and may have no header to read.
+            Ok(current_size) => (current_size > page_size.get() as u64).then_some(current_size),
+            Err(err) => {
+                // e.g. file.size() is not supported in web worker environment, so we should
+                // skip the truncate if we can't check the size.
+                tracing::debug!(
+                    "checkpoint(TRUNCATE): db_file.size unavailable, skipping db truncate pre-check: {err}"
+                );
+                None
+            }
+        }
+    }
+
+    /// The size in bytes of a database of `db_size` pages, or None when the DB file of
+    /// `current_size` bytes is not longer than that.
+    fn db_file_truncate_len(&self, db_size: u32, current_size: u64) -> Option<usize> {
+        let page_size = self.get_page_size().unwrap_or_default();
+        let expected = db_size as u64 * page_size.get() as u64;
+        (expected < current_size).then_some(expected as usize)
+    }
+
+    /// Truncates the database file to `len` bytes. The model has a fixed set of pages, so the
+    /// truncate removes no page there.
+    fn truncate_db_file(&self, len: usize) -> Result<Completion> {
+        self.db_file.truncate(
+            len,
+            Completion::new_trunc(move |_| {
+                tracing::trace!("Database file truncated to expected size: {} bytes", len);
+            }),
+        )
+    }
+
+    /// One step of checkpoint_inner in CheckpointPhase::SyncDbFile. It returns `Done(None)`
+    /// when checkpoint_inner must run the step of the next phase.
+    fn checkpoint_phase_sync_db_file(
+        &self,
+        clear_page_cache: bool,
+    ) -> IOResultOr<Option<CheckpointResult>> {
+        let need_sync_db_file = {
+            let state = self.checkpoint_state.read();
+            let result = state.result.as_ref().expect("result should be set");
+            !result.db_sync_sent
+        };
+
+        if !need_sync_db_file {
+            turso_assert!(
+                !self.syncing.load(Ordering::SeqCst),
+                "syncing should be done"
+            );
+            self.checkpoint_state.write().phase =
+                self.next_post_sync_checkpoint_phase(clear_page_cache);
+            return Ok(IOResult::Done(None));
+        }
+
+        let c = sqlite3_ondisk::begin_sync(
+            self.db_file.as_ref(),
+            self.syncing.clone(),
+            self.get_sync_type(),
+        )?;
+        self.checkpoint_state
+            .write()
+            .result
+            .as_mut()
+            .expect("result should be set")
+            .db_sync_sent = true;
+        io_yield_one!(c);
+    }
+
+    /// One step of checkpoint_inner in CheckpointPhase::ReadDbIdentity. It returns `Done(None)`
+    /// when checkpoint_inner must run the step of the next phase.
+    fn checkpoint_phase_read_db_identity(
+        &self,
+        wal: &Arc<dyn Wal>,
+        clear_page_cache: bool,
+        max_frame: u64,
+        mut read: PendingCheckpointDbIdentityRead,
+    ) -> IOResultOr<Option<CheckpointResult>> {
+        if let Some(c) = self.read_db_identity(&mut read)? {
+            self.checkpoint_state.write().phase = CheckpointPhase::ReadDbIdentity {
+                clear_page_cache,
+                max_frame,
+                read,
+            };
+            io_yield_one!(c);
+        }
+        let (db_size_pages, db_header_crc32c) = self.db_identity(&read)?;
+        if let Some(c) = wal.install_durable_backfill_proof(
+            max_frame,
+            db_size_pages,
+            db_header_crc32c,
+            self.get_sync_type(),
+        )? {
+            self.checkpoint_state.write().phase = CheckpointPhase::SyncBackfillProof {
+                clear_page_cache,
+                max_frame,
+            };
+            io_yield_one!(c);
+        }
+        self.checkpoint_state.write().phase = CheckpointPhase::PublishBackfill {
+            clear_page_cache,
+            max_frame,
+        };
+        Ok(IOResult::Done(None))
+    }
+
+    /// Reads the database header for the backfill proof. It returns the completion to wait for,
+    /// or None when the read finished without an error.
+    fn read_db_identity(
+        &self,
+        read: &mut PendingCheckpointDbIdentityRead,
+    ) -> Result<Option<Completion>> {
+        if read.completion.is_none() {
+            let header_buf = read.header_buf.clone();
+            let bytes_read = read.bytes_read.clone();
+            let completion = Completion::new_read(header_buf, {
+                Box::new(move |res| {
+                    if let Ok((_buf, count)) = res {
+                        bytes_read.store(count as usize, Ordering::Release);
+                    }
+                    None
+                })
+            });
+            let c = if read.read_page {
+                self.db_file
+                    .read_page(DatabaseHeader::PAGE_ID, &self.io_ctx.read(), completion)?
+            } else {
+                self.db_file.read_header(completion)?
+            };
+            read.completion = Some(c.clone());
+            return Ok(Some(c));
+        }
+
+        let completion = read
+            .completion
+            .as_ref()
+            .expect("database identity read completion should be set");
+        if !completion.finished() {
+            return Ok(Some(completion.clone()));
+        }
+        if !completion.succeeded() {
+            return Err(completion
+                .get_error()
+                .expect("finished database identity read should have an error")
+                .into());
+        }
+        Ok(None)
+    }
+
+    /// The database size in pages and the header checksum from the finished read.
+    fn db_identity(&self, read: &PendingCheckpointDbIdentityRead) -> Result<(u32, u32)> {
+        let bytes_read = read.bytes_read.load(Ordering::Acquire);
+        turso_assert!(
+            bytes_read != usize::MAX,
+            "successful database identity read must record the byte count"
+        );
+        if read.read_page && bytes_read != read.header_buf.len() {
+            return Err(CompletionError::ShortRead {
+                page_idx: DatabaseHeader::PAGE_ID,
+                expected: read.header_buf.len(),
+                actual: bytes_read,
+            }
+            .into());
+        }
+        if bytes_read < DatabaseHeader::SIZE {
+            return Err(LimboError::Corrupt(
+                "database header unreadable after checkpoint".into(),
+            ));
+        }
+        super::wal::database_identity_from_header_bytes(
+            &read.header_buf.as_slice()[..DatabaseHeader::SIZE],
+        )
+    }
+
+    /// One step of checkpoint_inner in CheckpointPhase::SyncBackfillProof. It returns `Done(None)`
+    /// when checkpoint_inner must run the step of the next phase.
+    fn checkpoint_phase_sync_backfill_proof(
+        &self,
+        clear_page_cache: bool,
+        max_frame: u64,
+    ) -> IOResultOr<Option<CheckpointResult>> {
+        self.checkpoint_state.write().phase = CheckpointPhase::PublishBackfill {
+            clear_page_cache,
+            max_frame,
+        };
+        Ok(IOResult::Done(None))
+    }
+
+    /// One step of checkpoint_inner in CheckpointPhase::PublishBackfill. It returns `Done(None)`
+    /// when checkpoint_inner must run the step of the next phase.
+    fn checkpoint_phase_publish_backfill(
+        &self,
+        wal: &Arc<dyn Wal>,
+        clear_page_cache: bool,
+        max_frame: u64,
+    ) -> IOResultOr<Option<CheckpointResult>> {
+        {
+            let state = self.checkpoint_state.read();
+            let result = state.result.as_ref().expect("result should be set");
+            turso_assert!(
+                result.wal_checkpoint_backfilled > 0,
+                "PublishBackfill phase requires frames backfilled during checkpoint",
+                {
+                    "publish_backfill": max_frame,
+                    "wal_max_frame": result.wal_max_frame,
+                    "wal_total_backfilled": result.wal_total_backfilled,
+                    "wal_checkpoint_backfilled": result.wal_checkpoint_backfilled
+                }
+            );
+            turso_assert!(
+                max_frame == result.wal_total_backfilled,
+                "PublishBackfill target must match checkpoint result",
+                {
+                    "publish_backfill": max_frame,
+                    "wal_total_backfilled": result.wal_total_backfilled
+                }
+            );
+            turso_assert!(
+                result.wal_total_backfilled <= result.wal_max_frame,
+                "checkpoint result cannot backfill beyond WAL max frame",
+                {
+                    "wal_total_backfilled": result.wal_total_backfilled,
+                    "wal_max_frame": result.wal_max_frame
+                }
+            );
+        }
+        wal.publish_backfill(max_frame);
+        let mode = self
+            .checkpoint_state
+            .read()
+            .mode
+            .expect("mode should be set");
+        self.checkpoint_state.write().phase = phase_after_durable_backfill(mode, clear_page_cache);
+        Ok(IOResult::Done(None))
+    }
+
+    /// One step of checkpoint_inner in CheckpointPhase::RestartLog. It returns `Done(None)`
+    /// when checkpoint_inner must run the step of the next phase.
+    fn checkpoint_phase_restart_log(
+        &self,
+        wal: &Arc<dyn Wal>,
+        clear_page_cache: bool,
+    ) -> IOResultOr<Option<CheckpointResult>> {
+        let mut state = self.checkpoint_state.write();
+        let mode = state.mode.expect("mode should be set");
+        turso_assert!(
+            mode.should_restart_log(),
+            "mode should be restart or truncate in CheckpointPhase::RestartLog"
+        );
+        wal.restart_log_after_checkpoint(state.result.as_ref().expect("result should be set"))?;
+        state.phase = if matches!(mode, CheckpointMode::Truncate { .. }) {
+            CheckpointPhase::TruncateWalFile { clear_page_cache }
+        } else {
+            CheckpointPhase::Finalize { clear_page_cache }
+        };
+        Ok(IOResult::Done(None))
+    }
+
+    /// One step of checkpoint_inner in CheckpointPhase::TruncateWalFile. It returns `Done(None)`
+    /// when checkpoint_inner must run the step of the next phase.
+    fn checkpoint_phase_truncate_wal_file(
+        &self,
+        wal: &Arc<dyn Wal>,
+        clear_page_cache: bool,
+    ) -> IOResultOr<Option<CheckpointResult>> {
+        // Truncate WAL file after DB is safely synced - this ensures data durability.
+        // If crash occurred after WAL truncate but before DB sync, data would be lost.
+        let need_wal_truncate = {
+            let state = self.checkpoint_state.read();
+            turso_assert!(
+                matches!(state.mode, Some(CheckpointMode::Truncate { .. })),
+                "mode should be truncate in CheckpointPhase::TruncateWalFile"
+            );
+            let result = state.result.as_ref().expect("result should be set");
+            !result.wal_truncate_sent || !result.wal_sync_sent
+        };
+
+        if !need_wal_truncate {
+            self.checkpoint_state.write().phase = CheckpointPhase::Finalize { clear_page_cache };
+            return Ok(IOResult::Done(None));
+        }
+
+        // Call WAL truncate
+        return_if_io!(wal.truncate_wal(
+            self.checkpoint_state
+                .write()
+                .result
+                .as_mut()
+                .expect("result should be set"),
+            self.get_sync_type(),
+        ));
+        Ok(IOResult::Done(None))
+    }
+
+    /// One step of checkpoint_inner in CheckpointPhase::Finalize. It returns `Done(None)`
+    /// when checkpoint_inner must run the step of the next phase.
+    fn checkpoint_phase_finalize(
+        &self,
+        clear_page_cache: bool,
+    ) -> IOResultOr<Option<CheckpointResult>> {
+        let mut state = self.checkpoint_state.write();
+        let mut res = state.result.take().expect("result should be set");
+        state.phase = CheckpointPhase::NotCheckpointing;
+        state.mode = None;
+        state.lock_source = CheckpointLockSource::Acquire;
+
+        // Clear page cache only if requested (explicit checkpoints do this, auto-checkpoint does not)
+        if clear_page_cache {
+            self.invalidate_all_cursors();
+            self.page_cache.write().clear(false).map_err(|e| {
+                res.release_guard();
+                LimboError::InternalError(format!("Failed to clear page cache: {e:?}"))
+            })?;
+        }
+
+        // Release checkpoint guard
+        res.release_guard();
+
+        Ok(IOResult::Done(Some(res)))
     }
 
     #[cfg(feature = "simulator")]
@@ -6380,9 +6691,9 @@ impl Pager {
 
     fn reset_internal_states(&self) {
         self.pending_reads.write().clear();
-        *self.checkpoint_state.write() = CheckpointState::default();
+        *self.checkpoint_state.write() = PagerCheckpointState::default();
         self.syncing.store(false, Ordering::SeqCst);
-        self.commit_info.write().reset();
+        self.reset_commit_info();
         *self.allocate_page_state.write() = AllocatePageState::Start;
         *self.free_page_state.write() = FreePageState::Start;
         *self.spill_state.write() = SpillState::Idle;
@@ -6486,6 +6797,16 @@ impl Pager {
     /// pager, which is then used to set it on the IOContext.
     pub(crate) fn enable_encryption(&self, enable: bool) {
         self.enable_encryption.store(enable, Ordering::SeqCst);
+    }
+}
+
+/// The checkpoint phase that comes after the backfilled pages are durable in the
+/// DB file (or after the DB sync is skipped).
+fn phase_after_durable_backfill(mode: CheckpointMode, clear_page_cache: bool) -> CheckpointPhase {
+    if mode.should_restart_log() {
+        CheckpointPhase::RestartLog { clear_page_cache }
+    } else {
+        CheckpointPhase::Finalize { clear_page_cache }
     }
 }
 

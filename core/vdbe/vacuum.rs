@@ -2177,6 +2177,7 @@ fn vacuum_in_place_step(
 
                 let prepared = wal.prepare_frames(
                     batch_pages,
+                    batch_pages.len(),
                     page_sz,
                     db_size_on_commit,
                     prev_prepared.as_deref(),

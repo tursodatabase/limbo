@@ -728,9 +728,11 @@ pub trait Wal: Debug + Send + Sync {
     fn prepare_wal_finish(&self, sync_type: FileSyncType) -> Result<Completion>;
 
     /// Prepare a batch of WAL frames for durable commit/append to the log.
+    /// `frame_count` is the number of pages in `pages`.
     fn prepare_frames(
         &self,
         pages: &[PageRef],
+        frame_count: usize,
         page_sz: PageSize,
         db_size_on_commit: Option<u32>,
         prev: Option<&PreparedFrames>,
@@ -767,6 +769,17 @@ pub trait Wal: Debug + Send + Sync {
         mode: CheckpointMode,
         sync_mode: SyncMode,
     ) -> IOResultOr<CheckpointResult>;
+    /// Run the step of the checkpoint state machine for its current state. It returns
+    /// `Done(None)` when the state machine moved to a new state and the caller must call it
+    /// again, and `Done(Some(result))` when the checkpoint is complete. On an error, the
+    /// checkpoint lock is released and the state machine is reset.
+    fn checkpoint_step(
+        &self,
+        pager: &Pager,
+        mode: CheckpointMode,
+        lock_source: CheckpointLockSource,
+        sync_mode: SyncMode,
+    ) -> IOResultOr<Option<CheckpointResult>>;
     fn install_durable_backfill_proof(
         &self,
         max_frame: u64,
@@ -775,6 +788,11 @@ pub trait Wal: Debug + Send + Sync {
         sync_type: FileSyncType,
     ) -> Result<Option<Completion>>;
     fn publish_backfill(&self, max_frame: u64);
+    /// Start a new WAL generation after a RESTART or TRUNCATE checkpoint.
+    /// Call this only after the DB file sync succeeds: the restart makes all
+    /// frames of the old generation invalid. `result` must hold the writer
+    /// checkpoint locks. Returns `Busy` if a reader still uses the WAL.
+    fn restart_log_after_checkpoint(&self, result: &CheckpointResult) -> Result<()>;
     fn sync(&self, sync_type: FileSyncType) -> Result<Completion>;
     fn is_syncing(&self) -> bool;
     /// Whether the WAL file is dirty: frames were appended that no successful
@@ -1314,35 +1332,11 @@ impl WalCoordination for InProcessWalCoordination {
     }
 
     fn prepare_wal_header(&self, io: &dyn IO, page_size: PageSize) -> Option<WalHeader> {
-        let mut shared: crate::sync::RwLockWriteGuard<'_, WalFileShared> = self.shared.write();
+        let mut shared = self.shared.write();
         if shared.metadata.initialized.load(Ordering::Acquire) {
             return None;
         }
-
-        let (header, checksum) = {
-            let mut hdr = shared.metadata.wal_header.lock();
-            hdr.magic = if cfg!(target_endian = "big") {
-                WAL_MAGIC_BE
-            } else {
-                WAL_MAGIC_LE
-            };
-            if hdr.page_size == 0 {
-                hdr.page_size = page_size.get();
-            }
-            if hdr.salt_1 == 0 && hdr.salt_2 == 0 {
-                hdr.salt_1 = io.generate_random_number() as u32;
-                hdr.salt_2 = io.generate_random_number() as u32;
-            }
-
-            let prefix = &hdr.as_bytes()[..WAL_HEADER_SIZE - 8];
-            let use_native = (hdr.magic & 1) != 0;
-            let (c1, c2) = checksum_wal(prefix, &hdr, (0, 0), use_native);
-            hdr.checksum_1 = c1;
-            hdr.checksum_2 = c2;
-            (*hdr, (c1, c2))
-        };
-        shared.metadata.last_checksum = checksum;
-        Some(header)
+        Some(fill_wal_header(&mut shared, io, page_size))
     }
 
     fn mark_initialized(&self) {
@@ -1429,6 +1423,35 @@ impl WalCoordination for InProcessWalCoordination {
     fn shared_wal_state(&self) -> Arc<RwLock<WalFileShared>> {
         self.shared.clone()
     }
+}
+
+/// Sets the magic, the page size, the salts and the checksum of the shared WAL header,
+/// and returns a copy of it.
+fn fill_wal_header(shared: &mut WalFileShared, io: &dyn IO, page_size: PageSize) -> WalHeader {
+    let (header, checksum) = {
+        let mut hdr = shared.metadata.wal_header.lock();
+        hdr.magic = if cfg!(target_endian = "big") {
+            WAL_MAGIC_BE
+        } else {
+            WAL_MAGIC_LE
+        };
+        if hdr.page_size == 0 {
+            hdr.page_size = page_size.get();
+        }
+        if hdr.salt_1 == 0 && hdr.salt_2 == 0 {
+            hdr.salt_1 = io.generate_random_number() as u32;
+            hdr.salt_2 = io.generate_random_number() as u32;
+        }
+
+        let prefix = &hdr.as_bytes()[..WAL_HEADER_SIZE - 8];
+        let use_native = (hdr.magic & 1) != 0;
+        let (c1, c2) = checksum_wal(prefix, &hdr, (0, 0), use_native);
+        hdr.checksum_1 = c1;
+        hdr.checksum_2 = c2;
+        (*hdr, (c1, c2))
+    };
+    shared.metadata.last_checksum = checksum;
+    header
 }
 
 /// Per-connection WAL coordination that delegates to the mmap'd tshm authority.
@@ -3194,7 +3217,7 @@ enum CheckpointLocks {
 /// itself or consume checkpoint_lock already held by the caller.
 /// Most of the time, the default `Acquire` is used, except for VACUUM.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum CheckpointLockSource {
+pub enum CheckpointLockSource {
     #[default]
     Acquire,
     HeldByCaller,
@@ -4190,11 +4213,22 @@ impl Wal for WalFile {
         sync_mode: SyncMode,
     ) -> IOResultOr<CheckpointResult> {
         self.checkpoint_inner(pager, mode, CheckpointLockSource::Acquire, sync_mode)
-            .inspect_err(|e| {
-                tracing::debug!("WAL checkpoint failed: {e}");
-                let _ = self.checkpoint_guard.write().take();
-                self.ongoing_checkpoint.write().state = CheckpointState::Start;
-            })
+    }
+
+    fn checkpoint_step(
+        &self,
+        pager: &Pager,
+        mode: CheckpointMode,
+        lock_source: CheckpointLockSource,
+        sync_mode: SyncMode,
+    ) -> IOResultOr<Option<CheckpointResult>> {
+        let res = self.checkpoint_dispatch(pager, mode, lock_source, sync_mode);
+        if let Err(e) = &res {
+            tracing::debug!("WAL checkpoint failed: {e}");
+            let _ = self.checkpoint_guard.write().take();
+            self.ongoing_checkpoint.write().state = CheckpointState::Start;
+        }
+        res
     }
 
     fn vacuum_checkpoint_with_held_lock(
@@ -4210,11 +4244,6 @@ impl Wal for WalFile {
             CheckpointLockSource::HeldByCaller,
             sync_mode,
         )
-        .inspect_err(|e| {
-            tracing::debug!("WAL checkpoint failed: {e}");
-            let _ = self.checkpoint_guard.write().take();
-            self.ongoing_checkpoint.write().state = CheckpointState::Start;
-        })
     }
 
     fn install_durable_backfill_proof(
@@ -4230,6 +4259,22 @@ impl Wal for WalFile {
             db_header_crc32c,
             sync_type,
         )
+    }
+
+    fn restart_log_after_checkpoint(&self, result: &CheckpointResult) -> Result<()> {
+        turso_assert!(
+            matches!(result.maybe_guard, Some(CheckpointLocks::Writer { .. })),
+            "We must hold writer and checkpoint locks to restart the log",
+            { "checkpoint_guard": result.maybe_guard }
+        );
+        tracing::debug!("restart_log_after_checkpoint");
+        let snapshot = self.coordination.begin_restart(self.io.as_ref())?;
+        self.apply_restart_snapshot(snapshot);
+        self.coordination.end_restart();
+        // The restart reuses frame numbers, so pages cached from the old
+        // generation must not match frames of the new one.
+        self.increment_checkpoint_epoch();
+        Ok(())
     }
 
     fn publish_backfill(&self, max_frame: u64) {
@@ -4314,7 +4359,6 @@ impl Wal for WalFile {
         self.last_checksum()
     }
     #[instrument(skip_all, level = Level::DEBUG)]
-
     fn rollback(&self, rollback_to: Option<RollbackTo>) {
         let is_savepoint = rollback_to.is_some();
         let snapshot = self.load_coordination_snapshot();
@@ -4503,34 +4547,8 @@ impl Wal for WalFile {
         self.set_last_checksum((header.checksum_1, header.checksum_2));
 
         self.max_frame.store(0, Ordering::Release);
-        let file = self.coordination.wal_file()?;
-        let mut group = CompletionGroup::new(|_| {});
-        let _header_c =
-            sqlite3_ondisk::begin_write_wal_header(file.as_ref(), &header, Some(&mut group))?;
-
-        // After a RESTART or try_restart_log_before_write the WAL file may
-        // still contain orphaned frames from the previous epoch. Truncate
-        // them so that classify_authority_snapshot_against_wal does not see a
-        // length mismatch and unnecessarily fall back to a full disk scan
-        // (which can race with concurrent writers and corrupt the authority).
-        let should_skip_truncate = match file.size() {
-            Ok(size) => size <= WAL_HEADER_SIZE as u64,
-            Err(_) => {
-                tracing::warn!("Failed to get WAL file size");
-                true
-            }
-        };
-        if !should_skip_truncate {
-            let c = Completion::new_trunc(|res| {
-                if let Err(err) = res {
-                    tracing::warn!("WAL truncate of orphaned frames failed: {err}");
-                }
-            });
-            let _trunc_c = start_in_group(Some(&mut group), c, |c| {
-                file.truncate(WAL_HEADER_SIZE as u64, c)
-            })?;
-        }
-        Ok(Some(group.build()))
+        let c = self.write_wal_header(&header)?;
+        Ok(Some(c))
     }
 
     #[aristo::intent(
@@ -4571,17 +4589,19 @@ impl Wal for WalFile {
     fn prepare_frames(
         &self,
         pages: &[PageRef],
+        frame_count: usize,
         page_sz: PageSize,
         db_size_on_commit: Option<u32>,
         prev: Option<&PreparedFrames>,
     ) -> Result<PreparedFrames> {
+        turso_assert!(frame_count > 0, "prepare_frames requires at least one page");
         turso_assert!(
-            !pages.is_empty(),
-            "prepare_frames requires at least one page"
+            frame_count <= IOV_MAX,
+            "supported up to IOV_MAX pages at once"
         );
         turso_assert!(
-            pages.len() <= IOV_MAX,
-            "supported up to IOV_MAX pages at once"
+            pages.len() == frame_count,
+            "frame_count must be the number of pages"
         );
         turso_assert!(
             self.coordination.wal_is_initialized(),
@@ -4600,7 +4620,7 @@ impl Wal for WalFile {
         // Either chain from previous batch of PreparedFrames or use committed WAL state.
         // For the first batch, also check the authority's max_frame to handle
         // cross-process WAL restarts where our local max_frame is stale.
-        let (mut rolling_checksum, mut next_frame_id) = match prev {
+        let (mut rolling_checksum, next_frame_id) = match prev {
             Some(p) => (p.final_checksum, p.final_max_frame + 1),
             None => {
                 let snapshot = self.load_coordination_snapshot();
@@ -4651,44 +4671,20 @@ impl Wal for WalFile {
         }
 
         let first_frame_id = next_frame_id;
-
-        let mut bufs: Vec<Arc<Buffer>> = Vec::with_capacity(pages.len());
-        let mut metadata = Vec::with_capacity(pages.len());
-        let page_transform = self.io_ctx.read().page_transform().clone();
-
-        for (idx, page) in pages.iter().enumerate() {
-            let page_id = page.get().id();
-            let plain = page.get_contents().as_ptr();
-
-            // if DB size is included for commit frame, it will need to be included only in the last frame of the batch.
-            // however it might not be present in this batch so we cannot assert its presence
-            let frame_db_size = if idx + 1 == pages.len() {
-                db_size_on_commit.unwrap_or(0)
-            } else {
-                0
-            };
-            let page_number = u32::try_from(page_id).map_err(|_| LimboError::IntegerOverflow)?;
-            let (checksum, frame_buf) = Self::prepare_transformed_frame(
-                &self.buffer_pool,
-                &header,
-                rolling_checksum,
-                page_number,
-                frame_db_size,
-                plain,
-                &page_transform,
-            )?;
-            bufs.push(frame_buf);
-            metadata.push((page.clone(), next_frame_id, checksum));
-            rolling_checksum = checksum;
-            next_frame_id += 1;
-        }
+        let (bufs, metadata, final_checksum) = self.serialize_frames(
+            pages,
+            &header,
+            rolling_checksum,
+            first_frame_id,
+            db_size_on_commit,
+        )?;
         let offset = self.frame_offset(first_frame_id);
         Ok(PreparedFrames {
             offset,
             bufs,
             metadata,
-            final_checksum: rolling_checksum,
-            final_max_frame: next_frame_id - 1,
+            final_checksum,
+            final_max_frame: first_frame_id + frame_count as u64 - 1,
             epoch,
         })
     }
@@ -4697,10 +4693,8 @@ impl Wal for WalFile {
     /// and advance max_frame to make frames visible to readers.
     fn commit_prepared_frames(&self, batches: &[PreparedFrames]) {
         for batch in batches {
-            for (page, frame_id, checksum) in &batch.metadata {
-                // Update WAL index mapping page -> frame
-                self.complete_append_frame(page.get().id() as u64, *frame_id, *checksum);
-            }
+            self.cache_prepared_frames(batch);
+            self.dirty.store(true, Ordering::Release);
             // Update rolling checksum
             self.set_last_checksum(batch.final_checksum);
             // Advance max_frame and make frames visible to readers
@@ -4876,6 +4870,38 @@ impl Wal for WalFile {
 }
 
 impl WalFile {
+    /// Submits the write of the WAL header. After a RESTART or try_restart_log_before_write
+    /// the WAL file may still contain orphaned frames from the previous epoch, so the same
+    /// completion group also truncates them.
+    fn write_wal_header(&self, header: &WalHeader) -> Result<Completion> {
+        let file = self.coordination.wal_file()?;
+        let mut group = CompletionGroup::new(|_| {});
+        let _header_c =
+            sqlite3_ondisk::begin_write_wal_header(file.as_ref(), header, Some(&mut group))?;
+
+        // Truncate the orphaned frames so that classify_authority_snapshot_against_wal does
+        // not see a length mismatch and unnecessarily fall back to a full disk scan (which
+        // can race with concurrent writers and corrupt the authority).
+        let should_skip_truncate = match file.size() {
+            Ok(size) => size <= WAL_HEADER_SIZE as u64,
+            Err(_) => {
+                tracing::warn!("Failed to get WAL file size");
+                true
+            }
+        };
+        if !should_skip_truncate {
+            let c = Completion::new_trunc(|res| {
+                if let Err(err) = res {
+                    tracing::warn!("WAL truncate of orphaned frames failed: {err}");
+                }
+            });
+            let _trunc_c = start_in_group(Some(&mut group), c, |c| {
+                file.truncate(WAL_HEADER_SIZE as u64, c)
+            })?;
+        }
+        Ok(group.build())
+    }
+
     #[cfg(host_shared_wal)]
     pub(crate) fn new_with_shared_coordination(
         io: Arc<dyn IO>,
@@ -4997,6 +5023,63 @@ impl WalFile {
         tracing::debug!("increment checkpoint epoch: prev={}", prev);
     }
 
+    /// Serializes `pages` as consecutive WAL frames from `first_frame_id`. It returns the frame
+    /// buffers, the per-frame metadata and the checksum of the last frame.
+    #[allow(clippy::type_complexity)]
+    fn serialize_frames(
+        &self,
+        pages: &[PageRef],
+        header: &WalHeader,
+        mut rolling_checksum: (u32, u32),
+        first_frame_id: u64,
+        db_size_on_commit: Option<u32>,
+    ) -> Result<(
+        Vec<Arc<Buffer>>,
+        Vec<(PageRef, u64, (u32, u32))>,
+        (u32, u32),
+    )> {
+        let mut next_frame_id = first_frame_id;
+        let mut bufs: Vec<Arc<Buffer>> = Vec::with_capacity(pages.len());
+        let mut metadata = Vec::with_capacity(pages.len());
+        let page_transform = self.io_ctx.read().page_transform().clone();
+
+        for (idx, page) in pages.iter().enumerate() {
+            let page_id = page.get().id();
+            let plain = page.get_contents().as_ptr();
+
+            // if DB size is included for commit frame, it will need to be included only in the last frame of the batch.
+            // however it might not be present in this batch so we cannot assert its presence
+            let frame_db_size = if idx + 1 == pages.len() {
+                db_size_on_commit.unwrap_or(0)
+            } else {
+                0
+            };
+            let page_number = u32::try_from(page_id).map_err(|_| LimboError::IntegerOverflow)?;
+            let (checksum, frame_buf) = Self::prepare_transformed_frame(
+                &self.buffer_pool,
+                header,
+                rolling_checksum,
+                page_number,
+                frame_db_size,
+                plain,
+                &page_transform,
+            )?;
+            bufs.push(frame_buf);
+            metadata.push((page.clone(), next_frame_id, checksum));
+            rolling_checksum = checksum;
+            next_frame_id += 1;
+        }
+        Ok((bufs, metadata, rolling_checksum))
+    }
+
+    /// Records the page of each frame of `batch` in the frame cache.
+    fn cache_prepared_frames(&self, batch: &PreparedFrames) {
+        for (page, frame_id, _) in &batch.metadata {
+            self.coordination
+                .cache_frame(page.get().id() as u64, *frame_id);
+        }
+    }
+
     fn complete_append_frame(&self, page_id: u64, frame_id: u64, checksums: (u32, u32)) {
         self.dirty.store(true, Ordering::Release);
         self.set_last_checksum(checksums);
@@ -5031,329 +5114,377 @@ impl WalFile {
         sync_mode: SyncMode,
     ) -> IOResultOr<CheckpointResult> {
         loop {
-            let state = self.ongoing_checkpoint.read().state.clone();
-            tracing::debug!(?state);
-            match state {
-                // Acquire the relevant exclusive locks and checkpoint_lock
-                // so no other checkpointer can run. fsync WAL if there are unapplied frames.
-                // Decide the largest frame we are allowed to back‑fill.
-                CheckpointState::Start => {
-                    let snapshot = self.load_coordination_snapshot();
-                    let max_frame = snapshot.max_frame;
-                    let nbackfills = snapshot.nbackfills;
-                    tracing::debug!("shared_wal: max_frame={max_frame}, nbackfills={nbackfills}");
-                    let needs_backfill = max_frame > nbackfills;
-                    if matches!(lock_source, CheckpointLockSource::HeldByCaller) {
-                        turso_assert!(
-                            needs_backfill,
-                            "held checkpoint-lock path requires WAL frames to backfill",
-                            { "max_frame": max_frame, "nbackfills": nbackfills }
-                        );
-                    }
-                    if !needs_backfill && !mode.should_restart_log() {
-                        // there are no frames to copy over and we don't need to reset
-                        // the log so we can return early success.
-                        return Ok(IOResult::Done(CheckpointResult::new(
-                            max_frame, nbackfills, 0,
-                        )));
-                    }
-                    // acquire the appropriate exclusive locks depending on the checkpoint mode
-                    self.acquire_proper_checkpoint_guard(mode, lock_source)?;
-                    let mut max_frame = self.determine_max_safe_checkpoint_frame();
-                    let nbackfills = self.load_coordination_snapshot().nbackfills;
-
-                    if let CheckpointMode::Truncate {
-                        upper_bound_inclusive: Some(upper_bound),
-                    } = mode
-                    {
-                        if max_frame > upper_bound {
-                            tracing::debug!(
-                                "abort checkpoint because latest frame in WAL is greater than upper_bound in TRUNCATE mode: {max_frame} != {upper_bound}"
-                            );
-                            return Err(LimboError::Busy.into());
-                        }
-                    }
-                    if let CheckpointMode::Passive {
-                        upper_bound_inclusive: Some(upper_bound),
-                    } = mode
-                    {
-                        max_frame = max_frame.min(upper_bound);
-                    }
-                    // With a cap, FULL, RESTART and TRUNCATE copy the frames up to the cap and
-                    // then return Busy below, as they do when a reader holds an older snapshot.
-                    // The cap never moves the backfill position back.
-                    if let Some(cap) = self.checkpoint_frame_cap() {
-                        max_frame = max_frame.min(cap).max(nbackfills);
-                    }
-
-                    {
-                        let mut oc = self.ongoing_checkpoint.write();
-                        oc.max_frame = max_frame;
-                        oc.min_frame = nbackfills + 1;
-                    }
-                    let (oc_min_frame, oc_max_frame) = {
-                        let oc = self.ongoing_checkpoint.read();
-                        (oc.min_frame, oc.max_frame)
-                    };
-                    self.coordination.ensure_local_frame_cache_covers(
-                        &self.io,
-                        WalSnapshot {
-                            max_frame: oc_max_frame,
-                            ..self.load_coordination_snapshot()
-                        },
-                    )?;
-                    tracing::debug!(
-                        "checkpoint_inner::Start: min_frame={oc_min_frame}, max_frame={oc_max_frame}"
-                    );
-                    let mut to_checkpoint = if oc_max_frame < oc_min_frame {
-                        Vec::new()
-                    } else {
-                        self.coordination
-                            .try_iter_latest_frames(oc_min_frame, oc_max_frame)?
-                    };
-                    // sort by frame_id for read locality
-                    to_checkpoint.sort_unstable_by(|a, b| (a.1, a.0).cmp(&(b.1, b.0)));
-                    // Every frame we are about to backfill must be durable in
-                    // the WAL before it may be copied into the database file:
-                    // commits under synchronous=NORMAL do not fsync the WAL,
-                    // so the checkpoint owes that fsync itself. The barrier is
-                    // issued after the frame range is fixed (under the
-                    // checkpoint locks), so it covers exactly the frames that
-                    // will be backfilled. Skipped only under synchronous=OFF,
-                    // which forgoes crash durability entirely.
-                    let needs_wal_sync = !to_checkpoint.is_empty() && sync_mode != SyncMode::Off;
-                    {
-                        let mut oc = self.ongoing_checkpoint.write();
-                        oc.pages_to_checkpoint = to_checkpoint;
-                        oc.current_page = 0;
-                        oc.inflight_writes.clear();
-                        oc.inflight_reads.clear();
-                        oc.state = if needs_wal_sync {
-                            CheckpointState::SyncWal
-                        } else {
-                            CheckpointState::Processing
-                        };
-                        oc.time = self.io.current_time_monotonic();
-                    }
-                    tracing::trace!(
-                        "checkpoint_start(min_frame={}, max_frame={})",
-                        oc_min_frame,
-                        oc_max_frame,
-                    );
-                }
-                // Durability barrier: fsync the WAL so every frame selected
-                // for backfill is on stable storage before any of them is
-                // copied into the database file. Without it, a crash during
-                // the backfill could persist some DB pages while recovery
-                // drops the unsynced WAL tail — a torn database that matches
-                // no committed prefix.
-                CheckpointState::SyncWal => {
-                    let c = self.sync(pager.get_sync_type())?;
-                    self.ongoing_checkpoint.write().state = CheckpointState::Processing;
-                    io_yield_one!(c);
-                }
-                // For locality, reading is ordered by frame ID, and writing ordered by page ID.
-                // the more consecutive page ID's that we submit together, the fewer overall
-                // write/writev syscalls made. All I/O during checkpointing is now in a single step
-                // to prevent serialization, and we try to issue reads and flush batches concurrently
-                // if at all possible, at the cost of some batching potential.
-                CheckpointState::Processing => {
-                    // Gather I/O completions using a completion group
-                    let mut nr_completions = 0;
-                    let mut group = CompletionGroup::new(|_| {});
-                    let mut ongoing_chkpt = self.ongoing_checkpoint.write();
-
-                    // Process completed reads into current batch
-                    if ongoing_chkpt.process_pending_reads()? {
-                        tracing::trace!("Drained reads into batch");
-                    }
-                    if let Some(e) = ongoing_chkpt.first_write_error() {
-                        mark_unlikely();
-                        // cancel everything still in-flight to avoid leaks
-                        let to_cancel: Vec<Completion> = ongoing_chkpt
-                            .inflight_reads
-                            .iter()
-                            .map(|r| r.completion.clone())
-                            .collect();
-                        pager.io.cancel(&to_cancel)?;
-                        pager.io.drain_completions(&to_cancel)?;
-                        return Err(LimboError::CompletionError(e).into());
-                    }
-                    // Remove completed writes only after the error check, so that a
-                    // failed batch is never counted as backfilled.
-                    if ongoing_chkpt.process_inflight_writes() {
-                        tracing::trace!("Completed a write batch");
-                    }
-                    let epoch = self.coordination.checkpoint_epoch();
-                    // Issue reads until we hit limits
-                    'inner: while ongoing_chkpt.should_issue_reads() {
-                        let (page_id, target_frame) = {
-                            ongoing_chkpt.pages_to_checkpoint[ongoing_chkpt.current_page as usize]
-                        };
-                        if let Some(cached_page) =
-                            pager.cache_get_for_checkpoint(page_id as usize, target_frame, epoch)?
-                        {
-                            let buffer = cached_page
-                                .get_contents()
-                                .buffer()
-                                .expect("buffer missing")
-                                .clone();
-                            {
-                                ongoing_chkpt
-                                    .pending_writes
-                                    .insert(page_id as usize, buffer);
-                                // signify that a cached page was used, so it can be unpinned
-                                let current = ongoing_chkpt.current_page as usize;
-                                ongoing_chkpt.pages_to_checkpoint[current] =
-                                    (page_id, target_frame);
-                                ongoing_chkpt.current_page += 1;
-                            }
-                            continue 'inner;
-                        }
-                        // Issue read if page wasn't found in the page cache or doesnt meet
-                        // the frame requirements
-                        let inflight = self.issue_wal_read_into_buffer(
-                            page_id as usize,
-                            target_frame,
-                            &mut group,
-                        )?;
-                        nr_completions += 1;
-                        ongoing_chkpt.inflight_reads.push(inflight);
-                        ongoing_chkpt.current_page += 1;
-                    }
-
-                    // Start a write if batch is ready and we're not at write limit
-                    let should_flush = ongoing_chkpt.inflight_writes.len() < MAX_INFLIGHT_WRITES
-                        && ongoing_chkpt.should_flush_batch();
-                    if should_flush {
-                        let batch_map = ongoing_chkpt.pending_writes.take();
-                        if !batch_map.is_empty() {
-                            let new_write = InflightWriteBatch::new();
-                            nr_completions += write_pages_vectored(
-                                pager,
-                                batch_map,
-                                new_write.done.clone(),
-                                new_write.err.clone(),
-                                &mut group,
-                            )?;
-                            ongoing_chkpt.inflight_writes.push(new_write);
-                        }
-                    }
-                    if nr_completions > 0 {
-                        io_yield_one!(group.build());
-                    } else if ongoing_chkpt.complete() {
-                        ongoing_chkpt.state = CheckpointState::DetermineResult;
-                    } else {
-                        // This should be impossible now so we treat it as logic error.
-                        mark_unlikely();
-                        return Err(LimboError::InternalError(
-                            "checkpoint stuck: no inflight completions but not complete".into(),
-                        )
-                        .into());
-                    }
-                }
-                // All eligible frames copied to the db file.
-                // Compute checkpoint result, update nBackfills, restart log if needed.
-                CheckpointState::DetermineResult => {
-                    let mut ongoing_chkpt = self.ongoing_checkpoint.write();
-                    turso_assert!(
-                        ongoing_chkpt.complete(),
-                        "checkpoint pending flush must have finished"
-                    );
-                    let wal_max_frame = self.load_coordination_snapshot().max_frame;
-                    let wal_total_backfilled = ongoing_chkpt.max_frame;
-                    // Record two num pages fields to return as checkpoint result to caller.
-                    // Ref: pnLog, pnCkpt on https://www.sqlite.org/c3ref/wal_checkpoint_v2.html
-
-                    // the total # of frames we actually backfilled
-                    let wal_checkpoint_backfilled =
-                        wal_total_backfilled.saturating_sub(ongoing_chkpt.min_frame - 1);
-
-                    let checkpoint_result = CheckpointResult::new(
-                        wal_max_frame,
-                        wal_total_backfilled,
-                        wal_checkpoint_backfilled,
-                    );
-                    tracing::debug!("checkpoint_result={:?}, mode={:?}", checkpoint_result, mode);
-                    if mode.require_all_backfilled() && !checkpoint_result.everything_backfilled() {
-                        return Err(LimboError::Busy.into());
-                    }
-                    if mode.should_restart_log() {
-                        turso_assert!(
-                            matches!(
-                                *self.checkpoint_guard.read(),
-                                Some(CheckpointLocks::Writer { .. })
-                            ),
-                            "We must hold writer and checkpoint locks to restart the log",
-                            { "checkpoint_guard": *self.checkpoint_guard.read() }
-                        );
-                        self.restart_log()?;
-                    }
-                    ongoing_chkpt.state = CheckpointState::Finalize {
-                        checkpoint_result: Some(checkpoint_result),
-                    };
-                }
-                CheckpointState::Finalize { .. } => {
-                    // NOTE: For TRUNCATE mode, WAL truncation is NOT done here.
-                    // It is deferred to pager.rs after the DB file has been synced,
-                    // at which point it calls truncate_wal().
-                    // This ensures data durability: if a crash occurs after WAL truncation
-                    // but before DB sync, the data would be lost. By truncating the WAL
-                    // only after the DB is safely synced, we guarantee recoverability.
-                    if mode.should_restart_log() {
-                        Self::unlock_after_restart(&self.coordination, None);
-                    }
-                    let mut checkpoint_result = {
-                        let mut oc = self.ongoing_checkpoint.write();
-                        let CheckpointState::Finalize {
-                            checkpoint_result, ..
-                        } = &mut oc.state
-                        else {
-                            panic!("unexpected state");
-                        };
-                        checkpoint_result.take().unwrap()
-                    };
-                    // increment wal epoch to ensure no stale pages are used for backfilling
-                    self.increment_checkpoint_epoch();
-
-                    tracing::debug!("checkpoint_result={:?}", checkpoint_result);
-                    // we cannot truncate the db file here because we are currently inside a
-                    // mut borrow of pager.wal, and accessing the header will attempt a borrow
-                    // during 'read_page', so the caller will use the result to determine if:
-                    // a. the max frame == num wal frames (everything backfilled)
-                    // b. the max frame > 0 (we have something to truncate)
-                    if checkpoint_result.should_truncate()
-                        || checkpoint_result.wal_checkpoint_backfilled > 0
-                    {
-                        // Backfilled frames are not globally durable until
-                        // the pager syncs the DB file and publishes
-                        // nbackfills. Keep the checkpoint guard through that
-                        // tail so another writer cannot restart the WAL
-                        // generation underneath a pending publish.
-                        checkpoint_result.maybe_guard = self.checkpoint_guard.write().take();
-                    } else {
-                        let _ = self.checkpoint_guard.write().take();
-                    }
-                    {
-                        let mut oc = self.ongoing_checkpoint.write();
-                        oc.inflight_writes.clear();
-                        oc.pending_writes.clear();
-                        oc.pages_to_checkpoint.clear();
-                        oc.current_page = 0;
-                    }
-                    let oc_time = self.ongoing_checkpoint.read().time;
-                    tracing::debug!(
-                        "total time spent checkpointing: {:?}",
-                        self.io
-                            .current_time_monotonic()
-                            .duration_since(oc_time)
-                            .as_millis()
-                    );
-                    self.ongoing_checkpoint.write().state = CheckpointState::Start;
-                    return Ok(IOResult::Done(checkpoint_result));
-                }
+            match self.checkpoint_step(pager, mode, lock_source, sync_mode)? {
+                IOResult::Done(Some(r)) => return Ok(IOResult::Done(r)),
+                IOResult::Done(None) => {}
+                IOResult::IO(io) => return Ok(IOResult::IO(io)),
             }
         }
+    }
+
+    /// The step of the checkpoint state machine for its current state.
+    fn checkpoint_dispatch(
+        &self,
+        pager: &Pager,
+        mode: CheckpointMode,
+        lock_source: CheckpointLockSource,
+        sync_mode: SyncMode,
+    ) -> IOResultOr<Option<CheckpointResult>> {
+        let state = self.ongoing_checkpoint.read().state.clone();
+        tracing::debug!(?state);
+        match state {
+            // Acquire the relevant exclusive locks and checkpoint_lock
+            // so no other checkpointer can run. fsync WAL if there are unapplied frames.
+            // Decide the largest frame we are allowed to back‑fill.
+            CheckpointState::Start => self.checkpoint_start(mode, lock_source, sync_mode),
+            // Durability barrier: fsync the WAL so every frame selected
+            // for backfill is on stable storage before any of them is
+            // copied into the database file. Without it, a crash during
+            // the backfill could persist some DB pages while recovery
+            // drops the unsynced WAL tail — a torn database that matches
+            // no committed prefix.
+            CheckpointState::SyncWal => self.checkpoint_sync_wal(pager),
+            // For locality, reading is ordered by frame ID, and writing ordered by page ID.
+            // the more consecutive page ID's that we submit together, the fewer overall
+            // write/writev syscalls made. All I/O during checkpointing is now in a single step
+            // to prevent serialization, and we try to issue reads and flush batches concurrently
+            // if at all possible, at the cost of some batching potential.
+            CheckpointState::Processing => self.checkpoint_processing(pager),
+            // All eligible frames copied to the db file.
+            // Compute checkpoint result.
+            CheckpointState::DetermineResult => self.checkpoint_determine_result(mode),
+            CheckpointState::Finalize { .. } => self.checkpoint_finalize(),
+        }
+    }
+
+    /// One step of checkpoint_inner in CheckpointState::Start. It returns `Done(None)`
+    /// when checkpoint_inner must run the step of the next state.
+    fn checkpoint_start(
+        &self,
+        mode: CheckpointMode,
+        lock_source: CheckpointLockSource,
+        sync_mode: SyncMode,
+    ) -> IOResultOr<Option<CheckpointResult>> {
+        let snapshot = self.load_coordination_snapshot();
+        let max_frame = snapshot.max_frame;
+        let nbackfills = snapshot.nbackfills;
+        tracing::debug!("shared_wal: max_frame={max_frame}, nbackfills={nbackfills}");
+        let needs_backfill = max_frame > nbackfills;
+        if matches!(lock_source, CheckpointLockSource::HeldByCaller) {
+            turso_assert!(
+                needs_backfill,
+                "held checkpoint-lock path requires WAL frames to backfill",
+                { "max_frame": max_frame, "nbackfills": nbackfills }
+            );
+        }
+        if !needs_backfill && !mode.should_restart_log() {
+            // there are no frames to copy over and we don't need to reset
+            // the log so we can return early success.
+            return Ok(IOResult::Done(Some(CheckpointResult::new(
+                max_frame, nbackfills, 0,
+            ))));
+        }
+        // acquire the appropriate exclusive locks depending on the checkpoint mode
+        self.acquire_proper_checkpoint_guard(mode, lock_source)?;
+        let mut max_frame = self.determine_max_safe_checkpoint_frame();
+        let nbackfills = self.load_coordination_snapshot().nbackfills;
+
+        if let CheckpointMode::Truncate {
+            upper_bound_inclusive: Some(upper_bound),
+        } = mode
+        {
+            if max_frame > upper_bound {
+                tracing::debug!(
+                    "abort checkpoint because latest frame in WAL is greater than upper_bound in TRUNCATE mode: {max_frame} != {upper_bound}"
+                );
+                return Err(LimboError::Busy.into());
+            }
+        }
+        if let CheckpointMode::Passive {
+            upper_bound_inclusive: Some(upper_bound),
+        } = mode
+        {
+            max_frame = max_frame.min(upper_bound);
+        }
+        // With a cap, FULL, RESTART and TRUNCATE copy the frames up to the cap and
+        // then return Busy below, as they do when a reader holds an older snapshot.
+        // The cap never moves the backfill position back.
+        if let Some(cap) = self.checkpoint_frame_cap() {
+            max_frame = max_frame.min(cap).max(nbackfills);
+        }
+
+        {
+            let mut oc = self.ongoing_checkpoint.write();
+            oc.max_frame = max_frame;
+            oc.min_frame = nbackfills + 1;
+        }
+        let (oc_min_frame, oc_max_frame) = {
+            let oc = self.ongoing_checkpoint.read();
+            (oc.min_frame, oc.max_frame)
+        };
+        self.coordination.ensure_local_frame_cache_covers(
+            &self.io,
+            WalSnapshot {
+                max_frame: oc_max_frame,
+                ..self.load_coordination_snapshot()
+            },
+        )?;
+        tracing::debug!(
+            "checkpoint_inner::Start: min_frame={oc_min_frame}, max_frame={oc_max_frame}"
+        );
+        let to_checkpoint = self.frames_to_checkpoint(oc_min_frame, oc_max_frame)?;
+        // Every frame we are about to backfill must be durable in
+        // the WAL before it may be copied into the database file:
+        // commits under synchronous=NORMAL do not fsync the WAL,
+        // so the checkpoint owes that fsync itself. The barrier is
+        // issued after the frame range is fixed (under the
+        // checkpoint locks), so it covers exactly the frames that
+        // will be backfilled. Skipped only under synchronous=OFF,
+        // which forgoes crash durability entirely.
+        let needs_wal_sync = !to_checkpoint.is_empty() && sync_mode != SyncMode::Off;
+        {
+            let mut oc = self.ongoing_checkpoint.write();
+            oc.pages_to_checkpoint = to_checkpoint;
+            oc.current_page = 0;
+            oc.inflight_writes.clear();
+            oc.inflight_reads.clear();
+            oc.state = if needs_wal_sync {
+                CheckpointState::SyncWal
+            } else {
+                CheckpointState::Processing
+            };
+            oc.time = self.io.current_time_monotonic();
+        }
+        tracing::trace!(
+            "checkpoint_start(min_frame={}, max_frame={})",
+            oc_min_frame,
+            oc_max_frame,
+        );
+        Ok(IOResult::Done(None))
+    }
+
+    /// The (page id, frame id) pairs that a checkpoint of frames min_frame..=max_frame copies
+    /// to the DB file: the latest frame of each page, sorted by frame id for read locality.
+    fn frames_to_checkpoint(&self, min_frame: u64, max_frame: u64) -> Result<Vec<(u64, u64)>> {
+        let mut frames = if max_frame < min_frame {
+            Vec::new()
+        } else {
+            self.coordination
+                .try_iter_latest_frames(min_frame, max_frame)?
+        };
+        frames.sort_unstable_by(|a, b| (a.1, a.0).cmp(&(b.1, b.0)));
+        Ok(frames)
+    }
+
+    /// One step of checkpoint_inner in CheckpointState::SyncWal. It returns `Done(None)`
+    /// when checkpoint_inner must run the step of the next state.
+    fn checkpoint_sync_wal(&self, pager: &Pager) -> IOResultOr<Option<CheckpointResult>> {
+        let c = self.sync(pager.get_sync_type())?;
+        self.ongoing_checkpoint.write().state = CheckpointState::Processing;
+        Ok(IOResult::IO(IOCompletions(c)))
+    }
+
+    /// One step of checkpoint_inner in CheckpointState::Processing. It returns `Done(None)`
+    /// when checkpoint_inner must run the step of the next state.
+    fn checkpoint_processing(&self, pager: &Pager) -> IOResultOr<Option<CheckpointResult>> {
+        let mut ongoing_chkpt = self.ongoing_checkpoint.write();
+        if let Some(c) = self.checkpoint_backfill_batch(pager, &mut ongoing_chkpt)? {
+            io_yield_one!(c);
+        }
+        ongoing_chkpt.state = CheckpointState::DetermineResult;
+        Ok(IOResult::Done(None))
+    }
+
+    /// One batch of the backfill: it collects the finished reads and writes and issues new
+    /// ones. It returns the completion to wait for, or None when every frame of the checkpoint
+    /// is in the DB file. The model copies all frames with one I/O.
+    fn checkpoint_backfill_batch(
+        &self,
+        pager: &Pager,
+        ongoing_chkpt: &mut OngoingCheckpoint,
+    ) -> Result<Option<Completion>> {
+        // Gather I/O completions using a completion group
+        let mut nr_completions = 0;
+        let mut group = CompletionGroup::new(|_| {});
+
+        // Process completed reads into current batch
+        if ongoing_chkpt.process_pending_reads()? {
+            tracing::trace!("Drained reads into batch");
+        }
+        if let Some(e) = ongoing_chkpt.first_write_error() {
+            mark_unlikely();
+            // cancel everything still in-flight to avoid leaks
+            let to_cancel: Vec<Completion> = ongoing_chkpt
+                .inflight_reads
+                .iter()
+                .map(|r| r.completion.clone())
+                .collect();
+            pager.io.cancel(&to_cancel)?;
+            pager.io.drain_completions(&to_cancel)?;
+            return Err(LimboError::CompletionError(e));
+        }
+        // Remove completed writes only after the error check, so that a
+        // failed batch is never counted as backfilled.
+        if ongoing_chkpt.process_inflight_writes() {
+            tracing::trace!("Completed a write batch");
+        }
+        let epoch = self.coordination.checkpoint_epoch();
+        // Issue reads until we hit limits
+        'inner: while ongoing_chkpt.should_issue_reads() {
+            let (page_id, target_frame) =
+                { ongoing_chkpt.pages_to_checkpoint[ongoing_chkpt.current_page as usize] };
+            if let Some(cached_page) =
+                pager.cache_get_for_checkpoint(page_id as usize, target_frame, epoch)?
+            {
+                let buffer = cached_page
+                    .get_contents()
+                    .buffer()
+                    .expect("buffer missing")
+                    .clone();
+                {
+                    ongoing_chkpt
+                        .pending_writes
+                        .insert(page_id as usize, buffer);
+                    // signify that a cached page was used, so it can be unpinned
+                    let current = ongoing_chkpt.current_page as usize;
+                    ongoing_chkpt.pages_to_checkpoint[current] = (page_id, target_frame);
+                    ongoing_chkpt.current_page += 1;
+                }
+                continue 'inner;
+            }
+            // Issue read if page wasn't found in the page cache or doesnt meet
+            // the frame requirements
+            let inflight =
+                self.issue_wal_read_into_buffer(page_id as usize, target_frame, &mut group)?;
+            nr_completions += 1;
+            ongoing_chkpt.inflight_reads.push(inflight);
+            ongoing_chkpt.current_page += 1;
+        }
+
+        // Start a write if batch is ready and we're not at write limit
+        let should_flush = ongoing_chkpt.inflight_writes.len() < MAX_INFLIGHT_WRITES
+            && ongoing_chkpt.should_flush_batch();
+        if should_flush {
+            let batch_map = ongoing_chkpt.pending_writes.take();
+            if !batch_map.is_empty() {
+                let new_write = InflightWriteBatch::new();
+                nr_completions += write_pages_vectored(
+                    pager,
+                    batch_map,
+                    new_write.done.clone(),
+                    new_write.err.clone(),
+                    &mut group,
+                )?;
+                ongoing_chkpt.inflight_writes.push(new_write);
+            }
+        }
+        if nr_completions > 0 {
+            Ok(Some(group.build()))
+        } else if ongoing_chkpt.complete() {
+            Ok(None)
+        } else {
+            // This should be impossible now so we treat it as logic error.
+            mark_unlikely();
+            Err(LimboError::InternalError(
+                "checkpoint stuck: no inflight completions but not complete".into(),
+            ))
+        }
+    }
+
+    /// One step of checkpoint_inner in CheckpointState::DetermineResult. It returns `Done(None)`
+    /// when checkpoint_inner must run the step of the next state.
+    fn checkpoint_determine_result(
+        &self,
+        mode: CheckpointMode,
+    ) -> IOResultOr<Option<CheckpointResult>> {
+        let mut ongoing_chkpt = self.ongoing_checkpoint.write();
+        turso_assert!(
+            ongoing_chkpt.complete(),
+            "checkpoint pending flush must have finished"
+        );
+        let wal_max_frame = self.load_coordination_snapshot().max_frame;
+        let wal_total_backfilled = ongoing_chkpt.max_frame;
+        // Record two num pages fields to return as checkpoint result to caller.
+        // Ref: pnLog, pnCkpt on https://www.sqlite.org/c3ref/wal_checkpoint_v2.html
+
+        // the total # of frames we actually backfilled
+        let wal_checkpoint_backfilled =
+            wal_total_backfilled.saturating_sub(ongoing_chkpt.min_frame - 1);
+
+        let checkpoint_result = CheckpointResult::new(
+            wal_max_frame,
+            wal_total_backfilled,
+            wal_checkpoint_backfilled,
+        );
+        tracing::debug!("checkpoint_result={:?}, mode={:?}", checkpoint_result, mode);
+        if mode.require_all_backfilled() && !checkpoint_result.everything_backfilled() {
+            return Err(LimboError::Busy.into());
+        }
+        // RESTART and TRUNCATE do not restart the log here. The caller
+        // calls `restart_log_after_checkpoint` after the DB file sync
+        // succeeds: a restart makes the old frames invalid, so it must
+        // not happen while the backfilled pages are not durable.
+        ongoing_chkpt.state = CheckpointState::Finalize {
+            checkpoint_result: Some(checkpoint_result),
+        };
+        Ok(IOResult::Done(None))
+    }
+
+    /// One step of checkpoint_inner in CheckpointState::Finalize. It returns `Done(None)`
+    /// when checkpoint_inner must run the step of the next state.
+    fn checkpoint_finalize(&self) -> IOResultOr<Option<CheckpointResult>> {
+        // NOTE: For TRUNCATE mode, WAL truncation is NOT done here.
+        // It is deferred to pager.rs after the DB file has been synced,
+        // at which point it calls truncate_wal().
+        // This ensures data durability: if a crash occurs after WAL truncation
+        // but before DB sync, the data would be lost. By truncating the WAL
+        // only after the DB is safely synced, we guarantee recoverability.
+        // The state becomes Start at the end of this step, which has no yield point.
+        let CheckpointState::Finalize {
+            checkpoint_result: Some(mut checkpoint_result),
+        } = std::mem::replace(
+            &mut self.ongoing_checkpoint.write().state,
+            CheckpointState::Start,
+        )
+        else {
+            panic!("unexpected state");
+        };
+        // increment wal epoch to ensure no stale pages are used for backfilling
+        self.increment_checkpoint_epoch();
+
+        tracing::debug!("checkpoint_result={:?}", checkpoint_result);
+        // we cannot truncate the db file here because we are currently inside a
+        // mut borrow of pager.wal, and accessing the header will attempt a borrow
+        // during 'read_page', so the caller will use the result to determine if:
+        // a. the max frame == num wal frames (everything backfilled)
+        // b. the max frame > 0 (we have something to truncate)
+        if checkpoint_result.should_truncate() || checkpoint_result.wal_checkpoint_backfilled > 0 {
+            // Backfilled frames are not globally durable until
+            // the pager syncs the DB file and publishes
+            // nbackfills. Keep the checkpoint guard through that
+            // tail so another writer cannot restart the WAL
+            // generation underneath a pending publish.
+            checkpoint_result.maybe_guard = self.checkpoint_guard.write().take();
+        } else {
+            let _ = self.checkpoint_guard.write().take();
+        }
+        {
+            let mut oc = self.ongoing_checkpoint.write();
+            oc.inflight_writes.clear();
+            oc.pending_writes.clear();
+            oc.pages_to_checkpoint.clear();
+            oc.current_page = 0;
+        }
+        let oc_time = self.ongoing_checkpoint.read().time;
+        tracing::debug!(
+            "total time spent checkpointing: {:?}",
+            self.io
+                .current_time_monotonic()
+                .duration_since(oc_time)
+                .as_millis()
+        );
+        self.ongoing_checkpoint.write().state = CheckpointState::Start;
+        Ok(IOResult::Done(Some(checkpoint_result)))
     }
 
     /// Coordinate what the maximum safe frame is for us to backfill when checkpointing.
@@ -5436,13 +5567,6 @@ impl WalFile {
         result
     }
 
-    fn restart_log(&self) -> Result<()> {
-        tracing::debug!("restart_log");
-        let snapshot = self.coordination.begin_restart(self.io.as_ref())?;
-        self.apply_restart_snapshot(snapshot);
-        Ok(())
-    }
-
     /// Truncate WAL file to zero and sync it. Called by pager AFTER DB file is synced.
     #[aristo::intent("WAL truncate is atomic: no committed frame can be observed lost across the truncate operation\n", id = "aristos:wal_truncate_atomic_under_concurrent_writers", verify = "full", parent = "wal_protocol_correctness")]
     fn truncate_log(
@@ -5453,36 +5577,50 @@ impl WalFile {
         let file = self.coordination.prepare_truncate()?;
 
         if !result.wal_truncate_sent {
-            let c = Completion::new_trunc({
-                move |res| {
-                    if let Err(err) = res {
-                        tracing::debug!("WAL truncate failed: {err}")
-                    } else {
-                        tracing::trace!("WAL file truncated to 0 B");
-                    }
-                }
-            });
-            let c = file.truncate(0, c)?;
+            let c = self.truncate_wal_file(&file)?;
             result.wal_truncate_sent = true;
             // after truncation - there will be nothing in the WAL
             result.wal_max_frame = 0;
             result.wal_total_backfilled = 0;
             io_yield_one!(c);
         } else if !result.wal_sync_sent {
-            let c = file.sync(
-                Completion::new_sync(move |res| {
-                    if let Err(err) = res {
-                        tracing::debug!("WAL sync failed: {err}")
-                    } else {
-                        tracing::trace!("WAL file synced after truncation");
-                    }
-                }),
-                sync_type,
-            )?;
+            let c = self.sync_truncated_wal_file(&file, sync_type)?;
             result.wal_sync_sent = true;
             io_yield_one!(c);
         }
         Ok(IOResult::Done(()))
+    }
+
+    /// Truncates the WAL file to 0 bytes.
+    fn truncate_wal_file(&self, file: &Arc<dyn File>) -> Result<Completion> {
+        let c = Completion::new_trunc({
+            move |res| {
+                if let Err(err) = res {
+                    tracing::debug!("WAL truncate failed: {err}")
+                } else {
+                    tracing::trace!("WAL file truncated to 0 B");
+                }
+            }
+        });
+        file.truncate(0, c)
+    }
+
+    /// Syncs the WAL file after the truncate.
+    fn sync_truncated_wal_file(
+        &self,
+        file: &Arc<dyn File>,
+        sync_type: FileSyncType,
+    ) -> Result<Completion> {
+        file.sync(
+            Completion::new_sync(move |res| {
+                if let Err(err) = res {
+                    tracing::debug!("WAL sync failed: {err}")
+                } else {
+                    tracing::trace!("WAL file synced after truncation");
+                }
+            }),
+            sync_type,
+        )
     }
 
     fn apply_restart_snapshot(&self, snapshot: WalSnapshot) {
@@ -5491,18 +5629,6 @@ impl WalFile {
         self.min_frame.store(0, Ordering::Release);
         self.checkpoint_seq
             .store(snapshot.checkpoint_seq, Ordering::Release);
-    }
-
-    // unlock shared read locks taken by RESTART/TRUNCATE checkpoint modes
-    fn unlock_after_restart(coordination: &Arc<dyn WalCoordination>, e: Option<&LimboError>) {
-        coordination.end_restart();
-        if let Some(e) = e {
-            mark_unlikely();
-            tracing::debug!(
-                "Failed to restart WAL header: {:?}, releasing read locks",
-                e
-            );
-        }
     }
 
     fn acquire_proper_checkpoint_guard(
@@ -6788,7 +6914,13 @@ pub mod test {
         pages: &[PageRef],
     ) -> Vec<Vec<u8>> {
         let prepared = wal
-            .prepare_frames(pages, PageSize::new(page_size).unwrap(), Some(99), None)
+            .prepare_frames(
+                pages,
+                pages.len(),
+                PageSize::new(page_size).unwrap(),
+                Some(99),
+                None,
+            )
             .unwrap();
         let expected = pages
             .iter()
@@ -6826,6 +6958,7 @@ pub mod test {
         let prepared = wal
             .prepare_frames(
                 &[commit_page],
+                1,
                 PageSize::new(page_size).unwrap(),
                 Some(99),
                 None,
@@ -7068,6 +7201,7 @@ pub mod test {
         assert!(wal
             .prepare_frames(
                 &[source_page],
+                1,
                 PageSize::new(page_size).unwrap(),
                 Some(1),
                 None,
