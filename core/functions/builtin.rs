@@ -408,15 +408,7 @@ pub(crate) fn resolve_builtin_function_name(
         "validate_ipaddr" => Ok(Some(Func::Scalar(ScalarFunc::ValidateIpAddr))),
         "temporal_encode" => Ok(Some(Func::Scalar(ScalarFunc::TemporalEncode))),
         "enum_invalid_label" => Ok(Some(Func::Scalar(ScalarFunc::EnumInvalidLabel))),
-        "numeric_encode" => Ok(Some(Func::Scalar(ScalarFunc::NumericEncode))),
         "numeric_fit" => Ok(Some(Func::Scalar(ScalarFunc::NumericFit))),
-        "numeric_decode" => Ok(Some(Func::Scalar(ScalarFunc::NumericDecode))),
-        "numeric_add" => Ok(Some(Func::Scalar(ScalarFunc::NumericAdd))),
-        "numeric_sub" => Ok(Some(Func::Scalar(ScalarFunc::NumericSub))),
-        "numeric_mul" => Ok(Some(Func::Scalar(ScalarFunc::NumericMul))),
-        "numeric_div" => Ok(Some(Func::Scalar(ScalarFunc::NumericDiv))),
-        "numeric_mod" => Ok(Some(Func::Scalar(ScalarFunc::NumericMod))),
-        "numeric_neg" => Ok(Some(Func::Scalar(ScalarFunc::NumericNeg))),
         "date_plus" => Ok(Some(Func::Scalar(ScalarFunc::DatePlus))),
         "date_minus" => Ok(Some(Func::Scalar(ScalarFunc::DateMinus))),
         "date_diff" => Ok(Some(Func::Scalar(ScalarFunc::DateDiff))),
@@ -1088,10 +1080,6 @@ pub fn call_builtin_scalar(
             check_arg_count(args, 1)?;
             exec_validate_ipaddr(args[0].get_value())
         }
-        ScalarFunc::NumericEncode => {
-            check_arg_count(args, 1)?;
-            exec_numeric_encode(args[0].get_value())
-        }
         ScalarFunc::TemporalEncode => {
             check_arg_count(args, 2)?;
             exec_temporal_encode(args[0].get_value(), args[1].get_value())
@@ -1112,42 +1100,6 @@ pub fn call_builtin_scalar(
                 args[1].get_value(),
                 args[2].get_value(),
             )
-        }
-        ScalarFunc::NumericDecode => {
-            check_arg_count(args, 1)?;
-            exec_numeric_decode(args[0].get_value())
-        }
-        ScalarFunc::NumericAdd
-        | ScalarFunc::NumericSub
-        | ScalarFunc::NumericMul
-        | ScalarFunc::NumericDiv
-        | ScalarFunc::NumericMod => {
-            check_arg_count(args, 2)?;
-            let lhs_val = args[0].get_value();
-            let rhs_val = args[1].get_value();
-            Ok(match (lhs_val, rhs_val) {
-                (Value::Null, _) | (_, Value::Null) => Value::Null,
-                _ => {
-                    let left = Decimal::from_value(lhs_val)?;
-                    let right = Decimal::from_value(rhs_val)?;
-                    let result = match func {
-                        ScalarFunc::NumericAdd => left.add(&right),
-                        ScalarFunc::NumericSub => left.sub(&right),
-                        ScalarFunc::NumericMul => left.mul(&right),
-                        ScalarFunc::NumericDiv => left.div(&right),
-                        ScalarFunc::NumericMod => left.rem(&right),
-                        _ => unreachable!(),
-                    }?;
-                    Value::build_text(result.to_string())
-                }
-            })
-        }
-        ScalarFunc::NumericNeg => {
-            check_arg_count(args, 1)?;
-            Ok(match args[0].get_value() {
-                Value::Null => Value::Null,
-                val => Value::build_text(Decimal::from_value(val)?.neg().to_string()),
-            })
         }
         ScalarFunc::DatePlus | ScalarFunc::DateMinus | ScalarFunc::DateDiff => {
             check_arg_count(args, 2)?;
@@ -1320,14 +1272,6 @@ pub(crate) fn exec_validate_ipaddr(value: &Value) -> crate::Result<Value> {
     })
 }
 
-/// The stored form of the number `value` as a numeric.
-pub(crate) fn exec_numeric_encode(value: &Value) -> crate::Result<Value> {
-    Ok(match value {
-        Value::Null => Value::Null,
-        other => Value::from_blob(Decimal::from_value(other)?.to_blob()),
-    })
-}
-
 /// The stored numeric `value` rounded to `scale`, or an error when it has
 /// more digits than `precision` allows.
 pub(crate) fn exec_numeric_fit(
@@ -1354,19 +1298,6 @@ pub(crate) fn exec_numeric_fit(
             return Err(LimboError::InternalError(format!(
                 "numeric_fit expects a stored numeric, got {}",
                 other.value_type()
-            )));
-        }
-    })
-}
-
-/// The text of the stored numeric `value`.
-pub(crate) fn exec_numeric_decode(value: &Value) -> crate::Result<Value> {
-    Ok(match value {
-        Value::Null => Value::Null,
-        Value::Blob(b) => Value::build_text(Decimal::from_blob(b)?.to_string()),
-        other => {
-            return Err(LimboError::Constraint(format!(
-                "numeric_decode: expected blob, got \"{other}\""
             )));
         }
     })

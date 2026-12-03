@@ -1913,15 +1913,7 @@ fn translate_function_call_expr(
                 | ScalarFunc::ValidateIpAddr
                 | ScalarFunc::TemporalEncode
                 | ScalarFunc::EnumInvalidLabel
-                | ScalarFunc::NumericEncode
                 | ScalarFunc::NumericFit
-                | ScalarFunc::NumericDecode
-                | ScalarFunc::NumericAdd
-                | ScalarFunc::NumericSub
-                | ScalarFunc::NumericMul
-                | ScalarFunc::NumericDiv
-                | ScalarFunc::NumericMod
-                | ScalarFunc::NumericNeg
                 | ScalarFunc::DatePlus
                 | ScalarFunc::DateMinus
                 | ScalarFunc::DateDiff

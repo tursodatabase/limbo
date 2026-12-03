@@ -1108,15 +1108,7 @@ pub enum ScalarFunc {
     TemporalEncode,
     EnumInvalidLabel,
     // Numeric type functions
-    NumericEncode,
     NumericFit,
-    NumericDecode,
-    NumericAdd,
-    NumericSub,
-    NumericMul,
-    NumericDiv,
-    NumericMod,
-    NumericNeg,
     // Date type functions
     DatePlus,
     DateMinus,
@@ -1241,15 +1233,7 @@ impl Deterministic for ScalarFunc {
             | ScalarFunc::ValidateIpAddr
             | ScalarFunc::TemporalEncode
             | ScalarFunc::EnumInvalidLabel
-            | ScalarFunc::NumericEncode
             | ScalarFunc::NumericFit
-            | ScalarFunc::NumericDecode
-            | ScalarFunc::NumericAdd
-            | ScalarFunc::NumericSub
-            | ScalarFunc::NumericMul
-            | ScalarFunc::NumericDiv
-            | ScalarFunc::NumericMod
-            | ScalarFunc::NumericNeg
             | ScalarFunc::DatePlus
             | ScalarFunc::DateMinus
             | ScalarFunc::DateDiff => true,
@@ -1381,13 +1365,6 @@ impl ScalarFunc {
             | Self::EnumInvalidLabel
             | Self::IntToBoolean
             | Self::ValidateIpAddr
-            | Self::NumericDecode
-            | Self::NumericAdd
-            | Self::NumericSub
-            | Self::NumericMul
-            | Self::NumericDiv
-            | Self::NumericMod
-            | Self::NumericNeg
             | Self::DatePlus
             | Self::DateMinus
             | Self::ArrayToString
@@ -1398,7 +1375,6 @@ impl ScalarFunc {
             | Self::ZeroBlob
             | Self::Unhex
             | Self::SetByte
-            | Self::NumericEncode
             | Self::NumericFit
             | Self::StatInit
             | Self::StatPush => ResultType::Declared(ReturnType::Blob),
@@ -1511,15 +1487,7 @@ impl ScalarFunc {
             | Self::ValidateIpAddr
             | Self::TemporalEncode
             | Self::EnumInvalidLabel
-            | Self::NumericEncode
             | Self::NumericFit
-            | Self::NumericDecode
-            | Self::NumericAdd
-            | Self::NumericSub
-            | Self::NumericMul
-            | Self::NumericDiv
-            | Self::NumericMod
-            | Self::NumericNeg
             | Self::DatePlus
             | Self::DateMinus
             | Self::DateDiff
@@ -1649,15 +1617,7 @@ impl Display for ScalarFunc {
             Self::ValidateIpAddr => "validate_ipaddr",
             Self::TemporalEncode => "temporal_encode",
             Self::EnumInvalidLabel => "enum_invalid_label",
-            Self::NumericEncode => "numeric_encode",
             Self::NumericFit => "numeric_fit",
-            Self::NumericDecode => "numeric_decode",
-            Self::NumericAdd => "numeric_add",
-            Self::NumericSub => "numeric_sub",
-            Self::NumericMul => "numeric_mul",
-            Self::NumericDiv => "numeric_div",
-            Self::NumericMod => "numeric_mod",
-            Self::NumericNeg => "numeric_neg",
             Self::DatePlus => "date_plus",
             Self::DateMinus => "date_minus",
             Self::DateDiff => "date_diff",
@@ -1797,19 +1757,9 @@ impl ScalarFunc {
             // Test functions for custom types
             Self::TestUintEncode | Self::TestUintDecode | Self::StringReverse => &[1],
             // Built-in type functions
-            Self::BooleanToInt
-            | Self::IntToBoolean
-            | Self::ValidateIpAddr
-            | Self::NumericEncode
-            | Self::NumericDecode
-            | Self::NumericNeg => &[1],
+            Self::BooleanToInt | Self::IntToBoolean | Self::ValidateIpAddr => &[1],
             Self::TemporalEncode
             | Self::EnumInvalidLabel
-            | Self::NumericAdd
-            | Self::NumericSub
-            | Self::NumericMul
-            | Self::NumericDiv
-            | Self::NumericMod
             | Self::DatePlus
             | Self::DateMinus
             | Self::DateDiff => &[2],

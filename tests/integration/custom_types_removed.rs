@@ -109,7 +109,7 @@ fn a_database_with_custom_types_is_refused() {
     let cases = [
         (
             "builtin_type.db",
-            "CREATE TABLE t(id INTEGER PRIMARY KEY, n numeric(10,2)) STRICT",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, n smallint) STRICT",
             "column t.n has a custom type",
         ),
         (
