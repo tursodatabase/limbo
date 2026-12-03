@@ -723,18 +723,39 @@ impl Drop for OpenDbAsyncState {
         if let HeaderValidationState::Start { init, .. } = &mut self.header_validation_state {
             init.cancel();
         }
-        if let Some(registry_key) = self.registry_key.take() {
-            let mut registry = DATABASE_MANAGER.lock();
-            registry.remove(&registry_key);
-        }
+        self.abandon_registry_open();
     }
 }
 
 impl OpenDbAsyncState {
+    fn abandon_registry_open(&mut self) {
+        // Dropping the conversion marks the journal mode uncertain if its header
+        // write was submitted, even when the caller never polled the error.
+        self.mvcc_convert_stmt = None;
+        let Some(key) = self.registry_key.take() else {
+            return;
+        };
+        let mut registry = DATABASE_MANAGER.lock();
+        if let Some(db) = self
+            .db
+            .as_ref()
+            .filter(|db| db.require_finished_journal_mode().is_err())
+        {
+            // The VFS callback holds this Database until it finishes. Keep other
+            // openers from reading the old header while the write is outstanding.
+            db.registry_key
+                .set(key.clone())
+                .expect("database is registered once");
+            registry.insert(key, RegistryEntry::Abandoned(Arc::downgrade(db)));
+        } else {
+            registry.remove(&key);
+        }
+    }
+
     fn clear_open_resources(&mut self) {
         self.schema_guard = None;
         self.make_from_btree_state = schema::MakeFromBtreeState::new();
-        self.mvcc_convert_stmt = None;
+        self.abandon_registry_open();
         self.mvcc_bootstrap_state = mvcc::database::BootstrapState::default();
         self.schema_loader = None;
         self.mvcc_bootstrap_conn = None;
@@ -754,6 +775,8 @@ pub(crate) enum RegistryEntry {
     /// Another caller is currently opening this database. Callers that see
     /// this should yield and retry later.
     Opening,
+    /// An abandoned open may still write the journal header until its last owner drops.
+    Abandoned(Weak<Database>),
     /// The database has been opened and is (or was) live.
     Ready(Weak<Database>),
 }
@@ -923,7 +946,7 @@ impl<A: alloc::ConcurrentAllocator, F: alloc::ConcurrentAllocator> Drop for Data
         };
         let mut registry = DATABASE_MANAGER.lock();
         // Another open of the same file may have replaced the entry already.
-        if matches!(registry.get(key), Some(RegistryEntry::Ready(weak)) if weak.strong_count() == 0)
+        if matches!(registry.get(key), Some(RegistryEntry::Ready(weak) | RegistryEntry::Abandoned(weak)) if weak.strong_count() == 0)
         {
             registry.remove(key);
         }
@@ -1376,6 +1399,9 @@ impl Database {
         let key = DatabaseKey::File(file_id);
         let registry = DATABASE_MANAGER.lock();
         let db = match registry.get(&key) {
+            Some(RegistryEntry::Abandoned(weak)) if weak.strong_count() != 0 => {
+                return Err(LimboError::JournalModeUncertain);
+            }
             Some(RegistryEntry::Ready(weak)) => match weak.upgrade() {
                 Some(db) => db,
                 None => return Ok(None),
@@ -1662,8 +1688,6 @@ impl Database {
                             db.validate_requested_page_size(options.page_size)?;
                             return Ok(IOResult::Done(db));
                         }
-                        // Weak ref expired — treat as absent, fall through to insert Opening.
-                        registry.insert(key.clone(), RegistryEntry::Opening);
                     }
                     Some(RegistryEntry::Opening) => {
                         // Another caller is already opening this path. Yield so the
@@ -1672,11 +1696,13 @@ impl Database {
                             io::Completion::new_yield(),
                         )));
                     }
-                    None => {
-                        // Not in registry — mark as Opening and proceed.
-                        registry.insert(key.clone(), RegistryEntry::Opening);
+                    Some(RegistryEntry::Abandoned(weak)) if weak.strong_count() != 0 => {
+                        return Err(LimboError::JournalModeUncertain.into());
                     }
+                    Some(RegistryEntry::Abandoned(_)) | None => {}
                 }
+                // A missing entry or an expired owner can be replaced by this open.
+                registry.insert(key.clone(), RegistryEntry::Opening);
                 state.registry_key = Some(key);
             }
             // Lock is dropped here — the Opening sentinel prevents concurrent opens
@@ -1713,13 +1739,7 @@ impl Database {
                     registry.insert(registry_key, RegistryEntry::Ready(Arc::downgrade(db)));
                 }
             }
-            Err(_) => {
-                // On error, remove the Opening sentinel so other callers can proceed.
-                if let Some(registry_key) = state.registry_key.take() {
-                    let mut registry = DATABASE_MANAGER.lock();
-                    registry.remove(&registry_key);
-                }
-            }
+            Err(_) => state.abandon_registry_open(),
             Ok(IOResult::IO(_)) => {}
         }
         result
