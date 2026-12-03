@@ -5834,6 +5834,39 @@ impl ColumnLayout {
         base + self.to_reg_offset(schema_idx)
     }
 
+    /// The register that holds `column`, the column at `schema_idx`, of a row
+    /// whose columns start at `base` and whose rowid is in `rowid_reg`. The
+    /// column register of a rowid alias holds NULL, so the value of a rowid
+    /// alias is in `rowid_reg`.
+    #[inline(always)]
+    pub fn column_register(
+        &self,
+        base: usize,
+        rowid_reg: usize,
+        schema_idx: usize,
+        column: &Column,
+    ) -> usize {
+        if column.is_rowid_alias() {
+            rowid_reg
+        } else {
+            self.to_register(base, schema_idx)
+        }
+    }
+
+    /// Each column of `columns` with the register that holds it, as
+    /// [Self::column_register] gives it.
+    pub fn row_registers<'a>(
+        &'a self,
+        columns: &'a [Column],
+        base: usize,
+        rowid_reg: usize,
+    ) -> impl Iterator<Item = (&'a Column, usize)> + 'a {
+        columns
+            .iter()
+            .enumerate()
+            .map(move |(idx, column)| (column, self.column_register(base, rowid_reg, idx, column)))
+    }
+
     #[inline(always)]
     pub fn num_non_virtual_cols(&self) -> usize {
         match self {

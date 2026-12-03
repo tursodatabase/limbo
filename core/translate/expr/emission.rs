@@ -413,11 +413,7 @@ pub(crate) fn seed_returning_row_image_in_cache<'a>(
         false,
     );
     for (i, column) in table.columns().iter().enumerate() {
-        let raw_reg = if column.is_rowid_alias() {
-            rowid_reg
-        } else {
-            reg_columns_start + layout.to_reg_offset(i)
-        };
+        let raw_reg = layout.column_register(reg_columns_start, rowid_reg, i, column);
         // The write registers hold stored (encoded) values. Produce the
         // user-facing value in a fresh register so RETURNING shows decoded
         // results — this is a no-op for regular columns.

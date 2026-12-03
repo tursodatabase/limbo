@@ -681,16 +681,7 @@ pub fn translate_insert(
 
     // The inserted values are the user's values until ENCODE runs below.
     let dml_ctx = DmlColumnContext::from_column_reg_mapping(
-        insertion.col_mappings.iter().map(|cm| {
-            (
-                cm.column,
-                if cm.column.is_rowid_alias() {
-                    insertion.key_register()
-                } else {
-                    cm.register
-                },
-            )
-        }),
+        insertion.row_registers(),
         None,
         DmlRowForm::UserFacing,
     );
@@ -866,14 +857,7 @@ pub fn translate_insert(
         &row_checks,
         &table_references,
         insertion.key_register(),
-        insertion.col_mappings.iter().map(|m| {
-            let reg = if m.column.is_rowid_alias() {
-                insertion.key_register()
-            } else {
-                m.register
-            };
-            (m.column, reg)
-        }),
+        insertion.row_registers(),
     )?;
 
     // Evaluate CHECK constraints after NOT NULL default substitution and before index mutations.
@@ -884,16 +868,7 @@ pub fn translate_insert(
         resolver,
         ctx.table,
         insertion.key_register(),
-        insertion.col_mappings.iter().map(|m| {
-            // Rowid alias columns have NULL in their register (the real value
-            // lives in the key register), so point CHECK to the key register.
-            let reg = if m.column.is_rowid_alias() {
-                insertion.key_register()
-            } else {
-                m.register
-            };
-            (m.column, reg)
-        }),
+        insertion.row_registers(),
         connection,
         ctx.on_conflict,
         check_halt_on_error,
@@ -1100,18 +1075,10 @@ pub fn translate_insert(
     if has_after_triggers {
         // Build raw NEW registers for AFTER triggers. Values are encoded at this point;
         // fire_trigger will decode them via decode_trigger_registers.
-        let key_reg = insertion.key_register();
         let new_registers_after: Vec<usize> = insertion
-            .col_mappings
-            .iter()
-            .map(|cm| {
-                if cm.column.is_rowid_alias() {
-                    key_reg
-                } else {
-                    cm.register
-                }
-            })
-            .chain(std::iter::once(key_reg))
+            .row_registers()
+            .map(|(_, reg)| reg)
+            .chain(std::iter::once(insertion.key_register()))
             .collect();
         // Determine the conflict resolution to propagate to AFTER triggers (same logic as BEFORE)
         let trigger_ctx_after = TriggerContext::new(
@@ -1537,29 +1504,12 @@ fn emit_partial_index_check(
     let Some(expr) = index.bound_where_clause() else {
         return Ok(None);
     };
-    let columns: Vec<Column> = insertion
-        .col_mappings
-        .iter()
-        .map(|cm| cm.column.clone())
-        .collect();
-    let column_regs: Vec<usize> = insertion
-        .col_mappings
-        .iter()
-        .map(|cm| {
-            if cm.column.is_rowid_alias() {
-                insertion.key_register()
-            } else {
-                cm.register
-            }
-        })
-        .collect();
     let reg = program.alloc_register();
     crate::translate::expr::emit_dml_partial_index_where(
         program,
         resolver,
         expr,
-        &columns,
-        &column_regs,
+        insertion.row_registers(),
         insertion.key_register(),
         table,
         reg,
@@ -2087,16 +2037,9 @@ fn emit_notnulls(
             });
         } else {
             let all_regs: Vec<usize> = insertion
-                .col_mappings
-                .iter()
-                .filter(|m| !m.column.is_virtual_generated())
-                .map(|m| {
-                    if m.column.is_rowid_alias() {
-                        insertion.key_register()
-                    } else {
-                        m.register
-                    }
-                })
+                .row_registers()
+                .filter(|(column, _)| !column.is_virtual_generated())
+                .map(|(_, reg)| reg)
                 .collect();
             let all_names: Vec<String> = insertion
                 .col_mappings
@@ -2701,6 +2644,25 @@ impl<'a> Insertion<'a> {
     /// Return the register that contains the rowid.
     pub fn key_register(&self) -> usize {
         self.key.register()
+    }
+
+    /// The register that holds the value of `mapping`'s column. The column
+    /// register of a rowid alias holds NULL, so the value of a rowid alias is
+    /// in the key register.
+    fn column_register(&self, mapping: &ColMapping) -> usize {
+        if mapping.column.is_rowid_alias() {
+            self.key_register()
+        } else {
+            mapping.register
+        }
+    }
+
+    /// Each column of the row with the register that holds its value, as
+    /// [Self::column_register] gives it.
+    fn row_registers(&self) -> impl Iterator<Item = (&'a Column, usize)> + '_ {
+        self.col_mappings
+            .iter()
+            .map(|mapping| (mapping.column, self.column_register(mapping)))
     }
 
     pub fn first_col_register(&self) -> usize {
@@ -4148,28 +4110,11 @@ fn emit_index_column_value_for_insert(
 ) -> Result<()> {
     let idx_col = &index.columns[pos];
     if let Some(expr) = index.bound_key_expr(pos) {
-        let columns: Vec<Column> = insertion
-            .col_mappings
-            .iter()
-            .map(|cm| cm.column.clone())
-            .collect();
-        let column_regs: Vec<usize> = insertion
-            .col_mappings
-            .iter()
-            .map(|cm| {
-                if cm.column.is_rowid_alias() {
-                    insertion.key_register()
-                } else {
-                    cm.register
-                }
-            })
-            .collect();
         crate::translate::expr::emit_dml_expr_index_value(
             program,
             resolver,
             expr,
-            &columns,
-            &column_regs,
+            insertion.row_registers(),
             insertion.key_register(),
             table,
             dest_reg,
@@ -4180,16 +4125,8 @@ fn emit_index_column_value_for_insert(
                 "Column not found in INSERT".to_string(),
             ));
         };
-        // For rowid alias columns (INTEGER PRIMARY KEY), the actual value lives
-        // in the key register, not the column register (which may hold NULL,
-        // e.g. when the rowid is auto-generated).
-        let src_reg = if cm.column.is_rowid_alias() {
-            insertion.key_register()
-        } else {
-            cm.register
-        };
         program.emit_insn(Insn::Copy {
-            src_reg,
+            src_reg: insertion.column_register(cm),
             dst_reg: dest_reg,
             extra_amount: 0,
         });
@@ -4570,11 +4507,7 @@ pub fn emit_fk_child_insert_checks(
                 .iter()
                 .map(|col_name| {
                     let (i, col) = child_tbl.get_column(col_name).unwrap();
-                    if col.is_rowid_alias() {
-                        new_rowid_reg
-                    } else {
-                        layout.to_register(new_start_reg, i)
-                    }
+                    layout.column_register(new_start_reg, new_rowid_reg, i, col)
                 })
                 .collect();
             let constraint_info = Box::new(fk_constraint_info(
@@ -4595,13 +4528,8 @@ pub fn emit_fk_child_insert_checks(
         let fk_ok = program.allocate_label();
         for cname in &fk_ref.fk.child_columns {
             let (i, col) = child_tbl.get_column(cname).unwrap();
-            let src = if col.is_rowid_alias() {
-                new_rowid_reg
-            } else {
-                layout.to_register(new_start_reg, i)
-            };
             program.emit_insn(Insn::IsNull {
-                reg: src,
+                reg: layout.column_register(new_start_reg, new_rowid_reg, i, col),
                 target_pc: fk_ok,
             });
         }
@@ -4615,11 +4543,7 @@ pub fn emit_fk_child_insert_checks(
 
             // first child col carries rowid
             let (i_child, col_child) = child_tbl.get_column(&fk_ref.fk.child_columns[0]).unwrap();
-            let val_reg = if col_child.is_rowid_alias() {
-                new_rowid_reg
-            } else {
-                layout.to_register(new_start_reg, i_child)
-            };
+            let val_reg = layout.column_register(new_start_reg, new_rowid_reg, i_child, col_child);
 
             // Normalize rowid to integer for both the probe and the same-row fast path.
             let tmp = program.alloc_register();
@@ -4690,17 +4614,19 @@ pub fn emit_fk_child_insert_checks(
                 // that SQLite rejects.
                 let mismatch = program.allocate_label();
                 for (i, &child_pos) in fk_ref.child_pos.iter().enumerate() {
-                    let child_reg = if child_tbl.columns()[child_pos].is_rowid_alias() {
-                        new_rowid_reg
-                    } else {
-                        layout.to_register(new_start_reg, child_pos)
-                    };
+                    let child_reg = layout.column_register(
+                        new_start_reg,
+                        new_rowid_reg,
+                        child_pos,
+                        &child_tbl.columns()[child_pos],
+                    );
                     let parent_pos = fk_ref.parent_pos[i];
-                    let parent_reg = if child_tbl.columns()[parent_pos].is_rowid_alias() {
-                        new_rowid_reg
-                    } else {
-                        layout.to_register(new_start_reg, parent_pos)
-                    };
+                    let parent_reg = layout.column_register(
+                        new_start_reg,
+                        new_rowid_reg,
+                        parent_pos,
+                        &child_tbl.columns()[parent_pos],
+                    );
                     program.emit_insn(Insn::Ne {
                         lhs: child_reg,
                         rhs: parent_reg,
@@ -4726,11 +4652,7 @@ pub fn emit_fk_child_insert_checks(
                 for (k, cname) in fk_ref.fk.child_columns.iter().enumerate() {
                     let (i, col) = child_tbl.get_column(cname).unwrap();
                     program.emit_insn(Insn::Copy {
-                        src_reg: if col.is_rowid_alias() {
-                            new_rowid_reg
-                        } else {
-                            layout.to_register(new_start_reg, i)
-                        },
+                        src_reg: layout.column_register(new_start_reg, new_rowid_reg, i, col),
                         dst_reg: start + k,
                         extra_amount: 0,
                     });

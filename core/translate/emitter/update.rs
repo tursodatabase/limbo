@@ -1974,13 +1974,7 @@ fn emit_update_insns<'a>(
             row_checks,
             &TableReferences::new(vec![target_table.as_ref().clone()], vec![]),
             effective_rowid_reg,
-            btree_table.columns().iter().enumerate().map(|(idx, col)| {
-                if col.is_rowid_alias() {
-                    (col, effective_rowid_reg)
-                } else {
-                    (col, layout.to_register(start, idx))
-                }
-            }),
+            layout.row_registers(btree_table.columns(), start, effective_rowid_reg),
         )?;
 
         if !btree_table.check_constraints.is_empty() {
@@ -2025,13 +2019,7 @@ fn emit_update_insns<'a>(
                 &mut t_ctx.resolver,
                 &btree_table,
                 effective_rowid_reg,
-                btree_table.columns().iter().enumerate().map(|(idx, col)| {
-                    if col.is_rowid_alias() {
-                        (col, effective_rowid_reg)
-                    } else {
-                        (col, layout.to_register(start, idx))
-                    }
-                }),
+                layout.row_registers(btree_table.columns(), start, effective_rowid_reg),
                 connection,
                 or_conflict,
                 check_halt_on_error,
@@ -2570,26 +2558,13 @@ fn emit_update_index_and_fk_checks(
             let new_where_expr = index
                 .bound_where_clause()
                 .expect("checked where clause to exist");
-            let columns = target_table.table.columns();
-            let column_regs: Vec<usize> = columns
-                .iter()
-                .enumerate()
-                .map(|(i, col)| {
-                    if col.is_rowid_alias() {
-                        effective_rowid_reg
-                    } else {
-                        layout.to_register(start, i)
-                    }
-                })
-                .collect();
             let new_satisfied_reg = program.alloc_register();
             let bt = target_table.table.require_btree()?;
             emit_dml_partial_index_where(
                 program,
                 &t_ctx.resolver,
                 new_where_expr,
-                columns,
-                &column_regs,
+                layout.row_registers(target_table.table.columns(), start, effective_rowid_reg),
                 effective_rowid_reg,
                 &bt,
                 new_satisfied_reg,
