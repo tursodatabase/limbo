@@ -1,4 +1,6 @@
+use super::custom_type_operators::find_operator_call;
 use super::*;
+use crate::function::MathFunc;
 use crate::schema::{ResolvedType, TypeDefKind};
 use crate::types::{Conversion, StorageClass, StrictType};
 
@@ -107,6 +109,32 @@ pub(crate) fn custom_function_call(
         array_dimensions: 0,
     };
     Ok(Some((func, result)))
+}
+
+/// The call `mod(a, b)` written as `a % b`, when a function of a custom type
+/// runs `a % b` or `%` does not exist for the types of `a` and `b`. `None`
+/// means SQLite's mod runs. In PostgreSQL, mod(numeric, numeric) is the
+/// function of `%`, so the types of both arguments choose it: `mod(7, n)` is
+/// exact as `7 % n` is, and `mod(n, r)` with a REAL `r` is refused as
+/// `n % r` is. `arg_types` gives the types of `a` and `b`.
+pub(crate) fn mod_as_remainder(
+    func: &Func,
+    args: &[Box<ast::Expr>],
+    env: &TypeEnv,
+    arg_types: impl FnOnce() -> [ExprType; 2],
+) -> Option<ast::Expr> {
+    if !matches!(func, Func::Math(MathFunc::Mod)) || env.schema().type_registry.is_empty() {
+        return None;
+    }
+    let [lhs, rhs] = args else {
+        return None;
+    };
+    let remainder = ast::Expr::Binary(lhs.clone(), ast::Operator::Modulus, rhs.clone());
+    // FIXME(pg-catalog): PostgreSQL resolves mod(numeric, numeric) from pg_proc, and its prosrc numeric_mod is also the oprcode of the pg_operator row for numeric % numeric. This uses the `%` signatures of the type in place of the pg_proc row.
+    match find_operator_call(&remainder, &arg_types(), env) {
+        Ok(None) => None,
+        Ok(Some(_)) | Err(_) => Some(remainder),
+    }
 }
 
 /// Translates `operand`, which is compared with `other`, into `reg`. A string

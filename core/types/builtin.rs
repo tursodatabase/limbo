@@ -622,8 +622,8 @@ impl Type for Numeric {
         signatures
     }
 
-    /// `abs`, `round`, `trunc`, `ceil`, `floor` and `mod` of a numeric
-    /// compute exactly and give a numeric, as in PostgreSQL. SQLite's functions read
+    /// `abs`, `round`, `trunc`, `ceil` and `floor` of a numeric compute
+    /// exactly and give a numeric, as in PostgreSQL. SQLite's functions read
     /// the value as a REAL, so they lose digits and the scale.
     fn function_signatures(&self) -> Vec<FunctionSignature> {
         [
@@ -635,7 +635,6 @@ impl Type for Numeric {
             ("ceil", 1, "numeric_ceil"),
             ("ceiling", 1, "numeric_ceil"),
             ("floor", 1, "numeric_floor"),
-            ("mod", 2, "numeric_mod"),
         ]
         .into_iter()
         .map(|(name, arg_count, func)| FunctionSignature {

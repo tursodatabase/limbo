@@ -93,12 +93,14 @@ expect {
     12345678901234567890.50000
 }
 
-# mod of a numeric is exact and has the sign of the dividend, as `%` is.
+# mod(a, b) is `a % b` when either argument is a numeric: it is exact and
+# has the sign of the dividend.
 @requires strict "uses STRICT tables"
 @setup numbers
 test numeric-mod {
     SELECT a, mod(a, 7), mod(a, 0.3), mod(a, -2) FROM t ORDER BY a;
-    SELECT mod(a, NULL) IS NULL FROM t WHERE a = 0;
+    SELECT a, mod(7, a) FROM t WHERE a <> 0 ORDER BY a;
+    SELECT mod(a, NULL) IS NULL, mod(7, 2), typeof(mod(7, 2)) FROM t WHERE a = 0;
 }
 expect {
     -1234.56789|-2.56789|-0.06789|-0.56789
@@ -109,7 +111,26 @@ expect {
     1.50000|1.50000|0.00000|1.50000
     9999.99999|3.99999|0.09999|1.99999
     12345678901234567890.50000|1.50000|0.20000|0.50000
-    1
+    -1234.56789|7.00000
+    -2.05000|0.85000
+    -0.50000|0.00000
+    0.00049|0.00035
+    1.50000|1.00000
+    9999.99999|7.00000
+    12345678901234567890.50000|7.00000
+    1|1.0|real
+}
+
+# As `%`, mod of a numeric and a REAL does not exist.
+@requires strict "uses STRICT tables"
+@setup numbers
+test numeric-mod-with-a-real {
+    CREATE TABLE r(x real) STRICT;
+    INSERT INTO r VALUES (1.5);
+    SELECT mod(a, x) FROM t, r;
+}
+expect error {
+    operator does not exist: numeric % real
 }
 
 # A domain has the functions of the type it is based on.

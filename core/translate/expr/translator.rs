@@ -1181,6 +1181,20 @@ fn translate_function_call_expr(
 
     let func = func_type.unwrap();
     let env = TypeEnv::new(referenced_tables, resolver);
+    // A FILTER or OVER clause on mod is refused below, so mod with one is not
+    // written as `%`.
+    if filter_over.filter_clause.is_none() && filter_over.over_clause.is_none() {
+        let arg_types = || [0, 1].map(|index| type_of(&args[index], &env));
+        if let Some(remainder) = mod_as_remainder(&func, args, &env, arg_types) {
+            return translate_expr(
+                program,
+                referenced_tables,
+                &remainder,
+                target_register,
+                resolver,
+            );
+        }
+    }
     let first_type = || args.first().map(|arg| type_of(arg, &env));
     let func = match custom_function_call(name.as_str(), &func, args, &env, first_type)? {
         Some((func, _)) => func,
