@@ -11258,7 +11258,7 @@ fn function_name(names: &[pg_query::protobuf::Node]) -> Result<String, ParseErro
     // "LOWER" names no function. Reject it here because core, like SQLite,
     // matches function names without regard to case.
     if name.bytes().any(|b| b.is_ascii_uppercase())
-        || FUNCTIONS_ONLY_THE_TRANSLATOR_CALLS.contains(&name.as_str())
+        || FUNCTIONS_USER_SQL_CANNOT_CALL.contains(&name.as_str())
     {
         return Err(ParseError::sqlstate(
             SQLSTATE_UNDEFINED_FUNCTION,
@@ -11268,8 +11268,11 @@ fn function_name(names: &[pg_query::protobuf::Node]) -> Result<String, ParseErro
     Ok(name)
 }
 
-/// tursopg functions that PostgreSQL does not have, so user SQL cannot call them.
-const FUNCTIONS_ONLY_THE_TRANSLATOR_CALLS: &[&str] = &["int8_out_of_range", "pg_cast"];
+/// FIXME(pg-catalog): A call of jsonb_delete by name is refused because tursopg cannot check the types of its arguments as PostgreSQL does: a string literal and a text value both have the type text in core, and only the literal is jsonb input for PostgreSQL. Core still calls the function for the operator `-`, whose rows check the types. Argument types from pg_proc, checked when the statement is planned, replace this, and jsonb_delete leaves the list.
+/// tursopg functions that user SQL cannot call: the translator and the
+/// operators call them. PostgreSQL does not have int8_out_of_range and
+/// pg_cast.
+const FUNCTIONS_USER_SQL_CANNOT_CALL: &[&str] = &["int8_out_of_range", "pg_cast", "jsonb_delete"];
 
 // FIXME(pg-collation): This hand-codes the pg_collation entries that compare bytes (C, POSIX, ucs_basic) and counts default among them, where PostgreSQL's default collation is the one of the database (pg_database.datcollate, en_US.utf8 in the postgres:18 image). It matches the names without regard to case, so it accepts `COLLATE C`, which PostgreSQL folds to "c" and refuses. A lookup in a pg_collation table replaces this.
 fn is_binary_collation(collname: &[pg_query::protobuf::Node]) -> bool {

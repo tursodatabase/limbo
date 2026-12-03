@@ -21,12 +21,13 @@ use turso_core::{
 };
 use turso_pg_parser::datetime_unit::DatetimeUnit;
 use turso_pg_parser::sqlstate::{
-    SQLSTATE_DATETIME_FIELD_OVERFLOW, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR,
-    SQLSTATE_INVALID_DATETIME_FORMAT, SQLSTATE_INVALID_ESCAPE_SEQUENCE,
-    SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_INVALID_ROW_COUNT_IN_LIMIT_CLAUSE,
-    SQLSTATE_INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE, SQLSTATE_INVALID_TEXT_REPRESENTATION,
-    SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE, SQLSTATE_STATEMENT_TOO_COMPLEX,
-    SQLSTATE_UNDEFINED_FUNCTION, SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNTRANSLATABLE_CHARACTER,
+    SQLSTATE_ARRAY_SUBSCRIPT_ERROR, SQLSTATE_DATETIME_FIELD_OVERFLOW,
+    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_DATETIME_FORMAT,
+    SQLSTATE_INVALID_ESCAPE_SEQUENCE, SQLSTATE_INVALID_PARAMETER_VALUE,
+    SQLSTATE_INVALID_ROW_COUNT_IN_LIMIT_CLAUSE, SQLSTATE_INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE,
+    SQLSTATE_INVALID_TEXT_REPRESENTATION, SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+    SQLSTATE_STATEMENT_TOO_COMPLEX, SQLSTATE_UNDEFINED_FUNCTION, SQLSTATE_UNDEFINED_OBJECT,
+    SQLSTATE_UNTRANSLATABLE_CHARACTER,
 };
 
 /// Registers one native scalar function per name. Each body is a Rust
@@ -429,6 +430,7 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
         "jsonb_field_text"(FunctionArity::Exact(2), true) => {
             exec_jsonb_field_text(args[0].get_value(), args[1].get_value())?
         },
+        "jsonb_delete"(FunctionArity::Exact(2), true) => exec_jsonb_delete(&args[0], &args[1])?,
         "jsonb_contains"(FunctionArity::Exact(2), true) => {
             exec_jsonb_contains(args[0].get_value(), args[1].get_value())?
         },
@@ -1138,6 +1140,125 @@ pub(crate) fn exec_json_each(value: &Value, rows: &mut Vec<[Value; 2]>) -> Resul
         let key = key.expect("every member of an object has a key");
         rows.push([Value::build_text(key), Value::build_text(value.to_string())]);
     })
+}
+
+/// What `jsonb - x` deletes from a jsonb value.
+enum JsonDeletion {
+    /// The fields of an object with these names, or the string elements of
+    /// an array that are equal to one of them.
+    Keys(Vec<String>),
+    /// The element at this index of an array. A negative index counts from
+    /// the end.
+    Index(i32),
+}
+
+/// PostgreSQL's `jsonb - text`, `jsonb - integer` and `jsonb - text[]`, which
+/// are also its function jsonb_delete(): the jsonb value `json` without what
+/// `name` names (see `JsonDeletion`). A text array names each of its
+/// elements, and a NULL element names nothing. Only the top level counts.
+/// The dialect chooses the operator, and core gives this function the value
+/// of the right operand, whose kind chooses what is deleted.
+///
+/// A scalar fails with 22023, and an integer on an object too. An empty
+/// object or array gives the value unchanged.
+fn exec_jsonb_delete(json: &Register, name: &Register) -> Result<Option<Jsonb>> {
+    let json = match json.get_value() {
+        Value::Null => return Ok(None),
+        Value::Text(json) => json.as_str(),
+        // The operator gives the function a jsonb value, which reads as text.
+        other => {
+            return Err(undefined_function(
+                "jsonb_delete",
+                &[pg_type_name(other), "text"],
+            ));
+        }
+    };
+    let Some(deletion) = json_deletion(name.get_value())? else {
+        return Ok(None);
+    };
+    let mut document = read_json_document(json)?;
+    match (&mut document, deletion) {
+        (JsonNode::Null | JsonNode::Bool(_) | JsonNode::Number(_) | JsonNode::String(_), _) => {
+            return Err(sqlstate_error(
+                SQLSTATE_INVALID_PARAMETER_VALUE,
+                "cannot delete from scalar",
+                None,
+            ));
+        }
+        (JsonNode::Object(_), JsonDeletion::Index(_)) => {
+            return Err(sqlstate_error(
+                SQLSTATE_INVALID_PARAMETER_VALUE,
+                "cannot delete from object using integer index",
+                None,
+            ));
+        }
+        (JsonNode::Object(fields), JsonDeletion::Keys(keys)) => {
+            fields.retain(|(field_name, _)| !keys.contains(field_name))
+        }
+        (JsonNode::Array(elements), JsonDeletion::Keys(keys)) => elements.retain(
+            |element| !matches!(element, JsonNode::String(string) if keys.contains(string)),
+        ),
+        (JsonNode::Array(elements), JsonDeletion::Index(index)) => {
+            let count = elements.len() as i64;
+            let index = i64::from(index);
+            // An index before the first element deletes nothing, as one past
+            // the last does.
+            let index = if index < 0 { count + index } else { index };
+            if (0..count).contains(&index) {
+                elements.remove(index as usize);
+            }
+        }
+    }
+    let mut text = String::new();
+    write_jsonb_text(&document, &mut text);
+    Ok(Some(Jsonb(text)))
+}
+
+/// What the right operand `name` of `jsonb - name` deletes, or None for NULL.
+/// Its kind chooses, as its type does in PostgreSQL: a text is a key, an
+/// integer an index, and a text array a list of keys.
+fn json_deletion(name: &Value) -> Result<Option<JsonDeletion>> {
+    Ok(Some(match name {
+        Value::Null => return Ok(None),
+        Value::Text(name) => JsonDeletion::Keys(vec![name.as_str().to_string()]),
+        Value::Numeric(Numeric::Integer(index)) => match i32::try_from(*index) {
+            Ok(index) => JsonDeletion::Index(index),
+            // PostgreSQL has `jsonb - integer` and no `jsonb - bigint`.
+            Err(_) => return Err(undefined_operator("jsonb", "-", "bigint")),
+        },
+        Value::Numeric(Numeric::Float(_)) => {
+            return Err(undefined_operator("jsonb", "-", "numeric"));
+        }
+        Value::Blob(_) => {
+            let Some(elements) = turso_core::array_values_from_any(name) else {
+                return Err(undefined_operator("jsonb", "-", "bytea"));
+            };
+            let mut keys = Vec::with_capacity(elements.len());
+            for element in elements {
+                match element {
+                    Value::Null => {}
+                    Value::Text(key) => keys.push(key.as_str().to_string()),
+                    // An element that is an array: the array has more than one
+                    // dimension.
+                    Value::Blob(_) => {
+                        return Err(sqlstate_error(
+                            SQLSTATE_ARRAY_SUBSCRIPT_ERROR,
+                            "wrong number of array subscripts",
+                            None,
+                        ));
+                    }
+                    other => {
+                        return Err(undefined_operator(
+                            "jsonb",
+                            "-",
+                            &format!("{}[]", pg_type_name(&other)),
+                        ));
+                    }
+                }
+            }
+            JsonDeletion::Keys(keys)
+        }
+    }))
 }
 
 /// PostgreSQL's `json -> key` and `jsonb -> key`: the JSON text of the field

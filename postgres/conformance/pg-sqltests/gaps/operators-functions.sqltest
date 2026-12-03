@@ -972,7 +972,7 @@ test jsonb-set-operators {
 expect {
     {"a": 2}|{"a": 1, "b": 2}|{"b": 2}
 }
-@sqlstate 42883
+@sqlstate 42601
 expect @tursopg error {}
 
 # B-123: jsonb_typeof / jsonb_array_length
@@ -1169,20 +1169,6 @@ expect {
 }
 expect @tursopg {
     {"a": 1}{"b": 2}
-}
-
-# B-129: jsonb - removes a key
-# B-122 also uses -.
-@compat-gap "operator:jsonb - text"
-test jsonb-removes-a-key {
-    SELECT '{"a":1,"b":2}'::jsonb - 'a';
-}
-expect {
-    {"b": 2}
-}
-@sqlstate 42883
-expect @tursopg error {
-    operator does not exist: jsonb - text
 }
 
 # B-130: 16 nested scalar subqueries

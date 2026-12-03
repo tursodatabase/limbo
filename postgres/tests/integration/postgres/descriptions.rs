@@ -71,7 +71,7 @@ fn column_comments(conn: &Connection, relation: &str) -> Vec<String> {
 
 /// The result of `PRAGMA integrity_check`, which compares each index with
 /// its table. It runs as a statement of its own, with its own transaction.
-fn integrity_check(conn: &Connection) -> Vec<String> {
+pub(super) fn integrity_check(conn: &Connection) -> Vec<String> {
     conn.inner()
         .prepare_sqlite("PRAGMA integrity_check")
         .unwrap()
