@@ -858,21 +858,35 @@ fn foreign_key_target_problem<'a>(
         match schema.relation_kind(fk.parent_namespace, parent_table) {
             Some(RelationKind::Table) => {
                 let Some(found) = schema.get_btree_table(fk.parent_namespace, parent_table) else {
-                    return Some(VirtualTable(parent_table));
+                    return Some(VirtualTable {
+                        table: parent_table,
+                    });
                 };
                 existing_parent = found;
                 existing_parent.as_ref()
             }
-            Some(RelationKind::Index) => return Some(Index(parent_table)),
-            Some(RelationKind::View | RelationKind::MaterializedView | RelationKind::Sequence) => {
-                return Some(NotATable(parent_table));
+            Some(RelationKind::Index) => {
+                return Some(Index {
+                    index: parent_table,
+                })
             }
-            None => return Some(MissingTable(parent_table)),
+            Some(RelationKind::View | RelationKind::MaterializedView | RelationKind::Sequence) => {
+                return Some(ViewOrSequence {
+                    relation: parent_table,
+                });
+            }
+            None => {
+                return Some(MissingRelation {
+                    relation: parent_table,
+                })
+            }
         }
     };
     let parent_columns: Vec<&str> = if fk.parent_columns.is_empty() {
         if parent.primary_key_columns.is_empty() {
-            return Some(NoPrimaryKey(parent_table));
+            return Some(NoPrimaryKey {
+                table: parent_table,
+            });
         }
         parent
             .primary_key_columns
@@ -885,7 +899,7 @@ fn foreign_key_target_problem<'a>(
             .iter()
             .find(|name| parent.get_column(name).is_none())
         {
-            return Some(MissingColumn(missing));
+            return Some(MissingColumn { column: missing });
         }
         let repeats_a_column = fk.parent_columns.iter().enumerate().any(|(i, name)| {
             fk.parent_columns[..i]
@@ -903,10 +917,12 @@ fn foreign_key_target_problem<'a>(
         .iter()
         .any(|columns| same_column_set(columns, &parent_columns))
     {
-        return Some(NoUniqueConstraint(parent_table));
+        return Some(NoMatchingUniqueKey {
+            table: parent_table,
+        });
     }
-    // PostgreSQL looks for the unique constraint before it compares the
-    // column counts.
+    // PostgreSQL looks for the unique key before it compares the column
+    // counts.
     if parent_columns.len() != fk.child_columns.len() {
         return Some(ColumnCountMismatch);
     }
@@ -914,7 +930,9 @@ fn foreign_key_target_problem<'a>(
         .iter()
         .any(|columns| same_columns_in_same_order(columns, &parent_columns))
     {
-        return Some(ColumnsInOtherOrder(parent_table));
+        return Some(ColumnsInOtherOrder {
+            table: parent_table,
+        });
     }
     None
 }
