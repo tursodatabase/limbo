@@ -7208,21 +7208,79 @@ fn test_abandoned_commit_rolls_back_insert_with_injected_yield() {
     observer.close().unwrap();
 }
 
-/// `PRAGMA journal_mode=mvcc` installs the shared `MvStore` and demotes the
-/// connection in `Finalize`, then yields repeatedly while the store bootstraps
-/// (reparse, checkpoint, log recovery). If the statement is dropped while
-/// parked at one of those bootstrap yields, the abandonment guard must
-/// re-promote the connection and uninstall the un-bootstrapped store. Without
-/// the guard, `is_mvcc_bootstrap_connection` would stay set forever (silently
-/// bypassing MVCC) and other connections on the same `Database` could trip an
-/// assertion on the un-bootstrapped store (`global_header = None`) at commit.
-///
+#[test]
+fn journal_modes_stay_matched_until_detach() {
+    let main =
+        MvccTestDbNoConn::new_with_random_db_with_opts(DatabaseOpts::new().with_attach(true));
+    let aux = MvccTestDbNoConn::new_with_random_db_with_opts(DatabaseOpts::new().with_attach(true));
+    let conn = main.connect();
+    let peer = main.connect();
+    let aux_peer = aux.connect();
+    aux_peer.execute("CREATE TABLE t(x INTEGER)").unwrap();
+    conn.execute(format!("ATTACH '{}' AS aux", aux.path()))
+        .unwrap();
+
+    for handle in [&conn, &peer, &aux_peer] {
+        assert!(matches!(
+            handle.execute("PRAGMA journal_mode=wal"),
+            Err(LimboError::Busy)
+        ));
+    }
+    conn.execute("BEGIN; INSERT INTO aux.t VALUES(1); ROLLBACK")
+        .unwrap();
+    assert_eq!(
+        get_rows(&conn, "SELECT count(*) FROM aux.t")[0][0].as_int(),
+        Some(0)
+    );
+    conn.execute("DETACH aux").unwrap();
+    let closing = main.connect();
+    closing
+        .execute(format!("ATTACH '{}' AS aux", aux.path()))
+        .unwrap();
+    closing.close().unwrap();
+    aux_peer.execute("PRAGMA journal_mode=wal").unwrap();
+    peer.execute("PRAGMA journal_mode=wal").unwrap();
+}
+
+#[test]
+fn completed_analyze_releases_the_journal_mode() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn = db.connect();
+    let peer = db.connect();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    let mut analyze = conn.prepare("ANALYZE").unwrap();
+    analyze.run_ignore_rows().unwrap();
+    peer.execute("PRAGMA journal_mode=wal").unwrap();
+    drop(analyze);
+}
+
+#[test]
+fn journal_mode_change_waits_for_an_idle_transaction() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let reader = db.connect();
+    let switcher = db.connect();
+    switcher
+        .execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    for next_mode in ["wal", "mvcc"] {
+        switcher.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        reader.execute("BEGIN; SELECT * FROM t").unwrap();
+        let switch = format!("PRAGMA journal_mode={next_mode}");
+        assert!(matches!(switcher.execute(&switch), Err(LimboError::Busy)));
+        reader.execute("COMMIT").unwrap();
+        switcher.execute(&switch).unwrap();
+    }
+}
+
+/// A failed bootstrap can leave an MVCC header on disk. All live handles
+/// must wait for recovery on a fresh open.
 /// Gated on `io_memory_yield`: the test needs [`turso_core::MemoryYieldIO`] to defer
 /// completions so the bootstrap yields are observable. CI exercises it via the
 /// `--all-features` test job.
 #[cfg(feature = "io_memory_yield")]
 #[test]
-fn test_abandoned_journal_mode_mvcc_bootstrap_restores_connection() {
+fn test_abandoned_journal_mode_mvcc_bootstrap_requires_reopen() {
     let _ = tracing_subscriber::fmt::try_init();
     let temp_dir = tempfile::TempDir::new().unwrap();
     let path = temp_dir
@@ -7261,10 +7319,7 @@ fn test_abandoned_journal_mode_mvcc_bootstrap_restores_connection() {
     for _ in 0..10_000 {
         match stmt.step().unwrap() {
             StepResult::IO => {
-                // Once `Finalize` has run, the connection is demoted and the
-                // store is installed: we are now parked at a bootstrap yield.
-                // Abandon here, leaving the IO completion undriven.
-                if conn.is_mvcc_bootstrap_connection() {
+                if db.get_mv_store().is_some() {
                     reached_bootstrap_window = true;
                     break;
                 }
@@ -7276,25 +7331,24 @@ fn test_abandoned_journal_mode_mvcc_bootstrap_restores_connection() {
     }
     assert!(
         reached_bootstrap_window,
-        "expected to observe the demoted mid-bootstrap window",
+        "expected an I/O yield while bootstrapping MVCC",
     );
     assert!(
         db.get_mv_store().is_some(),
         "store should be installed during bootstrap",
     );
 
-    // Abandon the statement mid-bootstrap; dropping it drops the
-    // `MvccBootstrapGuard` held in its `active_op_state`.
+    assert!(matches!(conn.prepare("SELECT 1"), Err(LimboError::Busy)));
     drop(stmt);
-
-    assert!(
-        !conn.is_mvcc_bootstrap_connection(),
-        "abandonment guard must re-promote the connection",
-    );
-    assert!(
-        db.get_mv_store().is_none(),
-        "abandonment guard must uninstall the un-bootstrapped store",
-    );
+    assert!(db.get_mv_store().is_none());
+    assert!(matches!(
+        conn.prepare("SELECT 1"),
+        Err(LimboError::JournalModeUncertain)
+    ));
+    assert!(matches!(
+        db.connect(ConnectOpts::new(SessionRole::Superuser)),
+        Err(LimboError::JournalModeUncertain)
+    ));
 }
 
 /// `step_build_log_record` chunks the commit's write_set into batches of
@@ -12973,8 +13027,6 @@ fn test_switch_from_mvcc_to_wal_survives_power_loss() {
         .unwrap();
     conn.execute("INSERT INTO t VALUES (1, 'a')").unwrap();
     conn.execute("PRAGMA journal_mode = 'wal'").unwrap();
-    // This checkpoint fsyncs the database file, so the WAL-mode header becomes durable.
-    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
 
     assert_eq!(
         io.durable_files()[db_path][18..20],

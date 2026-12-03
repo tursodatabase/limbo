@@ -322,6 +322,8 @@ Turso supports WAL (Write-Ahead Logging) mode. Rollback journal modes (DELETE, T
 PRAGMA journal_mode = mvcc;
 ```
 
+A mode change needs exclusive access to the database. Finish active statements and transactions, and detach any databases that share the connection before retrying a busy mode change. If a mode change stops after it starts writing the database header, the engine reports an uncertain journal mode. Drop all statements, connections, and database handles for the file. Reopen it and check `PRAGMA journal_mode` before resuming work.
+
 When MVCC mode is active, you can use `BEGIN CONCURRENT` for optimistic concurrent write transactions. See [Transactions](/docs/sql-reference/statements/transactions#begin-concurrent) for details.
 </Info>
 

@@ -812,6 +812,7 @@ pub struct Database<
     F: alloc::ConcurrentAllocator = alloc::DynAllocator,
 > {
     pub(crate) mv_store: ArcSwapOption<mvcc::MvStore<mvcc::MvccClock, A>>,
+    journal_mode_lock: Arc<crate::storage::wal::TursoRwLock>,
     pub(crate) allocators: DatabaseAllocators<A, F>,
     pub(crate) schema: Arc<Mutex<Arc<Schema>>>,
     /// The ranks of the enum types of this database, shared by all of its
@@ -929,7 +930,77 @@ impl<A: alloc::ConcurrentAllocator, F: alloc::ConcurrentAllocator> Drop for Data
     }
 }
 
+pub(crate) struct JournalModeReadGuard(Arc<crate::storage::wal::TursoRwLock>);
+
+impl Drop for JournalModeReadGuard {
+    fn drop(&mut self) {
+        self.0.unlock();
+    }
+}
+
+pub(crate) struct JournalModeTransition {
+    db: Arc<Database>,
+    pub(crate) header_write_started: bool,
+}
+
+impl Drop for JournalModeTransition {
+    fn drop(&mut self) {
+        if self.header_write_started {
+            self.db.journal_mode_lock.set_value_exclusive(1);
+        }
+        self.db.journal_mode_lock.unlock();
+    }
+}
+
 impl Database {
+    pub(crate) fn pin_journal_mode(self: &Arc<Self>) -> Result<JournalModeReadGuard> {
+        if !self.journal_mode_lock.read() {
+            return Err(LimboError::Busy);
+        }
+        let guard = JournalModeReadGuard(self.journal_mode_lock.clone());
+        self.require_finished_journal_mode()?;
+        Ok(guard)
+    }
+
+    pub(crate) fn begin_journal_mode_transition(self: &Arc<Self>) -> Result<JournalModeTransition> {
+        if !self.journal_mode_lock.write() {
+            return Err(LimboError::Busy);
+        }
+        let guard = JournalModeTransition {
+            db: self.clone(),
+            header_write_started: false,
+        };
+        self.require_finished_journal_mode()?;
+        Ok(guard)
+    }
+
+    pub(crate) fn require_finished_journal_mode(&self) -> Result<()> {
+        if self.journal_mode_lock.get_value() != 0 {
+            return Err(LimboError::JournalModeUncertain);
+        }
+        Ok(())
+    }
+
+    /// Only this private connection may run SQL while the new MVCC store is
+    /// being initialized. The caller's public connection stays locked out.
+    pub(crate) fn journal_mode_bootstrap_connection(
+        self: &Arc<Self>,
+        source: &Connection,
+    ) -> Result<Arc<Connection>> {
+        let bootstrap = self.new_connection(
+            source.current_role(),
+            true,
+            source.get_pager(),
+            source.encryption_key.clone(),
+            source.get_cache_size(),
+            ConnectionContext::default(),
+        )?;
+        *bootstrap.schema.write() = source.schema.read().clone();
+        bootstrap.syms.write().extend(&source.syms.read());
+        bootstrap.set_sync_mode(source.get_sync_mode());
+        Ok(bootstrap)
+    }
+
     /// Returns true if this database is backed by MemoryIO.
     pub fn is_in_memory_db(&self) -> bool {
         is_memory_like(&self.path)
@@ -988,6 +1059,7 @@ impl Database {
 
         let enum_ranks = Arc::new(crate::type_ordering::EnumRanks::default());
         let db = Database {
+            journal_mode_lock: Arc::new(crate::storage::wal::TursoRwLock::new()),
             mv_store,
             allocators,
             path,
@@ -2947,6 +3019,7 @@ impl Database {
         pager: Option<Arc<Pager>>,
         stats: StatsRefresh,
     ) -> Result<Arc<Connection>> {
+        let _mode = self.pin_journal_mode()?;
         let ConnectOpts {
             encryption_key,
             page_codec,
@@ -3120,6 +3193,7 @@ impl Database {
             progress_handler: ProgressHandler::new(),
             query_timeout_ms: AtomicU64::new(0),
             interrupt_requested: AtomicBool::new(false),
+            private_mvcc_bootstrap: is_mvcc_bootstrap_connection,
             is_mvcc_bootstrap_connection: AtomicBool::new(is_mvcc_bootstrap_connection),
             full_column_names: AtomicBool::new(false),
             short_column_names: AtomicBool::new(true),
@@ -4248,7 +4322,14 @@ fn journal_mode_mvcc_pragma() -> ast::Stmt {
     }
 }
 
+/// Keeps both files in the same journal mode until DETACH.
+pub struct AttachedJournalModes {
+    pub(crate) _main: JournalModeReadGuard,
+    pub(crate) _attached: JournalModeReadGuard,
+}
+
 pub(crate) struct AttachedDatabase {
+    pub(crate) journal_modes: Option<Arc<AttachedJournalModes>>,
     pub(crate) db: Arc<Database>,
     pub(crate) pager: Arc<Pager>,
     pub(crate) sync_mode: SyncMode,
@@ -4279,11 +4360,17 @@ impl DatabaseCatalog {
         self.index_to_data.get(idx).map(|entry| entry.pager.clone())
     }
 
-    pub(crate) fn insert(&mut self, db: Arc<Database>, pager: Arc<Pager>) -> usize {
+    pub(crate) fn insert(
+        &mut self,
+        db: Arc<Database>,
+        pager: Arc<Pager>,
+        journal_modes: Arc<AttachedJournalModes>,
+    ) -> usize {
         let idx = self.allocate_index();
         self.index_to_data.insert(
             idx,
             AttachedDatabase {
+                journal_modes: Some(journal_modes),
                 db,
                 pager,
                 sync_mode: SyncMode::Full,

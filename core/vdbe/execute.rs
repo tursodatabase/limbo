@@ -19355,6 +19355,8 @@ pub enum OpJournalModeSubState {
     UpdateHeader,
     /// Write page 1 to disk
     WritePage,
+    /// Sync the changed header before reporting the new journal mode.
+    SyncHeader,
     /// Finalize - clear cache and setup new mode
     Finalize,
     /// Bootstrap the MV store after switching to MVCC mode
@@ -19375,11 +19377,11 @@ pub struct OpJournalModeState {
     pub bootstrap_state: BootstrapState,
     /// Page reference for writing header
     pub page_ref: Option<PageRef>,
-    /// Abandonment guard for the WAL→MVCC switch. Armed in `Finalize` once the
-    /// store is installed and the connection demoted; disarmed only on
-    /// successful bootstrap. If the statement is reset/dropped while parked at a
-    /// bootstrap yield, dropping this guard restores in-memory state.
+    /// Owns the private bootstrap connection and rolls back an unfinished store installation.
     pub bootstrap_guard: Option<MvccBootstrapGuard>,
+    pub(super) journal_transition: Option<crate::database::JournalModeTransition>,
+    /// Keep checking the VFS result even if the caller took the statement's wait handle.
+    header_wait: Option<Completion>,
 }
 
 impl OpJournalModeState {
@@ -19395,15 +19397,7 @@ impl OpJournalModeState {
     }
 }
 
-/// Restores in-memory MVCC state if a `PRAGMA journal_mode=mvcc` bootstrap is
-/// abandoned (statement reset/dropped) or errors after the connection has been
-/// demoted and the shared `MvStore` installed.
-///
-/// Without this, `ProgramState::reset()` would clear `active_op_state` while
-/// leaving `is_mvcc_bootstrap_connection` set forever (silently bypassing MVCC)
-/// and the DB-wide `mv_store` installed but un-bootstrapped (`global_header =
-/// None`), which other connections can trip an assertion on at commit. Mirrors
-/// `MvccVacuumGuard` in `vacuum.rs`.
+/// Uninstalls the partial store if bootstrap fails or its statement is reset.
 pub struct MvccBootstrapGuard {
     connection: Arc<Connection>,
     completed: bool,
@@ -19426,15 +19420,6 @@ impl Drop for MvccBootstrapGuard {
     fn drop(&mut self) {
         if self.completed {
             return;
-        }
-        // Bootstrap did not finish: re-promote the connection if it is still
-        // demoted (bootstrap promotes itself only at `Recover`) and uninstall
-        // the un-bootstrapped store so neither this connection nor others on
-        // the same `Database` observe a demoted-but-unbootstrapped MVCC store.
-        // The on-disk header already reads MVCC, so the database recovers on
-        // the next fresh open via the regular MVCC bootstrap path.
-        if self.connection.is_mvcc_bootstrap_connection() {
-            self.connection.promote_to_regular_connection();
         }
         self.connection.db.mv_store.store(None);
     }
@@ -19475,6 +19460,17 @@ fn op_journal_mode_inner(
     load_insn!(JournalMode { db, dest, new_mode }, insn);
     let pager = connection.get_pager_from_database_index(db)?;
     let pager = &pager;
+
+    if let Some(wait) = &state.active_op_state.journal_mode().header_wait {
+        if let Some(error) = wait.get_error() {
+            return Err(LimboError::from(error).into());
+        }
+        if !wait.finished() {
+            let wait = wait.clone();
+            return Ok(state.suspend_on_io(IOCompletions(wait)));
+        }
+        state.active_op_state.journal_mode().header_wait = None;
+    }
 
     loop {
         match state.active_op_state.journal_mode().sub_state {
@@ -19530,6 +19526,21 @@ fn op_journal_mode_inner(
                     return Ok(InsnFunctionStepResult::Step);
                 }
 
+                if state
+                    .active_op_state
+                    .journal_mode()
+                    .journal_transition
+                    .is_none()
+                {
+                    // A query or a no-op mode assignment can share the read pin.
+                    // A real change needs every other statement to finish. Read
+                    // the header again after exchanging the locks.
+                    state.journal_mode_pin = None;
+                    state.active_op_state.journal_mode().journal_transition =
+                        Some(connection.db.begin_journal_mode_transition()?);
+                    continue;
+                }
+
                 // SQLite refuses this too. Switching to MVCC inside the user's
                 // transaction wrote to the MVCC log before the MVCC metadata
                 // table existed. After the user's COMMIT or ROLLBACK, the
@@ -19545,6 +19556,15 @@ fn op_journal_mode_inner(
                     ))
                     .into());
                 }
+
+                // An explicit transaction can retain its read mark between
+                // statements, even after every WAL frame has been backfilled.
+                let wal = connection.db.shared_wal.read();
+                if !wal.runtime.vacuum_lock.write() {
+                    return Err(LimboError::Busy.into());
+                }
+                wal.runtime.vacuum_lock.unlock();
+                drop(wal);
 
                 // Check if database is readonly - cannot change journal mode on readonly databases
                 if connection.is_readonly(*db) {
@@ -19673,6 +19693,13 @@ fn op_journal_mode_inner(
                     crate::storage::pager::HeaderRefMut::from_pager(pager)
                 );
 
+                state
+                    .active_op_state
+                    .journal_mode()
+                    .journal_transition
+                    .as_mut()
+                    .expect("mode change holds the exclusive journal lock")
+                    .header_write_started = true;
                 // Update the header version
                 {
                     let header = header_ref.borrow_mut();
@@ -19694,9 +19721,29 @@ fn op_journal_mode_inner(
                     .page_ref
                     .as_ref()
                     .expect("page_ref should be set");
-                let completion = begin_write_btree_page(pager, page, None)?;
+                // The caller can take the completion and drop every SQL handle
+                // before the VFS writes page 1. Keep the old Database registered
+                // until the write finishes, so a fresh open cannot race it.
+                let (wait, finish) = journal_header_wait(connection);
+                let mut group = crate::io::CompletionGroup::new(finish);
+                let _write = begin_write_btree_page(pager, page, Some(&mut group))?;
+                let _submitted = group.build();
+                let op = state.active_op_state.journal_mode();
+                op.header_wait = Some(wait.clone());
+                op.sub_state = OpJournalModeSubState::SyncHeader;
+                return Ok(state.suspend_on_io(IOCompletions(wait)));
+            }
+
+            OpJournalModeSubState::SyncHeader => {
                 state.active_op_state.journal_mode().sub_state = OpJournalModeSubState::Finalize;
-                return Ok(state.suspend_on_io(IOCompletions(completion)));
+                if connection.get_sync_mode() != crate::SyncMode::Off {
+                    let (wait, finish) = journal_header_wait(connection);
+                    let _submitted = pager
+                        .db_file
+                        .sync(Completion::new_sync(finish), pager.get_sync_type())?;
+                    state.active_op_state.journal_mode().header_wait = Some(wait.clone());
+                    return Ok(state.suspend_on_io(IOCompletions(wait)));
+                }
             }
 
             OpJournalModeSubState::Finalize => {
@@ -19722,12 +19769,11 @@ fn op_journal_mode_inner(
                         connection.db.allocators.mv_store.clone(),
                         connection.db.experimental_mvcc_passive_checkpoint_enabled(),
                     )?;
-                    // Arm the abandonment guard *before* the irreversible
-                    // store install + demote so a reset/drop at any subsequent
-                    // bootstrap yield restores in-memory state.
-                    let guard = MvccBootstrapGuard::new(connection.clone());
+                    let bootstrap = connection
+                        .db
+                        .journal_mode_bootstrap_connection(connection)?;
+                    let guard = MvccBootstrapGuard::new(bootstrap);
                     connection.db.mv_store.store(Some(mv_store.clone()));
-                    connection.demote_to_mvcc_connection();
                     state.active_op_state.journal_mode().bootstrap_guard = Some(guard);
                     state.active_op_state.journal_mode().bootstrap_state =
                         BootstrapState::default();
@@ -19739,6 +19785,14 @@ fn op_journal_mode_inner(
                 if matches!(new_mode, journal_mode::JournalMode::Wal) {
                     connection.db.mv_store.store(None);
                 }
+
+                state
+                    .active_op_state
+                    .journal_mode()
+                    .journal_transition
+                    .as_mut()
+                    .expect("mode change holds the exclusive journal lock")
+                    .header_write_started = false;
 
                 // Return result
                 let ret: &'static str = new_mode.into();
@@ -19756,12 +19810,15 @@ fn op_journal_mode_inner(
                     )
                     .into());
                 };
+                let op = state.active_op_state.journal_mode();
+                let bootstrap = &op
+                    .bootstrap_guard
+                    .as_ref()
+                    .expect("bootstrap in progress")
+                    .connection;
                 return_if_io!(
                     state,
-                    mv_store.bootstrap_nonblock(
-                        connection,
-                        &mut state.active_op_state.journal_mode().bootstrap_state
-                    )
+                    mv_store.bootstrap_nonblock(bootstrap, &mut op.bootstrap_state)
                 );
 
                 // Bootstrap finished: disarm the abandonment guard so it does
@@ -19775,6 +19832,14 @@ fn op_journal_mode_inner(
                     guard.complete();
                 }
 
+                connection.maybe_update_schema();
+                state
+                    .active_op_state
+                    .journal_mode()
+                    .journal_transition
+                    .as_mut()
+                    .expect("mode change holds the exclusive journal lock")
+                    .header_write_started = false;
                 let ret: &'static str = journal_mode::JournalMode::Mvcc.into();
                 state.registers.set_text(*dest, Text::new(ret))?;
                 state.pc += 1;
@@ -19783,6 +19848,26 @@ fn op_journal_mode_inner(
             }
         }
     }
+}
+
+/// Cancelling the public wait does not cancel submitted disk I/O. The VFS callback
+/// keeps the old database registered until the write or sync actually completes.
+fn journal_header_wait(
+    connection: &Connection,
+) -> (
+    Completion,
+    impl Fn(std::result::Result<i32, crate::CompletionError>) + Send + Sync + 'static,
+) {
+    let wait = Completion::new_sync(|_| {});
+    let notify = wait.clone();
+    let pending_db = crate::sync::Mutex::new(Some(connection.db.clone()));
+    (wait, move |result| {
+        pending_db.lock().take();
+        match result {
+            Ok(bytes) => notify.complete(bytes),
+            Err(error) => notify.error(error),
+        }
+    })
 }
 
 pub fn op_filter(

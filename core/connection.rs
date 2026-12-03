@@ -531,6 +531,7 @@ pub struct Connection {
     pub(super) interrupt_requested: AtomicBool,
     /// Whether this is an internal connection used for MVCC bootstrap
     pub(super) is_mvcc_bootstrap_connection: AtomicBool,
+    pub(crate) private_mvcc_bootstrap: bool,
     /// Whether pragma foreign_keys=ON for this connection
     pub(super) fk_pragma: AtomicBool,
     /// The namespace whose objects this connection is dropping one statement
@@ -1051,6 +1052,7 @@ impl Connection {
         input: &str,
         origin: StatementOrigin,
     ) -> Result<(Program, Arc<Pager>, QueryMode)> {
+        let _mode = self.pin_sql_journal_mode()?;
         self.maybe_update_schema();
 
         let syms = self.syms.read();
@@ -1242,7 +1244,16 @@ impl Connection {
         result
     }
 
-    /// Whether this is an internal connection used for MVCC bootstrap
+    pub(crate) fn pin_sql_journal_mode(
+        &self,
+    ) -> Result<Option<crate::database::JournalModeReadGuard>> {
+        if self.private_mvcc_bootstrap {
+            return Ok(None);
+        }
+        self.db.pin_journal_mode().map(Some)
+    }
+
+    /// Whether this is an internal connection used for MVCC bootstrap.
     pub fn is_mvcc_bootstrap_connection(&self) -> bool {
         self.is_mvcc_bootstrap_connection.load(Ordering::SeqCst)
     }
@@ -2173,6 +2184,7 @@ impl Connection {
         if self.is_closed() {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
+        let _mode = self.db.pin_journal_mode()?;
         let pager = self.pager.load();
         pager.io.block(|| pager.cacheflush())
     }
@@ -2188,6 +2200,7 @@ impl Connection {
         // while statements are active — same rule as PRAGMA wal_checkpoint.
         // The guard also rejects new statements until the checkpoint finishes
         // and cleans up pager checkpoint state if we bail out mid-flight.
+        let _mode = self.db.pin_journal_mode()?;
         let _checkpoint_guard = self.begin_explicit_checkpoint(self.pager.load().clone(), false)?;
         if let Some(mv_store) = self.mv_store().as_ref() {
             let mode = if self.experimental_mvcc_passive_checkpoint_enabled() {
@@ -2266,13 +2279,13 @@ impl Connection {
                 } else {
                     pager.rollback_tx(self);
                 }
-                // Roll back all attached DB transactions regardless of main
-                // DB mode — a :memory: attached DB may use WAL even when the
-                // main DB uses MVCC.
-                self.rollback_attached_mvcc_txs(false);
-                self.rollback_attached_wal_txns();
                 self.set_tx_state(TransactionState::None);
             }
+        }
+        self.rollback_attached_mvcc_txs(false);
+        self.rollback_attached_wal_txns();
+        if !self.has_active_root_statement() {
+            self.release_closed_attachment_pins();
         }
         self.index_methods_on_transaction_rolled_back();
         self.clear_mvcc_log_meta();
@@ -2289,11 +2302,20 @@ impl Connection {
             && !is_memory_db
             && should_checkpoint_on_close
         {
-            self.pager
-                .load()
-                .checkpoint_shutdown(self.wal_auto_actions(), self.get_sync_mode())?;
+            if let Ok(_mode) = self.db.pin_journal_mode() {
+                self.pager
+                    .load()
+                    .checkpoint_shutdown(self.wal_auto_actions(), self.get_sync_mode())?;
+            }
         };
         Ok(())
+    }
+
+    /// A parked statement can still need the attached pagers to finish cleanup.
+    pub(crate) fn release_closed_attachment_pins(&self) {
+        for entry in self.attached_databases.write().index_to_data.values_mut() {
+            entry.journal_modes.take();
+        }
     }
 
     /// Disable every automatic WAL maintenance action for this connection
