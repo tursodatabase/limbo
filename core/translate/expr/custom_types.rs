@@ -408,7 +408,7 @@ pub(crate) fn translate_untyped_operand_as(
     let constant_span = (!program.constant_span_is_open()).then(|| program.constant_span_start());
     translate_expr(program, referenced_tables, operand, reg, resolver)?;
     emit_untyped_operand_store(program, resolved, reg, resolver)?;
-    emit_decode(program, resolved, reg, resolver)?;
+    emit_expression_form(program, resolved, reg, resolver)?;
     if let Some(span) = constant_span {
         program.constant_span_end(span);
     }
@@ -585,7 +585,7 @@ pub(crate) fn emit_dml_expr_index_value(
 /// Every code path that surfaces a stored column value to the user — SELECT,
 /// RETURNING, trigger OLD/NEW — should go through this function so decode
 /// logic lives in one place.
-pub(crate) fn emit_user_facing_column_value(
+pub(crate) fn emit_column_expression_form(
     program: &mut ProgramBuilder,
     source_reg: usize,
     dest_reg: usize,
@@ -606,7 +606,7 @@ pub(crate) fn emit_user_facing_column_value(
         return emit_array_decode(program, dest_reg, column, resolver);
     }
     if let Ok(Some(resolved)) = resolver.schema().resolve_type(&column.ty_str, is_strict) {
-        emit_decode(program, &resolved, dest_reg, resolver)?;
+        emit_expression_form(program, &resolved, dest_reg, resolver)?;
     }
     Ok(())
 }
@@ -614,7 +614,7 @@ pub(crate) fn emit_user_facing_column_value(
 /// Emits the DECODE of each of `resolved`'s types on the stored value in
 /// `reg`, which turns it into the value a column of the type reads back. NULL
 /// is left as it is.
-pub(crate) fn emit_decode(
+pub(crate) fn emit_expression_form(
     program: &mut ProgramBuilder,
     resolved: &ResolvedType,
     reg: usize,
@@ -1023,7 +1023,7 @@ pub(crate) fn emit_trigger_decode_registers(
                 return Ok(source_regs(i));
             }
             let decoded_reg = program.alloc_register();
-            emit_user_facing_column_value(
+            emit_column_expression_form(
                 program,
                 source_regs(i),
                 decoded_reg,
@@ -1069,7 +1069,7 @@ pub(crate) fn emit_constraint_values_decode(
             continue;
         }
         let decoded_reg = program.alloc_register();
-        emit_user_facing_column_value(
+        emit_column_expression_form(
             program,
             info.violation_regs[i],
             decoded_reg,
