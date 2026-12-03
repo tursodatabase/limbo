@@ -343,6 +343,19 @@ expect {
     3.12
 }
 
+# The row that a BEFORE INSERT trigger reads has the types of the columns, as
+# the row that the statement writes: 2.6 becomes 3 in an int column.
+@setup test_assign
+test insert-trigger-reads-rounded-integer {
+    CREATE TABLE t (a int, b int);
+    CREATE TRIGGER t_set_a BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('a', 'new.b * 10');
+    INSERT INTO t VALUES (1, 2.6);
+    SELECT a, b FROM t;
+}
+expect {
+    30|3
+}
+
 @setup test_assign
 test insert-trigger-reads-rounded-numeric {
     CREATE TABLE t (a int, n numeric(10, 2));

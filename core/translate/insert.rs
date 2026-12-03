@@ -648,6 +648,7 @@ pub fn translate_insert(
             resolver,
             &insertion,
             &btree_table,
+            &ctx.value_sources,
             has_user_provided_rowid,
         )?;
         // Determine the conflict resolution to propagate to triggers:
@@ -1182,12 +1183,14 @@ pub fn translate_insert(
 }
 
 /// Builds the row that BEFORE INSERT triggers see as NEW, in registers of its own, and returns
-/// the register of each column followed by the register of the rowid.
+/// the register of each column followed by the register of the rowid. `value_sources` has the
+/// sources of the values of the statement, in their order.
 fn emit_new_row_for_before_triggers(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     insertion: &Insertion,
     table: &Arc<BTreeTable>,
+    value_sources: &[crate::dialect::CastSource],
     has_user_provided_rowid: bool,
 ) -> Result<Vec<usize>> {
     let column_count = insertion.col_mappings.len();
@@ -1228,6 +1231,13 @@ fn emit_new_row_for_before_triggers(
         extra_amount: insertion.num_non_virtual_cols - 1,
     });
     let layout = table.column_layout()?;
+    // The conversion of a STRICT table depends on the source of each value, as
+    // for the row that the statement writes: PostgreSQL rounds 2.6 to 3 for an
+    // int column.
+    let sources = match table.is_strict {
+        true => insert_value_sources(insertion, value_sources, resolver),
+        false => Vec::new(),
+    };
     emit_input_conversion(
         program,
         resolver,
@@ -1235,7 +1245,7 @@ fn emit_new_row_for_before_triggers(
         new_first_col_reg,
         &layout,
         StatementValues::of_insert(program),
-        &[],
+        &sources,
     )?;
     let given_columns: ColumnMask = table
         .columns()
