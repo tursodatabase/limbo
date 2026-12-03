@@ -94,8 +94,8 @@ fn check_json_syntax(text: &str) -> Result<()> {
 ///
 /// Older versions stored a jsonb value in the binary form of SQLite's
 /// jsonb(), as the jsonb of core does. The frontend does not convert that
-/// form: such a value fails with 0A000 instead of being read as something
-/// else. That is a choice. jsonb columns are custom types, which are an
+/// form: writing such a value fails with 0A000, and reading a stored one gives
+/// its bytes. That is a choice. jsonb columns are custom types, which are an
 /// experimental feature, so a file that has them need not open in a newer
 /// version.
 #[derive(Debug)]
@@ -125,8 +125,8 @@ impl Type for Jsonb {
         Some(Conversion::Function(jsonb_encode))
     }
 
-    fn decode(&self) -> Option<Conversion> {
-        Some(Conversion::Function(jsonb_decode))
+    fn representation(&self) -> Representation {
+        Representation::Encoded
     }
 
     fn reads_as(&self) -> Option<StorageClass> {
@@ -156,15 +156,6 @@ fn jsonb_encode(value: &Value, _params: &[Value]) -> Result<Value> {
         Value::Null => Ok(Value::Null),
         Value::Blob(_) => Err(binary_jsonb()),
         other => jsonb_input(&other.to_string()),
-    }
-}
-
-/// Reads a stored jsonb value, which is already in the form jsonb_out
-/// writes.
-fn jsonb_decode(value: &Value, _params: &[Value]) -> Result<Value> {
-    match value {
-        Value::Blob(_) => Err(binary_jsonb()),
-        other => Ok(other.clone()),
     }
 }
 
