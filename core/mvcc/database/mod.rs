@@ -12,6 +12,7 @@ use crate::mvcc::yield_points::{inject_transition_failure, inject_transition_yie
 use crate::namespace::NamespaceId;
 use crate::schema::{Schema, Sequence, Table};
 use crate::skiplist::comparator::BasicComparator;
+use crate::skiplist::equivalent::{Comparable, Equivalent};
 use crate::skiplist::map::Entry;
 use crate::skiplist::SkipMap;
 use crate::state_machine::StateMachine;
@@ -447,7 +448,8 @@ impl Ord for SortableIndexKey {
 }
 
 /// An index key that a loop compares with many keys of the same index. A cursor that passes
-/// many MvStore entries compares each of them with one B-tree key.
+/// many MvStore entries compares each of them with one B-tree key. A lookup in an
+/// [`IndexRowsMap`] compares each key on its path with the key that it looks for.
 ///
 /// [`SortableIndexKey::compare`] reads the first integer and the metadata of the key that
 /// comes first for each comparison. The probe reads them once, so that each comparison reads
@@ -478,6 +480,24 @@ impl<'k> IndexKeyProbe<'k> {
         self.key
             .compare_columns(other)
             .expect("Failed to compare IndexKeys")
+    }
+}
+
+/// Lets [`SkipMap::get`] look up an index key with a probe. The result is the same as the
+/// lookup with the key.
+impl Equivalent<IndexKeyProbe<'_>> for Arc<SortableIndexKey> {
+    #[inline]
+    fn equivalent(&self, probe: &IndexKeyProbe<'_>) -> bool {
+        **self == *probe.key
+    }
+}
+
+impl Comparable<IndexKeyProbe<'_>> for Arc<SortableIndexKey> {
+    /// `Ord` makes this the reverse of the order of the probe relative to the map key.
+    #[inline]
+    #[turso_macros::spec(ensures: |out| *out == (**self).cmp(probe.key))]
+    fn compare(&self, probe: &IndexKeyProbe<'_>) -> std::cmp::Ordering {
+        probe.cmp(self).reverse()
     }
 }
 
@@ -5831,8 +5851,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 let RowKey::Record(sortable_key) = id.row_id.clone() else {
                     panic!("Index deletes must have a record row_id");
                 };
+                let probe = IndexKeyProbe::new(&sortable_key);
                 loop {
-                    let row_versions_entry = if let Some(entry) = rows.get(&sortable_key) {
+                    let row_versions_entry = if let Some(entry) = rows.get(&probe) {
                         entry
                     } else if btree_record.is_some() {
                         self.get_or_create_index_key_entry(rows, sortable_key.clone())?
@@ -6034,7 +6055,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 let RowKey::Record(sortable_key) = &id.row_id else {
                     panic!("Index reads must have a record row_id");
                 };
-                let row_versions_opt = rows.get(sortable_key);
+                let row_versions_opt = rows.get(&IndexKeyProbe::new(sortable_key));
                 if let Some(ref row_versions) = row_versions_opt {
                     let row_versions = row_versions.value().read();
                     if let Some(rv) = row_versions
@@ -6249,7 +6270,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     return Ok(true);
                 };
                 let index_rows = index_rows.value();
-                let Some(versions) = index_rows.get(record.as_ref()) else {
+                let Some(versions) = index_rows.get(&IndexKeyProbe::new(record.as_ref())) else {
                     // No MVCC version -> B-tree is valid
                     return Ok(true);
                 };
@@ -8869,7 +8890,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         arc: &RowVersions<A>,
     ) -> bool {
         index
-            .get(key)
+            .get(&IndexKeyProbe::new(key))
             .is_some_and(|entry| Arc::ptr_eq(entry.value(), arc))
     }
 

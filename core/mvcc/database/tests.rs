@@ -299,7 +299,7 @@ fn index_key_payload_allocation_uses_passed_allocator() {
 /// `compare_immutable` on the decoded values, for integers of every serial
 /// type, for texts of one-byte and two-byte serial types, for values of
 /// different kinds, for both sort orders, for another collation and for
-/// keys of different lengths.
+/// keys of different lengths. An `IndexKeyProbe` gives the same order.
 #[test]
 fn index_key_order_matches_compare_immutable() {
     use crate::ast::SortOrder;
@@ -378,6 +378,22 @@ fn index_key_order_matches_compare_immutable() {
         )
     };
 
+    // A probe gives the order of its key. A key of an index map gives the reverse order
+    // relative to the probe, and is equivalent to the probe when the keys are equal.
+    let assert_probe_order = |lhs: &SortableIndexKey, rhs: &SortableIndexKey| {
+        let order = expected(lhs, rhs);
+        assert_eq!(IndexKeyProbe::new(lhs).cmp(rhs), order);
+        let map_key = Arc::new(rhs.clone());
+        assert_eq!(
+            Comparable::compare(&map_key, &IndexKeyProbe::new(lhs)),
+            order.reverse()
+        );
+        assert_eq!(
+            Equivalent::equivalent(&map_key, &IndexKeyProbe::new(lhs)),
+            order.is_eq()
+        );
+    };
+
     for (first_order, second_order, collation) in [
         (SortOrder::Asc, SortOrder::Asc, CollationSeq::BINARY),
         (SortOrder::Asc, SortOrder::Desc, CollationSeq::BINARY),
@@ -396,11 +412,14 @@ fn index_key_order_matches_compare_immutable() {
                     let rhs = key(&[b.clone(), Value::from_i64(b_second)], &full);
                     assert_eq!(lhs.cmp(&rhs), expected(&lhs, &rhs), "{a:?} {b:?}");
                     assert_eq!(lhs == rhs, expected(&lhs, &rhs).is_eq());
+                    assert_probe_order(&lhs, &rhs);
                 }
                 let lhs = key(&[a.clone()], &prefix);
                 let rhs = key(&[b.clone(), Value::build_text("x")], &full);
                 assert_eq!(lhs.cmp(&rhs), expected(&lhs, &rhs), "{a:?} {b:?}");
                 assert_eq!(rhs.cmp(&lhs), expected(&rhs, &lhs), "{a:?} {b:?}");
+                assert_probe_order(&lhs, &rhs);
+                assert_probe_order(&rhs, &lhs);
             }
         }
     }
