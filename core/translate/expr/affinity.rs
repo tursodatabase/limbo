@@ -98,17 +98,18 @@ pub(crate) fn get_expr_affinity(expr: &ast::Expr, metadata: &impl ExprProperties
             subquery_id,
             query_type:
                 ast::SubqueryType::RowValue {
-                    result_reg_start,
                     num_regs: 1,
+                    column,
                     ..
                 },
             lhs: _lhs,
             not_in: _not_in,
         } => metadata
-            .subquery_affinity(*subquery_id, *result_reg_start)
+            .subquery_affinity(*subquery_id, *column)
             .unwrap_or(Affinity::None),
         ast::Expr::Between { .. }
         | ast::Expr::Binary(..)
+        | ast::Expr::AggregateOfEnclosingQuery { .. }
         | ast::Expr::Case { .. }
         | ast::Expr::DoublyQualified(..)
         | ast::Expr::Exists(_)
@@ -159,8 +160,11 @@ pub(crate) fn expr_data_type(expr: &ast::Expr, metadata: &impl ExprProperties) -
         ast::Expr::Binary(_, ast::Operator::Concat, _) => {
             StorageClassMask::TEXT | StorageClassMask::BLOB
         }
+        // SQLite's sqlite3ExprDataType gives TK_AGG_FUNCTION every class, as
+        // TK_FUNCTION.
         ast::Expr::FunctionCall { .. }
         | ast::Expr::FunctionCallStar { .. }
+        | ast::Expr::AggregateOfEnclosingQuery { .. }
         | ast::Expr::MergedColumn(_)
         | ast::Expr::Variable(_) => StorageClassMask::all(),
         ast::Expr::Column { .. }

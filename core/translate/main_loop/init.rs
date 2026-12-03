@@ -614,6 +614,7 @@ fn right_join_metadata(
         ephemeral: true,
         has_rowid: false,
         where_clause: None,
+        prefilter: None,
         index_method: None,
         on_conflict: None,
         constraint_name: None,

@@ -387,14 +387,14 @@ pub(crate) fn type_of(expr: &ast::Expr, env: &TypeEnv) -> ExprType {
             env,
         ),
         ast::Expr::FunctionCall { name, args, .. } => function_type(name, args, env),
+        ast::Expr::AggregateOfEnclosingQuery { call, .. } => type_of(call, env),
         ast::Expr::SubqueryResult {
             subquery_id,
-            query_type:
-                ast::SubqueryType::RowValue {
-                    result_reg_start,
-                    num_regs: 1,
-                    ..
-                },
+            query_type: ast::SubqueryType::RowValue {
+                num_regs: 1,
+                column,
+                ..
+            },
             ..
         } => {
             let Some(resolver) = env.resolver() else {
@@ -403,7 +403,7 @@ pub(crate) fn type_of(expr: &ast::Expr, env: &TypeEnv) -> ExprType {
             let Some(subquery) = resolver.row_value_subqueries.get(*subquery_id) else {
                 return ExprType::Unknown;
             };
-            match subquery.column(*result_reg_start) {
+            match subquery.column(*column) {
                 Some(column) => column.expr_type.clone(),
                 None => ExprType::Unknown,
             }
@@ -460,7 +460,8 @@ pub(crate) fn type_of(expr: &ast::Expr, env: &TypeEnv) -> ExprType {
             type_name: None, ..
         } => affinity_type(expr, env),
         ast::Expr::Id(name) | ast::Expr::Name(name) => env.name_type(name.as_str()),
-        // Not bound or planned yet: subqueries and `DEFAULT`.
+        // A name or a subquery that is not bound yet, and `DEFAULT`, which is
+        // not bound.
         ast::Expr::Qualified(..)
         | ast::Expr::DoublyQualified(..)
         | ast::Expr::Subquery(_)

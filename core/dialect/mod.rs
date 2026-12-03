@@ -377,6 +377,20 @@ pub trait Dialect: Send + Sync + 'static {
         false
     }
 
+    /// Whether RETURNING names the row that the statement wrote by the table
+    /// name of the target, instead of through the FROM entry of the target.
+    ///
+    /// SQLite resolves RETURNING through the table name, so with
+    /// `DELETE FROM t AS x` the term `t.a` works and `x.a` fails. The row is
+    /// a pseudo table (trigger.c, codeReturningTrigger, NC_UBaseReg), which
+    /// a name with a schema does not find (resolve.c, lookupName), so
+    /// `main.t.a` fails. PostgreSQL resolves it through the FROM entry of the
+    /// target: `x.a` works, `t.a` is an invalid reference to a FROM-clause
+    /// entry, and without an alias `public.t.a` works.
+    fn returning_uses_table_name(&self) -> bool {
+        true
+    }
+
     /// Whether a sequence named without a schema in an expression stored in
     /// the schema is bound to the schema it is found in when the expression
     /// is created.
@@ -580,6 +594,28 @@ pub trait Dialect: Send + Sync + 'static {
         false
     }
 
+    /// Which names a clause of a SELECT can read besides the tables of its
+    /// own FROM clause.
+    ///
+    /// SQLite (resolve.c, resolveSelectStep) binds WHERE, ON and HAVING with
+    /// the result aliases (NC_UEList), and GROUP BY and ORDER BY with them in
+    /// resolveOrderGroupBy. A subquery in such a clause reads the aliases too.
+    /// SQLite binds GROUP BY and ORDER BY without the enclosing queries: "The
+    /// ORDER BY and GROUP BY clauses may not refer to terms in outer queries".
+    /// The tables on the left of a LATERAL subquery, which SQLite does not
+    /// have, are not an enclosing query, so every clause of the subquery
+    /// reads them, as in PostgreSQL.
+    ///
+    /// PostgreSQL finds a result alias only in a GROUP BY or ORDER BY term
+    /// that is only a name (parse_clause.c, findTargetlistEntrySQL92), and
+    /// every clause reads the enclosing queries.
+    fn clause_scope(&self, clause: ClauseKind) -> Visibility {
+        Visibility {
+            result_aliases: ResultAliases::AnyName,
+            enclosing_queries: !matches!(clause, ClauseKind::GroupBy | ClauseKind::OrderBy),
+        }
+    }
+
     /// Whether the body of a CTE can name the columns of the queries around
     /// the FROM clause that uses the CTE.
     ///
@@ -593,17 +629,81 @@ pub trait Dialect: Send + Sync + 'static {
         true
     }
 
-    /// Whether a name in a subquery can be a result alias of an enclosing
-    /// query.
+    /// Whether EXISTS drops the result columns, the DISTINCT and the ORDER BY
+    /// of `query`, so that it never evaluates them.
     ///
-    /// SQLite searches the result aliases of each enclosing query after its
-    /// tables (resolve.c, lookupName), so
-    /// `SELECT a AS x FROM t WHERE EXISTS (SELECT 1 WHERE x > 1)` reads `t.a`.
-    /// In PostgreSQL a result alias is not a column of any scope. Only an
-    /// ORDER BY or GROUP BY term that is a bare name can name it, so
-    /// PostgreSQL 18 reports that `x` does not exist (42703).
-    fn subquery_sees_enclosing_aliases(&self) -> bool {
+    /// SQLite always drops them: it generates no code for the result columns
+    /// of EXISTS (select.c, selectInnerLoop with SRT_Exists) and drops its
+    /// ORDER BY (select.c, IgnorableDistinct). It also reports a misused
+    /// aggregate only when it generates the code that reads it (expr.c,
+    /// TK_AGG_FUNCTION), so `SELECT a FROM t WHERE EXISTS (SELECT sum(t.a))`
+    /// returns rows.
+    ///
+    /// PostgreSQL 18 drops them only when simplify_EXISTS_query
+    /// (subselect.c) accepts the query, and it runs the other queries as
+    /// they are. So `EXISTS (SELECT max(a), 1/0 FROM t)` fails.
+    fn exists_drops_result_columns(&self, query: &ExistsQuery) -> bool {
+        let _ = query;
         true
+    }
+
+    /// Whether binding names stops at the first error.
+    /// - SQLite's resolver (resolve.c) goes on after an error, and each later
+    ///   error replaces the one before it (sqlite3ErrorMsg). It reports an
+    ///   aggregate that no query computes later, in the code that reads it
+    ///   (expr.c, TK_AGG_FUNCTION).
+    /// - PostgreSQL's parse analysis reports each error with ereport(ERROR),
+    ///   which leaves the statement at once (elog.c, errfinish), so the first
+    ///   error wins. A misused aggregate is one of these errors: 42803 from
+    ///   parse_agg.c, check_agglevels_and_constraints, when transformExpr
+    ///   reaches the call. Its planner never sees the statement.
+    fn binding_stops_at_first_error(&self) -> bool {
+        false
+    }
+
+    /// Whether an ORDER BY or DISTINCT ON term can call an aggregate when the
+    /// query has no GROUP BY and no aggregate in its result columns or HAVING.
+    /// - In SQLite it cannot. A query is an aggregate query when it has a
+    ///   GROUP BY or an aggregate in its result columns (resolve.c, resolveSelectStep, which
+    ///   sets SF_Aggregate before it resolves the ORDER BY). An aggregate in
+    ///   the ORDER BY of another query is a misuse, which the code that reads
+    ///   it reports (expr.c, TK_AGG_FUNCTION).
+    /// - In PostgreSQL, an aggregate is allowed in ORDER BY and DISTINCT ON
+    ///   (parse_agg.c, check_agglevels_and_constraints, EXPR_KIND_ORDER_BY and
+    ///   EXPR_KIND_DISTINCT_ON). It sets p_hasAggs, and transformSelectStmt
+    ///   (analyze.c) then checks the query as an aggregate query
+    ///   (parseCheckAggregates).
+    ///
+    /// When this is true, binding does not report such an aggregate as a
+    /// misuse.
+    fn sort_term_allows_aggregate(&self) -> bool {
+        false
+    }
+
+    /// Whether the SET values of `UPDATE ... FROM` are an aggregate context:
+    /// an aggregate there aggregates over all the joined rows.
+    /// - In SQLite they are. It codes UPDATE FROM as a SELECT whose result
+    ///   columns are the SET values (update.c, updateFromSelect), so an
+    ///   aggregate in SET makes that SELECT an aggregate query.
+    /// - In PostgreSQL they are not. An aggregate in SET is an error, with
+    ///   or without FROM (parse_agg.c, check_agglevels_and_constraints,
+    ///   EXPR_KIND_UPDATE_SOURCE).
+    fn update_from_set_computes_aggregates(&self) -> bool {
+        true
+    }
+
+    /// Whether a HAVING clause makes the query an aggregate query when the
+    /// query has no GROUP BY and no aggregate in its result columns.
+    /// - In SQLite it does not. A query is an aggregate query when it has a
+    ///   GROUP BY or an aggregate in its result columns (resolve.c,
+    ///   resolveSelectStep). Otherwise HAVING is an error: "HAVING clause on
+    ///   a non-aggregate query".
+    /// - In PostgreSQL it does. The query is grouped into one group, even
+    ///   when HAVING calls no aggregate (analyze.c, transformSelectStmt, and
+    ///   parse_agg.c, parseCheckAggregates, which checks a query that has
+    ///   havingQual), so `SELECT 1 FROM t HAVING true` returns one row.
+    fn having_makes_query_grouped(&self) -> bool {
+        false
     }
 
     /// How an ORDER BY or DISTINCT ON term is matched to the output columns.
@@ -873,6 +973,23 @@ pub fn undefined_operator_message(op: &str, operand_types: &[String]) -> String 
     }
 }
 
+/// The parts of the query of EXISTS that can make EXISTS evaluate its result
+/// columns. See [Dialect::exists_drops_result_columns].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ExistsQuery {
+    /// The query is a compound SELECT.
+    pub set_operation: bool,
+    /// The query has HAVING.
+    pub having: bool,
+    /// The query computes an aggregate or a window function. `None` before
+    /// the query is bound, when this is not known yet.
+    pub aggregates_or_windows: Option<bool>,
+    /// The query has OFFSET, also OFFSET NULL.
+    pub offset: bool,
+    /// The LIMIT of the query is the constant 0, or is not a constant.
+    pub limit_not_positive_constant: bool,
+}
+
 /// What a dialect decided for an operator.
 #[derive(Debug, Clone)]
 pub enum OperatorChoice {
@@ -1047,6 +1164,40 @@ pub enum CastDecision {
     Applied(ast::Expr),
     /// The dialect leaves the cast to the rules of the engine.
     EngineRules,
+}
+
+/// A clause of a SELECT whose names `Dialect::clause_scope` describes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClauseKind {
+    Where,
+    On,
+    GroupBy,
+    Having,
+    /// ORDER BY and DISTINCT ON.
+    OrderBy,
+}
+
+/// The names that a clause of a SELECT can read besides its own FROM clause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Visibility {
+    /// Where the clause can name the aliases of the result columns.
+    pub result_aliases: ResultAliases,
+    /// Whether the clause can name the columns of the enclosing queries, and
+    /// the result aliases that the enclosing clause can name. The tables on
+    /// the left of a LATERAL subquery are not an enclosing query.
+    pub enclosing_queries: bool,
+}
+
+/// Where a clause can name the aliases of the result columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResultAliases {
+    /// Nowhere.
+    None,
+    /// Only as a term that is only a name. A subquery in the clause cannot
+    /// name them.
+    WholeTerm,
+    /// Anywhere in the clause, the subqueries in it included.
+    AnyName,
 }
 
 /// How an ORDER BY or DISTINCT ON term is matched to the output columns.

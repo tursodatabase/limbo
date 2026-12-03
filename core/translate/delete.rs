@@ -5,16 +5,15 @@ use crate::security::policy::Command;
 use crate::sync::Arc;
 use crate::translate::emitter::Resolver;
 use crate::translate::expand::CteScope;
-use crate::translate::expr::{process_returning_clause, walk_expr, BindScope, WalkControl};
+use crate::translate::expr::{process_returning_clause, BindScope, QueryBindContext};
 use crate::translate::optimizer::optimize_plan;
 use crate::translate::plan::{
     DeletePlan, DmlSafety, DmlSafetyReason, IterationDirection, JoinOrderMember, Operation, Plan,
-    QueryDestination, ResultSetColumn, Scan, Search, SelectPlan,
+    QueryDestination, ResultSetColumn, Scan, Search, SelectPlan, SubqueryOrigin,
 };
 use crate::translate::planner::parse_where;
 use crate::translate::subquery::{
     plan_subqueries_from_returning, plan_subqueries_from_select_plan,
-    plan_subqueries_from_where_clause,
 };
 use crate::translate::trigger_exec::has_triggers_including_temp;
 use crate::translate::{roles, row_security};
@@ -22,7 +21,7 @@ use crate::util::normalize_ident;
 use crate::vdbe::builder::{ProgramBuilder, ProgramBuilderOpts};
 use crate::Result;
 
-use super::plan::{ColumnUsedMask, JoinedTable, TableReferences, WhereTerm};
+use super::plan::{ColumnUsedMask, JoinedTable, TableReferences};
 
 // validate the delete statment, returning the underlying table if validation passes
 fn validate_delete(
@@ -141,21 +140,10 @@ pub fn plan_delete(
         namespace,
     )?;
 
-    // Plan subqueries in the WHERE clause
+    // A DELETE with a subquery in WHERE reads its rowids with a SELECT first.
     if let Plan::Delete(ref mut delete_plan_inner) = delete_plan {
         if let Some(ref mut rowset_plan) = delete_plan_inner.rowset_plan {
-            plan_subqueries_from_select_plan(program, rowset_plan, resolver, connection, &scope)?;
-        } else {
-            // Normal path: subqueries are in the DELETE plan's WHERE
-            plan_subqueries_from_where_clause(
-                program,
-                &mut delete_plan_inner.non_from_clause_subqueries,
-                &mut delete_plan_inner.table_references,
-                &mut delete_plan_inner.where_clause,
-                &scope,
-                resolver,
-                connection,
-            )?;
+            plan_subqueries_from_select_plan(program, rowset_plan, resolver)?;
         }
         let reads_target_columns = delete_reads_target_columns(delete_plan_inner)?;
         let target = &delete_plan_inner.table_references.joined_tables()[0];
@@ -340,18 +328,37 @@ pub fn prepare_delete_plan(
 
     let mut where_predicates = vec![];
     let has_where_clause = where_clause.is_some();
-
-    // Parse the WHERE clause
+    // The subqueries of WHERE are evaluated by the SELECT that reads the
+    // rowids to delete.
+    let where_query = QueryBindContext::default();
     parse_where(
         where_clause,
         &mut table_references,
-        scope,
+        &BindScope {
+            clause: SubqueryOrigin::SelectWhere,
+            query: Some(&where_query),
+            ..*scope
+        },
         &mut where_predicates,
         resolver,
+        program,
+        connection,
     )?;
+    let where_subqueries = where_query.subqueries.into_inner();
     // Plan subqueries in RETURNING expressions before processing
     // (so SubqueryResult nodes are cloned into result_columns)
     let mut non_from_clause_subqueries = vec![];
+    // As for UPDATE, SQLite resolves RETURNING through the table name, not
+    // through the alias of the target, so `RETURNING alias.col` fails.
+    // PostgreSQL keeps the alias.
+    let uses_table_name = resolver.catalog.dialect.returning_uses_table_name();
+    let target = &mut table_references.joined_tables_mut()[0];
+    let alias = target.identifier.clone();
+    let has_alias = target.has_alias;
+    if uses_table_name {
+        target.identifier = target.table.name().to_string();
+        target.has_alias = false;
+    }
     plan_subqueries_from_returning(
         program,
         &mut non_from_clause_subqueries,
@@ -361,8 +368,11 @@ pub fn prepare_delete_plan(
         resolver,
         connection,
     )?;
+    let target = &mut table_references.joined_tables_mut()[0];
+    target.identifier = alias;
+    target.has_alias = has_alias;
 
-    let result_columns = process_returning_clause(&mut returning, &mut table_references, resolver)?;
+    let result_columns = process_returning_clause(&mut returning, &mut table_references)?;
 
     // Check if there are DELETE triggers. If so, we need to materialize the write set into a RowSet first.
     // This is done in SQLite for all DELETE triggers on the affected table even if the trigger would not have an impact
@@ -407,7 +417,7 @@ pub fn prepare_delete_plan(
     if has_delete_triggers {
         safety.require(DmlSafetyReason::Trigger);
     }
-    if where_clause_has_subquery(&where_predicates) {
+    if !where_subqueries.is_empty() {
         safety.require(DmlSafetyReason::SubqueryInWhere);
     }
 
@@ -425,33 +435,14 @@ pub fn prepare_delete_plan(
 
     if delete_plan.safety.requires_stable_write_set() {
         ensure_delete_uses_rowset(program, &mut delete_plan);
+        let rowset_plan = delete_plan
+            .rowset_plan
+            .as_mut()
+            .expect("ensure_delete_uses_rowset makes a rowset plan");
+        rowset_plan.non_from_clause_subqueries = where_subqueries;
     }
 
     Ok(Plan::Delete(Box::new(delete_plan)))
-}
-
-/// Check if any WHERE predicate contains a subquery (Subquery, InSelect, or Exists).
-fn where_clause_has_subquery(predicates: &[WhereTerm]) -> bool {
-    for pred in predicates {
-        let mut found = false;
-        let _ = walk_expr(&pred.expr, &mut |e| {
-            if matches!(
-                e,
-                Expr::Subquery(_) | Expr::InSelect { .. } | Expr::Exists(_)
-            ) {
-                found = true;
-            }
-            Ok(if found {
-                WalkControl::SkipChildren
-            } else {
-                WalkControl::Continue
-            })
-        });
-        if found {
-            return true;
-        }
-    }
-    false
 }
 
 fn estimate_num_instructions(plan: &DeletePlan) -> usize {
@@ -573,12 +564,12 @@ fn ensure_delete_uses_rowset(program: &mut ProgramBuilder, plan: &mut DeletePlan
         distinctness: super::plan::Distinctness::NonDistinct,
         values: vec![],
         window: None,
-        // WHERE subqueries should already be planned into this SelectPlan when needed.
         non_from_clause_subqueries: vec![],
         input_cardinality_hint: None,
         estimated_output_rows: None,
         estimated_cost: None,
         simple_aggregate: None,
+        codegen_error: None,
     };
     plan.rowset_plan = Some(rowset_plan);
 }

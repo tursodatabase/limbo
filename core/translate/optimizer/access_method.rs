@@ -262,6 +262,7 @@ pub(super) fn choose_best_btree_candidate(
     input_cardinality: f64,
     base_row_count: RowCountEstimate,
     params: &CostModelParams,
+    resolver: &Resolver,
     best_choice: &mut ChosenBtreeCandidate,
 ) -> Result<bool> {
     let keeps_right_rows = rhs_table
@@ -434,6 +435,7 @@ pub(super) fn choose_best_btree_candidate(
                     schema,
                     available_indexes,
                     params,
+                    resolver,
                 )
                 .clamp(1e-6, 1.0);
                 RowCountEstimate::AnalyzeStats((*base_row_count * selectivity).max(1.0))
@@ -590,8 +592,9 @@ fn consume_partial_index_predicate_terms(
     index: &Index,
     rhs_table: &JoinedTable,
     where_clause: &[WhereTerm],
+    resolver: &Resolver,
 ) -> Result<()> {
-    let predicate_terms = partial_index_predicate_terms(index, rhs_table, where_clause)
+    let predicate_terms = partial_index_predicate_terms(index, rhs_table, where_clause, resolver)
         .expect("selected partial index predicate must be implied by query");
     for term_idx in predicate_terms {
         consumed.set(term_idx)?;
@@ -971,6 +974,7 @@ fn find_best_access_method_for_btree<'a>(
         input_cardinality,
         base_row_count,
         params,
+        resolver,
         &mut best,
     )? {
         return Ok(None);
@@ -1021,6 +1025,7 @@ fn find_best_access_method_for_btree<'a>(
             index,
             rhs_table,
             where_clause,
+            resolver,
         )?;
     }
     let mut best_access_method = AccessMethod {
@@ -1160,6 +1165,7 @@ fn find_best_access_method_for_btree<'a>(
                         index,
                         rhs_table,
                         where_clause,
+                        resolver,
                     )?;
                 }
             }
@@ -2314,6 +2320,7 @@ fn materialized_subquery_ephemeral_index(
         table_name: subquery.name.clone(),
         root_page: 0,
         where_clause: None,
+        prefilter: None,
         has_rowid: true,
         index_method: None,
         on_conflict: None,

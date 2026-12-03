@@ -14,8 +14,8 @@ use turso_core::schema::RelationKind;
 use turso_core::{
     dialect::{
         call_builtin_scalar, identity_table_sql_marker, split_identity_table_sql_marker,
-        DropColumnInTableForeignKey, ScalarFuncContext, SortTermMatching,
-        POSTGRES_TABLE_SQL_PREFIX,
+        ClauseKind, DropColumnInTableForeignKey, ExistsQuery, ResultAliases, ScalarFuncContext,
+        SortTermMatching, Visibility, POSTGRES_TABLE_SQL_PREFIX,
     },
     namespace::mangle_name,
     native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule},
@@ -406,12 +406,59 @@ impl Dialect for PostgresDialect {
         true
     }
 
+    fn returning_uses_table_name(&self) -> bool {
+        false
+    }
+
+    fn clause_scope(&self, clause: ClauseKind) -> Visibility {
+        Visibility {
+            result_aliases: match clause {
+                ClauseKind::GroupBy | ClauseKind::OrderBy => ResultAliases::WholeTerm,
+                ClauseKind::Where | ClauseKind::On | ClauseKind::Having => ResultAliases::None,
+            },
+            enclosing_queries: true,
+        }
+    }
+
     fn cte_body_sees_queries_around_its_use(&self) -> bool {
         false
     }
 
-    fn subquery_sees_enclosing_aliases(&self) -> bool {
+    /// simplify_EXISTS_query (subselect.c) keeps the target list of a query
+    /// with set operations, aggregates, window functions, HAVING, OFFSET, or a
+    /// LIMIT that is not a constant greater than 0 or NULL. It also keeps it
+    /// for grouping sets, set-returning functions in the target list, FOR
+    /// UPDATE and data-modifying CTEs, but tursopg refuses these queries
+    /// before it plans them.
+    fn exists_drops_result_columns(&self, query: &ExistsQuery) -> bool {
+        let ExistsQuery {
+            set_operation,
+            having,
+            aggregates_or_windows,
+            offset,
+            limit_not_positive_constant,
+        } = *query;
+        // Before binding it is not known whether the query computes
+        // aggregates, so the target list may be kept. PostgreSQL's parse
+        // analysis checks the whole target list before its planner drops it.
+        let aggregates_or_windows = aggregates_or_windows.unwrap_or(true);
+        !(set_operation || having || aggregates_or_windows || offset || limit_not_positive_constant)
+    }
+
+    fn binding_stops_at_first_error(&self) -> bool {
+        true
+    }
+
+    fn sort_term_allows_aggregate(&self) -> bool {
+        true
+    }
+
+    fn update_from_set_computes_aggregates(&self) -> bool {
         false
+    }
+
+    fn having_makes_query_grouped(&self) -> bool {
+        true
     }
 
     fn binds_names_at_create(&self) -> bool {

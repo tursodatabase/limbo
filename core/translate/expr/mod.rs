@@ -43,6 +43,10 @@ mod arrays;
 mod binary;
 mod binding;
 pub(crate) use binding::validate_function_tail;
+pub(crate) use binding::{
+    bind_self_reference, bind_stored_self_reference, not_valid_in_schema, QueryBindContext,
+    SelfReference,
+};
 mod columns;
 mod condition;
 mod custom_type_operators;
@@ -97,9 +101,8 @@ pub(crate) use arrays::{
     emit_custom_type_encode_columns, ArrayInput,
 };
 pub(crate) use binary::{row_value_component_expr, row_value_len};
-pub(crate) use binding::check_custom_types;
-pub use binding::{bind_and_rewrite_expr, rewrite_expr_leaving_names_unbound, BindScope};
-pub(super) use binding::{find_unqualified_column, lookup_unqualified_column};
+pub use binding::{bind_and_rewrite_expr, bind_names_and_subqueries, BindScope};
+pub(super) use binding::{find_unqualified_column, for_each_outer_read, lookup_unqualified_column};
 pub(crate) use columns::{emit_encoded_default, DefaultTarget};
 pub use columns::{emit_stored_column, emit_table_column};
 pub use condition::translate_condition_expr;

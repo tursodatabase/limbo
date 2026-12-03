@@ -46,8 +46,10 @@ use crate::{
         plan::{
             DmlSafetyReason, EphemeralRowidMode, HashJoinOp, IndexMethodQuery,
             NonFromClauseSubquery, QueryDestination, ResultSetColumn, Scan, SeekKeyComponent,
-            SubqueryEvalPhase, SubqueryOrigin, SubqueryState, UpdateSetClause, WriteSetPlan,
+            SubqueryOrigin, SubqueryState, UpdateSetClause, WriteSetPlan,
         },
+        select::first_aggregate_without_over_clause,
+        subquery::assign_select_subquery_eval_phases,
         trigger_exec::has_triggers_including_temp,
     },
     types::SeekOp,
@@ -63,8 +65,8 @@ use crate::{
 };
 use crate::{turso_assert, turso_assert_eq, turso_debug_assert, turso_soft_unreachable};
 use constraints::{
-    add_implied_column_equalities, can_use_partial_index, constraints_from_where_clause,
-    partial_index, partial_index_predicate_terms, table_constraints_from_where_clause, Constraint,
+    add_implied_column_equalities, constraints_from_where_clause, partial_index,
+    partial_index_predicate_terms, table_constraints_from_where_clause, Constraint,
 };
 use cost::{estimate_scan_cost, estimate_sort_cpu_cost, Cost};
 use join::{
@@ -673,6 +675,7 @@ fn subquery_resources(plan: &Plan) -> SubqueryResources {
                     result_reg_start,
                     num_regs,
                     row_count_reg,
+                    ..
                 } => {
                     resources
                         .register_ranges
@@ -1645,14 +1648,16 @@ fn optimize_update_plan(
         plan.from_tables.has_right_or_full_join(),
     )? {
         plan.contains_constant_false_condition = true;
-        if is_update_from {
-            let update_from_set_result_columns = update_from_set_result_columns(&plan.set_clauses);
-            build_update_write_set_plan(program, plan, update_from_set_result_columns)?;
+        if !is_update_from {
+            return Ok(());
         }
-        return Ok(());
     }
     if is_update_from {
-        let update_from_set_result_columns = update_from_set_result_columns(&plan.set_clauses);
+        // The write-set SELECT is optimized also when the WHERE is false: its
+        // correlated result-column subqueries are planned only there, as in
+        // any SELECT.
+        let update_from_set_result_columns =
+            update_from_set_result_columns(&plan.set_clauses, resolver)?;
         build_update_write_set_plan(program, plan, update_from_set_result_columns)?;
         optimize_select_plan(
             &mut plan
@@ -1861,7 +1866,7 @@ fn update_write_set_reason(
     Ok(reason)
 }
 
-fn collect_subquery_ids_from_exprs<'a>(
+pub(crate) fn collect_subquery_ids_from_exprs<'a>(
     exprs: impl IntoIterator<Item = &'a ast::Expr>,
 ) -> Result<BitSet<crate::ast::TableInternalId>> {
     use crate::translate::expr::walk_expr;
@@ -1986,18 +1991,21 @@ fn build_update_write_set_plan(
     });
 
     let join_order = default_join_order(&write_set_tables);
-    let write_set_select = SelectPlan {
+    let mut write_set_select = SelectPlan {
         table_references: write_set_tables,
         result_columns,
         where_clause: std::mem::take(&mut plan.where_clause),
-        group_by: None,     // N/A
-        order_by: vec![],   // N/A
-        aggregates: vec![], // N/A
-        limit: None,        // N/A
+        group_by: None,   // N/A
+        order_by: vec![], // N/A
+        aggregates: std::mem::take(&mut plan.set_aggregates),
+        limit: None, // N/A
         query_destination: QueryDestination::EphemeralTable {
             cursor_id: temp_cursor_id,
             table: ephemeral_table,
-            rowid_mode: EphemeralRowidMode::FromResultColumns,
+            // Like SQLite's SRT_Upfrom, check every UPDATE ... FROM row.
+            rowid_mode: EphemeralRowidMode::FromResultColumns {
+                skip_null_key: is_update_from,
+            },
         },
         join_order,
         offset: None,
@@ -2024,13 +2032,10 @@ fn build_update_write_set_plan(
             };
             let mut ephemeral_subs = Vec::new();
             let mut remaining = Vec::new();
-            for mut sq in plan.non_from_clause_subqueries.drain(..) {
+            for sq in plan.non_from_clause_subqueries.drain(..) {
                 if ids_to_keep_in_main_plan.get(sq.internal_id) {
                     remaining.push(sq);
                 } else {
-                    if is_update_from && sq.origin == SubqueryOrigin::DmlSet {
-                        sq.eval_phase = SubqueryEvalPhase::BeforeLoop;
-                    }
                     ephemeral_subs.push(sq);
                 }
             }
@@ -2038,8 +2043,12 @@ fn build_update_write_set_plan(
             ephemeral_subs
         },
         simple_aggregate: None,
+        codegen_error: None,
     };
 
+    // As for any SELECT: a subquery in the result columns that reads an
+    // aggregate of this query runs after the aggregates are computed.
+    assign_select_subquery_eval_phases(&mut write_set_select)?;
     plan.write_set_plan = Some(WriteSetPlan {
         select: write_set_select,
         scratch_table_id,
@@ -2077,17 +2086,26 @@ fn default_join_order(table_references: &TableReferences) -> Vec<JoinOrderMember
         .collect()
 }
 
-fn update_from_set_result_columns(set_clauses: &[UpdateSetClause]) -> Vec<ResultSetColumn> {
+fn update_from_set_result_columns(
+    set_clauses: &[UpdateSetClause],
+    resolver: &Resolver,
+) -> Result<Vec<ResultSetColumn>> {
     set_clauses
         .iter()
         .enumerate()
-        .map(|(idx, set_clause)| ResultSetColumn {
-            expr: set_clause.expr.as_ref().clone(),
-            alias: Some(update_from_scratch_col_name(idx)),
-            implicit_column_name: None,
-            written_name: None,
-            contains_aggregates: false,
-            values_condition_type: None,
+        .map(|(idx, set_clause)| {
+            Ok(ResultSetColumn {
+                expr: set_clause.expr.as_ref().clone(),
+                alias: Some(update_from_scratch_col_name(idx)),
+                implicit_column_name: None,
+                written_name: None,
+                contains_aggregates: first_aggregate_without_over_clause(
+                    &set_clause.expr,
+                    resolver,
+                )?
+                .is_some(),
+                values_condition_type: None,
+            })
         })
         .collect()
 }
@@ -2695,6 +2713,7 @@ fn enforce_indexed_by_hints(
     where_clause: &[WhereTerm],
     simple_aggregate: Option<&SimpleAggregate>,
     constraints_per_table: &mut [TableConstraints],
+    resolver: &Resolver,
 ) -> Result<()> {
     for (i, table_ref) in table_references.joined_tables().iter().enumerate() {
         let Some(ref indexed) = table_ref.indexed else {
@@ -2725,7 +2744,13 @@ fn enforce_indexed_by_hints(
                 // SQLite treats that forced index as unusable, even if its predicate matches WHERE.
                 let forced_partial_index_unusable = forced_index.where_clause.is_some()
                     && (table_references.is_left_of_right_or_full_join(table_ref.internal_id)
-                        || !can_use_partial_index(forced_index.as_ref(), table_ref, where_clause));
+                        || partial_index_predicate_terms(
+                            forced_index.as_ref(),
+                            table_ref,
+                            where_clause,
+                            resolver,
+                        )
+                        .is_none());
                 if forced_partial_index_unusable
                     && matches!(simple_aggregate, Some(SimpleAggregate::Count))
                 {
@@ -3033,6 +3058,7 @@ fn find_table_access_plan(
         where_clause,
         simple_aggregate,
         &mut constraints_per_table,
+        resolver,
     )?;
 
     let planning_context = JoinPlanningContext {
@@ -3230,7 +3256,13 @@ fn plan_unmatched_right_rows(
             // again.
             let forced_partial_index_unusable =
                 partial_index(forced_index.as_ref()).is_some_and(|index| {
-                    !can_use_partial_index(index, unmatched_table, &where_clause_for_unmatched_rows)
+                    partial_index_predicate_terms(
+                        index,
+                        unmatched_table,
+                        &where_clause_for_unmatched_rows,
+                        resolver,
+                    )
+                    .is_none()
                 });
             if forced_partial_index_unusable {
                 crate::bail_parse_error!("no query solution");
@@ -3355,6 +3387,7 @@ fn operation_for_unmatched_right_rows(
                     unmatched_table,
                     where_clause_for_unmatched_rows,
                     false,
+                    resolver,
                 );
             }
             if constraint_refs.is_empty() {
@@ -3663,6 +3696,7 @@ fn apply_table_access_plan(
                             &table_references.joined_tables()[table_idx],
                             where_clause,
                             is_outer_join,
+                            resolver,
                         );
                     }
                     table_references.joined_tables_mut()[table_idx].op =
@@ -3683,6 +3717,7 @@ fn apply_table_access_plan(
                             &table_references.joined_tables()[table_idx],
                             where_clause,
                             is_outer_join,
+                            resolver,
                         );
                     }
                     mark_seek_constraints_consumed(
@@ -3840,6 +3875,7 @@ fn apply_table_access_plan(
                         &table_references.joined_tables()[table_idx],
                         where_clause,
                         is_outer_join,
+                        resolver,
                     );
                 }
                 where_clause[*where_term_idx].consumed = true;
@@ -4203,9 +4239,11 @@ pub(crate) fn mark_partial_index_predicate_terms_consumed(
     table_reference: &JoinedTable,
     where_clause: &mut [WhereTerm],
     is_outer_join: bool,
+    resolver: &Resolver,
 ) {
-    let predicate_terms = partial_index_predicate_terms(index, table_reference, where_clause)
-        .expect("selected partial index predicate must be implied by query");
+    let predicate_terms =
+        partial_index_predicate_terms(index, table_reference, where_clause, resolver)
+            .expect("selected partial index predicate must be implied by query");
     for term_idx in predicate_terms {
         let where_term = &mut where_clause[term_idx];
         if where_term.consumed {
@@ -4399,6 +4437,7 @@ impl Optimizable for ast::Expr {
             }
             Expr::Variable(..) => false,
             Expr::Register { .. } => false, // Register values can be null
+            Expr::AggregateOfEnclosingQuery { .. } => false,
             Expr::Default => false,
             Expr::Array { .. } | Expr::Subscript { .. } => {
                 unreachable!("Array and Subscript are desugared into function calls by the parser")
@@ -4498,7 +4537,7 @@ impl Optimizable for ast::Expr {
             Expr::Subquery(_) => false,
             Expr::Unary(_, expr) => expr.is_constant(resolver),
             Expr::Variable(_) => true,
-            Expr::Register { .. } => false,
+            Expr::Register { .. } | Expr::AggregateOfEnclosingQuery { .. } => false,
             Expr::Default => true,
             Expr::Array { .. } | Expr::Subscript { .. } => {
                 unreachable!("Array and Subscript are desugared into function calls by the parser")
@@ -4685,7 +4724,8 @@ fn ephemeral_index_build(
         ephemeral: true,
         table_name: table_reference.table.legacy_name(),
         root_page: 0,
-        where_clause: autoindex_prefilter(
+        where_clause: None,
+        prefilter: autoindex_prefilter(
             table_reference,
             table_references,
             constraints,

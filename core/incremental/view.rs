@@ -122,6 +122,7 @@ pub fn create_dbsp_state_index(
         ephemeral: false,
         has_rowid: true,
         where_clause: None,
+        prefilter: None,
         index_method: None,
         on_conflict: None,
         constraint_name: None,
