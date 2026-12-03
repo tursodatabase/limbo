@@ -1139,12 +1139,24 @@ pub fn translate_alter_table(
             for constraint in &constraints {
                 match &constraint.constraint {
                     ast::ColumnConstraint::ForeignKey { .. } => {
-                        add_column_foreign_key(
+                        let fk = add_column_foreign_key(
                             &mut btree,
                             &new_column_name,
                             constraint,
                             resolver.catalog.dialect.supports_namespaces(),
                         )?;
+                        let parent_table = normalize_ident(fk.parent_table.as_str());
+                        if btree.foreign_keys.iter().any(|other| {
+                            other.placement == ConstraintPlacement::Table
+                                && other.parent_namespace == fk.parent_namespace
+                                && normalize_ident(other.parent_table.as_str()) == parent_table
+                        }) {
+                            resolver
+                                .catalog
+                                .dialect
+                                .checks()
+                                .check_added_column_foreign_key(&parent_table)?;
+                        }
                     }
                     ast::ColumnConstraint::Check { expr, source } => {
                         btree.check_constraints.push(CheckConstraint::new(
@@ -2165,30 +2177,43 @@ pub(crate) fn owned_relation(
 }
 
 /// Adds the FOREIGN KEY of an inline `REFERENCES` clause on column
-/// `column_name` to `table`. `constraint` must be a
+/// `column_name` to `table`, and returns it. `constraint` must be a
 /// [ast::ColumnConstraint::ForeignKey].
+///
+/// The key comes after the keys of the other columns and before the
+/// `FOREIGN KEY` table constraints, where it is when the schema is read from
+/// the stored SQL again: ADD COLUMN puts the new column before the table
+/// constraints, as SQLite does.
 fn add_column_foreign_key(
     table: &mut BTreeTable,
     column_name: &str,
     constraint: &ast::NamedColumnConstraint,
     supports_namespaces: bool,
-) -> Result<()> {
+) -> Result<Arc<ForeignKey>> {
     let decl_order = table
         .foreign_keys
         .iter()
+        .filter(|fk| fk.placement == ConstraintPlacement::Column)
         .map(|fk| fk.decl_order)
         .max()
         .map_or(0, |order| order + 1);
-    let fk = ForeignKey::from_column_constraint(
+    for fk in &mut table.foreign_keys {
+        if fk.decl_order >= decl_order {
+            let mut later = ForeignKey::clone(fk);
+            later.decl_order += 1;
+            *fk = Arc::new(later);
+        }
+    }
+    let fk = Arc::new(ForeignKey::from_column_constraint(
         column_name,
         constraint,
         decl_order,
         supports_namespaces,
         // ALTER TABLE does not check the referenced table and columns.
         ForeignKeyColumnCountCheck::WhenParsed,
-    )?;
-    table.foreign_keys.push(Arc::new(fk));
-    Ok(())
+    )?);
+    table.foreign_keys.push(Arc::clone(&fk));
+    Ok(fk)
 }
 
 /// Reject ALTER TABLE on a plain or materialized view with SQLite's messages

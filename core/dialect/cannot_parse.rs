@@ -78,6 +78,10 @@ impl DialectChecks for DialectThatCannotParse {
     ) -> Result<()> {
         Ok(())
     }
+
+    fn check_added_column_foreign_key(&self, _parent_table: &str) -> Result<()> {
+        Ok(())
+    }
 }
 
 fn asked_to_parse(sql: &str) -> LimboError {

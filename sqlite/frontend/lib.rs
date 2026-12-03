@@ -90,4 +90,10 @@ impl DialectChecks for SqliteDialect {
     ) -> Result<()> {
         Ok(())
     }
+
+    /// SQLite puts the added column before the table constraints, as the
+    /// order of the keys does.
+    fn check_added_column_foreign_key(&self, _parent_table: &str) -> Result<()> {
+        Ok(())
+    }
 }
