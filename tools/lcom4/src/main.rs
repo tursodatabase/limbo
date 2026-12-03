@@ -11,8 +11,9 @@ use std::path::{Path, PathBuf};
 use syn::visit::{self, Visit};
 use syn::{Expr, ImplItem, ImplItemFn, Item, Member};
 
-const USAGE: &str = "usage: lcom4 <dir> [--accessors=exclude] [--traits] \
-                     [--whole-self=opaque|all] [--top=N] [--detail=NAME]...";
+const USAGE: &str = "usage: lcom4 <dir> [--accessors=exclude] [--traits=all|none] \
+                     [--skip-trait=NAME]... [--whole-self=opaque|all] [--top=N] \
+                     [--detail=NAME]...";
 
 /// The calls on `self` that use no field: the methods of `Clone`, `Debug`,
 /// `Display`, `PartialEq`, `PartialOrd`, `Ord`, `Hash` and `Drop`, and of their
@@ -40,6 +41,20 @@ const BOILERPLATE_METHODS: &[&str] = &[
     "drop",
 ];
 
+/// The traits whose methods are not nodes. Their methods often use all fields,
+/// so they connect all groups. `Drop` is the destructor. Constructors are not
+/// nodes either, because they have no `self` receiver.
+const SKIPPED_TRAITS: &[&str] = &[
+    "Debug",
+    "Display",
+    "Clone",
+    "PartialEq",
+    "PartialOrd",
+    "Ord",
+    "Hash",
+    "Drop",
+];
+
 /// The command line.
 struct Args {
     root: PathBuf,
@@ -51,12 +66,16 @@ struct Args {
 }
 
 /// The rules that the command line can change.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Rules {
     /// Remove getters and setters, and give their field to their callers.
     exclude_accessors: bool,
-    /// Also use the methods of trait impl blocks as nodes.
+    /// Use the methods of trait impl blocks as nodes, except the methods of the
+    /// traits in `skip_traits`.
     include_traits: bool,
+    /// The traits whose methods are not nodes. A call to one of their methods
+    /// uses nothing.
+    skip_traits: BTreeSet<String>,
     /// A use of `self` that the tool cannot resolve, for example `helper(self)`,
     /// uses all fields. Without this rule, such a use gives no edge.
     opaque_uses_all_fields: bool,
@@ -111,7 +130,6 @@ struct ImplBlock {
     /// The last segment of the type, for example `Pager` for `impl Pager`.
     self_ty: String,
     file: String,
-    trait_name: Option<String>,
     methods: Vec<Method>,
 }
 
@@ -134,6 +152,14 @@ struct Node {
 impl Node {
     fn name(&self) -> &str {
         &self.copies[0].name
+    }
+
+    /// The name, with the trait for a trait method, for example `Iterator::next`.
+    fn label(&self) -> String {
+        match &self.copies[0].trait_name {
+            Some(t) => format!("{t}::{}", self.name()),
+            None => self.name().to_string(),
+        }
     }
 }
 
@@ -194,7 +220,7 @@ fn main() {
         }
     };
     let sources = read_sources(&args.root);
-    let reports = scan(&sources, args.rules);
+    let reports = scan(&sources, &args.rules);
     print_table(&reports, args.top);
     for name in &args.detail {
         print_detail(&reports, name);
@@ -206,15 +232,12 @@ impl Args {
         let mut root = None;
         let mut top = 30;
         let mut detail = vec![];
-        let mut rules = Rules {
-            exclude_accessors: false,
-            include_traits: false,
-            opaque_uses_all_fields: false,
-        };
+        let mut rules = Rules::default();
         for arg in args {
             match arg.as_str() {
                 "--accessors=exclude" => rules.exclude_accessors = true,
-                "--traits" => rules.include_traits = true,
+                "--traits=all" => rules.skip_traits.clear(),
+                "--traits=none" => rules.include_traits = false,
                 "--whole-self=opaque" => rules.opaque_uses_all_fields = false,
                 "--whole-self=all" => rules.opaque_uses_all_fields = true,
                 _ => {
@@ -222,6 +245,8 @@ impl Args {
                         top = n.parse().map_err(|_| format!("not a number: {arg}"))?;
                     } else if let Some(name) = arg.strip_prefix("--detail=") {
                         detail.push(name.to_string());
+                    } else if let Some(name) = arg.strip_prefix("--skip-trait=") {
+                        rules.skip_traits.insert(name.to_string());
                     } else if arg.starts_with("--") {
                         return Err(format!("unknown flag: {arg}"));
                     } else if root.replace(PathBuf::from(&arg)).is_some() {
@@ -237,6 +262,17 @@ impl Args {
             detail,
             rules,
         })
+    }
+}
+
+impl Default for Rules {
+    fn default() -> Self {
+        Rules {
+            exclude_accessors: false,
+            include_traits: true,
+            skip_traits: SKIPPED_TRAITS.iter().map(|t| t.to_string()).collect(),
+            opaque_uses_all_fields: false,
+        }
     }
 }
 
@@ -275,7 +311,7 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 /// Compute the report of each struct that has fields, the worst first.
-fn scan(sources: &[Source], rules: Rules) -> Vec<StructReport> {
+fn scan(sources: &[Source], rules: &Rules) -> Vec<StructReport> {
     let mut structs = vec![];
     let mut impls = vec![];
     let mut parse_errors = 0;
@@ -294,7 +330,7 @@ fn scan(sources: &[Source], rules: Rules) -> Vec<StructReport> {
         structs.len(),
         impls.len()
     );
-    let mut reports: Vec<StructReport> = methods_by_struct(&structs, &impls, rules.include_traits)
+    let mut reports: Vec<StructReport> = methods_by_struct(&structs, &impls)
         .into_iter()
         .filter(|(index, _)| !structs[*index].fields.is_empty())
         .map(|(index, methods)| analyze_struct(structs[index].clone(), methods, rules))
@@ -348,7 +384,6 @@ fn collect_items(
                 impls.push(ImplBlock {
                     self_ty,
                     file: file.to_string(),
-                    trait_name,
                     methods,
                 });
             }
@@ -662,20 +697,13 @@ fn is_subject_expr(expr: &Expr, subject: &str) -> bool {
 /// `structs`. The tool has no type information, so it finds the struct by name.
 /// If two structs have the name, it takes the one in the file of the block, else
 /// the one whose path shares the most directories with that file.
-fn methods_by_struct(
-    structs: &[StructDef],
-    impls: &[ImplBlock],
-    include_traits: bool,
-) -> BTreeMap<usize, Vec<Method>> {
+fn methods_by_struct(structs: &[StructDef], impls: &[ImplBlock]) -> BTreeMap<usize, Vec<Method>> {
     let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
     for (index, def) in structs.iter().enumerate() {
         by_name.entry(def.name.as_str()).or_default().push(index);
     }
     let mut methods: BTreeMap<usize, Vec<Method>> = BTreeMap::new();
     for block in impls {
-        if block.trait_name.is_some() && !include_traits {
-            continue;
-        }
         let Some(candidates) = by_name.get(block.self_ty.as_str()) else {
             continue;
         };
@@ -705,7 +733,22 @@ fn common_prefix_len(a: &str, b: &str) -> usize {
         .count()
 }
 
-fn analyze_struct(def: StructDef, mut methods: Vec<Method>, rules: Rules) -> StructReport {
+fn analyze_struct(def: StructDef, mut methods: Vec<Method>, rules: &Rules) -> StructReport {
+    // The methods of skipped traits are not nodes, and a call to one of them
+    // uses nothing.
+    let boilerplate: BTreeSet<String> = methods
+        .iter()
+        .filter(|m| {
+            m.trait_name
+                .as_ref()
+                .is_some_and(|t| rules.skip_traits.contains(t))
+        })
+        .map(|m| m.name.clone())
+        .collect();
+    methods.retain(|m| match &m.trait_name {
+        None => true,
+        Some(t) => rules.include_traits && !rules.skip_traits.contains(t),
+    });
     // A deref to another type can give `self.x` for a field that this struct
     // does not declare.
     for method in &mut methods {
@@ -715,7 +758,7 @@ fn analyze_struct(def: StructDef, mut methods: Vec<Method>, rules: Rules) -> Str
             .retain(|field| def.fields.contains(field));
     }
     let mut nodes = merge_copies(methods);
-    resolve_uses(&mut nodes);
+    resolve_uses(&mut nodes, &boilerplate);
     if rules.exclude_accessors {
         fold_accessors(&mut nodes);
     }
@@ -733,16 +776,17 @@ fn analyze_struct(def: StructDef, mut methods: Vec<Method>, rules: Rules) -> Str
     }
 }
 
-/// Make one node of the methods with the same name.
+/// Make one node of the methods with the same trait and the same name.
 fn merge_copies(methods: Vec<Method>) -> Vec<Node> {
-    let mut index: HashMap<String, usize> = HashMap::new();
+    let mut index: HashMap<(Option<String>, String), usize> = HashMap::new();
     let mut nodes: Vec<Node> = vec![];
     for method in methods {
-        if let Some(&i) = index.get(&method.name) {
+        let key = (method.trait_name.clone(), method.name.clone());
+        if let Some(&i) = index.get(&key) {
             nodes[i].copies.push(method);
             continue;
         }
-        index.insert(method.name.clone(), nodes.len());
+        index.insert(key, nodes.len());
         nodes.push(Node {
             copies: vec![method],
             fields: BTreeSet::new(),
@@ -754,22 +798,28 @@ fn merge_copies(methods: Vec<Method>) -> Vec<Node> {
     nodes
 }
 
-/// Find the node of each call. A call to a boilerplate method, for example
-/// `self.clone()`, uses nothing. Each other use of `self` that the tool cannot
-/// resolve is opaque.
-fn resolve_uses(nodes: &mut [Node]) {
-    let by_name: HashMap<String, usize> = nodes
-        .iter()
-        .enumerate()
-        .map(|(i, node)| (node.name().to_string(), i))
-        .collect();
-    let is_boilerplate = |name: &String| BOILERPLATE_METHODS.contains(&name.as_str());
+/// Find the nodes of each call. A call `self.m()` goes to the inherent method
+/// `m` if there is one, else to each trait method `m`. A call to a boilerplate
+/// method, for example `self.clone()`, uses nothing. Each other use of `self`
+/// that the tool cannot resolve is opaque.
+fn resolve_uses(nodes: &mut [Node], boilerplate: &BTreeSet<String>) {
+    let mut inherent: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut of_traits: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, node) in nodes.iter().enumerate() {
+        let by_name = match node.copies[0].trait_name {
+            Some(_) => &mut of_traits,
+            None => &mut inherent,
+        };
+        by_name.entry(node.name().to_string()).or_default().push(i);
+    }
+    let is_boilerplate =
+        |name: &String| BOILERPLATE_METHODS.contains(&name.as_str()) || boilerplate.contains(name);
     for node in nodes.iter_mut() {
         for usage in node.copies.iter().map(|m| &m.usage) {
             node.fields.extend(usage.fields.iter().cloned());
             for name in &usage.calls {
-                if let Some(&i) = by_name.get(name) {
-                    node.calls.insert(i);
+                if let Some(targets) = inherent.get(name).or_else(|| of_traits.get(name)) {
+                    node.calls.extend(targets.iter().copied());
                 } else if !is_boilerplate(name) {
                     node.opaque.insert(format!("{name}()"));
                 }
@@ -1002,23 +1052,25 @@ fn print_detail(reports: &[StructReport], name: &str) {
 fn print_node(report: &StructReport, n: usize) {
     let node = &report.nodes[n];
     let method = &node.copies[0];
-    let trait_name = method
-        .trait_name
-        .as_ref()
-        .map(|t| format!(" [impl {t}]"))
-        .unwrap_or_default();
     let copies = match node.copies.len() {
         1 => String::new(),
         n => format!(" ({n} copies)"),
     };
-    let calls: Vec<&str> = node.calls.iter().map(|&j| report.nodes[j].name()).collect();
+    let calls: Vec<String> = node
+        .calls
+        .iter()
+        .map(|&j| report.nodes[j].label())
+        .collect();
     let opaque = match node.opaque.is_empty() {
         true => String::new(),
         false => format!(" opaque={:?}", node.opaque),
     };
     println!(
-        "     {}{trait_name}{copies} ({}:{}) fields={:?} calls={calls:?}{opaque}",
-        method.name, method.file, method.line, node.fields
+        "     {}{copies} ({}:{}) fields={:?} calls={calls:?}{opaque}",
+        node.label(),
+        method.file,
+        method.line,
+        node.fields
     );
 }
 
@@ -1026,24 +1078,21 @@ fn print_node(report: &StructReport, n: usize) {
 mod tests {
     use super::*;
 
-    const DEFAULT: Rules = Rules {
-        exclude_accessors: false,
-        include_traits: false,
-        opaque_uses_all_fields: false,
-    };
-    const NO_ACCESSORS: Rules = Rules {
-        exclude_accessors: true,
-        ..DEFAULT
-    };
+    fn no_accessors() -> Rules {
+        Rules {
+            exclude_accessors: true,
+            ..Rules::default()
+        }
+    }
 
     /// The LCOM4 of the struct `S` in one file.
-    fn lcom4(text: &str, rules: Rules) -> usize {
+    fn lcom4(text: &str, rules: &Rules) -> usize {
         let reports = scan_files(&[("lib.rs", text)], rules);
         let report = reports.iter().find(|r| r.def.name == "S");
         report.map_or(0, |r| r.components.len())
     }
 
-    fn scan_files(files: &[(&str, &str)], rules: Rules) -> Vec<StructReport> {
+    fn scan_files(files: &[(&str, &str)], rules: &Rules) -> Vec<StructReport> {
         let sources: Vec<Source> = files
             .iter()
             .map(|(path, text)| Source {
@@ -1055,7 +1104,7 @@ mod tests {
     }
 
     /// The report of the struct `S` in one file.
-    fn report_of_s(text: &str, rules: Rules) -> StructReport {
+    fn report_of_s(text: &str, rules: &Rules) -> StructReport {
         let reports = scan_files(&[("lib.rs", text)], rules);
         reports.into_iter().find(|r| r.def.name == "S").unwrap()
     }
@@ -1087,7 +1136,7 @@ mod tests {
                 fn set_b(&mut self) { self.b = 1; self.b += 1; }
                 fn get_b(&self) -> u32 { self.b }
             }";
-        assert_eq!(lcom4(text, DEFAULT), 2);
+        assert_eq!(lcom4(text, &Rules::default()), 2);
     }
 
     #[test]
@@ -1098,7 +1147,7 @@ mod tests {
                 fn f(&self) -> u32 { self.a + self.g() }
                 fn g(&self) -> u32 { self.b }
             }";
-        assert_eq!(lcom4(text, DEFAULT), 1);
+        assert_eq!(lcom4(text, &Rules::default()), 1);
     }
 
     #[test]
@@ -1110,8 +1159,8 @@ mod tests {
                 fn b(&self) -> u32 { self.b }
                 fn total(&self) -> u32 { let x = self.c; x + self.c }
             }";
-        assert_eq!(lcom4(text, DEFAULT), 3);
-        assert_eq!(lcom4(text, NO_ACCESSORS), 1);
+        assert_eq!(lcom4(text, &Rules::default()), 3);
+        assert_eq!(lcom4(text, &no_accessors()), 1);
     }
 
     #[test]
@@ -1124,7 +1173,7 @@ mod tests {
                 fn g(&self) -> u32 { let y = self.a; y + 1 }
                 fn h(&self) -> u32 { let z = self.b; z + 1 }
             }";
-        assert_eq!(lcom4(text, NO_ACCESSORS), 2);
+        assert_eq!(lcom4(text, &no_accessors()), 2);
     }
 
     #[test]
@@ -1138,8 +1187,13 @@ mod tests {
                 fn f(&self) -> u32 { 0 }
                 fn g(&self) -> u32 { let y = self.a; y }
             }";
-        assert_eq!(lcom4(text, DEFAULT), 1);
-        assert_eq!(node(&report_of_s(text, DEFAULT), "f").copies.len(), 2);
+        assert_eq!(lcom4(text, &Rules::default()), 1);
+        assert_eq!(
+            node(&report_of_s(text, &Rules::default()), "f")
+                .copies
+                .len(),
+            2
+        );
     }
 
     #[test]
@@ -1151,11 +1205,11 @@ mod tests {
                 fn g(&self) { println!("{}", self.a); }
                 fn h(&self) -> u32 { self.b }
             }"#;
-        assert_eq!(lcom4(text, DEFAULT), 1);
+        assert_eq!(lcom4(text, &Rules::default()), 1);
     }
 
     #[test]
-    fn trait_methods_are_nodes_only_with_the_traits_rule() {
+    fn the_methods_of_skipped_traits_are_not_nodes() {
         let text = r#"
             struct S { a: u32, b: u32 }
             impl S {
@@ -1166,12 +1220,70 @@ mod tests {
                     write!(f, "{}", self.b)
                 }
             }"#;
-        assert_eq!(lcom4(text, DEFAULT), 1);
-        let with_traits = Rules {
-            include_traits: true,
-            ..DEFAULT
+        assert_eq!(lcom4(text, &Rules::default()), 1);
+        let all_traits = Rules {
+            skip_traits: BTreeSet::new(),
+            ..Rules::default()
         };
-        assert_eq!(lcom4(text, with_traits), 2);
+        assert_eq!(lcom4(text, &all_traits), 2);
+    }
+
+    #[test]
+    fn trait_methods_are_nodes() {
+        let text = "
+            struct S { a: u32, b: u32 }
+            impl S {
+                fn f(&self) -> u32 { self.a }
+            }
+            impl Iterator for S {
+                type Item = u32;
+                fn next(&mut self) -> Option<u32> { self.b += 1; Some(self.b) }
+            }";
+        assert_eq!(lcom4(text, &Rules::default()), 2);
+        let no_traits = Rules {
+            include_traits: false,
+            ..Rules::default()
+        };
+        assert_eq!(lcom4(text, &no_traits), 1);
+    }
+
+    #[test]
+    fn a_trait_method_is_not_a_copy_of_an_inherent_method_with_its_name() {
+        let text = "
+            struct S { a: u32, b: u32 }
+            trait Size { fn len(&self) -> u32; }
+            impl S {
+                fn len(&self) -> u32 { self.a }
+            }
+            impl Size for S {
+                fn len(&self) -> u32 { self.b }
+            }";
+        let report = report_of_s(text, &Rules::default());
+        let labels: Vec<String> = report.nodes.iter().map(|n| n.label()).collect();
+        assert_eq!(labels, ["len", "Size::len"]);
+        assert_eq!(group_sizes(&report), [1, 1]);
+    }
+
+    #[test]
+    fn a_call_to_a_method_of_a_skipped_trait_uses_nothing() {
+        let text = "
+            struct S { a: u32, b: u32 }
+            trait TryClone: Sized { fn try_clone(&self) -> Option<Self>; }
+            impl TryClone for S {
+                fn try_clone(&self) -> Option<Self> { Some(S { a: self.a, b: self.b }) }
+            }
+            impl S {
+                fn f(&self) -> u32 { self.a }
+                fn g(&self) -> u32 { self.b }
+                fn dup(&self) -> Option<S> { self.try_clone() }
+            }";
+        // `try_clone` uses both fields, so it joins the two groups.
+        assert_eq!(lcom4(text, &Rules::default()), 1);
+        let mut rules = Rules::default();
+        rules.skip_traits.insert("TryClone".to_string());
+        let report = report_of_s(text, &rules);
+        assert_eq!(group_sizes(&report), [1, 1]);
+        assert_eq!(names_with_role(&report, Role::Stateless), ["dup"]);
     }
 
     #[test]
@@ -1187,7 +1299,7 @@ mod tests {
             impl S {
                 fn h(&self) -> u32 { self.c }
             }";
-        let reports = scan_files(&[("a/x.rs", x), ("b/y.rs", y)], DEFAULT);
+        let reports = scan_files(&[("a/x.rs", x), ("b/y.rs", y)], &Rules::default());
         let lcom4_in = |file: &str| {
             let report = reports.iter().find(|r| r.def.file == file).unwrap();
             (report.nodes.len(), report.components.len())
@@ -1208,7 +1320,7 @@ mod tests {
                 fn one(&self) -> u32 { 1 }
                 fn name(&self) -> &str { "s" }
             }"#;
-        let report = report_of_s(text, DEFAULT);
+        let report = report_of_s(text, &Rules::default());
         assert_eq!(
             names_with_role(&report, Role::Stateless),
             ["k", "one", "name"]
@@ -1234,7 +1346,7 @@ mod tests {
                 fn b1(&mut self) { self.b += 1; }
                 fn b2(&mut self) { self.b += 2; }
             }";
-        let reports = scan_files(&[("lib.rs", text)], DEFAULT);
+        let reports = scan_files(&[("lib.rs", text)], &Rules::default());
         let order: Vec<(&str, usize, usize)> = reports
             .iter()
             .map(|r| (r.def.name.as_str(), r.split(), r.components.len()))
@@ -1253,7 +1365,7 @@ mod tests {
                 fn h(&self) { helper(self) }
                 fn k(&self) -> u32 { self.h(); self.a }
             }";
-        let report = report_of_s(text, DEFAULT);
+        let report = report_of_s(text, &Rules::default());
         assert_eq!(group_sizes(&report), [2, 1]);
         assert_eq!(names_with_role(&report, Role::Opaque), ["h"]);
         assert_eq!(
@@ -1262,9 +1374,9 @@ mod tests {
         );
         let all = Rules {
             opaque_uses_all_fields: true,
-            ..DEFAULT
+            ..Rules::default()
         };
-        assert_eq!(lcom4(text, all), 1);
+        assert_eq!(lcom4(text, &all), 1);
     }
 
     #[test]
@@ -1279,7 +1391,7 @@ mod tests {
                 fn copy(&self) -> S { self.clone() }
                 fn handle(self: &Arc<Self>) -> Arc<Self> { Arc::clone(self) }
             }";
-        let report = report_of_s(text, DEFAULT);
+        let report = report_of_s(text, &Rules::default());
         assert_eq!(group_sizes(&report), [1, 1]);
         assert_eq!(
             names_with_role(&report, Role::Stateless),
@@ -1296,7 +1408,7 @@ mod tests {
                 fn g(&self) -> u32 { self.b }
                 fn h(&self) -> u32 { self.c }
             }";
-        let report = report_of_s(text, DEFAULT);
+        let report = report_of_s(text, &Rules::default());
         assert_eq!(group_sizes(&report), [2, 1]);
         assert!(node(&report, "f").opaque.is_empty());
     }
@@ -1311,7 +1423,7 @@ mod tests {
                 fn g(&self) { assert!(Self::f(self)); }
                 fn h(&self) { assert!(helper(&self), "{}", self.b); }
             }"#;
-        let report = report_of_s(text, DEFAULT);
+        let report = report_of_s(text, &Rules::default());
         assert_eq!(group_sizes(&report), [2, 1]);
         assert_eq!(
             node(&report, "h").opaque,
