@@ -982,18 +982,17 @@ pub(crate) fn builtin_catalog_columns(
             .expect("catalog DDL is valid");
         fallback.columns()
     };
-    let name_columns = crate::catalog_table::name_columns(name);
     columns
         .iter()
         .filter(|column| !column.hidden())
         .cloned()
         .map(|mut column| {
-            if column
+            let declared = column
                 .name
                 .as_deref()
-                .is_some_and(|c| name_columns.contains(&c))
-            {
-                column.ty_str = "name".to_string();
+                .and_then(|c| crate::catalog_table::declared_column_type(name, c));
+            if let Some(ty) = declared {
+                column.ty_str = ty.to_string();
                 column.written_ty_str = None;
             }
             column

@@ -29,9 +29,11 @@ pub trait CatalogTable: 'static {
     const CREATE_SQL: &'static str;
     /// The `CREATE INDEX` statements of the catalog, in SQLite syntax.
     const INDEX_SQL: &'static [&'static str];
-    /// The columns that have the type `name` in PostgreSQL. `CREATE_SQL`
-    /// declares them TEXT.
-    const NAME_COLUMNS: &'static [&'static str];
+    /// The type of each column in PostgreSQL, as `postgres.bki` names it
+    /// (`name`, `oidvector`, `_oid` for `oid[]`), in the order of the
+    /// columns of `CREATE_SQL`. `CREATE_SQL` declares SQLite types, so this
+    /// is where the PostgreSQL type of a column is.
+    const COLUMN_TYPES: &'static [&'static str];
     /// The built-in rows of the catalog.
     const ROWS: &'static dyn BuiltinRows;
 }
