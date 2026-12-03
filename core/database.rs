@@ -974,7 +974,7 @@ impl Database {
         Ok(guard)
     }
 
-    pub(crate) fn require_finished_journal_mode(&self) -> Result<()> {
+    fn require_finished_journal_mode(&self) -> Result<()> {
         if self.journal_mode_lock.get_value() != 0 {
             return Err(LimboError::JournalModeUncertain);
         }

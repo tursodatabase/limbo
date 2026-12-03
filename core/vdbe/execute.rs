@@ -19690,7 +19690,7 @@ fn op_journal_mode_inner(
                 // This uses the pager's cache and won't fail for empty database files
                 let header_ref = return_if_io!(
                     state,
-                    crate::storage::pager::HeaderRefMut::from_pager(pager)
+                    crate::storage::pager::HeaderRefMut::for_direct_write(pager)
                 );
 
                 state

@@ -889,7 +889,6 @@ impl Statement {
         if res.is_err() {
             self.rollback_pending_fresh_tx_if_needed();
             self.cleanup_orphaned_seq_inner_tx();
-            self.connection.db.require_finished_journal_mode()?;
         }
 
         // When the step returns Busy (no more busy-handler retries) and we
