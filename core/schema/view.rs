@@ -5,7 +5,7 @@ use crate::namespace::NamespaceId;
 use crate::schema::ColDef;
 use crate::translate::expand::star_column_uses_merged_value;
 use crate::translate::expr::{
-    column_reference_name, skip_parens_and_collate, unwrap_parens, WalkControl,
+    column_reference_name, skip_parens_collate_and_likely, unwrap_parens, WalkControl,
 };
 use crate::translate::plan::{
     left_using_column_sources, stored_column_name, unqualified_column_sources, ColumnLookup,
@@ -683,7 +683,7 @@ fn view_result_column_name(
         return alias.name().as_str().to_string();
     }
     if names == OutputColumnNames::Resolved {
-        let reference = skip_parens_and_collate(expr);
+        let reference = skip_parens_collate_and_likely(expr);
         // SQLite reads a USING column of a FULL JOIN as coalesce() of its
         // copies, which is not a column reference, so the column gets its
         // text, as in the planner.
@@ -700,7 +700,9 @@ fn view_result_column_name(
         // only the tables of temp, so such a reference does not resolve here.
         // SQLite names the column after the declared column. Until the
         // tables of main are found here, a qualified reference gets its name
-        // in lowercase and a bare reference gets its name as written.
+        // in lowercase and a bare reference gets its name as written. Inside
+        // likely() only a qualified reference is skipped: a bare name there
+        // can be a double-quoted string, which keeps the text of the call.
         match reference {
             ast::Expr::Qualified(_, name) | ast::Expr::DoublyQualified(_, _, name) => {
                 return normalize_ident(name.as_str());
@@ -710,8 +712,8 @@ fn view_result_column_name(
             // column gets its text, as in SQLite.
             ast::Expr::Id(_) if !view_has_missing_source(sources) => return expr.to_string(),
             // Else a bare double-quoted name can be a column or a string.
-            // With COLLATE, it keeps the text that it had before COLLATE was
-            // skipped.
+            // With COLLATE or likely(), it keeps the text that it had before
+            // they were skipped.
             ast::Expr::Id(name)
                 if name.quoted_with('"')
                     && !matches!(unwrap_parens(expr), Ok(ast::Expr::Id(_))) =>

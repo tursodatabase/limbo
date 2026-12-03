@@ -77,3 +77,73 @@ expect {
     "nope" COLLATE nocase
     x
 }
+
+# A view and CREATE TABLE AS name their columns after SQLite resolves names,
+# and sqlite3ExprSkipCollateAndLikely() then skips likely(), unlikely() and
+# likelihood(). A FROM subquery is named before, so it keeps the text.
+@setup schema
+test view-and-create-table-as-likely-column-name {
+    CREATE VIEW v AS SELECT likely(x), unlikely(x) COLLATE nocase, likelihood((x), 0.5), x FROM t;
+    SELECT name FROM pragma_table_info('v');
+    CREATE TABLE t2 AS SELECT likely(x), (unlikely(t.x)), likelihood(x, 0.5), likely(x || y) FROM t;
+    SELECT name FROM pragma_table_info('t2');
+}
+expect {
+    x
+    x:1
+    x:2
+    x:3
+    x
+    x:1
+    x:2
+    likely(x || y)
+}
+
+@setup schema
+test subquery-likely-column-is-not-named-after-the-column {
+    SELECT x FROM (SELECT likely(x) FROM t);
+}
+expect error {
+    no such column: x
+}
+
+# A TEMP view does not find the tables of main yet, so it names a column
+# reference of such a table as written. It skips likely() there around a
+# qualified reference, which is always a column reference.
+@setup schema
+test temp-view-likely-column-name {
+    CREATE TEMP VIEW v AS SELECT likely(t.X), unlikely((t.y)) FROM t;
+    SELECT name FROM pragma_table_info('v');
+}
+expect {
+    x
+    y
+}
+
+# In a TEMP view that reads a table of main, a bare name inside likely() can
+# be a double-quoted string, so the call keeps its text, as on main. The CI
+# SQLite build does not accept double-quoted strings.
+@setup schema
+@skip-if sqlite "the CI SQLite build does not accept double-quoted strings"
+test temp-view-likely-double-quoted-string-keeps-text {
+    CREATE TEMP VIEW v AS SELECT unlikely ("abc"), likely ("abc" COLLATE nocase) FROM t;
+    SELECT name FROM pragma_table_info('v');
+}
+expect {
+    unlikely ("abc")
+    likely ("abc" COLLATE nocase)
+}
+
+# A double-quoted string that names no column is not a column reference, so
+# likely() of it keeps its text. The space keeps the text the same in the
+# SQL that Turso stores for the view. The CI SQLite build does not accept
+# double-quoted strings.
+@setup schema
+@skip-if sqlite "the CI SQLite build does not accept double-quoted strings"
+test view-likely-double-quoted-string-keeps-text {
+    CREATE VIEW v AS SELECT likely ("abc") FROM t;
+    SELECT name FROM pragma_table_info('v');
+}
+expect {
+    likely ("abc")
+}

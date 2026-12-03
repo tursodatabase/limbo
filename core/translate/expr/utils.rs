@@ -110,6 +110,40 @@ pub fn truth_test_rhs(expr: &ast::Expr) -> Option<bool> {
     }
 }
 
+/// Skip parentheses, COLLATE, and calls to likely(), unlikely() and
+/// likelihood() around an expression, as SQLite's
+/// sqlite3ExprSkipCollateAndLikely() does after it resolves names. A view
+/// or CREATE TABLE AS names its column `x` for `likely(x)`.
+pub fn skip_parens_collate_and_likely(mut expr: &ast::Expr) -> &ast::Expr {
+    loop {
+        expr = skip_parens_and_collate(expr);
+        match expr {
+            ast::Expr::FunctionCall {
+                name,
+                distinctness: None,
+                args,
+                order_by,
+                within_group,
+                filter_over,
+            } if !args.is_empty()
+                && order_by.is_empty()
+                && within_group.is_empty()
+                && filter_over.filter_clause.is_none()
+                && filter_over.over_clause.is_none()
+                && matches!(
+                    crate::functions::builtin::resolve_builtin_function(name.as_str(), args.len()),
+                    Ok(Some(Func::Scalar(
+                        ScalarFunc::Likely | ScalarFunc::Unlikely | ScalarFunc::Likelihood
+                    )))
+                ) =>
+            {
+                expr = &args[0]
+            }
+            _ => return expr,
+        }
+    }
+}
+
 /// Skip parentheses and COLLATE around an expression. SQLite's parser keeps
 /// no node for parentheses, and SQLite's sqlite3ExprSkipCollate() skips
 /// COLLATE, so `(t.x) COLLATE nocase` names a column like `t.x` does.
