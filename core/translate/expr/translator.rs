@@ -3196,11 +3196,28 @@ fn translate_parameter_expr(
     let ast::Expr::Parameter(parameter) = expr else {
         unreachable!("translate_parameter_expr expects Expr::Parameter");
     };
-    let index = program.register_parameter(parameter);
-    program.emit_insn(Insn::Variable {
-        index,
-        dest: target_register,
-    });
+    match &parameter.kind {
+        ast::ParameterKind::CallerColumn { .. } => {
+            // The caller gives the value, so the statement does not bind it.
+            let index = usize::try_from(parameter.index.get())
+                .ok()
+                .and_then(std::num::NonZeroUsize::new)
+                .expect("u32 parameter index must fit into usize");
+            program.emit_insn(Insn::Param {
+                index,
+                dest: target_register,
+            });
+        }
+        ast::ParameterKind::Anonymous
+        | ast::ParameterKind::Numbered
+        | ast::ParameterKind::Named(_) => {
+            let index = program.register_parameter(parameter);
+            program.emit_insn(Insn::Variable {
+                index,
+                dest: target_register,
+            });
+        }
+    }
     Ok(target_register)
 }
 

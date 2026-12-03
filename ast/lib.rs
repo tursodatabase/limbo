@@ -755,6 +755,10 @@ pub enum ParameterKind {
     /// A column of the row of the caller of a subprogram: a trigger's NEW or
     /// OLD column, or a key of the parent row in a foreign key action. A
     /// parser does not make this kind.
+    ///
+    /// The value is in a register of the caller, and the Param opcode reads
+    /// it. A statement binds the parameters of the other kinds, and the
+    /// Variable opcode reads them.
     CallerColumn {
         /// The custom type of the decoded column value.
         custom_type: Option<Box<Type>>,

@@ -132,7 +132,8 @@ struct RowParams<'a> {
 
 /// Allocates parameter indices on demand for NEW/OLD column references.
 /// Only columns actually referenced in the trigger body get assigned a parameter,
-/// reducing bind_at calls from N (total columns) to K (referenced columns).
+/// so `Insn::Program` maps K caller registers (referenced columns), not N (all
+/// columns).
 #[derive(Debug)]
 struct ParamAllocator<'a> {
     new: Option<RowParams<'a>>,
@@ -494,8 +495,7 @@ fn execute_trigger_commands(
         resolver.name_of_namespace(namespace).map(ast::Name::exact)
     };
     // Parameter indices are allocated on demand during the AST rewrite.
-    // Only columns actually referenced in the trigger body get a parameter,
-    // reducing bind_at calls from N (all columns) to K (referenced columns).
+    // Only columns actually referenced in the trigger body get a parameter.
     let subprogram_ctx = TriggerSubprogramContext {
         param_alloc: RefCell::new(ParamAllocator::new(ctx)),
         table: ctx.table.clone(),
@@ -637,7 +637,7 @@ fn emit_trigger_program_call(
         std::mem::take(&mut subprogram_ctx.param_alloc.borrow_mut().param_registers);
 
     program.emit_insn(Insn::Program {
-        param_registers,
+        param_registers: param_registers.into(),
         program: Subprogram::PreparedProgram(built_subprogram.prepared().clone()),
         ignore_jump_target,
     });

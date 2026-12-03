@@ -823,8 +823,13 @@ impl ProgramBuilder {
             ast::ParameterKind::Numbered => {
                 self.parameters.push_numbered(index);
             }
-            ast::ParameterKind::Anonymous | ast::ParameterKind::CallerColumn { .. } => {
+            ast::ParameterKind::Anonymous => {
                 self.parameters.push_index(index);
+            }
+            ast::ParameterKind::CallerColumn { .. } => {
+                unreachable!(
+                    "a statement does not bind a column of its caller: the Param opcode reads it"
+                )
             }
         }
         index

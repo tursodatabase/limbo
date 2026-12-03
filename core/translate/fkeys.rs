@@ -1665,7 +1665,7 @@ fn emit_fk_action_subprogram(
     }
     let ignore_jump_target = program.allocate_label();
     program.emit_insn(Insn::Program {
-        param_registers,
+        param_registers: param_registers.into(),
         program: subprogram,
         ignore_jump_target,
     });
@@ -1739,9 +1739,12 @@ fn generate_fk_action_stmt(
         .enumerate()
         .map(|(i, col)| {
             let value = match action {
-                RefAct::Cascade => {
-                    Expr::Parameter(ast::Parameter::indexed(fk_param(child_cols.len() + i + 1)))
-                }
+                RefAct::Cascade => Expr::Parameter(ast::Parameter::for_column(
+                    fk_param(child_cols.len() + i + 1),
+                    None,
+                    None,
+                    false,
+                )),
                 RefAct::SetDefault => fk_ref
                     .child_table
                     .get_column(col)
