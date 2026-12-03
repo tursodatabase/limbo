@@ -253,6 +253,7 @@ use crate::{
     util::IOExt as _,
     Buffer, Completion, CompletionError, LimboError, Result,
 };
+use turso_macros::spec;
 
 use crate::storage::encryption::EncryptionContext;
 use crate::File;
@@ -687,6 +688,26 @@ impl LogicalLog {
     /// `advance_offset_immediately`: when true, the writer offset advances right
     /// after the pwrite (checkpoint path). When false, the offset stays behind
     /// until `advance_offset_after_success` is called (MVCC commit path).
+    #[spec(
+        requires: self.pending_running_crc.is_none(),
+        // A finished header write or truncate that the body publishes first can
+        // move the offset, so the offset is checked only when none was pending.
+        captures: [
+            self.offset as old_offset,
+            self.pending_header_change.is_some() as header_change_pending,
+        ],
+        ensures: |out| match out {
+            Ok((_, bytes)) if advance_offset_immediately => {
+                (header_change_pending || self.offset == old_offset + *bytes)
+                    && self.pending_running_crc.is_none()
+            }
+            Ok(_) => {
+                (header_change_pending || self.offset == old_offset)
+                    && self.pending_running_crc.is_some()
+            }
+            Err(_) => true,
+        },
+    )]
     fn frame_and_pwrite_tx(
         &mut self,
         mut tx: LogRecord,
@@ -1950,6 +1971,15 @@ impl StreamingLogicalLogReader {
     /// Recovery needs the whole frame so it can decide which schema snapshot should decode each
     /// index op. Empty parsed frames are skipped, so callers that receive Some(frame) can
     /// rely on `frame` being non-empty.
+    #[spec(
+        maintains: self.last_valid_offset <= self.file_size.max(LOG_HDR_SIZE),
+        ensures: |out| match out {
+            Ok(IOResult::Done(Some(ops))) => ops
+                .first()
+                .is_some_and(|first| ops.iter().all(|op| op.commit_ts() == first.commit_ts())),
+            _ => true,
+        },
+    )]
     pub(crate) fn next_frame(&mut self) -> IOResultOr<Option<Vec<ParsedOp>>> {
         loop {
             // EOF fast-path, only meaningful when starting a fresh frame.
@@ -2728,6 +2758,10 @@ impl StreamingLogicalLogReader {
     /// it without advancing the chain — `last_valid_offset`/`running_crc` stay at
     /// the last fully committed frame. EOF is terminal for a recovery pass
     /// (`file_size` is fixed once recovery starts).
+    #[spec(
+        captures: self.last_valid_offset as old_offset,
+        ensures: self.last_valid_offset == old_offset,
+    )]
     fn abort_frame_eof(&mut self) -> IOResultOr<ParseResult> {
         self.frame_in_progress = None;
         Ok(IOResult::Done(ParseResult::Eof))
@@ -2737,6 +2771,11 @@ impl StreamingLogicalLogReader {
     /// Set `last_valid_offset` to the captured frame start so the writer
     /// overwrites the torn frame on the next append, and drop the frame without
     /// advancing the chain.
+    #[spec(
+        requires: self.frame_starts_at_last_valid_offset(),
+        captures: self.last_valid_offset as old_offset,
+        ensures: self.last_valid_offset == old_offset,
+    )]
     fn invalidate_frame(&mut self) -> IOResultOr<ParseResult> {
         let frame_start = self
             .frame_in_progress
@@ -2751,6 +2790,21 @@ impl StreamingLogicalLogReader {
     /// Commit a fully validated frame: advance `last_valid_offset` to the byte
     /// past the trailer, carry this frame's CRC as the seed for the next frame,
     /// and move the frame anchor past the trailer.
+    #[spec(
+        requires: self.frame_starts_at_last_valid_offset(),
+        captures: self.last_valid_offset as old_offset,
+        ensures: |out| {
+            self.last_valid_offset > old_offset
+                && self.last_valid_offset <= self.file_size
+                && match out {
+                    Ok(IOResult::Done(ParseResult::Frame(frame))) => {
+                        frame.end_offset == self.last_valid_offset
+                            && frame.ops.iter().all(|op| op.commit_ts() == frame.commit_ts)
+                    }
+                    _ => false,
+                }
+        },
+    )]
     fn commit_frame(&mut self) -> IOResultOr<ParseResult> {
         let fip = self.frame_in_progress.take().expect("frame in progress");
         self.last_valid_offset = self.offset.saturating_sub(self.bytes_can_read());
@@ -2764,6 +2818,16 @@ impl StreamingLogicalLogReader {
             commit_ts: fip.commit_ts,
             end_offset: self.last_valid_offset,
         })))
+    }
+
+    /// Spec helper: true when the frame in progress starts at the end of the
+    /// last valid frame. Frames follow each other with no gap, so a torn or
+    /// invalid frame is cut at the end of the last valid frame.
+    #[cfg(anodized_panic)]
+    fn frame_starts_at_last_valid_offset(&self) -> bool {
+        self.frame_in_progress
+            .as_ref()
+            .is_some_and(|frame| frame.frame_start == self.last_valid_offset)
     }
 
     fn consume_and_crc_bytes(
@@ -3295,6 +3359,20 @@ pub enum LogOpForTesting {
     UpdateHeader,
     /// Any operation that is not one of the above.
     Other,
+}
+
+impl ParsedOp {
+    /// Spec helper: the commit timestamp of the transaction that wrote this op.
+    #[cfg(anodized_panic)]
+    pub(crate) fn commit_ts(&self) -> u64 {
+        match self {
+            ParsedOp::UpsertTable { commit_ts, .. }
+            | ParsedOp::DeleteTable { commit_ts, .. }
+            | ParsedOp::UpsertIndex { commit_ts, .. }
+            | ParsedOp::DeleteIndex { commit_ts, .. }
+            | ParsedOp::UpdateHeader { commit_ts, .. } => *commit_ts,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

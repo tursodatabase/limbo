@@ -285,7 +285,7 @@ codegen-units = 16        # Less cross-unit inlining
 inherits = "release-official"
 
 [workspace.lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(shuttle)', 'cfg(antithesis)', 'cfg(nightly)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(shuttle)', 'cfg(antithesis)', 'cfg(nightly)', 'cfg(anodized_panic)', 'cfg(anodized_print)', 'cfg(anodized_discard_specs)'] }
 # For now allow this for the allocator api migration
 unstable_name_collisions = "allow"
 

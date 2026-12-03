@@ -61,6 +61,12 @@ This project includes a vendored copy of crossbeam-skiplist (in `core/skiplist`)
 * License: licenses/core/crossbeam-skiplist-mit-license.md (MIT License)
 * Homepage: https://github.com/crossbeam-rs/crossbeam
 
+This project depends on anodized, distributed by the Anodized Project Contributors:
+
+* License: licenses/core/anodized-apache-license.md (Apache License v2.0)
+* License: licenses/core/anodized-mit-license.md (MIT License)
+* Homepage: https://github.com/anodized-rs/anodized
+
 This project depends on pastey, distributed by the pastey authors:
 
 * License: licenses/core/pastey-apache-license.md (Apache License v2.0)

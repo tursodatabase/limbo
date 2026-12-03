@@ -71,6 +71,7 @@ const PENDING_BYTE: u32 = 0x40000000;
 
 #[cfg(feature = "autovacuum")]
 use ptrmap::*;
+use turso_macros::spec;
 
 #[derive(Debug, Clone)]
 pub struct HeaderRef(PageRef);
@@ -6328,6 +6329,12 @@ impl Pager {
     }
 
     #[instrument(skip_all, level = Level::DEBUG)]
+    #[spec(
+        requires: [
+            !matches!(&*self.spill_state.read(), SpillState::WritingToWal { completions, .. }
+                if completions.iter().any(|c| !c.finished()))
+        ],
+    )]
     pub fn rollback(&self, schema_did_change: bool, connection: &Connection, is_write: bool) {
         tracing::debug!(schema_did_change);
         if is_write {
