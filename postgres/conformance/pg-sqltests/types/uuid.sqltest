@@ -330,7 +330,7 @@ test uuid-has-no-like-operator {
 @sqlstate 42883
 expect error {}
 expect @tursopg {
-    t
+    f
 }
 
 @compat-gap "function:max(uuid)"
@@ -355,6 +355,40 @@ expect @tursopg error {
     cannot compare type uuid with type jsonb
 }
 
+
+test uuid-computes-with-its-bytes-and-writes-text-where-shown {
+    SELECT concat('x', 'A0EEBC999C0B4EF8BB6D6BB9BD380A11'::uuid), 'x' || 'A0EEBC999C0B4EF8BB6D6BB9BD380A11'::uuid, format('%s', 'A0EEBC999C0B4EF8BB6D6BB9BD380A11'::uuid), array_to_string(ARRAY['A0EEBC999C0B4EF8BB6D6BB9BD380A11'::uuid], ',');
+}
+expect {
+    xa0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11|xa0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11|a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11|a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11
+}
+
+test uuid-to-json-is-a-string {
+    SELECT to_json('A0EEBC999C0B4EF8BB6D6BB9BD380A11'::uuid), to_jsonb('A0EEBC999C0B4EF8BB6D6BB9BD380A11'::uuid);
+}
+expect {
+    "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"|"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"
+}
+
+test uuid-array-to-json-is-an-array-of-strings {
+    CREATE TABLE t (u uuid[]);
+    INSERT INTO t VALUES (ARRAY['A0EEBC999C0B4EF8BB6D6BB9BD380A11']::uuid[]);
+    SELECT to_json(u), array_to_json(u) FROM t;
+}
+expect {
+    ["a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"]|["a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"]
+}
+
+test uuid-column-joins-and-groups-by-its-bytes {
+    CREATE TABLE p (u uuid PRIMARY KEY);
+    CREATE TABLE c (u uuid REFERENCES p (u));
+    INSERT INTO p VALUES ('B0EEBC999C0B4EF8BB6D6BB9BD380A11');
+    INSERT INTO c VALUES ('b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'), ('{b0eebc999c0b4ef8bb6d6bb9bd380a11}');
+    SELECT p.u, count(*) FROM p JOIN c USING (u) GROUP BY p.u;
+}
+expect {
+    b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11|2
+}
 
 test uuid-array-cast-reads-each-element-by-the-input {
     SELECT '{A0EEBC999C0B4EF8BB6D6BB9BD380A11}'::uuid[], 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid = ANY('{a0eebc999c0b4ef8bb6d6bb9bd380a11}'::uuid[]);

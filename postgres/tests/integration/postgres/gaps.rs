@@ -330,7 +330,7 @@ fn gap_a_74_where_uuid_col_1_uppercase(db: TempDatabase) {
             "CREATE TABLE t (u uuid)",
             "INSERT INTO t VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')",
         ],
-        sql: "SELECT u FROM t WHERE u = $1",
+        sql: "SELECT u::text FROM t WHERE u = $1",
         params: &[P::Text("A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11")],
         ..GapCase::default()
     }
@@ -740,7 +740,7 @@ fn gap_e_88_default_auth_uid_auth_email_fill_the_claims_afte(db: TempDatabase) {
         setup: &[
             "CREATE TABLE t (id int, owner uuid DEFAULT auth.uid(), email text DEFAULT auth.email())",
         ],
-        sql: "INSERT INTO t (id) VALUES (1) RETURNING owner, email",
+        sql: "INSERT INTO t (id) VALUES (1) RETURNING owner::text, email",
         reopen: true,
         reopen_setup: &[
             r#"SELECT set_config('request.jwt.claims', '{"sub":"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11","email":"a@b.co","role":"authenticated"}', false)"#,
