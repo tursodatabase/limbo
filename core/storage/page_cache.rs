@@ -1088,7 +1088,6 @@ impl PageCache {
     /// size is still walked often.
     #[cfg(anodized_panic)]
     fn skips_spec_walk(&self) -> bool {
-        const SPEC_WALK_BUDGET: usize = 256;
         let len = self.map.len();
         if len <= SPEC_WALK_BUDGET {
             return false;
@@ -1096,7 +1095,7 @@ impl PageCache {
         let asks = self
             .spec_walk_asks
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        asks % (len / SPEC_WALK_BUDGET) != 0
+        !spec_walk_due(asks, len)
     }
 
     /// `cache_integrity_ok` for specs: true without a check when
@@ -1153,8 +1152,42 @@ impl Default for PageCache {
     }
 }
 
+/// Number of cache entries that a spec walks on each check, on average.
+#[cfg(anodized_panic)]
+const SPEC_WALK_BUDGET: usize = 256;
+
+/// Returns true if the `asks`-th question of a spec must walk all entries.
+/// One operation asks more than once, so the choice mixes `asks` first.
+/// Otherwise the same check of each operation would always land on the same
+/// answer.
+#[cfg(anodized_panic)]
+fn spec_walk_due(asks: usize, len: usize) -> bool {
+    let mut mixed = (asks as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
+    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    mixed ^= mixed >> 31;
+    mixed % (len / SPEC_WALK_BUDGET) as u64 == 0
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(anodized_panic)]
+    #[test]
+    fn spec_walk_reaches_every_check_of_an_operation() {
+        let len = 800;
+        let operations = 3000;
+        for check in 0..3 {
+            let walks = (0..operations)
+                .filter(|op| spec_walk_due(op * 3 + check, len))
+                .count();
+            let expected = operations / (len / SPEC_WALK_BUDGET);
+            assert!(
+                walks > expected / 2 && walks < expected * 2,
+                "check {check} walked {walks} times, expected about {expected}"
+            );
+        }
+    }
+
     use super::*;
     use crate::storage::page_cache::CacheError;
     use crate::storage::pager::{Page, PageRef};
