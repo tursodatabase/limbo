@@ -3,7 +3,7 @@
 
 use std::cmp::Ordering;
 
-use super::value::{Decimal, Sign, DEC_DIGITS, DSCALE_MAX, NBASE};
+use super::value::{Decimal, Sign, DEC_DIGITS, DSCALE_MAX, NBASE, WEIGHT_MAX};
 use crate::LimboError;
 
 const HALF_NBASE: i32 = NBASE / 2;
@@ -107,6 +107,75 @@ impl Decimal {
             negated.sign = self.sign.negated();
         }
         negated
+    }
+
+    /// The value without its sign, with the same dscale. `-Infinity` gives
+    /// `Infinity`.
+    pub(crate) fn abs(&self) -> Self {
+        let mut abs = self.clone();
+        abs.sign = match self.sign {
+            Sign::Negative => Sign::Positive,
+            Sign::NegativeInfinity => Sign::PositiveInfinity,
+            sign => sign,
+        };
+        abs
+    }
+
+    /// PostgreSQL's `round(numeric, int)`: the value rounded half away from
+    /// zero to `scale` digits after the point. A negative `scale` rounds
+    /// before the point, and the result then has no digits after it.
+    pub(crate) fn round_to_scale(&self, scale: i64) -> crate::Result<Self> {
+        self.with_scale(scale, Self::round)
+    }
+
+    /// PostgreSQL's `trunc(numeric, int)`: the value truncated toward zero to
+    /// `scale` digits after the point. A negative `scale` truncates before the
+    /// point.
+    pub(crate) fn trunc_to_scale(&self, scale: i64) -> crate::Result<Self> {
+        self.with_scale(scale, Self::trunc)
+    }
+
+    /// PostgreSQL's `ceil(numeric)`: the smallest integer that is not less
+    /// than the value.
+    pub(crate) fn ceil(&self) -> crate::Result<Self> {
+        self.integer_toward(Sign::Positive, 1)
+    }
+
+    /// PostgreSQL's `floor(numeric)`: the largest integer that is not greater
+    /// than the value.
+    pub(crate) fn floor(&self) -> crate::Result<Self> {
+        self.integer_toward(Sign::Negative, -1)
+    }
+
+    fn with_scale(&self, scale: i64, apply: fn(&mut Self, i32)) -> crate::Result<Self> {
+        if self.sign.is_special() {
+            return Ok(self.clone());
+        }
+        // PostgreSQL clamps the scale so that the digit counts cannot
+        // overflow. Below the lower limit every digit is dropped, as at the
+        // limit. The lower limit keeps one digit more than the largest weight
+        // allows, so a first digit that rounds up gives an overflow error.
+        let min_scale = -(i64::from(WEIGHT_MAX) + 1) * i64::from(DEC_DIGITS) - 1;
+        let scale = scale.clamp(min_scale, i64::from(DSCALE_MAX)) as i32;
+        let mut result = self.clone();
+        apply(&mut result, scale);
+        result.dscale = scale.max(0);
+        result.checked()
+    }
+
+    /// The value truncated toward zero, then moved one unit by `step` when
+    /// the value has the sign `sign` and had digits after the point.
+    fn integer_toward(&self, sign: Sign, step: i64) -> crate::Result<Self> {
+        if self.sign.is_special() {
+            return Ok(self.clone());
+        }
+        let mut integer = self.clone();
+        integer.trunc(0);
+        let integer = integer.checked()?;
+        if self.sign == sign && integer != *self {
+            return integer.add(&Self::from_i64(step));
+        }
+        Ok(integer)
     }
 
     fn is_zero(&self) -> bool {
@@ -567,6 +636,104 @@ mod tests {
             value.dscale = scale.max(0);
             value.strip();
             assert_eq!(value.to_string(), output, "round({input}, {scale})");
+        }
+    }
+
+    /// A value and what PostgreSQL gives for `abs`, `round`, `trunc`, `ceil`
+    /// and `floor` of it.
+    type FunctionCase = (&'static str, [&'static str; 5]);
+
+    #[test]
+    fn functions_are_those_of_postgres() {
+        let cases: [FunctionCase; 12] = [
+            (
+                "-1234.56789",
+                ["1234.56789", "-1235", "-1234", "-1234", "-1235"],
+            ),
+            ("-2.05", ["2.05", "-2", "-2", "-2", "-3"]),
+            ("-0.5", ["0.5", "-1", "0", "0", "-1"]),
+            ("0.00", ["0.00", "0", "0", "0", "0"]),
+            ("0.00049", ["0.00049", "0", "0", "1", "0"]),
+            ("-0.0001", ["0.0001", "0", "0", "0", "-1"]),
+            ("1.50", ["1.50", "2", "1", "2", "1"]),
+            (
+                "99999.0001",
+                ["99999.0001", "99999", "99999", "100000", "99999"],
+            ),
+            ("9999.5", ["9999.5", "10000", "9999", "10000", "9999"]),
+            ("NaN", ["NaN", "NaN", "NaN", "NaN", "NaN"]),
+            ("Infinity", ["Infinity"; 5]),
+            (
+                "-Infinity",
+                [
+                    "Infinity",
+                    "-Infinity",
+                    "-Infinity",
+                    "-Infinity",
+                    "-Infinity",
+                ],
+            ),
+        ];
+        for (input, [abs, round, trunc, ceil, floor]) in cases {
+            let value = decimal(input);
+            assert_eq!(value.abs().to_string(), abs, "abs({input})");
+            assert_eq!(
+                result_text(value.round_to_scale(0)),
+                round,
+                "round({input})"
+            );
+            assert_eq!(
+                result_text(value.trunc_to_scale(0)),
+                trunc,
+                "trunc({input})"
+            );
+            assert_eq!(result_text(value.ceil()), ceil, "ceil({input})");
+            assert_eq!(result_text(value.floor()), floor, "floor({input})");
+        }
+    }
+
+    #[test]
+    fn round_and_trunc_to_a_scale_are_those_of_postgres() {
+        for (input, scale, round, trunc) in [
+            ("-2.05", 1, "-2.1", "-2.0"),
+            ("0.015", 2, "0.02", "0.01"),
+            ("-0.015", 2, "-0.02", "-0.01"),
+            ("1234.5678", -2, "1200", "1200"),
+            ("1250", -2, "1300", "1200"),
+            ("-1250", -2, "-1300", "-1200"),
+            ("49", -2, "0", "0"),
+            ("99999999.99999", 3, "100000000.000", "99999999.999"),
+            ("1.5", 4, "1.5000", "1.5000"),
+            ("0.00004", 4, "0.0000", "0.0000"),
+            ("NaN", 2, "NaN", "NaN"),
+            ("-Infinity", -1, "-Infinity", "-Infinity"),
+        ] {
+            let value = decimal(input);
+            let text = result_text(value.round_to_scale(scale));
+            assert_eq!(text, round, "round({input}, {scale})");
+            let text = result_text(value.trunc_to_scale(scale));
+            assert_eq!(text, trunc, "trunc({input}, {scale})");
+        }
+    }
+
+    #[test]
+    fn round_and_trunc_clamp_the_scale_as_postgres_does() {
+        let value = decimal("1.5");
+        for scale in [16_383, 20_000, i64::MAX] {
+            let text = result_text(value.round_to_scale(scale));
+            assert_eq!(text.len(), 16_385, "round(1.5, {scale})");
+            let text = result_text(value.trunc_to_scale(scale));
+            assert_eq!(text.len(), 16_385, "trunc(1.5, {scale})");
+        }
+        // The largest value whose first digit rounds up at scale -131072.
+        let largest = decimal("5e131071");
+        assert_eq!(
+            result_text(largest.round_to_scale(-131_072)),
+            "error: value overflows numeric format"
+        );
+        assert_eq!(result_text(largest.trunc_to_scale(-131_072)), "0");
+        for scale in [-131_073, i64::MIN] {
+            assert_eq!(result_text(largest.round_to_scale(scale)), "0");
         }
     }
 

@@ -6,8 +6,10 @@
 //! shapes itself.
 
 use crate::ast;
+use std::cell::OnceCell;
 
 use super::custom_type_operators::find_operator_call;
+use super::custom_types::{custom_function_call, mod_as_remainder};
 use super::get_expr_affinity;
 use crate::dialect::{CastSource, EngineType, OperandType, TypeIdentity, TypeRef};
 use crate::function::{AggFunc, Func, ResultType, ReturnType, ScalarFunc, WindowFunc};
@@ -1170,6 +1172,24 @@ fn function_type(name: &ast::Name, args: &[Box<ast::Expr>], env: &TypeEnv) -> Ex
     let Ok(Some(func)) = env.resolve_function(name.as_str(), args.len()) else {
         return ExprType::Builtin(BuiltinType::Any);
     };
+    // The custom function lookup, mod and the result type can all read the
+    // types of the arguments. Each is worked out once: when an argument is a
+    // call too, each extra time doubles the work at each level of nesting.
+    let arg_types: Vec<OnceCell<ExprType>> = args.iter().map(|_| OnceCell::new()).collect();
+    let arg_type = |index: usize| {
+        let arg = args.get(index)?;
+        Some(arg_types[index].get_or_init(|| type_of(arg, env)).clone())
+    };
+    let both_arg_types = || [0, 1].map(|index| arg_type(index).expect("mod has two arguments"));
+    if let Some(remainder) = mod_as_remainder(&func, args, env, both_arg_types) {
+        return custom_operator_type(&remainder, &both_arg_types(), env)
+            .unwrap_or(ExprType::Unknown);
+    }
+    if let Ok(Some((_, result))) =
+        custom_function_call(name.as_str(), &func, args, env, || arg_type(0))
+    {
+        return call_result_type(&result, env.schema());
+    }
     match func {
         Func::Scalar(ScalarFunc::Array) => {
             ExprType::array(common_type(args.iter().map(|arg| arg.as_ref()), env), 1)
@@ -1185,26 +1205,28 @@ fn function_type(name: &ast::Name, args: &[Box<ast::Expr>], env: &TypeEnv) -> Ex
         Func::Window(WindowFunc::FirstValue | WindowFunc::LastValue | WindowFunc::NthValue) => args
             .first()
             .map_or(ExprType::Builtin(BuiltinType::Any), |arg| type_of(arg, env)),
-        func => result_type(func.result_type(), args, env),
+        func => result_type(func.result_type(), args, env, arg_type),
     }
 }
 
 /// The type of a call to a function, from the way its result type follows
-/// from its arguments.
-fn result_type(result_type: ResultType, args: &[Box<ast::Expr>], env: &TypeEnv) -> ExprType {
+/// from its arguments. `arg_type` gives the type of the argument at an index.
+fn result_type(
+    result_type: ResultType,
+    args: &[Box<ast::Expr>],
+    env: &TypeEnv,
+    arg_type: impl Fn(usize) -> Option<ExprType>,
+) -> ExprType {
     let any = ExprType::Builtin(BuiltinType::Any);
+    let first_argument = || arg_type(0);
     // A call with the wrong number of arguments is reported when it is translated.
-    let first_argument = || args.first().map(|arg| type_of(arg, env));
     match result_type {
         ResultType::Declared(return_type) => declared_return_type(return_type, args, env),
         ResultType::FirstArgument => first_argument().unwrap_or(any),
         // PostgreSQL resolves a domain argument as its base type.
-        ResultType::Argument(index) => args.get(index).map_or(any, |arg| {
-            let ty = type_of(arg, env);
-            match env.resolver() {
-                Some(resolver) => without_domain(ty, resolver.schema()),
-                None => ty,
-            }
+        ResultType::Argument(index) => arg_type(index).map_or(any, |ty| match env.resolver() {
+            Some(resolver) => without_domain(ty, resolver.schema()),
+            None => ty,
         }),
         ResultType::OneOfTheArguments => common_type(args.iter().map(|arg| arg.as_ref()), env),
         ResultType::OneOfTheIifValues => common_type(iif_values(args).map(|arg| arg.as_ref()), env),
@@ -1226,13 +1248,15 @@ fn result_type(result_type: ResultType, args: &[Box<ast::Expr>], env: &TypeEnv) 
         },
         ResultType::RealForARealArgument => {
             let is_real =
-                |arg: &ast::Expr| matches!(type_of(arg, env), ExprType::Builtin(BuiltinType::Real));
+                |index| matches!(arg_type(index), Some(ExprType::Builtin(BuiltinType::Real)));
             // A text or blob is not an exact number, so it is converted to a real.
-            let first_is_not_a_number = matches!(
+            let first_is_real_or_not_a_number = matches!(
                 first_argument(),
-                Some(ExprType::Builtin(BuiltinType::Text | BuiltinType::Blob))
+                Some(ExprType::Builtin(
+                    BuiltinType::Real | BuiltinType::Text | BuiltinType::Blob
+                ))
             );
-            if first_is_not_a_number || args.iter().any(|arg| is_real(arg)) {
+            if first_is_real_or_not_a_number || (1..args.len()).any(is_real) {
                 ExprType::Builtin(BuiltinType::Real)
             } else {
                 any

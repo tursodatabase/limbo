@@ -9,8 +9,8 @@ use crate::functions::builtin::{
 };
 use crate::functions::datetime_input::exec_temporal_encode;
 use crate::schema::{
-    sqlite_operator, OperatorArg, OperatorSignature, RangeOffsets, BINARY_OPERATORS,
-    PREFIX_OPERATORS,
+    sqlite_operator, FunctionSignature, OperatorArg, OperatorSignature, RangeOffsets,
+    BINARY_OPERATORS, PREFIX_OPERATORS,
 };
 use crate::type_ordering::TypeOrdering;
 use crate::{LimboError, Result, Value};
@@ -620,6 +620,30 @@ impl Type for Numeric {
         }
         signatures.push(call("-", &[Value], "numeric_neg", "numeric"));
         signatures
+    }
+
+    /// `abs`, `round`, `trunc`, `ceil` and `floor` of a numeric compute
+    /// exactly and give a numeric, as in PostgreSQL. SQLite's functions read
+    /// the value as a REAL, so they lose digits and the scale.
+    fn function_signatures(&self) -> Vec<FunctionSignature> {
+        [
+            ("abs", 1, "numeric_abs"),
+            ("round", 1, "numeric_round"),
+            ("round", 2, "numeric_round"),
+            ("trunc", 1, "numeric_trunc"),
+            ("trunc", 2, "numeric_trunc"),
+            ("ceil", 1, "numeric_ceil"),
+            ("ceiling", 1, "numeric_ceil"),
+            ("floor", 1, "numeric_floor"),
+        ]
+        .into_iter()
+        .map(|(name, arg_count, func)| FunctionSignature {
+            name,
+            arg_count,
+            func,
+            result: "numeric",
+        })
+        .collect()
     }
 }
 

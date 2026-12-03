@@ -1180,6 +1180,31 @@ fn translate_function_call_expr(
     }
 
     let func = func_type.unwrap();
+    let env = TypeEnv::new(referenced_tables, resolver);
+    // A FILTER or OVER clause on mod is refused below, so mod with one is not
+    // written as `%`.
+    if filter_over.filter_clause.is_none() && filter_over.over_clause.is_none() {
+        let arg_types = || [0, 1].map(|index| type_of(&args[index], &env));
+        if let Some(mut remainder) = mod_as_remainder(&func, args, &env, arg_types) {
+            // Binding reads the string literal operands of operators as the
+            // type of the operator, so `i % '2'` is `i % '2'::int4`. The `%`
+            // that mod is written as did not exist then, so its literals are
+            // read here.
+            read_literal_operands(&mut remainder, referenced_tables, resolver)?;
+            return translate_expr(
+                program,
+                referenced_tables,
+                &remainder,
+                target_register,
+                resolver,
+            );
+        }
+    }
+    let first_type = || args.first().map(|arg| type_of(arg, &env));
+    let func = match custom_function_call(name.as_str(), &func, args, &env, first_type)? {
+        Some((func, _)) => func,
+        None => func,
+    };
     let collation = if func.needs_collation() {
         first_collation(
             args.iter()
@@ -1914,6 +1939,11 @@ fn translate_function_call_expr(
                 | ScalarFunc::NumericDiv
                 | ScalarFunc::NumericMod
                 | ScalarFunc::NumericNeg
+                | ScalarFunc::NumericAbs
+                | ScalarFunc::NumericRound
+                | ScalarFunc::NumericTrunc
+                | ScalarFunc::NumericCeil
+                | ScalarFunc::NumericFloor
                 | ScalarFunc::DatePlus
                 | ScalarFunc::DateMinus
                 | ScalarFunc::DateDiff

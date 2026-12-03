@@ -282,6 +282,8 @@ pub enum TypeDefKind {
         operators: std::vec::Vec<TypeOperator>,
         /// How operators such as `+` and `-x` run on values of this type.
         operator_signatures: std::vec::Vec<OperatorSignature>,
+        /// Which functions run calls to built-in functions on values of this type.
+        function_signatures: Arc<[FunctionSignature]>,
         default: Option<Box<ast::Expr>>,
         /// The labels of an enum type, in the order it sorts them.
         enum_values: Option<Arc<[crate::types::EnumValue]>>,
@@ -315,6 +317,18 @@ pub struct OperatorSignature {
     /// The type `func` returns. `None` when SQLite's operator runs.
     pub result: Option<&'static str>,
 }
+
+/// A function that runs a call to a built-in function when the first argument
+/// of the call has the type that declares it: `name(args)` with `arg_count`
+/// arguments runs `func`, which returns a value of the type `result`.
+#[derive(Debug, Clone)]
+pub struct FunctionSignature {
+    pub name: &'static str,
+    pub arg_count: usize,
+    pub func: &'static str,
+    pub result: &'static str,
+}
+
 /// An operand that a signature accepts. "This type" is the type that declares
 /// the signature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -745,6 +759,20 @@ impl TypeDef {
         }
     }
 
+    /// The function that runs a call to the built-in function `name` with
+    /// `arg_count` arguments, when the first argument has this type.
+    pub fn function_signature(&self, name: &str, arg_count: usize) -> Option<&FunctionSignature> {
+        match &self.kind {
+            TypeDefKind::Custom {
+                function_signatures,
+                ..
+            } => function_signatures.iter().find(|signature| {
+                signature.arg_count == arg_count && signature.name.eq_ignore_ascii_case(name)
+            }),
+            _ => None,
+        }
+    }
+
     /// Returns the default expression (Custom types only).
     pub fn default_expr(&self) -> Option<&ast::Expr> {
         match &self.kind {
@@ -982,6 +1010,7 @@ impl TypeDef {
                 kinds,
                 operators: ty.operators(),
                 operator_signatures: ty.operator_signatures(),
+                function_signatures: ty.function_signatures().into(),
                 default: ty.default(),
                 enum_values: ty.enum_values().map(Into::into),
                 enum_identity: ty.enum_identity(),
@@ -1028,6 +1057,7 @@ impl TypeDef {
                 kinds: None,
                 operators: std::vec::Vec::new(),
                 operator_signatures: std::vec::Vec::new(),
+                function_signatures: Arc::from([]),
                 default,
                 enum_values: None,
                 enum_identity: None,

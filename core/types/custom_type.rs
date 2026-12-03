@@ -7,7 +7,7 @@
 
 use super::{EnumValue, StorageClass};
 use crate::ast;
-use crate::schema::{OperatorSignature, RangeOffsets};
+use crate::schema::{FunctionSignature, OperatorSignature, RangeOffsets};
 use crate::type_ordering::TypeOrdering;
 use crate::{Connection, Result, Value};
 use std::fmt::Debug;
@@ -242,6 +242,12 @@ pub trait Type: Debug + Send + Sync {
 
     /// How operators such as `+` and `-x` run on values of the type.
     fn operator_signatures(&self) -> Vec<OperatorSignature> {
+        Vec::new()
+    }
+
+    /// Which functions run calls to built-in functions whose first argument
+    /// has the type, such as `numeric_round` for `round(n)`.
+    fn function_signatures(&self) -> Vec<FunctionSignature> {
         Vec::new()
     }
 }

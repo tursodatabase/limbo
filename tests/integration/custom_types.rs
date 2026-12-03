@@ -3532,4 +3532,36 @@ mod tests {
         .unwrap();
         conn
     }
+    /// Nested function calls compile in time that grows with the depth, not
+    /// doubles at each level. With custom types on, working out the type of a
+    /// call reads the type of its first argument, so reading it twice for each
+    /// call made 40 levels take about 2^40 steps.
+    #[test]
+    fn test_nested_function_calls_compile_quickly() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let db = TempDatabase::builder()
+                .with_opts(turso_core::DatabaseOpts::new().with_custom_types(true))
+                .build();
+            let conn = db.connect_limbo();
+            conn.execute("CREATE TABLE t(x int, n numeric(10,2)) STRICT")
+                .unwrap();
+            for column in ["x", "n"] {
+                for call in ["coalesce({},1)", "abs({})", "round({})", "round({}, 1)"] {
+                    let expr =
+                        (0..40).fold(column.to_string(), |expr, _| call.replace("{}", &expr));
+                    conn.prepare(format!("SELECT {expr} FROM t")).unwrap();
+                }
+            }
+            let _ = tx.send(());
+        });
+        // The channel also disconnects when the thread panics; join() then
+        // passes the panic on.
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+            rx.recv_timeout(std::time::Duration::from_secs(60))
+        {
+            panic!("nested function calls did not compile within 60 seconds");
+        }
+        handle.join().unwrap();
+    }
 }

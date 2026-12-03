@@ -1,4 +1,6 @@
+use super::custom_type_operators::find_operator_call;
 use super::*;
+use crate::function::MathFunc;
 use crate::schema::{ResolvedType, TypeDefKind};
 use crate::types::{Conversion, StorageClass, StrictType};
 
@@ -54,6 +56,85 @@ pub(super) fn emit_custom_type_operator(
     };
     let result_reg = emit_operator_call(program, referenced_tables, expr, &call, resolver)?;
     Ok(Some(result_reg))
+}
+
+/// The function that runs the call `name(args)` to the built-in function
+/// `func` when its first argument has a custom type that declares one, such as
+/// `numeric_round` for `round(n)`, and the type it returns. `None` means
+/// `func` runs. `first_type` gives the type of the first argument. Code
+/// generation calls this to emit the call and `type_of` calls it to know the
+/// type of the result, so the two always agree.
+pub(crate) fn custom_function_call(
+    name: &str,
+    func: &Func,
+    args: &[Box<ast::Expr>],
+    env: &TypeEnv,
+    first_type: impl FnOnce() -> Option<ExprType>,
+) -> Result<Option<(Func, ast::Type)>> {
+    // A function of an extension or of the dialect keeps its own body.
+    if !matches!(func, Func::Scalar(_) | Func::Math(_)) {
+        return Ok(None);
+    }
+    // Most calls are to a function that no type declares. They return here,
+    // before the type of the first argument is worked out: for an argument
+    // that is a call too, that walks the whole nested expression.
+    let declared = env
+        .schema()
+        .type_registry
+        .values()
+        .any(|type_def| type_def.function_signature(name, args.len()).is_some());
+    if !declared {
+        return Ok(None);
+    }
+    let Some(ExprType::Custom { type_def, .. }) = first_type() else {
+        return Ok(None);
+    };
+    // A domain has the functions of the type it is based on.
+    let Some(type_def) = env.schema().without_domains(&type_def)? else {
+        return Ok(None);
+    };
+    // FIXME(pg-catalog): The function signatures of a type repeat rows of pg_proc, such as round(numeric, integer) with prosrc numeric_round and round(numeric), which is the SQL function round($1, 0). For the PostgreSQL frontend, the pg_proc row that the call resolves to decides which function runs, and this lookup is not asked.
+    let Some(signature) = type_def.function_signature(name, args.len()) else {
+        return Ok(None);
+    };
+    let Some(func) = env.resolve_function(signature.func, args.len())? else {
+        return Err(LimboError::InternalError(format!(
+            "function {} for {name}() on type {} does not exist",
+            signature.func, type_def.name
+        )));
+    };
+    let result = ast::Type {
+        name: signature.result.to_string(),
+        size: None,
+        array_dimensions: 0,
+    };
+    Ok(Some((func, result)))
+}
+
+/// The call `mod(a, b)` written as `a % b`, when a function of a custom type
+/// runs `a % b` or `%` does not exist for the types of `a` and `b`. `None`
+/// means SQLite's mod runs. In PostgreSQL, mod(numeric, numeric) is the
+/// function of `%`, so the types of both arguments choose it: `mod(7, n)` is
+/// exact as `7 % n` is, and `mod(n, r)` with a REAL `r` is refused as
+/// `n % r` is. `arg_types` gives the types of `a` and `b`.
+pub(crate) fn mod_as_remainder(
+    func: &Func,
+    args: &[Box<ast::Expr>],
+    env: &TypeEnv,
+    arg_types: impl FnOnce() -> [ExprType; 2],
+) -> Option<ast::Expr> {
+    if !matches!(func, Func::Math(MathFunc::Mod)) || env.schema().type_registry.is_empty() {
+        return None;
+    }
+    let [lhs, rhs] = args else {
+        return None;
+    };
+    let remainder = ast::Expr::Binary(lhs.clone(), ast::Operator::Modulus, rhs.clone());
+    // FIXME(pg-catalog): PostgreSQL resolves mod(numeric, numeric) from pg_proc, and its prosrc numeric_mod is also the oprcode of the pg_operator row for numeric % numeric. This uses the `%` signatures of the type in place of the pg_proc row.
+    match find_operator_call(&remainder, &arg_types(), env) {
+        Ok(None) => None,
+        Ok(Some(_)) | Err(_) => Some(remainder),
+    }
 }
 
 /// Translates `operand`, which is compared with `other`, into `reg`. A string
