@@ -3,7 +3,7 @@
 
 use super::{Conversion, StorageClass, Type};
 use crate::ast::{self, ResolveType};
-use crate::functions::builtin::{exec_boolean_to_int, exec_validate_ipaddr};
+use crate::functions::builtin::exec_boolean_to_int;
 use crate::schema::{
     sqlite_operator, OperatorArg, OperatorSignature, RangeOffsets, BINARY_OPERATORS,
     PREFIX_OPERATORS,
@@ -23,8 +23,6 @@ pub(crate) fn builtin_types() -> Vec<Box<dyn Type>> {
         Box::new(Varchar),
         Box::new(Smallint),
         Box::new(Bigint),
-        Box::new(Inet),
-        Box::new(UncheckedText("cidr")),
         Box::new(Bytea),
     ]
 }
@@ -335,62 +333,6 @@ impl Type for Bigint {
 
     fn operator_signatures(&self) -> Vec<OperatorSignature> {
         sqlite_operators()
-    }
-}
-
-/// An IPv4 or IPv6 address, stored as the text that was written.
-#[derive(Debug)]
-struct Inet;
-
-impl Type for Inet {
-    fn name(&self) -> &str {
-        "inet"
-    }
-
-    fn params(&self) -> Vec<ast::TypeParam> {
-        vec![value_param("text")]
-    }
-
-    fn base(&self) -> &str {
-        "text"
-    }
-
-    fn encode(&self) -> Option<Conversion> {
-        Some(Conversion::Function(inet_encode))
-    }
-
-    fn decode(&self) -> Option<Conversion> {
-        Some(Conversion::Unchanged)
-    }
-}
-
-fn inet_encode(value: &Value, _params: &[Value]) -> Result<Value> {
-    exec_validate_ipaddr(value)
-}
-
-/// A type that stores the text that was written and does not check it: cidr.
-#[derive(Debug)]
-struct UncheckedText(&'static str);
-
-impl Type for UncheckedText {
-    fn name(&self) -> &str {
-        self.0
-    }
-
-    fn params(&self) -> Vec<ast::TypeParam> {
-        vec![value_param("text")]
-    }
-
-    fn base(&self) -> &str {
-        "text"
-    }
-
-    fn encode(&self) -> Option<Conversion> {
-        Some(Conversion::Unchanged)
-    }
-
-    fn decode(&self) -> Option<Conversion> {
-        Some(Conversion::Unchanged)
     }
 }
 

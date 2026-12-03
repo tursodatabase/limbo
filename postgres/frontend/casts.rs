@@ -16,8 +16,9 @@ use crate::pg_type::{
     IntegerType, NumericType,
 };
 use crate::pg_type::{
-    date_out_of_range, date_text, date_to_timestamp, mac_address_text, regtype_text,
-    timestamp_out_of_range, timestamp_text, timestamp_to_date, timestamptz_text, vector_text,
+    date_out_of_range, date_text, date_to_timestamp, inet_to_cidr, mac_address_text, network_text,
+    regtype_text, timestamp_out_of_range, timestamp_text, timestamp_to_date, timestamptz_text,
+    vector_text,
 };
 use crate::text::encode_bytea;
 use std::sync::Arc;
@@ -58,6 +59,8 @@ pub(crate) enum CastType {
     Jsonb,
     MacAddr,
     MacAddr8,
+    Inet,
+    Cidr,
 }
 
 impl CastType {
@@ -92,6 +95,8 @@ impl CastType {
             Self::Jsonb => "jsonb",
             Self::MacAddr => "macaddr",
             Self::MacAddr8 => "macaddr8",
+            Self::Inet => "inet",
+            Self::Cidr => "cidr",
         }
     }
 
@@ -131,6 +136,8 @@ impl CastType {
             "jsonb" => Self::Jsonb,
             "macaddr" => Self::MacAddr,
             "macaddr8" => Self::MacAddr8,
+            "inet" => Self::Inet,
+            "cidr" => Self::Cidr,
             _ => return None,
         })
     }
@@ -266,6 +273,8 @@ const CASTS: &[Cast] = &[
     cast(Jsonb, Float4, E),
     cast(Jsonb, Float8, E),
     cast(Jsonb, Numeric, E),
+    cast(Cidr, Inet, I),
+    cast_by(Inet, Cidr, A, 1715),
 ];
 
 /// The `oid` of the first row of `pg_cast`.
@@ -281,8 +290,9 @@ pub(crate) struct CastRow {
 }
 
 /// The rows of `pg_cast`. A cast between json and jsonb goes through the
-/// output and input functions of the types, as in PostgreSQL, and every other
-/// cast in `CASTS` through a conversion function.
+/// output and input functions of the types, as in PostgreSQL, a cast of cidr to
+/// inet as binary coercible, and every other cast in `CASTS` through a
+/// conversion function.
 pub(crate) fn cast_rows() -> impl Iterator<Item = CastRow> {
     CASTS.iter().map(|cast| {
         let context = match cast.context {
@@ -292,6 +302,7 @@ pub(crate) fn cast_rows() -> impl Iterator<Item = CastRow> {
         };
         let method = match (cast.source, cast.target) {
             (Json, Jsonb) | (Jsonb, Json) => "i",
+            (Cidr, Inet) => "b",
             _ => "f",
         };
         CastRow {
@@ -397,6 +408,9 @@ pub(crate) fn convert(
     }
     if let Some(converted) = between_date_and_timestamps(value, source, target) {
         return converted;
+    }
+    if let (Inet, Cidr) = (source, target) {
+        return inet_to_cidr(value);
     }
     if target.is_integer() {
         return to_integer(value, source, target);
@@ -685,6 +699,7 @@ fn to_text(connection: &Arc<Connection>, value: &Value, source: CastType) -> Res
         (Value::Numeric(Numeric::Float(f)), CastType::Float8) => float8_text(f64::from(*f)),
         (Value::Blob(bytes), CastType::Bytea) => encode_bytea(bytes, false),
         (Value::Blob(bytes), CastType::MacAddr | CastType::MacAddr8) => mac_address_text(bytes),
+        (Value::Blob(_), CastType::Inet | CastType::Cidr) => network_text(value)?,
         (Value::Blob(bytes), CastType::Int2Vector | CastType::OidVector) => {
             match vector_text(bytes) {
                 Some(text) => text,

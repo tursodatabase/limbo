@@ -8279,6 +8279,8 @@ fn pg_type_name_to_ast_type(
         ("UUID", false) => "uuid",
         ("MACADDR", false) => "macaddr",
         ("MACADDR8", false) => "macaddr8",
+        ("INET", false) => "inet",
+        ("CIDR", false) => "cidr",
         ("OID", false) => "oid",
         ("NAME", _) => "name",
         ("REGCLASS", false) => "regclass",
@@ -8305,8 +8307,8 @@ fn pg_type_name_to_ast_type(
         ("JSONB", _) => "jsonb",
         // For CAST expressions, map all text-like PG types to TEXT.
         (
-            "TEXT" | "VARCHAR" | "CHAR" | "BPCHAR" | "UUID" | "INET" | "XML" | "CIDR" | "BIT"
-            | "VARBIT" | "TSVECTOR" | "TSQUERY",
+            "TEXT" | "VARCHAR" | "CHAR" | "BPCHAR" | "UUID" | "XML" | "BIT" | "VARBIT" | "TSVECTOR"
+            | "TSQUERY",
             _,
         ) => "TEXT",
         ("BYTEA", false) => "bytea",

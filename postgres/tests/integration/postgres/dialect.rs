@@ -2152,15 +2152,15 @@ fn test_postgres_network_types(db: TempDatabase) {
     };
     let row = rows.row().unwrap();
 
-    let Value::Text(inet) = row.get_value(0) else {
-        panic!("expected text for inet");
+    let Value::Blob(inet) = row.get_value(0) else {
+        panic!("expected bytes for inet");
     };
-    assert_eq!(inet.as_str(), "127.0.0.1");
+    assert_eq!(inet.as_slice(), [2, 32, 127, 0, 0, 1]);
 
-    let Value::Text(cidr) = row.get_value(1) else {
-        panic!("expected text for cidr");
+    let Value::Blob(cidr) = row.get_value(1) else {
+        panic!("expected bytes for cidr");
     };
-    assert_eq!(cidr.as_str(), "192.168.100.128/25");
+    assert_eq!(cidr.as_slice(), [2, 25, 192, 168, 100, 128]);
 
     let Value::Blob(macaddr) = row.get_value(2) else {
         panic!("expected bytes for macaddr");

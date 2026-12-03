@@ -1104,7 +1104,6 @@ pub enum ScalarFunc {
     // Built-in type support functions
     BooleanToInt,
     IntToBoolean,
-    ValidateIpAddr,
     EnumInvalidLabel,
     // Numeric type functions
     NumericFit,
@@ -1225,7 +1224,6 @@ impl Deterministic for ScalarFunc {
             ScalarFunc::TestNondetCounter => false,
             ScalarFunc::BooleanToInt
             | ScalarFunc::IntToBoolean
-            | ScalarFunc::ValidateIpAddr
             | ScalarFunc::EnumInvalidLabel
             | ScalarFunc::NumericFit => true,
             ScalarFunc::Array
@@ -1353,7 +1351,6 @@ impl ScalarFunc {
             | Self::Rpad
             | Self::EnumInvalidLabel
             | Self::IntToBoolean
-            | Self::ValidateIpAddr
             | Self::ArrayToString
             | Self::TestUintEncode
             | Self::StatGet
@@ -1471,7 +1468,6 @@ impl ScalarFunc {
             | Self::Rpad
             | Self::BooleanToInt
             | Self::IntToBoolean
-            | Self::ValidateIpAddr
             | Self::EnumInvalidLabel
             | Self::NumericFit
             | Self::ArrayElement
@@ -1597,7 +1593,6 @@ impl Display for ScalarFunc {
             Self::Rpad => "rpad",
             Self::BooleanToInt => "boolean_to_int",
             Self::IntToBoolean => "int_to_boolean",
-            Self::ValidateIpAddr => "validate_ipaddr",
             Self::EnumInvalidLabel => "enum_invalid_label",
             Self::NumericFit => "numeric_fit",
             Self::Array => "array",
@@ -1736,7 +1731,7 @@ impl ScalarFunc {
             // Test functions for custom types
             Self::TestUintEncode | Self::TestUintDecode | Self::StringReverse => &[1],
             // Built-in type functions
-            Self::BooleanToInt | Self::IntToBoolean | Self::ValidateIpAddr => &[1],
+            Self::BooleanToInt | Self::IntToBoolean => &[1],
             Self::EnumInvalidLabel => &[2],
             Self::NumericFit => &[3],
             // Array construction / element access

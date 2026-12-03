@@ -2836,27 +2836,6 @@ fn hand_written_input_error(
                 None
             }
         }
-        "inet" | "cidr" => {
-            // Accept IP address with optional /prefix
-            let addr_part = trimmed.split('/').next().unwrap_or(trimmed);
-            if addr_part.parse::<std::net::IpAddr>().is_ok() {
-                // If there's a prefix, validate it
-                if let Some(prefix_str) = trimmed.split('/').nth(1) {
-                    if prefix_str.parse::<u8>().is_err() {
-                        return Some(Some((
-                            format!("invalid input syntax for type {typname}: \"{input}\""),
-                            "22P02".to_string(),
-                        )));
-                    }
-                }
-                None
-            } else {
-                Some((
-                    format!("invalid input syntax for type {typname}: \"{input}\""),
-                    "22P02".to_string(),
-                ))
-            }
-        }
         _ => return None,
     })
 }
