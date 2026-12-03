@@ -19,7 +19,7 @@ expect {
 
 @setup two_types
 test enum-oids-stay-when-a-label-is-added-or-renamed {
-    CREATE TABLE before AS SELECT enumlabel, oid FROM pg_enum WHERE enumtypid = 'mood'::regtype;
+    CREATE TABLE before AS SELECT enumlabel::text AS enumlabel, oid FROM pg_enum WHERE enumtypid = 'mood'::regtype;
     ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok';
     ALTER TYPE mood RENAME VALUE 'sad' TO 'blue';
     SELECT count(*) FROM pg_enum e JOIN before b ON b.oid = e.oid
