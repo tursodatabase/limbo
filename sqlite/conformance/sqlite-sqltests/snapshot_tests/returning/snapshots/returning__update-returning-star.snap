@@ -15,7 +15,7 @@ QUERY PLAN
 
 BYTECODE
 addr  opcode          p1  p2  p3  p4                 p5  comment
-   0  Init             0  41   0                      0  Start at 41
+   0  Init             0  39   0                      0  Start at 39
    1  OpenEphemeral    1   1   0                      0  cursor=1 is_table=true
    2  OpenEphemeral    0   1   0                      0  cursor=0 is_table=true
    3  OpenRead         2   2   0  k(3,B,B,B)          0  table=t1, root=2, iDb=0
@@ -29,9 +29,9 @@ addr  opcode          p1  p2  p3  p4                 p5  comment
   11    Insert         0   3   1  ephemeral_scratch   6  intkey=r[1] data=r[3]
   12  Next             3   7   0                      0
   13  OpenWrite        2   2   0                      0  root=2; iDb=0
-  14  Rewind           0  35   0                      0  Rewind table ephemeral(ephemeral_scratch)
+  14  Rewind           0  33   0                      0  Rewind table ephemeral(ephemeral_scratch)
   15    RowId          0   4   0                      0  r[4]=ephemeral(ephemeral_scratch).rowid
-  16    NotExists      2  34   4                      0
+  16    NotExists      2  32   4                      0
   17    Null           0   5   0                      0  r[5]=NULL
   18    Column         2   1   6                      0  r[6]=t1.name
   19    Column         2   2   8                      0  r[8]=t1.value
@@ -39,23 +39,21 @@ addr  opcode          p1  p2  p3  p4                 p5  comment
   21    Add            8   9   7                      0  r[7]=r[8]+r[9]
   22    Affinity       5   3   0                      0  r[5..8] = D, B, E
   23    MakeRecord     5   3  10                      0  r[10]=mkrec(r[5..7])
-  24    NotExists      2  34   4                      0
-  25    Delete         2   0   0  t1                  0
-  26    Insert         2  10   4  t1                  3  intkey=r[4] data=r[10]
-  27    Copy           4  11   0                      0  r[11]=r[4]
-  28    RowId          2  12   0                      0  r[12]=t1.rowid
-  29    ColumnRange    2   1  13  2                   0  r[13..14]=t1.name..value
-  30    RealAffinity  14   0   0                      0
-  31    MakeRecord    12   3  15                      0  r[15]=mkrec(r[12..14])
-  32    NewRowid       1  16   0                      0  r[16]=rowid
-  33    Insert         1  15  16                      4  intkey=r[16] data=r[15]
-  34  Next             0  15   0                      1
-  35  FkCheck          0   0   0                      0
-  36  Rewind           1  40   0                      0  Rewind  ephemeral(t1)
-  37    ColumnRange    1   0  17  3                   0  r[17..19]=ephemeral(t1).id..value
-  38    ResultRow     17   3   0                      0  output=r[17..19]
-  39  Next             1  37   0                      0
-  40  Halt             0   0   0                      0
-  41  Transaction      0   2   2                      0  iDb=0 tx_mode=Write
-  42  Integer          1   9   0                      0  r[9]=1
-  43  Goto             0   1   0                      0
+  24    Insert         2  10   4  t1                  0  intkey=r[4] data=r[10]
+  25    Copy           4  11   0                      0  r[11]=r[4]
+  26    RowId          2  12   0                      0  r[12]=t1.rowid
+  27    ColumnRange    2   1  13  2                   0  r[13..14]=t1.name..value
+  28    RealAffinity  14   0   0                      0
+  29    MakeRecord    12   3  15                      0  r[15]=mkrec(r[12..14])
+  30    NewRowid       1  16   0                      0  r[16]=rowid
+  31    Insert         1  15  16                      4  intkey=r[16] data=r[15]
+  32  Next             0  15   0                      1
+  33  FkCheck          0   0   0                      0
+  34  Rewind           1  38   0                      0  Rewind  ephemeral(t1)
+  35    ColumnRange    1   0  17  3                   0  r[17..19]=ephemeral(t1).id..value
+  36    ResultRow     17   3   0                      0  output=r[17..19]
+  37  Next             1  35   0                      0
+  38  Halt             0   0   0                      0
+  39  Transaction      0   2   2                      0  iDb=0 tx_mode=Write
+  40  Integer          1   9   0                      0  r[9]=1
+  41  Goto             0   1   0                      0
