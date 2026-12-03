@@ -498,14 +498,14 @@ fn method_from(f: &ImplItemFn, file: &str, self_ty: &str, trait_name: &Option<St
         subject: "self",
         type_name: self_ty,
     };
-    visitor.visit_block(&f.block);
+    let statements = visit_body(&mut visitor, &f.block);
     Body {
         name: f.sig.ident.to_string(),
         file: file.to_string(),
         line: f.sig.ident.span().start().line,
         kind: trait_name.clone().map_or(Kind::Inherent, Kind::Trait),
         usage: visitor.usage,
-        statements: f.block.stmts.len(),
+        statements,
     }
 }
 
@@ -541,7 +541,7 @@ fn collect_param_uses(
             subject: &param,
             type_name: &type_name,
         };
-        visitor.visit_block(block);
+        let statements = visit_body(&mut visitor, block);
         if visitor.usage.fields.is_empty() && visitor.usage.calls.is_empty() {
             continue;
         }
@@ -556,7 +556,7 @@ fn collect_param_uses(
                     param,
                 },
                 usage,
-                statements: block.stmts.len(),
+                statements,
             },
             type_name,
         });
@@ -591,6 +591,23 @@ fn param_struct_name(ty: &syn::Type, impl_ty: Option<&str>) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// Visit a function body and return its number of statements. A builder method
+/// ends with `self` alone to return the value. This is not a use of the whole
+/// value, and the tool does not count that statement. Thus a builder method that
+/// sets one field is a setter.
+fn visit_body(visitor: &mut BodyVisitor<'_>, block: &syn::Block) -> usize {
+    let mut stmts = block.stmts.as_slice();
+    if let Some((syn::Stmt::Expr(tail, None), rest)) = stmts.split_last() {
+        if is_subject_expr(tail, visitor.subject) {
+            stmts = rest;
+        }
+    }
+    for stmt in stmts {
+        visitor.visit_stmt(stmt);
+    }
+    stmts.len()
 }
 
 fn type_last_ident(ty: &syn::Type) -> Option<String> {
@@ -1727,5 +1744,23 @@ mod tests {
             node(&report, "op").opaque,
             BTreeSet::from(["other(state)".to_string()])
         );
+    }
+
+    #[test]
+    fn a_builder_method_that_returns_self_is_a_setter() {
+        let text = "
+            struct S { a: bool, b: bool }
+            impl S {
+                fn with_a(mut self, a: bool) -> Self { self.a = a; self }
+                fn with_b(mut self, b: bool) -> Self { self.b = b; self }
+                fn both(&self) -> bool { let a = self.a; a && self.b }
+            }";
+        let report = report_of_s(text, &no_accessors());
+        assert_eq!(
+            names_with_role(&report, Role::Accessor),
+            ["with_a", "with_b"]
+        );
+        assert_eq!(group_sizes(&report), [1]);
+        assert_eq!(report.opaque_nodes(), 0);
     }
 }
