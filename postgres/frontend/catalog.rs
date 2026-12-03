@@ -453,6 +453,14 @@ impl Dialect for PostgresDialect {
         true
     }
 
+    fn update_from_set_computes_aggregates(&self) -> bool {
+        false
+    }
+
+    fn having_makes_query_grouped(&self) -> bool {
+        true
+    }
+
     fn binds_names_at_create(&self) -> bool {
         true
     }

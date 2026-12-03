@@ -21,7 +21,7 @@ use crate::translate::emitter::{
     emit_check_constraints, emit_make_record, RegisterColumn, UpdateRowSource,
 };
 use crate::translate::expand::CteScope;
-use crate::translate::expr::{walk_expr, BindScope, WalkControl};
+use crate::translate::expr::{walk_expr, BindScope, QueryBindContext, WalkControl};
 use crate::translate::fkeys::{
     affected_parent_fks_for_update, emit_fk_child_update_counters, emit_fk_update_parent_actions,
     fire_fk_update_actions,
@@ -548,10 +548,10 @@ pub fn bind_do_update(
         scope_depth: 0,
     });
     let pseudo_tables = [excluded];
-    let bound = std::cell::RefCell::new(Vec::new());
+    let query = QueryBindContext::default();
     let set_scope = BindScope {
         clause: SubqueryOrigin::DmlSet,
-        subqueries: Some(&bound),
+        query: Some(&query),
         ctes,
         pseudo_tables: &pseudo_tables,
         ..BindScope::default()
@@ -574,14 +574,11 @@ pub fn bind_do_update(
         &mut subqueries,
         &mut tables,
         sets.iter_mut().map(|set| set.expr.as_mut()),
-        bound.take(),
+        query.subqueries.take(),
         resolver,
     )?;
     // SQLite binds the WHERE after the SET values (update.c sqlite3Update).
-    let where_scope = BindScope {
-        clause: SubqueryOrigin::DmlWhere,
-        ..set_scope
-    };
+    let where_scope = set_scope.in_clause(SubqueryOrigin::DmlWhere);
     if let Some(pred) = where_clause {
         bind_names_and_subqueries(
             pred,
@@ -596,7 +593,7 @@ pub fn bind_do_update(
             &mut subqueries,
             &mut tables,
             std::iter::once(pred),
-            bound.take(),
+            query.subqueries.take(),
             resolver,
         )?;
     }

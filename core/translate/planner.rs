@@ -1284,7 +1284,7 @@ pub fn parse_limit(
     let scope = BindScope {
         ctes: scope.ctes,
         clause: SubqueryOrigin::SelectLimitOffset,
-        subqueries: scope.subqueries,
+        query: scope.query,
         ..BindScope::default()
     };
     for expr in std::iter::once(&mut limit.expr).chain(limit.offset.as_mut()) {

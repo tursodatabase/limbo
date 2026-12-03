@@ -293,3 +293,75 @@ test aggregate-in-second-select-of-compound-argument-subquery-is-a-misuse {
 expect error {
     misuse of aggregate: max\(\)
 }
+
+# A plain UPDATE or DELETE binds its expressions with no aggregate context
+# (update.c and delete.c, sqlite3ResolveExprNames with no NC_AllowAgg). An
+# aggregate in a subquery that names only columns of the target belongs to
+# the statement, which computes no aggregate, so its code reports the misuse.
+@setup two-rows
+test update-set-subquery-aggregate-of-target-is-a-misuse {
+    UPDATE t SET x = (SELECT max(t.x));
+}
+expect error {
+    misuse of aggregate: max\(\)
+}
+
+@setup two-rows
+test update-where-subquery-aggregate-of-target-is-a-misuse {
+    UPDATE t SET x = 9 WHERE x = (SELECT max(t.x));
+}
+expect error {
+    misuse of aggregate: max\(\)
+}
+
+@setup two-rows
+test delete-where-subquery-aggregate-of-target-is-a-misuse {
+    DELETE FROM t WHERE x = (SELECT max(t.x));
+}
+expect error {
+    misuse of aggregate: max\(\)
+}
+
+@setup two-rows
+test update-in-trigger-subquery-aggregate-of-target-is-a-misuse {
+    CREATE TABLE log(y);
+    CREATE TRIGGER tr AFTER INSERT ON log BEGIN
+        UPDATE t SET x = (SELECT max(t.x));
+    END;
+    INSERT INTO log VALUES (1);
+}
+expect error {
+    misuse of aggregate: max\(\)
+}
+
+# RETURNING reads the row from registers (NC_UBaseReg), not from a FROM
+# clause, so an aggregate over it belongs to the subquery.
+@setup two-rows
+test returning-subquery-aggregate-of-row-belongs-to-the-subquery {
+    DELETE FROM t WHERE x = 1 RETURNING (SELECT max(t.x));
+}
+expect {
+    1
+}
+
+# The same holds for the excluded row of an upsert (NC_UUpsert). The target
+# table is in the FROM clause of DO UPDATE, so an aggregate over it is a
+# misuse.
+test upsert-subquery-aggregate-of-excluded-belongs-to-the-subquery {
+    CREATE TABLE t(a PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 2);
+    INSERT INTO t VALUES (1, 5) ON CONFLICT(a) DO UPDATE SET b = (SELECT max(excluded.b));
+    SELECT * FROM t;
+}
+expect {
+    1|5
+}
+
+test upsert-subquery-aggregate-of-target-is-a-misuse {
+    CREATE TABLE t(a PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 2);
+    INSERT INTO t VALUES (1, 5) ON CONFLICT(a) DO UPDATE SET b = (SELECT max(t.b) + 1);
+}
+expect error {
+    misuse of aggregate: max\(\)
+}

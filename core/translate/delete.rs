@@ -5,7 +5,7 @@ use crate::security::policy::Command;
 use crate::sync::Arc;
 use crate::translate::emitter::Resolver;
 use crate::translate::expand::CteScope;
-use crate::translate::expr::{process_returning_clause, BindScope};
+use crate::translate::expr::{process_returning_clause, BindScope, QueryBindContext};
 use crate::translate::optimizer::optimize_plan;
 use crate::translate::plan::{
     DeletePlan, DmlSafety, DmlSafetyReason, IterationDirection, JoinOrderMember, Operation, Plan,
@@ -330,15 +330,13 @@ pub fn prepare_delete_plan(
     let has_where_clause = where_clause.is_some();
     // The subqueries of WHERE are evaluated by the SELECT that reads the
     // rowids to delete.
-    let where_subqueries = std::cell::RefCell::new(Vec::new());
-    let first_scalar_subqueries = std::cell::RefCell::new(Vec::new());
+    let where_query = QueryBindContext::default();
     parse_where(
         where_clause,
         &mut table_references,
         &BindScope {
             clause: SubqueryOrigin::SelectWhere,
-            subqueries: Some(&where_subqueries),
-            first_scalar_subqueries: Some(&first_scalar_subqueries),
+            query: Some(&where_query),
             ..*scope
         },
         &mut where_predicates,
@@ -346,7 +344,7 @@ pub fn prepare_delete_plan(
         program,
         connection,
     )?;
-    let where_subqueries = where_subqueries.take();
+    let where_subqueries = where_query.subqueries.into_inner();
     // Plan subqueries in RETURNING expressions before processing
     // (so SubqueryResult nodes are cloned into result_columns)
     let mut non_from_clause_subqueries = vec![];

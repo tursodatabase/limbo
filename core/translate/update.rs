@@ -6,7 +6,9 @@ use crate::namespace::NamespaceRef;
 use crate::schema::{EXPR_INDEX_SENTINEL, ROWID_SENTINEL};
 use crate::security::policy::Command;
 use crate::translate::emitter::Resolver;
-use crate::translate::expr::{bind_names_and_subqueries, BindScope, SelfReference};
+use crate::translate::expr::{
+    bind_names_and_subqueries, BindScope, QueryBindContext, SelfReference,
+};
 use crate::translate::expression_index::expression_index_column_usage;
 use crate::translate::plan::{ColumnMask, Operation};
 use crate::translate::planner::ROWID_STRS;
@@ -421,10 +423,10 @@ fn prepare_update_plan(
         connection,
     )?;
     plan_from_clause_subqueries(program, &mut from_tables, resolver)?;
-    let subqueries = std::cell::RefCell::new(Vec::new());
+    let query = QueryBindContext::default();
     let where_scope = BindScope {
         clause: SubqueryOrigin::DmlWhere,
-        subqueries: Some(&subqueries),
+        query: Some(&query),
         ..*scope
     };
     bind_join_conditions(
@@ -482,16 +484,35 @@ fn prepare_update_plan(
         &mut non_from_clause_subqueries,
         &mut from_tables,
         where_clause.iter_mut().map(|term| &mut term.expr),
-        subqueries.take(),
+        query.subqueries.take(),
         resolver,
     )?;
 
+    let is_update_from = !from_tables.joined_tables().is_empty();
     let mut read_scope_tables = TableReferences::new(vec![target_table], vec![]);
     read_scope_tables.extend(from_tables);
 
+    // SQLite binds the SET values of UPDATE ... FROM as the result columns of
+    // a SELECT over the target and the FROM tables (update.c,
+    // updateFromSelect). The write-set SELECT is that SELECT, so its
+    // subqueries are planned as result-column subqueries. That SELECT also
+    // computes the aggregates of SET, so an aggregate there makes it an
+    // aggregate query with one row. A plain UPDATE binds SET with no
+    // aggregate context (NC_UUpsert only), so an aggregate that it must
+    // compute is a misuse.
+    let (set_origin, set_computes_aggregates) = if is_update_from {
+        let dialect = &resolver.catalog.dialect;
+        (
+            SubqueryOrigin::SelectList,
+            dialect.update_from_set_computes_aggregates(),
+        )
+    } else {
+        (SubqueryOrigin::DmlSet, false)
+    };
     let set_scope = BindScope {
-        clause: SubqueryOrigin::DmlSet,
-        ..where_scope
+        allows_aggregates: set_computes_aggregates,
+        computes_aggregates: set_computes_aggregates,
+        ..where_scope.in_clause(set_origin)
     };
     for set in &mut body.sets {
         bind_set_expr(&mut set.expr, &mut |expr| {
@@ -505,12 +526,13 @@ fn prepare_update_plan(
             )
         })?;
     }
+    let set_aggregates = query.aggregates.take();
     plan_bound_update_subqueries(
         program,
         &mut non_from_clause_subqueries,
         &mut read_scope_tables,
         body.sets.iter_mut().map(|set| set.expr.as_mut()),
-        subqueries.take(),
+        query.subqueries.take(),
         resolver,
     )?;
 
@@ -575,7 +597,7 @@ fn prepare_update_plan(
         where_clause[where_terms_from_on..]
             .iter_mut()
             .map(|term| &mut term.expr),
-        subqueries.take(),
+        query.subqueries.take(),
         resolver,
     )?;
 
@@ -599,6 +621,7 @@ fn prepare_update_plan(
         from_tables,
         or_conflict,
         set_clauses,
+        set_aggregates,
         where_clause,
         returning: (!result_columns.is_empty()).then_some(result_columns),
         contains_constant_false_condition: false,

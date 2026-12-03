@@ -32,7 +32,7 @@ use crate::{
         },
         expr::{
             bind_names_and_subqueries, get_expr_affinity, unwrap_parens, walk_expr, walk_expr_mut,
-            BindScope, WalkControl,
+            BindScope, QueryBindContext, WalkControl,
         },
         optimizer::optimize_select_plan,
         plan::{
@@ -725,10 +725,10 @@ pub(crate) fn bind_and_plan_subqueries<'a>(
     resolver: &Resolver,
     connection: &Arc<Connection>,
 ) -> Result<()> {
-    let subqueries = std::cell::RefCell::new(Vec::new());
+    let query = QueryBindContext::default();
     let scope = BindScope {
         clause,
-        subqueries: Some(&subqueries),
+        query: Some(&query),
         ..*scope
     };
     let mut exprs: Vec<&mut ast::Expr> = exprs.collect();
@@ -745,7 +745,7 @@ pub(crate) fn bind_and_plan_subqueries<'a>(
     plan_bound_subqueries(
         program,
         exprs.into_iter(),
-        &mut subqueries.take(),
+        &mut query.subqueries.take(),
         planned,
         table_references,
         resolver,
@@ -786,13 +786,13 @@ pub fn bind_subqueries_from_values(
     resolver: &Resolver,
     connection: &Arc<Connection>,
 ) -> Result<()> {
-    let subqueries = std::cell::RefCell::new(Vec::new());
+    let query = QueryBindContext::default();
     // Like SQLite, a row of VALUES is bound as the result columns of a
     // SELECT. VALUES computes no aggregate of its own, so only an aggregate
     // of an enclosing query can be in it.
     let scope = BindScope {
         clause: SubqueryOrigin::SelectList,
-        subqueries: Some(&subqueries),
+        query: Some(&query),
         allows_aggregates: true,
         ..*scope
     };
@@ -806,7 +806,7 @@ pub fn bind_subqueries_from_values(
             connection,
         )?;
     }
-    bound.extend(subqueries.take());
+    bound.extend(query.subqueries.into_inner());
     Ok(())
 }
 
@@ -2363,7 +2363,7 @@ pub fn emit_non_from_clause_subqueries_for_eval_at(
     )
 }
 
-fn assign_select_subquery_eval_phases(plan: &mut SelectPlan) -> Result<()> {
+pub(crate) fn assign_select_subquery_eval_phases(plan: &mut SelectPlan) -> Result<()> {
     let has_grouped_output = plan
         .group_by
         .as_ref()

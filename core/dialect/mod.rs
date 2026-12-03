@@ -680,6 +680,32 @@ pub trait Dialect: Send + Sync + 'static {
         false
     }
 
+    /// Whether the SET values of `UPDATE ... FROM` are an aggregate context:
+    /// an aggregate there aggregates over all the joined rows.
+    /// - In SQLite they are. It codes UPDATE FROM as a SELECT whose result
+    ///   columns are the SET values (update.c, updateFromSelect), so an
+    ///   aggregate in SET makes that SELECT an aggregate query.
+    /// - In PostgreSQL they are not. An aggregate in SET is an error, with
+    ///   or without FROM (parse_agg.c, check_agglevels_and_constraints,
+    ///   EXPR_KIND_UPDATE_SOURCE).
+    fn update_from_set_computes_aggregates(&self) -> bool {
+        true
+    }
+
+    /// Whether a HAVING clause makes the query an aggregate query when the
+    /// query has no GROUP BY and no aggregate in its result columns.
+    /// - In SQLite it does not. A query is an aggregate query when it has a
+    ///   GROUP BY or an aggregate in its result columns (resolve.c,
+    ///   resolveSelectStep). Otherwise HAVING is an error: "HAVING clause on
+    ///   a non-aggregate query".
+    /// - In PostgreSQL it does. The query is grouped into one group, even
+    ///   when HAVING calls no aggregate (analyze.c, transformSelectStmt, and
+    ///   parse_agg.c, parseCheckAggregates, which checks a query that has
+    ///   havingQual), so `SELECT 1 FROM t HAVING true` returns one row.
+    fn having_makes_query_grouped(&self) -> bool {
+        false
+    }
+
     /// How an ORDER BY or DISTINCT ON term is matched to the output columns.
     fn sort_term_matching(&self) -> SortTermMatching {
         SortTermMatching::Sqlite

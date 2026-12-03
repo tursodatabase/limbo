@@ -275,7 +275,17 @@ pub fn emit_columns_to_destination(
             program.constant_span_end_all();
             let record_reg = program.alloc_register();
             match rowid_mode {
-                super::plan::EphemeralRowidMode::FromResultColumns => {
+                super::plan::EphemeralRowidMode::FromResultColumns { skip_null_key } => {
+                    let key_reg = start_reg + (num_columns - 1);
+                    let skip_row = skip_null_key.then(|| {
+                        // No target row matches a NULL rowid.
+                        let skip_row = program.allocate_label();
+                        program.emit_insn(Insn::IsNull {
+                            reg: key_reg,
+                            target_pc: skip_row,
+                        });
+                        skip_row
+                    });
                     // For single-column case (RowidOnly materialization), we still need to
                     // create a record containing the rowid so it can be read back later.
                     if num_columns == 1 {
@@ -297,13 +307,16 @@ pub fn emit_columns_to_destination(
                     }
                     program.emit_insn(Insn::Insert {
                         cursor: *table_cursor_id,
-                        key_reg: start_reg + (num_columns - 1),
+                        key_reg,
                         record_reg,
                         flag: InsertFlags::new()
                             .require_seek()
                             .is_ephemeral_table_insert(),
                         table_name: table.name.to_ascii_lowercase(),
                     });
+                    if let Some(skip_row) = skip_row {
+                        program.preassign_label_to_next_insn(skip_row);
+                    }
                 }
                 super::plan::EphemeralRowidMode::Auto => {
                     if num_columns > 0 {

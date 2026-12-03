@@ -742,7 +742,14 @@ impl Plan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EphemeralRowidMode {
     /// The last result column is used as the rowid key.
-    FromResultColumns,
+    FromResultColumns {
+        /// Do not store a row whose key is NULL. The write set of an
+        /// UPDATE ... FROM can give such a row: an aggregate over no rows, or
+        /// a RIGHT JOIN row that matches no target row. SQLite's SRT_Upfrom
+        /// skips it in the same way. Other queries never give a NULL key, so
+        /// they do not emit the check.
+        skip_null_key: bool,
+    },
     /// Generate a fresh rowid for each inserted row.
     Auto,
 }
@@ -1187,7 +1194,7 @@ pub struct SelectPlan {
     /// that can be satisfied without a full table scan.
     pub simple_aggregate: Option<SimpleAggregate>,
     /// The error that coding this query reports, which binding held (see
-    /// [crate::translate::expr::BindScope::codegen_error]).
+    /// [crate::translate::expr::QueryBindContext::codegen_error]).
     pub(crate) codegen_error: Option<crate::LimboError>,
 }
 
@@ -1374,6 +1381,10 @@ pub struct UpdatePlan {
     pub or_conflict: Option<ResolveType>,
     /// SET clause assignments
     pub set_clauses: Vec<UpdateSetClause>,
+    /// The aggregates that the SET values of `UPDATE ... FROM` call. The
+    /// write-set SELECT computes them, as the SELECT of SQLite's
+    /// updateFromSelect does. A plain UPDATE has none.
+    pub set_aggregates: Vec<Aggregate>,
     pub where_clause: Vec<WhereTerm>,
     /// Optional RETURNING clause.
     pub returning: Option<Vec<ResultSetColumn>>,

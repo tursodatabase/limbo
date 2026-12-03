@@ -16,7 +16,10 @@ use crate::sync::{Arc, Mutex};
 use crate::turso_assert;
 
 use super::{
-    expr::{find_unqualified_column, for_each_outer_read, walk_expr, BindScope, WalkControl},
+    expr::{
+        find_unqualified_column, for_each_outer_read, walk_expr, BindScope, QueryBindContext,
+        WalkControl,
+    },
     plan::{
         alias_or_stored_name, left_using_column_sources, merge_columns, query_output_columns,
         resolve_unqualified_column, ColumnUsedMask, IterationDirection, JoinInfo, JoinOrigin,
@@ -1221,12 +1224,13 @@ fn prepare_lateral_subquery_plan(
 ) -> Result<Plan> {
     // An aggregate of the subquery that reads only the tables on its left
     // belongs to the query of this FROM clause. Like PostgreSQL, refuse it.
-    let aggregates_of_the_enclosing_query = RefCell::new(Vec::new());
+    let tables_on_the_left = QueryBindContext::default();
     let lateral_scope = BindScope {
         parent: Some(from_scope),
         lateral: true,
         ctes: from_scope.ctes,
-        aggregates: Some(&aggregates_of_the_enclosing_query),
+        query: Some(&tables_on_the_left),
+        computes_aggregates: true,
         ..BindScope::default()
     };
     let outer_query_refs = lateral_scope.flatten(table_references)?;
@@ -1239,7 +1243,7 @@ fn prepare_lateral_subquery_plan(
         QueryDestination::placeholder_for_subquery(),
         connection,
     )?;
-    if !aggregates_of_the_enclosing_query.borrow().is_empty() {
+    if !tables_on_the_left.aggregates.borrow().is_empty() {
         crate::bail_parse_error!(
             "aggregate functions are not allowed in FROM clause of their own query level"
         );

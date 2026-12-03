@@ -1404,6 +1404,25 @@ expect {
     0|
 }
 
+# HAVING makes the query an aggregate query, so HAVING can call an aggregate
+# when the result columns call none.
+@setup having_t
+test having-without-group-by-calls-an-aggregate-that-no-result-column-calls {
+    SELECT 1 FROM t HAVING count(*) > 0;
+    SELECT 1 FROM t HAVING sum(y) > 1000;
+}
+expect {
+    1
+}
+
+@setup having_t
+test having-aggregate-without-group-by-in-subqueries {
+    SELECT EXISTS (SELECT 1 FROM t HAVING count(*) > 0), (SELECT 1 FROM t HAVING count(*) > 0);
+}
+expect {
+    t|1
+}
+
 @compat-gap "syntax:having"
 test having-without-group-by-or-aggregate-errors-instead-of-ignoring-having {
     SELECT 1 HAVING 1 = 0;

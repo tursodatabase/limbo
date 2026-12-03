@@ -18,7 +18,7 @@ use crate::translate::expr::expr_type::select_column_type;
 use crate::translate::expr::{
     bind_and_rewrite_expr, bind_names_and_subqueries, column_reference_name,
     expr_contains_function_that_changes_within_statement, expr_vector_size,
-    skip_parens_and_collate, walk_expr, walk_expr_mut, BindScope, WalkControl,
+    skip_parens_and_collate, walk_expr, walk_expr_mut, BindScope, QueryBindContext, WalkControl,
 };
 use crate::translate::group_by::compute_group_by_sort_order;
 use crate::translate::insert::expr_contains_subquery;
@@ -517,15 +517,16 @@ fn finish_compound_select_plan(
     }
     // The rightmost arm evaluates the subqueries of the LIMIT and OFFSET of
     // the compound.
-    let subqueries = std::cell::RefCell::new(Vec::new());
+    let query = QueryBindContext::default();
     let scope = BindScope {
-        subqueries: Some(&subqueries),
+        query: Some(&query),
         ..*scope
     };
     let (limit, offset) = limit.map_or(Ok((None, None)), |limit| {
         parse_limit(limit, &scope, resolver, program, connection)
     })?;
-    last.non_from_clause_subqueries.extend(subqueries.take());
+    last.non_from_clause_subqueries
+        .extend(query.subqueries.into_inner());
 
     // ORDER BY names can come from any arm of a compound SELECT.
     let all_plans: Vec<&SelectPlan> = left
@@ -729,18 +730,6 @@ fn finish_select_plan(
     // Like SQLite's resolveSelectStep, every name of every clause is bound
     // before any clause is planned. Subqueries and aggregates are bound here
     // too.
-    let subqueries = std::cell::RefCell::new(Vec::new());
-    let first_scalar_subqueries = std::cell::RefCell::new(Vec::new());
-    let aggregates = std::cell::RefCell::new(Vec::new());
-    let codegen_error = std::cell::RefCell::new(None);
-    let scope = &BindScope {
-        subqueries: Some(&subqueries),
-        first_scalar_subqueries: Some(&first_scalar_subqueries),
-        aggregates: Some(&aggregates),
-        allows_aggregates: true,
-        codegen_error: Some(&codegen_error),
-        ..*scope
-    };
     // EXISTS only checks whether a row comes out, so ORDER BY and DISTINCT
     // cannot change the result and SQLite drops them (select.c, "dropping
     // superfluous ORDER BY"). The result columns and the ORDER BY are then
@@ -870,8 +859,12 @@ fn finish_select_plan(
         named_windows.retain(|named_window| used_names.remove(&named_window.name));
         named_windows.reverse();
     }
-    // The result columns and ORDER BY link their window function calls here.
-    let windows = std::cell::RefCell::new((Vec::<Window>::new(), named_windows));
+    let query = QueryBindContext::select(named_windows);
+    let scope = &BindScope {
+        query: Some(&query),
+        allows_aggregates: true,
+        ..*scope
+    };
 
     {
         trace_stack!("bind_result_columns");
@@ -890,7 +883,8 @@ fn finish_select_plan(
                         &BindScope {
                             clause: SubqueryOrigin::SelectList,
                             never_evaluated: bind_as_never_evaluated,
-                            windows: Some(&windows),
+                            computes_aggregates: true,
+                            allows_windows: true,
                             ..*scope
                         },
                         resolver,
@@ -940,9 +934,13 @@ fn finish_select_plan(
         // Like SQLite's resolveSelectStep, only an aggregate query can call
         // an aggregate in WHERE, ON and HAVING. One in WHERE or ON is an error
         // too, but a later one.
+        let has_having = group_by.as_ref().is_some_and(|g| g.having.is_some());
+        let having_makes_query_grouped =
+            has_having && resolver.catalog.dialect.having_makes_query_grouped();
         let allows_aggregates = group_by.as_ref().is_some_and(|g| !g.exprs.is_empty())
-            || !aggregates.borrow().is_empty();
-        if !allows_aggregates && group_by.as_ref().is_some_and(|g| g.having.is_some()) {
+            || !query.aggregates.borrow().is_empty()
+            || having_makes_query_grouped;
+        if !allows_aggregates && has_having {
             crate::bail_parse_error!("HAVING clause on a non-aggregate query");
         }
         let where_scope = BindScope {
@@ -1009,6 +1007,7 @@ fn finish_select_plan(
                     &BindScope {
                         clause: SubqueryOrigin::SelectHaving,
                         allows_aggregates,
+                        computes_aggregates: true,
                         aliases,
                         hides_enclosing_queries: !enclosing_queries,
                         ..*scope
@@ -1019,6 +1018,18 @@ fn finish_select_plan(
                 )?;
             }
             having_predicates = Some(predicates);
+        }
+        // FIXME(pg-having-group): PostgreSQL groups all rows into one group
+        // when the query has HAVING, even when no aggregate is computed
+        // (parse_agg.c, parseCheckAggregates). Turso plans a query without
+        // GROUP BY as one group only when the query computes an aggregate,
+        // so it refuses the other queries. A plan that makes one group for
+        // HAVING alone would replace this check.
+        if having_makes_query_grouped
+            && group_by.as_ref().is_some_and(|g| g.exprs.is_empty())
+            && query.aggregates.borrow().is_empty()
+        {
+            crate::bail_parse_error!("HAVING clause on a non-aggregate query");
         }
         if let Some(group_by) = &mut group_by {
             for expr in group_by.exprs.iter_mut() {
@@ -1033,7 +1044,7 @@ fn finish_select_plan(
                     let mut reads_aggregate = false;
                     walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
                         if let ast::Expr::SubqueryResult { subquery_id, .. } = e {
-                            reads_aggregate |= subqueries.borrow().iter().any(|s| {
+                            reads_aggregate |= query.subqueries.borrow().iter().any(|s| {
                                 s.internal_id == *subquery_id
                                     && matches!(s.reads_aggregate, Some((0, _)))
                             });
@@ -1069,19 +1080,19 @@ fn finish_select_plan(
             }
         }
 
-        aggregates_before_order_by = aggregates.borrow().len();
+        aggregates_before_order_by = query.aggregates.borrow().len();
         // Like SQLite's sqlite3Select, only an aggregate query computes the
         // aggregates of its ORDER BY (select.c, sqlite3ExprAnalyzeAggList).
         // SQLite drops the ORDER BY of an EXISTS query before it resolves the
         // query (select.c:7475, IgnorableDistinct), so it computes none of them.
-        // The ORDER BY holds its own error, as it is dropped when SQLite
-        // does not code it.
+        // The ORDER BY holds its own error, as the error of a term is
+        // dropped when SQLite does not code the term.
         let order_by_scope = BindScope {
-            codegen_error: Some(&order_by_codegen_error),
+            held_error: Some(&order_by_codegen_error),
             clause: SubqueryOrigin::SelectOrderBy,
             never_evaluated: bind_as_never_evaluated,
-            aggregates: (allows_aggregates && !bind_as_never_evaluated).then_some(&aggregates),
-            windows: Some(&windows),
+            computes_aggregates: allows_aggregates && !bind_as_never_evaluated,
+            allows_windows: true,
             ..*scope
         };
         for mut o in order_by {
@@ -1117,15 +1128,22 @@ fn finish_select_plan(
 
         debug_assert_bound(
             &plan,
-            &windows.borrow().1,
+            &query.windows.borrow().1,
             having_predicates.as_deref(),
             group_by.as_ref(),
             &key,
             distinctness.as_ref(),
         );
     }
-    plan.non_from_clause_subqueries = subqueries.take();
-    plan.aggregates = aggregates.take();
+    let QueryBindContext {
+        subqueries,
+        aggregates,
+        windows,
+        codegen_error,
+        ..
+    } = query;
+    plan.non_from_clause_subqueries = subqueries.into_inner();
+    plan.aggregates = aggregates.into_inner();
     let (mut windows, _) = windows.into_inner();
 
     {

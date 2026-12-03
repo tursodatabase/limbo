@@ -24,8 +24,13 @@ use crate::AggregateClause;
 /// The `parent` chain lines up with [OuterQueryReference::scope_depth]: the
 /// tables at scope depth 0 belong to the query of `parent`, the tables at depth
 /// 1 to the query of `parent.parent`, and so on.
+///
+/// The fields are in three groups. The first two groups are the inputs of the
+/// clause: what a name in it can find, and what the clause is and allows. The
+/// last group is the outputs: binding the clause adds to them.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BindScope<'a> {
+    // Inputs: what a name in the clause can find.
     /// Result columns whose aliases the clause can name. Empty when the clause
     /// cannot name aliases.
     pub aliases: &'a [ResultSetColumn],
@@ -51,40 +56,25 @@ pub struct BindScope<'a> {
     pub(crate) hides_enclosing_queries: bool,
     /// The CTEs that a FROM clause in this clause can name.
     pub(crate) ctes: Option<&'a CteScope<'a>>,
+
+    // Inputs: what the clause is and what it allows.
     /// The clause, which decides when the subqueries in it are evaluated.
     pub clause: SubqueryOrigin,
-    /// The subqueries of the query that the clause belongs to. Binding a
-    /// subquery expression adds it here.
-    pub subqueries: Option<&'a std::cell::RefCell<Vec<NonFromClauseSubquery>>>,
-    /// The clause, text and id of the first copy of each scalar subquery bound
-    /// in the query, so that a later copy can name it as its
-    /// [NonFromClauseSubquery::same_query].
-    #[allow(clippy::type_complexity)]
-    pub(crate) first_scalar_subqueries:
-        Option<&'a std::cell::RefCell<Vec<(SubqueryOrigin, ast::Select, TableInternalId)>>>,
     /// The clause can call an aggregate, as SQLite's NC_AllowAgg.
     pub allows_aggregates: bool,
-    /// The aggregates of the query that the clause belongs to, as SQLite's
-    /// AggInfo. Binding an aggregate call that the query computes adds it here.
-    pub(crate) aggregates: Option<&'a std::cell::RefCell<Vec<crate::translate::plan::Aggregate>>>,
-    /// The windows and named windows of the query that the clause belongs
-    /// to, when the clause can call a window function, as SQLite's
-    /// NC_AllowWin. Binding a window function call links it to its window
-    /// here, as sqlite3WindowLink.
-    #[allow(clippy::type_complexity)]
-    pub(crate) windows: Option<
-        &'a std::cell::RefCell<(
-            Vec<crate::translate::plan::Window>,
-            Vec<crate::translate::plan::NamedWindowDef>,
-        )>,
-    >,
-    /// What the arguments of the aggregate call being bound read, when the
-    /// clause is inside these arguments.
-    pub(crate) outer_reads: Option<&'a std::cell::RefCell<SubqueryOuterReads>>,
-    /// The aggregates of enclosing queries that the subquery this clause
-    /// contains reads. Only the scope that a subquery names as its parent has
-    /// it.
-    pub(crate) subquery_reads_aggregate: Option<&'a std::cell::RefCell<SubqueryOuterReads>>,
+    /// The query computes the aggregate calls of the clause, as SQLite's
+    /// sqlite3Select gives the clause to sqlite3ExprAnalyzeAggList: the
+    /// result columns, HAVING, and the ORDER BY of an aggregate query that
+    /// it keeps. An aggregate call that the query must compute in another
+    /// clause, such as WHERE, is a misuse. The SQLite dialect holds the error
+    /// until the query is coded. The PostgreSQL dialect reports it at once,
+    /// but not in ORDER BY. Only those clauses set it. The scope of the query
+    /// does not, so that no other clause gets it by accident.
+    pub(crate) computes_aggregates: bool,
+    /// The clause can call a window function, as SQLite's NC_AllowWin: the
+    /// result columns and ORDER BY of a SELECT, but not the arguments of a
+    /// call in them.
+    pub(crate) allows_windows: bool,
     /// SQLite makes no code for the clause: the result columns of an EXISTS
     /// query (select.c:1433, selectInnerLoop with SRT_Exists) and its ORDER
     /// BY, which it drops (select.c:7475, IgnorableDistinct). A subquery in
@@ -95,12 +85,6 @@ pub struct BindScope<'a> {
     /// The query of that FROM clause is between them, but SQLite does not
     /// count it when it copies an alias (resolveAlias, incrAggFunctionDepth).
     pub(crate) nested_from_clause: bool,
-    /// The error that SQLite reports when it codes the query of the clause:
-    /// an aggregate call that no query computes (expr.c:5087,
-    /// TK_AGG_FUNCTION with no AggInfo). SQLite codes a query only after it
-    /// resolves every name of the statement, and codes no part that it drops,
-    /// so the error is reported only when the query is coded.
-    pub(crate) codegen_error: Option<&'a std::cell::RefCell<Option<LimboError>>>,
     /// The clause is an expression of one table's schema, as SQLite's
     /// NC_IsDDL with the type flag of sqlite3ResolveSelfReference.
     pub(crate) self_reference: Option<SelfReference>,
@@ -108,6 +92,68 @@ pub struct BindScope<'a> {
     /// init.busy is set. A call of an unknown function is then not an error
     /// here. It fails when a statement translates the call.
     pub(crate) stored_schema: bool,
+
+    // Outputs.
+    /// The lists of the query that the clause belongs to. Binding the clause
+    /// adds to them. It is `None` when there is no query: in a schema
+    /// expression, which cannot have a subquery, and in the scope of a
+    /// statement before it binds one of its clauses.
+    pub(crate) query: Option<&'a QueryBindContext>,
+    /// The cell that holds the error of a misused aggregate call in the
+    /// clause, in place of [QueryBindContext::codegen_error]. ORDER BY has
+    /// its own, as SQLite drops the error of a term that it does not code.
+    pub(crate) held_error: Option<&'a std::cell::RefCell<Option<LimboError>>>,
+    /// What the arguments of the aggregate call being bound read, when the
+    /// clause is inside these arguments.
+    pub(crate) outer_reads: Option<&'a std::cell::RefCell<SubqueryOuterReads>>,
+    /// The aggregates of enclosing queries that the subquery this clause
+    /// contains reads. Only the scope that a subquery names as its parent has
+    /// it.
+    pub(crate) subquery_reads_aggregate: Option<&'a std::cell::RefCell<SubqueryOuterReads>>,
+}
+
+/// What binding adds to for one query: the parts of SQLite's NameContext
+/// and AggInfo that belong to the query and not to one of its clauses. Every
+/// clause of the query shares it, so that no clause can add to a list of its
+/// own by accident. A statement that is not a SELECT has one for each part
+/// that it evaluates apart, such as the WHERE of a DELETE or a RETURNING.
+#[derive(Debug, Default)]
+pub(crate) struct QueryBindContext {
+    /// The subqueries of the query. Binding a subquery expression adds it here.
+    pub(crate) subqueries: std::cell::RefCell<Vec<NonFromClauseSubquery>>,
+    /// The clause, text and id of the first copy of each scalar subquery bound
+    /// in the query, so that a later copy can name it as its
+    /// [NonFromClauseSubquery::same_query].
+    #[allow(clippy::type_complexity)]
+    first_scalar_subqueries:
+        std::cell::RefCell<Vec<(SubqueryOrigin, ast::Select, TableInternalId)>>,
+    /// The aggregates of the query, as SQLite's AggInfo. Binding an aggregate
+    /// call that the query computes adds it here.
+    pub(crate) aggregates: std::cell::RefCell<Vec<crate::translate::plan::Aggregate>>,
+    /// The windows and named windows of the query. Binding a window function
+    /// call links it to its window here, as sqlite3WindowLink.
+    #[allow(clippy::type_complexity)]
+    pub(crate) windows: std::cell::RefCell<(
+        Vec<crate::translate::plan::Window>,
+        Vec<crate::translate::plan::NamedWindowDef>,
+    )>,
+    /// The error that SQLite reports when it codes the query: an aggregate
+    /// call that no query computes (expr.c:5087, TK_AGG_FUNCTION with no
+    /// AggInfo). SQLite codes a query only after it resolves every name of
+    /// the statement, and codes no part that it drops, so the error is
+    /// reported only when the query is coded. Only a SELECT moves the error
+    /// into its plan. Another context drops it.
+    pub(crate) codegen_error: std::cell::RefCell<Option<LimboError>>,
+}
+
+impl QueryBindContext {
+    /// The context of a SELECT whose WINDOW clause has `named_windows`.
+    pub(crate) fn select(named_windows: Vec<crate::translate::plan::NamedWindowDef>) -> Self {
+        QueryBindContext {
+            windows: std::cell::RefCell::new((Vec::new(), named_windows)),
+            ..QueryBindContext::default()
+        }
+    }
 }
 
 /// The kind of schema expression that [bind_self_reference] binds. It is the
@@ -159,6 +205,12 @@ pub(crate) struct SubqueryOuterReads {
 }
 
 impl BindScope<'_> {
+    /// A copy of this scope that differs only in its clause, which is
+    /// `clause`.
+    pub(crate) fn in_clause(self, clause: SubqueryOrigin) -> Self {
+        BindScope { clause, ..self }
+    }
+
     /// The number of queries out from this clause in which a name can find a
     /// table or an alias. A clause `n` queries out that hides the enclosing
     /// queries allows `n` queries, and one more when its parent is a LATERAL
@@ -587,7 +639,7 @@ fn bind_call(
         Expr::FunctionCall { filter_over, .. } | Expr::FunctionCallStar { filter_over, .. }
             if filter_over.over_clause.is_some()
     );
-    if window && (!has_over_clause || scope.windows.is_none()) {
+    if window && (!has_over_clause || !scope.allows_windows) {
         error = Some(LimboError::ParseError(format!(
             "misuse of window function {}()",
             name.as_str()
@@ -639,10 +691,13 @@ fn bind_window_call(
     resolver: &Resolver<'_>,
 ) -> Result<()> {
     let components_scope = BindScope {
-        windows: None,
+        allows_windows: false,
         never_evaluated: false,
         ..*scope
     };
+    let query = scope
+        .query
+        .expect("a clause that allows window functions belongs to a query");
     let (parts, over) = function_call_parts(expr);
     bind_list(binding, parts.arguments, &components_scope, resolver)?;
     bind_list(binding, parts.order_by, &components_scope, resolver)?;
@@ -653,8 +708,8 @@ fn bind_window_call(
             Some(ast::Over::Window(window)) => window.base.as_ref(),
             None => None,
         };
-        if let (Some(name), Some(windows)) = (named_window, scope.windows) {
-            bind_named_window(binding, windows, name, &components_scope, resolver)?;
+        if let Some(name) = named_window {
+            bind_named_window(binding, &query.windows, name, &components_scope, resolver)?;
         }
         if let Some(ast::Over::Window(window)) = over {
             bind_list(
@@ -688,12 +743,9 @@ fn bind_window_call(
     if binding.error.is_some() {
         return Ok(());
     }
-    let mut linked = scope.windows.map(|windows| windows.borrow_mut());
-    let (windows, named_windows) = match linked.as_deref_mut() {
-        Some((windows, named_windows)) => (Some(windows), named_windows.as_mut_slice()),
-        None => (None, &mut [][..]),
-    };
-    if let Err(error) = link_window_function(windows, named_windows, resolver, expr) {
+    let mut linked = query.windows.borrow_mut();
+    let (windows, named_windows) = &mut *linked;
+    if let Err(error) = link_window_function(Some(windows), named_windows, resolver, expr) {
         report_error(binding, error, resolver)?;
     }
     Ok(())
@@ -771,12 +823,14 @@ fn bind_aggregate_call(
     // The query that computes the aggregate evaluates its arguments.
     let arguments_scope = BindScope {
         allows_aggregates: false,
-        windows: None,
+        allows_windows: false,
         outer_reads: Some(&reads),
         never_evaluated: false,
         ..*scope
     };
-    let subqueries_before = scope.subqueries.map_or(0, |list| list.borrow().len());
+    let subqueries_before = scope
+        .query
+        .map_or(0, |query| query.subqueries.borrow().len());
     let (parts, _) = function_call_parts(expr);
     bind_list(binding, parts.arguments, &arguments_scope, resolver)?;
     bind_list(binding, parts.order_by, &arguments_scope, resolver)?;
@@ -801,15 +855,12 @@ fn bind_aggregate_call(
     if owner > 0 {
         // The subqueries in the arguments are evaluated with the
         // arguments, by the query that computes the aggregate.
-        if let (Some(subqueries), Some(owner_subqueries)) =
-            (scope.subqueries, owner_clause.subqueries)
-        {
-            let moved = subqueries.borrow_mut().split_off(subqueries_before);
-            if let Some(first) = scope.first_scalar_subqueries {
-                first
-                    .borrow_mut()
-                    .retain(|(_, _, id)| moved.iter().all(|m| m.internal_id != *id));
-            }
+        if let (Some(query), Some(owner_query)) = (scope.query, owner_clause.query) {
+            let moved = query.subqueries.borrow_mut().split_off(subqueries_before);
+            query
+                .first_scalar_subqueries
+                .borrow_mut()
+                .retain(|(_, _, id)| moved.iter().all(|m| m.internal_id != *id));
             for mut subquery in moved {
                 subquery.same_query = None;
                 subquery.origin = owner_clause.clause;
@@ -832,7 +883,7 @@ fn bind_aggregate_call(
                         })?;
                     }
                 }
-                owner_subqueries.borrow_mut().push(subquery);
+                owner_query.subqueries.borrow_mut().push(subquery);
             }
         }
         *expr = Expr::AggregateOfEnclosingQuery {
@@ -977,7 +1028,7 @@ fn bind_node(
             if let Some(result_column) = alias {
                 // Like SQLite's lookupName. It reports both errors,
                 // and the last one wins.
-                if scope.windows.is_none() && contains_over_clause(&result_column.expr) {
+                if !scope.allows_windows && contains_over_clause(&result_column.expr) {
                     crate::bail_parse_error!("misuse of aliased window function {}", normalized_id);
                 }
                 if !scope.allows_aggregates && result_column.contains_aggregates {
@@ -1665,33 +1716,32 @@ fn add_aggregate_of_query<'s>(
     // Like SQLite's sqlite3Select, a query computes only the aggregates of its
     // result columns, ORDER BY and HAVING (sqlite3ExprAnalyzeAggList). The
     // code that reads another one reports the misuse.
-    let aggregates = match (owner_clause.clause, owner_clause.aggregates) {
-        (SubqueryOrigin::SelectGroupBy, _) => {
+    match owner_clause.clause {
+        SubqueryOrigin::SelectGroupBy => {
             crate::bail_parse_error!("aggregate functions are not allowed in the GROUP BY clause")
         }
+        _ if owner_clause.computes_aggregates => {}
         // DISTINCT ON terms are bound with the ORDER BY clause.
         // FIXME(pg-sort-term-aggregate): PostgreSQL makes the query an
         // aggregate query when ORDER BY or DISTINCT ON calls an aggregate
         // (analyze.c, parseCheckAggregates). tursopg does not compute such an
         // aggregate, so the code that reads it reports the misuse (42803).
         // Adding the aggregate to this query would replace this arm.
-        (SubqueryOrigin::SelectOrderBy, None)
-            if resolver.catalog.dialect.sort_term_allows_aggregate() =>
-        {
+        SubqueryOrigin::SelectOrderBy if resolver.catalog.dialect.sort_term_allows_aggregate() => {
             return Ok(owner_clause);
         }
-        (SubqueryOrigin::SelectWhere, _) | (_, None)
-            if resolver.catalog.dialect.binding_stops_at_first_error() =>
-        {
+        _ if resolver.catalog.dialect.binding_stops_at_first_error() => {
             crate::bail_parse_error!("misuse of aggregate: {}()", name)
         }
-        (SubqueryOrigin::SelectWhere, _) | (_, None) => {
+        _ => {
             hold_misused_aggregate(scope, name);
             return Ok(owner_clause);
         }
-        (_, Some(aggregates)) => aggregates,
-    };
-    add_aggregate(&mut aggregates.borrow_mut(), expr, resolver)?;
+    }
+    let query = owner_clause
+        .query
+        .expect("a clause whose aggregates its query computes belongs to a query");
+    add_aggregate(&mut query.aggregates.borrow_mut(), expr, resolver)?;
     let coded = std::iter::successors(Some(scope), |clause| clause.parent)
         .take(owner + 1)
         .all(|clause| !clause.never_evaluated);
@@ -1727,7 +1777,10 @@ fn hold_misused_aggregate(scope: &BindScope<'_>, name: &str) {
     if scope.never_evaluated {
         return;
     }
-    if let Some(held) = scope.codegen_error {
+    let held = scope
+        .held_error
+        .or_else(|| scope.query.map(|query| &query.codegen_error));
+    if let Some(held) = held {
         *held.borrow_mut() = Some(LimboError::ParseError(format!(
             "misuse of aggregate: {name}()"
         )));
@@ -1748,9 +1801,9 @@ fn bind_subquery(
     program: &mut ProgramBuilder,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
-    let subqueries = scope
-        .subqueries
-        .expect("a clause that binds subqueries has a list for them");
+    let query = scope
+        .query
+        .expect("a clause that binds subqueries belongs to a query");
     let subquery_id = program.table_reference_counter.next();
     // Like SQLite, a subquery in LIMIT or OFFSET cannot name the tables of the
     // queries around it.
@@ -1800,21 +1853,21 @@ fn bind_subquery(
         }
         _ => unreachable!("only subquery expressions are bound here"),
     };
-    let same_query = match (scope.first_scalar_subqueries, lhs.is_none() && !is_exists) {
-        (Some(first), true) => {
-            let found = first
-                .borrow()
-                .iter()
-                .find(|(clause, first, _)| *clause == scope.clause && *first == *select)
-                .map(|(_, _, id)| *id);
-            if found.is_none() {
-                first
-                    .borrow_mut()
-                    .push((scope.clause, (*select).clone(), subquery_id));
-            }
-            found
+    let same_query = if lhs.is_none() && !is_exists {
+        let first = &query.first_scalar_subqueries;
+        let found = first
+            .borrow()
+            .iter()
+            .find(|(clause, first, _)| *clause == scope.clause && *first == *select)
+            .map(|(_, _, id)| *id);
+        if found.is_none() {
+            first
+                .borrow_mut()
+                .push((scope.clause, (*select).clone(), subquery_id));
         }
-        _ => None,
+        found
+    } else {
+        None
     };
     let reads = std::cell::RefCell::new(SubqueryOuterReads::default());
     // Like SQLite's multiSelect, only a UNION ALL codes its arms as EXISTS
@@ -1903,7 +1956,7 @@ fn bind_subquery(
         not_in,
         query_type: query_type.clone(),
     };
-    subqueries.borrow_mut().push(NonFromClauseSubquery {
+    query.subqueries.borrow_mut().push(NonFromClauseSubquery {
         internal_id: subquery_id,
         same_query,
         query_type,
@@ -1943,8 +1996,9 @@ fn copy_subqueries_of_alias_value(
             .as_mut()
             .expect("a clause that names an alias with a subquery binds subqueries");
         let mut copy = alias_scope
-            .subqueries
+            .query
             .expect("the query of an alias with a subquery has a subquery list")
+            .subqueries
             .borrow()
             .iter()
             .find(|subquery| subquery.internal_id == *subquery_id)
@@ -2003,8 +2057,9 @@ fn copy_subqueries_of_alias_value(
         }
         *subquery_id = copy_id;
         scope
+            .query
+            .expect("a clause that binds subqueries belongs to a query")
             .subqueries
-            .expect("a clause that binds subqueries has a list for them")
             .borrow_mut()
             .push(copy);
         Ok(WalkControl::Continue)

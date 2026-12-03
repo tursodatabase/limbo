@@ -46,8 +46,10 @@ use crate::{
         plan::{
             DmlSafetyReason, EphemeralRowidMode, HashJoinOp, IndexMethodQuery,
             NonFromClauseSubquery, QueryDestination, ResultSetColumn, Scan, SeekKeyComponent,
-            SubqueryEvalPhase, SubqueryOrigin, SubqueryState, UpdateSetClause, WriteSetPlan,
+            SubqueryOrigin, SubqueryState, UpdateSetClause, WriteSetPlan,
         },
+        select::first_aggregate_without_over_clause,
+        subquery::assign_select_subquery_eval_phases,
         trigger_exec::has_triggers_including_temp,
     },
     types::SeekOp,
@@ -1646,14 +1648,16 @@ fn optimize_update_plan(
         plan.from_tables.has_right_or_full_join(),
     )? {
         plan.contains_constant_false_condition = true;
-        if is_update_from {
-            let update_from_set_result_columns = update_from_set_result_columns(&plan.set_clauses);
-            build_update_write_set_plan(program, plan, update_from_set_result_columns)?;
+        if !is_update_from {
+            return Ok(());
         }
-        return Ok(());
     }
     if is_update_from {
-        let update_from_set_result_columns = update_from_set_result_columns(&plan.set_clauses);
+        // The write-set SELECT is optimized also when the WHERE is false: its
+        // correlated result-column subqueries are planned only there, as in
+        // any SELECT.
+        let update_from_set_result_columns =
+            update_from_set_result_columns(&plan.set_clauses, resolver)?;
         build_update_write_set_plan(program, plan, update_from_set_result_columns)?;
         optimize_select_plan(
             &mut plan
@@ -1987,18 +1991,21 @@ fn build_update_write_set_plan(
     });
 
     let join_order = default_join_order(&write_set_tables);
-    let write_set_select = SelectPlan {
+    let mut write_set_select = SelectPlan {
         table_references: write_set_tables,
         result_columns,
         where_clause: std::mem::take(&mut plan.where_clause),
-        group_by: None,     // N/A
-        order_by: vec![],   // N/A
-        aggregates: vec![], // N/A
-        limit: None,        // N/A
+        group_by: None,   // N/A
+        order_by: vec![], // N/A
+        aggregates: std::mem::take(&mut plan.set_aggregates),
+        limit: None, // N/A
         query_destination: QueryDestination::EphemeralTable {
             cursor_id: temp_cursor_id,
             table: ephemeral_table,
-            rowid_mode: EphemeralRowidMode::FromResultColumns,
+            // Like SQLite's SRT_Upfrom, check every UPDATE ... FROM row.
+            rowid_mode: EphemeralRowidMode::FromResultColumns {
+                skip_null_key: is_update_from,
+            },
         },
         join_order,
         offset: None,
@@ -2025,13 +2032,10 @@ fn build_update_write_set_plan(
             };
             let mut ephemeral_subs = Vec::new();
             let mut remaining = Vec::new();
-            for mut sq in plan.non_from_clause_subqueries.drain(..) {
+            for sq in plan.non_from_clause_subqueries.drain(..) {
                 if ids_to_keep_in_main_plan.get(sq.internal_id) {
                     remaining.push(sq);
                 } else {
-                    if is_update_from && sq.origin == SubqueryOrigin::DmlSet {
-                        sq.eval_phase = SubqueryEvalPhase::BeforeLoop;
-                    }
                     ephemeral_subs.push(sq);
                 }
             }
@@ -2042,6 +2046,9 @@ fn build_update_write_set_plan(
         codegen_error: None,
     };
 
+    // As for any SELECT: a subquery in the result columns that reads an
+    // aggregate of this query runs after the aggregates are computed.
+    assign_select_subquery_eval_phases(&mut write_set_select)?;
     plan.write_set_plan = Some(WriteSetPlan {
         select: write_set_select,
         scratch_table_id,
@@ -2079,17 +2086,26 @@ fn default_join_order(table_references: &TableReferences) -> Vec<JoinOrderMember
         .collect()
 }
 
-fn update_from_set_result_columns(set_clauses: &[UpdateSetClause]) -> Vec<ResultSetColumn> {
+fn update_from_set_result_columns(
+    set_clauses: &[UpdateSetClause],
+    resolver: &Resolver,
+) -> Result<Vec<ResultSetColumn>> {
     set_clauses
         .iter()
         .enumerate()
-        .map(|(idx, set_clause)| ResultSetColumn {
-            expr: set_clause.expr.as_ref().clone(),
-            alias: Some(update_from_scratch_col_name(idx)),
-            implicit_column_name: None,
-            written_name: None,
-            contains_aggregates: false,
-            values_condition_type: None,
+        .map(|(idx, set_clause)| {
+            Ok(ResultSetColumn {
+                expr: set_clause.expr.as_ref().clone(),
+                alias: Some(update_from_scratch_col_name(idx)),
+                implicit_column_name: None,
+                written_name: None,
+                contains_aggregates: first_aggregate_without_over_clause(
+                    &set_clause.expr,
+                    resolver,
+                )?
+                .is_some(),
+                values_condition_type: None,
+            })
         })
         .collect()
 }
