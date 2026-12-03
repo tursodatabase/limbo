@@ -74,18 +74,46 @@ use ptrmap::*;
 use turso_macros::spec;
 
 #[derive(Debug, Clone)]
-pub struct HeaderRef(PageRef);
+pub struct HeaderRef {
+    page: PageRef,
+    // Older SQLite headers can omit the page count. Keep the logical header
+    // separate from the raw page image until a transaction writes it.
+    logical_header: Option<Box<DatabaseHeader>>,
+}
 
 impl HeaderRef {
     pub fn from_pager(pager: &Pager) -> IOResultOr<Self> {
-        let page = return_if_io!(pager.read_header_page());
-        Ok(IOResult::Done(Self(page)))
+        pager.read_header_page()
+    }
+
+    fn from_page(page: PageRef) -> Self {
+        Self {
+            page,
+            logical_header: None,
+        }
+    }
+
+    fn with_page_count(mut self, pages: u32) -> Self {
+        let mut header = *self.borrow();
+        header.database_size = pages.into();
+        self.logical_header = Some(Box::new(header));
+        self
     }
 
     pub fn borrow(&self) -> &DatabaseHeader {
-        // TODO: Instead of erasing mutability, implement `get_mut_contents` and return a shared reference.
-        let content = self.0.get_contents();
+        if let Some(header) = &self.logical_header {
+            return header;
+        }
+        let content = self.page.get_contents();
         bytemuck::from_bytes::<DatabaseHeader>(&content.as_ptr()[0..DatabaseHeader::SIZE])
+    }
+
+    fn into_mut(self, pager: &Pager) -> Result<HeaderRefMut> {
+        pager.add_dirty(&self.page)?;
+        if let Some(header) = self.logical_header {
+            self.page.get_contents().write_database_header(&header);
+        }
+        Ok(HeaderRefMut(self.page))
     }
 }
 
@@ -94,9 +122,8 @@ pub(crate) struct HeaderRefMut(PageRef);
 
 impl HeaderRefMut {
     pub(crate) fn from_pager(pager: &Pager) -> IOResultOr<Self> {
-        let page = return_if_io!(pager.read_header_page());
-        pager.add_dirty(&page)?;
-        Ok(IOResult::Done(Self(page)))
+        let header = return_if_io!(HeaderRef::from_pager(pager));
+        Ok(IOResult::Done(header.into_mut(pager)?))
     }
 
     pub(crate) fn borrow_mut(&self) -> &mut DatabaseHeader {
@@ -1445,6 +1472,18 @@ enum HeaderRefState {
         page: PageRef,
         completion: Option<Completion>,
     },
+    ReadCommitSize {
+        page: PageRef,
+        wal_position: Option<(u32, u64)>,
+        frame: Arc<Buffer>,
+        completion: Completion,
+    },
+}
+
+struct InferredPageCount {
+    page: crate::sync::Weak<Page>,
+    wal_position: Option<(u32, u64)>,
+    count: u32,
 }
 
 #[cfg(feature = "autovacuum")]
@@ -1752,6 +1791,7 @@ pub struct Pager {
     /// Maximum number of pages allowed in the database. Default is 1073741823 (SQLite default).
     max_page_count: AtomicU32,
     header_ref_state: RwLock<HeaderRefState>,
+    inferred_page_count: RwLock<Option<InferredPageCount>>,
     #[cfg(feature = "autovacuum")]
     vacuum_state: RwLock<VacuumState>,
     pub(crate) io_ctx: RwLock<IOContext>,
@@ -2060,6 +2100,7 @@ impl Pager {
             allocate_page_state: RwLock::new(AllocatePageState::Start),
             max_page_count: AtomicU32::new(DEFAULT_MAX_PAGE_COUNT),
             header_ref_state: RwLock::new(HeaderRefState::Start),
+            inferred_page_count: RwLock::new(None),
             #[cfg(feature = "autovacuum")]
             vacuum_state: RwLock::new(VacuumState {
                 ptrmap_get_state: PtrMapGetState::Start,
@@ -2242,7 +2283,7 @@ impl Pager {
 
     /// Read page 1 (the database header page) using the header_ref_state state machine.
     /// Used by HeaderRef and HeaderRefMut to avoid duplicating the page-loading logic.
-    fn read_header_page(&self) -> IOResultOr<PageRef> {
+    fn read_header_page(&self) -> IOResultOr<HeaderRef> {
         loop {
             let state = self.header_ref_state.read().clone();
             tracing::trace!("read_header_page - {:?}", state);
@@ -2250,7 +2291,7 @@ impl Pager {
                 HeaderRefState::Start => {
                     // If db is not initialized, return the in-memory page
                     if let Some(page1) = self.shared.initial_page_1() {
-                        return Ok(IOResult::Done(page1));
+                        return Ok(IOResult::Done(HeaderRef::from_page(page1)));
                     }
 
                     // On spill `return_if_io!` propagates IO up unchanged so
@@ -2279,10 +2320,94 @@ impl Pager {
                         "incorrect header page id"
                     );
                     *self.header_ref_state.write() = HeaderRefState::Start;
-                    return Ok(IOResult::Done(page));
+                    let header = HeaderRef::from_page(page);
+                    if header.borrow().database_size.get() != 0 {
+                        return Ok(IOResult::Done(header));
+                    }
+                    return self.resolve_zero_page_count(header);
+                }
+                HeaderRefState::ReadCommitSize {
+                    page,
+                    wal_position,
+                    frame,
+                    completion,
+                } => {
+                    if !completion.finished() {
+                        io_yield_one!(completion);
+                    }
+                    *self.header_ref_state.write() = HeaderRefState::Start;
+                    if let Some(err) = completion.get_error() {
+                        return Err(err.into());
+                    }
+                    let (commit, _) = parse_wal_frame_header(frame.as_slice());
+                    if !commit.is_commit_frame() || commit.db_size > DEFAULT_MAX_PAGE_COUNT {
+                        crate::bail_corrupt_error!("invalid database size in WAL commit frame");
+                    }
+                    let header = self.cache_page_count(
+                        HeaderRef::from_page(page),
+                        wal_position,
+                        commit.db_size,
+                    );
+                    return Ok(IOResult::Done(header));
                 }
             }
         }
+    }
+
+    /// SQLite treats a zero page count in an on-disk header as an unknown size.
+    /// The in-memory template for an unallocated database bypasses this path.
+    fn resolve_zero_page_count(&self, header: HeaderRef) -> IOResultOr<HeaderRef> {
+        let wal_position = self.wal.as_ref().map(|wal| wal.connection_wal_pos());
+        if let Some(cached) = self.inferred_page_count.read().as_ref() {
+            if cached.wal_position == wal_position
+                && cached.page.as_ptr() == Arc::as_ptr(&header.page)
+            {
+                return Ok(IOResult::Done(header.with_page_count(cached.count)));
+            }
+        }
+        let page_size = self.get_page_size_unchecked().get();
+        if let Some(wal) = &self.wal {
+            // The local tip can include uncommitted spill frames, and the shared
+            // tip can include commits newer than this reader's snapshot.
+            let committed = wal.get_max_frame().min(wal.get_max_frame_in_wal());
+            if committed != 0 && committed >= wal.get_min_frame() {
+                let frame = Arc::new(Buffer::new_temporary(
+                    sqlite3_ondisk::WAL_FRAME_HEADER_SIZE + page_size as usize,
+                ));
+                let completion = wal.read_frame_raw(committed, frame.clone())?;
+                *self.header_ref_state.write() = HeaderRefState::ReadCommitSize {
+                    page: header.page,
+                    wal_position,
+                    frame,
+                    completion: completion.clone(),
+                };
+                io_yield_one!(completion);
+            }
+        }
+        // A database-file snapshot has no outstanding WAL frames.
+        let pages = self.db_file.size()?.div_ceil(u64::from(page_size));
+        if pages == 0 || pages > u64::from(DEFAULT_MAX_PAGE_COUNT) {
+            crate::bail_corrupt_error!("invalid database size: {pages} pages");
+        }
+        Ok(IOResult::Done(self.cache_page_count(
+            header,
+            wal_position,
+            pages as u32,
+        )))
+    }
+
+    fn cache_page_count(
+        &self,
+        header: HeaderRef,
+        wal_position: Option<(u32, u64)>,
+        count: u32,
+    ) -> HeaderRef {
+        *self.inferred_page_count.write() = Some(InferredPageCount {
+            page: Arc::downgrade(&header.page),
+            wal_position,
+            count,
+        });
+        header.with_page_count(count)
     }
 
     /// Set whether cache spilling is enabled.
@@ -4724,10 +4849,15 @@ impl Pager {
                     }
                 }
                 CommitState::GetDbSize => {
-                    let db_size = return_if_io!(self.with_header(|h| h.database_size));
-                    self.commit_info.write().state = CommitState::ScanAndIssueReads {
-                        db_size: db_size.get(),
-                    };
+                    let header = return_if_io!(HeaderRef::from_pager(self));
+                    let db_size = header.borrow().database_size.get();
+                    self.set_schema_cookie(Some(header.borrow().schema_cookie.get()));
+                    if header.logical_header.is_some() && !self.dirty_pages.read().is_empty() {
+                        // A modifying transaction can persist the inferred count even
+                        // when its own changes did not allocate a page.
+                        header.into_mut(self)?;
+                    }
+                    self.commit_info.write().state = CommitState::ScanAndIssueReads { db_size };
                 }
                 CommitState::ScanAndIssueReads { db_size } => {
                     let mut commit_info = self.commit_info.write();
@@ -6028,9 +6158,6 @@ impl Pager {
         return_if_io!(self.ensure_cache_space());
 
         let header_ref = return_if_io!(HeaderRefMut::from_pager(self));
-        if header_ref.borrow_mut().database_size.get() == 0 {
-            self.recover_empty_mvcc_page_count(&header_ref)?;
-        }
         let header = header_ref.borrow_mut();
 
         loop {
@@ -6270,30 +6397,6 @@ impl Pager {
         }
     }
 
-    // Older versions could persist the empty schema page before counting it.
-    // Repair that first-open image inside the transaction that next allocates a page.
-    fn recover_empty_mvcc_page_count(&self, header_ref: &HeaderRefMut) -> Result<()> {
-        let header = *header_ref.borrow_mut();
-        let mvcc = sqlite3_ondisk::RawVersion::from(sqlite3_ondisk::Version::Mvcc);
-        let schema = header_ref.page().get_contents();
-        if header.read_version != mvcc
-            || header.write_version != mvcc
-            || header.freelist_pages.get() != 0
-            || header.freelist_trunk_page.get() != 0
-            || schema.page_type()? != PageType::TableLeaf
-            || schema.cell_count() != 0
-            || self.db_file.size()? != u64::from(header.page_size.get())
-            || self
-                .wal
-                .as_ref()
-                .is_some_and(|wal| wal.get_max_frame() != 0)
-        {
-            crate::bail_corrupt_error!("unexpected zero database page count");
-        }
-        header_ref.borrow_mut().database_size = 1.into();
-        Ok(())
-    }
-
     pub fn upsert_page_in_cache(
         &self,
         id: usize,
@@ -6440,8 +6543,11 @@ impl Pager {
             )
             .into());
         }
-        self.add_dirty(&header_ref.0)?;
-        header_ref.0.get_contents().write_database_header(&header);
+        self.add_dirty(&header_ref.page)?;
+        header_ref
+            .page
+            .get_contents()
+            .write_database_header(&header);
         // Update cached schema cookie after modification
         self.set_schema_cookie(Some(header.schema_cookie.get()));
         Ok(IOResult::Done(result))

@@ -92,27 +92,102 @@ fn first_mvcc_open_recovers_an_interrupted_file_from_before_the_fix() -> anyhow:
 }
 
 #[test]
-fn first_mvcc_open_only_repairs_a_single_page_file() -> anyhow::Result<()> {
+fn sqlite_zero_page_count_uses_file_size() -> anyhow::Result<()> {
+    verify_sqlite_zero_page_count(false)
+}
+
+#[test]
+fn sqlite_zero_page_count_uses_committed_wal_size() -> anyhow::Result<()> {
+    verify_sqlite_zero_page_count(true)
+}
+
+fn verify_sqlite_zero_page_count(with_wal: bool) -> anyhow::Result<()> {
+    use turso_core::IOExt;
+
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("two-pages.db");
-    let page = include_bytes!("mvcc/fixtures/first-mvcc-open.db");
-    let mut image = page.to_vec();
-    image.resize(2 * page.len(), 0);
-    std::fs::write(&path, &image)?;
-    std::fs::write(
-        dir.path().join("two-pages.db-log"),
-        include_bytes!("mvcc/fixtures/first-mvcc-open.db-log"),
+    let source = dir.path().join("source.db");
+    let sqlite = rusqlite::Connection::open(&source)?;
+    sqlite.execute_batch(
+        "PRAGMA page_size=4096; PRAGMA journal_mode=WAL;
+         CREATE TABLE t(v); INSERT INTO t VALUES (1); PRAGMA wal_checkpoint(TRUNCATE);",
     )?;
-    let result = Database::open_file(
-        Arc::new(turso_core::PlatformIO::new()?),
-        path.to_str().unwrap(),
-        Arc::new(SqliteDialect),
+    let path = dir.path().join("legacy.db");
+    let mut image = std::fs::read(&source)?;
+    assert_eq!(image.len(), 2 * 4096);
+    image[28..32].fill(0);
+    if with_wal {
+        // SQLite writes just page 2. Its commit frame supplies both page 2 and
+        // the logical two-page size while only page 1 is in the main file.
+        sqlite.execute("UPDATE t SET v=2", [])?;
+        image.truncate(4096);
+        std::fs::copy(
+            dir.path().join("source.db-wal"),
+            dir.path().join("legacy.db-wal"),
+        )?;
+    }
+    std::fs::write(&path, &image)?;
+    drop(sqlite);
+
+    let expected = if with_wal { 2 } else { 1 };
+    let sqlite =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    assert_eq!(
+        sqlite.query_row("PRAGMA page_count", [], |r| r.get::<_, i64>(0))?,
+        2
     );
-    assert!(
-        matches!(&result, Err(turso_core::LimboError::Corrupt(reason)) if reason == "unexpected zero database page count"),
-        "{result:?}"
+    assert_eq!(
+        sqlite.query_row("SELECT v FROM t", [], |r| r.get::<_, i64>(0))?,
+        expected
     );
-    assert_eq!(std::fs::read(path)?, image);
+    drop(sqlite);
+
+    let open = || {
+        Database::open_file(
+            Arc::new(turso_core::PlatformIO::new()?),
+            path.to_str().unwrap(),
+            Arc::new(SqliteDialect),
+        )
+    };
+    {
+        let db = open()?;
+        let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+        conn.execute("BEGIN")?;
+        assert_eq!(query_rows(&conn, "PRAGMA page_count")?, ["2"]);
+        assert_eq!(
+            query_rows(&conn, "SELECT v FROM t")?,
+            [expected.to_string()]
+        );
+        // This is the same raw page read used by sqlite_dbpage.
+        let pager = conn.get_pager();
+        let (raw, completion) = pager.io.block(|| pager.read_page(1))?;
+        if let Some(completion) = completion {
+            pager.io.wait_for_completion(completion)?;
+        }
+        assert_eq!(raw.get_contents().as_ptr(), &image[..4096]);
+        conn.execute(
+            "UPDATE t SET v=30; SAVEPOINT s; UPDATE t SET v=40;
+                      ROLLBACK TO s; RELEASE s; COMMIT",
+        )?;
+        assert_eq!(query_rows(&conn, "SELECT v FROM t")?, ["30"]);
+        query_rows(&conn, "PRAGMA wal_checkpoint(TRUNCATE)")?;
+        assert_eq!(&std::fs::read(&path)?[28..32], &2u32.to_be_bytes());
+        conn.close()?;
+    }
+    {
+        let db = open()?;
+        let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+        assert_eq!(query_rows(&conn, "SELECT v FROM t")?, ["30"]);
+        conn.execute("INSERT INTO t VALUES (zeroblob(8192))")?;
+        conn.close()?;
+    }
+    let db = open()?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    assert_eq!(query_rows(&conn, "SELECT v FROM t WHERE rowid=1")?, ["30"]);
+    assert_eq!(
+        query_rows(&conn, "SELECT length(v) FROM t WHERE rowid=2")?,
+        ["8192"]
+    );
+    assert_eq!(query_rows(&conn, "PRAGMA integrity_check")?, ["ok"]);
     Ok(())
 }
 
