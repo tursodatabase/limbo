@@ -601,19 +601,29 @@ enum StatsRefresh {
 #[derive(Clone)]
 pub struct ConnectOpts {
     role: SessionRole,
+    flags: OpenFlags,
     encryption_key: Option<EncryptionKey>,
     page_codec: Option<Arc<dyn PageCodec>>,
 }
 
 impl ConnectOpts {
-    /// Creates settings for a connection that runs as `role`, without
-    /// encryption and without an external page codec.
+    /// Creates settings for a read-write connection that runs as `role`,
+    /// without encryption and without an external page codec.
     pub fn new(role: SessionRole) -> Self {
         Self {
             role,
+            flags: OpenFlags::default(),
             encryption_key: None,
             page_codec: None,
         }
+    }
+
+    /// Sets the access mode of this connection. Only `OpenFlags::ReadOnly` is
+    /// used: a read-only connection cannot write, even if another caller
+    /// opened the shared `Database` read-write.
+    pub fn with_flags(mut self, flags: OpenFlags) -> Self {
+        self.flags = flags;
+        self
     }
 
     /// Sets the key used to open an encrypted database. Use this when the key
@@ -835,6 +845,9 @@ pub struct Database<
     #[cfg(host_shared_wal)]
     shared_wal_coordination: OnceLock<Arc<MappedSharedWalCoordination>>,
     pub(crate) open_flags: OpenFlags,
+    /// Whether the opener asked for a read-only open. `open_flags` can also
+    /// turn read-only later (an autovacuum database); this field does not.
+    readonly_requested_at_open: bool,
     // Use parking lot RwLock here and not `crate::sync::RwLock` because it relies on `data_ptr` and that is experimental
     // in std.
     pub builtin_syms: parking_lot::RwLock<SymbolTable>,
@@ -1015,6 +1028,7 @@ impl Database {
             dialect,
             io: io.clone(),
             open_flags: flags,
+            readonly_requested_at_open: flags.contains(OpenFlags::ReadOnly),
             opts,
             buffer_pool: BufferPool::begin_init(io, arena_size),
             n_connections: AtomicUsize::new(0),
@@ -1291,12 +1305,30 @@ impl Database {
         Ok(())
     }
 
+    /// Check that a registry hit can serve the access mode the caller
+    /// requested. The access mode of a read-write request is a property of
+    /// the shared file handle, so a database that was opened read-only cannot
+    /// serve it. The opposite case is fine: a read-only request on a
+    /// read-write database gets a read-only connection (see
+    /// [`ConnectOpts::with_flags`]), as in SQLite where the access mode is
+    /// per connection.
+    fn check_registry_access_mode(db: &Database, requested: OpenFlags) -> Result<()> {
+        if db.readonly_requested_at_open && !requested.contains(OpenFlags::ReadOnly) {
+            return Err(LimboError::InvalidArgument(format!(
+                "database '{}' is already open read-only in this process; cannot open it read-write",
+                db.path
+            )));
+        }
+        Ok(())
+    }
+
     /// Look up a database in the process-wide registry by file identity.
     /// Returns the cached Database if found, with encryption validation.
     /// This avoids opening a file (and acquiring a file lock) when the
     /// database is already open in this process.
     fn lookup_in_registry(
         path: &str,
+        flags: OpenFlags,
         encryption_opts: &Option<EncryptionOpts>,
         dialect: &dyn Dialect,
         page_codec: Option<&dyn PageCodec>,
@@ -1324,6 +1356,7 @@ impl Database {
         db.validate_page_codec(page_codec)?;
 
         Self::check_registry_dialect(&db, dialect)?;
+        Self::check_registry_access_mode(&db, flags)?;
         db.validate_requested_page_size(requested_page_size)?;
 
         Ok(Some(db))
@@ -1430,6 +1463,7 @@ impl Database {
         if use_registry {
             if let Some(db) = Self::lookup_in_registry(
                 path,
+                options.flags,
                 &options.encryption,
                 options.dialect.as_ref(),
                 options.page_codec.as_deref(),
@@ -1595,6 +1629,7 @@ impl Database {
                             db.validate_encryption_options(options.encryption.as_ref())?;
                             db.validate_page_codec(options.page_codec.as_deref())?;
                             Self::check_registry_dialect(&db, options.dialect.as_ref())?;
+                            Self::check_registry_access_mode(&db, flags)?;
                             db.validate_requested_page_size(options.page_size)?;
                             return Ok(IOResult::Done(db));
                         }
@@ -1863,6 +1898,7 @@ impl Database {
                     let conn = db._connect(
                         ConnectOpts {
                             role: SessionRole::Superuser,
+                            flags: OpenFlags::default(),
                             encryption_key: state.encryption_key.clone(),
                             page_codec: page_codec.clone(),
                         },
@@ -1992,6 +2028,7 @@ impl Database {
                             state.mvcc_bootstrap_conn = Some(db._connect(
                                 ConnectOpts {
                                     role: SessionRole::Superuser,
+                                    flags: OpenFlags::default(),
                                     encryption_key: state.encryption_key.clone(),
                                     page_codec: page_codec.clone(),
                                 },
@@ -2955,6 +2992,7 @@ impl Database {
         pager: Option<Arc<Pager>>,
         stats: StatsRefresh,
     ) -> Result<Arc<Connection>> {
+        let readonly = opts.flags.contains(OpenFlags::ReadOnly);
         let ConnectOpts {
             encryption_key,
             page_codec,
@@ -2997,6 +3035,7 @@ impl Database {
             encryption_key,
             default_cache_size,
             context,
+            readonly,
         )?;
         if stats == StatsRefresh::Blocking {
             refresh_analyze_stats(&conn);
@@ -3036,6 +3075,7 @@ impl Database {
             encryption_key,
             default_cache_size,
             ConnectionContext::default(),
+            false,
         )?;
         refresh_analyze_stats(&conn);
         Ok(conn)
@@ -3043,6 +3083,7 @@ impl Database {
 
     /// Build the `Connection` object. Does not touch the database: the
     /// ANALYZE stats refresh is the caller's job, blocking or not.
+    #[allow(clippy::too_many_arguments)]
     fn new_connection(
         self: &Arc<Database>,
         role: RoleId,
@@ -3051,6 +3092,7 @@ impl Database {
         encryption_key: Option<EncryptionKey>,
         default_cache_size: i32,
         context: ConnectionContext,
+        readonly: bool,
     ) -> Result<Arc<Connection>> {
         if !pager.shares_database_state(&self.pager_state) {
             return Err(LimboError::InvalidArgument(
@@ -3095,6 +3137,7 @@ impl Database {
             qualifiers: crate::Qualifiers::default(),
             search_path: RwLock::new(None),
             has_non_main_pagers: AtomicBool::new(false),
+            readonly,
             query_only: AtomicBool::new(false),
             tx_read_only: AtomicBool::new(false),
             vdbe_trace: AtomicBool::new(false),
@@ -4404,7 +4447,8 @@ mod database_tests {
                     Arc::new(pager),
                     key.clone(),
                     0,
-                    super::ConnectionContext::default()
+                    super::ConnectionContext::default(),
+                    false
                 )
                 .is_err());
 
@@ -4419,7 +4463,8 @@ mod database_tests {
                         Arc::new(pager),
                         key,
                         0,
-                        super::ConnectionContext::default()
+                        super::ConnectionContext::default(),
+                        false
                     )
                     .is_ok());
             }
