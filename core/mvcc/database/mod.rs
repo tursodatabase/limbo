@@ -5231,8 +5231,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         loop {
             match st {
                 InitMetadataTableState::Start => {
+                    // A PostgreSQL client BEGIN requests MVCC. Bootstrap still runs in WAL.
                     *st = InitMetadataTableState::Begin {
-                        stmt: Box::new(connection.prepare("BEGIN")?),
+                        stmt: Box::new(connection.prepare_engine_schema_statement("BEGIN")?),
                     };
                 }
                 InitMetadataTableState::Begin { stmt } => {
@@ -5257,7 +5258,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 InitMetadataTableState::Insert { stmt } => {
                     return_if_io!(stmt.run_ignore_rows_nonblock());
                     *st = InitMetadataTableState::Commit {
-                        stmt: Box::new(connection.prepare("COMMIT")?),
+                        stmt: Box::new(connection.prepare_engine_schema_statement("COMMIT")?),
                     };
                 }
                 InitMetadataTableState::Commit { stmt } => {
