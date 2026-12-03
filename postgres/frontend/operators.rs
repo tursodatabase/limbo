@@ -108,6 +108,11 @@ pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<Oper
     if let Some(choice) = date_and_timestamp_comparison(op, &types) {
         return Ok(choice);
     }
+    if has_network(&types) {
+        if let Some(choice) = network_operator_choice(op, &types) {
+            return choice;
+        }
+    }
     let (literal, ty) = match (operands, types.as_slice()) {
         ([OperandType::StringLiteral(literal), _], [_, Some(ty)])
         | ([_, OperandType::StringLiteral(literal)], [Some(ty), _]) => (literal, ty),
@@ -465,14 +470,22 @@ fn has_mac_address(types: &[Option<Checked>]) -> bool {
         .any(|ty| matches!(ty.oid, MACADDR | MACADDR8))
 }
 
+fn has_network(types: &[Option<Checked>]) -> bool {
+    types
+        .iter()
+        .flatten()
+        .any(|ty| matches!(ty.oid, INET | CIDR))
+}
+
 /// Whether an operand is of a registered type that `||` writes as text with
-/// the OUTPUT of the type: macaddr, macaddr8, date, timestamp and timestamptz.
+/// the OUTPUT of the type: macaddr, macaddr8, inet, cidr, date, timestamp and timestamptz.
 fn has_type_written_by_output(types: &[Option<Checked>]) -> bool {
     types.iter().flatten().any(is_written_by_output)
 }
 
 fn is_written_by_output(ty: &Checked) -> bool {
-    ty.engine.is_none() && [MACADDR, MACADDR8, DATE, TIMESTAMP, TIMESTAMPTZ].contains(&ty.oid)
+    ty.engine.is_none()
+        && [MACADDR, MACADDR8, INET, CIDR, DATE, TIMESTAMP, TIMESTAMPTZ].contains(&ty.oid)
 }
 
 /// The choice of `||` when an operand is of a type that is written by its
@@ -613,6 +626,46 @@ fn mac_address_operator_choice(
     Some(Ok(OperatorChoice::Chosen(ChosenOperator {
         id: row.oid,
         operands: vec![ty.cast_to.clone(), ty.cast_to.clone()],
+        cast_operands: vec![],
+        function: None,
+    })))
+}
+
+/// The choice of the operator `op` when an operand is of type inet or cidr.
+/// PostgreSQL has the rows of the comparisons for inet only, and a cidr
+/// takes them through its implicit cast to inet, so both operands are read as
+/// inet, as is a string literal or parameter. An operand of another type
+/// finds no operator. `None` when inet has no row for `op`.
+fn network_operator_choice(op: &str, types: &[Option<Checked>]) -> Option<Result<OperatorChoice>> {
+    let [left, right] = types else {
+        return None;
+    };
+    if [left, right]
+        .into_iter()
+        .flatten()
+        .any(|operand| !matches!(operand.oid, INET | CIDR))
+    {
+        let names: Vec<String> = [left, right]
+            .into_iter()
+            .map(|operand| match operand {
+                Some(operand) => format_type(operand.oid, -1),
+                None => "unknown".to_string(),
+            })
+            .collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        return Some(Err(undefined_operator_of(op, &names)));
+    }
+    let row = OPERATORS
+        .iter()
+        .find(|row| row.name == op && row.left == INET && row.right == INET)?;
+    let inet = ast::Type {
+        name: "inet".to_string(),
+        size: None,
+        array_dimensions: 0,
+    };
+    Some(Ok(OperatorChoice::Chosen(ChosenOperator {
+        id: row.oid,
+        operands: vec![inet.clone(), inet],
         cast_operands: vec![],
         function: None,
     })))
@@ -909,6 +962,8 @@ pub(crate) fn choose_list_operator(
     let Some(common) = common_type(&oids).filter(|_| values.len() > 1) else {
         return Ok(None);
     };
+    // A cidr takes the rows of inet, and a string literal in the list is read as an inet.
+    let common = if common == CIDR { INET } else { common };
     let row_type = if is_oid_alias(common) { OID } else { common };
     let takes_two =
         |row: &&Operator| row.name == op && row.left == row_type && row.right == row_type;
@@ -917,8 +972,27 @@ pub(crate) fn choose_list_operator(
         // A list of json values has no operator, as in PostgreSQL.
         check_operator(op, &[Some(common), Some(common)])?;
     }
-    let Some(ty) = types.iter().flatten().find(|ty| ty.oid == common) else {
+    let Some(ty) = types
+        .iter()
+        .flatten()
+        .find(|ty| ty.oid == common || (common == INET && ty.oid == CIDR))
+    else {
         return Ok(Some(OperatorChoice::LeftToTheEngine));
+    };
+    let as_inet;
+    let ty = if ty.oid == CIDR {
+        as_inet = Checked {
+            oid: INET,
+            cast_to: ast::Type {
+                name: "inet".to_string(),
+                size: None,
+                array_dimensions: 0,
+            },
+            engine: None,
+        };
+        &as_inet
+    } else {
+        ty
     };
     let is_number = pg_type_category(common) == Some("N");
     let Some(row) = row.filter(|_| is_number || type_input(common).is_some()) else {
@@ -1243,7 +1317,7 @@ fn check_operator(op: &str, types: &[Option<i64>]) -> Result<()> {
     if types.iter().all(Option::is_none) {
         return Ok(());
     }
-    // FIXME(registered-types): See `fits`. A text operand may be a uuid, json or inet value, so only its comparisons are decided.
+    // FIXME(registered-types): See `fits`. A text operand may be a uuid or json value, so only its comparisons are decided.
     if types.contains(&Some(TEXT)) && !COMPARISONS.contains(&op) {
         return Ok(());
     }
@@ -1269,7 +1343,7 @@ fn check_operator(op: &str, types: &[Option<i64>]) -> Result<()> {
     Err(undefined_operator_of(op, &names))
 }
 
-/// FIXME(pg-catalog): `OPERATORS` has no rows for interval, time, inet, arrays and enums, and for a comparison of date with timestamp or timestamptz (which tursopg refuses with 0A000), so an operand of those types is not checked. Once pg_operator has all 799 rows, every operand is checked and a type with no row is an error.
+/// FIXME(pg-catalog): `OPERATORS` has no rows for interval, time, arrays and enums, nor for the operators of inet other than its comparisons, and for a comparison of date with timestamp or timestamptz (which tursopg refuses with 0A000), so an operand of those types is not checked. Once pg_operator has all 799 rows, every operand is checked and a type with no row is an error.
 /// FIXME(pg-catalog): The rule that regclass and regtype take the operators of oid is hand-coded here and in `fits`, `choose_operator` and `choose_list_operator`, by the type's name. PostgreSQL has no `pg_operator` rows for them: it takes those of oid through the binary-coercible `pg_cast` row from regclass to oid. A lookup of the implicit casts of `pg_cast` from an operand type to a type that has rows replaces this, and the same lookup gives varchar the operators of text.
 /// The types whose operators are decided by the rows of `OPERATORS`. Varchar
 /// has no rows of its own: it takes the operators of text. Regclass and regtype
@@ -1278,7 +1352,7 @@ fn check_operator(op: &str, types: &[Option<i64>]) -> Result<()> {
 /// operand finds no operator. Only the comparisons of json and jsonb are
 /// decided here, and `jsonb - x` in `jsonb_operator_choice`. text[] is listed
 /// for the row of `jsonb - text[]`.
-const CHECKED_TYPES: [i64; 23] = [
+const CHECKED_TYPES: [i64; 25] = [
     BOOL,
     BYTEA,
     NAME,
@@ -1297,6 +1371,8 @@ const CHECKED_TYPES: [i64; 23] = [
     TIMESTAMP,
     TIMESTAMPTZ,
     UUID,
+    CIDR,
+    INET,
     MACADDR,
     MACADDR8,
     JSON,
@@ -1305,7 +1381,7 @@ const CHECKED_TYPES: [i64; 23] = [
 ];
 
 /// FIXME(pg-catalog): This hand-codes the implicit casts of pg_cast, which is not filled yet: a type is taken to cast implicitly to every type of its typcategory, and so varchar, which has no operators of its own, to text. A lookup in a pg_cast table replaces this.
-/// FIXME(pg-catalog): The engine gives the type text to a uuid, json, jsonb, inet or cidr value that a cast or a function returns. So a text operand is taken to be of any string, network or user-defined type, and only its comparisons are decided: those types have other operators in pg_operator that are not rows here. A type for each value, from pg_type, replaces this.
+/// FIXME(pg-catalog): The engine gives the type text to a uuid, json or jsonb value that a cast or a function returns. So a text operand is taken to be of any string, network or user-defined type, and only its comparisons are decided: those types have other operators in pg_operator that are not rows here. A type for each value, from pg_type, replaces this.
 /// Whether an operand of type `operand` may be given to an operator that
 /// takes `expected`. `None` is an operand that fits any type.
 fn fits(operand: Option<i64>, expected: i64) -> bool {
@@ -1395,8 +1471,10 @@ const REGCLASS: i64 = 2205;
 const REGTYPE: i64 = 2206;
 const FLOAT4: i64 = 700;
 const FLOAT8: i64 = 701;
+const CIDR: i64 = 650;
 const MACADDR8: i64 = 774;
 const MACADDR: i64 = 829;
+const INET: i64 = 869;
 const DATE: i64 = 1082;
 const TIMESTAMP: i64 = 1114;
 const TIMESTAMPTZ: i64 = 1184;
@@ -1603,6 +1681,12 @@ pub(crate) const OPERATORS: &[Operator] = operators![
     (1133, ">", FLOAT8, FLOAT4, BOOL, 1122, 1134, false, false),
     (1134, "<=", FLOAT8, FLOAT4, BOOL, 1125, 1133, false, false),
     (1135, ">=", FLOAT8, FLOAT4, BOOL, 1124, 1132, false, false),
+    (1201, "=", INET, INET, BOOL, 1201, 1202, true, true),
+    (1202, "<>", INET, INET, BOOL, 1202, 1201, false, false),
+    (1203, "<", INET, INET, BOOL, 1205, 1206, false, false),
+    (1204, "<=", INET, INET, BOOL, 1206, 1205, false, false),
+    (1205, ">", INET, INET, BOOL, 1203, 1204, false, false),
+    (1206, ">=", INET, INET, BOOL, 1204, 1203, false, false),
     (1207, "~~", NAME, TEXT, BOOL, 0, 1208, false, false),
     (1208, "!~~", NAME, TEXT, BOOL, 0, 1207, false, false),
     (1209, "~~", TEXT, TEXT, BOOL, 0, 1210, false, false),
@@ -2077,6 +2161,77 @@ mod tests {
     }
 
     #[test]
+    fn a_comparison_of_an_inet_or_a_cidr_takes_the_rows_of_inet() {
+        let literal = || OperandType::StringLiteral("10.0.0.1/8".to_string());
+        for (op, id) in ["=", "<>", "<", "<=", ">", ">="]
+            .into_iter()
+            .zip([1201, 1202, 1203, 1204, 1205, 1206])
+        {
+            for ty in ["inet", "cidr"] {
+                assert_eq!(chosen_id(op, &[registered(ty), literal()]), Some(id));
+                assert_eq!(chosen_id(op, &[literal(), registered(ty)]), Some(id));
+                assert_eq!(chosen_id(op, &[registered(ty), registered(ty)]), Some(id));
+            }
+            assert_eq!(
+                chosen_id(op, &[registered("cidr"), registered("inet")]),
+                Some(id)
+            );
+        }
+        let Some(OperatorChoice::Chosen(chosen)) =
+            Some(choose_operator("=", &[registered("cidr"), literal()]).unwrap())
+        else {
+            panic!("a row takes inet and inet");
+        };
+        assert!(chosen.operands.iter().all(|ty| ty.name == "inet"));
+    }
+
+    #[test]
+    fn an_in_list_of_a_cidr_reads_its_literals_as_inet() {
+        let literal = || OperandType::StringLiteral("10.0.0.1/8".to_string());
+        let list = [registered("cidr"), literal(), literal()];
+        let Some(OperatorChoice::Chosen(chosen)) = list_choice("=", &list) else {
+            panic!("a row takes inet and inet");
+        };
+        assert_eq!(chosen.id, 1201);
+        assert!(chosen.operands.iter().all(|ty| ty.name == "inet"));
+    }
+
+    #[test]
+    fn an_inet_is_joined_to_text_through_its_text_form() {
+        let literal = || OperandType::StringLiteral("x".to_string());
+        for ty in ["inet", "cidr"] {
+            let Some(OperatorChoice::Chosen(chosen)) =
+                Some(choose_operator("||", &[registered(ty), literal()]).unwrap())
+            else {
+                panic!("a row takes the address and the text");
+            };
+            assert_eq!(chosen.id, TEXT_CONCATENATION);
+            assert_eq!(chosen.cast_operands, [true, false]);
+            assert!(choose_operator("||", &[registered(ty), registered(ty)]).is_err());
+        }
+    }
+
+    #[test]
+    fn an_inet_finds_no_operator_with_another_type_or_another_name() {
+        let literal = || OperandType::StringLiteral("1".to_string());
+        let refused = |op: &str, operands: &[OperandType]| {
+            let error = choose_operator(op, operands).expect_err("a refusal");
+            error.to_string().contains("operator does not exist")
+        };
+        assert!(refused(
+            "=",
+            &[registered("inet"), engine(EngineType::Integer)]
+        ));
+        assert!(refused(
+            "=",
+            &[registered("inet"), engine(EngineType::Text)]
+        ));
+        assert!(refused("=", &[registered("inet"), registered("macaddr")]));
+        assert!(refused("+", &[registered("inet"), literal()]));
+        assert!(refused("<<", &[registered("inet"), registered("inet")]));
+    }
+
+    #[test]
     fn every_commutator_and_negator_is_a_row() {
         for row in OPERATORS {
             for oid in [row.commutator, row.negator] {
@@ -2110,9 +2265,11 @@ mod tests {
             // operators of oid through its implicit cast to oid. It has none
             // for varchar either: varchar takes those of text.
             // FIXME(pg-catalog): The implicit cast of varchar to text is not a row of `CASTS` yet, so this test cannot look it up and names the two types. With that row, the test requires an implicit cast to a type that has rows, and the names go away.
+            // Cidr has none either: it takes those of inet through its implicit
+            // cast to inet.
             // Json has no row because PostgreSQL has no comparison of json.
             assert!(
-                oid == VARCHAR || oid == JSON || is_oid_alias(oid) || in_rows(oid),
+                oid == VARCHAR || oid == CIDR || oid == JSON || is_oid_alias(oid) || in_rows(oid),
                 "no row takes type {oid}, which CHECKED_TYPES names"
             );
         }
