@@ -188,6 +188,12 @@ impl Catalog {
         self.table.name.as_str()
     }
 
+    /// The number of indexes of the stored table.
+    pub(crate) fn index_count(&self) -> usize {
+        // The first statement creates the table, and each other one an index.
+        self.create_sql.len() - 1
+    }
+
     /// The names of the columns, in order.
     fn columns(&self) -> Vec<&str> {
         column_names(&self.table)

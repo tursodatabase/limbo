@@ -5,6 +5,10 @@ mod cast_planning;
 mod casts;
 mod catalog;
 mod catalog_table;
+// Nothing calls the writer yet. The change that moves the catalog tables to
+// it removes this.
+#[allow(dead_code)]
+mod catalog_writer;
 mod classes;
 mod copy;
 mod deparse;
