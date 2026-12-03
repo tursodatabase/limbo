@@ -1,0 +1,15 @@
+# This crate has its own workspace, so that it does not change the builds,
+# the lock file or the CI jobs of the main workspace.
+[workspace]
+
+[package]
+name = "lcom4"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Measure LCOM4 (lack of cohesion of methods) for the structs of a Rust crate"
+
+[dependencies]
+proc-macro2 = { version = "1", features = ["span-locations"] }
+syn = { version = "2", features = ["full", "visit"] }
