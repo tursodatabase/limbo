@@ -5097,6 +5097,15 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         Ok(())
     }
 
+    /// Keep the log generation in place while other connections append frames.
+    pub(super) fn try_begin_replication_read(&self) -> Result<()> {
+        if self.blocking_checkpoint_lock.read() {
+            Ok(())
+        } else {
+            Err(LimboError::Busy)
+        }
+    }
+
     /// Release the MVCC stop-the-world gate acquired by `try_begin_vacuum_gate`.
     pub(crate) fn release_vacuum_gate(&self) {
         self.blocking_checkpoint_lock.unlock();
@@ -5268,7 +5277,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 ReadPersistentTxTsMaxState::Start => {
                     let query_result = connection.query(format!(
                         "SELECT v FROM {MVCC_META_TABLE_NAME}
-                         WHERE k = '{MVCC_META_KEY_PERSISTENT_TX_TS_MAX}'"
+                         WHERE rowid = 1 AND k = '{MVCC_META_KEY_PERSISTENT_TX_TS_MAX}'"
                     ));
                     let maybe_stmt = match query_result {
                         Ok(stmt) => stmt,
@@ -9115,6 +9124,28 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
     pub fn get_logical_log_file(&self) -> Arc<dyn File> {
         self.storage.get_logical_log_file()
+    }
+
+    pub(super) fn replication_checkpoint_txid(&self) -> u64 {
+        self.durable_txid_max.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn rotate_vacuum_log_header(&self) -> Result<Option<Completion>> {
+        // Checkpoint zero cannot be exported. Other storage backends do not
+        // provide native cursors unless they return their native writer.
+        if self.replication_checkpoint_txid() == 0 {
+            return Ok(None);
+        }
+        let Some(storage) = self.storage.native_storage() else {
+            return Ok(None);
+        };
+        storage.logical_log.write().rotate_checkpoint_header()
+    }
+
+    pub(crate) fn replication_storage(&self) -> Result<&crate::mvcc::persistent_storage::Storage> {
+        self.storage.native_storage().ok_or_else(|| {
+            LimboError::InvalidArgument("storage does not support native MVCC replication".into())
+        })
     }
 
     pub fn logical_log_offset(&self) -> u64 {

@@ -5105,15 +5105,9 @@ pub fn op_transaction_inner(
                             if matches!(new_transaction_state, TransactionState::Write { .. })
                                 && matches!(actual_tx_mode, TransactionMode::Write)
                             {
-                                if let Err(err) = begin_mvcc_tx(
-                                    mv_store,
-                                    &pager,
-                                    &actual_tx_mode,
-                                    Some(tx_id),
-                                    &conn,
-                                    None,
-                                    CheckpointReadLockState::NotHeld,
-                                ) {
+                                if let Err(err) =
+                                    upgrade_mv_tx_to_exclusive(&conn, &pager, mv_store, *db, tx_id)
+                                {
                                     if started_read_tx {
                                         pager.end_read_tx();
                                         conn.set_tx_state(current_state);
@@ -16109,7 +16103,7 @@ pub fn op_set_cookie(
 /// instead of failing the statement. The upgrade returns Busy if another
 /// transaction committed after this one began (the snapshot is stale) or if
 /// another transaction holds the exclusive slot.
-fn upgrade_mv_tx_to_exclusive(
+pub(crate) fn upgrade_mv_tx_to_exclusive(
     connection: &Arc<Connection>,
     pager: &Arc<Pager>,
     mv_store: &MvStore,
@@ -19551,6 +19545,14 @@ fn op_journal_mode_inner(
                     return Err(LimboError::ReadOnly.into());
                 }
 
+                if connection.db.opts.enable_mvcc_replication
+                    && new_mode != journal_mode::JournalMode::Mvcc
+                {
+                    return Err(LimboError::InvalidArgument(
+                        "cannot change journal mode while this database is open for MVCC replication".into(),
+                    ).into());
+                }
+
                 // CDC capture is connection-level state that feeds off the
                 // current journal mode's write path. Changing the mode while
                 // capture is active silently stops capture while the capture
@@ -20225,7 +20227,6 @@ fn op_vacuum_into_inner(
                     source_custom_types,
                     target_mvcc_enabled: source_db.mvcc_enabled(),
                     target_auto_vacuum_mode: source_auto_vacuum_mode,
-                    copy_mvcc_metadata_table: false,
                 };
 
                 vacuum_state._output_db = Some(output_db);

@@ -80,12 +80,12 @@ use turso_macros::turso_assert;
 fn validate(
     table_name: &str,
     resolver: &Resolver,
-    _table: &Table,
     namespace: NamespaceRef,
     conn: &Arc<Connection>,
 ) -> Result<()> {
     // Check if this is a system table that should be protected from direct writes
-    if !conn.is_nested_stmt()
+    if resolver.origin != crate::statement::StatementOrigin::EngineSchemaWrite
+        && !conn.can_modify_internal_table(table_name)
         && !conn.is_mvcc_bootstrap_connection()
         && !crate::schema::allow_user_dml(table_name)
     {
@@ -316,7 +316,7 @@ pub fn translate_insert(
     if program.trigger.is_some() && table.virtual_table().is_some() {
         crate::bail_parse_error!("unsafe use of virtual table \"{}\"", tbl_name.name.as_str());
     }
-    validate(table_name.as_str(), resolver, &table, namespace, connection)?;
+    validate(table_name.as_str(), resolver, namespace, connection)?;
     let lowercase_name = table.legacy_name();
     roles::check_write_privileges(
         resolver,

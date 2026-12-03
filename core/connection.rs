@@ -968,6 +968,11 @@ impl Connection {
     pub fn is_nested_stmt(&self) -> bool {
         self.nestedness.load(Ordering::SeqCst) > 0
     }
+    pub(crate) fn can_modify_internal_table(&self, name: &str) -> bool {
+        self.is_nested_stmt()
+            && !name.eq_ignore_ascii_case(crate::mvcc::database::MVCC_META_TABLE_NAME)
+    }
+
     /// starts nested program execution
     pub fn start_nested(&self) {
         self.nestedness.fetch_add(1, Ordering::SeqCst);

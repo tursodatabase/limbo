@@ -1,17 +1,15 @@
 use super::checkpoint::{get_rows, FixedYieldInjector};
+use super::replication::SyncCountingIo;
 use super::test_db::MvccTestDbNoConn;
 use crate::mvcc::SqliteDialect;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
-use turso_core::io::{FileId, FileSyncType};
 use turso_core::mvcc::database::CommitYieldPoint;
 use turso_core::mvcc::yield_hooks::YieldPointMarker;
 use turso_core::security::roles::SessionRole;
 use turso_core::{
-    Buffer, Clock, Completion, ConnectOpts, Connection, Database, File, LimboError, MemoryIO,
-    MonotonicInstant, OpenFlags, Result, Statement, StepResult, SyncMode, Value, WallClockInstant,
-    IO,
+    ConnectOpts, Connection, Database, LimboError, Result, Statement, StepResult, SyncMode, Value,
 };
 
 fn pragma_int(conn: &Arc<Connection>, query: &str) -> i64 {
@@ -824,65 +822,4 @@ fn prepare_group_commit(
     }
     store.unlock_commits_for_testing();
     (db, io, commits)
-}
-
-/// An in-memory IO that counts file syncs.
-#[derive(Default)]
-struct SyncCountingIo {
-    inner: MemoryIO,
-    syncs: Arc<AtomicUsize>,
-}
-
-impl Clock for SyncCountingIo {
-    fn current_time_monotonic(&self) -> MonotonicInstant {
-        self.inner.current_time_monotonic()
-    }
-    fn current_time_wall_clock(&self) -> WallClockInstant {
-        self.inner.current_time_wall_clock()
-    }
-}
-
-impl IO for SyncCountingIo {
-    fn open_file(&self, path: &str, flags: OpenFlags, direct: bool) -> Result<Arc<dyn File>> {
-        Ok(Arc::new(SyncCountingFile {
-            inner: self.inner.open_file(path, flags, direct)?,
-            syncs: self.syncs.clone(),
-        }))
-    }
-    fn remove_file(&self, path: &str) -> Result<()> {
-        self.inner.remove_file(path)
-    }
-    fn file_id(&self, path: &str) -> Result<FileId> {
-        self.inner.file_id(path)
-    }
-}
-
-struct SyncCountingFile {
-    inner: Arc<dyn File>,
-    syncs: Arc<AtomicUsize>,
-}
-
-impl File for SyncCountingFile {
-    fn lock_file(&self, exclusive: bool) -> Result<()> {
-        self.inner.lock_file(exclusive)
-    }
-    fn unlock_file(&self) -> Result<()> {
-        self.inner.unlock_file()
-    }
-    fn pread(&self, pos: u64, c: Completion) -> Result<Completion> {
-        self.inner.pread(pos, c)
-    }
-    fn pwrite(&self, pos: u64, buffer: Arc<Buffer>, c: Completion) -> Result<Completion> {
-        self.inner.pwrite(pos, buffer, c)
-    }
-    fn sync(&self, c: Completion, sync_type: FileSyncType) -> Result<Completion> {
-        self.syncs.fetch_add(1, Ordering::AcqRel);
-        self.inner.sync(c, sync_type)
-    }
-    fn size(&self) -> Result<u64> {
-        self.inner.size()
-    }
-    fn truncate(&self, len: u64, c: Completion) -> Result<Completion> {
-        self.inner.truncate(len, c)
-    }
 }
