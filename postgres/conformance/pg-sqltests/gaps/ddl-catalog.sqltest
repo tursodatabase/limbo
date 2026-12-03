@@ -434,6 +434,7 @@ expect {
     items_pkey|p
 }
 expect @tursopg {
+    items_pkey|p
 }
 
 # E-37: cross-schema FK (public -> auth)

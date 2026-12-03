@@ -2973,6 +2973,7 @@ impl SnapshotRows for PgConstraintTable {
                 .copied()
                 .unwrap_or(0);
 
+            let connamespace = namespace_oid(&schema, *namespace);
             let table_name = btree.name.as_str();
             if btree.get_rowid_alias_column().is_some() {
                 let index = indexes
@@ -2995,7 +2996,7 @@ impl SnapshotRows for PgConstraintTable {
                 rows.push(vec![
                     Value::from_i64(constraint_oid),
                     Value::build_text(conname),
-                    Value::from_i64(2200),
+                    Value::from_i64(connamespace),
                     Value::build_text(contype),
                     Value::from_i64(0),
                     Value::from_i64(0),
@@ -3074,7 +3075,7 @@ impl SnapshotRows for PgConstraintTable {
                 rows.push(vec![
                     Value::from_i64(constraint_oid), // oid
                     Value::build_text(conname),      // conname
-                    Value::from_i64(2200),           // connamespace (public)
+                    Value::from_i64(connamespace),   // connamespace
                     Value::build_text(contype),      // contype
                     Value::from_i64(0),              // condeferrable
                     Value::from_i64(0),              // condeferred
@@ -3146,7 +3147,7 @@ impl SnapshotRows for PgConstraintTable {
                 rows.push(vec![
                     Value::from_i64(constraint_oid),                   // oid
                     Value::build_text(conname),                        // conname
-                    Value::from_i64(2200),                             // connamespace
+                    Value::from_i64(connamespace),                     // connamespace
                     Value::build_text(contype),                        // contype
                     Value::from_i64(i64::from(fk.deferred)),           // condeferrable
                     Value::from_i64(i64::from(fk.deferred)),           // condeferred
@@ -3194,7 +3195,7 @@ impl SnapshotRows for PgConstraintTable {
                 rows.push(vec![
                     Value::from_i64(constraint_oid), // oid
                     Value::build_text(conname),      // conname
-                    Value::from_i64(2200),           // connamespace
+                    Value::from_i64(connamespace),   // connamespace
                     Value::build_text(contype),      // contype
                     Value::from_i64(0),              // condeferrable
                     Value::from_i64(0),              // condeferred
