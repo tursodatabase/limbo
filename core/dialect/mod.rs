@@ -321,6 +321,14 @@ pub trait Dialect: Send + Sync + 'static {
         false
     }
 
+    /// Whether a CAST can name a type that is not registered, and then
+    /// converts by the affinity of the name, as SQLite's CAST does.
+    ///
+    /// PostgreSQL refuses a CAST to a type that does not exist.
+    fn casts_to_any_type_name(&self) -> bool {
+        true
+    }
+
     /// Whether a column of a virtual table that declares a registered type
     /// holds values of that type, as the columns of PostgreSQL's catalogs do.
     fn virtual_columns_have_declared_types(&self) -> bool {
