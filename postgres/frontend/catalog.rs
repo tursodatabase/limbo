@@ -278,16 +278,9 @@ impl Dialect for PostgresDialect {
     }
 
     fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
-        // FIXME(pg-catalog): These functions are native (see functions.rs and
-        // text_functions.rs) because the SQLite function of the same name
-        // differs from PostgreSQL's: random() returns a double, and the others
-        // write their arguments with the output function of their type. The
-        // list must match the natives. A lookup of the name in pg_proc, with
-        // the `prosrc` of its row naming the implementation, replaces it.
-        if ["random", "concat", "concat_ws", "array_to_string", "format"]
-            .iter()
-            .any(|native| name.eq_ignore_ascii_case(native))
-        {
+        // FIXME(pg-catalog): A name that has no row in `PROCS` is not in
+        // pg_proc yet, and is left to the SQLite functions.
+        if crate::procs::is_native(name) {
             return Ok(None);
         }
         turso_core::dialect::resolve_builtin_function(name, arg_count)
@@ -2289,7 +2282,7 @@ impl SnapshotRows for PgProcTable {
                     Value::Null,
                     Value::Null,
                     Value::Null,
-                    Value::Null,
+                    Value::build_text(proc.source),
                     Value::Null,
                     Value::Null,
                     Value::Null,
