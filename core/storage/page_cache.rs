@@ -267,8 +267,7 @@ impl PageCache {
 
     #[spec(
         maintains: [
-            self.evictable_count <= self.counted_as_evictable_len(),
-            self.spill_threshold == ((self.capacity * DEFAULT_SPILL_THRESHOLD_PERCENT) / 100).max(1),
+            self.counters_ok(),
         ],
         captures: Arc::as_ptr(&value) as new_page,
         ensures: [
@@ -438,10 +437,9 @@ impl PageCache {
     /// Deletes a page from the cache
     #[spec(
         maintains: [
-            self.evictable_count <= self.counted_as_evictable_len(),
-            self.spill_threshold == ((self.capacity * DEFAULT_SPILL_THRESHOLD_PERCENT) / 100).max(1),
+            self.counters_ok(),
         ],
-        ensures: self.queue_matches_map(),
+        ensures: self.cache_integrity_ok(),
     )]
     pub fn delete(&mut self, key: PageCacheKey) -> Result<(), CacheError> {
         trace!("cache_delete(key={:?})", key);
@@ -502,12 +500,11 @@ impl PageCache {
     /// If shrinking, attempts to evict pages. if growing, increases capacity.
     #[spec(
         maintains: [
-            self.evictable_count <= self.counted_as_evictable_len(),
-            self.spill_threshold == ((self.capacity * DEFAULT_SPILL_THRESHOLD_PERCENT) / 100).max(1),
+            self.counters_ok(),
         ],
         captures: self.capacity as old_cap,
         ensures: [
-            self.queue_matches_map(),
+            self.cache_integrity_ok(),
             |out| match out {
                 CacheResizeResult::Done => self.capacity == new_cap && self.len() <= new_cap,
                 CacheResizeResult::PendingEvictions => self.capacity == old_cap,
@@ -818,12 +815,11 @@ impl PageCache {
 
     #[spec(
         maintains: [
-            self.evictable_count <= self.counted_as_evictable_len(),
-            self.spill_threshold == ((self.capacity * DEFAULT_SPILL_THRESHOLD_PERCENT) / 100).max(1),
+            self.counters_ok(),
         ],
         captures: self.len() as old_len,
         ensures: [
-            self.queue_matches_map(),
+            self.cache_integrity_ok(),
             |out| if out.is_ok() { self.len() == 0 && self.evictable_count == 0 } else { self.len() == old_len },
         ],
     )]
@@ -855,11 +851,10 @@ impl PageCache {
     /// Removes all pages from the cache with pgno greater than max_page_num
     #[spec(
         maintains: [
-            self.evictable_count <= self.counted_as_evictable_len(),
-            self.spill_threshold == ((self.capacity * DEFAULT_SPILL_THRESHOLD_PERCENT) / 100).max(1),
+            self.counters_ok(),
         ],
         ensures: [
-            self.queue_matches_map(),
+            self.cache_integrity_ok(),
             |out| out.is_err() || self.map.keys().all(|k| k.0 <= max_page_num),
         ],
     )]
@@ -882,11 +877,10 @@ impl PageCache {
     /// rolled back by an outer savepoint.
     #[spec(
         maintains: [
-            self.evictable_count <= self.counted_as_evictable_len(),
-            self.spill_threshold == ((self.capacity * DEFAULT_SPILL_THRESHOLD_PERCENT) / 100).max(1),
+            self.counters_ok(),
         ],
         ensures: [
-            self.queue_matches_map(),
+            self.cache_integrity_ok(),
             |out| out.is_err() || self.map.values().all(|&entry_ptr| {
             let page = unsafe { &(*entry_ptr).page };
             page.is_dirty() || !page.has_wal_tag() || page.wal_tag_pair().0 <= max_frame
@@ -928,11 +922,10 @@ impl PageCache {
     )]
     #[spec(
         maintains: [
-            self.evictable_count <= self.counted_as_evictable_len(),
-            self.spill_threshold == ((self.capacity * DEFAULT_SPILL_THRESHOLD_PERCENT) / 100).max(1),
+            self.counters_ok(),
         ],
         ensures: [
-            self.queue_matches_map(),
+            self.cache_integrity_ok(),
             self.map.iter().all(|(key, &entry_ptr)| {
             let page = unsafe { &(*entry_ptr).page };
             !tx_dirty_pages.contains(key.0 as u32)
@@ -1049,66 +1042,18 @@ impl PageCache {
         }
     }
 
-    /// Non-panicking twin of `verify_cache_integrity`: returns whether
-    /// every cache invariant holds instead of asserting. Used by the
-    /// aretta-books differential-testing harness, which needs a boolean it
-    /// can compare against the model rather than a panic. Exposed publicly
-    /// through `expose_pub` as `inspect_cache_integrity_ok` (aretta-books
-    /// accessor A-04). NEVER use in production.
-    #[cfg(feature = "aristo-instr")]
-    #[aristo::instrument::expose_pub(as = "inspect_cache_integrity_ok")]
+    /// Returns true if `map` and `queue` hold the same entries, each key maps to
+    /// its own entry, and `clock_hand` points at one of them (or is null when the
+    /// cache is empty). It does not allocate, so specs can call it on hot paths.
+    /// The aretta-books differential-testing harness reads it through
+    /// `expose_pub` as `inspect_cache_integrity_ok` (accessor A-04). NEVER use in
+    /// production.
+    #[cfg(any(feature = "aristo-instr", anodized_panic))]
+    #[cfg_attr(
+        feature = "aristo-instr",
+        aristo::instrument::expose_pub(as = "inspect_cache_integrity_ok")
+    )]
     fn cache_integrity_ok(&self) -> bool {
-        use rustc_hash::FxHashSet as HashSet;
-
-        let map_len = self.map.len();
-
-        // Walk the queue: count entries and collect distinct keys.
-        let mut queue_len = 0;
-        let mut cursor = self.queue.front();
-        let mut seen_keys = HashSet::default();
-        while let Some(entry) = cursor.get() {
-            queue_len += 1;
-            seen_keys.insert(entry.key);
-            cursor.move_next();
-        }
-
-        // map.len() == queue length.
-        if map_len != queue_len {
-            return false;
-        }
-        // map.len() == count of distinct keys seen in queue (no duplicates).
-        if map_len != seen_keys.len() {
-            return false;
-        }
-        // Every map key present in the queue.
-        for &key in self.map.keys() {
-            if !seen_keys.contains(&key) {
-                return false;
-            }
-        }
-        // clock_hand consistency: non-null => map non-empty AND hand key
-        // in map; null => map empty.
-        if !self.clock_hand.is_null() {
-            if map_len == 0 {
-                return false;
-            }
-            let hand_key = unsafe { (*self.clock_hand).key };
-            if !self.map.contains_key(&hand_key) {
-                return false;
-            }
-        } else if map_len != 0 {
-            return false;
-        }
-
-        true
-    }
-
-    /// Returns true if `map` and `queue` hold the same entries and `clock_hand`
-    /// points at one of them (or is null when the cache is empty). Unlike
-    /// `verify_cache_integrity`, it also checks that each key maps to its own
-    /// entry, and it does not allocate, so specs can call it on hot paths.
-    #[cfg(anodized_panic)]
-    fn queue_matches_map(&self) -> bool {
         let mut queue_len = 0;
         for entry in self.queue.iter() {
             queue_len += 1;
@@ -1125,6 +1070,15 @@ impl PageCache {
         }
         let hand_key = unsafe { (*self.clock_hand).key };
         self.map.get(&hand_key) == Some(&self.clock_hand)
+    }
+
+    /// Returns true if `evictable_count` does not count more entries than are
+    /// evictable and `spill_threshold` matches `capacity`.
+    #[cfg(anodized_panic)]
+    fn counters_ok(&self) -> bool {
+        self.evictable_count <= self.counted_as_evictable_len()
+            && self.spill_threshold
+                == ((self.capacity * DEFAULT_SPILL_THRESHOLD_PERCENT) / 100).max(1)
     }
 
     /// Number of entries that `evictable_count` must count.
