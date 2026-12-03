@@ -41,3 +41,13 @@ instructions (default `defaultMaxInsns` in `Main.lean`), because the search on a
 program does not stop in a useful time. A skip is not a failure. The exit code of
 `vdbe-check DUMP` is 1 when a verdict is not `accept` or `skip`. The exit code of
 `vdbe-check --trace` is 1 when a run fails.
+
+`ci.sh` does all of the steps for the sqltest suite. The CI job `.github/workflows/vdbe-lean.yml`
+runs it. The script runs `make -C sqlite/conformance run-rust` with a debug build (only debug
+builds write the trace), builds `vdbe-check`, checks each program and replays the trace. It
+prints the skipped programs, and the programs that are not `accept` (index, verdict, `e`, SQL).
+Its exit code is not 0 when the build fails, when a sqltest fails, when a program is not `accept`
+or `skip`, or when a run fails. It does not run the snapshot tests, because their EXPLAIN output
+differs in a debug build. The work files go to `VDBE_CI_DIR` (default `target/vdbe-lean-ci`). The trace is approximately 650 MB.
+
+    formal/vdbe-lean/ci.sh
