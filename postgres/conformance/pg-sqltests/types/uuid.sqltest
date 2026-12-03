@@ -354,3 +354,17 @@ expect error {}
 expect @tursopg error {
     cannot compare type uuid with type jsonb
 }
+
+
+test uuid-array-cast-reads-each-element-by-the-input {
+    SELECT '{A0EEBC999C0B4EF8BB6D6BB9BD380A11}'::uuid[], 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid = ANY('{a0eebc999c0b4ef8bb6d6bb9bd380a11}'::uuid[]);
+}
+expect {
+    {a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}|t
+}
+
+test uuid-array-cast-refuses-an-element-that-is-not-a-uuid {
+    SELECT '{x}'::uuid[];
+}
+@sqlstate 22P02
+expect error {}
