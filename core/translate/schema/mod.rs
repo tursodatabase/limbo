@@ -13,6 +13,8 @@ use crate::dialect::{
     CreateVirtualTable, DropSchema, DropTable, DropType, EnumLabelChange,
     ForeignKeyColumnCountCheck, ForeignKeyTargetProblem, TableText,
 };
+use std::collections::BTreeSet;
+
 use crate::sync::Arc;
 use crate::LimboError;
 
@@ -882,41 +884,45 @@ fn foreign_key_target_problem<'a>(
             }
         }
     };
-    let parent_columns: Vec<&str> = if fk.parent_columns.is_empty() {
+    // The referenced columns as positions in the parent table, in the order
+    // of the foreign key. `get_column` matches names as the engine does.
+    let parent_columns: Vec<usize> = if fk.parent_columns.is_empty() {
         if parent.primary_key_columns.is_empty() {
             return Some(NoPrimaryKey {
                 table: parent_table,
             });
         }
-        parent
-            .primary_key_columns
-            .iter()
-            .map(|(name, _)| name.as_str())
-            .collect()
+        // A new table can name a key column that it does not have, in the
+        // PostgreSQL frontend. A later check of the table reports that.
+        key_column_positions(
+            parent,
+            parent.primary_key_columns.iter().map(|(name, _)| name),
+        )?
     } else {
-        if let Some(missing) = fk
-            .parent_columns
-            .iter()
-            .find(|name| parent.get_column(name).is_none())
-        {
-            return Some(MissingColumn { column: missing });
+        let mut positions = Vec::with_capacity(fk.parent_columns.len());
+        for name in fk.parent_columns.iter() {
+            let Some((position, _)) = parent.get_column(name) else {
+                return Some(MissingColumn { column: name });
+            };
+            positions.push(position);
         }
-        let repeats_a_column = fk.parent_columns.iter().enumerate().any(|(i, name)| {
-            fk.parent_columns[..i]
-                .iter()
-                .any(|earlier| earlier.eq_ignore_ascii_case(name))
-        });
-        if repeats_a_column {
-            return Some(RepeatedColumn);
-        }
-        fk.parent_columns.iter().map(String::as_str).collect()
+        positions
     };
-    let unique_column_sets =
-        parent_unique_column_sets(parent, references_itself, schema, fk.parent_namespace);
-    if !unique_column_sets
+    let parent_column_set: BTreeSet<usize> = parent_columns.iter().copied().collect();
+    // Only a column list that the foreign key writes is checked for repeats.
+    if !fk.parent_columns.is_empty() && parent_column_set.len() < parent_columns.len() {
+        return Some(RepeatedColumn);
+    }
+    let unique_keys = parent_unique_keys(parent, references_itself, schema, fk.parent_namespace);
+    // A key matches when it has the same columns. The length check keeps a
+    // key that repeats a column, such as (a, a), from matching (a).
+    let mut keys_with_the_same_columns = unique_keys
         .iter()
-        .any(|columns| same_column_set(columns, &parent_columns))
-    {
+        .filter(|key| {
+            key.columns.len() == parent_columns.len() && key.column_set == parent_column_set
+        })
+        .peekable();
+    if keys_with_the_same_columns.peek().is_none() {
         return Some(NoMatchingUniqueKey {
             table: parent_table,
         });
@@ -926,10 +932,7 @@ fn foreign_key_target_problem<'a>(
     if parent_columns.len() != fk.child_columns.len() {
         return Some(ColumnCountMismatch);
     }
-    if !unique_column_sets
-        .iter()
-        .any(|columns| same_columns_in_same_order(columns, &parent_columns))
-    {
+    if !keys_with_the_same_columns.any(|key| key.columns == parent_columns) {
         return Some(ColumnsInOtherOrder {
             table: parent_table,
         });
@@ -937,55 +940,72 @@ fn foreign_key_target_problem<'a>(
     None
 }
 
-/// The column sets of `table` that are unique on every row: its primary key
-/// and its unique constraints, and for a table that exists already, its
-/// unique indexes. A partial index or an index on an expression is not one.
-fn parent_unique_column_sets<'a>(
-    table: &'a BTreeTable,
+/// A set of columns that is unique on every row of a table.
+struct UniqueKey {
+    /// The positions of the columns in the table, in the order of the key.
+    columns: Vec<usize>,
+    /// The same positions, as a set.
+    column_set: BTreeSet<usize>,
+}
+
+impl UniqueKey {
+    fn new(columns: Vec<usize>) -> Self {
+        let column_set = columns.iter().copied().collect();
+        Self {
+            columns,
+            column_set,
+        }
+    }
+}
+
+/// The unique keys of `table`: its primary key and its unique constraints,
+/// and for a table that exists already, its unique indexes. A partial index
+/// or an index on an expression is not one. A key that names a column the
+/// table does not have is left out; a later check of the table reports it.
+fn parent_unique_keys(
+    table: &BTreeTable,
     is_new_table: bool,
-    schema: &'a Schema,
+    schema: &Schema,
     namespace: NamespaceId,
-) -> Vec<Vec<&'a str>> {
-    let mut sets = vec![];
+) -> Vec<UniqueKey> {
+    let mut keys = vec![];
     if !table.primary_key_columns.is_empty() {
-        sets.push(
-            table
-                .primary_key_columns
-                .iter()
-                .map(|(name, _)| name.as_str())
-                .collect(),
+        keys.extend(
+            key_column_positions(
+                table,
+                table.primary_key_columns.iter().map(|(name, _)| name),
+            )
+            .map(UniqueKey::new),
         );
     }
     if is_new_table {
-        sets.extend(
-            table
-                .unique_sets
-                .iter()
-                .map(|set| set.columns.iter().map(|c| c.name.as_str()).collect()),
-        );
+        keys.extend(table.unique_sets.iter().filter_map(|set| {
+            key_column_positions(table, set.columns.iter().map(|column| &column.name))
+                .map(UniqueKey::new)
+        }));
     } else {
-        sets.extend(
+        keys.extend(
             schema
                 .get_indices(namespace, table.name.as_str())
                 .filter(|index| index.unique && index.where_clause.is_none())
                 .filter(|index| index.columns.iter().all(|c| c.expression().is_none()))
-                .map(|index| index.columns.iter().map(|c| c.name.as_str()).collect()),
+                .map(|index| {
+                    UniqueKey::new(index.columns.iter().map(|c| c.pos_in_table).collect())
+                }),
         );
     }
-    sets
+    keys
 }
 
-/// Whether `a` and `b` name the same columns, in any order.
-fn same_column_set(a: &[&str], b: &[&str]) -> bool {
-    a.len() == b.len()
-        && a.iter()
-            .all(|x| b.iter().any(|y| x.eq_ignore_ascii_case(y)))
-        && b.iter()
-            .all(|y| a.iter().any(|x| x.eq_ignore_ascii_case(y)))
-}
-
-fn same_columns_in_same_order(a: &[&str], b: &[&str]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.eq_ignore_ascii_case(y))
+/// The positions of the columns `names` of `table`, or None when `table` has
+/// no column of one of the names.
+fn key_column_positions<'a>(
+    table: &BTreeTable,
+    names: impl Iterator<Item = &'a String>,
+) -> Option<Vec<usize>> {
+    names
+        .map(|name| table.get_column(name).map(|(position, _)| position))
+        .collect()
 }
 
 /// Refuses a column type that a table cannot have. CREATE TABLE, ADD COLUMN

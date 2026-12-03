@@ -858,6 +858,20 @@ fn foreign_key_to_a_uuid_key_of_another_schema_is_enforced(db: TempDatabase) {
     assert_eq!(has_child.sqlstate, "23503");
 }
 
+/// The foreign key check of CREATE TABLE runs before the check that each
+/// key names a column of the table. In PostgreSQL syntax a key can come
+/// before the columns, so it can name a column that the table does not have.
+#[turso_macros::test]
+fn foreign_key_to_a_table_with_a_key_on_a_missing_column_is_an_error(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    for sql in [
+        "CREATE TABLE t (a int, UNIQUE (nosuch), b int REFERENCES t (a))",
+        "CREATE TABLE t (a int, b int, PRIMARY KEY (nosuch), c int REFERENCES t)",
+    ] {
+        assert!(conn.execute(sql).is_err(), "{sql} was accepted");
+    }
+}
+
 #[turso_macros::test]
 fn renaming_a_column_updates_the_foreign_keys_of_that_table_only(db: TempDatabase) {
     let conn = db.connect_postgres();
