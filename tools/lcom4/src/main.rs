@@ -1,8 +1,9 @@
 //! Measures LCOM4 (lack of cohesion of methods) for the structs of a Rust crate.
 //!
-//! For each struct, the methods with a `self` receiver are the nodes of a graph.
-//! Two methods connect if they use the same field, or if one calls the other.
-//! LCOM4 is the number of connected groups. README.md gives the rules and limits.
+//! For each struct, the nodes of a graph are its methods with a `self` receiver,
+//! and the functions that read its fields through a parameter. Two nodes connect
+//! if they use the same field, or if one calls the other. LCOM4 is the number of
+//! connected groups. README.md gives the rules and limits.
 
 use proc_macro2::{Delimiter, Ident, TokenStream, TokenTree};
 use std::cmp::Reverse;
@@ -12,8 +13,8 @@ use syn::visit::{self, Visit};
 use syn::{Expr, ImplItem, ImplItemFn, Item, Member};
 
 const USAGE: &str = "usage: lcom4 <dir> [--accessors=exclude] [--traits=all|none] \
-                     [--skip-trait=NAME]... [--whole-self=opaque|all] [--top=N] \
-                     [--detail=NAME]...";
+                     [--skip-trait=NAME]... [--whole-self=opaque|all] \
+                     [--free-fns=module|all|none] [--top=N] [--detail=NAME]...";
 
 /// The calls on `self` that use no field: the methods of `Clone`, `Debug`,
 /// `Display`, `PartialEq`, `PartialOrd`, `Ord`, `Hash` and `Drop`, and of their
@@ -79,6 +80,21 @@ struct Rules {
     /// A use of `self` that the tool cannot resolve, for example `helper(self)`,
     /// uses all fields. Without this rule, such a use gives no edge.
     opaque_uses_all_fields: bool,
+    free_fns: FreeFns,
+}
+
+/// The functions, other than the methods of the struct, that are nodes. Such a
+/// function is a node only if it reads a field of the struct, or calls one of
+/// its methods, through a parameter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FreeFns {
+    /// The functions in the module of the struct or in a child module. Only this
+    /// code can read the private fields of the struct.
+    Module,
+    /// The functions in all modules.
+    All,
+    /// No function.
+    Off,
 }
 
 /// One Rust file.
@@ -97,7 +113,8 @@ struct StructDef {
     fields: Vec<String>,
 }
 
-/// What one method body uses of `self`.
+/// What one body uses of its subject: `self` in a method, or a parameter in a
+/// function. The comments of the fields use `self` for the subject.
 #[derive(Debug, Clone, Default)]
 struct Usage {
     /// The fields that the body uses: `self.f`, or `f` in `let Self { f, .. } = self`.
@@ -112,17 +129,54 @@ struct Usage {
     bare: bool,
 }
 
-/// A method with a `self` receiver.
+/// A function body that uses a struct: a method of the struct, or a function
+/// that gets the struct as a parameter.
 #[derive(Debug, Clone)]
-struct Method {
+struct Body {
     name: String,
     file: String,
     line: usize,
-    /// The trait of the impl block, if the block is a trait impl.
-    trait_name: Option<String>,
+    kind: Kind,
     usage: Usage,
     /// The number of statements in the body.
     statements: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Kind {
+    /// A method of an inherent impl block of the struct.
+    Inherent,
+    /// A method of a trait impl block of the struct.
+    Trait(String),
+    /// A function, or a method of another type, that gets the struct as the
+    /// parameter `param`. `owner` is the type of its impl block, if it has one.
+    Function {
+        owner: Option<String>,
+        param: String,
+    },
+}
+
+impl Body {
+    /// The value that the body uses: `self`, or the parameter of a function.
+    fn subject(&self) -> &str {
+        match &self.kind {
+            Kind::Function { param, .. } => param,
+            _ => "self",
+        }
+    }
+
+    /// The name, with the trait or the impl type, for example `Iterator::next`
+    /// or `fn Program::step`.
+    fn label(&self) -> String {
+        match &self.kind {
+            Kind::Inherent => self.name.clone(),
+            Kind::Trait(t) => format!("{t}::{}", self.name),
+            Kind::Function {
+                owner: Some(owner), ..
+            } => format!("fn {owner}::{}", self.name),
+            Kind::Function { owner: None, .. } => format!("fn {}", self.name),
+        }
+    }
 }
 
 /// The methods of one impl block.
@@ -130,15 +184,32 @@ struct ImplBlock {
     /// The last segment of the type, for example `Pager` for `impl Pager`.
     self_ty: String,
     file: String,
-    methods: Vec<Method>,
+    methods: Vec<Body>,
 }
 
-/// A node of the graph: a method and its copies. A struct can have two copies
-/// of a method, each with its own `cfg` attribute, for example a stub for builds
-/// without a feature.
+/// A function, or a method of another type, that reads a field of a struct, or
+/// calls a method, through a parameter.
+struct ParamUse {
+    /// The struct name of the type of the parameter, for example `Pager` for
+    /// `&Pager`.
+    type_name: String,
+    body: Body,
+}
+
+/// What the tool collects from the files.
+#[derive(Default)]
+struct Items {
+    structs: Vec<StructDef>,
+    impls: Vec<ImplBlock>,
+    param_uses: Vec<ParamUse>,
+}
+
+/// A node of the graph: a method or a function, and its copies. A struct can
+/// have two copies of a method, each with its own `cfg` attribute, for example a
+/// stub for builds without a feature.
 struct Node {
-    /// The copies of the method. There is at least one.
-    copies: Vec<Method>,
+    /// The copies of the method or function. There is at least one.
+    copies: Vec<Body>,
     /// The fields that the node uses. With `--accessors=exclude`, this includes
     /// the fields of the getters and setters that the node calls.
     fields: BTreeSet<String>,
@@ -154,12 +225,8 @@ impl Node {
         &self.copies[0].name
     }
 
-    /// The name, with the trait for a trait method, for example `Iterator::next`.
     fn label(&self) -> String {
-        match &self.copies[0].trait_name {
-            Some(t) => format!("{t}::{}", self.name()),
-            None => self.name().to_string(),
-        }
+        self.copies[0].label()
     }
 }
 
@@ -240,6 +307,9 @@ impl Args {
                 "--traits=none" => rules.include_traits = false,
                 "--whole-self=opaque" => rules.opaque_uses_all_fields = false,
                 "--whole-self=all" => rules.opaque_uses_all_fields = true,
+                "--free-fns=module" => rules.free_fns = FreeFns::Module,
+                "--free-fns=all" => rules.free_fns = FreeFns::All,
+                "--free-fns=none" => rules.free_fns = FreeFns::Off,
                 _ => {
                     if let Some(n) = arg.strip_prefix("--top=") {
                         top = n.parse().map_err(|_| format!("not a number: {arg}"))?;
@@ -272,6 +342,7 @@ impl Default for Rules {
             include_traits: true,
             skip_traits: SKIPPED_TRAITS.iter().map(|t| t.to_string()).collect(),
             opaque_uses_all_fields: false,
+            free_fns: FreeFns::Module,
         }
     }
 }
@@ -312,12 +383,11 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
 
 /// Compute the report of each struct that has fields, the worst first.
 fn scan(sources: &[Source], rules: &Rules) -> Vec<StructReport> {
-    let mut structs = vec![];
-    let mut impls = vec![];
+    let mut items = Items::default();
     let mut parse_errors = 0;
     for source in sources {
         match syn::parse_file(&source.text) {
-            Ok(file) => collect_items(&file.items, &source.path, &mut structs, &mut impls),
+            Ok(file) => collect_items(&file.items, &source.path, &mut items),
             Err(e) => {
                 parse_errors += 1;
                 eprintln!("cannot parse {}: {e}", source.path);
@@ -325,15 +395,16 @@ fn scan(sources: &[Source], rules: &Rules) -> Vec<StructReport> {
         }
     }
     eprintln!(
-        "files={} structs={} impls={} parse_errors={parse_errors}",
+        "files={} structs={} impls={} functions={} parse_errors={parse_errors}",
         sources.len(),
-        structs.len(),
-        impls.len()
+        items.structs.len(),
+        items.impls.len(),
+        items.param_uses.len()
     );
-    let mut reports: Vec<StructReport> = methods_by_struct(&structs, &impls)
+    let mut reports: Vec<StructReport> = bodies_by_struct(&items, rules.free_fns)
         .into_iter()
-        .filter(|(index, _)| !structs[*index].fields.is_empty())
-        .map(|(index, methods)| analyze_struct(structs[index].clone(), methods, rules))
+        .filter(|(index, _)| !items.structs[*index].fields.is_empty())
+        .map(|(index, bodies)| analyze_struct(items.structs[index].clone(), bodies, rules))
         .collect();
     // The best candidates for a split first. A component with one method is a
     // weak signal, so the number of components alone is not a good order.
@@ -348,15 +419,10 @@ fn scan(sources: &[Source], rules: &Rules) -> Vec<StructReport> {
     reports
 }
 
-fn collect_items(
-    items: &[Item],
-    file: &str,
-    structs: &mut Vec<StructDef>,
-    impls: &mut Vec<ImplBlock>,
-) {
+fn collect_items(items: &[Item], file: &str, out: &mut Items) {
     for item in items {
         match item {
-            Item::Struct(s) => structs.push(StructDef {
+            Item::Struct(s) => out.structs.push(StructDef {
                 name: s.ident.to_string(),
                 file: file.to_string(),
                 line: s.ident.span().start().line,
@@ -371,17 +437,17 @@ fn collect_items(
                     .as_ref()
                     .and_then(|(_, path, _)| path.segments.last())
                     .map(|segment| segment.ident.to_string());
-                let methods = block
-                    .items
-                    .iter()
-                    .filter_map(|item| match item {
-                        ImplItem::Fn(f) if f.sig.receiver().is_some() => {
-                            Some(method_from(f, file, &self_ty, &trait_name))
-                        }
-                        _ => None,
-                    })
-                    .collect();
-                impls.push(ImplBlock {
+                let mut methods = vec![];
+                for item in &block.items {
+                    let ImplItem::Fn(f) = item else {
+                        continue;
+                    };
+                    if f.sig.receiver().is_some() {
+                        methods.push(method_from(f, file, &self_ty, &trait_name));
+                    }
+                    collect_param_uses(&f.sig, &f.block, file, Some(&self_ty), out);
+                }
+                out.impls.push(ImplBlock {
                     self_ty,
                     file: file.to_string(),
                     methods,
@@ -389,10 +455,11 @@ fn collect_items(
             }
             Item::Mod(m) => {
                 if let Some((_, items)) = &m.content {
-                    collect_items(items, file, structs, impls);
+                    collect_items(items, file, out);
                 }
             }
             Item::Fn(f) => {
+                collect_param_uses(&f.sig, &f.block, file, None, out);
                 // A function body can define structs and impl blocks too.
                 let nested: Vec<Item> = f
                     .block
@@ -403,7 +470,7 @@ fn collect_items(
                         _ => None,
                     })
                     .collect();
-                collect_items(&nested, file, structs, impls);
+                collect_items(&nested, file, out);
             }
             _ => {}
         }
@@ -425,20 +492,104 @@ fn struct_fields(fields: &syn::Fields) -> Vec<String> {
     }
 }
 
-fn method_from(f: &ImplItemFn, file: &str, self_ty: &str, trait_name: &Option<String>) -> Method {
+fn method_from(f: &ImplItemFn, file: &str, self_ty: &str, trait_name: &Option<String>) -> Body {
     let mut visitor = BodyVisitor {
         usage: Usage::default(),
         subject: "self",
         type_name: self_ty,
     };
     visitor.visit_block(&f.block);
-    Method {
+    Body {
         name: f.sig.ident.to_string(),
         file: file.to_string(),
         line: f.sig.ident.span().start().line,
-        trait_name: trait_name.clone(),
+        kind: trait_name.clone().map_or(Kind::Inherent, Kind::Trait),
         usage: visitor.usage,
         statements: f.block.stmts.len(),
+    }
+}
+
+/// Record each parameter of a function whose type names a struct, if the body
+/// reads a field or calls a method through it. `owner` is the type of the impl
+/// block of the
+/// function. A method does not count for a parameter of its own type, because
+/// the method is a node of that type already.
+fn collect_param_uses(
+    sig: &syn::Signature,
+    block: &syn::Block,
+    file: &str,
+    owner: Option<&str>,
+    out: &mut Items,
+) {
+    let has_receiver = sig.receiver().is_some();
+    for input in &sig.inputs {
+        let syn::FnArg::Typed(typed) = input else {
+            continue;
+        };
+        let syn::Pat::Ident(pat) = &*typed.pat else {
+            continue;
+        };
+        let Some(type_name) = param_struct_name(&typed.ty, owner) else {
+            continue;
+        };
+        if pat.subpat.is_some() || (has_receiver && Some(type_name.as_str()) == owner) {
+            continue;
+        }
+        let param = pat.ident.to_string();
+        let mut visitor = BodyVisitor {
+            usage: Usage::default(),
+            subject: &param,
+            type_name: &type_name,
+        };
+        visitor.visit_block(block);
+        if visitor.usage.fields.is_empty() && visitor.usage.calls.is_empty() {
+            continue;
+        }
+        let usage = visitor.usage;
+        out.param_uses.push(ParamUse {
+            body: Body {
+                name: sig.ident.to_string(),
+                file: file.to_string(),
+                line: sig.ident.span().start().line,
+                kind: Kind::Function {
+                    owner: owner.map(str::to_string),
+                    param,
+                },
+                usage,
+                statements: block.stmts.len(),
+            },
+            type_name,
+        });
+    }
+}
+
+/// The struct name in a parameter type: `Foo` for `Foo`, `&Foo` or `&mut Foo`,
+/// and for an `Arc`, `Rc` or `Box` of these. `Self` is the type of the impl
+/// block.
+fn param_struct_name(ty: &syn::Type, impl_ty: Option<&str>) -> Option<String> {
+    match ty {
+        syn::Type::Reference(r) => param_struct_name(&r.elem, impl_ty),
+        syn::Type::Paren(p) => param_struct_name(&p.elem, impl_ty),
+        syn::Type::Group(g) => param_struct_name(&g.elem, impl_ty),
+        syn::Type::Path(p) if p.qself.is_none() => {
+            let last = p.path.segments.last()?;
+            let name = last.ident.to_string();
+            match name.as_str() {
+                "Arc" | "Rc" | "Box" => match &last.arguments {
+                    syn::PathArguments::AngleBracketed(args) => {
+                        args.args.iter().find_map(|arg| match arg {
+                            syn::GenericArgument::Type(inner) => param_struct_name(inner, impl_ty),
+                            _ => None,
+                        })
+                    }
+                    _ => None,
+                },
+                "Self" => impl_ty.map(str::to_string),
+                _ if name.starts_with(|c: char| c.is_ascii_uppercase()) => Some(name),
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 
@@ -455,7 +606,7 @@ fn type_last_ident(ty: &syn::Type) -> Option<String> {
 /// Records what one body uses of its subject.
 struct BodyVisitor<'a> {
     usage: Usage,
-    /// The value whose uses the visitor records: `self`.
+    /// The value whose uses the visitor records: `self`, or a parameter.
     subject: &'a str,
     /// The type of the subject, for calls such as `Pager::f(self)`.
     type_name: &'a str,
@@ -693,37 +844,58 @@ fn is_subject_expr(expr: &Expr, subject: &str) -> bool {
     }
 }
 
-/// Give the methods of each impl block to the struct of the block, by index in
-/// `structs`. The tool has no type information, so it finds the struct by name.
-/// If two structs have the name, it takes the one in the file of the block, else
-/// the one whose path shares the most directories with that file.
-fn methods_by_struct(structs: &[StructDef], impls: &[ImplBlock]) -> BTreeMap<usize, Vec<Method>> {
+/// Give each body to its struct, by index in `items.structs`. The methods of an
+/// impl block go to the struct of the block. A function goes to the struct of
+/// the type of its parameter, if `free_fns` allows it. The tool has no type
+/// information, so it finds a struct by name. If two structs have the name, it
+/// takes the one in the file of the code, else the one whose path shares the
+/// most directories with that file.
+fn bodies_by_struct(items: &Items, free_fns: FreeFns) -> BTreeMap<usize, Vec<Body>> {
     let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
-    for (index, def) in structs.iter().enumerate() {
+    for (index, def) in items.structs.iter().enumerate() {
         by_name.entry(def.name.as_str()).or_default().push(index);
     }
-    let mut methods: BTreeMap<usize, Vec<Method>> = BTreeMap::new();
-    for block in impls {
-        let Some(candidates) = by_name.get(block.self_ty.as_str()) else {
-            continue;
-        };
-        let index = candidates
+    let structs = &items.structs;
+    let find = |name: &str, file: &str| {
+        let candidates = by_name.get(name)?;
+        candidates
             .iter()
             .copied()
-            .find(|&i| structs[i].file == block.file)
+            .find(|&i| structs[i].file == file)
             .or_else(|| {
                 candidates
                     .iter()
                     .copied()
-                    .max_by_key(|&i| common_prefix_len(&structs[i].file, &block.file))
+                    .max_by_key(|&i| common_prefix_len(&structs[i].file, file))
             })
-            .expect("each name in by_name has a struct");
-        methods
-            .entry(index)
-            .or_default()
-            .extend(block.methods.iter().cloned());
+    };
+    let mut bodies: BTreeMap<usize, Vec<Body>> = BTreeMap::new();
+    for block in &items.impls {
+        if let Some(index) = find(&block.self_ty, &block.file) {
+            bodies
+                .entry(index)
+                .or_default()
+                .extend(block.methods.iter().cloned());
+        }
     }
-    methods
+    for param_use in &items.param_uses {
+        let file = &param_use.body.file;
+        let Some(index) = find(&param_use.type_name, file) else {
+            continue;
+        };
+        let allowed = match free_fns {
+            FreeFns::Module => in_module_tree(file, &structs[index].file),
+            FreeFns::All => true,
+            FreeFns::Off => false,
+        };
+        if allowed {
+            bodies
+                .entry(index)
+                .or_default()
+                .push(param_use.body.clone());
+        }
+    }
+    bodies
 }
 
 fn common_prefix_len(a: &str, b: &str) -> usize {
@@ -733,31 +905,49 @@ fn common_prefix_len(a: &str, b: &str) -> usize {
         .count()
 }
 
-fn analyze_struct(def: StructDef, mut methods: Vec<Method>, rules: &Rules) -> StructReport {
+/// True if `file` is the file of the module of `struct_file`, or the file of a
+/// child module. For example, `vdbe/execute.rs` is in the tree of `vdbe/mod.rs`,
+/// and `connection/reparse.rs` is in the tree of `connection.rs`.
+fn in_module_tree(file: &str, struct_file: &str) -> bool {
+    let module_dir = match struct_file.rsplit_once('/') {
+        Some((dir, "mod.rs" | "lib.rs" | "main.rs")) => dir,
+        None if matches!(struct_file, "mod.rs" | "lib.rs" | "main.rs") => return true,
+        _ => struct_file.trim_end_matches(".rs"),
+    };
+    file == struct_file || file.starts_with(&format!("{module_dir}/"))
+}
+
+fn analyze_struct(def: StructDef, mut bodies: Vec<Body>, rules: &Rules) -> StructReport {
     // The methods of skipped traits are not nodes, and a call to one of them
     // uses nothing.
-    let boilerplate: BTreeSet<String> = methods
+    let boilerplate: BTreeSet<String> = bodies
         .iter()
-        .filter(|m| {
-            m.trait_name
-                .as_ref()
-                .is_some_and(|t| rules.skip_traits.contains(t))
-        })
-        .map(|m| m.name.clone())
+        .filter(|b| matches!(&b.kind, Kind::Trait(t) if rules.skip_traits.contains(t)))
+        .map(|b| b.name.clone())
         .collect();
-    methods.retain(|m| match &m.trait_name {
-        None => true,
-        Some(t) => rules.include_traits && !rules.skip_traits.contains(t),
+    bodies.retain(|b| match &b.kind {
+        Kind::Trait(t) => rules.include_traits && !rules.skip_traits.contains(t),
+        _ => true,
     });
     // A deref to another type can give `self.x` for a field that this struct
     // does not declare.
-    for method in &mut methods {
-        method
-            .usage
-            .fields
-            .retain(|field| def.fields.contains(field));
+    for body in &mut bodies {
+        body.usage.fields.retain(|field| def.fields.contains(field));
     }
-    let mut nodes = merge_copies(methods);
+    // A function is a node only if it reads a field or calls a method of this
+    // struct. A call can also be to a method of another type, for example of
+    // the target of a deref.
+    let methods: BTreeSet<String> = bodies
+        .iter()
+        .filter(|b| !matches!(b.kind, Kind::Function { .. }))
+        .map(|b| b.name.clone())
+        .collect();
+    bodies.retain(|b| {
+        !matches!(b.kind, Kind::Function { .. })
+            || !b.usage.fields.is_empty()
+            || b.usage.calls.iter().any(|c| methods.contains(c))
+    });
+    let mut nodes = merge_copies(bodies);
     resolve_uses(&mut nodes, &boilerplate);
     if rules.exclude_accessors {
         fold_accessors(&mut nodes);
@@ -776,19 +966,24 @@ fn analyze_struct(def: StructDef, mut methods: Vec<Method>, rules: &Rules) -> St
     }
 }
 
-/// Make one node of the methods with the same trait and the same name.
-fn merge_copies(methods: Vec<Method>) -> Vec<Node> {
-    let mut index: HashMap<(Option<String>, String), usize> = HashMap::new();
+/// Make one node of the copies of each method or function: the bodies with the
+/// same label, and for a function, in the same file.
+fn merge_copies(bodies: Vec<Body>) -> Vec<Node> {
+    let mut index: HashMap<(String, String), usize> = HashMap::new();
     let mut nodes: Vec<Node> = vec![];
-    for method in methods {
-        let key = (method.trait_name.clone(), method.name.clone());
+    for body in bodies {
+        let file = match body.kind {
+            Kind::Function { .. } => body.file.clone(),
+            _ => String::new(),
+        };
+        let key = (body.label(), file);
         if let Some(&i) = index.get(&key) {
-            nodes[i].copies.push(method);
+            nodes[i].copies.push(body);
             continue;
         }
         index.insert(key, nodes.len());
         nodes.push(Node {
-            copies: vec![method],
+            copies: vec![body],
             fields: BTreeSet::new(),
             calls: BTreeSet::new(),
             opaque: BTreeSet::new(),
@@ -799,36 +994,55 @@ fn merge_copies(methods: Vec<Method>) -> Vec<Node> {
 }
 
 /// Find the nodes of each call. A call `self.m()` goes to the inherent method
-/// `m` if there is one, else to each trait method `m`. A call to a boilerplate
-/// method, for example `self.clone()`, uses nothing. Each other use of `self`
-/// that the tool cannot resolve is opaque.
+/// `m` if there is one, else to each trait method `m`, else to the function `m`.
+/// A function that gets `self` as an argument goes to the function node with
+/// that name. A call to a boilerplate method, for example `self.clone()`, uses
+/// nothing. Each other use of `self` that the tool cannot resolve is opaque.
 fn resolve_uses(nodes: &mut [Node], boilerplate: &BTreeSet<String>) {
     let mut inherent: HashMap<String, Vec<usize>> = HashMap::new();
     let mut of_traits: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut functions: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, node) in nodes.iter().enumerate() {
-        let by_name = match node.copies[0].trait_name {
-            Some(_) => &mut of_traits,
-            None => &mut inherent,
+        let by_name = match node.copies[0].kind {
+            Kind::Inherent => &mut inherent,
+            Kind::Trait(_) => &mut of_traits,
+            Kind::Function { .. } => &mut functions,
         };
         by_name.entry(node.name().to_string()).or_default().push(i);
     }
+    let files: Vec<String> = nodes.iter().map(|n| n.copies[0].file.clone()).collect();
+    // Of the functions with this name, the one whose file is nearest to `file`.
+    let function = |name: &str, file: &str| {
+        functions
+            .get(name)?
+            .iter()
+            .copied()
+            .max_by_key(|&i| (files[i] == file, common_prefix_len(&files[i], file)))
+    };
     let is_boilerplate =
         |name: &String| BOILERPLATE_METHODS.contains(&name.as_str()) || boilerplate.contains(name);
     for node in nodes.iter_mut() {
-        for usage in node.copies.iter().map(|m| &m.usage) {
+        for body in &node.copies {
+            let usage = &body.usage;
             node.fields.extend(usage.fields.iter().cloned());
             for name in &usage.calls {
                 if let Some(targets) = inherent.get(name).or_else(|| of_traits.get(name)) {
                     node.calls.extend(targets.iter().copied());
+                } else if let Some(target) = function(name, &body.file) {
+                    node.calls.insert(target);
                 } else if !is_boilerplate(name) {
                     node.opaque.insert(format!("{name}()"));
                 }
             }
-            for name in usage.passes.iter().filter(|name| !is_boilerplate(name)) {
-                node.opaque.insert(format!("{name}(self)"));
+            for name in &usage.passes {
+                if let Some(target) = function(name, &body.file) {
+                    node.calls.insert(target);
+                } else if !is_boilerplate(name) {
+                    node.opaque.insert(format!("{name}({})", body.subject()));
+                }
             }
             if usage.bare {
-                node.opaque.insert("self".to_string());
+                node.opaque.insert(body.subject().to_string());
             }
         }
     }
@@ -866,17 +1080,17 @@ fn fold_accessors(nodes: &mut [Node]) {
 }
 
 /// One statement, one field, and no other use of `self`.
-fn is_accessor(method: &Method) -> bool {
-    let usage = &method.usage;
-    method.statements == 1
+fn is_accessor(body: &Body) -> bool {
+    let usage = &body.usage;
+    body.statements == 1
         && usage.fields.len() == 1
         && usage.calls.is_empty()
         && usage.passes.is_empty()
         && !usage.bare
 }
 
-fn uses_nothing(method: &Method) -> bool {
-    let usage = &method.usage;
+fn uses_nothing(body: &Body) -> bool {
+    let usage = &body.usage;
     usage.fields.is_empty() && usage.calls.is_empty() && usage.passes.is_empty() && !usage.bare
 }
 
@@ -1051,7 +1265,7 @@ fn print_detail(reports: &[StructReport], name: &str) {
 
 fn print_node(report: &StructReport, n: usize) {
     let node = &report.nodes[n];
-    let method = &node.copies[0];
+    let body = &node.copies[0];
     let copies = match node.copies.len() {
         1 => String::new(),
         n => format!(" ({n} copies)"),
@@ -1068,8 +1282,8 @@ fn print_node(report: &StructReport, n: usize) {
     println!(
         "     {}{copies} ({}:{}) fields={:?} calls={calls:?}{opaque}",
         node.label(),
-        method.file,
-        method.line,
+        body.file,
+        body.line,
         node.fields
     );
 }
@@ -1428,6 +1642,90 @@ mod tests {
         assert_eq!(
             node(&report, "h").opaque,
             BTreeSet::from(["helper(self)".to_string()])
+        );
+    }
+
+    #[test]
+    fn a_function_in_the_module_of_the_struct_is_a_node() {
+        let s = "
+            pub struct S { a: u32, b: u32 }
+            impl S {
+                fn f(&self) -> u32 { self.a }
+            }";
+        let child = "
+            fn g(s: &mut super::S) { s.b += 1; }
+            fn calls_f(s: &super::S) -> u32 { s.f() }
+            fn calls_no_method_of_s(s: &super::S) -> usize { s.len() }";
+        let other = "
+            fn h(s: &crate::s::S) -> u32 { s.a + s.b }";
+        let files = [("s.rs", s), ("s/child.rs", child), ("other.rs", other)];
+        let groups = |rules: &Rules| -> Vec<Vec<String>> {
+            let reports = scan_files(&files, rules);
+            let report = reports.iter().find(|r| r.def.name == "S").unwrap();
+            report
+                .components
+                .iter()
+                .map(|c| c.nodes.iter().map(|&n| report.nodes[n].label()).collect())
+                .collect()
+        };
+        assert_eq!(
+            groups(&Rules::default()),
+            [vec!["f", "fn calls_f"], vec!["fn g"]]
+        );
+        let all = Rules {
+            free_fns: FreeFns::All,
+            ..Rules::default()
+        };
+        assert_eq!(groups(&all), [vec!["f", "fn g", "fn calls_f", "fn h"]]);
+        let off = Rules {
+            free_fns: FreeFns::Off,
+            ..Rules::default()
+        };
+        assert_eq!(groups(&off), [vec!["f"]]);
+    }
+
+    #[test]
+    fn a_function_with_two_struct_parameters_is_a_node_of_both() {
+        let text = "
+            struct P { x: u32, y: u32 }
+            struct S { a: u32, b: u32 }
+            impl P { fn y(&self) -> u32 { self.y } }
+            impl S { fn b(&self) -> u32 { self.b } }
+            fn step(p: &P, s: &mut S) { s.a += p.x; }";
+        let reports = scan_files(&[("lib.rs", text)], &Rules::default());
+        for name in ["P", "S"] {
+            let report = reports.iter().find(|r| r.def.name == name).unwrap();
+            let labels: Vec<String> = report.nodes.iter().map(|n| n.label()).collect();
+            assert_eq!(labels[1], "fn step");
+            assert_eq!(group_sizes(report), [1, 1]);
+        }
+    }
+
+    #[test]
+    fn a_method_that_gives_self_to_a_function_node_calls_it() {
+        let text = "
+            struct S { a: u32, b: u32 }
+            fn helper(s: &S) -> u32 { s.b }
+            impl S {
+                fn f(&self) -> u32 { self.a + helper(self) }
+                fn g(&self) -> u32 { self.b }
+                fn h(&self) -> u32 { Self::assoc(self) }
+                fn assoc(this: &Self) -> u32 { this.a }
+            }";
+        let report = report_of_s(text, &Rules::default());
+        assert_eq!(group_sizes(&report), [5]);
+        assert_eq!(report.opaque_nodes(), 0);
+    }
+
+    #[test]
+    fn a_function_that_gives_its_parameter_away_has_an_opaque_use() {
+        let text = "
+            struct S { a: u32 }
+            fn op(state: &mut S) { state.a += 1; other(state); }";
+        let report = report_of_s(text, &Rules::default());
+        assert_eq!(
+            node(&report, "op").opaque,
+            BTreeSet::from(["other(state)".to_string()])
         );
     }
 }
