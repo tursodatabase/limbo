@@ -11253,7 +11253,7 @@ pub fn op_function(
                                 if_not_exists,
                                 idx_name,
                                 columns,
-                                where_clause,
+                                mut where_clause,
                                 using,
                                 with_clause,
                             } => {
@@ -11261,6 +11261,14 @@ pub fn op_function(
 
                                 if rename_from != table_name {
                                     break 'sql None;
+                                }
+
+                                // Like SQLite, rename the table in column
+                                // references such as `t.b` in the WHERE of a
+                                // partial index. Else the index no longer binds.
+                                // Index expressions cannot have such references.
+                                if let Some(expr) = where_clause.as_deref_mut() {
+                                    rewrite_check_expr_table_refs(expr, &rename_from, &rename_to);
                                 }
 
                                 Some(
@@ -17217,6 +17225,10 @@ pub fn op_rename_table(
             indexes.iter_mut().for_each(|index| {
                 let index = Arc::make_mut(index);
                 normalized_to.clone_into(&mut index.table_name);
+                // Keep the partial index WHERE the same as its stored SQL.
+                if let Some(expr) = index.where_clause.as_deref_mut() {
+                    rewrite_check_expr_table_refs(expr, &normalized_from, &normalized_to);
+                }
                 if let Some(name) = crate::util::renamed_automatic_index_name(
                     index.name.as_str(),
                     &mangled_from,
