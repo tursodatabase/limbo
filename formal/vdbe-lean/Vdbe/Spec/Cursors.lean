@@ -270,17 +270,18 @@ def curFlags0 (tr : Tracked) (pc : Nat) (t : Tree) (bs : Array Branch) :
     pure (add (clrN c ++ clrE c ++ clrNE c ++
       (if isU c then [.set (.cur .unpos c) (some (.int 1))] else [])))
   -- execute.rs op_next, op_prev: next_row and prev_row clear the flag
-  -- and return Empty when it is set (btree.rs).
+  -- and return Empty when it is set (btree.rs). The jump is a `row` branch,
+  -- as in `insn`.
   | "Next" | "Prev" => do
     let c ← nat fs "cursor_id"
     let j ← off fs (if name == "Next" then "pc_if_next" else "pc_if_prev")
     if isN c && j != pc + 1 then
       if isU c then
-        pure #[br (.flagUnset (.cur .nullRow c)) (clrN c ++ clrU c) (.pc j),
+        pure #[row (br (.flagUnset (.cur .nullRow c)) (clrN c ++ clrU c) (.pc j)),
                br (.flagSet (.cur .nullRow c)) (clrN c) (.pc (pc + 1)),
                br (.flagUnset (.cur .nullRow c)) (clrN c ++ clrU c) (.pc (pc + 1))]
       else
-        pure #[br (.flagUnset (.cur .nullRow c)) (clrN c) (.pc j),
+        pure #[row (br (.flagUnset (.cur .nullRow c)) (clrN c) (.pc j)),
                br .always (clrN c) (.pc (pc + 1))]
     else pure (add (clrN c ++ clrU c))
   -- execute.rs op_rewind, op_last: jump when the b-tree has no rows.
@@ -290,15 +291,16 @@ def curFlags0 (tr : Tracked) (pc : Nat) (t : Tree) (bs : Array Branch) :
   -- return early on an `Invalid` cursor. Only the constructor makes a cursor
   -- `Invalid` (btree.rs). A saved position and `skip_advance` come only after
   -- `save_context`, which makes the state `RequireSeek`. So an `Invalid` cursor
-  -- has neither. Thus the jump gives the `unpos` state.
+  -- has neither. Thus the jump gives the `unpos` state. The fall-through is a
+  -- `row` branch, as in `insn`.
   | "Rewind" | "Last" => do
     let c ← nat fs "cursor_id"
     let j ← off fs "pc_if_empty"
     let onEmpty := clrN c ++ (if isU c then [.set (.cur .unpos c) (some (.int 1))] else [])
     if (isE c || isNE c) && j != pc + 1 then
       pure #[br (if isNE c then .flagUnset (.cur .nonEmpty c) else .always) onEmpty (.pc j),
-             br (if isE c then .flagUnset (.cur .empty c) else .always) (clrN c ++ clrU c)
-               (.pc (pc + 1))]
+             row (br (if isE c then .flagUnset (.cur .empty c) else .always) (clrN c ++ clrU c)
+               (.pc (pc + 1)))]
     else if isU c && j != pc + 1 then
       pure (bs.map fun b => { b with ops := b.ops ++ if b.tgt == .pc j then onEmpty else clrN c ++ clrU c })
     else pure (add (clrN c ++ clrU c))

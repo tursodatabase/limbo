@@ -54,6 +54,8 @@ end Foot
 def br (c : Cond) (ops : List Op) (t : Target) : Branch := { cond := c, ops, tgt := t }
 /-- A branch with no condition. -/
 def always (ops : List Op) (t : Target) : Branch := br .always ops t
+/-- A branch that consumes one row that the database delivers (`Halts`). -/
+def row (b : Branch) : Branch := { b with fuel := true }
 /-- Reads register `r`: an undefined `r` is a bug. -/
 abbrev read (r : Nat) : Op := .sink r
 
@@ -191,6 +193,8 @@ def insn (hi : HashInfo) (noRowid : List Nat) (pseudo : List (Nat × Nat × Nat)
   let f : Foot := {}
   let next : Target := .pc (pc + 1)
   let ff (x : Foot) : Except String (Array Branch) := pure (x.branches pc)
+  -- The footprint with branch `i` as a `row` branch. The jumps come first.
+  let ffRow (i : Nat) (x : Foot) : Except String (Array Branch) := pure ((x.branches pc).modify i row)
   let res : Except String (Array Branch) := match name with
   -- Precise opcodes.
   -- execute.rs op_init, execute.rs op_goto.
@@ -481,11 +485,14 @@ def insn (hi : HashInfo) (noRowid : List Nat) (pseudo : List (Nat × Nat × Nat)
   | "ColumnHasField" => do ff (f.jump (← off fs "target_pc"))
   -- Count | Sequence: w(target_reg).
   | "Count" | "Sequence" => do ff (f.w (← nat fs "target_reg"))
-  -- Rewind | Last | SorterSort: jump(pc_if_empty).
-  | "Rewind" | "Last" | "SorterSort" => do ff (f.jump (← off fs "pc_if_empty"))
+  -- Rewind | Last | SorterSort: jump(pc_if_empty). The fall-through reads
+  -- the first row (execute.rs op_rewind, op_last, op_sorter_sort).
+  | "Rewind" | "Last" | "SorterSort" => do ffRow 1 (f.jump (← off fs "pc_if_empty"))
   -- Next | SorterNext | VNext: jump(pc_if_next). Prev: jump(pc_if_prev).
-  | "Next" | "SorterNext" | "VNext" => do ff (f.jump (← off fs "pc_if_next"))
-  | "Prev" => do ff (f.jump (← off fs "pc_if_prev"))
+  -- The jump reads the next row (execute.rs op_next, op_sorter_next,
+  -- op_vnext, op_prev).
+  | "Next" | "SorterNext" | "VNext" => do ffRow 0 (f.jump (← off fs "pc_if_next"))
+  | "Prev" => do ffRow 0 (f.jump (← off fs "pc_if_prev"))
   -- SeekRowid: r(src_reg) jump. NotExists: r(rowid_reg) jump.
   | "SeekRowid" => do ff ((f.r (← nat fs "src_reg")).jump (← off fs "target_pc"))
   | "NotExists" => do ff ((f.r (← nat fs "rowid_reg")).jump (← off fs "target_pc"))
@@ -524,8 +531,9 @@ def insn (hi : HashInfo) (noRowid : List Nat) (pseudo : List (Nat × Nat × Nat)
   | "VRename" => do ff (f.r (← nat fs "new_name_reg"))
   | "VUpdate" => do ff (f.rn (← nat fs "start_reg") (← nat fs "arg_count"))
   -- VFilter: rn(args_reg, arg_count) jump(pc_if_empty), r(idx_str) when set.
+  -- The fall-through reads the first row (execute.rs op_vfilter).
   | "VFilter" => do
-    ff (((f.rn (← nat fs "args_reg") (← nat fs "arg_count")).jump (← off fs "pc_if_empty")).optR
+    ffRow 1 (((f.rn (← nat fs "args_reg") (← nat fs "arg_count")).jump (← off fs "pc_if_empty")).optR
       (← optNat fs "idx_str"))
   -- SorterInsert: r(record_reg).
   | "SorterInsert" => do ff (f.r (← nat fs "record_reg"))
@@ -585,7 +593,7 @@ def insn (hi : HashInfo) (noRowid : List Nat) (pseudo : List (Nat × Nat × Nat)
   -- state.rowsets).
   | "RowSetRead" => do
     pure #[always [] (.pc (← off fs "pc_if_empty")),
-           always [.write (← nat fs "dest_reg")] next]
+           row (always [.write (← nat fs "dest_reg")] next)]
   -- RowSetTest: w(rowset_reg) r(value_reg) jump(pc_if_found).
   -- execute.rs op_rowset_test does not write rowset_reg, as RowSetAdd.
   | "RowSetTest" => do
@@ -631,6 +639,7 @@ def insn (hi : HashInfo) (noRowid : List Nat) (pseudo : List (Nat × Nat × Nat)
   -- writes an integer to dest_reg and may write payload_dest_reg..+num_payload.
   -- The end goes to target_pc with no writes.
   -- The payload writes are exact under the same condition as in HashProbe.
+  -- The next entry is a `row` branch.
   | "HashNext" | "HashScanUnmatched" | "HashNextUnmatched" => do
     let hit := f.w (← nat fs "dest_reg")
     let np ← nat fs "num_payload"
@@ -638,12 +647,14 @@ def insn (hi : HashInfo) (noRowid : List Nat) (pseudo : List (Nat × Nat × Nat)
     let hit := match ← optNat fs "payload_dest_reg" with
       | some p => if exact then hit.wn p np else hit.kn p np
       | none => hit
-    pure #[always [] (.pc (← off fs "target_pc")), always hit.ops.toList next]
+    pure #[always [] (.pc (← off fs "target_pc")), row (always hit.ops.toList next)]
   -- execute.rs op_hash_grace_init, op_hash_grace_load_partition,
   -- op_hash_grace_advance_partition: no register reads or writes; pc + 1
-  -- or target_pc.
-  | "HashGraceInit" | "HashGraceLoadPartition" | "HashGraceAdvancePartition" => do
+  -- or target_pc. The fall-through of HashGraceAdvancePartition goes to the
+  -- next partition, a `row` branch.
+  | "HashGraceInit" | "HashGraceLoadPartition" => do
     ff (f.jump (← off fs "target_pc"))
+  | "HashGraceAdvancePartition" => do ffRow 1 (f.jump (← off fs "target_pc"))
   -- execute.rs op_hash_grace_next_probe: no reads. A next probe row may write
   -- key_start_reg..+num_keys, then writes an integer to
   -- probe_rowid_dest. The end goes to target_pc with no writes.
@@ -655,7 +666,7 @@ def insn (hi : HashInfo) (noRowid : List Nat) (pseudo : List (Nat × Nat × Nat)
     let nk ← nat fs "num_keys"
     let g := if nk ≤ HashInfo.get hi.keys (← nat fs "hash_table_id") then f.wn ks nk else f.kn ks nk
     let hit := g.w (← nat fs "probe_rowid_dest")
-    pure #[always [] (.pc (← off fs "target_pc")), always hit.ops.toList next]
+    pure #[always [] (.pc (← off fs "target_pc")), row (always hit.ops.toList next)]
   -- execute.rs op_index_method_query reads start_reg..+count_reg, writes no
   -- register, and goes to pc_if_empty or falls through.
   | "IndexMethodQuery" => do
