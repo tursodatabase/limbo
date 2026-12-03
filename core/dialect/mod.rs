@@ -710,6 +710,14 @@ pub trait Dialect: Send + Sync + 'static {
         true
     }
 
+    /// Whether CREATE TABLE AS declares a column of a registered type that
+    /// keeps its stored value, such as a float, with the name of the type, as
+    /// PostgreSQL keeps the type of each result column. By default it declares
+    /// the affinity of the expression, as SQLite does.
+    fn ctas_declares_registered_types(&self) -> bool {
+        false
+    }
+
     /// Checks the type of a result column of CREATE TABLE AS or SELECT INTO
     /// before the table is created. `type_name` is the custom type of the
     /// column, or `None` when its type is not known at that point.
