@@ -81,7 +81,11 @@ pub(crate) fn read_literal_operands(
             ..
         } = expr
         {
-            choose_case_type(when_then_pairs, else_expr.as_deref(), &context, dialect)?
+            let ty = choose_case_type(when_then_pairs, else_expr.as_deref(), &context, dialect)?;
+            if let Some(ty) = &ty {
+                cast_case_results(when_then_pairs, else_expr, ty);
+            }
+            ty
         } else {
             None
         };
@@ -115,6 +119,25 @@ pub(crate) fn read_literal_operands(
         Ok(WalkControl::Continue)
     })?;
     Ok(())
+}
+
+/// Casts each result of a CASE to the type the dialect chose for the CASE.
+fn cast_case_results(
+    when_then_pairs: &mut [(Box<ast::Expr>, Box<ast::Expr>)],
+    else_expr: &mut Option<Box<ast::Expr>>,
+    ty: &ast::Type,
+) {
+    let results = when_then_pairs
+        .iter_mut()
+        .map(|(_, then)| then)
+        .chain(else_expr.iter_mut());
+    for result in results {
+        let value = std::mem::replace(&mut **result, ast::Expr::Literal(ast::Literal::Null));
+        **result = ast::Expr::Cast {
+            expr: Box::new(value),
+            type_name: Some(ty.clone()),
+        };
+    }
 }
 
 /// Asks the dialect for the type of the results of a CASE. Gives the type to
