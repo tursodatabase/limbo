@@ -23,7 +23,7 @@ use crate::storage::btree::BTreeKey;
 use crate::storage::btree::CursorTrait;
 use crate::storage::btree::CursorValidState;
 use crate::storage::pager::SavepointResult;
-use crate::storage::sqlite3_ondisk::{try_read_integer, DatabaseHeader};
+use crate::storage::sqlite3_ondisk::{read_varint, try_read_integer, DatabaseHeader};
 use crate::storage::wal::{CheckpointMode, CheckpointResult, TursoRwLock};
 use crate::sync::atomic::{fence, AtomicBool, AtomicI64};
 use crate::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -33,6 +33,7 @@ use crate::translate::collate::CollationSeq;
 use crate::translate::plan::IterationDirection;
 use crate::types::compare_immutable;
 use crate::types::try_cmp_in_column;
+use crate::types::validate_utf8;
 use crate::types::IOCompletions;
 use crate::types::IOResult;
 use crate::types::IOResultOr;
@@ -453,37 +454,133 @@ impl Ord for SortableIndexKey {
 /// [`IndexRowsMap`] compares each key on its path with the key that it looks for, and a range
 /// compares keys with its bounds.
 ///
-/// [`SortableIndexKey::compare`] reads the first integer and the metadata of the key that
+/// [`SortableIndexKey::compare`] reads the first value and the metadata of the key that
 /// comes first for each comparison. The probe reads them once, so that each comparison reads
-/// only the first integer and the number of columns of the other key.
+/// only the first value and the number of columns of the other key.
 ///
 /// `K` is `&SortableIndexKey` for a lookup, and an owned key for the bounds of a range.
 pub(crate) struct IndexKeyProbe<K> {
     key: K,
-    /// [`SortableIndexKey::first_integer_and_order`] of `key`.
-    first_integer: Option<(i64, SortOrder)>,
+    first: ProbeFirstValue,
 }
 
 impl<K: Borrow<SortableIndexKey>> IndexKeyProbe<K> {
     pub(crate) fn new(key: K) -> Self {
-        let first_integer = key.borrow().first_integer_and_order();
-        Self { key, first_integer }
+        let first = ProbeFirstValue::of(key.borrow());
+        Self { key, first }
     }
 
     /// The order of the key relative to `other`. This is the result of `key.cmp(other)`.
+    ///
+    /// Only the comparison of two integers is inlined, so that the skip list loops stay small.
     #[inline(always)]
+    #[turso_macros::spec(ensures: |out| *out == self.key.borrow().cmp(other))]
     pub(crate) fn cmp(&self, other: &SortableIndexKey) -> std::cmp::Ordering {
-        if let Some(ordering) = self
-            .first_integer
-            .and_then(|lhs| SortableIndexKey::compare_first_integer_with(lhs, other))
-        {
-            return ordering;
+        if let ProbeFirstValue::Integer(lhs, sort_order) = self.first {
+            if let Some(ordering) =
+                SortableIndexKey::compare_first_integer_with((lhs, sort_order), other)
+            {
+                return ordering;
+            }
         }
-        self.key
-            .borrow()
-            .compare_columns(other)
+        self.cmp_without_integers(other)
+    }
+
+    /// [`Self::cmp`] when the first values are not two integers that differ.
+    #[inline(never)]
+    fn cmp_without_integers(&self, other: &SortableIndexKey) -> std::cmp::Ordering {
+        let key = self.key.borrow();
+        if let ProbeFirstValue::Text(lhs, sort_order) = &self.first {
+            let lhs = &key.key.get_payload()[lhs.clone()];
+            let num_cols = key.metadata.num_cols.min(other.metadata.num_cols);
+            if let Some(ordering) = compare_first_text_with(lhs, *sort_order, num_cols, other) {
+                return ordering;
+            }
+        }
+        key.compare_columns(other)
             .expect("Failed to compare IndexKeys")
     }
+}
+
+/// The first value of the key of an [`IndexKeyProbe`], when the probe can compare it with the
+/// first value of another key without [`SortableIndexKey::compare_columns`].
+enum ProbeFirstValue {
+    /// [`SortableIndexKey::first_integer_and_order`] of the key.
+    Integer(i64, SortOrder),
+    /// The bytes of the first value in the payload of the key, and the sort order of the
+    /// first column. The value is a TEXT of valid UTF-8, and the first column has the BINARY
+    /// collation. A range, and not a `&str`, lets an owned probe keep it.
+    Text(std::ops::Range<usize>, SortOrder),
+    /// The probe uses [`SortableIndexKey::compare_columns`].
+    Other,
+}
+
+impl ProbeFirstValue {
+    fn of(key: &SortableIndexKey) -> Self {
+        if let Some((value, sort_order)) = key.first_integer_and_order() {
+            return Self::Integer(value, sort_order);
+        }
+        match key.metadata.key_info.first() {
+            Some(key_info)
+                if key.metadata.num_cols != 0 && key_info.collation == CollationSeq::BINARY =>
+            {
+                match first_text_range(key.key.get_payload()) {
+                    Some(range) => Self::Text(range, key_info.sort_order),
+                    None => Self::Other,
+                }
+            }
+            _ => Self::Other,
+        }
+    }
+}
+
+/// The order of a key relative to `other`, when the first values are texts and the order
+/// of the first texts gives the order of the keys: the texts differ, or the comparison
+/// reads only the first column. `lhs` is the first text of the key, the first column has
+/// the BINARY collation, and `num_cols` is the number of columns that the comparison
+/// reads. This is the result of [`SortableIndexKey::compare_columns`] for such keys. Else
+/// None.
+#[inline(always)]
+fn compare_first_text_with(
+    lhs: &[u8],
+    sort_order: SortOrder,
+    num_cols: usize,
+    other: &SortableIndexKey,
+) -> Option<std::cmp::Ordering> {
+    if num_cols == 0 {
+        return None;
+    }
+    let payload = other.key.get_payload();
+    let rhs = &payload[first_text_range(payload)?];
+    match lhs.cmp(rhs) {
+        std::cmp::Ordering::Equal if num_cols == 1 => Some(std::cmp::Ordering::Equal),
+        std::cmp::Ordering::Equal => None,
+        ordering => Some(match sort_order {
+            SortOrder::Asc => ordering,
+            SortOrder::Desc => ordering.reverse(),
+        }),
+    }
+}
+
+/// The bytes of the first value of a record if it is a TEXT of valid UTF-8, and the header
+/// size takes one byte. Else None, also for a record that is not valid: the general
+/// comparison then gives the order or the error.
+#[inline(always)]
+fn first_text_range(payload: &[u8]) -> Option<std::ops::Range<usize>> {
+    let header_size = usize::from(*payload.first()?);
+    // A header size of 0x80 or more takes more than one byte, and a header of fewer than
+    // two bytes has no serial type.
+    if !(2..0x80).contains(&header_size) {
+        return None;
+    }
+    let (serial_type, _) = read_varint(payload.get(1..header_size)?).ok()?;
+    if serial_type < 13 || serial_type % 2 == 0 {
+        return None;
+    }
+    let size = usize::try_from((serial_type - 13) / 2).ok()?;
+    let range = header_size..header_size.checked_add(size)?;
+    validate_utf8(payload.get(range.clone())?)?;
+    Some(range)
 }
 
 /// Lets an [`IndexRowsMap`] look up an index key with a probe. The result is the same as the
