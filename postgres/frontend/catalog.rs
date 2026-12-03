@@ -600,6 +600,12 @@ impl Dialect for PostgresDialect {
         true
     }
 
+    /// to_json(), to_jsonb() and row_to_json() take a record, which can be the
+    /// row of a table.
+    fn table_name_is_row_argument(&self) -> bool {
+        true
+    }
+
     fn text_input_types_refuse_other_kinds(&self) -> bool {
         true
     }
