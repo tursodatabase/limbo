@@ -108,6 +108,7 @@ impl<'a, 'schema> ExprContext<'a, 'schema> {
                 schema.table,
                 self.resolver.schema(),
                 self.resolver.catalog.symbol_table,
+                self.resolver.catalog.dialect.as_ref(),
             );
         }
         TypeEnv::new(self.tables.tables, self.resolver)

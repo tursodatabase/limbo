@@ -9,7 +9,7 @@ use crate::ast;
 
 use super::custom_type_operators::find_operator_call;
 use super::get_expr_affinity;
-use crate::dialect::{CastSource, EngineType, OperandType, TypeIdentity, TypeRef};
+use crate::dialect::{CastSource, Dialect, EngineType, OperandType, TypeIdentity, TypeRef};
 use crate::function::{AggFunc, Func, ResultType, ReturnType, ScalarFunc, WindowFunc};
 use crate::schema::{BTreeTable, Column, Schema, Table, TypeDef};
 use crate::sync::Arc;
@@ -242,6 +242,7 @@ pub(crate) enum TypeEnv<'a> {
         table: &'a BTreeTable,
         schema: &'a Schema,
         syms: &'a SymbolTable,
+        dialect: &'a dyn Dialect,
     },
 }
 
@@ -254,11 +255,20 @@ impl<'a> TypeEnv<'a> {
         table: &'a BTreeTable,
         schema: &'a Schema,
         syms: &'a SymbolTable,
+        dialect: &'a dyn Dialect,
     ) -> Self {
         Self::Table {
             table,
             schema,
             syms,
+            dialect,
+        }
+    }
+
+    fn dialect(&self) -> &dyn Dialect {
+        match self {
+            Self::Statement { resolver, .. } => resolver.catalog.dialect.as_ref(),
+            Self::Table { dialect, .. } => *dialect,
         }
     }
 
@@ -337,10 +347,7 @@ impl<'a> TypeEnv<'a> {
 /// dialect.
 pub(crate) fn type_of(expr: &ast::Expr, env: &TypeEnv) -> ExprType {
     let expr = without_wrappers(expr);
-    match env.resolver() {
-        Some(resolver) => resolver.catalog.dialect.type_of(expr, &ExprTyper { env }),
-        None => sqlite_rules(expr, env),
-    }
+    env.dialect().type_of(expr, &ExprTyper { env })
 }
 
 /// What a dialect may ask while it types an expression.
