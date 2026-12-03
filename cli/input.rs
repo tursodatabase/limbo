@@ -240,18 +240,22 @@ impl<'a> ApplyWriter<'a> {
     fn find_stmt_end(buf: &[u8]) -> Option<(usize, usize)> {
         let mut i = 0;
         while i < buf.len() {
-            // Look for ';'
-            if buf[i] == b';' {
-                // Accept ;\n
-                if i + 1 < buf.len() && buf[i + 1] == b'\n' {
-                    return Some((i, 2));
+            match buf[i] {
+                b'\'' | b'"' | b'`' => i = skip_quoted(buf, i, buf[i]),
+                b'[' => i = skip_quoted(buf, i, b']'),
+                b'-' if buf.get(i + 1) == Some(&b'-') => i = skip_line_comment(buf, i + 2),
+                b'/' if buf.get(i + 1) == Some(&b'*') => i = skip_block_comment(buf, i + 2),
+                b';' => {
+                    if buf.get(i + 1) == Some(&b'\n') {
+                        return Some((i, 2));
+                    }
+                    if buf.get(i + 1) == Some(&b'\r') && buf.get(i + 2) == Some(&b'\n') {
+                        return Some((i, 3));
+                    }
+                    i += 1;
                 }
-                // Accept ;\r\n
-                if i + 2 < buf.len() && buf[i + 1] == b'\r' && buf[i + 2] == b'\n' {
-                    return Some((i, 3));
-                }
+                _ => i += 1,
             }
-            i += 1;
         }
         None
     }
@@ -303,6 +307,41 @@ impl<'a> ApplyWriter<'a> {
         }
         Ok(())
     }
+}
+
+fn skip_quoted(buf: &[u8], start: usize, close: u8) -> usize {
+    let doubled_escape = buf[start] == close;
+    let mut i = start + 1;
+    while i < buf.len() {
+        if buf[i] == close {
+            if doubled_escape && buf.get(i + 1) == Some(&close) {
+                i += 2;
+            } else {
+                return i + 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    buf.len()
+}
+
+fn skip_line_comment(buf: &[u8], start: usize) -> usize {
+    match buf[start..].iter().position(|&b| b == b'\n') {
+        Some(pos) => start + pos,
+        None => buf.len(),
+    }
+}
+
+fn skip_block_comment(buf: &[u8], start: usize) -> usize {
+    let mut i = start;
+    while i + 1 < buf.len() {
+        if buf[i] == b'*' && buf[i + 1] == b'/' {
+            return i + 2;
+        }
+        i += 1;
+    }
+    buf.len()
 }
 
 impl<'a> Write for ApplyWriter<'a> {
@@ -405,3 +444,62 @@ pub const AFTER_HELP_MSG: &str = r#"Usage Examples:
 Note:
 - All SQL commands must end with a semicolon (;).
 - Special commands start with a dot (.) and are not required to end with a semicolon."#;
+
+#[cfg(test)]
+mod stmt_end_tests {
+    use super::ApplyWriter;
+
+    fn end(buf: &[u8]) -> Option<(usize, usize)> {
+        ApplyWriter::find_stmt_end(buf)
+    }
+
+    #[test]
+    fn plain_statement_end() {
+        let buf = b"SELECT 1;\nSELECT 2;\n";
+        assert_eq!(end(buf), Some((8, 2)));
+    }
+
+    #[test]
+    fn semicolon_newline_inside_string_is_not_a_boundary() {
+        let buf = b"INSERT INTO t VALUES('x;\ny');\n";
+        assert_eq!(end(buf), Some((28, 2)));
+    }
+
+    #[test]
+    fn escaped_quote_inside_string() {
+        let buf = b"INSERT INTO t VALUES('it''s;\nfine');\n";
+        assert_eq!(end(buf), Some((35, 2)));
+    }
+
+    #[test]
+    fn semicolon_newline_inside_quoted_identifier() {
+        let buf = b"SELECT \"a;\nb\" FROM t;\n";
+        assert_eq!(end(buf), Some((20, 2)));
+    }
+
+    #[test]
+    fn semicolon_newline_inside_comments() {
+        let buf = b"SELECT 1 -- a;\nb\n;\n";
+        assert_eq!(end(buf), Some((17, 2)));
+        let buf = b"SELECT /* ;\n */ 1;\n";
+        assert_eq!(end(buf), Some((17, 2)));
+    }
+
+    #[test]
+    fn crlf_terminator() {
+        let buf = b"SELECT 1;\r\n";
+        assert_eq!(end(buf), Some((8, 3)));
+    }
+
+    #[test]
+    fn unterminated_string_hides_terminator() {
+        let buf = b"INSERT INTO t VALUES('x;\n";
+        assert_eq!(end(buf), None);
+    }
+
+    #[test]
+    fn semicolon_without_newline_is_not_a_boundary() {
+        let buf = b"SELECT 1;";
+        assert_eq!(end(buf), None);
+    }
+}
