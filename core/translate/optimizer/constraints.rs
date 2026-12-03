@@ -1455,9 +1455,24 @@ pub fn usable_constraints_for_lhs_mask(
     lhs_mask: &TableMask,
     table_idx: usize,
 ) -> SmallVec<[RangeConstraintRef; 2]> {
-    turso_debug_assert!(refs.is_sorted_by_key(|x| x.index_col_pos));
+    let mut usable = SmallVec::new();
+    fill_usable_constraints_for_lhs_mask(constraints, refs, lhs_mask, table_idx, &mut usable);
+    usable
+}
 
-    let mut usable: SmallVec<[RangeConstraintRef; 2]> = SmallVec::new();
+/// Like [usable_constraints_for_lhs_mask], but it writes the refs into `usable`,
+/// which must be empty. A caller that tries many candidates can use one buffer
+/// for all of them, and the refs are not copied when the function returns.
+pub fn fill_usable_constraints_for_lhs_mask(
+    constraints: &[Constraint],
+    refs: &[ConstraintRef],
+    lhs_mask: &TableMask,
+    table_idx: usize,
+    usable: &mut SmallVec<[RangeConstraintRef; 2]>,
+) {
+    turso_debug_assert!(refs.is_sorted_by_key(|x| x.index_col_pos));
+    turso_debug_assert!(usable.is_empty());
+
     let mut current_required_column_pos = 0;
     for cref in refs.iter() {
         let constraint = &constraints[cref.constraint_vec_pos];
@@ -1566,7 +1581,6 @@ pub fn usable_constraints_for_lhs_mask(
         usable.push(constraint_group);
         current_required_column_pos += 1;
     }
-    usable
 }
 
 pub fn usable_constraints_for_join_order<'a>(

@@ -5,7 +5,9 @@ use crate::casts::{resolve, wraps_negative_integers, CastType};
 use crate::catalog::{pg_type_category, pg_type_name, pg_type_oid};
 use crate::error::sqlstate_error;
 use crate::functions::{built_in_input_error, format_type, undefined_operator_of};
-use crate::pg_type::{built_in_type, type_input, IntegerOperator, IntegerType};
+use crate::pg_type::{
+    built_in_type, type_input, FloatOperator, FloatType, IntegerOperator, IntegerType,
+};
 use turso_core::ast;
 use turso_core::dialect::{
     CastContext, ChosenOperator, EngineType, OperandType, OperatorChoice, OperatorFunction,
@@ -37,7 +39,8 @@ pub(crate) struct Operator {
 ///
 /// 1. An operand has a type that `CHECKED_TYPES` does not name, or has no
 ///    type at all: the engine runs its own operator. The same holds for an
-///    operator that is not a comparison when an operand is json or jsonb.
+///    operator that is not a comparison when an operand is json or jsonb,
+///    but for `jsonb - x`, which `jsonb_operator_choice` decides.
 /// 2. The operator is not a comparison and an operand is of a type in
 ///    `OPERATORS_RUN_BY_CORE`: the operator signatures of that type in core
 ///    decide whether the operator exists. The rows are not asked.
@@ -56,14 +59,22 @@ pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<Oper
     if op == "~~" {
         return choose_like(operands);
     }
+    if let Some(choice) = jsonb_operator_choice(op, operands) {
+        return choice;
+    }
     let Some(types) = checked_operand_types(operands) else {
         return Ok(OperatorChoice::LeftToTheEngine);
     };
+    if op == "||" {
+        if let Some(choice) = concatenate_float(operands) {
+            return Ok(choice);
+        }
+    }
     // FIXME(pg-catalog): `OPERATORS` has the row of `||` for text and bytea only, and none for `@>`, where PostgreSQL has rows for arrays, jsonb and a text next to any non-array type. Until it has them all, the engine runs these operators when no operand is bytea.
     if matches!(op, "||" | "@>") && !has_bytea(&types) {
         return Ok(OperatorChoice::LeftToTheEngine);
     }
-    // FIXME(pg-catalog): `OPERATORS` has the comparisons of jsonb, and no other row that takes a json or jsonb operand, where PostgreSQL has rows such as `jsonb -> text`, `jsonb ? text` and `jsonb - text`. Until it has them all, the engine runs every other operator on an operand of these types.
+    // FIXME(pg-catalog): `OPERATORS` has the comparisons of jsonb and the rows of `jsonb - x`, which `jsonb_operator_choice` decides, and no other row that takes a json or jsonb operand, where PostgreSQL has rows such as `jsonb -> text` and `jsonb ? text`. Until it has them all, the engine runs every other operator on an operand of these types.
     let has_json = types
         .iter()
         .flatten()
@@ -88,7 +99,7 @@ pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<Oper
         | ([_, OperandType::StringLiteral(literal)], [Some(ty), _]) => (literal, ty),
         _ => {
             let choice = implicit_cast_choice(op, &types);
-            return Ok(choice.unwrap_or_else(|| integer_operator_choice(op, &types)));
+            return Ok(choice.unwrap_or_else(|| operator_function_choice(op, &types)));
         }
     };
     let as_oid;
@@ -115,7 +126,7 @@ pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<Oper
     let Some(row) = OPERATORS.iter().find(takes_two) else {
         return Ok(OperatorChoice::LeftToTheEngine);
     };
-    if is_spelling_left_to_the_engine(literal, ty.oid) {
+    if is_spelling_left_to_the_engine(literal, ty) {
         return Ok(OperatorChoice::LeftToTheEngine);
     }
     check_number_literal(literal, ty)?;
@@ -123,7 +134,7 @@ pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<Oper
         id: row.oid,
         operands: vec![ty.cast_to.clone(), ty.cast_to.clone()],
         cast_operands: vec![],
-        function: integer_operator_function(op, &[ty, ty]),
+        function: operator_function(op, &[ty, ty]),
     }))
 }
 
@@ -158,19 +169,45 @@ fn check_enum_operands(op: &str, operands: &[OperandType]) -> Result<()> {
     Err(undefined_operator_of(op, &names))
 }
 
-/// The name of the type of `operand` in an error message.
-fn operand_type_name(operand: &OperandType) -> String {
-    let named =
-        |name: &str| pg_type_oid(name).map_or_else(|| name.to_string(), |oid| format_type(oid, -1));
-    match operand {
-        OperandType::Enum(ty) => turso_pg_parser::quote_identifier(&ty.name),
-        OperandType::Registered(ty) => named(&ty.name),
-        OperandType::Engine { ty, .. } => engine_type_oid(*ty)
-            .map_or_else(|| ty.sql_name().to_string(), |oid| format_type(oid, -1)),
-        OperandType::StringLiteral(_) | OperandType::Untyped | OperandType::Unnamed => {
-            "unknown".to_string()
-        }
+/// FIXME(pg-catalog): PostgreSQL's `||` takes text and any other type (`anynonarray`), and writes the other operand with its output function. This casts a float operand to text when the other operand is a text, and leaves the other operands to the engine. The rows of `||` in pg_operator for `text` with `anynonarray`, and the cast to text of pg_cast, replace this.
+/// The choice of `||` when an operand is a float4 or a float8 next to a text:
+/// the float is written as text with the output function of its type.
+fn concatenate_float(operands: &[OperandType]) -> Option<OperatorChoice> {
+    let [left, right] = operands else {
+        return None;
+    };
+    let is_text = |operand: &OperandType| {
+        matches!(
+            operand,
+            OperandType::StringLiteral(_)
+                | OperandType::Untyped
+                | OperandType::Engine {
+                    ty: EngineType::Text,
+                    array_dimensions: 0,
+                }
+        )
+    };
+    let casts =
+        [left, right].map(|operand| crate::function_choice::registered_float(operand).is_some());
+    let float_next_to_text = match casts {
+        [true, false] => is_text(right),
+        [false, true] => is_text(left),
+        _ => false,
+    };
+    if !float_next_to_text {
+        return None;
     }
+    let text = ast::Type {
+        name: "text".to_string(),
+        size: None,
+        array_dimensions: 0,
+    };
+    Some(OperatorChoice::Chosen(ChosenOperator {
+        id: TEXT_CONCATENATION,
+        operands: vec![text.clone(), text],
+        cast_operands: casts.to_vec(),
+        function: None,
+    }))
 }
 
 /// The choice of `~~`, which is `LIKE`. The engine's own LIKE ignores case and
@@ -208,6 +245,136 @@ fn choose_like(operands: &[OperandType]) -> Result<OperatorChoice> {
             },
         }),
     }))
+}
+
+/// FIXME(pg-catalog): This hand-codes how PostgreSQL resolves `-` with a jsonb left operand (`oper_select_candidate` in parse_oper.c): a string literal or a parameter on the right is text, because PostgreSQL prefers the string category for an operand of unknown type, and a text array, an integer or a text picks the row that takes it. It also hand-codes the oprcode of these rows, jsonb_delete. Operand types for arrays, the implicit casts of pg_cast and the function of each row let `choose_operator` resolve these rows as it resolves the others.
+/// The choice of `jsonb - x`, or `None` when the operator is not `-` with a
+/// jsonb value on the left.
+fn jsonb_operator_choice(op: &str, operands: &[OperandType]) -> Option<Result<OperatorChoice>> {
+    let [left, right] = operands else {
+        return None;
+    };
+    if op != "-" || !is_jsonb(left) {
+        return None;
+    }
+    Some(jsonb_delete_choice(right))
+}
+
+fn is_jsonb(operand: &OperandType) -> bool {
+    matches!(operand, OperandType::Registered(ty)
+        if ty.array_dimensions == 0 && pg_type_oid(&ty.name) == Some(JSONB))
+}
+
+/// The row of `jsonb - right`, which `jsonb_delete` runs: text deletes a key,
+/// an integer an element, and a text array several keys. A string literal and
+/// a parameter are read as text. A right operand that no row takes is refused
+/// with 42883.
+fn jsonb_delete_choice(right: &OperandType) -> Result<OperatorChoice> {
+    let (right_oid, cast_right) = match right {
+        OperandType::StringLiteral(_) => (TEXT, false),
+        // FIXME(registered-types): Core gives no type to a parameter and to some function results, such as `count(*)`. Such an operand is cast to text, as PostgreSQL reads a parameter, also one that the server binds as a number. PostgreSQL fails with 42883 for `jsonb - count(*)`, because count(*) is a bigint. A type for each expression replaces this.
+        OperandType::Untyped => (TEXT, true),
+        // FIXME(registered-types): Core gives no type to NULL, to a scalar subquery and to a column of a subquery that reads a table. Such an operand goes to jsonb_delete as it is, and the function chooses by the value what it deletes: an integer deletes an element. PostgreSQL chooses by the type of the operand. A type for each expression replaces this.
+        OperandType::Unnamed => (TEXT, false),
+        other => match jsonb_delete_right_type(other) {
+            Some(oid) => (oid, false),
+            None => {
+                let name = operand_type_name(other);
+                return Err(undefined_operator_of("-", &["jsonb", &name]));
+            }
+        },
+    };
+    let row = OPERATORS
+        .iter()
+        .find(|row| row.name == "-" && row.left == JSONB && row.right == right_oid)
+        .expect("OPERATORS has the rows of jsonb - x");
+    let jsonb = ast::Type {
+        name: "jsonb".to_string(),
+        size: None,
+        array_dimensions: 0,
+    };
+    let right_type = match right_oid {
+        TEXT_ARRAY => ast::Type {
+            name: "text".to_string(),
+            size: None,
+            array_dimensions: 1,
+        },
+        oid => ast::Type {
+            name: pg_type_name(oid)
+                .expect("a row names types of pg_type")
+                .to_string(),
+            size: None,
+            array_dimensions: 0,
+        },
+    };
+    Ok(OperatorChoice::Chosen(ChosenOperator {
+        id: row.oid,
+        operands: vec![jsonb.clone(), right_type],
+        cast_operands: vec![false, cast_right],
+        function: Some(OperatorFunction {
+            name: "jsonb_delete".to_string(),
+            result: jsonb,
+        }),
+    }))
+}
+
+/// The right type of the row of `jsonb - x` that takes `operand`: the type of
+/// a row that the type of `operand` casts to implicitly, such as text for a
+/// varchar, or text[] for an array whose elements cast to text. `None` when no
+/// row takes it.
+fn jsonb_delete_right_type(operand: &OperandType) -> Option<i64> {
+    let (oid, array_dimensions) = operand_oid(operand)?;
+    if array_dimensions > 0 {
+        return implicitly_casts(oid, TEXT).then_some(TEXT_ARRAY);
+    }
+    OPERATORS
+        .iter()
+        .filter(|row| row.name == "-" && row.left == JSONB && row.right != TEXT_ARRAY)
+        .map(|row| row.right)
+        .find(|&right| implicitly_casts(oid, right))
+}
+
+/// The pg_type oid of the type of `operand`, or of its element type, and the
+/// number of its array dimensions.
+fn operand_oid(operand: &OperandType) -> Option<(i64, u32)> {
+    match operand {
+        OperandType::Registered(ty) => Some((pg_type_oid(&ty.name)?, ty.array_dimensions)),
+        OperandType::Engine {
+            ty,
+            array_dimensions,
+        } => Some((engine_type_oid(*ty)?, *array_dimensions)),
+        _ => None,
+    }
+}
+
+/// The name of the type of `operand` in an error, as PostgreSQL writes it. An
+/// array type has one name, whatever the number of its dimensions.
+fn operand_type_name(operand: &OperandType) -> String {
+    let (name, array_dimensions) = match operand {
+        OperandType::Enum(ty) => return turso_pg_parser::quote_identifier(&ty.name),
+        // FIXME(pg-catalog): The engine stores a float4, a float8, a money and a numeric without a type modifier as REAL, so a REAL value can be any of them. Core names this type real in its errors, which is the PostgreSQL name of float4, so this does too. A registered type for each of them gives the PostgreSQL name.
+        OperandType::Engine {
+            ty: EngineType::Real,
+            array_dimensions,
+        } => ("real".to_string(), *array_dimensions),
+        OperandType::Engine {
+            ty,
+            array_dimensions,
+        } => (
+            engine_type_oid(*ty)
+                .map_or_else(|| ty.sql_name().to_string(), |oid| format_type(oid, -1)),
+            *array_dimensions,
+        ),
+        OperandType::Registered(ty) => (
+            pg_type_oid(&ty.name).map_or_else(|| ty.name.clone(), |oid| format_type(oid, -1)),
+            ty.array_dimensions,
+        ),
+        OperandType::StringLiteral(_) | OperandType::Untyped | OperandType::Unnamed => {
+            return "unknown".to_string()
+        }
+    };
+    let brackets = if array_dimensions > 0 { "[]" } else { "" };
+    format!("{name}{brackets}")
 }
 
 fn has_bytea(types: &[Option<Checked>]) -> bool {
@@ -292,13 +459,15 @@ fn bytea_row_choice(row: &Operator) -> OperatorChoice {
     })
 }
 
-/// FIXME(registered-types): The engine casts an operand that is not a string literal only when the choice says so (`cast_operands`), and this says so only for a cast that wraps a negative integer, which is the cast of an integer to oid. The cast of any other operand to the type of the row is left to the engine, which compares the stored numbers. Once the operand casts come from the operator that `id` names, the choice of any operator says so.
+/// FIXME(registered-types): The engine casts an operand that is not a string literal only when the choice says so (`cast_operands`), and this says so for a cast that wraps a negative integer, which is the cast of an integer to oid, and for the cast of a number to a float in the arithmetic of a registered float. The cast of any other operand to the type of the row is left to the engine, which compares the stored numbers. Once the operand casts come from the operator that `id` names, the choice of any operator says so.
 /// PostgreSQL's choice of an operator for operands that no row takes as they
 /// are (`oper_select_candidate` in parse_oper.c): of the rows named `op` that
-/// every operand converts to with an implicit cast, the one that most operands
-/// have the type of. An operand of unknown type is taken to have the type of
-/// the other. A choice is only given when a cast wraps a negative integer,
-/// as an integer next to an oid does, and the operands that it casts are those.
+/// every operand converts to with an implicit cast, the ones that most
+/// operands have the type of, and of those the ones that most operands have
+/// the type of or the preferred type of its category, which is float8 for
+/// numbers. An operand of unknown type is taken to have the type of the
+/// other. A choice is only given when a cast changes an operand, and the
+/// operands that it casts are those.
 fn implicit_cast_choice(op: &str, types: &[Option<Checked>]) -> Option<OperatorChoice> {
     let [left, right] = types else {
         return None;
@@ -310,6 +479,12 @@ fn implicit_cast_choice(op: &str, types: &[Option<Checked>]) -> Option<OperatorC
     };
     let exact_matches =
         |row: &Operator| usize::from(row.left == left_oid) + usize::from(row.right == right_oid);
+    let preferred_matches = |row: &Operator| {
+        [(row.left, left_oid), (row.right, right_oid)]
+            .into_iter()
+            .filter(|(wanted, given)| wanted == given || is_preferred_type(*wanted))
+            .count()
+    };
     let candidates = || {
         OPERATORS.iter().filter(|row| {
             row.name == op
@@ -319,11 +494,21 @@ fn implicit_cast_choice(op: &str, types: &[Option<Checked>]) -> Option<OperatorC
         })
     };
     let most = candidates().map(exact_matches).max()?;
-    let mut best = candidates().filter(|row| exact_matches(row) == most);
+    let tied: Vec<&Operator> = candidates()
+        .filter(|row| exact_matches(row) == most)
+        .collect();
+    let most_preferred = tied.iter().map(|row| preferred_matches(row)).max()?;
+    let mut best = tied
+        .into_iter()
+        .filter(|row| preferred_matches(row) == most_preferred);
     let row = best.next().filter(|_| best.next().is_none())?;
+    let float_arithmetic = is_float_arithmetic(op, types);
+    let casts = |operand: Option<&Checked>, wanted: i64| {
+        casts_wrapping(operand, wanted) || (float_arithmetic && casts_to_float(operand, wanted))
+    };
     let cast_operands = vec![
-        casts_wrapping(left.as_ref(), row.left),
-        casts_wrapping(right.as_ref(), row.right),
+        casts(left.as_ref(), row.left),
+        casts(right.as_ref(), row.right),
     ];
     if !cast_operands.contains(&true) {
         return None;
@@ -343,14 +528,36 @@ fn implicit_cast_choice(op: &str, types: &[Option<Checked>]) -> Option<OperatorC
     }))
 }
 
+/// Whether `op` is an arithmetic operator and an operand is of a registered
+/// float type: the operator then runs a function of the frontend, which takes
+/// operands of the types of its row.
+fn is_float_arithmetic(op: &str, types: &[Option<Checked>]) -> bool {
+    ["+", "-", "*", "/"].contains(&op)
+        && types
+            .iter()
+            .flatten()
+            .any(|ty| ty.engine.is_none() && float_type(ty.oid).is_some())
+}
+
+/// Whether casting the operand to the float type `wanted` gives it the type
+/// that the function of the row takes: an integer or a number that has no
+/// registered type is a float of the engine, and becomes a float4 or a
+/// float8.
+fn casts_to_float(operand: Option<&Checked>, wanted: i64) -> bool {
+    float_type(wanted).is_some()
+        && operand
+            .is_some_and(|operand| operand.engine.is_some() || integer_type(operand.oid).is_some())
+}
+
 /// FIXME(registered-types): Two integers that have no registered type, such as two integers written in the statement or count(*), are left to the engine, because one engine type stands for integer and bigint (see `engine_type_oid`). So `2147483647 + 1` gives 2147483648, where PostgreSQL fails with 22003. A type for an integer literal by its value, and for a function result from prorettype of its pg_proc row, replace this.
 /// The choice of the operator that runs `op` on operands that are all
-/// integers, one of them at least of a registered integer type.
-fn integer_operator_choice(op: &str, types: &[Option<Checked>]) -> OperatorChoice {
+/// integers, one of them at least of a registered integer type, or that are
+/// all of registered float types.
+fn operator_function_choice(op: &str, types: &[Option<Checked>]) -> OperatorChoice {
     let Some(types) = types.iter().map(Option::as_ref).collect::<Option<Vec<_>>>() else {
         return OperatorChoice::LeftToTheEngine;
     };
-    let Some(function) = integer_operator_function(op, &types) else {
+    let Some(function) = operator_function(op, &types) else {
         return OperatorChoice::LeftToTheEngine;
     };
     let oids: Vec<i64> = types.iter().map(|ty| ty.oid).collect();
@@ -362,7 +569,7 @@ fn integer_operator_choice(op: &str, types: &[Option<Checked>]) -> OperatorChoic
     let row = OPERATORS
         .iter()
         .find(takes_these)
-        .expect("an integer operator function is the oprcode of a row");
+        .expect("an operator function is the oprcode of a row");
     OperatorChoice::Chosen(ChosenOperator {
         id: row.oid,
         operands: types.iter().map(|ty| ty.cast_to.clone()).collect(),
@@ -371,27 +578,75 @@ fn integer_operator_choice(op: &str, types: &[Option<Checked>]) -> OperatorChoic
     })
 }
 
+/// The function that runs `op` on operands of exactly these types.
+fn operator_function(op: &str, types: &[&Checked]) -> Option<OperatorFunction> {
+    integer_operator_function(op, types).or_else(|| float_operator_function(op, types))
+}
+
+/// FIXME(registered-types): A float that has no registered type, such as a decimal written in the statement or the result of a function, is left to the engine, because the engine type REAL stands for double precision and numeric. A type for each value replaces this.
+fn float_operator_function(op: &str, types: &[&Checked]) -> Option<OperatorFunction> {
+    if types.iter().any(|ty| ty.engine.is_some()) {
+        return None;
+    }
+    typed_operator_function(types, float_type, |left, right| {
+        let operator = FloatOperator::find(op, left, right)?;
+        Some((
+            operator.function_name(),
+            operator.result().name().to_string(),
+        ))
+    })
+}
+
 fn integer_operator_function(op: &str, types: &[&Checked]) -> Option<OperatorFunction> {
     if types.iter().all(|ty| ty.engine.is_some()) {
         return None;
     }
-    let integer_types = types
+    typed_operator_function(types, integer_type, |left, right| {
+        let operator = IntegerOperator::find(op, left, right)?;
+        Some((
+            operator.function_name(),
+            operator.result().name().to_string(),
+        ))
+    })
+}
+
+/// The function of the row whose operands are the types that
+/// `type_of` finds for `types`. `find` gives the name of the function and the
+/// name of its result type for the left operand (none for a prefix operator)
+/// and the right operand.
+fn typed_operator_function<T>(
+    types: &[&Checked],
+    type_of: fn(i64) -> Option<T>,
+    find: impl Fn(Option<T>, T) -> Option<(String, String)>,
+) -> Option<OperatorFunction>
+where
+    T: Copy,
+{
+    let operand_types = types
         .iter()
-        .map(|ty| integer_type(ty.oid))
+        .map(|ty| type_of(ty.oid))
         .collect::<Option<Vec<_>>>()?;
-    let operator = match integer_types[..] {
-        [right] => IntegerOperator::find(op, None, right),
-        [left, right] => IntegerOperator::find(op, Some(left), right),
+    let (name, result) = match operand_types[..] {
+        [right] => find(None, right),
+        [left, right] => find(Some(left), right),
         _ => None,
     }?;
     Some(OperatorFunction {
-        name: operator.function_name(),
+        name,
         result: ast::Type {
-            name: operator.result().name().to_string(),
+            name: result,
             size: None,
             array_dimensions: 0,
         },
     })
+}
+
+fn float_type(oid: i64) -> Option<FloatType> {
+    match oid {
+        FLOAT4 => Some(FloatType::Float4),
+        FLOAT8 => Some(FloatType::Float8),
+        _ => None,
+    }
 }
 
 fn integer_type(oid: i64) -> Option<IntegerType> {
@@ -416,12 +671,13 @@ fn integer_type(oid: i64) -> Option<IntegerType> {
 ///    operands of that type: each string literal is read as that type.
 /// 4. Otherwise the engine runs its own comparisons.
 ///
-/// Every type of `CHECKED_TYPES` but json, regclass and regtype has a row for
-/// `=` and `<>` with itself, and regclass and regtype take the rows of oid, so
-/// a common type other than json never makes the operator undefined. A list
-/// of json values has no operator, as in PostgreSQL. A string
-/// literal in a list with a regclass is read as a regclass, as PostgreSQL
-/// does, where `=` reads it as an oid.
+/// Every type of `CHECKED_TYPES` but json, regclass, regtype and text[] has a
+/// row for `=` and `<>` with itself, and regclass and regtype take the rows of
+/// oid, so a common type other than json never makes the operator undefined.
+/// A list of json values has no operator, as in PostgreSQL. text[] is listed
+/// only for the row of `jsonb - text[]`, and the rows do not check an array
+/// operand. A string literal in a list with a regclass is read as a regclass,
+/// as PostgreSQL does, where `=` reads it as an oid.
 pub(crate) fn choose_list_operator(
     op: &str,
     operands: &[OperandType],
@@ -464,12 +720,19 @@ pub(crate) fn choose_list_operator(
             _ => None,
         })
         .collect();
-    let mut left_to_the_engine = literals.is_empty();
+    // The numbers of the list that have no registered type are cast to the
+    // common type when it is a float, so `a IN (0.1, 0.2)` for a float4 `a`
+    // compares float4 values, as PostgreSQL does.
+    let casts_to_float: Vec<bool> = types
+        .iter()
+        .map(|operand| casts_to_float(operand.as_ref(), common))
+        .collect();
+    let mut left_to_the_engine = literals.is_empty() && !casts_to_float.contains(&true);
     for literal in literals.iter().filter(|_| is_number) {
         if is_oid_alias(common) {
             continue;
         }
-        if is_spelling_left_to_the_engine(literal, common) {
+        if is_spelling_left_to_the_engine(literal, ty) {
             left_to_the_engine = true;
         } else {
             check_number_literal(literal, ty)?;
@@ -483,7 +746,8 @@ pub(crate) fn choose_list_operator(
         operands: vec![ty.cast_to.clone(); operands.len()],
         cast_operands: types
             .iter()
-            .map(|operand| casts_wrapping(operand.as_ref(), common))
+            .zip(&casts_to_float)
+            .map(|(operand, to_float)| *to_float || casts_wrapping(operand.as_ref(), common))
             .collect(),
         function: None,
     })))
@@ -521,6 +785,31 @@ fn common_type(types: &[Option<i64>]) -> Option<i64> {
         .flatten()
         .all(|&ty| ty == chosen || casts_implicitly(ty, chosen));
     all_cast.then_some(chosen)
+}
+
+/// FIXME(pg-catalog): This finds the common type only when it is a float4 or a float8 and an operand is of a registered float type. The common type of any other operands is left to the engine. The implicit casts of pg_cast and the categories of pg_type decide it for every type.
+/// The common type of operands that include a registered float, when it is a
+/// float4 or a float8, as `select_common_type` finds it: a float4 with
+/// integers and decimals is a float4, and any float8 makes a float8. A REAL of
+/// the engine is taken to be a float8, and a decimal to be a numeric.
+pub(crate) fn common_float_type(operands: &[OperandType]) -> Option<&'static str> {
+    let types = checked_operand_types(operands)?;
+    if !types
+        .iter()
+        .flatten()
+        .any(|ty| ty.engine.is_none() && float_type(ty.oid).is_some())
+    {
+        return None;
+    }
+    let oids: Vec<Option<i64>> = types
+        .iter()
+        .map(|ty| ty.as_ref().map(|ty| ty.oid))
+        .collect();
+    match common_type(&oids)? {
+        FLOAT4 => Some("float4"),
+        FLOAT8 => Some("float8"),
+        _ => None,
+    }
 }
 
 fn casts_implicitly(from: i64, to: i64) -> bool {
@@ -573,15 +862,16 @@ fn is_run_by_core(op: &str, types: &[Option<Checked>]) -> bool {
 /// FIXME(registered-types): The engine stores numeric and double precision both as REAL, and cannot hold NaN or an exponent past a double, so these spellings are compared as text and give false. Once numeric is a registered type with its own storage, the input function of the type reads every spelling and this function goes away.
 /// Whether `literal` is a value of the type `oid` that PostgreSQL reads but
 /// the engine cannot store or the input check here does not know. The integer
-/// types and oid read every spelling themselves. For a real, a double precision or a
-/// numeric it is a number in the hex, octal or binary spelling or with
-/// underscores between digits, NaN and the infinities, and a number with an
-/// exponent past the range of a double, which a numeric holds. The engine
-/// names a numeric REAL, like a double precision, so that exponent is not
-/// refused for either. The operator is left to the engine for these, as for
-/// any literal.
-fn is_spelling_left_to_the_engine(literal: &str, oid: i64) -> bool {
-    if [INT2, INT4, INT8, OID].contains(&oid) {
+/// types and oid, and a registered float4 or float8, read every spelling
+/// themselves. For a numeric it is a number in the hex, octal or binary
+/// spelling or with underscores between digits, NaN and the infinities, and a
+/// number with an exponent past the range of a double, which a numeric holds.
+/// The engine names a numeric REAL, so that exponent is not refused. The
+/// operator is left to the engine for these, as for any literal.
+fn is_spelling_left_to_the_engine(literal: &str, ty: &Checked) -> bool {
+    let oid = ty.oid;
+    let is_registered_float = ty.engine.is_none() && [FLOAT4, FLOAT8].contains(&oid);
+    if [INT2, INT4, INT8, OID].contains(&oid) || is_registered_float {
         return false;
     }
     let text = literal.trim();
@@ -775,8 +1065,9 @@ fn check_operator(op: &str, types: &[Option<i64>]) -> Result<()> {
 /// have none either: they take the operators of oid. Json has no rows,
 /// because PostgreSQL has no comparison of json: a comparison with a json
 /// operand finds no operator. Only the comparisons of json and jsonb are
-/// decided.
-const CHECKED_TYPES: [i64; 20] = [
+/// decided here, and `jsonb - x` in `jsonb_operator_choice`. text[] is listed
+/// for the row of `jsonb - text[]`.
+const CHECKED_TYPES: [i64; 21] = [
     BOOL,
     BYTEA,
     NAME,
@@ -797,6 +1088,7 @@ const CHECKED_TYPES: [i64; 20] = [
     UUID,
     JSON,
     JSONB,
+    TEXT_ARRAY,
 ];
 
 /// FIXME(pg-catalog): This hand-codes the implicit casts of pg_cast, which is not filled yet: a type is taken to cast implicitly to every type of its typcategory, and so varchar, which has no operators of its own, to text. A lookup in a pg_cast table replaces this.
@@ -843,6 +1135,12 @@ fn casts_wrapping(operand: Option<&Checked>, wanted: i64) -> bool {
     cast_type_of(wanted).is_some_and(|target| wraps_negative_integers(source, target))
 }
 
+/// Whether the type `oid` is the preferred type of its category (`typispreferred`
+/// of its pg_type row).
+fn is_preferred_type(oid: i64) -> bool {
+    crate::pg_type::built_in_type(oid).is_some_and(|ty| ty.is_preferred)
+}
+
 fn cast_type_of(oid: i64) -> Option<CastType> {
     CastType::from_name(pg_type_name(oid)?)
 }
@@ -870,6 +1168,7 @@ const INT2: i64 = 21;
 const INT4: i64 = 23;
 const NAME: i64 = 19;
 const TEXT: i64 = 25;
+const TEXT_CONCATENATION: i64 = 654;
 const OID: i64 = 26;
 const JSON: i64 = 114;
 const REGCLASS: i64 = 2205;
@@ -883,6 +1182,7 @@ const NUMERIC: i64 = 1700;
 const UUID: i64 = 2950;
 const JSONB: i64 = 3802;
 const VARCHAR: i64 = 1043;
+const TEXT_ARRAY: i64 = 1009;
 
 macro_rules! operators {
     ($((
@@ -1172,6 +1472,9 @@ pub(crate) const OPERATORS: &[Operator] = operators![
     (3243, ">", JSONB, JSONB, BOOL, 3242, 3244, false, false),
     (3244, "<=", JSONB, JSONB, BOOL, 3245, 3243, false, false),
     (3245, ">=", JSONB, JSONB, BOOL, 3244, 3242, false, false),
+    (3285, "-", JSONB, TEXT, JSONB, 0, 0, false, false),
+    (3286, "-", JSONB, INT4, JSONB, 0, 0, false, false),
+    (3398, "-", JSONB, TEXT_ARRAY, JSONB, 0, 0, false, false),
 ];
 
 #[cfg(test)]

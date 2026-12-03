@@ -18,8 +18,8 @@ use crate::translate::{
     expr::expr_type::{column_type, type_of, type_ordering, ExprType, TypeEnv},
     expr::{
         bind_and_rewrite_expr, emit_stored_column, emit_table_column, translate_condition_expr,
-        translate_expr, unwrap_parens, walk_expr, walk_expr_mut, BindingBehavior,
-        ConditionMetadata, WalkControl,
+        translate_expr, unwrap_parens, walk_expr, walk_expr_mut, BindScope, ConditionMetadata,
+        WalkControl,
     },
     insert::format_unique_violation_desc,
     plan::{ColumnUsedMask, IterationDirection, JoinedTable, Operation, Scan, TableReferences},
@@ -260,7 +260,9 @@ pub fn translate_create_index(
                             col.name
                         );
                     }
-                    if column.type_ordering().is_none() && !type_def.is_sortable() {
+                    if column.type_ordering().is_none()
+                        && !resolver.schema().type_is_sortable(type_def)
+                    {
                         bail_parse_error!(
                             "cannot create index on column '{}' of type '{}': type does not declare OPERATOR '<'",
                             col.name,
@@ -1438,9 +1440,8 @@ fn emit_index_column_value_from_cursor(
         bind_and_rewrite_expr(
             &mut expr,
             Some(table_references),
-            None,
+            &BindScope::default(),
             resolver,
-            BindingBehavior::ResultColumnsNotAllowed,
         )?;
         let self_table_context = SelfTableContext::ForSelect {
             table_ref_id,

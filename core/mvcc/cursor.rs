@@ -2,6 +2,7 @@ use crate::alloc::{ConcurrentAllocator, TursoAllocator};
 use crate::skiplist::{comparator::BasicComparator, map::Entry};
 use crate::turso_assert;
 use crate::types::IOResultOr;
+use turso_macros::spec;
 
 use crate::mvcc::clock::LogicalClock;
 use crate::mvcc::database::{
@@ -793,6 +794,14 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         Ok(())
     }
 
+    #[spec(
+        ensures: |out| match out {
+            Ok(IOResult::Done(NextRowidResult::Next { new_rowid, .. })) => {
+                !self.db.table_rowid_has_live_version(self.table_id, *new_rowid)
+            }
+            _ => true,
+        },
+    )]
     pub fn start_new_rowid(&mut self) -> IOResultOr<NextRowidResult> {
         tracing::trace!("start_new_rowid");
 
@@ -841,6 +850,12 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
 
     /// Allocate the next rowid from the (already initialized) allocator.
     /// Must be called while holding the allocator lock.
+    #[spec(
+        ensures: |out| match out {
+            Some((rowid, _)) => !self.db.table_rowid_has_live_version(self.table_id, *rowid),
+            None => true,
+        },
+    )]
     pub fn allocate_next_rowid(&self) -> Option<(i64, Option<i64>)> {
         let allocator = self.db.get_rowid_allocator(&self.table_id);
         allocator.get_next_rowid()

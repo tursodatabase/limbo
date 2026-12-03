@@ -1433,15 +1433,13 @@ pub fn parse_pragma_bool(expr: &Expr) -> Result<bool> {
 }
 
 /// Extract column name from an expression (e.g., for SELECT clauses).
-/// SQLite's parser keeps no node for parentheses, so `(x)` is named x.
-pub fn extract_column_name_from_expr(expr: impl AsRef<ast::Expr>) -> Option<String> {
-    let expr = expr.as_ref();
-    match crate::translate::expr::unwrap_parens(expr).unwrap_or(expr) {
-        ast::Expr::Id(name) => Some(name.as_str().to_string()),
-        ast::Expr::DoublyQualified(_, _, name) | ast::Expr::Qualified(_, name) => {
-            Some(normalize_ident(name.as_str()))
-        }
-        _ => None,
+/// Like SQLite's sqlite3ColumnsFromExprList(), it looks through parentheses
+/// and COLLATE, so `(x)` and `x COLLATE nocase` are named x.
+pub fn extract_column_name_from_expr(expr: &ast::Expr) -> Option<String> {
+    let name = crate::translate::expr::column_reference_name(expr)?;
+    match crate::translate::expr::skip_parens_and_collate(expr) {
+        ast::Expr::Id(_) => Some(name.as_str().to_string()),
+        _ => Some(normalize_ident(name.as_str())),
     }
 }
 
@@ -2096,14 +2094,26 @@ pub fn validate_select_for_views(
         match expr {
             ast::Expr::FunctionCall {
                 name,
+                args,
                 order_by,
                 filter_over,
                 ..
             } if !order_by.is_empty() && filter_over.over_clause.is_some() => {
-                crate::bail_parse_error!(
-                    "ORDER BY may not be used with non-aggregate {}()",
-                    name.as_str()
-                );
+                // SQLite gives this message for each function. The error
+                // has its own kind when the function is not an aggregate.
+                return match crate::translate::expr::validate_function_tail(
+                    name.as_str(),
+                    args.len(),
+                    filter_over,
+                    true,
+                    &resolver.catalog,
+                ) {
+                    Err(err @ LimboError::InvalidFunctionType { .. }) => Err(err),
+                    _ => Err(LimboError::ParseError(format!(
+                        "ORDER BY may not be used with non-aggregate {}()",
+                        name.as_str()
+                    ))),
+                };
             }
             ast::Expr::Subquery(subquery) | ast::Expr::Exists(subquery) => {
                 visit_select(

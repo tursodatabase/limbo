@@ -41,7 +41,7 @@ use crate::ast::TableInternalId;
 
 use super::emitter::OperationMode;
 use super::expr::expr_type::{query_column_type, type_ordering, ExprType};
-use super::expr::unwrap_parens;
+use super::expr::{skip_parens_and_collate, unwrap_parens};
 
 /// Infer the affinity of a subquery result column from its expression.
 ///
@@ -131,6 +131,10 @@ pub struct ResultSetColumn {
     /// a simple column reference. This preserves the verbatim SQL text
     /// (e.g. "f1+F2") as the column name, matching SQLite behavior.
     pub implicit_column_name: Option<String>,
+    /// The name of a column reference without an alias, as written and
+    /// without its table: `X` in `SELECT t.X`, `rowid` in `SELECT rowid`.
+    /// It names the column in a FROM subquery or a CTE.
+    pub(crate) written_name: Option<String>,
     // TODO: encode which aggregates (e.g. index bitmask of plan.aggregates) are present in this column
     pub contains_aggregates: bool,
     /// The type of this column of a VALUES list, when it is the schema's type
@@ -144,7 +148,46 @@ impl ResultSetColumn {
             return Some(alias);
         }
         // SQLite's parser keeps no node for parentheses, so `(t.x)` is named x.
-        match unwrap_parens(&self.expr).unwrap_or(&self.expr) {
+        self.expr_name(unwrap_parens(&self.expr).unwrap_or(&self.expr), tables)
+    }
+
+    /// The name of the column this result column gives a view or CREATE
+    /// TABLE AS. SQLite's sqlite3ColumnsFromExprList() names it after it resolves
+    /// names: unlike `name`, it also looks through COLLATE, so
+    /// `t.x COLLATE nocase` is named x. The result set itself is named by
+    /// `name`, as SQLite's sqlite3GenerateColumnNames() names it
+    /// `t.x COLLATE nocase`.
+    pub fn output_column_name<'a>(&'a self, tables: &'a TableReferences) -> Option<&'a str> {
+        if let Some(alias) = &self.alias {
+            return Some(alias);
+        }
+        self.expr_name(skip_parens_and_collate(&self.expr), tables)
+    }
+
+    /// The name of the column this result column gives a FROM subquery or a
+    /// CTE. SQLite's sqlite3ColumnsFromExprList() names it before it resolves
+    /// names, so a column reference has its name as written: `rowid` and
+    /// `t.X` are named rowid and X, also when the table has a rowid alias
+    /// column.
+    pub(crate) fn subquery_column_name<'a>(
+        &'a self,
+        tables: &'a TableReferences,
+    ) -> Option<&'a str> {
+        if let Some(name) = self.alias.as_ref().or(self.written_name.as_ref()) {
+            return Some(name);
+        }
+        self.output_column_name(tables)
+    }
+
+    /// The name of `expr`, which is this column's expression or a part of it
+    /// that names the column: the name of a column reference, else
+    /// `implicit_column_name`.
+    fn expr_name<'a>(
+        &'a self,
+        expr: &'a ast::Expr,
+        tables: &'a TableReferences,
+    ) -> Option<&'a str> {
+        match expr {
             ast::Expr::Column {
                 table,
                 column,
@@ -196,13 +239,6 @@ impl ResultSetColumn {
             }
             _ => self.implicit_column_name.as_deref(),
         }
-    }
-
-    /// Returns the column name, falling back to the expression's display form.
-    pub fn name_or_expr(&self, tables: &TableReferences) -> String {
-        self.name(tables)
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| self.expr.to_string())
     }
 
     /// Returns the canonical short type name for this column's affinity,
@@ -1836,21 +1872,6 @@ pub struct OuterQueryReference {
     /// i.e., if the subquery depends on tables T and U,
     /// then both T and U need to be in scope for the subquery to be evaluated.
     pub col_used_mask: ColumnUsedMask,
-    /// Original CTE SELECT AST for re-planning. When a CTE is referenced
-    /// multiple times, each reference needs a fresh plan with unique
-    /// internal_ids to avoid cursor key collisions. Shared, because the outer
-    /// query references are copied into the scope of each nested query.
-    pub cte_select: Option<Arc<ast::Select>>,
-    /// Explicit column names from WITH t(a, b) AS (...) syntax.
-    pub cte_explicit_columns: Vec<String>,
-    /// CTE ID if this is a CTE reference. Used to track CTE reference counts
-    /// for materialization decisions.
-    pub cte_id: Option<usize>,
-    /// When true, this entry is only for CTE definition lookup in subquery
-    /// FROM clauses, not for column resolution. This is set when the CTE
-    /// has been consumed by a FROM clause (with or without an alias), so
-    /// column resolution goes through the joined_table instead.
-    pub cte_definition_only: bool,
     /// Whether the rowid of this table is referenced. Tracked separately from
     /// col_used_mask because rowid is not a real column and setting a fake
     /// column index in col_used_mask could mislead covering index decisions.
@@ -1868,11 +1889,6 @@ impl OuterQueryReference {
     /// Returns the columns of the table that this outer query reference refers to.
     pub fn columns(&self) -> &[Column] {
         self.table.columns()
-    }
-
-    pub fn is_cte_name_in_scope(&self) -> bool {
-        (self.cte_id.is_some() || matches!(self.table, Table::RecursiveCteInput(_)))
-            && self.identifier == self.table.legacy_name()
     }
 
     /// Marks a column as used; used means that the column is referenced in the query.
@@ -2246,38 +2262,8 @@ impl TableReferences {
             .find(|t| t.identifier == identifier)
     }
 
-    /// Returns the CTE with the given name from the nearest enclosing scope.
-    /// Within one scope, a query's own WITH clause comes after the references
-    /// it inherits, so the last match wins.
-    pub fn find_cte_outer_query_ref_by_identifier(
-        &self,
-        identifier: &str,
-    ) -> Option<&OuterQueryReference> {
-        self.outer_query_refs
-            .iter()
-            .rev()
-            .filter(|t| t.identifier == identifier && t.is_cte_name_in_scope())
-            .min_by_key(|t| t.scope_depth)
-    }
-
-    /// Marks the pre-planned [OuterQueryReference] with the given identifier as
-    /// "CTE definition only". This prevents it from being used for column
-    /// resolution while still allowing CTE definition lookup in subquery FROM
-    /// clauses. Called when a CTE is consumed by a FROM clause, since column
-    /// resolution is then handled by the joined_table entry instead.
-    pub fn mark_outer_query_ref_cte_definition_only(&mut self, identifier: &str) {
-        if let Some(outer_ref) = self
-            .outer_query_refs
-            .iter_mut()
-            .find(|t| t.identifier == identifier)
-        {
-            outer_ref.cte_definition_only = true;
-        }
-    }
-
     /// Returns `(internal_id, &Table)` for the table with the given identifier.
-    /// Searches `joined_tables` first, then visible `outer_query_refs`
-    /// (excluding CTE-definition-only entries).
+    /// Searches `joined_tables` first, then `outer_query_refs`.
     pub fn find_table_and_internal_id_by_identifier(
         &self,
         identifier: &str,
@@ -2289,7 +2275,7 @@ impl TableReferences {
             .or_else(|| {
                 self.outer_query_refs
                     .iter()
-                    .find(|t| t.identifier == identifier && !t.cte_definition_only)
+                    .find(|t| t.identifier == identifier)
                     .map(|t| (t.internal_id, &t.table))
             })
     }
@@ -3166,10 +3152,23 @@ impl Operation {
     }
 }
 
+/// How a query names the columns it gives an outer query, when no explicit
+/// column list names them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputColumnNames {
+    /// By [ResultSetColumn::subquery_column_name]: a FROM subquery or a CTE.
+    AsWritten,
+    /// By [ResultSetColumn::output_column_name]: a view. SQLite's
+    /// sqlite3ViewGetColumnNames() names the columns of a view after it
+    /// resolves names, as CREATE TABLE AS does.
+    Resolved,
+}
+
 /// The columns a query gives an outer query, and the type of each.
 pub(super) fn query_output_columns(
     plan: &Plan,
     explicit_columns: Option<&[String]>,
+    names: OutputColumnNames,
     resolver: &Resolver,
 ) -> Result<(alloc::Vec<Column>, alloc::Vec<ExprType>)> {
     let (result_columns, table_references): (&[ResultSetColumn], &TableReferences) = match plan {
@@ -3209,7 +3208,17 @@ pub(super) fn query_output_columns(
         .map(|(column_index, result_column)| {
             let name = explicit_columns
                 .and_then(|names| names.get(column_index).cloned())
-                .or_else(|| result_column.name(table_references).map(String::from));
+                .or_else(|| {
+                    match names {
+                        OutputColumnNames::AsWritten => {
+                            result_column.subquery_column_name(table_references)
+                        }
+                        OutputColumnNames::Resolved => {
+                            result_column.output_column_name(table_references)
+                        }
+                    }
+                    .map(String::from)
+                });
             let affinity = compound_arms
                 .as_ref()
                 .map(|arms| compound_column_affinity(arms, column_index, resolver))
@@ -3265,9 +3274,11 @@ pub(super) fn query_output_columns(
 fn subquery_output_columns(
     plan: &Plan,
     explicit_columns: Option<&[String]>,
+    names: OutputColumnNames,
     resolver: &Resolver,
 ) -> Result<(alloc::Vec<Column>, alloc::Vec<ExprType>)> {
-    let (mut columns, column_types) = query_output_columns(plan, explicit_columns, resolver)?;
+    let (mut columns, column_types) =
+        query_output_columns(plan, explicit_columns, names, resolver)?;
     make_column_names_unique(columns.iter_mut().filter_map(|column| column.name.as_mut()));
     Ok((columns, column_types))
 }
@@ -3326,7 +3337,8 @@ impl JoinedTable {
         resolver: &Resolver,
     ) -> Result<Self> {
         let plan = Plan::Select(Box::new(plan));
-        let (columns, column_types) = subquery_output_columns(&plan, None, resolver)?;
+        let (columns, column_types) =
+            subquery_output_columns(&plan, None, OutputColumnNames::AsWritten, resolver)?;
 
         let table = Table::FromClauseSubquery(Arc::new(FromClauseSubquery {
             name: identifier.clone(),
@@ -3358,6 +3370,7 @@ impl JoinedTable {
 
     /// Creates a new TableReference for a subquery from a Plan (either SelectPlan or CompoundSelect).
     /// If `explicit_columns` is provided, those names override the derived column names from the SELECT.
+    /// `names` says how the derived column names are chosen.
     /// If `cte_id` is provided, this subquery is a CTE reference that can share materialized data.
     /// If `materialize_hint` is true, the CTE was declared with AS MATERIALIZED and should always
     /// be materialized regardless of reference count.
@@ -3368,11 +3381,13 @@ impl JoinedTable {
         join_info: Option<JoinInfo>,
         internal_id: TableInternalId,
         explicit_columns: Option<&[String]>,
+        names: OutputColumnNames,
         cte_id: Option<usize>,
         materialize_hint: bool,
         resolver: &Resolver,
     ) -> Result<Self> {
-        let (columns, column_types) = subquery_output_columns(&plan, explicit_columns, resolver)?;
+        let (columns, column_types) =
+            subquery_output_columns(&plan, explicit_columns, names, resolver)?;
         // Get result columns and table references from the plan
         // materialize_hint is set true for explicit WITH ... AS MATERIALIZED hint.
         // Multi-reference CTEs are also detected at emission time via reference counting,
@@ -3431,8 +3446,12 @@ impl JoinedTable {
         explicit_columns: Option<&[String]>,
         resolver: &Resolver,
     ) -> Result<Self> {
-        let (mut columns, column_types) =
-            subquery_output_columns(query, explicit_columns, resolver)?;
+        let (mut columns, column_types) = subquery_output_columns(
+            query,
+            explicit_columns,
+            OutputColumnNames::AsWritten,
+            resolver,
+        )?;
         // The recursive self-reference reads SQLite's queue table, whose
         // columns have no declared type: comparisons in the recursive term
         // see the stored value without the anchor query's affinity. Only the

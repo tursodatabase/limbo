@@ -81,6 +81,24 @@ impl std::fmt::Display for Conversion {
     }
 }
 
+/// The form of a value of a type that expressions compute with.
+///
+/// FIXME(representation): `Decoded` is temporary. Computing with a decoded
+/// value is a mistake: it makes an expression work on the form that is shown
+/// to the user, and it makes an operator convert the value again. The goal is
+/// that every type is `Encoded`, with INPUT and OUTPUT at the edges, and then
+/// that this enum, DECODE and the `Decoded` code paths are deleted. A type
+/// is `Decoded` only until its callers can read the stored value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Representation {
+    /// The value DECODE gives. Reading a column runs DECODE.
+    #[default]
+    Decoded,
+    /// The stored value. The type has no DECODE, and its OUTPUT writes the
+    /// stored value where a value is shown.
+    Encoded,
+}
+
 /// What a type takes, stores and reads back.
 ///
 /// A column of the type stores a value in three steps. ENCODE turns the value
@@ -151,6 +169,11 @@ pub trait Type: Debug + Send + Sync {
     /// DECODE: turns the stored form into the value that is read.
     fn decode(&self) -> Option<Conversion> {
         None
+    }
+
+    /// The form of a value of the type that expressions compute with.
+    fn representation(&self) -> Representation {
+        Representation::Decoded
     }
 
     /// Turns a value that a CAST to the type takes into a value that a

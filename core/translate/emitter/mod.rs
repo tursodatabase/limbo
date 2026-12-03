@@ -9,9 +9,9 @@ use super::{
         update::emit_program_for_update,
     },
     expr::{
-        bind_and_rewrite_expr, emit_constraint_values_decode, emit_stored_column,
-        emit_table_column, emit_user_facing_column_value, translate_expr_no_constant_opt,
-        walk_expr, BindingBehavior, NoConstantOptReason, WalkControl,
+        bind_and_rewrite_expr, emit_column_expression_form, emit_constraint_values_decode,
+        emit_stored_column, emit_table_column, translate_expr_no_constant_opt, walk_expr,
+        BindScope, NoConstantOptReason, WalkControl,
     },
     group_by::GroupByMetadata,
     main_loop::{LeftJoinMetadata, LoopLabels, RightJoinMetadata, SemiAntiJoinMetadata},
@@ -1342,6 +1342,13 @@ pub fn prepare_cdc_if_necessary(
     let Some(cdc_btree) = turso_cdc_table.btree() else {
         crate::bail_parse_error!("no such table: {}", cdc_table);
     };
+    // A change to a table of an attached database writes its CDC row to the
+    // main database too, so the statement needs a write transaction there. A
+    // change to a table of the main database has recorded that write already,
+    // and a COMMIT record joins the open transaction.
+    if database_id != crate::MAIN_DB_ID {
+        program.begin_write_operation()?;
+    }
     let cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(cdc_btree.clone()));
     program.emit_insn(Insn::OpenWrite {
         cursor_id,
@@ -2195,9 +2202,8 @@ pub(crate) fn emit_index_column_value_old_image(
         bind_and_rewrite_expr(
             &mut expr,
             Some(table_references),
-            None,
+            &BindScope::default(),
             resolver,
-            BindingBehavior::ResultColumnsNotAllowed,
         )?;
 
         let self_table_context = SelfTableContext::ForSelect {
@@ -2371,9 +2377,8 @@ fn emit_check_constraint_bytecode(
             bind_and_rewrite_expr(
                 &mut rewritten_expr,
                 Some(&mut binding_tables),
-                None,
+                &BindScope::default(),
                 resolver,
-                BindingBehavior::ResultColumnsNotAllowed,
             )?;
         }
 
@@ -2546,7 +2551,7 @@ pub(crate) fn with_columns_in_registers<'a>(
         let register =
             if resolver.schema().column_has_decode(column, table.is_strict) && is_read(col_name) {
                 let decoded_reg = program.alloc_register();
-                emit_user_facing_column_value(
+                emit_column_expression_form(
                     program,
                     stored_reg,
                     decoded_reg,

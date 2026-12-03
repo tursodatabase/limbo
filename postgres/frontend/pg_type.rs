@@ -6,6 +6,8 @@
 mod boolean;
 mod bytea;
 mod bytea_functions;
+mod float;
+mod float_operators;
 mod integer;
 mod integer_operators;
 mod json;
@@ -18,6 +20,8 @@ mod uuid;
 mod vector;
 
 pub(crate) use bytea_functions::{bytea_to_int, int_to_bytea, register_bytea_functions};
+pub(crate) use float::convert_float;
+pub(crate) use float_operators::{register_float_operator_functions, FloatOperator, FloatType};
 pub use integer::IntegerType;
 pub(crate) use integer_operators::{register_integer_operator_functions, IntegerOperator};
 pub(crate) use name::name_input;
@@ -198,10 +202,9 @@ pub(crate) static BUILT_IN_TYPES: [BuiltInType; 25] = built_in_types! {
     (114, "json", "U", false, -1, false, "i", "x", 199, ",", Support::Registered(&json::Json), InformationSchemaFacts::None),
     // FIXME(registered-types): cidr: the frontend uses the type that core registers, which does not check its text. A cidr type registered in the frontend, with its INPUT, replaces this.
     (650, "cidr", "I", false, -1, false, "i", "m", 651, ",", Support::NotRegistered(FormatName::Plain("cidr")), InformationSchemaFacts::None),
-    // FIXME(registered-types): float4 is stored as the REAL of the engine, so it keeps the digits of a float8. A float4 type registered in the frontend, with its INPUT, replaces this.
-    (700, "float4", "N", false, 4, true, "i", "p", 1021, ",", Support::NotRegistered(FormatName::Plain("real")), InformationSchemaFacts::Float { precision: 24 }),
-    // FIXME(registered-types): float8 is the REAL of the engine and has no registered type, so it cannot store NaN. A float8 type registered in the frontend, with its INPUT, replaces this.
-    (701, "float8", "N", true, 8, true, "d", "p", 1022, ",", Support::NotRegistered(FormatName::Plain("double precision")), InformationSchemaFacts::Float { precision: 53 }),
+    (700, "float4", "N", false, 4, true, "i", "p", 1021, ",", Support::Registered(&float::Float4), InformationSchemaFacts::Float { precision: 24 }),
+    // FIXME(pg-catalog): A function of a float4 or float8 has no registered result type, so its result is written as a plain REAL. Result types from pg_proc give it the type.
+    (701, "float8", "N", true, 8, true, "d", "p", 1022, ",", Support::Registered(&float::Float8), InformationSchemaFacts::Float { precision: 53 }),
     // FIXME(registered-types): macaddr: the frontend uses the type that core registers, which does not check its text. A macaddr type registered in the frontend, with its INPUT, replaces this.
     (829, "macaddr", "U", false, 6, false, "i", "p", 1040, ",", Support::NotRegistered(FormatName::Plain("macaddr")), InformationSchemaFacts::None),
     // FIXME(registered-types): inet: the frontend uses the type that core registers, which reads text in its ENCODE and has no INPUT. A inet type registered in the frontend, with its INPUT, replaces this.

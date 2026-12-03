@@ -136,9 +136,8 @@ pub fn process_returning_clause(
                 bind_and_rewrite_expr(
                     expr,
                     Some(table_references),
-                    None,
+                    &BindScope::default(),
                     resolver,
-                    BindingBehavior::TryResultColumnsFirst,
                 )?;
 
                 let vec_size = expr_vector_size(expr)?;
@@ -160,13 +159,14 @@ pub fn process_returning_clause(
                     Some(ast::As::ImplicitColumnName(name)) => {
                         (None, Some(name.as_str().to_string()))
                     }
-                    None => (None, None),
+                    Some(ast::As::ReplacedColumnName(_)) | None => (None, None),
                 };
 
                 result_columns.push(ResultSetColumn {
                     expr: expr.as_ref().clone(),
                     alias,
                     implicit_column_name,
+                    written_name: None,
                     contains_aggregates: false,
                     values_condition_type: None,
                 });
@@ -192,6 +192,7 @@ pub fn process_returning_clause(
                         expr: column_expr,
                         alias: column.name.clone(),
                         implicit_column_name: None,
+                        written_name: None,
                         contains_aggregates: false,
                         values_condition_type: None,
                     });
@@ -425,7 +426,7 @@ pub(crate) fn seed_returning_row_image_in_cache<'a>(
         // user-facing value in a fresh register so RETURNING shows decoded
         // results — this is a no-op for regular columns.
         let decoded_reg = program.alloc_register();
-        emit_user_facing_column_value(
+        emit_column_expression_form(
             program,
             raw_reg,
             decoded_reg,

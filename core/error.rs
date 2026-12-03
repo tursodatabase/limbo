@@ -103,6 +103,15 @@ pub struct WrongObjectType {
     pub expected: &'static str,
 }
 
+/// A clause of a function call that only an aggregate or a window function
+/// takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AggregateClause {
+    OrderBy,
+    Filter,
+    Over,
+}
+
 #[derive(Debug, Clone, Error, miette::Diagnostic)]
 pub enum LimboError {
     #[error("Corrupt database: {0}")]
@@ -131,6 +140,14 @@ pub enum LimboError {
     /// is the one that SQLite gives.
     #[error("{0}")]
     UndefinedColumn(String),
+    /// A call gives function `name` a clause that a function of its type
+    /// does not take, such as ORDER BY to a function that is not an
+    /// aggregate. The message is the one that SQLite gives.
+    #[error("{}", invalid_function_type_message(.name, .clause))]
+    InvalidFunctionType {
+        name: String,
+        clause: AggregateClause,
+    },
     /// Boxed: the parser error is ~96 bytes inline and would dominate
     /// `LimboError`'s size, which rides in every hot-path `Result`.
     #[error(transparent)]
@@ -360,6 +377,16 @@ impl LimboError {
             _ => return self.sqlite_result_code(),
         };
         code as i32
+    }
+}
+
+fn invalid_function_type_message(name: &str, clause: &AggregateClause) -> String {
+    match clause {
+        AggregateClause::OrderBy => {
+            format!("ORDER BY may not be used with non-aggregate {name}()")
+        }
+        AggregateClause::Filter => format!("FILTER may not be used with non-aggregate {name}()"),
+        AggregateClause::Over => format!("{name}() may not be used as a window function"),
     }
 }
 

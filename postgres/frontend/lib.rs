@@ -11,6 +11,7 @@ mod deparse;
 mod descriptions;
 mod enum_labels;
 mod error;
+mod function_choice;
 mod functions;
 mod open;
 mod operators;

@@ -1,0 +1,50 @@
+# Which names a subquery can read from the queries around it. SQLite and
+# PostgreSQL differ here; each test is the PostgreSQL rule.
+
+@database :memory:
+
+setup outer_and_inner {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1), (2), (3);
+    CREATE TABLE u (c int);
+    INSERT INTO u VALUES (10), (20);
+}
+
+# SQLite binds a subquery's ORDER BY without the enclosing queries.
+@setup outer_and_inner
+test subquery-order-by-reads-an-outer-column {
+    SELECT (SELECT c FROM u ORDER BY t.a, c LIMIT 1) FROM t ORDER BY a;
+}
+expect {
+    10
+    10
+    10
+}
+
+# SQLite binds a CTE body where a FROM clause names the CTE. PostgreSQL binds
+# it where the WITH clause is, so it cannot read the queries in between.
+@setup outer_and_inner
+test cte-body-cannot-read-the-query-around-its-use {
+    WITH c AS (SELECT a) SELECT (SELECT a FROM c) FROM t;
+}
+@sqlstate 42703
+expect error {
+}
+
+@setup outer_and_inner
+test cte-body-reads-the-query-around-its-with-clause {
+    SELECT (WITH c AS (SELECT a) SELECT a FROM c) FROM t ORDER BY a;
+}
+expect {
+    1
+    2
+    3
+}
+
+@setup outer_and_inner
+test cte-body-cannot-read-a-query-between-its-with-clause-and-its-use {
+    SELECT (WITH c AS (SELECT c) SELECT (SELECT c FROM c) FROM u LIMIT 1) FROM t;
+}
+@sqlstate 42703
+expect error {
+}

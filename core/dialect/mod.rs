@@ -368,6 +368,15 @@ pub trait Dialect: Send + Sync + 'static {
         false
     }
 
+    /// Whether a qualified name such as `x.y`, where no table in scope is
+    /// named `x`, is reported as a missing table instead of a missing column.
+    ///
+    /// SQLite reports "no such column: x.y" (lookupName). PostgreSQL reports
+    /// a missing FROM-clause entry for `x`, which is an undefined table.
+    fn unknown_qualifier_is_missing_table(&self) -> bool {
+        false
+    }
+
     /// Whether a sequence named without a schema in an expression stored in
     /// the schema is bound to the schema it is found in when the expression
     /// is created.
@@ -571,6 +580,32 @@ pub trait Dialect: Send + Sync + 'static {
         false
     }
 
+    /// Whether the body of a CTE can name the columns of the queries around
+    /// the FROM clause that uses the CTE.
+    ///
+    /// SQLite binds the body where a FROM clause names the CTE (select.c,
+    /// resolveFromTermToCte), so in
+    /// `WITH c AS (SELECT a) SELECT (SELECT a FROM c) FROM t` the body reads
+    /// `t.a`. PostgreSQL binds the body where the WITH clause is: it sees
+    /// only the queries around the query that has the WITH clause, and
+    /// PostgreSQL 18 reports that `a` does not exist (42703).
+    fn cte_body_sees_queries_around_its_use(&self) -> bool {
+        true
+    }
+
+    /// Whether a name in a subquery can be a result alias of an enclosing
+    /// query.
+    ///
+    /// SQLite searches the result aliases of each enclosing query after its
+    /// tables (resolve.c, lookupName), so
+    /// `SELECT a AS x FROM t WHERE EXISTS (SELECT 1 WHERE x > 1)` reads `t.a`.
+    /// In PostgreSQL a result alias is not a column of any scope. Only an
+    /// ORDER BY or GROUP BY term that is a bare name can name it, so
+    /// PostgreSQL 18 reports that `x` does not exist (42703).
+    fn subquery_sees_enclosing_aliases(&self) -> bool {
+        true
+    }
+
     /// How an ORDER BY or DISTINCT ON term is matched to the output columns.
     fn sort_term_matching(&self) -> SortTermMatching {
         SortTermMatching::Sqlite
@@ -675,6 +710,14 @@ pub trait Dialect: Send + Sync + 'static {
         true
     }
 
+    /// Whether CREATE TABLE AS declares a column of a registered type that
+    /// keeps its stored value, such as a float, with the name of the type, as
+    /// PostgreSQL keeps the type of each result column. By default it declares
+    /// the affinity of the expression, as SQLite does.
+    fn ctas_declares_registered_types(&self) -> bool {
+        false
+    }
+
     /// Checks the type of a result column of CREATE TABLE AS or SELECT INTO
     /// before the table is created. `type_name` is the custom type of the
     /// column, or `None` when its type is not known at that point.
@@ -722,6 +765,29 @@ pub trait Dialect: Send + Sync + 'static {
         _operands: &dyn Fn() -> Vec<OperandType>,
     ) -> Result<OperatorChoice> {
         Ok(OperatorChoice::LeftToTheEngine)
+    }
+
+    /// The type that the results of a CASE have in common, which the CASE is
+    /// cast to. `results` gives the types of the results, and is only called by
+    /// a dialect that needs them. A NULL result has no type. `None` leaves the
+    /// type to the engine.
+    fn choose_common_type(
+        &self,
+        _results: &dyn Fn() -> Vec<OperandType>,
+    ) -> Result<Option<ast::Type>> {
+        Ok(None)
+    }
+
+    /// Chooses how the call of function `name` runs, from the types of its
+    /// arguments. `args` gives the types, and is only called by a dialect that
+    /// needs them. An error refuses the call. A function that the dialect does
+    /// not choose runs as the engine runs it, whatever the arguments are.
+    fn choose_function(
+        &self,
+        _name: &str,
+        _args: &dyn Fn() -> Vec<OperandType>,
+    ) -> Result<FunctionChoice> {
+        Ok(FunctionChoice::LeftToTheEngine)
     }
 
     /// Called when a string literal that nothing read is compared with a value
@@ -839,6 +905,31 @@ pub struct OperatorFunction {
     pub name: String,
     /// The type of the value the function returns.
     pub result: ast::Type,
+}
+
+/// What a dialect decided for the call of a function.
+#[derive(Debug, Clone)]
+pub enum FunctionChoice {
+    /// The engine's own rules run the call. SQLite always gives this.
+    LeftToTheEngine,
+    /// The call runs with the changes of the choice.
+    Chosen(ChosenFunction),
+}
+
+/// How a dialect changes the call of a function: the function that runs, and
+/// the type each argument is cast to before the call.
+#[derive(Debug, Clone)]
+pub struct ChosenFunction {
+    /// The function that runs in place of the one that was written, with the
+    /// same arguments. `None` keeps the function.
+    pub function: Option<String>,
+    /// For each argument in order, the type it is cast to, or `None` to leave
+    /// it. Arguments after the last entry are left.
+    pub cast_args: Vec<Option<ast::Type>>,
+    /// The type the call is cast to, which gives the result the type of the
+    /// function that runs. The engine does not ask the dialect about the
+    /// call that it has cast.
+    pub cast_result: Option<ast::Type>,
 }
 
 /// What is known about the type of an operand.
@@ -962,7 +1053,8 @@ pub enum CastDecision {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortTermMatching {
     /// A name anywhere in the term can be an output column name, and the first output
-    /// column with that name is used.
+    /// column with that name is used. A term that is only a name is an output column
+    /// name before it is a table column; in other terms a table column comes first.
     Sqlite,
     /// Only a term that is a bare name can be an output column name, and it is an error
     /// when output columns with different expressions share that name. Every ORDER BY

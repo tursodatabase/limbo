@@ -326,7 +326,7 @@ fn copy_cached_expr_reg(
                 if let Some((_, table)) = referenced_tables.find_table_by_internal_id(*table_ref_id)
                 {
                     if let Some(col) = table.get_column_at(*column) {
-                        emit_user_facing_column_value(
+                        emit_column_expression_form(
                             program,
                             target_register,
                             target_register,
@@ -1082,7 +1082,7 @@ fn emit_custom_type_cast(
         Coerce::WithArgs(&ty_params),
         resolver,
     )?;
-    emit_decode(program, &resolved, reg, resolver)?;
+    emit_expression_form(program, &resolved, reg, resolver)?;
     // The domain's CHECKs see the value after DECODE, as they do on a
     // column of the domain.
     if is_domain {
@@ -2301,7 +2301,7 @@ fn translate_self_table_column_expr(
                 let src_reg = dml_ctx.to_column_reg(*column);
                 let table_column = &table.columns()[*column];
                 if dml_ctx.holds_stored_value(*column) {
-                    emit_user_facing_column_value(
+                    emit_column_expression_form(
                         program,
                         src_reg,
                         target_register,
@@ -2565,7 +2565,7 @@ fn translate_column_expr(
                 // for types without a `<` operator, so the sorter sorts on encoded values,
                 // and in statements that read stored values)
                 if program.flags.decodes_custom_type_columns() {
-                    emit_user_facing_column_value(
+                    emit_column_expression_form(
                         program,
                         target_register,
                         target_register,

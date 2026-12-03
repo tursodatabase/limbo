@@ -62,13 +62,16 @@ pub(crate) fn register_catalog_tables(mut options: OpenOptions) -> OpenOptions {
     options
 }
 
-/// The columns of the catalog `name` of [`CATALOG_TABLES`] that have the type
-/// `name`. Empty for a name that is not one of the catalogs.
-pub(crate) fn name_columns(name: &str) -> &'static [&'static str] {
-    CATALOG_TABLES
+/// The type that the overlay of the catalog `name` of [`CATALOG_TABLES`]
+/// declares for its column `column`, in place of the SQLite type of the
+/// stored table. None when the overlay keeps the SQLite type, and for a name
+/// that is not one of the catalogs.
+pub(crate) fn declared_column_type(name: &str, column: &str) -> Option<&'static str> {
+    let catalog = CATALOG_TABLES
         .iter()
-        .find(|catalog| catalog.name() == name)
-        .map_or(&[], |catalog| catalog.name_columns)
+        .find(|catalog| catalog.name() == name)?;
+    let position = catalog.columns().iter().position(|c| *c == column)?;
+    catalog.declared_types[position]
 }
 
 /// Whether `name` is the name of a catalog of [`CATALOG_TABLES`].
@@ -110,8 +113,9 @@ pub(crate) struct Catalog {
     /// The catalog as core reads its `CREATE TABLE`: its name, its columns
     /// and its rowid.
     table: BTreeTable,
-    /// The columns that have the type `name`.
-    name_columns: &'static [&'static str],
+    /// For each column, the type that the overlay declares in place of the
+    /// SQLite type of `table`, or None to keep the SQLite type.
+    declared_types: Vec<Option<&'static str>>,
     /// The oid of the catalog in `pg_class`, the `tableoid` of its rows.
     table_oid: i64,
     rows: &'static dyn BuiltinRows,
@@ -136,6 +140,13 @@ impl Catalog {
                 panic!("the CREATE TABLE of {} is malformed: {error}", C::NAME)
             });
         let columns = column_names(&table);
+        assert_eq!(
+            C::COLUMN_TYPES.len(),
+            columns.len(),
+            "{} has a type for each column",
+            C::NAME
+        );
+        let declared_types = C::COLUMN_TYPES.iter().map(|ty| declared_type(ty)).collect();
         let key = C::ROWS.key_columns();
         let create_sql = std::iter::once(table.to_sql_as(C::NAME))
             .chain(C::INDEX_SQL.iter().map(|sql| index_sql(sql, C::NAME)))
@@ -162,7 +173,7 @@ impl Catalog {
             .collect();
         Self {
             table,
-            name_columns: C::NAME_COLUMNS,
+            declared_types,
             table_oid: i64::from(C::OID),
             rows: C::ROWS,
             create_sql,
@@ -269,6 +280,20 @@ impl Catalog {
     }
 }
 
+/// The type that the overlay of a catalog declares for a column whose type
+/// is `bki_type` in `postgres.bki`, in place of the SQLite type of the stored
+/// table. None keeps the SQLite type.
+///
+/// A type is here when the overlay gives the values of its columns in the
+/// form of that type. A `name` is text, as the built-in rows and the stored
+/// table hold it, so its values need no change.
+fn declared_type(bki_type: &str) -> Option<&'static str> {
+    match bki_type {
+        "name" => Some("name"),
+        _ => None,
+    }
+}
+
 /// The statement `sql`, a `CREATE TABLE` or `CREATE INDEX` statement that
 /// the generator writes for a catalog.
 ///
@@ -353,16 +378,23 @@ impl std::fmt::Debug for CatalogVTab {
 impl VirtualTableModule for CatalogVTab {
     type Table = Self;
 
-    /// The `CREATE TABLE` statement of the catalog, with the column
-    /// `tableoid` after its columns. A catalog with a `name` column is
-    /// STRICT, so that the column has the type `name`.
+    /// The `CREATE TABLE` statement of the catalog, with the declared type
+    /// of each column and the column `tableoid` after its columns. A
+    /// catalog with a declared type is STRICT, so that its columns have
+    /// these types.
     fn schema(&self, _args: &[Value]) -> Result<String> {
-        let mut create_sql = self.0.table.to_sql();
-        create_sql.truncate(create_sql.len() - 1);
-        for column in self.0.name_columns {
-            create_sql = create_sql.replace(&format!(" {column} TEXT"), &format!(" {column} name"));
+        let mut table = self.0.table.clone();
+        let mut columns = table.columns_mut();
+        for (column, declared) in columns.iter_mut().zip(&self.0.declared_types) {
+            if let Some(ty) = declared {
+                column.ty_str = ty.to_string();
+                column.written_ty_str = None;
+            }
         }
-        let strict = if self.0.name_columns.is_empty() {
+        drop(columns);
+        let mut create_sql = table.to_sql();
+        create_sql.truncate(create_sql.len() - 1);
+        let strict = if self.0.declared_types.iter().all(Option::is_none) {
             ""
         } else {
             " STRICT"
@@ -706,6 +738,30 @@ mod tests {
                 collation.columns().join(", ")
             )
         );
+    }
+
+    /// The overlay declares the `name` columns of a catalog as `name`, and
+    /// keeps the SQLite type of its other columns.
+    #[test]
+    fn the_overlay_declares_the_types_of_the_columns() {
+        let schema = |catalog| CatalogVTab(catalog).schema(&[]).unwrap();
+        assert_eq!(
+            schema(catalog::<PgEnum>()),
+            "CREATE TABLE pg_enum (oid INTEGER PRIMARY KEY, enumtypid INTEGER NOT NULL, \
+             enumsortorder REAL NOT NULL, enumlabel name NOT NULL, \
+             tableoid INTEGER HIDDEN) STRICT"
+        );
+        // pg_description has no column of a declared type, so it is not
+        // STRICT.
+        assert_eq!(
+            schema(catalog::<PgDescription>()),
+            "CREATE TABLE pg_description (objoid INTEGER NOT NULL, \
+             classoid INTEGER NOT NULL, objsubid INTEGER NOT NULL, \
+             description TEXT NOT NULL, tableoid INTEGER HIDDEN)"
+        );
+        assert_eq!(declared_column_type("pg_enum", "enumlabel"), Some("name"));
+        assert_eq!(declared_column_type("pg_enum", "enumtypid"), None);
+        assert_eq!(declared_column_type("pg_type", "typname"), None);
     }
 
     #[test]

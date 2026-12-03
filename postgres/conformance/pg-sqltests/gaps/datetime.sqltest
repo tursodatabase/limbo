@@ -422,7 +422,7 @@ test avg-timestamptz {
 @sqlstate 42883
 expect error {}
 expect @tursopg {
-    2026.0
+    2026
 }
 
 @compat-gap "function:percentile_disc"
@@ -860,7 +860,7 @@ expect error {
     function sum\(date\) does not exist
 }
 expect @tursopg {
-    2020.0
+    2020
 }
 
 @compat-gap "function:avg"
@@ -874,7 +874,7 @@ expect error {
     function avg\(date\) does not exist
 }
 expect @tursopg {
-    2020.0
+    2020
 }
 
 @compat-gap "function:abs"
@@ -886,7 +886,7 @@ expect error {
     function abs\(date\) does not exist
 }
 expect @tursopg {
-    2020.0
+    2020
 }
 
 # length has no date version in PostgreSQL. tursopg applies it to the text
