@@ -291,7 +291,7 @@ fn translate_expr_by_kind(
         ast::Expr::Unary(..) => {
             translate_unary_expr(program, referenced_tables, expr, target_register, resolver)
         }
-        ast::Expr::Variable(_) => translate_variable_expr(program, expr, target_register),
+        ast::Expr::Parameter(_) => translate_parameter_expr(program, expr, target_register),
         ast::Expr::Register { .. } => translate_register_expr(program, expr, target_register),
         // The value that the enclosing query computed for the aggregate. Like
         // SQLite (expr.c:5487, TK_AGG_FUNCTION), an aggregate whose query
@@ -3188,15 +3188,15 @@ fn translate_unary_expr(
 }
 
 #[inline(never)]
-fn translate_variable_expr(
+fn translate_parameter_expr(
     program: &mut ProgramBuilder,
     expr: &ast::Expr,
     target_register: usize,
 ) -> Result<usize> {
-    let ast::Expr::Variable(variable) = expr else {
-        unreachable!("translate_variable_expr expects Expr::Variable");
+    let ast::Expr::Parameter(parameter) = expr else {
+        unreachable!("translate_parameter_expr expects Expr::Parameter");
     };
-    let index = program.register_variable(variable);
+    let index = program.register_parameter(parameter);
     program.emit_insn(Insn::Variable {
         index,
         dest: target_register,

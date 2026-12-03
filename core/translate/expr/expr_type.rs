@@ -346,7 +346,7 @@ pub(crate) fn type_of(expr: &ast::Expr, env: &TypeEnv) -> ExprType {
             column_reference_type(*table, *column, env).unwrap_or_else(|| affinity_type(expr, env))
         }
         ast::Expr::RowId { .. } => ExprType::Builtin(BuiltinType::Integer),
-        ast::Expr::Register { .. } | ast::Expr::Variable(_) => {
+        ast::Expr::Register { .. } | ast::Expr::Parameter(_) => {
             match column_custom_type(expr, env) {
                 Some(ty) => ExprType::Custom {
                     type_def: ty.type_def,
@@ -504,8 +504,8 @@ pub(crate) fn column_custom_type(expr: &ast::Expr, env: &TypeEnv) -> Option<Colu
             custom_type.as_deref()?,
             env.schema(),
         )),
-        ast::Expr::Variable(variable) => Some(ColumnCustomType::from_type_name(
-            variable.custom_type.as_deref()?,
+        ast::Expr::Parameter(parameter) => Some(ColumnCustomType::from_type_name(
+            parameter.custom_type.as_deref()?,
             env.schema(),
         )),
         _ => None,
@@ -1448,7 +1448,7 @@ pub(crate) fn cast_source_of_column_type(column: &Column, schema: &Schema) -> Ca
 /// A parameter has no type of its own, as a string literal has none.
 pub(crate) fn cast_source_of(expr: &ast::Expr, env: &TypeEnv, schema: &Schema) -> CastSource {
     let ty = type_of(expr, env);
-    let is_parameter = matches!(without_wrappers(expr), ast::Expr::Variable(_));
+    let is_parameter = matches!(without_wrappers(expr), ast::Expr::Parameter(_));
     if is_parameter && matches!(ty, ExprType::Builtin(BuiltinType::Any)) {
         return CastSource::Untyped;
     }

@@ -1740,7 +1740,7 @@ fn generate_fk_action_stmt(
         .map(|(i, col)| {
             let value = match action {
                 RefAct::Cascade => {
-                    Expr::Variable(ast::Variable::indexed(fk_param(child_cols.len() + i + 1)))
+                    Expr::Parameter(ast::Parameter::indexed(fk_param(child_cols.len() + i + 1)))
                 }
                 RefAct::SetDefault => fk_ref
                     .child_table
@@ -1785,14 +1785,14 @@ fn build_fk_match_where_clause(
     let mut conditions: Vec<Expr> = Vec::with_capacity(child_cols.len());
 
     for (i, (col, collation)) in child_cols.iter().zip(parent_collations).enumerate() {
-        let parent_key = ast::Variable::for_column(
+        let parent_key = ast::Parameter::for_column(
             fk_param(i + 1),
             None,
             Some(&collation.name()),
             parent_is_rowid[i],
         );
         let cond = Expr::Binary(
-            Box::new(Expr::Variable(parent_key)),
+            Box::new(Expr::Parameter(parent_key)),
             ast::Operator::Equals,
             Box::new(Expr::Id(Name::from_string(col))),
         );

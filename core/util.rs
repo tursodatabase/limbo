@@ -385,16 +385,16 @@ pub fn try_substitute_parameters(
                 filter_over: filter_over.clone(),
             }))
         }
-        Expr::Variable(var) => {
+        Expr::Parameter(parameter) => {
             // Named parameters (:x) are not placeholders; positional ones —
             // bare ? and explicit ?N — are.
-            if !var.is_positional() {
+            if !parameter.is_positional() {
                 return None;
             }
-            let Ok(var) = i32::try_from(var.index.get()) else {
+            let Ok(index) = i32::try_from(parameter.index.get()) else {
                 return None;
             };
-            Some(Box::new(parameters.get(&var)?.clone()))
+            Some(Box::new(parameters.get(&index)?.clone()))
         }
         _ => Some(Box::new(pattern.clone())),
     }
@@ -445,16 +445,16 @@ pub fn try_capture_parameters(pattern: &Expr, query: &Expr) -> Option<HashMap<i3
             }
             Some(captured)
         }
-        (Expr::Variable(var), expr) => {
+        (Expr::Parameter(parameter), expr) => {
             // Named parameters (:x) are not placeholders; positional ones —
             // bare ? and explicit ?N — are.
-            if !var.is_positional() {
+            if !parameter.is_positional() {
                 return None;
             }
-            let Ok(var) = i32::try_from(var.index.get()) else {
+            let Ok(index) = i32::try_from(parameter.index.get()) else {
                 return None;
             };
-            captured.insert(var, expr.clone());
+            captured.insert(index, expr.clone());
             Some(captured)
         }
         (
@@ -773,7 +773,7 @@ fn exprs_match(expr1: &Expr, expr2: &Expr, operands_can_swap: bool) -> bool {
         (Expr::Unary(op1, expr1), Expr::Unary(op2, expr2)) => {
             op1 == op2 && exprs_match(expr1, expr2, operands_can_swap)
         }
-        (Expr::Variable(val), Expr::Variable(val2)) => val == val2,
+        (Expr::Parameter(val), Expr::Parameter(val2)) => val == val2,
         (Expr::Parenthesized(exprs1), Expr::Parenthesized(exprs2)) => {
             exprs1.len() == exprs2.len()
                 && exprs1
@@ -2278,7 +2278,7 @@ pub fn check_expr_references_column(expr: &ast::Expr, col_name_normalized: &str)
 pub mod tests {
     use super::*;
 
-    use crate::ast::{self, Expr, FunctionTail, Literal, Name, Operator::*, Type, Variable};
+    use crate::ast::{self, Expr, FunctionTail, Literal, Name, Operator::*, Parameter, Type};
     use crate::schema::Type as SchemaValueType;
 
     #[test]
@@ -2291,20 +2291,20 @@ pub mod tests {
     }
 
     #[test]
-    fn test_indexed_variable_comparison() {
-        let expr1 = Expr::Variable(Variable::indexed(1u32.try_into().unwrap()));
-        let expr2 = Expr::Variable(Variable::indexed(1u32.try_into().unwrap()));
+    fn test_indexed_parameter_comparison() {
+        let expr1 = Expr::Parameter(Parameter::indexed(1u32.try_into().unwrap()));
+        let expr2 = Expr::Parameter(Parameter::indexed(1u32.try_into().unwrap()));
         assert!(exprs_are_equivalent(&expr1, &expr2));
     }
 
     #[test]
-    fn test_named_variable_comparison() {
-        let expr1 = Expr::Variable(Variable::named(":a".to_string(), 1u32.try_into().unwrap()));
-        let expr2 = Expr::Variable(Variable::named(":a".to_string(), 1u32.try_into().unwrap()));
+    fn test_named_parameter_comparison() {
+        let expr1 = Expr::Parameter(Parameter::named(":a".to_string(), 1u32.try_into().unwrap()));
+        let expr2 = Expr::Parameter(Parameter::named(":a".to_string(), 1u32.try_into().unwrap()));
         assert!(exprs_are_equivalent(&expr1, &expr2));
 
-        let expr1 = Expr::Variable(Variable::named(":a".to_string(), 1u32.try_into().unwrap()));
-        let expr2 = Expr::Variable(Variable::named(":b".to_string(), 2u32.try_into().unwrap()));
+        let expr1 = Expr::Parameter(Parameter::named(":a".to_string(), 1u32.try_into().unwrap()));
+        let expr2 = Expr::Parameter(Parameter::named(":b".to_string(), 2u32.try_into().unwrap()));
         assert!(!exprs_are_equivalent(&expr1, &expr2));
     }
 
@@ -3627,23 +3627,23 @@ pub mod tests {
 
     #[test]
     fn capture_parameters_treats_numbered_markers_as_placeholders() {
-        use crate::ast::{Literal, Variable};
+        use crate::ast::{Literal, Parameter};
         // Index-method patterns use ?N to share one captured argument
         // across several call sites (fts_score/fts_match); a numbered
         // marker carries its "?N" spelling as its name and must still
         // capture. Named parameters are not placeholders.
         let query = Expr::Literal(Literal::String("'x'".to_string()));
 
-        let numbered = Expr::Variable(Variable::numbered(1.try_into().unwrap()));
+        let numbered = Expr::Parameter(Parameter::numbered(1.try_into().unwrap()));
         let captured = try_capture_parameters(&numbered, &query).unwrap();
         assert_eq!(captured.get(&1), Some(&query));
 
-        let anonymous = Expr::Variable(Variable::indexed(1.try_into().unwrap()));
+        let anonymous = Expr::Parameter(Parameter::indexed(1.try_into().unwrap()));
         assert!(try_capture_parameters(&anonymous, &query)
             .unwrap()
             .contains_key(&1));
 
-        let named = Expr::Variable(Variable::named(":x", 1.try_into().unwrap()));
+        let named = Expr::Parameter(Parameter::named(":x", 1.try_into().unwrap()));
         assert!(try_capture_parameters(&named, &query).is_none());
     }
 }

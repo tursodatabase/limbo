@@ -690,8 +690,9 @@ pub enum Expr {
     Subquery(Box<Select>),
     /// Unary expression
     Unary(UnaryOperator, Box<Expr>),
-    /// Parameters
-    Variable(Variable),
+    /// A parameter: a value that the statement gets from outside, such as
+    /// `?1` or `:name`, or a NEW or OLD column in a trigger body.
+    Parameter(Parameter),
     /// Subqueries from e.g. the WHERE clause are planned separately
     /// and their results will be placed in registers or in an ephemeral index
     /// pointed to by this type.
@@ -734,18 +735,18 @@ impl Default for Expr {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct Variable {
+pub struct Parameter {
     pub index: NonZeroU32,
     pub name: Option<Box<str>>,
     /// The custom type of the decoded column value this parameter holds: a
     /// trigger's NEW and OLD columns in its body.
     pub custom_type: Option<Box<Type>>,
-    /// Collation of the source column, if the variable stands for a column
-    /// (trigger NEW/OLD rewrite). Comparisons of the variable use it like
+    /// Collation of the source column, if the parameter stands for a column
+    /// (trigger NEW/OLD rewrite). Comparisons of the parameter use it like
     /// they use a column's collation.
     #[cfg_attr(feature = "serde", serde(default))]
     pub col_collation: Option<Box<str>>,
-    /// True if the variable holds a rowid, such as a trigger's OLD.rowid, or
+    /// True if the parameter holds a rowid, such as a trigger's OLD.rowid, or
     /// NEW.id when id is the INTEGER PRIMARY KEY. Like a rowid column, it has
     /// INTEGER affinity.
     #[cfg_attr(feature = "serde", serde(default))]
@@ -756,7 +757,7 @@ pub struct Variable {
     pub numbered: bool,
 }
 
-impl Variable {
+impl Parameter {
     pub fn indexed(index: NonZeroU32) -> Self {
         Self {
             index,
@@ -780,7 +781,7 @@ impl Variable {
         }
     }
 
-    /// A variable that stands for a column with the given custom type and
+    /// A parameter that stands for a column with the given custom type and
     /// collation, or for the rowid when `is_rowid` is true.
     pub fn for_column(
         index: NonZeroU32,

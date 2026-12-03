@@ -884,7 +884,7 @@ pub(crate) fn check_expr_collation(expr: &Expr, context: &ExprContext<'_, '_>) -
         | Expr::RowId { .. }
         | Expr::Subquery(_)
         | Expr::Unary(..)
-        | Expr::Variable(_) => Ok(()),
+        | Expr::Parameter(_) => Ok(()),
         Expr::Array { .. } | Expr::Subscript { .. } => {
             unreachable!("Array and Subscript are desugared into function calls by the parser")
         }
@@ -1253,7 +1253,7 @@ fn operand_order(ty: &ExprType, schema: &Schema, has_collate: bool) -> Result<Op
 
 /// The collation of one expression, or None when it has none (SQLite's
 /// `sqlite3ExprCollSeq`). A column has its declared collation, BINARY when it
-/// declares none, and so do a register and a variable that stand for a column
+/// declares none, and so do a register and a parameter that stand for a column
 /// (rewritten column references, a trigger's NEW.x and OLD.x). A value an index
 /// method provides in place of an expression it computes has none. CAST and unary `+` pass on the collation of their operand. A
 /// row value has the collation of its first element. Any other expression has
@@ -1279,7 +1279,7 @@ fn expr_collation_if_any(
             register,
             custom_type: _custom_type,
         } => Ok(metadata.register_collation(*register)),
-        Expr::Variable(variable) => variable
+        Expr::Parameter(parameter) => parameter
             .col_collation
             .as_deref()
             .map(|name| catalog.resolve_collation(name))
@@ -1331,7 +1331,7 @@ pub(crate) fn can_have_collation(expr: &Expr) -> bool {
         | Expr::DoublyQualified(..)
         | Expr::Register { .. }
         | Expr::MergedColumn(_) => true,
-        Expr::Variable(variable) => variable.col_collation.is_some(),
+        Expr::Parameter(parameter) => parameter.col_collation.is_some(),
         Expr::Cast { expr, .. } | Expr::Unary(UnaryOperator::Positive, expr) => {
             can_have_collation(expr)
         }
@@ -1437,7 +1437,7 @@ fn for_each_operand<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
         | Expr::Name(_)
         | Expr::Qualified(..)
         | Expr::Subquery(_)
-        | Expr::Variable(_)
+        | Expr::Parameter(_)
         | Expr::Default => {}
     }
 }

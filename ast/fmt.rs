@@ -1235,12 +1235,12 @@ impl WriteSql for Expr {
                 op.write_sql(s, context)?;
                 sub_expr.write_sql(s, context)
             }
-            Self::Variable(var) => {
-                if let Some(name) = var.name.as_deref() {
+            Self::Parameter(parameter) => {
+                if let Some(name) = parameter.name.as_deref() {
                     return s.text(name);
                 }
 
-                let indexed = format!("?{}", var.index.get());
+                let indexed = format!("?{}", parameter.index.get());
                 s.text(indexed.as_str())
             }
             Self::Default => s.keyword("DEFAULT"),

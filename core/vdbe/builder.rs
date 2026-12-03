@@ -806,19 +806,19 @@ macro_rules! emit_explain {
 }
 
 impl ProgramBuilder {
-    /// Register an `ast::Variable` in the parameter list. Returns the
+    /// Register an `ast::Parameter` in the parameter list. Returns the
     /// `NonZeroUsize` index for use in `Insn::Variable`.
-    // Translation registers each variable of a statement two times, and a
-    // multirow INSERT can have thousands of variables.
+    // Translation registers each parameter of a statement two times, and a
+    // multirow INSERT can have thousands of parameters.
     #[inline]
-    pub fn register_variable(&mut self, variable: &ast::Variable) -> NonZeroUsize {
-        let index = usize::try_from(variable.index.get())
-            .expect("u32 variable index must fit into usize")
+    pub fn register_parameter(&mut self, parameter: &ast::Parameter) -> NonZeroUsize {
+        let index = usize::try_from(parameter.index.get())
+            .expect("u32 parameter index must fit into usize")
             .try_into()
-            .expect("variable index must be non-zero");
-        if let Some(name) = variable.name.as_deref() {
+            .expect("parameter index must be non-zero");
+        if let Some(name) = parameter.name.as_deref() {
             self.parameters.push_named_at(name, index);
-        } else if variable.numbered {
+        } else if parameter.numbered {
             self.parameters.push_numbered(index);
         } else {
             self.parameters.push_index(index);
