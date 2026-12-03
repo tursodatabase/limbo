@@ -627,6 +627,19 @@ fn execute_trigger_commands(
     Ok(true)
 }
 
+/// The columns of `table` that the commands of `triggers` assign to NEW.
+pub(crate) fn columns_set_by_triggers(
+    triggers: &[Arc<Trigger>],
+    table: &BTreeTable,
+    dialect: &dyn Dialect,
+) -> Result<ColumnMask> {
+    let mut columns = ColumnMask::default();
+    for trigger in triggers {
+        columns.union_with(&trigger_assigned_columns(trigger, table, dialect)?)?;
+    }
+    Ok(columns)
+}
+
 /// The columns of `table` that the commands of `trigger` assign to NEW.
 pub(crate) fn trigger_assigned_columns(
     trigger: &Trigger,
