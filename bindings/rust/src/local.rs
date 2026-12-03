@@ -1,4 +1,4 @@
-//! Native access to embedded databases and their MVCC replication logs.
+//! Experimental native access to embedded databases and their MVCC replication logs.
 
 use crate::{Builder, Database, Result};
 use std::sync::Arc;

@@ -63,6 +63,8 @@ When the database uses MVCC (`PRAGMA journal_mode = mvcc`), additional rules app
 - No other MVCC transaction may be active on any connection. `VACUUM` returns a busy error if one is found.
 - During the operation the MVCC subsystem is paused so that the rebuilt schema and log can be reconciled atomically.
 
+An in-place `VACUUM` gives the native MVCC log a new generation salt. Reading from a cursor saved before the rebuild returns `SnapshotRequired`. Take a new checkpoint and resume from its cursor. Commit receipts survive the rebuild. An application can write a receipt in any MVCC database, including one opened without native replication.
+
 ## VACUUM INTO
 
 `VACUUM INTO` builds a compacted copy of the database at the given path and leaves the source database untouched. The destination is a fully self-contained database file that can be opened independently.
@@ -81,6 +83,8 @@ When the database uses MVCC (`PRAGMA journal_mode = mvcc`), additional rules app
 <Warning>
 `VACUUM INTO` does not inherit a source's built-in encryption cipher or key. To encrypt the destination, supply both `cipher` and `hexkey` in its `file:` URI. Without them, a source using built-in encryption is exported as an unencrypted database file that can be opened without a key.
 </Warning>
+
+If the source uses MVCC, the copy keeps its commit receipts and starts with its own checkpoint row. If the source previously used MVCC and now uses WAL, the copy preserves the whole `__turso_internal_mvcc_meta` table, including its checkpoint row and receipts. The copy can then switch back to MVCC.
 
 Sources using an external page codec preserve that codec for ordinary copies. Requesting built-in encryption for a copy of a source with an external codec is currently unsupported.
 
