@@ -141,10 +141,10 @@ impl Insn {
     /// Replaces each register, cursor and jump target of the instruction with
     /// the value that `map` gives for it.
     pub fn map_operands(&mut self, map: &mut impl OperandMap) {
-        // One register in a `usize` field.
+        // One register in a `usize` or `u32` field.
         macro_rules! reg {
             ($field:expr, $access:expr) => {
-                *$field = map.reg(*$field, $access)
+                *$field = map.reg(*$field as usize, $access) as _
             };
         }
         // One register in a `u32` field.
@@ -153,18 +153,19 @@ impl Insn {
                 *$field = map.reg(*$field as usize, $access) as u32
             };
         }
-        // One register in an `Option<usize>` field.
+        // One register in an `Option<usize>` or `Option<u32>` field.
         macro_rules! opt_reg {
             ($field:expr, $access:expr) => {
                 if let Some(reg) = $field {
-                    *reg = map.reg(*reg, $access);
+                    *reg = map.reg(*reg as usize, $access) as _;
                 }
             };
         }
-        // A range of registers with its first register in a `usize` field.
+        // A range of registers with its first register in a `usize` or
+        // `u32` field.
         macro_rules! range {
             ($start:expr, $count:expr, $access:expr) => {
-                *$start = map.range(*$start, $count, $access)
+                *$start = map.range(*$start as usize, ($count) as usize, $access) as _
             };
         }
         macro_rules! range32 {
@@ -335,12 +336,20 @@ impl Insn {
             Insn::NotNull { reg, target_pc }
             | Insn::IsNull { reg, target_pc }
             | Insn::IfNeg { reg, target_pc }
-            | Insn::IsType {
+            => {
+                reg!(reg, Read);
+                jump!(target_pc);
+            }
+            Insn::IsType {
                 reg,
+                column,
                 target_pc,
                 value_type: _,
             } => {
                 reg!(reg, Read);
+                if let Some((cursor_id, _)) = column {
+                    cursor!(cursor_id, Use);
+                }
                 jump!(target_pc);
             }
             Insn::IfPos {
@@ -611,11 +620,16 @@ impl Insn {
                 range!(params_reg, *param_count, Read);
             }
             Insn::ArrayEncode { data } => reg!(&mut data.reg, ReadWrite),
-            Insn::ArrayDecode { reg } => reg!(reg, ReadWrite),
+            Insn::ArrayDecode {
+                reg,
+                element_output: _,
+            } => reg!(reg, ReadWrite),
+            Insn::ValueOutput { reg, output: _ } => reg!(reg, ReadWrite),
             Insn::ArrayElement {
                 array_reg,
                 index_reg,
                 dest,
+                subscript: _,
             } => binary!(array_reg, index_reg, dest),
             Insn::ArraySetLowerBound { reg, bound_reg } => {
                 reg!(reg, ReadWrite);
@@ -883,11 +897,16 @@ impl Insn {
                     reg!(delimiter, Read);
                 }
             }
-            Insn::AggFinal { register, func: _ } => reg!(register, ReadWrite),
+            Insn::AggFinal {
+                register,
+                func: _,
+                collation: _,
+            } => reg!(register, ReadWrite),
             Insn::AggValue {
                 acc_reg,
                 dest_reg,
                 func: _,
+                collation: _,
             } => {
                 reg!(acc_reg, Read);
                 reg!(dest_reg, Write);
@@ -1203,19 +1222,11 @@ impl Insn {
                 reg!(saved_outer_reg, Read);
                 reg!(status_reg, Write);
             }
-            Insn::SequenceComputeNext {
-                db: _,
-                namespace: _,
-                seq_name: _,
-                in_value_reg,
-                in_is_called_reg,
-                was_empty_reg,
-                out_value_reg,
-            } => {
-                reg!(in_value_reg, Read);
-                reg!(in_is_called_reg, Read);
-                reg!(was_empty_reg, Read);
-                reg!(out_value_reg, Write);
+            Insn::SequenceComputeNext { data } => {
+                reg!(&mut data.in_value_reg, Read);
+                reg!(&mut data.in_is_called_reg, Read);
+                reg!(&mut data.was_empty_reg, Read);
+                reg!(&mut data.out_value_reg, Write);
             }
             Insn::SetSequenceCurrval {
                 db: _,
@@ -1313,12 +1324,7 @@ impl Insn {
                 jump!(target_pc);
             }
             Insn::IntegrityCk { data } => reg!(&mut data.message_register, Write),
-            Insn::RenameTable {
-                db: _,
-                namespace: _,
-                from: _,
-                to: _,
-            }
+            Insn::RenameTable { data: _ }
             | Insn::DropColumn {
                 db: _,
                 namespace: _,

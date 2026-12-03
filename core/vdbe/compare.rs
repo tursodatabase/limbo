@@ -87,8 +87,8 @@ fn take_subprogram(insn: &mut Insn) -> Option<String> {
     Some(lines.join(" ;; "))
 }
 
-fn canonical_or_exact(insns: &[(Insn, usize)], exact: bool) -> Vec<String> {
-    render(insns.iter().map(|(insn, _)| insn), exact)
+fn canonical_or_exact(insns: &[Insn], exact: bool) -> Vec<String> {
+    render(insns.iter(), exact)
 }
 
 /// Replaces each address in the debug form of an instruction with `0x_`. An
@@ -148,7 +148,7 @@ pub fn first_difference<'a>(
 /// instructions keep their register and cursor numbers. Without it they are
 /// in canonical form.
 #[cfg(feature = "test_helper")]
-pub(crate) fn dump_if_requested(sql: &str, insns: &[(Insn, usize)]) {
+pub(crate) fn dump_if_requested(sql: &str, insns: &[Insn]) {
     use std::{
         fs::File,
         io::Write as _,
