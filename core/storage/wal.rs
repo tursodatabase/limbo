@@ -4497,10 +4497,7 @@ impl Wal for WalFile {
     }
 
     #[instrument(skip_all, level = Level::DEBUG)]
-    // restart_checkpoint_reset_wal_state_handling calls this after the
-    // commit released the write lock.
     #[spec(
-        #[cfg(not(test))]
         requires: [self.holds_write_lock()],
         ensures: [
             |out| out.is_err()
@@ -10469,13 +10466,6 @@ pub mod test {
 
         // Next write should start a new sequence at frame 1.
         commit_user_version(&conn, 1);
-        conn.pager
-            .load()
-            .wal
-            .as_ref()
-            .unwrap()
-            .finish_append_frames_commit()
-            .unwrap();
         let new_max = wal_shared.read().metadata.max_frame.load(Ordering::SeqCst);
         assert_eq!(new_max, 1, "first append after RESTART starts at frame 1");
     }
