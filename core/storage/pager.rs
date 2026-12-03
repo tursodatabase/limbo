@@ -3244,24 +3244,8 @@ impl Pager {
         };
         header.page_size = size;
 
-        let page = Arc::new(Page::new(DatabaseHeader::PAGE_ID as i64));
-        {
-            let inner = page.get();
-            inner.set_buffer(Arc::new(Buffer::new_temporary(size.get() as usize)));
-        }
-
-        page.get_contents().write_database_header(&header);
-        page.set_loaded();
-        page.clear_wal_tag();
-
-        btree_init_page(
-            &page,
-            PageType::TableLeaf,
-            DatabaseHeader::SIZE,
-            (size.get() - header.reserved_space as u32) as usize,
-        );
-
-        self.shared.set_initial_page_1(Some(page));
+        self.shared
+            .set_initial_page_1(Some(empty_schema_page(&header)));
         self.set_page_size(size);
         // Clear dirty pages since this is pre-initialization setup, not a real write transaction.
         // Rebuilding init_page_1 must not leak any stale 4 KiB page-1 image into the first write.
@@ -5909,21 +5893,12 @@ impl Pager {
                 tracing::trace!("allocate_page1(Start)");
                 self.reset_page_size_in_encryption_ctx(self.get_page_size_unchecked());
 
-                let IOResult::Done(mut default_header) = self.with_header(|header| *header)? else {
+                let IOResult::Done(default_header) =
+                    self.with_header(|header| self.initial_header_for_disk(*header))?
+                else {
                     panic!("DB should not be initialized and should not do any IO");
                 };
-
-                turso_assert_eq!(default_header.database_size.get(), 0);
-                default_header.database_size = 1.into();
-
-                // Use cached reserved_space if set (e.g., by sync engine before page allocation),
-                // otherwise fall back to IOContext's encryption/checksum requirements.
-                let reserved_space_bytes = self.get_reserved_space().unwrap_or_else(|| {
-                    let io_ctx = self.io_ctx.read();
-                    io_ctx.get_reserved_space_bytes()
-                });
-                default_header.reserved_space = reserved_space_bytes;
-                self.set_reserved_space(reserved_space_bytes);
+                self.set_reserved_space(default_header.reserved_space);
 
                 turso_assert_eq!(Some(default_header.page_size), self.get_page_size());
 
@@ -5996,6 +5971,17 @@ impl Pager {
         }
     }
 
+    /// The template has no pages yet. The first page on disk counts itself and
+    /// reserves the space required by the pager's configured page layout.
+    pub(crate) fn initial_header_for_disk(&self, mut header: DatabaseHeader) -> DatabaseHeader {
+        turso_assert_eq!(header.database_size.get(), 0);
+        header.database_size = 1.into();
+        header.reserved_space = self
+            .get_reserved_space()
+            .unwrap_or_else(|| self.io_ctx.read().get_reserved_space_bytes());
+        header
+    }
+
     /// Final step of [Pager::allocate_page1]: page 1 is written (and, for
     /// WAL-backed databases, fsync'd) to the main database file; publish it
     /// in the page cache and mark the database initialized.
@@ -6041,6 +6027,9 @@ impl Pager {
         return_if_io!(self.ensure_cache_space());
 
         let header_ref = return_if_io!(HeaderRefMut::from_pager(self));
+        if header_ref.borrow_mut().database_size.get() == 0 {
+            self.recover_empty_mvcc_page_count(&header_ref)?;
+        }
         let header = header_ref.borrow_mut();
 
         loop {
@@ -6278,6 +6267,30 @@ impl Pager {
                 }
             }
         }
+    }
+
+    // Older versions could persist the empty schema page before counting it.
+    // Repair that first-open image inside the transaction that next allocates a page.
+    fn recover_empty_mvcc_page_count(&self, header_ref: &HeaderRefMut) -> Result<()> {
+        let header = *header_ref.borrow_mut();
+        let mvcc = sqlite3_ondisk::RawVersion::from(sqlite3_ondisk::Version::Mvcc);
+        let schema = header_ref.page().get_contents();
+        if header.read_version != mvcc
+            || header.write_version != mvcc
+            || header.freelist_pages.get() != 0
+            || header.freelist_trunk_page.get() != 0
+            || schema.page_type()? != PageType::TableLeaf
+            || schema.cell_count() != 0
+            || self.db_file.size()? != u64::from(header.page_size.get())
+            || self
+                .wal
+                .as_ref()
+                .is_some_and(|wal| wal.get_max_frame() != 0)
+        {
+            crate::bail_corrupt_error!("unexpected zero database page count");
+        }
+        header_ref.borrow_mut().database_size = 1.into();
+        Ok(())
     }
 
     pub fn upsert_page_in_cache(
@@ -6528,26 +6541,21 @@ pub(crate) fn default_page1_with_size(cipher: Option<&CipherMode>, size: PageSiz
         default_header.reserved_space = reserved_space_bytes;
     }
 
-    let page = Arc::new(Page::new(DatabaseHeader::PAGE_ID as i64));
+    empty_schema_page(&default_header)
+}
 
-    {
-        let inner = page.get();
-        inner.set_buffer(Arc::new(Buffer::new_temporary(
-            default_header.page_size.get() as usize,
-        )));
-    }
-
-    page.get_contents().write_database_header(&default_header);
-    page.set_loaded();
-    page.clear_wal_tag();
-
+pub(crate) fn empty_schema_page(header: &DatabaseHeader) -> PageRef {
+    let page = new_loaded_page(
+        DatabaseHeader::PAGE_ID as i64,
+        Buffer::new_temporary_zeroed(header.page_size.get() as usize),
+    );
+    page.get_contents().write_database_header(header);
     btree_init_page(
         &page,
         PageType::TableLeaf,
-        DatabaseHeader::SIZE, // offset of 100 bytes
-        (default_header.page_size.get() - default_header.reserved_space as u32) as usize,
+        DatabaseHeader::SIZE,
+        header.usable_space(),
     );
-
     page
 }
 

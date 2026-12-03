@@ -42,6 +42,98 @@ fn query_rows(conn: &Arc<turso_core::Connection>, sql: &str) -> anyhow::Result<V
     Ok(rows)
 }
 
+#[test]
+fn first_mvcc_open_recovers_after_power_loss_during_database_sync() -> anyhow::Result<()> {
+    let name = "first-mvcc-open.db";
+    let io = Arc::new(UnreliableIo::new());
+    io.arm_crash_on_sync(name);
+    let db = Database::open(
+        io.clone(),
+        name,
+        turso_core::OpenOptions::new(Arc::new(SqliteDialect))
+            .db_opts(DatabaseOpts::new().with_mvcc(true)),
+    )?;
+    let _conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    let snapshot = io
+        .take_crash_snapshot()
+        .expect("first sync of the database");
+    // Only the first database page survived. Its header must count that page.
+    let first_page = &snapshot.files[name];
+    assert_eq!(&first_page[18..20], &[255, 255]); // MVCC read and write versions
+    assert_eq!(u32::from_be_bytes(first_page[28..32].try_into()?), 1);
+    assert_eq!(
+        first_page[20],
+        turso_core::IOContext::default().get_reserved_space_bytes()
+    );
+    let dir = tempfile::tempdir()?;
+    for (file, bytes) in snapshot.files {
+        std::fs::write(dir.path().join(file), bytes)?;
+    }
+    verify_first_write_after_reopen(&dir.path().join(name), DatabaseOpts::new().with_mvcc(true))
+}
+
+#[test]
+fn first_mvcc_open_recovers_an_interrupted_file_from_before_the_fix() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("legacy.db");
+    // Captured by the power-loss test above on d870e0677d, before any user writes.
+    std::fs::write(&path, include_bytes!("mvcc/fixtures/first-mvcc-open.db"))?;
+    std::fs::write(
+        dir.path().join("legacy.db-log"),
+        include_bytes!("mvcc/fixtures/first-mvcc-open.db-log"),
+    )?;
+    verify_first_write_after_reopen(&path, DatabaseOpts::new())
+}
+
+#[test]
+fn first_mvcc_open_only_repairs_a_single_page_file() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("two-pages.db");
+    let page = include_bytes!("mvcc/fixtures/first-mvcc-open.db");
+    let mut image = page.to_vec();
+    image.resize(2 * page.len(), 0);
+    std::fs::write(&path, &image)?;
+    std::fs::write(
+        dir.path().join("two-pages.db-log"),
+        include_bytes!("mvcc/fixtures/first-mvcc-open.db-log"),
+    )?;
+    let result = Database::open_file(
+        Arc::new(turso_core::PlatformIO::new()?),
+        path.to_str().unwrap(),
+        Arc::new(SqliteDialect),
+    );
+    assert!(
+        matches!(&result, Err(turso_core::LimboError::Corrupt(reason)) if reason == "unexpected zero database page count"),
+        "{result:?}"
+    );
+    assert_eq!(std::fs::read(path)?, image);
+    Ok(())
+}
+
+fn verify_first_write_after_reopen(
+    path: &std::path::Path,
+    options: DatabaseOpts,
+) -> anyhow::Result<()> {
+    let io = Arc::new(turso_core::PlatformIO::new()?);
+    let path = path.to_str().unwrap();
+    {
+        let db = Database::open(
+            io.clone(),
+            path,
+            turso_core::OpenOptions::new(Arc::new(SqliteDialect)).db_opts(options),
+        )?;
+        let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+        assert_eq!(query_rows(&conn, "PRAGMA journal_mode")?, ["mvcc"]);
+        conn.execute("CREATE TABLE t(v); INSERT INTO t VALUES (1)")?;
+        conn.close()?;
+    }
+    let db = Database::open_file(io, path, Arc::new(SqliteDialect))?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    assert_eq!(query_rows(&conn, "SELECT v FROM t")?, ["1"]);
+    assert_eq!(query_rows(&conn, "PRAGMA integrity_check")?, ["ok"]);
+    Ok(())
+}
+
 /// Runs the crash scenario under the given `PRAGMA synchronous` mode and
 /// asserts the committed-prefix recovery contract.
 fn run_checkpoint_crash_scenario(sync_pragma: &str) -> anyhow::Result<()> {

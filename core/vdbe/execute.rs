@@ -19680,8 +19680,15 @@ fn op_journal_mode_inner(
                     header.write_version = raw_version;
                 }
 
-                // Save the page reference for writing
-                state.active_op_state.journal_mode().page_ref = Some(header_ref.page().clone());
+                let page = if pager.db_initialized() {
+                    header_ref.page().clone()
+                } else {
+                    // Count page 1 on disk. Keep the in-memory template unallocated so
+                    // PRAGMA page_size can still set the layout before the first write.
+                    let disk_header = pager.initial_header_for_disk(*header_ref.borrow_mut());
+                    crate::storage::pager::empty_schema_page(&disk_header)
+                };
+                state.active_op_state.journal_mode().page_ref = Some(page);
                 // Skip ReadPage and go directly to WritePage
                 state.active_op_state.journal_mode().sub_state = OpJournalModeSubState::WritePage;
             }
