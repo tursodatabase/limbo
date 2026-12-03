@@ -994,12 +994,14 @@ async fn test_dropped_transaction_with_held_rows() -> turso::Result<()> {
 
 #[tokio::test]
 async fn test_dropped_transaction_retries_cleanup_after_active_write() -> turso::Result<()> {
+    use turso::transaction::DropBehavior::{Commit, Rollback};
     let db = Builder::new_local(":memory:").build().await?;
     let conn = db.connect()?;
     conn.execute("CREATE TABLE t(x INTEGER)", ()).await?;
-    for drain_rows in [true, false] {
+    for (behavior, drain_rows) in [(Rollback, true), (Rollback, false), (Commit, true)] {
         conn.execute("DELETE FROM t", ()).await?;
-        let tx = conn.unchecked_transaction().await?;
+        let mut tx = conn.unchecked_transaction().await?;
+        tx.set_drop_behavior(behavior);
         let mut rows = tx
             .query("INSERT INTO t VALUES (1), (2) RETURNING x", ())
             .await?;
@@ -1020,8 +1022,44 @@ async fn test_dropped_transaction_retries_cleanup_after_active_write() -> turso:
             .await?
             .query_row(())
             .await?;
-        assert_eq!(count.get::<i64>(0)?, 1);
+        let expected_count = if behavior == Commit { 3 } else { 1 };
+        assert_eq!(count.get::<i64>(0)?, expected_count);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_dropped_commit_rolls_back_after_deferred_constraint() -> turso::Result<()> {
+    let db = Builder::new_local(":memory:").build().await?;
+    let conn = db.connect()?;
+    let other = conn.clone();
+    conn.execute_batch(
+        "PRAGMA foreign_keys=ON;
+         CREATE TABLE parent(id INTEGER PRIMARY KEY);
+         CREATE TABLE child(id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)",
+    )
+    .await?;
+    let mut tx = conn.unchecked_transaction().await?;
+    tx.execute("INSERT INTO child VALUES (1)", ()).await?;
+    tx.set_drop_behavior(turso::transaction::DropBehavior::Commit);
+    drop(tx);
+
+    let error = other
+        .execute("INSERT INTO parent VALUES (1)", ())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, Error::Constraint(msg) if msg.contains("FOREIGN KEY")),
+        "{error}"
+    );
+    assert!(conn.is_autocommit()?);
+    assert_eq!(other.execute("INSERT INTO parent VALUES (1)", ()).await?, 1);
+    let count = conn
+        .prepare("SELECT count(*) FROM child")
+        .await?
+        .query_row(())
+        .await?;
+    assert_eq!(count.get::<i64>(0)?, 0);
     Ok(())
 }
 

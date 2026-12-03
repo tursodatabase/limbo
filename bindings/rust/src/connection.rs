@@ -427,12 +427,12 @@ impl Connection {
     }
 
     async fn maybe_handle_dangling_tx_without_operation_guard(&self) -> Result<()> {
-        let pending = *self.dangling_tx.lock().unwrap();
-        let Some((generation, behavior)) = pending else {
+        let Some((generation, mut behavior)) = *self.dangling_tx.lock().unwrap() else {
             return Ok(());
         };
         let conn = self.get_inner_connection()?;
-        if !conn.get_auto_commit() && conn.explicit_transaction_generation() == generation {
+        let mut commit_error = None;
+        while !conn.get_auto_commit() && conn.explicit_transaction_generation() == generation {
             let sql = match behavior {
                 DropBehavior::Rollback => "ROLLBACK",
                 DropBehavior::Commit => "COMMIT",
@@ -441,13 +441,29 @@ impl Connection {
                 }
                 DropBehavior::Panic => panic!("Transaction dropped unexpectedly."),
             };
-            self.step_transaction_control(sql, Some(generation)).await?;
+            match self.step_transaction_control(sql, Some(generation)).await {
+                Ok(_) => break,
+                Err(error @ (Error::Constraint(_) | Error::BusySnapshot(_)))
+                    if behavior == DropBehavior::Commit =>
+                {
+                    // This transaction cannot commit. Record the rollback before
+                    // polling it so another call can finish it after cancellation.
+                    let mut current = self.dangling_tx.lock().unwrap();
+                    if *current != Some((generation, behavior)) {
+                        return Err(error);
+                    }
+                    behavior = DropBehavior::Rollback;
+                    *current = Some((generation, behavior));
+                    commit_error = Some(error);
+                }
+                Err(error) => return Err(commit_error.unwrap_or(error)),
+            }
         }
         let mut current = self.dangling_tx.lock().unwrap();
-        if *current == pending {
+        if *current == Some((generation, behavior)) {
             *current = None;
         }
-        Ok(())
+        commit_error.map_or(Ok(()), Err)
     }
 
     async fn execute_without_operation_guard(

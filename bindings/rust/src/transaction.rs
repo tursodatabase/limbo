@@ -40,7 +40,8 @@ pub enum DropBehavior {
     /// Roll back the changes. This is the default.
     Rollback,
 
-    /// Commit the changes.
+    /// Commit the changes. If a constraint or stale snapshot prevents the
+    /// commit, roll back and report the commit error on the next access.
     Commit,
 
     /// Do not commit or roll back changes - this will leave the transaction or
