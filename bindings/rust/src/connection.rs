@@ -8,12 +8,12 @@ use crate::Row;
 use crate::Rows;
 use crate::Statement;
 use std::fmt::Debug;
-use std::sync::atomic::AtomicU8;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::task::Waker;
+use turso_sdk_kit::rsapi::TursoStatusCode;
 pub type Result<T> = std::result::Result<T, Error>;
 
 const EXCLUSIVE_OPERATION: usize = usize::MAX;
@@ -27,27 +27,6 @@ pub(crate) struct ConnectionOperationGuard {
     exclusive: bool,
 }
 
-/// Atomic wrapper for [DropBehavior]
-pub(crate) struct AtomicDropBehavior {
-    inner: AtomicU8,
-}
-
-impl AtomicDropBehavior {
-    fn new(behavior: DropBehavior) -> Self {
-        Self {
-            inner: AtomicU8::new(behavior.into()),
-        }
-    }
-
-    fn load(&self, ordering: Ordering) -> DropBehavior {
-        self.inner.load(ordering).into()
-    }
-
-    pub(crate) fn store(&self, behavior: DropBehavior, ordering: Ordering) {
-        self.inner.store(behavior.into(), ordering);
-    }
-}
-
 // A database connection.
 pub struct Connection {
     /// Inner is an Option so that when a Connection is dropped we can take the inner
@@ -56,14 +35,9 @@ pub struct Connection {
     /// inner connection has been recyled into the connection pool
     inner: Option<Arc<turso_sdk_kit::rsapi::TursoConnection>>,
     pub(crate) transaction_behavior: TransactionBehavior,
-    /// If there is a dangling transaction after it was dropped without being finished,
-    /// [Connection::dangling_tx] will be set to the [DropBehavior] of the dangling transaction,
-    /// and the corresponding action will be taken when a new transaction is requested
-    /// or the connection queries/executes.
-    /// We cannot do this eagerly on Drop because drop is not async.
-    ///
-    /// By default, the value is [DropBehavior::Ignore] which effectively does nothing.
-    pub(crate) dangling_tx: AtomicDropBehavior,
+    // The transaction generation prevents an old Rust handle from acting on a
+    // later BEGIN issued through SQL or a clone of this connection.
+    dangling_tx: Arc<Mutex<Option<(u64, DropBehavior)>>>,
     pub(crate) extra_io: Option<Arc<dyn Fn(Waker) -> Result<()> + Send + Sync>>,
     pub(crate) operation_gate: Arc<ConnectionOperationGate>,
 }
@@ -75,7 +49,7 @@ impl Clone for Connection {
         Self {
             inner: self.inner.clone(),
             transaction_behavior: self.transaction_behavior,
-            dangling_tx: AtomicDropBehavior::new(self.dangling_tx.load(Ordering::SeqCst)),
+            dangling_tx: self.dangling_tx.clone(),
             extra_io: self.extra_io.clone(),
             operation_gate: self.operation_gate.clone(),
         }
@@ -91,7 +65,7 @@ impl Connection {
         let connection = Connection {
             inner: Some(conn),
             transaction_behavior: TransactionBehavior::Deferred,
-            dangling_tx: AtomicDropBehavior::new(DropBehavior::Ignore),
+            dangling_tx: Arc::new(Mutex::new(None)),
             extra_io,
             operation_gate: Arc::new(ConnectionOperationGate::new()),
         };
@@ -99,25 +73,50 @@ impl Connection {
     }
 
     pub(crate) async fn maybe_handle_dangling_tx(&self) -> Result<()> {
-        match self.dangling_tx.load(Ordering::SeqCst) {
-            DropBehavior::Rollback => {
-                let mut stmt = self.prepare("ROLLBACK").await?;
-                stmt.execute(()).await?;
-                self.dangling_tx
-                    .store(DropBehavior::Ignore, Ordering::SeqCst);
-            }
-            DropBehavior::Commit => {
-                let mut stmt = self.prepare("COMMIT").await?;
-                stmt.execute(()).await?;
-                self.dangling_tx
-                    .store(DropBehavior::Ignore, Ordering::SeqCst);
-            }
-            DropBehavior::Ignore => {}
-            DropBehavior::Panic => {
-                panic!("Transaction dropped unexpectedly.");
-            }
+        if self.has_dangling_tx() {
+            let _operation = self.acquire_exclusive_operation()?;
+            self.maybe_handle_dangling_tx_without_operation_guard()
+                .await?;
         }
         Ok(())
+    }
+
+    pub(crate) fn has_dangling_tx(&self) -> bool {
+        self.inner
+            .as_ref()
+            .is_some_and(|conn| !conn.get_auto_commit())
+            && self.dangling_tx.lock().unwrap().is_some()
+    }
+
+    pub(crate) fn defer_transaction(&self, generation: u64, behavior: DropBehavior) {
+        let mut pending = self.dangling_tx.lock().unwrap();
+        if self.inner.as_ref().is_some_and(|conn| {
+            !conn.get_auto_commit() && conn.explicit_transaction_generation() == generation
+        }) {
+            *pending = (behavior != DropBehavior::Ignore).then_some((generation, behavior));
+        }
+    }
+
+    pub(crate) async fn transaction_control(&self, sql: &str, owner: Option<u64>) -> Result<u64> {
+        self.maybe_handle_dangling_tx().await?;
+        let _operation = self.acquire_shared_operation()?;
+        let mut stmt = self.get_inner_connection()?.prepare_single(sql)?;
+        std::future::poll_fn(|cx| {
+            use std::task::Poll;
+            let (status, generation) = stmt.step_transaction_control(owner, Some(cx.waker()))?;
+            match status {
+                TursoStatusCode::Done => Poll::Ready(Ok(generation)),
+                TursoStatusCode::Io => {
+                    stmt.run_io()?;
+                    if let Some(extra_io) = &self.extra_io {
+                        extra_io(cx.waker().clone())?;
+                    }
+                    Poll::Pending
+                }
+                TursoStatusCode::Row => unreachable!("transaction control does not return rows"),
+            }
+        })
+        .await
     }
 
     /// Query the database with SQL.
@@ -409,21 +408,30 @@ impl Connection {
     }
 
     async fn maybe_handle_dangling_tx_without_operation_guard(&self) -> Result<()> {
-        match self.dangling_tx.load(Ordering::SeqCst) {
-            DropBehavior::Rollback => {
-                self.execute_without_operation_guard("ROLLBACK", ()).await?;
-                self.dangling_tx
-                    .store(DropBehavior::Ignore, Ordering::SeqCst);
-            }
-            DropBehavior::Commit => {
-                self.execute_without_operation_guard("COMMIT", ()).await?;
-                self.dangling_tx
-                    .store(DropBehavior::Ignore, Ordering::SeqCst);
-            }
-            DropBehavior::Ignore => {}
-            DropBehavior::Panic => panic!("Transaction dropped unexpectedly."),
+        if let Some(sql) = self.dropped_transaction_sql()? {
+            self.execute_without_operation_guard(sql, ()).await?;
+            *self.dangling_tx.lock().unwrap() = None;
         }
         Ok(())
+    }
+
+    fn dropped_transaction_sql(&self) -> Result<Option<&'static str>> {
+        let mut pending = self.dangling_tx.lock().unwrap();
+        let Some((generation, behavior)) = *pending else {
+            return Ok(None);
+        };
+        let conn = self.get_inner_connection()?;
+        if conn.get_auto_commit() || conn.explicit_transaction_generation() != generation {
+            *pending = None;
+            return Ok(None);
+        }
+        drop(pending);
+        Ok(match behavior {
+            DropBehavior::Rollback => Some("ROLLBACK"),
+            DropBehavior::Commit => Some("COMMIT"),
+            DropBehavior::Ignore => None,
+            DropBehavior::Panic => panic!("Transaction dropped unexpectedly."),
+        })
     }
 
     async fn execute_without_operation_guard(
@@ -582,7 +590,7 @@ impl ConnectionOperationGate {
         loop {
             if state == EXCLUSIVE_OPERATION {
                 return Err(Error::Misuse(
-                    "connection is busy executing a batch".to_string(),
+                    "connection is busy with another operation".to_string(),
                 ));
             }
             match self.state.compare_exchange_weak(

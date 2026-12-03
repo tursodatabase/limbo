@@ -921,6 +921,78 @@ async fn test_transaction_prepared_statement() {
 }
 
 #[tokio::test]
+async fn test_dropped_transaction_on_clones_and_prepared_statements() -> turso::Result<()> {
+    let db = Builder::new_local(":memory:").build().await?;
+    let mut conn = db.connect()?;
+    let other = conn.clone();
+    conn.execute("CREATE TABLE t(x INTEGER)", ()).await?;
+    let mut commit = other.prepare("COMMIT").await?;
+    let mut insert = other
+        .prepare("INSERT INTO t VALUES (2) RETURNING x")
+        .await?;
+    let observer = db.connect()?;
+    let mut count = observer.prepare("SELECT count(*) FROM t").await?;
+
+    let tx = conn.transaction().await?;
+    tx.execute("INSERT INTO t VALUES (1)", ()).await?;
+    drop(tx);
+    assert!(commit.execute(()).await.is_err());
+    assert_eq!(count.query_row(()).await?.get::<i64>(0)?, 0);
+
+    let tx = conn.transaction().await?;
+    tx.execute("INSERT INTO t VALUES (1)", ()).await?;
+    let mut pending = commit.query(()).await?;
+    drop(tx);
+    assert!(pending.next().await.is_err());
+    assert_eq!(count.query_row(()).await?.get::<i64>(0)?, 0);
+
+    let tx = conn.transaction().await?;
+    tx.execute("INSERT INTO t VALUES (1)", ()).await?;
+    drop(tx);
+    assert_eq!(insert.query_row(()).await?.get::<i64>(0)?, 2);
+    assert_eq!(count.query_row(()).await?.get::<i64>(0)?, 1);
+
+    let mut tx = conn.transaction().await?;
+    tx.execute("INSERT INTO t VALUES (3)", ()).await?;
+    tx.set_drop_behavior(turso::transaction::DropBehavior::Commit);
+    drop(tx);
+    other.execute("SELECT 1", ()).await?;
+    assert_eq!(count.query_row(()).await?.get::<i64>(0)?, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_dropped_transaction_cannot_end_a_new_transaction() -> turso::Result<()> {
+    let db = Builder::new_local(":memory:").build().await?;
+    let mut conn = db.connect()?;
+    let mut other = conn.clone();
+    conn.execute("CREATE TABLE t(x INTEGER)", ()).await?;
+
+    let old = conn.transaction().await?;
+    old.execute("ROLLBACK", ()).await?;
+    let active = other.transaction().await?;
+    active.execute("INSERT INTO t VALUES (1)", ()).await?;
+    drop(old);
+    conn.execute("SELECT 1", ()).await?;
+    active.commit().await?;
+
+    let old = conn.transaction().await?;
+    old.execute("ROLLBACK", ()).await?;
+    other.execute("BEGIN", ()).await?;
+    other.execute("INSERT INTO t VALUES (2)", ()).await?;
+    assert!(old.commit().await.is_err());
+    other.execute("COMMIT", ()).await?;
+    let row = db
+        .connect()?
+        .prepare("SELECT sum(x) FROM t")
+        .await?
+        .query_row(())
+        .await?;
+    assert_eq!(row.get::<i64>(0)?, 3);
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_row_get_value_out_of_bounds() {
     let db = Builder::new_local(":memory:").build().await.unwrap();
     let conn = db.connect().unwrap();

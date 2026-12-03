@@ -8,12 +8,14 @@ use std::future::Future;
 pub struct Rows {
     inner: Statement,
     _operation_guard: Option<ConnectionOperationGuard>,
+    first_step: bool,
 }
 
 impl Rows {
     pub(crate) fn new(inner: Statement, operation_guard: Option<ConnectionOperationGuard>) -> Self {
         Self {
             inner,
+            first_step: operation_guard.is_some(),
             _operation_guard: operation_guard,
         }
     }
@@ -45,6 +47,18 @@ impl Rows {
 
     /// Fetch the next row of this result set.
     pub async fn next(&mut self) -> Result<Option<Row>> {
+        // query() binds parameters. The transaction can be dropped before this
+        // first call actually executes the SQL, including a prepared COMMIT.
+        if self.first_step {
+            if self.inner.conn.has_dangling_tx() {
+                self._operation_guard.take();
+                self.inner.conn.maybe_handle_dangling_tx().await?;
+            }
+            if self._operation_guard.is_none() {
+                self._operation_guard = Some(self.inner.conn.acquire_shared_operation()?);
+            }
+            self.first_step = false;
+        }
         struct Next {
             columns: usize,
             stmt: Statement,
