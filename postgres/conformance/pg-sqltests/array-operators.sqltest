@@ -15,3 +15,15 @@ test array-array-literal {
 expect {
     t|t|f
 }
+
+# Core chooses the function of @> in an index expression as it does in a
+# query, so an index on @> of an array still compares arrays.
+test array-contains-in-index-expression {
+    CREATE TABLE tagged_in_index (id int PRIMARY KEY, tags text[]);
+    CREATE INDEX tagged_in_index_red ON tagged_in_index ((tags @> '{red}'));
+    INSERT INTO tagged_in_index VALUES (1, '{red,green}'), (2, '{blue}');
+    SELECT id FROM tagged_in_index WHERE tags @> '{red}';
+}
+expect {
+    1
+}
