@@ -26,7 +26,7 @@ use std::sync::Arc;
 
 use turso_core::alloc::TryClone;
 use turso_core::ast;
-use turso_core::namespace::NamespaceId;
+use turso_core::namespace::{NamespaceId, NamespaceRef};
 use turso_core::schema::{
     is_user_relation_name, BTreeTable, RelationKind, Schema, UniqueSet, SQLITE_SEQUENCE_TABLE_NAME,
 };
@@ -41,14 +41,17 @@ use turso_core::{
 };
 
 use turso_core::MAIN_DB_ID;
+use turso_pg_parser::quote_identifier;
 use turso_pg_parser::sqlstate::{
-    SQLSTATE_DUPLICATE_OBJECT, SQLSTATE_DUPLICATE_TABLE, SQLSTATE_FEATURE_NOT_SUPPORTED,
-    SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INVALID_GRANT_OPERATION,
-    SQLSTATE_READ_ONLY_SQL_TRANSACTION, SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNDEFINED_TABLE,
+    SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST, SQLSTATE_DUPLICATE_OBJECT, SQLSTATE_DUPLICATE_TABLE,
+    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE,
+    SQLSTATE_INVALID_GRANT_OPERATION, SQLSTATE_READ_ONLY_SQL_TRANSACTION,
+    SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNDEFINED_TABLE,
 };
 
 use crate::acl::{Acl, Privileges, PUBLIC_OID};
 use crate::auth_members::role_does_not_exist;
+use crate::catalog::PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX;
 use crate::catalog::{engine_role_by_name, role_oid, role_oid_by_name};
 use crate::descriptions::{emit_delete_comments, Dropped};
 use crate::error::{not_supported, sqlstate_error, sqlstate_error_with_hint};
@@ -901,6 +904,44 @@ pub(crate) fn row_security_policies<'a>(
 pub(crate) struct PostgresCatalog;
 
 impl Catalog for PostgresCatalog {
+    fn constraint_index_drop_error(
+        &self,
+        schema: &Schema,
+        namespace: NamespaceId,
+        name: &str,
+        search_order: &[NamespaceRef],
+    ) -> Option<LimboError> {
+        let classes = class_catalog(schema)?;
+        let index = classes.get_by_relname(namespace, name)?;
+        let owned_by_constraint = index.relkind == RelationKind::Index
+            && index.engine_name.as_deref().is_none_or(|engine_name| {
+                engine_name.starts_with(PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX)
+            });
+        if !owned_by_constraint {
+            return None;
+        }
+        let table = classes.get_by_oid(index.relindrelid)?;
+        // FIXME(pg-search-path): PostgreSQL writes a name without its schema when the schema is on the search path. The search order stands for it here.
+        let written = |name: &str| {
+            let name = quote_identifier(name);
+            if search_order.iter().any(|visible| visible.id == namespace) {
+                return name;
+            }
+            let schema_name = schema.namespace_name(namespace).unwrap_or("public");
+            format!("{}.{name}", quote_identifier(schema_name))
+        };
+        let constraint = quote_identifier(&index.relname);
+        let table = written(&table.relname);
+        Some(sqlstate_error_with_hint(
+            SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST,
+            format!(
+                "cannot drop index {} because constraint {constraint} on table {table} requires it",
+                written(&index.relname)
+            ),
+            format!("You can drop constraint {constraint} on table {table} instead."),
+        ))
+    }
+
     fn emit(
         &self,
         program: &mut ProgramBuilder,

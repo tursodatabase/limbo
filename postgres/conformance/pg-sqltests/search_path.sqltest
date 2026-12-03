@@ -815,3 +815,57 @@ test drop-table-refuses-when-a-view-reads-it-by-schema-next-to-a-cte-of-its-name
 expect error {
     cannot drop table sp_vq because other objects depend on it
 }
+
+test drop-index-refuses-the-index-of-a-primary-key {
+    DROP TABLE IF EXISTS sp_ci;
+    CREATE TABLE sp_ci (id int PRIMARY KEY);
+    DROP INDEX sp_ci_pkey;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop index sp_ci_pkey because constraint sp_ci_pkey on table sp_ci requires it
+}
+
+test drop-index-if-exists-refuses-the-index-of-a-unique-constraint {
+    DROP TABLE IF EXISTS sp_ci;
+    CREATE TABLE sp_ci (id int, e text UNIQUE);
+    DROP INDEX IF EXISTS sp_ci_e_key;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop index sp_ci_e_key because constraint sp_ci_e_key on table sp_ci requires it
+}
+
+test drop-index-names-the-schema-of-a-constraint-index-that-is-off-the-search-path {
+    CREATE SCHEMA IF NOT EXISTS sp_ci_s;
+    DROP TABLE IF EXISTS sp_ci_s.t;
+    CREATE TABLE sp_ci_s.t (id int PRIMARY KEY);
+    DROP INDEX sp_ci_s.t_pkey;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop index sp_ci_s.t_pkey because constraint t_pkey on table sp_ci_s.t requires it
+}
+
+test drop-index-names-a-constraint-index-without-its-schema-on-the-search-path {
+    CREATE SCHEMA IF NOT EXISTS sp_ci_v;
+    DROP TABLE IF EXISTS sp_ci_v.t;
+    CREATE TABLE sp_ci_v.t (id int PRIMARY KEY);
+    SET search_path TO sp_ci_v, public;
+    DROP INDEX t_pkey;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop index t_pkey because constraint t_pkey on table t requires it
+}
+
+test drop-index-still-drops-a-user-index-of-a-table-with-a-constraint {
+    DROP TABLE IF EXISTS sp_ci;
+    CREATE TABLE sp_ci (id int PRIMARY KEY, a int);
+    CREATE INDEX sp_ci_a ON sp_ci (a);
+    DROP INDEX sp_ci_a;
+    SELECT count(*) FROM pg_indexes WHERE tablename = 'sp_ci';
+}
+expect {
+    1
+}

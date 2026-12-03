@@ -54,7 +54,7 @@ const WHOLE_OBJECT_COLUMN_NUMBER: i64 = 0;
 const CATALOG_BOOLEAN_TRUE: i64 = 1;
 
 /// The name prefix of a table's automatic indexes.
-const PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX: &str = "sqlite_autoindex_";
+pub(crate) const PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX: &str = "sqlite_autoindex_";
 
 /// The first synthetic constraint oid. Constraints are not relations and
 /// have no stored oid, so theirs are positional; they start far above the
