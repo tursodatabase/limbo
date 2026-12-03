@@ -106,14 +106,6 @@ pub fn emit_program_for_update(
     let mut update_loop = open_update_loop(connection, resolver, program, &mut plan)?;
 
     // Emit update instructions
-    turso_assert!(
-        plan.set_clauses.iter().all(|set_clause| {
-            set_clause.update_from_result.as_ref().is_none_or(|result| {
-                matches!(result.as_ref(), ast::Expr::Column { .. })
-            })
-        }),
-        "materialized UPDATE set clauses must stay attached to their original clause and read from scratch-table columns"
-    );
     emit_update_insns(
         connection,
         &mut update_loop.write_phase_tables,
@@ -520,22 +512,7 @@ fn prepare_update_write_phase(
     };
 
     let write_set_plan = plan.write_set_plan.take();
-    // The write set select reads the FROM tables, which the write phase no
-    // longer has, so the SET expressions are typed against its tables.
-    let tables_read_by_set_expressions = write_set_plan
-        .as_ref()
-        .map_or(&target_tables, |plan| &plan.select.table_references);
-    let target_is_strict = matches!(&target_table.table, Table::BTree(btree) if btree.is_strict);
-    let set_value_sources = if target_is_strict {
-        set_value_sources(
-            target_table.table.columns().len(),
-            tables_read_by_set_expressions,
-            plan.set_clauses.iter().map(|c| (c.column_index, &*c.expr)),
-            resolver,
-        )
-    } else {
-        Vec::new()
-    };
+    let set_value_sources = std::mem::take(&mut plan.set_value_sources);
     let temp_cursor_id = match write_set_plan.as_ref() {
         Some(plan) => {
             let QueryDestination::EphemeralTable { cursor_id, .. } = &plan.select.query_destination
@@ -916,7 +893,7 @@ fn emit_update_column_values<'a>(
     if let Some(expr) = set_clauses
         .iter()
         .find(|set_clause| set_clause.column_index == ROWID_SENTINEL)
-        .map(UpdateSetClause::emitted_expr)
+        .map(|set_clause| set_clause.expr.as_ref())
     {
         if !skip_set_clauses {
             let rowid_set_clause_reg = column_ctx.rowid_set_clause_reg.unwrap();
@@ -944,7 +921,7 @@ fn emit_update_column_values<'a>(
         let update_expr = set_clauses
             .iter()
             .find(|set_clause| set_clause.column_index == idx)
-            .map(UpdateSetClause::emitted_expr);
+            .map(|set_clause| set_clause.expr.as_ref());
 
         if let Some(expr) = update_expr {
             if !skip_set_clauses {

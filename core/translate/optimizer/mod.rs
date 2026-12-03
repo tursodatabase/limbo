@@ -24,8 +24,8 @@ use crate::{
     index_method::{IndexMethodAttachment, IndexMethodCostContext, IndexMethodCostEstimate},
     numeric::Numeric,
     schema::{
-        BTreeCharacteristics, BTreeTable, BoundIndexExpressions, ColDef, Column, Index,
-        IndexColumn, Schema, Table, Type, ROWID_SENTINEL,
+        BTreeCharacteristics, BTreeTable, BoundIndexExpressions, Column, Index, IndexColumn,
+        Schema, Table, ROWID_SENTINEL,
     },
     translate::{
         expr::{
@@ -48,10 +48,8 @@ use crate::{
         plan::{
             DmlSafetyReason, EphemeralRowidMode, HashJoinOp, IndexMethodQuery,
             NonFromClauseSubquery, QueryDestination, ResultSetColumn, Scan, SeekKeyComponent,
-            SubqueryOrigin, SubqueryState, UpdateSetClause, WriteSetPlan,
+            SubqueryOrigin, SubqueryState, WriteSetPlan,
         },
-        select::first_aggregate_without_over_clause,
-        subquery::assign_select_subquery_eval_phases,
         trigger_exec::has_triggers_including_temp,
     },
     types::SeekOp,
@@ -1650,41 +1648,26 @@ fn optimize_update_plan(
     resolver: &Resolver,
     connection: &crate::Connection,
 ) -> Result<()> {
-    let schema = resolver.schema();
-    let is_update_from = !plan.from_tables.joined_tables().is_empty();
-    if is_update_from {
+    // Prepare built the write-set SELECT of UPDATE ... FROM. It is optimized
+    // as any SELECT, also when its WHERE is false.
+    if let Some(write_set_plan) = plan.write_set_plan.as_mut() {
         plan.safety.require(DmlSafetyReason::UpdateFrom);
+        optimize_select_plan(&mut write_set_plan.select, resolver)?;
+        plan.contains_constant_false_condition =
+            write_set_plan.select.contains_constant_false_condition;
+        return Ok(());
     }
+    let schema = resolver.schema();
     let mut target_tables =
         TableReferences::for_update_target(plan.target_table.clone(), &plan.from_tables);
     #[cfg(all(feature = "fts", not(target_family = "wasm")))]
     transform_match_to_fts_match(&mut plan.where_clause, resolver, &target_tables)?;
     let available_indexes = AvailableIndexes::for_table_references(resolver, &target_tables);
     rewrite_or_terms(&mut plan.where_clause, &available_indexes)?;
-    if let ConstantConditionEliminationResult::ImpossibleCondition = eliminate_constant_conditions(
-        &mut plan.where_clause,
-        plan.from_tables.has_right_or_full_join(),
-    )? {
+    if let ConstantConditionEliminationResult::ImpossibleCondition =
+        eliminate_constant_conditions(&mut plan.where_clause, false)?
+    {
         plan.contains_constant_false_condition = true;
-        if !is_update_from {
-            return Ok(());
-        }
-    }
-    if is_update_from {
-        // The write-set SELECT is optimized also when the WHERE is false: its
-        // correlated result-column subqueries are planned only there, as in
-        // any SELECT.
-        let update_from_set_result_columns =
-            update_from_set_result_columns(&plan.set_clauses, resolver)?;
-        build_update_write_set_plan(program, plan, update_from_set_result_columns)?;
-        optimize_select_plan(
-            &mut plan
-                .write_set_plan
-                .as_mut()
-                .expect("UPDATE ... FROM must build its write-set SELECT before optimization")
-                .select,
-            resolver,
-        )?;
         return Ok(());
     }
 
@@ -1720,7 +1703,7 @@ fn optimize_update_plan(
 
     let join_order = optimize_result.unwrap_or_else(|| default_join_order(&target_tables));
 
-    build_update_write_set_plan(program, plan, Vec::new())?;
+    build_update_write_set_plan(program, plan)?;
     plan.write_set_plan
         .as_mut()
         .expect("stable-write-set UPDATE must build a write-set SELECT")
@@ -1922,51 +1905,15 @@ fn collect_update_phase_subquery_ids(
     Ok(ids)
 }
 
-fn update_from_scratch_col_name(idx: usize) -> String {
-    format!("__update_from_{idx}")
-}
-
-fn update_from_scratch_columns(set_clause_count: usize) -> Result<crate::alloc::Vec<Column>> {
-    Ok((0..set_clause_count)
-        .map(|idx| {
-            // Keep scratch-table columns at BLOB affinity so materializing SET payloads
-            // does not coerce values before the real target-column affinity is applied.
-            Column::new(
-                Some(update_from_scratch_col_name(idx)),
-                "BLOB".to_string(),
-                None,
-                None,
-                Type::Blob,
-                None,
-                ColDef::default(),
-            )
-        })
-        .try_collect()?)
-}
-
-/// Build the SELECT that gathers the stable write set for an UPDATE before the
-/// mutating write loop runs.
-///
-/// Plain UPDATE materializes only target rowids. `UPDATE ... FROM` materializes
-/// both the chosen SET payloads and the target rowid, using the FROM-side graph
-/// plus the target table as the read-side SELECT source.
-fn build_update_write_set_plan(
-    program: &mut ProgramBuilder,
-    plan: &mut UpdatePlan,
-    update_from_set_result_columns: Vec<ResultSetColumn>,
-) -> Result<()> {
+/// Build the SELECT that gathers the target rowids of a plain UPDATE before
+/// the mutating write loop runs, when the UPDATE needs a stable write set.
+fn build_update_write_set_plan(program: &mut ProgramBuilder, plan: &mut UpdatePlan) -> Result<()> {
     let scratch_table_id = program.table_reference_counter.next();
-    let is_update_from = !plan.from_tables.joined_tables().is_empty();
-    let columns = if is_update_from {
-        update_from_scratch_columns(plan.set_clauses.len())?
-    } else {
-        std::iter::once((*ROWID_COLUMN).clone()).try_collect()?
-    };
     let ephemeral_table = Arc::new(BTreeTable::new(
         0, // root_page, not relevant for ephemeral table definition
         "ephemeral_scratch".to_string(),
         crate::alloc::vec![],
-        columns,
+        std::iter::once((*ROWID_COLUMN).clone()).try_collect()?,
         BTreeCharacteristics::HAS_ROWID,
         crate::alloc::vec![],
         crate::alloc::vec![],
@@ -1979,50 +1926,43 @@ fn build_update_write_set_plan(
         CursorType::BTreeTable(ephemeral_table.clone()),
     );
 
-    let write_set_tables = if is_update_from {
-        let mut from_tables = plan.from_tables.clone();
-        let mut target_table = plan.target_table.clone();
-        target_table.join_info = Some(JoinInfo {
-            join_type: JoinType::Inner,
-            using: vec![],
-            no_reorder: false,
-            lateral: false,
-        });
-        from_tables.add_joined_table(target_table);
-        from_tables
-    } else {
-        TableReferences::for_update_target(plan.target_table.clone(), &plan.from_tables)
-    };
-    let rowid_internal_id = plan.target_table.internal_id;
-
-    let mut result_columns = update_from_set_result_columns;
-    result_columns.push(ResultSetColumn {
+    let write_set_tables =
+        TableReferences::for_update_target(plan.target_table.clone(), &plan.from_tables);
+    let result_columns = vec![ResultSetColumn {
         expr: Expr::RowId {
             database: None,
-            table: rowid_internal_id,
+            table: plan.target_table.internal_id,
         },
         alias: None,
         implicit_column_name: None,
         written_name: None,
         contains_aggregates: false,
         values_condition_type: None,
-    });
+    }];
+
+    // Only the WHERE subqueries move into the write-set SELECT. The SET and
+    // RETURNING subqueries run in the write loop.
+    let ids_to_keep_in_main_plan = collect_update_phase_subquery_ids(plan)?;
+    let (update_subqueries, write_set_subqueries) = plan
+        .non_from_clause_subqueries
+        .drain(..)
+        .partition(|sq| ids_to_keep_in_main_plan.get(sq.internal_id));
+    plan.non_from_clause_subqueries = update_subqueries;
 
     let join_order = default_join_order(&write_set_tables);
-    let mut write_set_select = SelectPlan {
+    let write_set_select = SelectPlan {
         table_references: write_set_tables,
         result_columns,
         where_clause: std::mem::take(&mut plan.where_clause),
         group_by: None,   // N/A
         order_by: vec![], // N/A
-        aggregates: std::mem::take(&mut plan.set_aggregates),
+        aggregates: vec![],
         limit: None, // N/A
         query_destination: QueryDestination::EphemeralTable {
             cursor_id: temp_cursor_id,
             table: ephemeral_table,
-            // Like SQLite's SRT_Upfrom, check every UPDATE ... FROM row.
             rowid_mode: EphemeralRowidMode::FromResultColumns {
-                skip_null_key: is_update_from,
+                skip_null_key: false,
             },
         },
         join_order,
@@ -2034,61 +1974,18 @@ fn build_update_write_set_plan(
         input_cardinality_hint: None,
         estimated_output_rows: None,
         estimated_cost: None,
-        // For regular UPDATEs, only WHERE-clause subqueries move into the ephemeral plan.
-        // For UPDATE ... FROM, SET expressions become part of the ephemeral SELECT payload,
-        // so their subqueries move too.
-        // RETURNING subqueries always remain in the main update plan.
-        non_from_clause_subqueries: {
-            let ids_to_keep_in_main_plan = if is_update_from {
-                collect_subquery_ids_from_exprs(
-                    plan.returning
-                        .iter()
-                        .flat_map(|returning| returning.iter().map(|column| &column.expr)),
-                )?
-            } else {
-                collect_update_phase_subquery_ids(plan)?
-            };
-            let mut ephemeral_subs = Vec::new();
-            let mut remaining = Vec::new();
-            for sq in plan.non_from_clause_subqueries.drain(..) {
-                if ids_to_keep_in_main_plan.get(sq.internal_id) {
-                    remaining.push(sq);
-                } else {
-                    ephemeral_subs.push(sq);
-                }
-            }
-            plan.non_from_clause_subqueries = remaining;
-            ephemeral_subs
-        },
+        non_from_clause_subqueries: write_set_subqueries,
         simple_aggregate: None,
         codegen_error: None,
     };
-
-    // As for any SELECT: a subquery in the result columns that reads an
-    // aggregate of this query runs after the aggregates are computed.
-    assign_select_subquery_eval_phases(&mut write_set_select)?;
     plan.write_set_plan = Some(WriteSetPlan {
         select: write_set_select,
         scratch_table_id,
     });
-
-    if is_update_from {
-        // For UPDATE ... FROM, the SET expression payloads are materialized, so they are direct
-        // column references to the scratch table.
-        for (idx, set_clause) in plan.set_clauses.iter_mut().enumerate() {
-            set_clause.update_from_result = Some(Box::new(Expr::Column {
-                database: None,
-                table: scratch_table_id,
-                column: idx,
-                is_rowid_alias: false,
-            }));
-        }
-    }
-
     Ok(())
 }
 
-fn default_join_order(table_references: &TableReferences) -> Vec<JoinOrderMember> {
+pub(crate) fn default_join_order(table_references: &TableReferences) -> Vec<JoinOrderMember> {
     table_references
         .joined_tables()
         .iter()
@@ -2100,30 +1997,6 @@ fn default_join_order(table_references: &TableReferences) -> Vec<JoinOrderMember
                 .join_info
                 .as_ref()
                 .is_some_and(|join_info| join_info.is_outer()),
-        })
-        .collect()
-}
-
-fn update_from_set_result_columns(
-    set_clauses: &[UpdateSetClause],
-    resolver: &Resolver,
-) -> Result<Vec<ResultSetColumn>> {
-    set_clauses
-        .iter()
-        .enumerate()
-        .map(|(idx, set_clause)| {
-            Ok(ResultSetColumn {
-                expr: set_clause.expr.as_ref().clone(),
-                alias: Some(update_from_scratch_col_name(idx)),
-                implicit_column_name: None,
-                written_name: None,
-                contains_aggregates: first_aggregate_without_over_clause(
-                    &set_clause.expr,
-                    resolver,
-                )?
-                .is_some(),
-                values_condition_type: None,
-            })
         })
         .collect()
 }

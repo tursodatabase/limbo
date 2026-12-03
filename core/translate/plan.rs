@@ -1332,17 +1332,9 @@ pub struct UpdateSetClause {
     /// match against these, so `SET rowid` and `SET id` differ even when `id` is
     /// the INTEGER PRIMARY KEY.
     pub column_names: Vec<ast::Name>,
-    /// Original user-visible SET expression.
+    /// The SET value. In UPDATE ... FROM, this reads the column of the
+    /// scratch table that the write-set SELECT fills with the value.
     pub expr: Box<ast::Expr>,
-    /// In UPDATE FROM, SET clause expressions are rewritten to read from the
-    /// scratch table populated before the write loop.
-    ///
-    /// For example, `UPDATE t SET a = s.x + 1 FROM s WHERE t.id = s.id` rewrites
-    /// the SET expression `s.x + 1` (a column reference into the FROM table + a literal 1) into a
-    /// `Column` read from the ephemeral scratch table that was populated during
-    /// the collection phase. That column in the scratch table contains the evaluated result
-    /// of s.x + 1.
-    pub update_from_result: Option<Box<ast::Expr>>,
 }
 
 impl UpdateSetClause {
@@ -1351,14 +1343,7 @@ impl UpdateSetClause {
             column_index,
             column_names: vec![column_name],
             expr,
-            update_from_result: None,
         }
-    }
-
-    /// If UPDATE ... FROM, the this is the materialized result of a SET clause expression derived from the FROM clause;
-    /// otherwise, it is the original expression.
-    pub fn emitted_expr(&self) -> &ast::Expr {
-        self.update_from_result.as_deref().unwrap_or(&self.expr)
     }
 }
 
@@ -1384,10 +1369,10 @@ pub struct UpdatePlan {
     pub or_conflict: Option<ResolveType>,
     /// SET clause assignments
     pub set_clauses: Vec<UpdateSetClause>,
-    /// The aggregates that the SET values of `UPDATE ... FROM` call. The
-    /// write-set SELECT computes them, as the SELECT of SQLite's
-    /// updateFromSelect does. A plain UPDATE has none.
-    pub set_aggregates: Vec<Aggregate>,
+    /// For a STRICT target table, the source of each SET value, indexed by
+    /// column. It is found before UPDATE ... FROM moves the SET values into
+    /// its write-set SELECT.
+    pub set_value_sources: Vec<crate::dialect::CastSource>,
     pub where_clause: Vec<WhereTerm>,
     /// Optional RETURNING clause.
     pub returning: Option<Vec<ResultSetColumn>>,
@@ -1400,7 +1385,10 @@ pub struct UpdatePlan {
     /// cell of CDC table. This field is present only for update plans created for
     /// ALTER TABLE when CDC mode has "updates" values.
     pub cdc_update_alter_statement: Option<String>,
-    /// Subqueries that appear in the WHERE clause (for non-ephemeral path)
+    /// The subqueries that the UPDATE runs. In UPDATE ... FROM, these are the
+    /// subqueries of RETURNING; the write-set SELECT has the others. In a plain
+    /// UPDATE, these are the subqueries of SET, WHERE and RETURNING, until a
+    /// write-set SELECT takes the WHERE subqueries.
     pub non_from_clause_subqueries: Vec<NonFromClauseSubquery>,
     /// Whether this UPDATE plan uses the safer pre-materialization path, and why.
     pub safety: DmlSafety,
