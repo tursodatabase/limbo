@@ -168,7 +168,7 @@ expect error {
     cannot cast type oid to numeric
 }
 expect @tursopg {
-    5.0
+    5
 }
 
 test oid-casts-to-text {

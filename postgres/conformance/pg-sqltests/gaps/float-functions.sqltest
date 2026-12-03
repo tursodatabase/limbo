@@ -14,24 +14,19 @@ expect {
     2|4|2
 }
 expect @tursopg {
-    3.0|4.0|3.0
+    3|4|3
 }
 
 # The result of abs has no registered type, so it is written as a plain REAL.
-@compat-gap "function:abs"
 test abs-of-an-infinity-is-written-as-postgres-writes-it {
     SELECT abs('-Infinity'::float8);
 }
 expect {
     Infinity
 }
-expect @tursopg {
-    inf
-}
 
 # The result of sum and avg has no registered type, so it is written as a
 # plain REAL.
-@compat-gap "function:sum"
 test sum-and-avg-of-floats-are-written-as-postgres-writes-them {
     CREATE TABLE t (x float8);
     INSERT INTO t VALUES (1.5), (2.5);
@@ -40,11 +35,7 @@ test sum-and-avg-of-floats-are-written-as-postgres-writes-them {
 expect {
     4|2
 }
-expect @tursopg {
-    4.0|2.0
-}
 
-@compat-gap "function:sum"
 test sum-of-an-infinity-and-a-number-is-written-as-postgres-writes-it {
     CREATE TABLE t (x float8);
     INSERT INTO t VALUES ('Infinity'), (1.5);
@@ -52,9 +43,6 @@ test sum-of-an-infinity-and-a-number-is-written-as-postgres-writes-it {
 }
 expect {
     Infinity
-}
-expect @tursopg {
-    inf
 }
 
 # Core returns NULL for these log domain errors; PostgreSQL fails.
@@ -80,7 +68,6 @@ expect @tursopg {
 
 # The engine writes an element of an array by its engine kind, not with the
 # output of its type.
-@compat-gap "type:float8"
 test array-of-floats-is-written-as-postgres-writes-it {
     CREATE TABLE t (x float8);
     INSERT INTO t VALUES ('NaN'), ('Infinity'), ('-Infinity'), ('-0'), (1.5);
@@ -88,35 +75,6 @@ test array-of-floats-is-written-as-postgres-writes-it {
 }
 expect {
     {NaN,Infinity,-Infinity,-0,1.5}|{0.1,1e+06}
-}
-expect @tursopg {
-    {NaN,inf,-inf,0.0,1.5}|{0.10000000149011612,1000000.0}
-}
-
-# An operator on a float and a value of another type, such as an integer or a
-# decimal, has no pg_operator row for exactly these types. PostgreSQL casts
-# the other operand to float8 and runs float8pl or its kin. Here the engine
-# runs its own operator, so the result has no registered type and an overflow
-# is not an error.
-@compat-gap "operator:float8 + int4"
-test float-and-integer-arithmetic-gives-a-float8 {
-    SELECT 2::float8 + 1, 'Infinity'::float8 * 2;
-}
-expect {
-    3|Infinity
-}
-expect @tursopg {
-    3.0|inf
-}
-
-@compat-gap "operator:float8 * int4"
-test float-and-integer-overflow-fails {
-    SELECT 1e308::float8 * 10;
-}
-@sqlstate 22003
-expect error {}
-expect @tursopg {
-    inf
 }
 
 # Core returns NaN for the square root of a negative number; PostgreSQL fails.

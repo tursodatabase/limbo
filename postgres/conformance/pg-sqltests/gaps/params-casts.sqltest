@@ -110,7 +110,7 @@ expect {
     123456789012345678901234567890.123
 }
 expect @tursopg {
-    1.2345678901234568e29
+    1.2345678901234568e+29
 }
 
 # A-26: numeric overflow on typmod
@@ -143,7 +143,7 @@ expect {
     1000|1.50
 }
 expect @tursopg {
-    1000.0|1.5
+    1000|1.5
 }
 
 # A-30: timestamptz literal with +02 offset
