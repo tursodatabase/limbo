@@ -338,9 +338,17 @@ def insn (hi : HashInfo) (noRowid : List Nat) (pseudo : List (Nat × Nat × Nat)
   | "Int64" => do ff (f.w (← nat fs "out_reg"))
   -- SoftNull: w(reg).
   | "SoftNull" => do ff (f.w (← nat fs "reg"))
-  -- Add..Or: derive(dest, [lhs, rhs]).
-  | "Add" | "Subtract" | "Multiply" | "BitAnd" | "BitOr" | "ShiftRight" | "ShiftLeft"
-  | "And" | "Or" => do ff (f.derive (← nat fs "dest") [← nat fs "lhs", ← nat fs "rhs"])
+  -- Add..ShiftLeft: derive(dest, [lhs, rhs]).
+  | "Add" | "Subtract" | "Multiply" | "BitAnd" | "BitOr" | "ShiftRight" | "ShiftLeft" => do
+    ff (f.derive (← nat fs "dest") [← nat fs "lhs", ← nat fs "rhs"])
+  -- value.rs exec_and, exec_or: read lhs and rhs; dest := 0, 1 or NULL. The
+  -- constants let a later IfNot on dest relate to an earlier one.
+  | "And" | "Or" => do
+    let d ← nat fs "dest"
+    let rd := [read (← nat fs "lhs"), read (← nat fs "rhs")]
+    pure #[always (rd ++ [.set (.reg d) (some .null)]) next,
+           always (rd ++ [.set (.reg d) (some (.int 0))]) next,
+           always (rd ++ [.set (.reg d) (some (.int 1))]) next]
   -- execute.rs op_zero_or_null: reads rg1, and rg2 when rg1 is not NULL;
   -- dest := NULL or 0.
   | "ZeroOrNull" => do
