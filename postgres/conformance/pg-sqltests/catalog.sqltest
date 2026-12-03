@@ -1290,7 +1290,7 @@ test pg-type-rows-of-built-in-types {
     FROM pg_type
     WHERE typnamespace = 11 AND ltrim(typname, '_') IN (
         'bool', 'bytea', 'int8', 'int2', 'int4', 'text', 'oid', 'json', 'cidr', 'float4',
-        'float8', 'macaddr', 'inet', 'varchar', 'numeric', 'uuid', 'jsonb'
+        'float8', 'macaddr8', 'macaddr', 'inet', 'varchar', 'numeric', 'uuid', 'jsonb'
     )
     ORDER BY oid;
 }
@@ -1308,6 +1308,8 @@ expect {
     651|_cidr|b|A|f|-1|f|i|x|0|,|650
     700|float4|b|N|f|4|t|i|p|1021|,|0
     701|float8|b|N|t|8|t|d|p|1022|,|0
+    774|macaddr8|b|U|f|8|f|i|p|775|,|0
+    775|_macaddr8|b|A|f|-1|f|i|x|0|,|774
     829|macaddr|b|U|f|6|f|i|p|1040|,|0
     869|inet|b|I|t|-1|f|i|m|1041|,|0
     1000|_bool|b|A|f|-1|f|i|x|0|,|16

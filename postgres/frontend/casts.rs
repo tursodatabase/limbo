@@ -14,7 +14,7 @@ use crate::functions::{float4_text, float8_text, format_type};
 use crate::pg_type::{
     bytea_to_int, check_oid_range, convert_float, int_to_bytea, name_input, type_input, IntegerType,
 };
-use crate::pg_type::{regtype_text, vector_text};
+use crate::pg_type::{mac_address_text, regtype_text, vector_text};
 use crate::text::{encode_bytea, value_text, TextType};
 use std::sync::Arc;
 use turso_core::dialect::CastContext;
@@ -46,6 +46,8 @@ pub(crate) enum CastType {
     TimestampTz,
     Json,
     Jsonb,
+    MacAddr,
+    MacAddr8,
 }
 
 impl CastType {
@@ -77,6 +79,8 @@ impl CastType {
             Self::TimestampTz => "timestamptz",
             Self::Json => "json",
             Self::Jsonb => "jsonb",
+            Self::MacAddr => "macaddr",
+            Self::MacAddr8 => "macaddr8",
         }
     }
 
@@ -113,6 +117,8 @@ impl CastType {
             "timestamptz" => Self::TimestampTz,
             "json" => Self::Json,
             "jsonb" => Self::Jsonb,
+            "macaddr" => Self::MacAddr,
+            "macaddr8" => Self::MacAddr8,
             _ => return None,
         })
     }
@@ -580,6 +586,7 @@ fn to_text(connection: &Arc<Connection>, value: &Value, source: CastType) -> Res
         (Value::Numeric(Numeric::Float(f)), CastType::Float4) => float4_text(f64::from(*f) as f32),
         (Value::Numeric(Numeric::Float(f)), CastType::Float8) => float8_text(f64::from(*f)),
         (Value::Blob(bytes), CastType::Bytea) => encode_bytea(bytes, false),
+        (Value::Blob(bytes), CastType::MacAddr | CastType::MacAddr8) => mac_address_text(bytes),
         (Value::Blob(bytes), CastType::Int2Vector | CastType::OidVector) => {
             match vector_text(bytes) {
                 Some(text) => text,

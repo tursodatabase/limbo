@@ -1102,34 +1102,23 @@ expect {
     08:00:2b:01:02:03
 }
 
-@compat-gap "cast:macaddr -> int4"
 test cast-macaddr-to-int4 {
     SELECT '08:00:2b:01:02:03'::macaddr::int4;
 }
 @sqlstate 42846
 expect error {}
-@sqlstate 22P02
-expect @tursopg error {}
 
-@compat-gap "cast:int4 -> macaddr"
 test cast-int4-to-macaddr {
     SELECT 5::macaddr;
 }
 @sqlstate 42846
 expect error {}
-expect @tursopg {
-    5
-}
 
-@compat-gap "cast:bool -> macaddr"
 test cast-bool-to-macaddr {
     SELECT true::macaddr;
 }
 @sqlstate 42846
 expect error {}
-expect @tursopg {
-    true
-}
 
 # Enums.
 
@@ -2584,7 +2573,6 @@ expect {
     08:00:2b:01:02:03
 }
 
-@compat-gap "cast:int4 -> macaddr"
 test assign-int4-to-macaddr-column {
     CREATE TABLE t (c macaddr);
     INSERT INTO t VALUES (5);
@@ -2592,9 +2580,6 @@ test assign-int4-to-macaddr-column {
 }
 @sqlstate 42804
 expect error {}
-expect @tursopg {
-    5
-}
 
 test assign-macaddr-to-int4-column {
     CREATE TABLE t (c int);
