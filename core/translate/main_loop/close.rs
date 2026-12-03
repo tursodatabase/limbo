@@ -367,7 +367,7 @@ fn emit_unmatched_right_rows(
     for index in unmatched_indexes {
         if unmatched_index_cursors
             .iter()
-            .any(|(other_index, _)| other_index.name == index.name)
+            .any(|(other_index, _)| other_index.name.eq_ignore_ascii_case(index.name.as_str()))
         {
             continue;
         }
@@ -381,7 +381,7 @@ fn emit_unmatched_right_rows(
     let index_cursor_id = unmatched_rows_operation.index().map(|index| {
         unmatched_index_cursors
             .iter()
-            .find(|(candidate, _)| candidate.name == index.name)
+            .find(|(candidate, _)| candidate.name.eq_ignore_ascii_case(index.name.as_str()))
             .map(|(_, cursor_id)| *cursor_id)
             .expect("the unmatched-right index must have a cursor")
     });
@@ -1147,7 +1147,7 @@ pub(super) fn emit_autoindex(
         start_reg: to_u32(ephemeral_cols_start_reg),
         count: to_u32(num_regs_to_reserve),
         dest_reg: to_u32(record_reg),
-        index_name: Some(index.name.clone()),
+        index_name: Some(index.name.as_str().to_string()),
         affinity_str: affinity_str.map(|s| (**s).clone()),
     });
     // Skip bloom filter for non-binary collations since it uses binary hashing.

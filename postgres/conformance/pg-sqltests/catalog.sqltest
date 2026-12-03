@@ -151,6 +151,19 @@ expect {
     catalog_posint|d|23|2200
 }
 
+# A domain is a type, so DROP TYPE drops it.
+test catalog-drop-type-drops-a-domain {
+    CREATE DOMAIN catalog_dropped AS int CHECK (VALUE > 0);
+    DROP TYPE catalog_dropped;
+    SELECT count(*) FROM pg_type WHERE typname = 'catalog_dropped';
+    CREATE DOMAIN catalog_dropped AS int;
+    SELECT count(*) FROM pg_type WHERE typname = 'catalog_dropped';
+}
+expect {
+    0
+    1
+}
+
 test catalog-pg-attribute-enum-and-domain-columns {
     CREATE TYPE catalog_color AS ENUM ('red', 'blue');
     CREATE DOMAIN catalog_age AS integer;
@@ -781,7 +794,7 @@ expect {
     799
 }
 expect @tursopg {
-    233
+    265
 }
 
 # pg_proc of tursopg does not have the functions of PostgreSQL under their
@@ -806,6 +819,18 @@ test pg-object-operator-is-read-only {
 expect error {permission denied for table pg_operator}
 @sqlstate 42501
 expect @tursopg error {cannot delete from pg_catalog table "pg_operator"}
+
+# pg_proc has the row of PostgreSQL for cardinality.
+test pg-proc-lists-cardinality {
+    SELECT oid, proname, pronamespace, proowner, prolang, procost::int, prorows::int, provariadic,
+           prokind, prosecdef, proleakproof, proisstrict, proretset, provolatile, proparallel,
+           pronargs, pronargdefaults, prorettype, proargtypes::text
+    FROM pg_proc
+    WHERE proname = 'cardinality';
+}
+expect {
+    3179|cardinality|11|10|12|1|0|0|f|f|f|t|f|i|s|1|0|23|2277
+}
 
 # pg_proc has the rows of PostgreSQL for the functions of the frontend: the
 # aggregates count, sum, avg, min, max, stddev and string_agg over the number,
@@ -2936,7 +2961,7 @@ expect {
 test pg-class-ctas-reads-existing-relations {
     CREATE TABLE catalog_source (x int);
     CREATE TABLE catalog_copy AS
-        SELECT relname, relnatts FROM pg_class WHERE relname = 'catalog_source';
+        SELECT relname::text AS relname, relnatts FROM pg_class WHERE relname = 'catalog_source';
     SELECT * FROM catalog_copy;
     CREATE TABLE catalog_self AS
         SELECT oid FROM pg_class WHERE relname = 'catalog_self';
@@ -3021,4 +3046,44 @@ expect {
     public|x_y_idx
     public|x_y_idx1
     public|x_y_idx2
+}
+
+test pg-attribute-array-columns-have-array-type-and-dimensions {
+    CREATE TABLE arrays (a text[], b int[][], c jsonb[], d int);
+    SELECT a.attname, a.atttypid, a.attndims, format_type(a.atttypid, a.atttypmod)
+    FROM pg_attribute a
+    WHERE a.attrelid = 'arrays'::regclass AND a.attnum > 0
+    ORDER BY a.attnum;
+}
+expect {
+    a|1009|1|text[]
+    b|1007|2|integer[]
+    c|3807|1|jsonb[]
+    d|23|0|integer
+}
+
+test pg-attribute-typmod-of-varchar-and-numeric-columns {
+    CREATE TABLE typmods (n numeric(10,2), p numeric(7), v varchar(5), a varchar(3)[], t text, d numeric(5,-2));
+    SELECT a.attname, a.atttypmod, format_type(a.atttypid, a.atttypmod)
+    FROM pg_attribute a
+    WHERE a.attrelid = 'typmods'::regclass AND a.attnum > 0
+    ORDER BY a.attnum;
+}
+expect {
+    n|655366|numeric(10,2)
+    p|458756|numeric(7,0)
+    v|9|character varying(5)
+    a|7|character varying(3)[]
+    t|-1|text
+    d|329730|numeric(5,-2)
+}
+
+test pg-type-reports-a-not-null-domain-as-typnotnull {
+    CREATE DOMAIN dn AS int;
+    CREATE DOMAIN dnn AS int NOT NULL;
+    SELECT typname, typnotnull FROM pg_type WHERE typname IN ('dn', 'dnn') ORDER BY typname;
+}
+expect {
+    dn|f
+    dnn|t
 }

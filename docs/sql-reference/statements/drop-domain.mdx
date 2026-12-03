@@ -47,16 +47,18 @@ DROP DOMAIN base_d;
 
 ### DROP DOMAIN vs DROP TYPE
 
-DROP DOMAIN can only remove domains created with CREATE DOMAIN. Attempting to use DROP DOMAIN on a type created with CREATE TYPE results in an error, and vice versa.
+DROP DOMAIN can only remove domains created with CREATE DOMAIN. DROP DOMAIN on a type created with CREATE TYPE gives an error.
+
+A domain is a type, as in PostgreSQL. Thus DROP TYPE also removes a domain.
 
 ```sql
 CREATE TYPE my_type BASE integer ENCODE value DECODE value;
 DROP DOMAIN my_type;
--- Error: 'my_type' is a type, not a domain. Use DROP TYPE instead
+-- Error: my_type is a type, not a domain. Use DROP TYPE instead
 
 CREATE DOMAIN my_domain AS integer;
 DROP TYPE my_domain;
--- Error: 'my_domain' is a domain, not a type. Use DROP DOMAIN instead
+-- my_domain is dropped
 ```
 
 ## Examples

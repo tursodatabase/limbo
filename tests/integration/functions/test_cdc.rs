@@ -1825,6 +1825,53 @@ fn test_cdc_v2_txn_id_reset_after_commit(db: TempDatabase) {
     assert_ne!(rows[0][0], rows[1][0]);
 }
 
+/// A FAIL error keeps the rows that an autocommit statement wrote before the
+/// error, and the statement commits them. That commit also resets the CDC
+/// transaction id, so that the next statement gets a new one. Each FAIL
+/// shape is tested: the statement's OR FAIL, RAISE(FAIL) in a trigger, and a
+/// constraint with ON CONFLICT FAIL.
+#[turso_macros::test]
+fn test_cdc_v2_txn_id_reset_after_fail_commit(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY, y UNIQUE, z NOT NULL ON CONFLICT FAIL)")
+        .unwrap();
+    conn.execute(
+        "CREATE TRIGGER stop BEFORE INSERT ON t WHEN new.y < 0 BEGIN \
+         SELECT RAISE(FAIL, 'stop'); END",
+    )
+    .unwrap();
+    conn.execute("PRAGMA capture_data_changes_conn('id')")
+        .unwrap();
+
+    for (x, failing_sql) in [
+        (1, "INSERT OR FAIL INTO t VALUES (1, 1, 1), (2, 1, 2)"),
+        (3, "INSERT INTO t VALUES (3, 3, 3), (4, -1, 4)"),
+        (5, "INSERT INTO t VALUES (5, 5, 5), (6, 6, NULL)"),
+    ] {
+        conn.execute(failing_sql)
+            .expect_err("the second row must fail with FAIL");
+        conn.execute(format!("INSERT INTO t VALUES ({}, {0}, {0})", x + 10))
+            .unwrap();
+
+        let rows = limbo_exec_rows(
+            &conn,
+            &format!(
+                "SELECT id, change_txn_id FROM turso_cdc \
+                 WHERE change_type != 2 AND id IN ({x}, {})",
+                x + 10
+            ),
+        );
+        // The row that FAIL kept, and the row of the next statement.
+        assert_eq!(rows.len(), 2, "{failing_sql}: {rows:?}");
+        assert_eq!(rows[0][0], Value::Integer(x), "{failing_sql}");
+        assert_eq!(rows[1][0], Value::Integer(x + 10), "{failing_sql}");
+        assert_ne!(
+            rows[0][1], rows[1][1],
+            "{failing_sql}: the next statement reused the CDC transaction id"
+        );
+    }
+}
+
 #[turso_macros::test]
 fn test_cdc_mvcc_failed_insert_then_empty_commit(db: TempDatabase) {
     let conn = db.connect_limbo();
@@ -2280,6 +2327,42 @@ fn test_cdc_upsert_before_image_rowid_change(db: TempDatabase) {
             v2_commit(),
         ]
     );
+}
+
+/// An UPDATE that changes the rowid is recorded as a DELETE of the old rowid
+/// with the old row in `before`, then an INSERT of the new rowid with the new
+/// row in `after`. Each mode keeps only the images it captures.
+#[turso_macros::test]
+fn test_cdc_update_rowid_change(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t (k INTEGER PRIMARY KEY, v)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 'x')").unwrap();
+    let old_row = || Some(record([Value::Integer(1), Value::Text("x".to_string())]));
+    let new_row = || Some(record([Value::Integer(44), Value::Text("x".to_string())]));
+    for (mode, has_before, has_after) in [
+        ("full", true, true),
+        ("before", true, false),
+        ("after", false, true),
+    ] {
+        conn.execute(format!("PRAGMA capture_data_changes_conn('{mode}')"))
+            .unwrap();
+        conn.execute("UPDATE t SET k = 44 WHERE k = 1").unwrap();
+        let rows = normalize_cdc_v2_rows(limbo_exec_rows(&conn, "SELECT * FROM turso_cdc"));
+        assert_eq!(
+            rows,
+            vec![
+                v2_row(-1, "t", 1, old_row().filter(|_| has_before), None, None),
+                v2_row(1, "t", 44, None, new_row().filter(|_| has_after), None),
+                v2_commit(),
+            ],
+            "mode {mode}"
+        );
+        conn.execute("PRAGMA capture_data_changes_conn('off')")
+            .unwrap();
+        conn.execute("DROP TABLE turso_cdc").unwrap();
+        conn.execute("UPDATE t SET k = 1 WHERE k = 44").unwrap();
+    }
 }
 
 /// `UPDATE OR REPLACE` deletes the row whose UNIQUE value conflicts with the

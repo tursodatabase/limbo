@@ -8,8 +8,11 @@ use crate::functions::format_type;
 use std::sync::Arc;
 use turso_core::ast;
 use turso_core::dialect::{CastContext, CastDecision, CastSource, TypeIdentity, TypeRef};
+use turso_core::schema::TypeDef;
 use turso_core::{Connection, DialectError, LimboError, Register, Result, Value};
-use turso_pg_parser::sqlstate::{SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_FEATURE_NOT_SUPPORTED};
+use turso_pg_parser::sqlstate::{
+    SQLSTATE_CANNOT_COERCE, SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_FEATURE_NOT_SUPPORTED,
+};
 
 /// Decides a CAST of `operand` to `target` as PostgreSQL does when `CASTS`
 /// covers both types, and fails when PostgreSQL has no such cast.
@@ -19,6 +22,7 @@ pub(crate) fn apply_cast(
     target: &TypeRef,
     context: CastContext,
 ) -> Result<CastDecision> {
+    check_enum_cast(source, target, context)?;
     let Some(cast) = table_cast(source, target, context)? else {
         return Ok(CastDecision::EngineRules);
     };
@@ -42,6 +46,81 @@ pub(crate) fn apply_cast(
         _ => operand.clone(),
     };
     Ok(CastDecision::Applied(operand))
+}
+
+/// Fails for a cast of a typed value from or to an enum type, unless it is a cast to the same enum
+/// or through the text of the value: to a string type in an explicit or an assignment cast, and
+/// from a string type in an explicit cast. An implicit cast, and a cast of a value with no type of
+/// its own, is left to the engine.
+fn check_enum_cast(
+    source: &dyn Fn() -> CastSource,
+    target: &TypeRef,
+    context: CastContext,
+) -> Result<()> {
+    if context == CastContext::Implicit {
+        return Ok(());
+    }
+    let CastSource::Typed(source) = source() else {
+        return Ok(());
+    };
+    let (source_enum, target_enum) = (enum_type(&source), enum_type(target));
+    if source_enum.is_none() && target_enum.is_none() {
+        return Ok(());
+    }
+    let same_enum = matches!((source_enum, target_enum),
+        (Some(source), Some(target)) if source.name.eq_ignore_ascii_case(&target.name));
+    let is_string = |ty: &TypeRef, place| -> Result<bool> {
+        Ok(ty.array_dimensions == 0 && matches!(cast_rule(ty, place)?, CastRule::Table(Text)))
+    };
+    let allowed = same_enum
+        || match (source_enum, target_enum) {
+            (Some(_), None) => is_string(target, NamePlace::CastTarget)?,
+            (None, Some(_)) => {
+                context == CastContext::Explicit && is_string(&source, NamePlace::Value)?
+            }
+            _ => false,
+        };
+    if allowed {
+        return Ok(());
+    }
+    let (source, target) = (type_in_message(&source), type_in_message(target));
+    Err(match context {
+        CastContext::Assignment => sqlstate_error(
+            SQLSTATE_DATATYPE_MISMATCH,
+            format!("a value of type {source} cannot be assigned to type {target}"),
+            None,
+        ),
+        _ => sqlstate_error(
+            SQLSTATE_CANNOT_COERCE,
+            format!("cannot cast type {source} to {target}"),
+            None,
+        ),
+    })
+}
+
+/// The enum type that `ty` is, when it is one and not an array of one.
+fn enum_type(ty: &TypeRef) -> Option<&Arc<TypeDef>> {
+    match &ty.identity {
+        TypeIdentity::Registered(type_def)
+            if ty.array_dimensions == 0
+                && !type_def.is_builtin
+                && type_def.enum_values().is_some() =>
+        {
+            Some(type_def)
+        }
+        _ => None,
+    }
+}
+
+/// The name of `ty` as PostgreSQL writes it in an error message.
+fn type_in_message(ty: &TypeRef) -> String {
+    match &ty.identity {
+        TypeIdentity::Registered(type_def) if !type_def.is_builtin => {
+            turso_pg_parser::quote_identifier(&type_def.name)
+        }
+        _ => crate::catalog::pg_type_oid(ty.name())
+            .map_or_else(|| ty.name().to_string(), |oid| format_type(oid, -1)),
+    }
 }
 
 /// Whether `expr` is an integer written in the statement that PostgreSQL types
@@ -106,8 +185,21 @@ fn table_cast(
         CastContext::Assignment => NamePlace::Column,
         _ => NamePlace::CastTarget,
     };
-    let CastRule::Table(target) = cast_rule(target, target_place)? else {
-        return Ok(None);
+    let target = match cast_rule(target, target_place)? {
+        CastRule::Table(target) => target,
+        // FIXME(pg-catalog): The translator lowers a CAST to numeric without a
+        // modifier to a CAST to REAL, which the engine decides. A cast from
+        // jsonb has its own rules (`from_jsonb`), so it is the cast of
+        // `CASTS` to numeric. A numeric type that needs no modifier removes
+        // this case.
+        CastRule::Engine
+            if target_place == NamePlace::CastTarget
+                && is_lowered_numeric(target)
+                && is_jsonb(source()) =>
+        {
+            Numeric
+        }
+        CastRule::Engine => return Ok(None),
     };
     let mut source_is_a_guess = false;
     let (source, context) = match source() {
@@ -121,7 +213,12 @@ fn table_cast(
                 );
                 (cast_type, context)
             }
-            CastRule::Engine => return Ok(None),
+            CastRule::Engine => {
+                if matches!(target, Int2Vector | OidVector) && source.array_dimensions > 0 {
+                    return Err(array_to_vector_error(&source, target));
+                }
+                return Ok(None);
+            }
         },
         // FIXME(pg-catalog): Core cannot name the type of every expression, such as the result of most functions, so such a value is cast by the rules of the engine. `bool_cast` of pg_type/boolean.rs still decides its cast to boolean. A typed expression tree, where every expression has a registered type, removes this case.
         CastSource::Unnamed => return Ok(None),
@@ -132,6 +229,34 @@ fn table_cast(
         context,
         source_is_a_guess,
     }))
+}
+
+/// PostgreSQL has no cast from an array to int2vector or oidvector.
+fn array_to_vector_error(source: &TypeRef, target: CastType) -> LimboError {
+    let element = crate::catalog::pg_type_oid(source.name())
+        .map_or_else(|| source.name().to_string(), |oid| format_type(oid, -1));
+    sqlstate_error(
+        SQLSTATE_CANNOT_COERCE,
+        format!("cannot cast type {element}[] to {}", target.name()),
+        None,
+    )
+}
+
+/// Whether `target` is the REAL that a CAST to numeric without a modifier is
+/// lowered to.
+fn is_lowered_numeric(target: &TypeRef) -> bool {
+    target.array_dimensions == 0
+        && matches!(&target.identity, TypeIdentity::Name(name) if name.eq_ignore_ascii_case("real"))
+}
+
+fn is_jsonb(source: CastSource) -> bool {
+    match source {
+        CastSource::Typed(source) => {
+            source.array_dimensions == 0
+                && matches!(&source.identity, TypeIdentity::Registered(type_def) if type_def.name == "jsonb")
+        }
+        _ => false,
+    }
 }
 
 fn conversion_call(operand: &ast::Expr, source: CastType, target: CastType) -> ast::Expr {
@@ -204,7 +329,7 @@ fn cast_rule(ty: &TypeRef, place: NamePlace) -> Result<CastRule> {
         return Ok(CastRule::Engine);
     }
     let (cast_type, name) = match &ty.identity {
-        // FIXME(pg-catalog): The engine casts a type made by CREATE TYPE or CREATE DOMAIN by its own rules, where PostgreSQL casts an enum only from and to text and a domain as its base type. pg_type rows for these types, with typtype and typbasetype, let this lookup decide them.
+        // FIXME(pg-catalog): The engine casts a type made by CREATE TYPE or CREATE DOMAIN by its own rules, where PostgreSQL casts a domain as its base type, and an enum, in an assignment or implicit context, only to or from the same enum and the string types. pg_type rows for these types, with typtype and typbasetype, let this lookup decide them.
         TypeIdentity::Registered(type_def) if !type_def.is_builtin => return Ok(CastRule::Engine),
         TypeIdentity::Registered(type_def) => (
             registered_cast_type(&type_def.name),
@@ -243,10 +368,15 @@ fn registered_cast_type(name: &str) -> Option<CastType> {
         "oid" => Oid,
         "regclass" => RegClass,
         "uuid" => Uuid,
+        "name" => Name,
         "regtype" => RegType,
+        "int2vector" => Int2Vector,
+        "oidvector" => OidVector,
         "bytea" => Bytea,
         "timestamp" => Timestamp,
         "timestamptz" => TimestampTz,
+        "json" => Json,
+        "jsonb" => Jsonb,
         // FIXME(pg-catalog): numeric is registered only with a type modifier. Without one it is REAL, which `is_lowered_type_name` leaves to the engine. A numeric type that needs no modifier lets every numeric go through CASTS.
         "numeric" => Numeric,
         // FIXME(pg-catalog): varchar with a length is cast as text, and its length is checked when the value is stored. A pg_cast row for varchar, with the length coercion function, replaces this.
@@ -283,19 +413,17 @@ fn named_cast_type(name: &str, place: NamePlace) -> Option<CastType> {
         ("real", Column | Value) => Float8,
         // A decimal literal, which core types NUMERIC.
         ("numeric", Value) => Numeric,
-        // FIXME(pg-catalog): The translator lowers a CAST to varchar, char, name, json, jsonb, inet, cidr, macaddr and xml to a CAST to TEXT, so all of them are cast as text here. Registered types that keep their name in the CAST replace this.
+        // FIXME(pg-catalog): The translator lowers a CAST to varchar, char, json, jsonb, inet, cidr, macaddr and xml to a CAST to TEXT, so all of them are cast as text here. Registered types that keep their name in the CAST replace this.
         ("text", _) => Text,
         (_, Column | CastTarget | Value) => return None,
     })
 }
 
-/// FIXME(pg-catalog): These built-in types have no rows in `CASTS`, so the engine decides their casts by `Dialect::text_input_types_refuse_other_kinds` and `check_cast_from_text_input_type` of core, and by the CAST function of the type. A type moves from this list to `CASTS` when its pg_cast rows and their conversions are written: date and time first, then json and jsonb, then inet, cidr and the macaddr types. bytea and the reg types other than regclass and regtype need a registered type first. The list is empty when every built-in type is in pg_type and pg_cast.
+/// FIXME(pg-catalog): These built-in types have no rows in `CASTS`, so the engine decides their casts by `Dialect::text_input_types_refuse_other_kinds` and `check_cast_from_text_input_type` of core, and by the CAST function of the type. A type moves from this list to `CASTS` when its pg_cast rows and their conversions are written: date and time first, then inet, cidr and the macaddr types. bytea and the reg types other than regclass and regtype need a registered type first. The list is empty when every built-in type is in pg_type and pg_cast.
 /// The built-in types whose casts the engine decides.
 const ENGINE_RULE_TYPES: &[&str] = &[
     "date",
     "time",
-    "json",
-    "jsonb",
     "inet",
     "cidr",
     "macaddr",

@@ -22,6 +22,8 @@ CREATE TYPE [IF NOT EXISTS] type-name [(parameters)]
     [DECODE decode-expr]
     [OPERATOR '<']
     [DEFAULT default-expr];
+
+CREATE TYPE [IF NOT EXISTS] type-name AS ENUM ('label' [= id], ...);
 ```
 
 ## Description
@@ -145,7 +147,7 @@ SELECT CAST(11 AS capped);      -- 11
 SELECT CAST(11 AS capped(10));  -- Runtime error: value above maximum for capped
 ```
 
-The built-in `numeric` type uses both clauses: `ENCODE numeric_encode(value)` turns the input into a decimal, and `COERCE numeric_fit(value, precision, scale)` rounds it to `scale` decimal places and rejects it if it has more than `precision` digits.
+The built-in `numeric` type uses both clauses: `ENCODE numeric_encode(value)` turns the input into a decimal, and `COERCE numeric_fit(value, precision, scale)` rounds it to `scale` decimal places and rejects it if it then has more than `precision - scale` digits before the decimal point.
 
 ### Sorting and comparing
 
@@ -335,7 +337,7 @@ Turso provides the following built-in custom types in STRICT tables:
 | `time` | text | -- | Time of day, stored as `HH:MM:SS[.ffffff]`. An offset in the input is dropped. |
 | `timestamp` | text | -- | Date and time, stored as `YYYY-MM-DD HH:MM:SS[.ffffff]`. An offset in the input is dropped. |
 | `timestamptz` | text | -- | Date and time converted to UTC, stored as `YYYY-MM-DD HH:MM:SS[.ffffff]` with no offset. |
-| `numeric(P,S)` | blob | `precision`, `scale` | Fixed-point decimal with P total digits and S decimal places. Extra decimal places round half away from zero (`0.015` stores as `0.02` in `numeric(10,2)`); a value that still needs more than P digits is an error. `+ - * / %` with another numeric, an integer (also a `smallint` or `bigint`) or a decimal number written in the statement compute exactly (`n * 0.005` is not rounded to S places first) and give a numeric. A decimal number stays exact inside a subquery, CTE, `coalesce`, `abs` or CASE: `n + (SELECT 0.2)` is a numeric. Arithmetic on two plain values, such as `0.1 + 0.2`, is a REAL, as SQLite computes it. With a REAL value (a REAL column, a CAST to REAL), `+ - * /` give a REAL, as PostgreSQL gives double precision, and `%` is an error. A blob is not a number, so `n + x'01'` is an error. A product keeps the decimal places of both operands and a sum or difference those of the operand with more, as in PostgreSQL (`1.00 * 3` is `3.00`); a product with more than 16383 decimal places is rounded to 16383. A remainder has the sign of the dividend (`-7.5 % 2` is `-1.5`). `-n` is a numeric with the same decimal places (`-n` is `-4.50` for `4.50`), and `coalesce(n, 0)` is a numeric. ORDER BY puts values that are not numbers, such as `'x'` from a UNION, after all numbers. As in PostgreSQL, a value may have at most 131072 digits before the decimal point and 16383 after; text such as `'1e100000000'` is an error (`value overflows numeric format`), whether it is stored, compared or used in arithmetic. |
+| `numeric(P,S)` | blob | `precision`, `scale` | Exact decimal with P total digits and S decimal places, with the rules of PostgreSQL's `numeric`. Extra decimal places round half away from zero (`0.015` stores as `0.02` in `numeric(10,2)`); a value that then has more than P - S digits before the decimal point is an error (`numeric field overflow`). P is from 1 to 1000 and S from -1000 to 1000; a value outside these is an error when a value is stored. A negative S rounds to the left of the decimal point (`numeric(5,-2)` stores `12345.678` as `12300`), and S may be greater than P (`numeric(2,5)` holds numbers below `0.001`). `+ - * / %` with another numeric, an integer (also a `smallint` or `bigint`) or a decimal number written in the statement compute exactly (`n * 0.005` is not rounded to S places first) and give a numeric. A decimal number stays exact inside a subquery, CTE, `coalesce`, `abs` or CASE: `n + (SELECT 0.2)` is a numeric. Arithmetic on two plain values, such as `0.1 + 0.2`, is a REAL, as SQLite computes it. With a REAL value (a REAL column, a CAST to REAL), `+ - * /` give a REAL, as PostgreSQL gives double precision, and `%` is an error. A blob is not a number, so `n + x'01'` is an error. A product keeps the decimal places of both operands and a sum or difference those of the operand with more, as in PostgreSQL (`1.00 * 3` is `3.00`); a product with more than 16383 decimal places is rounded to 16383. A quotient has at least 16 significant digits and not fewer decimal places than either operand, at most 1000, and its last digit rounds half away from zero, as in PostgreSQL (`n / 3` is `0.66666666666666666667` for `2.00`). A remainder has the sign of the dividend (`-7.5 % 2` is `-1.5`) and the decimal places of the operand with more. Division by zero is an error. `-n` is a numeric with the same decimal places (`-n` is `-4.50` for `4.50`), and `coalesce(n, 0)` is a numeric. ORDER BY puts values that are not numbers, such as `'x'` from a UNION, after all numbers. As in PostgreSQL, a value may have at most 131072 digits before the decimal point and 16383 after; text such as `'1e100000000'` is an error (`value overflows numeric format`), whether it is stored, compared or used in arithmetic. The text of a numeric is the text PostgreSQL reads: digits with an optional decimal point and exponent (`1.5e3`), `_` between digits (`1_000`), and an integer written with `0x`, `0o` or `0b` (`0xff`). `NaN`, `Infinity` and `-Infinity` are refused, as text and as an infinite REAL (`invalid input syntax for type numeric`). The stored blob starts with the version byte 2; a database that an earlier version wrote numerics to has blobs of version 1, and a statement that reads or compares one fails (`unsupported numeric blob version: 1`). |
 | `uuid` | blob | -- | UUID stored as 16-byte blob, displayed as string. Default: `uuid4_str()`. |
 | `inet` | text | -- | Validated IP address (IPv4 or IPv6). |
 | `cidr` | text | -- | Network address in CIDR notation. Stored as given; no validation yet. |
@@ -345,7 +347,7 @@ Turso provides the following built-in custom types in STRICT tables:
 | `json` | text | -- | Validated JSON text. |
 | `jsonb` | blob | -- | JSON stored in binary format, returned as JSON text on read. |
 
-`date`, `time`, `timestamp` and `timestamptz` read the text forms PostgreSQL reads, such as `'2024-1-5 9:30'`, `'2024-01-05T09:30:00+02'`, `'Jan 5 2024'`, `'20240105'` and `'10:00 PM'`, and keep up to 6 digits of fractional seconds. A date that does not exist, such as `'2024-02-30'`, is an error. The stored text sorts in time order, so `<`, `>` and `BETWEEN` on an indexed column use the index. To keep that order, values PostgreSQL accepts but whose text would not sort are errors: BC dates, years after 9999, years not written with 4 digits (write `0999`, not `999`), `'infinity'`, `'epoch'`, `'now'`, `'today'`, `'tomorrow'` and `'yesterday'`. Forms such as `'01/05/2024'`, two-digit years and named time zones such as `'UTC'` are not read yet.
+`date`, `time`, `timestamp` and `timestamptz` read the text forms PostgreSQL reads, such as `'2024-1-5 9:30'`, `'2024-01-05T09:30:00+02'`, `'Jan 5 2024'`, `'20240105'` and `'10:00 PM'`, and keep up to 6 digits of fractional seconds. A date that does not exist, such as `'2024-02-30'`, is an error. The stored text sorts in time order, so `<`, `>` and `BETWEEN` on an indexed column use the index. To keep that order, values PostgreSQL accepts but whose text would not sort are errors: BC dates, years after 9999, years not written with 4 digits (write `0999`, not `999`), `'infinity'`, `'now'`, `'today'`, `'tomorrow'` and `'yesterday'`. `'epoch'` is read as 1970-01-01 00:00:00 UTC. Forms such as `'01/05/2024'`, two-digit years and named time zones such as `'UTC'` are not read yet.
 
 Comparing values of two different custom types fails with `cannot compare type x with type y` when either type changes the values it stores (a STRUCT or UNION, a type with ENCODE, or a type with a DECODE other than `value`), unless the two types already have one order in common, as `numeric` and `bigint` do. A domain compares as the type it is declared on, so two domains over one type compare as that type. For the built-in types, `d = ts` fails for a `date` and a `timestamp`, and so do `ts = tz` for a `timestamp` and a `timestamptz`, and `d = tm` for a `date` and a `time`. It fails the same way for `<` and the other comparison operators, `IS DISTINCT FROM`, BETWEEN, IN, `x IN (SELECT y ...)` and `x IN (VALUES (y))`, `CASE x WHEN y`, `NULLIF` and `min`, in a WHERE clause or a join condition, with or without an index. The array functions and operators that compare an array's elements with other values or put values into one array fail the same way, such as `array_position(ats, d)`, `array_append(ats, d)`, `array_set_element(ats, 1, d)`, `ats || d`, `ARRAY[d, ts]`, `@>` and `&&` for a `timestamp[]` and a `date`. A function that turns its arguments into text, such as `concat(ats, d)`, compares nothing and is accepted. Not refused yet, and compared as stored: a join with a `VALUES` list in FROM or in a CTE, such as `WITH v(x) AS (VALUES (ts)) SELECT * FROM t, v WHERE d = x`. Two such types in one result column fail the same way: in `UNION`, `UNION ALL`, `INTERSECT` and `EXCEPT`, also with a `VALUES` part such as `SELECT d FROM t UNION ALL VALUES (CAST('2024-01-05' AS timestamp))`, a multi-row `VALUES` (but not the rows of an `INSERT ... VALUES`, which each convert to the target column; an `INSERT ... SELECT` with `UNION ALL` is refused), a recursive CTE with `UNION` or `UNION ALL`, the results of `CASE`, `coalesce`, `ifnull` and `iif`, and `lag` and `lead` with a default of another type. A string literal compared with a custom type is read as that type, a custom type compared with a SQLite type compares as before, and so do two types that only check a value, such as `varchar(n)` and `smallint`. A `timestamptz` compared with a `varchar(n)` fails. Use `CAST` to give both sides the same type, for example `CAST(d AS timestamp) = ts`.
 
@@ -543,6 +545,44 @@ CREATE TYPE point AS STRUCT(x INT, y INT);
 CREATE TABLE t(data point) STRICT;
 ```
 
+## Enum Types
+
+An enum type has a fixed list of labels. A column of the type stores one integer for each label and reads the label back. The labels sort in the order they are listed, not in alphabetical order or in the order of their ids.
+
+```sql
+CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+CREATE TABLE t (id INTEGER PRIMARY KEY, m mood) STRICT;
+INSERT INTO t VALUES (1, 'happy'), (2, 'sad'), (3, 'ok');
+
+SELECT m FROM t ORDER BY m;
+-- sad
+-- ok
+-- happy
+
+SELECT id FROM t WHERE m > 'sad';
+-- 1
+-- 3
+```
+
+A label can give the integer a column stores for it: `'sad' = 30`. A label without an id gets the id after the one before it, and the first label gets 1. The statement is stored with all the ids. No two labels have the same text or the same id, and a list can be empty.
+
+### ALTER TYPE
+
+`ALTER TYPE` adds a label to an enum or renames one. The rows do not change: a column stores the id of a label, so a new label gets a new id and a renamed label keeps its id.
+
+```sql
+ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok';
+ALTER TYPE mood ADD VALUE IF NOT EXISTS 'great' AFTER 'happy';
+ALTER TYPE mood ADD VALUE 'awful';
+ALTER TYPE mood RENAME VALUE 'sad' TO 'blue';
+```
+
+Without `BEFORE` or `AFTER` the new label is the last one. A new label sorts between its neighbors, and an index on a column of the type stays in order. `ADD VALUE IF NOT EXISTS` does nothing when the label exists. Adding a label that exists, naming a label that does not exist, and renaming a label to one that exists are errors. After a rename, the old label is no longer a label, and it can be added again later. A rename is refused when a stored object keeps the text of the label: a default, a CHECK constraint, a view, a trigger or an index WHERE clause that names it, any expression index or generated column on a table that has a column of the type, an index key or generated column that casts to the type, and the default or a CHECK constraint of an array column of the type that names the label. The error says which object depends on it.
+
+The stored `CREATE TYPE` statement of an enum ends with `IDENTITY n`, a number that the schema picks when the type is created. It tells the type from every other enum type, and it stays the same when the labels change.
+
+A text that is not a label is an error: `invalid input value for enum mood: "angry"`. ORDER BY, comparisons, `min`, `max`, GROUP BY, DISTINCT, joins and indexes all use the order of the labels. An array of an enum type can be a column, but not an index, PRIMARY KEY or UNIQUE key. An index on an expression of an enum type is refused, because the index would keep the texts of the labels and not their ids. An expression of text that is made from an enum, such as `m || 'z'`, can be indexed.
+
 ## Array Types
 
 Array columns store ordered collections of values. Unlike STRUCT and UNION, arrays don't require an explicit CREATE TYPE — declare them by appending `[]` to any base type name in a STRICT table column definition:
@@ -555,9 +595,9 @@ CREATE TABLE sensors (
     flags INTEGER[]
 ) STRICT;
 
-INSERT INTO sensors VALUES (1, ARRAY[1.5, 2.5, 3.5], ARRAY['temp','humidity'], '[0, 1, 1]');
+INSERT INTO sensors VALUES (1, ARRAY[1.5, 2.5, 3.5], ARRAY['temp','humidity'], '{0,1,1}');
 
-SELECT readings[0], labels[1], array_length(flags) FROM sensors;
+SELECT readings[1], labels[2], array_length(flags) FROM sensors;
 -- 1.5|humidity|3
 ```
 
@@ -570,11 +610,11 @@ CREATE TABLE matrices (
 ) STRICT;
 
 INSERT INTO matrices VALUES (1, ARRAY[ARRAY[1,2], ARRAY[3,4]]);
-SELECT data[1][0] FROM matrices;
+SELECT data[2][1] FROM matrices;
 -- 3
 ```
 
-Element types are validated on insert — an `INTEGER[]` column rejects values that cannot be stored as integers. Elements of an array of a custom type are stored as the type's BASE, as in a column of the type. Arrays are stored internally as compact record-format BLOBs and displayed as JSON arrays on output.
+Element types are validated on insert — an `INTEGER[]` column rejects values that cannot be stored as integers. Elements of an array of a custom type are stored as the type's BASE, as in a column of the type. Arrays are stored internally as compact record-format BLOBs and displayed as text in the PostgreSQL array form, such as `{1,2,3}`, on output.
 
 An array of a custom type holds the values of its elements, as a column of the type does. Storing the array runs the type's ENCODE on each element, down to the innermost elements of a multi-dimensional array, and reading it runs DECODE on each element. `CAST(x AS ci[])` runs both on each element, as `CAST(x AS ci)` does on one value:
 

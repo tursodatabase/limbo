@@ -113,8 +113,8 @@ pub fn emit_function_call(
 
     program.emit_insn(Insn::Function {
         constant_mask: 0,
-        start_reg,
-        dest: target_register,
+        start_reg: crate::vdbe::insn::to_u32(start_reg),
+        dest: crate::vdbe::insn::to_u32(target_register),
         func: func_ctx,
     });
 

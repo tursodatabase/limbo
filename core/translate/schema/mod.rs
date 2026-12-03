@@ -10,10 +10,9 @@ pub(crate) use sqlite_schema_rows::{
 
 use crate::dialect::{
     AutomaticIndex, CatalogCmd, CmdContext, CreateSchema, CreateTable, CreateType,
-    CreateVirtualTable, DropSchema, DropTable, DropType, TableText,
+    CreateVirtualTable, DropSchema, DropTable, DropType, EnumLabelChange, TableText,
 };
 use crate::sync::Arc;
-use crate::HashMap;
 use crate::LimboError;
 
 use crate::ext::VTabImpl;
@@ -23,8 +22,8 @@ use crate::namespace::{NamespaceId, NamespaceRef};
 
 use crate::schema::{
     create_table, translate_ident_to_string_literal, type_registry_key, BTreeCharacteristics,
-    BTreeTable, ColDef, Column, Schema, SchemaObjectType, StructDef, Table, Type, TypeDef,
-    TypeDefKind, UnionDef, SQLITE_SEQUENCE_TABLE_NAME, TURSO_TYPES_TABLE_NAME,
+    BTreeTable, ColDef, Column, ConstraintPlacement, Schema, SchemaObjectType, StructDef, Table,
+    Type, TypeDef, TypeDefKind, UnionDef, SQLITE_SEQUENCE_TABLE_NAME, TURSO_TYPES_TABLE_NAME,
 };
 use crate::stats::STATS_TABLE;
 use crate::storage::pager::CreateBTreeFlags;
@@ -50,7 +49,7 @@ use crate::util::{
 use crate::vdbe::affinity::Affinity;
 use crate::vdbe::builder::CursorType;
 use crate::vdbe::insn::{
-    to_u32, {CmpInsFlags, Cookie, InsertFlags, Insn, RegisterOrLiteral},
+    to_u32, {CmpInsFlags, Cookie, InsertFlags, Insn, RegisterOrLiteral, TypeText},
 };
 use crate::{bail_parse_error, turso_assert, turso_assert_eq, Result};
 use crate::{Connection, Value, MAIN_DB_ID};
@@ -103,7 +102,8 @@ pub(crate) fn validate_check_expr(
                 args,
                 filter_over,
                 order_by,
-                ..
+                distinctness: _distinctness,
+                within_group: _within_group,
             } => {
                 super::expr::validate_function_tail(
                     name.as_str(),
@@ -318,7 +318,10 @@ fn resolve_check_expr_type(
             }
         }
         ast::Expr::Collate(inner, _) => resolve_check_expr_type(inner, columns, resolver),
-        ast::Expr::Cast { type_name, .. } => {
+        ast::Expr::Cast {
+            type_name,
+            expr: _expr,
+        } => {
             if let Some(ref tn) = type_name {
                 resolve_type_name(&dequote(&tn.name), resolver)
             } else {
@@ -407,7 +410,14 @@ fn resolve_check_expr_type(
             }
         }
         ast::Expr::NotNull(_) | ast::Expr::IsNull(_) => Ok(CheckExprType::Integer),
-        ast::Expr::FunctionCall { name, args, .. } => {
+        ast::Expr::FunctionCall {
+            name,
+            args,
+            distinctness: _distinctness,
+            order_by: _order_by,
+            within_group: _within_group,
+            filter_over: _filter_over,
+        } => {
             if let Some(func) = resolver.resolve_function(name.as_str(), args.len())? {
                 resolve_func_return_type(&func, name.as_str(), args, columns, resolver)
             } else {
@@ -419,7 +429,10 @@ fn resolve_check_expr_type(
                 );
             }
         }
-        ast::Expr::FunctionCallStar { name, .. } => {
+        ast::Expr::FunctionCallStar {
+            name,
+            filter_over: _filter_over,
+        } => {
             if let Some(func) = resolver.resolve_function(name.as_str(), 0)? {
                 resolve_func_return_type(&func, name.as_str(), &[], columns, resolver)
             } else {
@@ -620,7 +633,10 @@ fn validate_check_types_in_expr(
             }
         }
         ast::Expr::Between {
-            lhs, start, end, ..
+            lhs,
+            start,
+            end,
+            not: _not,
         } => {
             let lty = resolve_check_expr_type(lhs, columns, resolver)?;
             let sty = resolve_check_expr_type(start, columns, resolver)?;
@@ -640,7 +656,11 @@ fn validate_check_types_in_expr(
                 );
             }
         }
-        ast::Expr::InList { lhs, rhs, .. } => {
+        ast::Expr::InList {
+            lhs,
+            rhs,
+            not: _not,
+        } => {
             let lty = resolve_check_expr_type(lhs, columns, resolver)?;
             for item in rhs {
                 let ity = resolve_check_expr_type(item, columns, resolver)?;
@@ -677,13 +697,48 @@ fn validate_check_types_in_expr(
                 validate_check_types_in_expr(else_e, columns, resolver)?;
             }
         }
-        ast::Expr::FunctionCall { args, .. } => {
+        ast::Expr::FunctionCall {
+            args,
+            name: _name,
+            distinctness: _distinctness,
+            order_by: _order_by,
+            within_group: _within_group,
+            filter_over: _filter_over,
+        } => {
             for arg in args {
                 validate_check_types_in_expr(arg, columns, resolver)?;
             }
         }
-        // Leaf nodes and other expressions: no nested comparisons to validate
-        _ => {}
+        // The child expressions of these variants are not checked. SQLite accepts
+        // a CHECK with a mismatched comparison inside them, so databases that hold
+        // such a CHECK must still open and vacuum.
+        ast::Expr::Cast { .. }
+        | ast::Expr::Collate(_, _)
+        | ast::Expr::IsNull(_)
+        | ast::Expr::NotNull(_)
+        | ast::Expr::Like { .. }
+        | ast::Expr::InSelect { .. }
+        | ast::Expr::InTable { .. }
+        | ast::Expr::FieldAccess { .. }
+        | ast::Expr::Subscript { .. }
+        | ast::Expr::Array { .. }
+        | ast::Expr::MergedColumn(_) => {}
+        // Leaves, and subqueries, which a CHECK constraint cannot contain
+        ast::Expr::Id(_)
+        | ast::Expr::Name(_)
+        | ast::Expr::Qualified(_, _)
+        | ast::Expr::DoublyQualified(_, _, _)
+        | ast::Expr::Literal(_)
+        | ast::Expr::Variable(_)
+        | ast::Expr::Register { .. }
+        | ast::Expr::Column { .. }
+        | ast::Expr::RowId { .. }
+        | ast::Expr::Default
+        | ast::Expr::FunctionCallStar { .. }
+        | ast::Expr::Raise(_, _)
+        | ast::Expr::Exists(_)
+        | ast::Expr::Subquery(_)
+        | ast::Expr::SubqueryResult { .. } => {}
     }
     Ok(())
 }
@@ -791,6 +846,21 @@ fn validate(
         // Rules for new tables only: VACUUM creates the tables the database
         // already has as nested statements, and those may break these rules.
         if !is_nested {
+            // Checked here rather than in `create_table` so that databases
+            // where older Turso versions stored such tables still open.
+            for constraint in constraints {
+                if let ast::TableConstraint::ForeignKey { columns, .. } = &constraint.constraint {
+                    if let Some(unknown) = columns
+                        .iter()
+                        .find(|c| table.get_column(c.col_name.as_str()).is_none())
+                    {
+                        return Err(LimboError::UndefinedColumn(format!(
+                            "unknown column \"{}\" in foreign key definition",
+                            unknown.col_name.as_str()
+                        )));
+                    }
+                }
+            }
             if !table.has_rowid {
                 if table.has_autoincrement {
                     bail_parse_error!("AUTOINCREMENT is not allowed on WITHOUT ROWID tables");
@@ -815,7 +885,8 @@ fn validate(
                     col.ty_str.eq_ignore_ascii_case("INTEGER")
                         && col.ty_params.is_empty()
                         && !col.is_array()
-                }) && !(table.primary_key_is_inline
+                }) && !(table.primary_key_placement
+                    == Some(ConstraintPlacement::Column)
                     && *pk_order == ast::SortOrder::Desc);
                 if !is_integer_primary_key {
                     bail_parse_error!("AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY");
@@ -972,21 +1043,12 @@ fn derive_ctas_schema(
         _ => None,
     };
 
-    // Collect names first, then deduplicate using SQLite's :N suffix convention.
+    // Collect names first, then make them unique as a FROM subquery does.
     let mut names: Vec<String> = result_columns
         .iter()
         .map(|col| col.name_or_expr(table_refs))
         .collect();
-
-    let mut seen: HashMap<String, usize> = HashMap::default();
-    for name in &mut names {
-        let lower = name.to_lowercase();
-        let count = seen.entry(lower).or_insert(0);
-        if *count > 0 {
-            *name = format!("{name}:{count}");
-        }
-        *count += 1;
-    }
+    crate::translate::plan::make_column_names_unique(&mut names);
 
     let mut sql_parts = Vec::with_capacity(result_columns.len());
     let mut col_defs = Vec::with_capacity(result_columns.len());
@@ -1659,7 +1721,9 @@ pub fn translate_create_table(
         p5: 0,
     });
 
-    let escaped_tbl_name = escape_sql_string_literal(&mangled_tbl_name);
+    // The rows of the table have the name as the statement wrote it.
+    let escaped_tbl_name =
+        escape_sql_string_literal(&resolver.mangle_name(namespace, tbl_name.name.as_str()));
     let mut parse_schema_where_clause = String::with_capacity(
         "tbl_name = '' AND type != 'trigger'".len()
             + escaped_tbl_name.len()
@@ -1825,7 +1889,10 @@ fn collect_autoindexes(
         }
         let col_name = &us.columns.first().unwrap().name;
         let Some((_pos, col)) = table.get_column(col_name) else {
-            bail_parse_error!("Column {col_name} not found in table {}", table.name);
+            bail_parse_error!(
+                "Column {col_name} not found in table {}",
+                table.name.to_ascii_lowercase()
+            );
         };
 
         let needs_index = if us.is_primary_key {
@@ -1942,7 +2009,7 @@ pub fn translate_create_virtual_table(
     let opts = ProgramBuilderOpts::new(2, 40, 2);
     program.extend(&opts);
     let module_name_reg = program.emit_string8_new_reg(module_name_str.clone());
-    let table_name_reg = program.emit_string8_new_reg(table_name.clone());
+    let table_name_reg = program.emit_string8_new_reg(table_name);
     let args_reg = if !args_vec.is_empty() {
         let args_start = program.alloc_registers(args_vec.len());
 
@@ -1987,7 +2054,8 @@ pub fn translate_create_virtual_table(
         value: resolver.schema().schema_version as i32 + 1,
         p5: 0,
     });
-    let escaped_table_name = escape_sql_string_literal(&table_name);
+    // The row of the table has the name as the statement wrote it.
+    let escaped_table_name = escape_sql_string_literal(tbl_name.name.as_str());
     let parse_schema_where_clause =
         format!("tbl_name = '{escaped_table_name}' AND type != 'trigger'");
     program.emit_insn(Insn::ParseSchema {
@@ -2488,12 +2556,13 @@ pub fn translate_drop_table(
         program.emit_column_or_rowid(ver_cursor_id, 0, ver_table_name_reg);
 
         let continue_ver_label = program.allocate_label();
+        // The table can have one version row for each spelling of its name.
         program.emit_insn(Insn::Ne {
             lhs: ver_table_name_reg,
             rhs: dropped_name_reg,
             target_pc: continue_ver_label,
             flags: CmpInsFlags::default(),
-            collation: CollationSeq::for_internal_values(),
+            collation: CollationSeq::NOCASE,
         });
 
         if let (Some(index), Some(cursor_id)) = (&version_index, ver_index_cursor_id) {
@@ -2634,15 +2703,15 @@ pub(crate) fn find_object_using_sequence(
         }
         match owner {
             SchemaExprOwner::ColumnDefault { table, column } => {
-                is_dropped_table(owner_namespace, table.get_name())
+                is_dropped_table(owner_namespace, &table.legacy_name())
                     || column.name.as_deref().is_some_and(|column| {
-                        is_dropped_column(owner_namespace, table.get_name(), column)
+                        is_dropped_column(owner_namespace, &table.legacy_name(), column)
                     })
             }
             SchemaExprOwner::CheckConstraint { table, constraint } => {
-                is_dropped_table(owner_namespace, table.get_name())
+                is_dropped_table(owner_namespace, &table.legacy_name())
                     || constraint.column.as_deref().is_some_and(|column| {
-                        is_dropped_column(owner_namespace, table.get_name(), column)
+                        is_dropped_column(owner_namespace, &table.legacy_name(), column)
                             && check_expr_references_column(
                                 &constraint.expr,
                                 &normalize_ident(column),
@@ -2651,7 +2720,7 @@ pub(crate) fn find_object_using_sequence(
             }
             SchemaExprOwner::GeneratedColumn { table, .. }
             | SchemaExprOwner::Policy { table, .. } => {
-                is_dropped_table(owner_namespace, table.get_name())
+                is_dropped_table(owner_namespace, &table.legacy_name())
             }
             SchemaExprOwner::Index(index) => is_dropped_table(owner_namespace, &index.table_name),
             SchemaExprOwner::Trigger(trigger) => {
@@ -2706,7 +2775,9 @@ fn validate_type_expr(expr: &ast::Expr, kind: &str, resolver: &CatalogContext) -
                 name,
                 args,
                 filter_over,
-                ..
+                distinctness: _distinctness,
+                order_by: _order_by,
+                within_group: _within_group,
             } => {
                 if filter_over.over_clause.is_some() {
                     bail_parse_error!("window functions prohibited in {kind} expressions");
@@ -2730,7 +2801,10 @@ fn validate_type_expr(expr: &ast::Expr, kind: &str, resolver: &CatalogContext) -
                     }
                 }
             }
-            ast::Expr::FunctionCallStar { name, .. } => {
+            ast::Expr::FunctionCallStar {
+                name,
+                filter_over: _filter_over,
+            } => {
                 bail_parse_error!(
                     "aggregate functions prohibited in {kind} expressions: {}",
                     name.as_str()
@@ -2743,11 +2817,39 @@ fn validate_type_expr(expr: &ast::Expr, kind: &str, resolver: &CatalogContext) -
     Ok(())
 }
 
+/// Stores a type through the catalog, as a new row or in place of the row
+/// it has, and registers it in the schema of the connection.
+fn emit_type_definition(
+    program: &mut ProgramBuilder,
+    cmd_context: &CmdContext<'_>,
+    name: &str,
+    sql: TypeText,
+    replace: bool,
+) -> Result<()> {
+    let create = CreateType { name, sql: &sql };
+    let cmd = if replace {
+        CatalogCmd::ReplaceType(create)
+    } else {
+        CatalogCmd::CreateType(create)
+    };
+    cmd_context
+        .resolver
+        .catalog
+        .dialect
+        .catalog()
+        .emit(program, cmd_context, &cmd)?;
+    program.emit_insn(Insn::AddType {
+        db: MAIN_DB_ID,
+        sql,
+    });
+    Ok(())
+}
+
 /// Stores a new type or domain through the catalog and adds it to the
 /// schema of the connection.
 fn persist_type_definition(
     normalized_name: String,
-    sql: String,
+    sql: TypeText,
     resolver: &Resolver,
     connection: &Arc<Connection>,
     program: &mut ProgramBuilder,
@@ -2760,20 +2862,7 @@ fn persist_type_definition(
         .is_some();
 
     let cmd_context = CmdContext::new(connection, resolver, MAIN_DB_ID);
-    resolver.catalog.dialect.catalog().emit(
-        program,
-        &cmd_context,
-        &CatalogCmd::CreateType(CreateType {
-            name: &normalized_name,
-            sql: &sql,
-        }),
-    )?;
-
-    // Add the type to the in-memory registry
-    program.emit_insn(Insn::AddType {
-        db: MAIN_DB_ID,
-        sql,
-    });
+    emit_type_definition(program, &cmd_context, &normalized_name, sql, false)?;
 
     if types_table_exists {
         // Only when this path emitted no cookie above. `AddType` registers the type in the
@@ -2879,7 +2968,13 @@ pub fn translate_create_type(
             validate_type_expr(decode, "DECODE", &resolver.catalog)?;
         }
         crate::schema::check_type_param_use(params, encode, decode)?;
-        let type_def = TypeDef::from_create_type(&normalized_name, body, String::new())?;
+        let type_def = TypeDef::from_create_type(
+            resolver.schema().enum_ranks(),
+            crate::type_ordering::RankSource::Added,
+            &normalized_name,
+            body,
+            String::new(),
+        )?;
         resolver
             .schema()
             .plain_value_type(&normalized_name, type_def.value_input_type())?;
@@ -2891,8 +2986,71 @@ pub fn translate_create_type(
         check_decode_type(&type_def, resolver)?;
     }
 
-    // Build canonical SQL (without IF NOT EXISTS) for persistence
-    let sql = build_create_type_sql(&normalized_name, body);
+    // Build canonical SQL (without IF NOT EXISTS) for persistence.
+    let sql = match body {
+        ast::CreateTypeBody::Enum { labels, identity } => {
+            if let Some(identity) = identity {
+                let holder = resolver
+                    .schema()
+                    .type_registry
+                    .values()
+                    .find(|type_def| type_def.enum_identity() == Some(*identity));
+                if let Some(holder) = holder {
+                    bail_parse_error!(
+                        "enum identity {identity} is already the identity of type {}",
+                        holder.name
+                    );
+                }
+            }
+            let identity = identity
+                .unwrap_or_else(|| connection.get_pager().io.generate_random_number() as u64);
+            let catalog = resolver.catalog.dialect.catalog();
+            if catalog.provides_enum_label_ids() {
+                if let Some(label) = labels.iter().find(|label| label.id.is_some()) {
+                    bail_parse_error!(
+                        "the id of enum label '{}' comes from the catalog, not from the statement",
+                        label.label
+                    );
+                }
+                let labelled: Vec<ast::EnumLabel> = labels
+                    .iter()
+                    .enumerate()
+                    .map(|(position, label)| ast::EnumLabel {
+                        label: label.label.clone(),
+                        id: Some(position as i64 + 1),
+                    })
+                    .collect();
+                crate::types::resolve_enum_values(&labelled)?;
+                let cmd_context = CmdContext::new(connection, resolver, MAIN_DB_ID);
+                let written: Vec<&str> = labels.iter().map(|label| label.label.as_str()).collect();
+                let id_regs = catalog.emit_enum_labels(
+                    program,
+                    &cmd_context,
+                    type_name,
+                    EnumLabelChange::Create { labels: &written },
+                )?;
+                let pieces = enum_type_sql(
+                    type_name,
+                    labels.iter().enumerate().map(|(position, label)| {
+                        (label.label.as_str(), EnumLabelId::Provided(position))
+                    }),
+                    Some(identity),
+                );
+                TypeText::Register(emit_type_sql(program, &pieces, &id_regs)?)
+            } else {
+                let labels = crate::types::resolve_enum_values(labels)?;
+                let pieces = enum_type_sql(
+                    type_name,
+                    labels
+                        .iter()
+                        .map(|value| (value.label.as_str(), EnumLabelId::Known(value.id))),
+                    Some(identity),
+                );
+                TypeText::Literal(type_sql_text(&pieces)?)
+            }
+        }
+        _ => TypeText::Literal(build_create_type_sql(&normalized_name, body)?),
+    };
 
     persist_type_definition(normalized_name, sql, resolver, connection, program)
 }
@@ -2926,13 +3084,13 @@ fn check_decode_type(type_def: &TypeDef, resolver: &Resolver) -> Result<()> {
 }
 
 /// Build canonical CREATE TYPE SQL from a normalized name and parsed body.
-fn build_create_type_sql(name: &str, body: &ast::CreateTypeBody) -> String {
+fn build_create_type_sql(name: &str, body: &ast::CreateTypeBody) -> Result<String> {
     use crate::util::quote_identifier as quote_ident;
     fn quote_string_literal(s: &str) -> String {
         s.replace('\'', "''")
     }
 
-    match body {
+    Ok(match body {
         ast::CreateTypeBody::CustomType {
             params,
             base,
@@ -3004,6 +3162,19 @@ fn build_create_type_sql(name: &str, body: &ast::CreateTypeBody) -> String {
                 field_strs.join(", ")
             )
         }
+        ast::CreateTypeBody::Enum { labels, identity } => {
+            let pieces = enum_type_sql(
+                name,
+                labels.iter().map(|label| {
+                    (
+                        label.label.as_str(),
+                        label.id.map_or(EnumLabelId::Unnumbered, EnumLabelId::Known),
+                    )
+                }),
+                *identity,
+            );
+            type_sql_text(&pieces)?
+        }
         ast::CreateTypeBody::Union(fields) => {
             let variant_strs: Vec<String> = fields
                 .iter()
@@ -3021,7 +3192,105 @@ fn build_create_type_sql(name: &str, body: &ast::CreateTypeBody) -> String {
                 variant_strs.join(", ")
             )
         }
+    })
+}
+
+/// The id of a label in the text of a CREATE TYPE statement.
+enum EnumLabelId {
+    Unnumbered,
+    Known(i64),
+    /// The id that the catalog gives to the label at this position.
+    Provided(usize),
+}
+
+/// A part of the text of a CREATE TYPE statement.
+enum TypeSqlPiece {
+    Text(String),
+    /// The id at this position of the ids that the catalog gave.
+    Id(usize),
+}
+
+/// The text of `CREATE TYPE name AS ENUM (...)`, with a piece for each id that
+/// the catalog gives.
+fn enum_type_sql<'a>(
+    name: &str,
+    labels: impl Iterator<Item = (&'a str, EnumLabelId)>,
+    identity: Option<u64>,
+) -> Vec<TypeSqlPiece> {
+    let mut pieces = Vec::new();
+    let mut text = format!(
+        "CREATE TYPE {} AS ENUM (",
+        crate::util::quote_identifier(name)
+    );
+    for (position, (label, id)) in labels.enumerate() {
+        if position > 0 {
+            text.push_str(", ");
+        }
+        text.push_str(&format!(
+            "'{}'",
+            crate::util::escape_sql_string_literal(label)
+        ));
+        match id {
+            EnumLabelId::Unnumbered => {}
+            EnumLabelId::Known(id) => text.push_str(&format!(" = {id}")),
+            EnumLabelId::Provided(at) => {
+                text.push_str(" = ");
+                pieces.push(TypeSqlPiece::Text(std::mem::take(&mut text)));
+                pieces.push(TypeSqlPiece::Id(at));
+            }
+        }
     }
+    text.push(')');
+    if let Some(identity) = identity {
+        text.push_str(&format!(" IDENTITY {identity}"));
+    }
+    pieces.push(TypeSqlPiece::Text(text));
+    pieces
+}
+
+/// The text of a statement whose pieces are all known.
+fn type_sql_text(pieces: &[TypeSqlPiece]) -> Result<String> {
+    pieces
+        .iter()
+        .map(|piece| match piece {
+            TypeSqlPiece::Text(text) => Ok(text.as_str()),
+            TypeSqlPiece::Id(_) => Err(LimboError::InternalError(
+                "the text of a type has an id that the catalog gives".to_string(),
+            )),
+        })
+        .collect()
+}
+
+/// Emits the bytecode that builds the text of a statement from its pieces,
+/// and returns the register that holds it. `id_regs` hold the ids that the
+/// catalog gave.
+fn emit_type_sql(
+    program: &mut ProgramBuilder,
+    pieces: &[TypeSqlPiece],
+    id_regs: &[usize],
+) -> Result<usize> {
+    let mut built: Option<usize> = None;
+    for piece in pieces {
+        let reg = match piece {
+            TypeSqlPiece::Text(text) => program.emit_string8_new_reg(text.clone()),
+            TypeSqlPiece::Id(at) => *id_regs.get(*at).ok_or_else(|| {
+                LimboError::InternalError(format!("the catalog gave no id at position {at}"))
+            })?,
+        };
+        built = Some(match built {
+            None => reg,
+            Some(lhs) => {
+                let dest = program.alloc_register();
+                program.emit_insn(Insn::Concat {
+                    lhs,
+                    rhs: reg,
+                    dest,
+                });
+                dest
+            }
+        });
+    }
+    built.ok_or_else(|| LimboError::InternalError("a type has no text".to_string()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3120,7 +3389,13 @@ pub fn translate_create_domain(
         s
     };
 
-    persist_type_definition(normalized_name, sql, resolver, connection, program)
+    persist_type_definition(
+        normalized_name,
+        TypeText::Literal(sql),
+        resolver,
+        connection,
+        program,
+    )
 }
 
 /// Refuse a new type or domain whose name an existing type or stored
@@ -3145,6 +3420,97 @@ fn check_name_not_cast_to(kind: &str, normalized_name: &str, resolver: &Resolver
     Ok(())
 }
 
+/// Translates `ALTER TYPE ... ADD VALUE` and `ALTER TYPE ... RENAME VALUE`.
+/// The rows that hold a label store its id, so they do not change: the
+/// statement stores the type again, with the new labels, and the schema of
+/// the connection takes the new type.
+pub fn translate_alter_type(
+    type_name: &str,
+    body: &ast::AlterTypeBody,
+    resolver: &Resolver,
+    connection: &Arc<Connection>,
+    program: &mut ProgramBuilder,
+) -> Result<()> {
+    let normalized_name = normalize_ident(type_name);
+    let Some(type_def) = resolver.schema().get_type_def_unchecked(&normalized_name) else {
+        bail_parse_error!("no such type: {normalized_name}");
+    };
+    if type_def.is_builtin {
+        bail_parse_error!("cannot alter built-in type: {normalized_name}");
+    }
+    let (Some(values), Some(identity)) = (type_def.enum_values(), type_def.enum_identity()) else {
+        bail_parse_error!("type {normalized_name} is not an enum");
+    };
+    if let ast::AlterTypeBody::RenameValue { from, .. } = body {
+        let registry_key = type_registry_key(&normalized_name);
+        if let Some(owner) = find_in_any_database(resolver, |schema| {
+            find_enum_label_dependent(
+                schema,
+                resolver.catalog.dialect.as_ref(),
+                &registry_key,
+                from,
+            )
+        })? {
+            bail_parse_error!(
+                "cannot rename value '{from}' of type {normalized_name}: {owner} depends on it"
+            );
+        }
+    }
+    let catalog = resolver.catalog.dialect.catalog();
+    let new_id = if catalog.provides_enum_label_ids() {
+        crate::types::NewLabelId::Provided
+    } else {
+        crate::types::NewLabelId::AfterLargest(resolver.schema().enum_ranks().largest_id(identity))
+    };
+    let Some(altered) = crate::types::alter_enum_values(values, new_id, body)? else {
+        return Ok(());
+    };
+    let cmd_context = CmdContext::new(connection, resolver, MAIN_DB_ID);
+    let id_regs = if let Some(at) = altered.provided_at {
+        catalog.emit_enum_labels(
+            program,
+            &cmd_context,
+            &type_def.name,
+            EnumLabelChange::Add {
+                label: &altered.values[at].label,
+                position: at,
+            },
+        )?
+    } else if let (true, ast::AlterTypeBody::RenameValue { from, to }) =
+        (catalog.provides_enum_label_ids(), body)
+    {
+        catalog.emit_enum_labels(
+            program,
+            &cmd_context,
+            &type_def.name,
+            EnumLabelChange::Rename { from, to },
+        )?
+    } else {
+        Vec::new()
+    };
+    let pieces = enum_type_sql(
+        &crate::util::dequote(&type_def.name),
+        altered.values.iter().enumerate().map(|(position, value)| {
+            let id = if altered.provided_at == Some(position) {
+                EnumLabelId::Provided(0)
+            } else {
+                EnumLabelId::Known(value.id)
+            };
+            (value.label.as_str(), id)
+        }),
+        Some(identity),
+    );
+    let sql = if altered.provided_at.is_some() {
+        TypeText::Register(emit_type_sql(program, &pieces, &id_regs)?)
+    } else {
+        TypeText::Literal(type_sql_text(&pieces)?)
+    };
+
+    emit_type_definition(program, &cmd_context, &normalized_name, sql, true)?;
+    emit_schema_cookie(resolver, program);
+    Ok(())
+}
+
 pub fn translate_drop_type(
     type_name: &str,
     if_exists: bool,
@@ -3162,18 +3528,24 @@ pub fn translate_drop_type(
         if if_exists {
             return Ok(());
         }
-        bail_parse_error!("no such {kind}: {normalized_name}");
+        return Err(LimboError::UndefinedObject {
+            kind,
+            name: normalized_name,
+        });
     }
 
     let type_def = type_def.unwrap();
 
-    // Validate that DROP TYPE targets a type and DROP DOMAIN targets a domain
-    let target_is_domain = type_def.is_domain;
-    if is_domain_drop && !target_is_domain {
-        bail_parse_error!("{normalized_name} is a type, not a domain. Use DROP TYPE instead");
-    }
-    if !is_domain_drop && target_is_domain {
-        bail_parse_error!("{normalized_name} is a domain, not a type. Use DROP DOMAIN instead");
+    // A domain is a type, so DROP TYPE drops it, as in PostgreSQL. Only
+    // DROP DOMAIN checks the kind of its target.
+    if is_domain_drop && !type_def.is_domain {
+        return Err(LimboError::WrongObjectType(Box::new(
+            crate::error::WrongObjectType {
+                name: normalized_name,
+                kind: "type",
+                expected: "domain",
+            },
+        )));
     }
 
     // Check if built-in type
@@ -3254,13 +3626,120 @@ fn find_type_use(
                     return Ok(Some(format!(
                         "column {} in table {}",
                         column.name.as_deref().unwrap_or("?"),
-                        table.get_name()
+                        table.legacy_name()
                     )));
                 }
             }
         }
     }
     find_cast_to_type(schema, dialect, registry_key)
+}
+
+/// Describes the first stored object of `schema` whose meaning changes when
+/// label `label` of the enum type `registry_key` is renamed: an expression
+/// that mentions the label, and an index key or a generated column on a
+/// table that has a column of the type, because those keep the text of the
+/// labels they were computed from. A domain over the type counts as the type.
+fn find_enum_label_dependent(
+    schema: &Schema,
+    dialect: &dyn crate::dialect::Dialect,
+    registry_key: &str,
+    label: &str,
+) -> Result<Option<String>> {
+    let quoted_label = format!("'{}'", label.replace('\'', "''"));
+    let domains_over_type: Vec<&Arc<TypeDef>> = schema
+        .type_registry
+        .values()
+        .filter(|type_def| type_def.is_domain)
+        .filter(|type_def| {
+            schema
+                .resolve_type_unchecked(&type_def.name)
+                .ok()
+                .flatten()
+                .is_some_and(|resolved| {
+                    resolved
+                        .chain
+                        .iter()
+                        .any(|link| type_registry_key(&link.name) == registry_key)
+                })
+        })
+        .collect();
+    let is_the_type = |name: &str| {
+        let key = type_registry_key(name);
+        key == registry_key
+            || domains_over_type
+                .iter()
+                .any(|domain| type_registry_key(&domain.name) == key)
+    };
+    let has_column_of_type = |table: &Table| {
+        table
+            .columns()
+            .iter()
+            .any(|column| is_the_type(&column.ty_str))
+    };
+    let is_the_label = |expr: &ast::Expr| matches!(expr, ast::Expr::Literal(ast::Literal::String(text)) if *text == quoted_label);
+    let casts_to_the_type = |expr: &ast::Expr| {
+        matches!(
+            expr,
+            ast::Expr::Cast { type_name: Some(type_name), .. } if is_the_type(&type_name.name)
+        )
+    };
+    let has_array_of_the_type = |table: &Table| {
+        table
+            .columns()
+            .iter()
+            .any(|column| column.is_array() && is_the_type(&column.ty_str))
+    };
+    let mentions_label_in_a_list = |expr: &ast::Expr| matches!(expr, ast::Expr::Literal(ast::Literal::String(text)) if text.contains(label));
+    for domain in &domains_over_type {
+        let mut mentions_label = false;
+        let exprs = domain
+            .default_expr()
+            .into_iter()
+            .chain(domain.domain_checks.iter().map(|check| &*check.check));
+        for expr in exprs {
+            walk_expr(expr, &mut |expr| {
+                mentions_label |= is_the_label(expr);
+                Ok(WalkControl::Continue)
+            })?;
+        }
+        if mentions_label {
+            return Ok(Some(format!("domain {}", domain.name)));
+        }
+    }
+    let mut dependent = None;
+    walk_schema_expressions(schema, dialect, &mut |namespace, owner, expr| {
+        if dependent.is_none() {
+            let keeps_label_text = match &owner {
+                SchemaExprOwner::GeneratedColumn { table, .. } => {
+                    has_column_of_type(table) || casts_to_the_type(expr)
+                }
+                SchemaExprOwner::Index(index) => {
+                    casts_to_the_type(expr)
+                        || schema
+                            .get_table(namespace, &index.table_name)
+                            .is_some_and(|table| has_column_of_type(&table))
+                }
+                _ => false,
+            };
+            let names_label_in_an_array = match &owner {
+                SchemaExprOwner::ColumnDefault { column, .. } => {
+                    column.is_array() && is_the_type(&column.ty_str)
+                }
+                SchemaExprOwner::CheckConstraint { table, .. } => has_array_of_the_type(table),
+                _ => false,
+            } && mentions_label_in_a_list(expr);
+            if keeps_label_text || names_label_in_an_array || is_the_label(expr) {
+                dependent = Some(owner.to_string());
+            }
+        }
+        Ok(if dependent.is_some() {
+            WalkControl::SkipChildren
+        } else {
+            WalkControl::Continue
+        })
+    })?;
+    Ok(dependent)
 }
 
 /// Describes the first stored expression in `schema` that casts to the type.
@@ -3307,7 +3786,10 @@ pub(crate) fn type_def_uses_type(type_def: &TypeDef, registry_key: &str) -> Resu
         stored_form_sorts_in_value_order: _,
         is_type_of_conditions: _,
         casts_to_numbers_and_booleans: _,
+        output: _,
+        subscript: _,
         can_be_rowid_alias: _,
+        array_element: _,
         sql: _,
         domain_checks,
         kind,
@@ -3325,6 +3807,9 @@ pub(crate) fn type_def_uses_type(type_def: &TypeDef, registry_key: &str) -> Resu
             ordering: _,
             operators: _,
             operator_signatures: _,
+            // Labels are text and ids are integers.
+            enum_values: _,
+            enum_identity: _,
             // Worked out from the parts above.
             kinds: _,
         } => (

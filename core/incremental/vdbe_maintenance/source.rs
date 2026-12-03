@@ -22,7 +22,7 @@ pub(super) fn scan_node_output(
         )));
     };
     let stored_weight_column = schema
-        .is_materialized_view(NamespaceId::ROOT, &table.name)
+        .is_materialized_view(NamespaceId::ROOT, table.name.as_str())
         .then(|| table.columns().len());
     EmittedNodeOutput::new(
         node_id,

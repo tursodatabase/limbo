@@ -7,10 +7,10 @@ use crate::{
     sync::Arc,
     translate::{
         emitter::{
-            emit_cdc_autocommit_commit, emit_cdc_full_record, emit_cdc_insns,
-            emit_index_column_value_old_image, emit_partial_index_where_old_image,
-            emit_program_for_select, gencol::emit_row_from_cursor, get_triggers_including_temp,
-            has_triggers_including_temp, OperationMode, TriggerTime,
+            emit_cdc_autocommit_commit, emit_cdc_delete, emit_index_column_value_old_image,
+            emit_partial_index_where_old_image, emit_program_for_select,
+            gencol::emit_row_from_cursor, get_triggers_including_temp, has_triggers_including_temp,
+            OperationMode, TriggerTime,
         },
         eqp::eqp_detail_for_table_op,
         expr::{
@@ -34,7 +34,7 @@ use crate::{
         builder::{CursorKey, DmlRowForm, ProgramBuilder},
         insn::{ClearBtreeCount, Insn, RegisterOrLiteral},
     },
-    CaptureDataChangesExt, Connection,
+    Connection,
 };
 use tracing::{instrument, Level};
 
@@ -43,7 +43,7 @@ pub fn emit_program_for_delete(
     connection: &Arc<Connection>,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
-    mut plan: DeletePlan,
+    mut plan: Box<DeletePlan>,
 ) -> Result<()> {
     if !emit_clear_btree_delete(connection, resolver, program, &plan)? {
         emit_row_loop_delete(connection, resolver, program, &mut plan)?;
@@ -54,18 +54,19 @@ pub fn emit_program_for_delete(
     Ok(())
 }
 
+#[inline(never)]
 fn emit_row_loop_delete(
     connection: &Arc<Connection>,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
     plan: &mut DeletePlan,
 ) -> Result<()> {
-    let mut t_ctx = Box::new(TranslateCtx::new(
+    let mut t_ctx = TranslateCtx::new_boxed(
         program,
         resolver.fork(),
         plan.table_references.joined_tables().len(),
         connection.db.opts.unsafe_testing,
-    ));
+    );
 
     let after_main_loop_label = program.allocate_label();
     t_ctx.label_main_loop_end = Some(after_main_loop_label);
@@ -76,7 +77,7 @@ fn emit_row_loop_delete(
         let table_ref = plan.table_references.joined_tables().first().unwrap();
         Some(ReturningBufferCtx::open(
             program,
-            table_ref.table.get_name(),
+            &table_ref.table.legacy_name(),
             &plan.result_columns,
             &plan.table_references,
         )?)
@@ -131,57 +132,11 @@ fn emit_row_loop_delete(
 
     // If there's a rowset_plan, materialize rowids into a RowSet first and then iterate the RowSet
     // to delete the rows.
-    if let Some(rowset_plan) = plan.rowset_plan.take() {
+    if let Some(table_cursor_id) = emit_delete_rowset(program, resolver, plan)? {
         let rowset_reg = plan
             .rowset_reg
             .expect("rowset_reg must be Some if rowset_plan is Some");
-
-        // Initialize the RowSet register with NULL (RowSet will be created on first RowSetAdd)
-        program.emit_insn(Insn::Null {
-            dest: rowset_reg,
-            dest_end: None,
-        });
-
-        // Execute the rowset SELECT plan to populate the rowset.
-        program.nested(|program| emit_program_for_select(program, resolver, rowset_plan))?;
-
-        // Close the read cursor(s) opened by the rowset plan before opening for writing
         let table_ref = plan.table_references.joined_tables().first().unwrap();
-        let table_cursor_id_read =
-            program.resolve_cursor_id(&CursorKey::table(table_ref.internal_id));
-        program.emit_insn(Insn::Close {
-            cursor_id: table_cursor_id_read,
-        });
-
-        // Open the table cursor for writing
-        let table_cursor_id = table_cursor_id_read;
-
-        if let Some(btree_table) = table_ref.table.btree() {
-            program.emit_insn(Insn::OpenWrite {
-                cursor_id: table_cursor_id,
-                root_page: RegisterOrLiteral::Literal(btree_table.root_page),
-                db: table_ref.namespace.database_id,
-            });
-
-            // Open all indexes for writing (needed for DELETE)
-            let write_indices: Vec<_> =
-                resolver.with_schema(table_ref.namespace.database_id, |s| {
-                    s.get_indices(table_ref.namespace.id, table_ref.table.get_name())
-                        .cloned()
-                        .collect()
-                });
-            for index in &write_indices {
-                let index_cursor_id = program.alloc_cursor_index(
-                    Some(CursorKey::index(table_ref.internal_id, index.clone())),
-                    index,
-                )?;
-                program.emit_insn(Insn::OpenWrite {
-                    cursor_id: index_cursor_id,
-                    root_page: RegisterOrLiteral::Literal(index.root_page),
-                    db: table_ref.namespace.database_id,
-                });
-            }
-        }
 
         // Now iterate over the RowSet and delete each rowid
         let rowset_loop_start = program.allocate_label();
@@ -287,6 +242,74 @@ fn emit_row_loop_delete(
     Ok(())
 }
 
+/// Fills the RowSet of a DELETE with the rowids that its RowSet plan finds, and
+/// opens the target table and its indexes for writing, for
+/// [emit_row_loop_delete]. It returns the cursor of the target table, or `None`
+/// when the DELETE has no RowSet plan.
+///
+/// This function is not inlined, so that the RowSet plan is not in the stack
+/// frame of [emit_row_loop_delete], which is on the recursive path of nested
+/// programs (see [crate::translate::translate_inner]).
+#[inline(never)]
+fn emit_delete_rowset(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    plan: &mut DeletePlan,
+) -> Result<Option<usize>> {
+    let Some(rowset_plan) = plan.rowset_plan.take() else {
+        return Ok(None);
+    };
+    let rowset_reg = plan
+        .rowset_reg
+        .expect("rowset_reg must be Some if rowset_plan is Some");
+
+    // Initialize the RowSet register with NULL (RowSet will be created on first RowSetAdd)
+    program.emit_insn(Insn::Null {
+        dest: rowset_reg,
+        dest_end: None,
+    });
+
+    // Execute the rowset SELECT plan to populate the rowset.
+    program.nested(|program| emit_program_for_select(program, resolver, rowset_plan))?;
+
+    // Close the read cursor(s) opened by the rowset plan before opening for writing
+    let table_ref = plan.table_references.joined_tables().first().unwrap();
+    let table_cursor_id_read = program.resolve_cursor_id(&CursorKey::table(table_ref.internal_id));
+    program.emit_insn(Insn::Close {
+        cursor_id: table_cursor_id_read,
+    });
+
+    // Open the table cursor for writing
+    let table_cursor_id = table_cursor_id_read;
+
+    if let Some(btree_table) = table_ref.table.btree() {
+        program.emit_insn(Insn::OpenWrite {
+            cursor_id: table_cursor_id,
+            root_page: RegisterOrLiteral::Literal(btree_table.root_page),
+            db: table_ref.namespace.database_id,
+        });
+
+        // Open all indexes for writing (needed for DELETE)
+        let write_indices: Vec<_> = resolver.with_schema(table_ref.namespace.database_id, |s| {
+            s.get_indices(table_ref.namespace.id, table_ref.table.name())
+                .cloned()
+                .collect()
+        });
+        for index in &write_indices {
+            let index_cursor_id = program.alloc_cursor_index(
+                Some(CursorKey::index(table_ref.internal_id, index.clone())),
+                index,
+            )?;
+            program.emit_insn(Insn::OpenWrite {
+                cursor_id: index_cursor_id,
+                root_page: RegisterOrLiteral::Literal(index.root_page),
+                db: table_ref.namespace.database_id,
+            });
+        }
+    }
+    Ok(Some(table_cursor_id))
+}
+
 fn emit_clear_btree_delete(
     connection: &Arc<Connection>,
     resolver: &Resolver,
@@ -321,10 +344,10 @@ fn emit_clear_btree_delete(
         return Ok(false);
     }
 
-    let table_name = table_ref.table.get_name();
+    let table_name = table_ref.table.legacy_name();
     let has_dependent_views = resolver.with_schema(table_ref.namespace.database_id, |schema| {
         !schema
-            .get_dependent_materialized_views(table_ref.namespace.id, table_name)
+            .get_dependent_materialized_views(table_ref.namespace.id, &table_name)
             .is_empty()
     });
     if has_dependent_views {
@@ -332,8 +355,7 @@ fn emit_clear_btree_delete(
     }
     if connection.foreign_keys_enabled() {
         let has_foreign_keys = resolver.with_schema(table_ref.namespace.database_id, |schema| {
-            schema.any_resolved_fks_referencing(table_ref.namespace.id, table_name)
-                || schema.has_child_fks(table_ref.namespace.id, table_name)
+            schema.has_foreign_keys(table_ref.namespace.id, &table_name)
         });
         if has_foreign_keys {
             return Ok(false);
@@ -369,9 +391,6 @@ pub fn emit_fk_child_decrement_on_delete(
     for fk_ref in resolver.with_schema(database_id, |s| {
         s.resolved_fks_for_child(namespace.id, child_table_name, None)
     })? {
-        if !resolver.fk_is_deferred(&fk_ref.fk) {
-            continue;
-        }
         emit_fk_child_decrement_for_key(
             program,
             child_tbl,
@@ -386,9 +405,10 @@ pub fn emit_fk_child_decrement_on_delete(
     Ok(())
 }
 
-/// Subtracts one from the deferred counter when the key of `fk` in the
-/// current child row is not NULL and no parent row matches it. `fk_ref` is
-/// `None` when the parent table does not exist, so no parent row can match.
+/// Subtracts one from the immediate or deferred FK counter when the key of
+/// `fk` in the current child row is not NULL and no parent row matches it.
+/// `fk_ref` is `None` when the parent table does not exist, so no parent row
+/// can match.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_fk_child_decrement_for_key(
     program: &mut ProgramBuilder,
@@ -400,6 +420,14 @@ pub fn emit_fk_child_decrement_for_key(
     database_id: usize,
     resolver: &Resolver,
 ) -> crate::Result<()> {
+    let is_deferred = resolver.fk_is_deferred(fk);
+    let skip_decrement = program.allocate_label();
+    // Skip column reads and parent probes when the counter is already zero.
+    program.emit_insn(Insn::FkIfZero {
+        deferred: is_deferred,
+        target_pc: skip_decrement,
+    });
+
     let child_positions: Vec<usize> = fk
         .child_columns
         .iter()
@@ -415,24 +443,23 @@ pub fn emit_fk_child_decrement_for_key(
     )?;
 
     // Fast path: if any FK column is NULL can't be a violation
-    let null_skip = program.allocate_label();
     for &pos in &child_positions {
         program.emit_insn(Insn::IsNull {
             reg: child_key.to_column_reg(pos),
-            target_pc: null_skip,
+            target_pc: skip_decrement,
         });
     }
 
     let Some(fk_ref) = fk_ref else {
-        emit_guarded_fk_decrement(program, null_skip, true);
-        program.preassign_label_to_next_insn(null_skip);
+        emit_guarded_fk_decrement(program, skip_decrement, is_deferred);
+        program.preassign_label_to_next_insn(skip_decrement);
         return Ok(());
     };
     if fk_ref.parent_uses_rowid {
         // Probe parent table by rowid
         let parent_tbl = resolver
             .with_schema(database_id, |s| {
-                s.get_btree_table(fk_ref.fk.parent_namespace, &fk_ref.fk.parent_table)
+                s.get_btree_table(fk_ref.fk.parent_namespace, fk_ref.fk.parent_table.as_str())
             })
             .expect("parent btree");
         let pcur = open_read_table(program, &parent_tbl, database_id);
@@ -465,13 +492,13 @@ pub fn emit_fk_child_decrement_for_key(
         // Parent MISSING, decrement is guarded by FkIfZero to avoid underflow
         program.preassign_label_to_next_insn(missing);
         program.emit_insn(Insn::Close { cursor_id: pcur });
-        emit_guarded_fk_decrement(program, done, true);
+        emit_guarded_fk_decrement(program, done, is_deferred);
         program.preassign_label_to_next_insn(done);
     } else {
         // Probe parent unique index
         let parent_tbl = resolver
             .with_schema(database_id, |s| {
-                s.get_btree_table(fk_ref.fk.parent_namespace, &fk_ref.fk.parent_table)
+                s.get_btree_table(fk_ref.fk.parent_namespace, fk_ref.fk.parent_table.as_str())
             })
             .expect("parent btree");
         let idx = fk_ref.parent_unique_index.as_ref().expect("unique index");
@@ -501,15 +528,16 @@ pub fn emit_fk_child_decrement_for_key(
             num_regs: n,
         });
         program.emit_insn(Insn::Close { cursor_id: icur });
-        emit_guarded_fk_decrement(program, ok, true);
+        emit_guarded_fk_decrement(program, ok, is_deferred);
         program.preassign_label_to_next_insn(ok);
         program.emit_insn(Insn::Close { cursor_id: icur });
     }
-    program.preassign_label_to_next_insn(null_skip);
+    program.preassign_label_to_next_insn(skip_decrement);
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 fn emit_delete_insns<'a>(
     connection: &Arc<Connection>,
     program: &mut ProgramBuilder,
@@ -697,7 +725,7 @@ fn emit_delete_row_common(
     returning_buffer: Option<&ReturningBufferCtx>,
 ) -> Result<()> {
     let internal_id = unsafe { (*table_reference).internal_id };
-    let table_name = unsafe { &*table_reference }.table.get_name();
+    let table_name = unsafe { &*table_reference }.table.legacy_name();
 
     // Phase 1: Before Delete - build parent key registers and handle NoAction/Restrict.
     // CASCADE/SetNull/SetDefault actions are prepared but deferred until after Delete.
@@ -707,12 +735,12 @@ fn emit_delete_row_common(
             let prepared = if t_ctx
                 .resolver
                 .with_schema(delete_namespace.database_id, |s| {
-                    s.any_resolved_fks_referencing(delete_namespace.id, table_name)
+                    s.any_resolved_fks_referencing(delete_namespace.id, &table_name)
                 }) {
                 ForeignKeyActions::prepare_fk_delete_actions(
                     program,
                     &mut t_ctx.resolver,
-                    table_name,
+                    &table_name,
                     main_table_cursor_id,
                     rowid_reg,
                     None,
@@ -724,13 +752,13 @@ fn emit_delete_row_common(
             if t_ctx
                 .resolver
                 .with_schema(delete_namespace.database_id, |s| {
-                    s.has_child_fks(delete_namespace.id, table_name)
+                    s.has_child_fks(delete_namespace.id, &table_name)
                 })
             {
                 emit_fk_child_decrement_on_delete(
                     program,
                     &table,
-                    table_name,
+                    &table_name,
                     main_table_cursor_id,
                     rowid_reg,
                     delete_namespace,
@@ -761,7 +789,7 @@ fn emit_delete_row_common(
         let all_indices: Vec<_> = t_ctx
             .resolver
             .with_schema(delete_namespace.database_id, |s| {
-                s.get_indices(delete_namespace.id, table_name)
+                s.get_indices(delete_namespace.id, &table_name)
                     .cloned()
                     .collect()
             });
@@ -830,29 +858,18 @@ fn emit_delete_row_common(
 
         // Emit update in the CDC table if necessary (before DELETE updated the table)
         if let Some(cdc_cursor_id) = t_ctx.cdc_cursor_id {
-            let cdc_has_before = program.capture_data_changes_info().has_before();
-            let before_record_reg = if cdc_has_before {
+            let columns = {
                 let table_reference = unsafe { &*table_reference };
-                Some(emit_cdc_full_record(
-                    program,
-                    &t_ctx.resolver,
-                    table_reference.table.columns(),
-                    main_table_cursor_id,
-                    rowid_reg,
-                )?)
-            } else {
-                None
+                table_reference.table.columns()
             };
-            emit_cdc_insns(
+            emit_cdc_delete(
                 program,
                 &t_ctx.resolver,
-                OperationMode::DELETE,
                 cdc_cursor_id,
+                columns,
+                main_table_cursor_id,
                 rowid_reg,
-                before_record_reg,
-                None,
-                None,
-                table_name,
+                &table_name,
             )?;
         }
 
@@ -887,7 +904,7 @@ fn emit_delete_row_common(
                 .filter(|s| !s.has_been_evaluated() && s.is_post_write_returning())
             {
                 let rerun_for_target_scan =
-                    subquery.reads_table(delete_table.namespace, delete_table.table.get_name());
+                    subquery.reads_table(delete_table.namespace, delete_table.table.name());
                 let subquery_plan = subquery.consume_plan(EvalAt::Loop(0));
                 emit_non_from_clause_subquery(
                     program,
@@ -932,6 +949,7 @@ fn emit_delete_row_common(
 #[expect(clippy::too_many_arguments)]
 /// Helper function to delete a row when we've already seeked to it (e.g., from a RowSet).
 /// This is similar to emit_delete_insns but assumes the cursor is already positioned at the row.
+#[inline(never)]
 fn emit_delete_insns_when_triggers_present(
     connection: &Arc<Connection>,
     program: &mut ProgramBuilder,

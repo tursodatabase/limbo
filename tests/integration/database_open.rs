@@ -1,3 +1,4 @@
+use crate::common::limbo_exec_rows;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -1377,6 +1378,55 @@ fn page_codec_vacuum_into_preserves_encoded_database() {
     assert_eq!(count_test_rows(&output_conn), 1);
 }
 
+/// Built-in encryption cannot replace an external page codec, so VACUUM INTO refuses a
+/// destination with cipher and hexkey for a codec source, before it creates the file.
+#[cfg(feature = "fs")]
+#[test]
+fn page_codec_vacuum_into_refuses_built_in_encryption() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let path = temp_dir.path().join("codec-vacuum-into.db");
+    let output_path = temp_dir.path().join("codec-vacuum-into-encrypted.db");
+    let path = path.to_str().unwrap();
+    let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+    let codec: Arc<dyn PageCodec> = Arc::new(XorPageCodec {
+        mask: 0x4d,
+        reserved_bytes: 1,
+    });
+    let db = open_with_page_codec_with_opts_result(
+        io,
+        path,
+        codec.clone(),
+        DatabaseOpts::new().with_encryption(true),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec))
+        .unwrap();
+    conn.execute(
+        "create table test(id integer primary key, value text);
+         insert into test(value) values ('secret-value');",
+    )
+    .unwrap();
+
+    let err = conn
+        .execute(format!(
+            "VACUUM INTO 'file:{}?cipher=aegis256&hexkey={}'",
+            output_path.display(),
+            "01".repeat(32)
+        ))
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            LimboError::InvalidArgument(ref message)
+                if message == "built-in encryption cannot be combined with an external page codec"
+        ),
+        "{err}"
+    );
+    assert!(!output_path.exists());
+    assert_eq!(count_test_rows(&conn), 1);
+}
+
 #[cfg(feature = "fs")]
 #[test]
 fn page_codec_connection_uses_plain_internal_temp_database() {
@@ -2357,5 +2407,54 @@ mod explicit_page_size {
             )),
             "unexpected mismatch error: {error}"
         );
+    }
+}
+
+/// Every database shares the built-in `pragma_*` tables, which the first
+/// opens in a process build while they race. Each database must still
+/// describe its own tables through them.
+#[test]
+fn databases_opened_at_once_each_see_their_own_table_info() {
+    const THREADS: usize = 8;
+    const DATABASES_PER_THREAD: usize = 20;
+    let start = Arc::new(std::sync::Barrier::new(THREADS));
+    let threads: Vec<_> = (0..THREADS)
+        .map(|thread| {
+            let start = Arc::clone(&start);
+            std::thread::spawn(move || {
+                start.wait();
+                for database in 0..DATABASES_PER_THREAD {
+                    let db = Database::open(
+                        Arc::new(turso_core::MemoryIO::new()),
+                        ":memory:",
+                        OpenOptions::new(Arc::new(SqliteDialect)).flags(OpenFlags::Create),
+                    )
+                    .unwrap();
+                    let conn = db
+                        .connect(ConnectOpts::new(SessionRole::Superuser))
+                        .unwrap();
+                    let columns: Vec<String> = (0..=thread % 3)
+                        .map(|column| format!("c{thread}_{database}_{column}"))
+                        .collect();
+                    conn.execute(format!("CREATE TABLE t ({})", columns.join(", ")))
+                        .unwrap();
+                    let names: Vec<_> = limbo_exec_rows(
+                        &conn,
+                        "SELECT name FROM pragma_table_info('t') ORDER BY cid",
+                    )
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                    let expected: Vec<_> = columns
+                        .into_iter()
+                        .map(rusqlite::types::Value::Text)
+                        .collect();
+                    assert_eq!(names, expected, "thread {thread}, database {database}");
+                }
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().unwrap();
     }
 }

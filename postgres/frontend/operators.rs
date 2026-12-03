@@ -36,7 +36,8 @@ pub(crate) struct Operator {
 /// it:
 ///
 /// 1. An operand has a type that `CHECKED_TYPES` does not name, or has no
-///    type at all: the engine runs its own operator.
+///    type at all: the engine runs its own operator. The same holds for an
+///    operator that is not a comparison when an operand is json or jsonb.
 /// 2. The operator is not a comparison and an operand is of a type in
 ///    `OPERATORS_RUN_BY_CORE`: the operator signatures of that type in core
 ///    decide whether the operator exists. The rows are not asked.
@@ -51,6 +52,7 @@ pub(crate) struct Operator {
 /// `~~` is LIKE, and always has a function of the frontend that runs it: see
 /// `choose_like`.
 pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<OperatorChoice> {
+    check_enum_operands(op, operands)?;
     if op == "~~" {
         return choose_like(operands);
     }
@@ -59,6 +61,14 @@ pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<Oper
     };
     // FIXME(pg-catalog): `OPERATORS` has the row of `||` for text and bytea only, and none for `@>`, where PostgreSQL has rows for arrays, jsonb and a text next to any non-array type. Until it has them all, the engine runs these operators when no operand is bytea.
     if matches!(op, "||" | "@>") && !has_bytea(&types) {
+        return Ok(OperatorChoice::LeftToTheEngine);
+    }
+    // FIXME(pg-catalog): `OPERATORS` has the comparisons of jsonb, and no other row that takes a json or jsonb operand, where PostgreSQL has rows such as `jsonb -> text`, `jsonb ? text` and `jsonb - text`. Until it has them all, the engine runs every other operator on an operand of these types.
+    let has_json = types
+        .iter()
+        .flatten()
+        .any(|ty| matches!(ty.oid, JSON | JSONB));
+    if has_json && !COMPARISONS.contains(&op) {
         return Ok(OperatorChoice::LeftToTheEngine);
     }
     if !is_run_by_core(op, &types) {
@@ -115,6 +125,52 @@ pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<Oper
         cast_operands: vec![],
         function: integer_operator_function(op, &[ty, ty]),
     }))
+}
+
+/// Fails with 42883 when an operand is an enum and the operator has no row for it. An enum has the
+/// comparisons with the same enum, and `||` takes any type that is not an array. A string literal
+/// or a parameter next to an enum is read as that enum.
+///
+/// FIXME(pg-catalog): This hand-codes the rows of `pg_operator` with the pseudo-type `anyenum`,
+/// whose operands must all be one enum type. `OPERATORS` has no rows for pseudo-types, and
+/// `pg_type` of tursopg has none. Rows for `anyenum`, and a lookup that takes the enum of the
+/// other operand for it, replace this.
+fn check_enum_operands(op: &str, operands: &[OperandType]) -> Result<()> {
+    let Some(enum_type) = operands.iter().find_map(|operand| match operand {
+        OperandType::Enum(ty) => Some(ty),
+        _ => None,
+    }) else {
+        return Ok(());
+    };
+    if op == "||" {
+        return Ok(());
+    }
+    let fits = |operand: &OperandType| match operand {
+        OperandType::Enum(ty) => ty.name.eq_ignore_ascii_case(&enum_type.name),
+        OperandType::StringLiteral(_) | OperandType::Untyped | OperandType::Unnamed => true,
+        OperandType::Registered(_) | OperandType::Engine { .. } => false,
+    };
+    if COMPARISONS.contains(&op) && operands.iter().all(fits) {
+        return Ok(());
+    }
+    let names: Vec<String> = operands.iter().map(operand_type_name).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    Err(undefined_operator_of(op, &names))
+}
+
+/// The name of the type of `operand` in an error message.
+fn operand_type_name(operand: &OperandType) -> String {
+    let named =
+        |name: &str| pg_type_oid(name).map_or_else(|| name.to_string(), |oid| format_type(oid, -1));
+    match operand {
+        OperandType::Enum(ty) => turso_pg_parser::quote_identifier(&ty.name),
+        OperandType::Registered(ty) => named(&ty.name),
+        OperandType::Engine { ty, .. } => engine_type_oid(*ty)
+            .map_or_else(|| ty.sql_name().to_string(), |oid| format_type(oid, -1)),
+        OperandType::StringLiteral(_) | OperandType::Untyped | OperandType::Unnamed => {
+            "unknown".to_string()
+        }
+    }
 }
 
 /// The choice of `~~`, which is `LIKE`. The engine's own LIKE ignores case and
@@ -360,14 +416,21 @@ fn integer_type(oid: i64) -> Option<IntegerType> {
 ///    operands of that type: each string literal is read as that type.
 /// 4. Otherwise the engine runs its own comparisons.
 ///
-/// Every type of `CHECKED_TYPES` but regclass and regtype has a row for `=` and
-/// `<>` with itself, and they take the rows of oid, so a common type never makes
-/// the operator undefined. A string literal in a list with a regclass is read
-/// as a regclass, as PostgreSQL does, where `=` reads it as an oid.
+/// Every type of `CHECKED_TYPES` but json, regclass and regtype has a row for
+/// `=` and `<>` with itself, and regclass and regtype take the rows of oid, so
+/// a common type other than json never makes the operator undefined. A list
+/// of json values has no operator, as in PostgreSQL. A string
+/// literal in a list with a regclass is read as a regclass, as PostgreSQL
+/// does, where `=` reads it as an oid.
 pub(crate) fn choose_list_operator(
     op: &str,
     operands: &[OperandType],
 ) -> Result<Option<OperatorChoice>> {
+    if let [value, items @ ..] = operands {
+        for item in items {
+            check_enum_operands(op, &[value.clone(), item.clone()])?;
+        }
+    }
     let Some(types) = checked_operand_types(operands) else {
         return Ok(Some(OperatorChoice::LeftToTheEngine));
     };
@@ -383,6 +446,10 @@ pub(crate) fn choose_list_operator(
     let takes_two =
         |row: &&Operator| row.name == op && row.left == row_type && row.right == row_type;
     let row = OPERATORS.iter().find(takes_two);
+    if row.is_none() {
+        // A list of json values has no operator, as in PostgreSQL.
+        check_operator(op, &[Some(common), Some(common)])?;
+    }
     let Some(ty) = types.iter().flatten().find(|ty| ty.oid == common) else {
         return Ok(Some(OperatorChoice::LeftToTheEngine));
     };
@@ -618,7 +685,7 @@ fn checked_operand_types(operands: &[OperandType]) -> Option<Vec<Option<Checked>
                 ty,
                 array_dimensions,
             } => checked_engine_type(*ty, *array_dimensions).map(Some),
-            OperandType::Unnamed => None,
+            OperandType::Enum(_) | OperandType::Unnamed => None,
         })
         .collect()
 }
@@ -701,14 +768,18 @@ fn check_operator(op: &str, types: &[Option<i64>]) -> Result<()> {
     Err(undefined_operator_of(op, &names))
 }
 
-/// FIXME(pg-catalog): `OPERATORS` has no rows for interval, time, json, jsonb, inet, arrays and enums, and for a comparison of date with timestamp or timestamptz (which tursopg refuses with 0A000), so an operand of those types is not checked. Once pg_operator has all 799 rows, every operand is checked and a type with no row is an error.
+/// FIXME(pg-catalog): `OPERATORS` has no rows for interval, time, inet, arrays and enums, and for a comparison of date with timestamp or timestamptz (which tursopg refuses with 0A000), so an operand of those types is not checked. Once pg_operator has all 799 rows, every operand is checked and a type with no row is an error.
 /// FIXME(pg-catalog): The rule that regclass and regtype take the operators of oid is hand-coded here and in `fits`, `choose_operator` and `choose_list_operator`, by the type's name. PostgreSQL has no `pg_operator` rows for them: it takes those of oid through the binary-coercible `pg_cast` row from regclass to oid. A lookup of the implicit casts of `pg_cast` from an operand type to a type that has rows replaces this, and the same lookup gives varchar the operators of text.
 /// The types whose operators are decided by the rows of `OPERATORS`. Varchar
 /// has no rows of its own: it takes the operators of text. Regclass and regtype
-/// have none either: they take the operators of oid.
-const CHECKED_TYPES: [i64; 17] = [
+/// have none either: they take the operators of oid. Json has no rows,
+/// because PostgreSQL has no comparison of json: a comparison with a json
+/// operand finds no operator. Only the comparisons of json and jsonb are
+/// decided.
+const CHECKED_TYPES: [i64; 20] = [
     BOOL,
     BYTEA,
+    NAME,
     OID,
     REGCLASS,
     REGTYPE,
@@ -724,6 +795,8 @@ const CHECKED_TYPES: [i64; 17] = [
     TIMESTAMP,
     TIMESTAMPTZ,
     UUID,
+    JSON,
+    JSONB,
 ];
 
 /// FIXME(pg-catalog): This hand-codes the implicit casts of pg_cast, which is not filled yet: a type is taken to cast implicitly to every type of its typcategory, and so varchar, which has no operators of its own, to text. A lookup in a pg_cast table replaces this.
@@ -737,6 +810,9 @@ fn fits(operand: Option<i64>, expected: i64) -> bool {
     let expected = pg_type_category(expected);
     match operand {
         None => true,
+        // PostgreSQL has no comparison of json, and no implicit cast from
+        // json, so a json operand takes no row.
+        Some(JSON) => false,
         Some(TEXT) => matches!(expected, Some("S" | "I" | "U")),
         Some(operand) => pg_type_category(operand) == expected,
     }
@@ -792,8 +868,10 @@ const BYTEA: i64 = 17;
 const INT8: i64 = 20;
 const INT2: i64 = 21;
 const INT4: i64 = 23;
+const NAME: i64 = 19;
 const TEXT: i64 = 25;
 const OID: i64 = 26;
+const JSON: i64 = 114;
 const REGCLASS: i64 = 2205;
 const REGTYPE: i64 = 2206;
 const FLOAT4: i64 = 700;
@@ -803,6 +881,7 @@ const TIMESTAMP: i64 = 1114;
 const TIMESTAMPTZ: i64 = 1184;
 const NUMERIC: i64 = 1700;
 const UUID: i64 = 2950;
+const JSONB: i64 = 3802;
 const VARCHAR: i64 = 1043;
 
 macro_rules! operators {
@@ -838,11 +917,24 @@ pub(crate) const OPERATORS: &[Operator] = operators![
     (82, ">=", INT4, INT8, BOOL, 420, 37, false, false),
     (85, "<>", BOOL, BOOL, BOOL, 85, 91, false, false),
     (91, "=", BOOL, BOOL, BOOL, 91, 85, true, true),
+    (93, "=", NAME, NAME, BOOL, 93, 643, true, true),
     (94, "=", INT2, INT2, BOOL, 94, 519, true, true),
     (95, "<", INT2, INT2, BOOL, 520, 524, false, false),
     (96, "=", INT4, INT4, BOOL, 96, 518, true, true),
     (97, "<", INT4, INT4, BOOL, 521, 525, false, false),
     (98, "=", TEXT, TEXT, BOOL, 98, 531, true, true),
+    (254, "=", NAME, TEXT, BOOL, 260, 259, true, true),
+    (255, "<", NAME, TEXT, BOOL, 264, 257, false, false),
+    (256, "<=", NAME, TEXT, BOOL, 263, 258, false, false),
+    (257, ">=", NAME, TEXT, BOOL, 262, 255, false, false),
+    (258, ">", NAME, TEXT, BOOL, 261, 256, false, false),
+    (259, "<>", NAME, TEXT, BOOL, 265, 254, false, false),
+    (260, "=", TEXT, NAME, BOOL, 254, 265, true, true),
+    (261, "<", TEXT, NAME, BOOL, 258, 263, false, false),
+    (262, "<=", TEXT, NAME, BOOL, 257, 264, false, false),
+    (263, ">=", TEXT, NAME, BOOL, 256, 261, false, false),
+    (264, ">", TEXT, NAME, BOOL, 255, 262, false, false),
+    (265, "<>", TEXT, NAME, BOOL, 259, 260, false, false),
     (410, "=", INT8, INT8, BOOL, 410, 411, true, true),
     (411, "<>", INT8, INT8, BOOL, 411, 410, false, false),
     (412, "<", INT8, INT8, BOOL, 413, 415, false, false),
@@ -920,9 +1012,16 @@ pub(crate) const OPERATORS: &[Operator] = operators![
     (623, ">", FLOAT4, FLOAT4, BOOL, 622, 624, false, false),
     (624, "<=", FLOAT4, FLOAT4, BOOL, 625, 623, false, false),
     (625, ">=", FLOAT4, FLOAT4, BOOL, 624, 622, false, false),
+    (639, "~", NAME, TEXT, BOOL, 0, 640, false, false),
+    (640, "!~", NAME, TEXT, BOOL, 0, 639, false, false),
     (641, "~", TEXT, TEXT, BOOL, 0, 642, false, false),
     (642, "!~", TEXT, TEXT, BOOL, 0, 641, false, false),
+    (643, "<>", NAME, NAME, BOOL, 643, 93, false, false),
     (654, "||", TEXT, TEXT, TEXT, 0, 0, false, false),
+    (660, "<", NAME, NAME, BOOL, 662, 663, false, false),
+    (661, "<=", NAME, NAME, BOOL, 663, 662, false, false),
+    (662, ">", NAME, NAME, BOOL, 660, 661, false, false),
+    (663, ">=", NAME, NAME, BOOL, 661, 660, false, false),
     (664, "<", TEXT, TEXT, BOOL, 666, 667, false, false),
     (665, "<=", TEXT, TEXT, BOOL, 667, 666, false, false),
     (666, ">", TEXT, TEXT, BOOL, 664, 665, false, false),
@@ -982,8 +1081,12 @@ pub(crate) const OPERATORS: &[Operator] = operators![
     (1133, ">", FLOAT8, FLOAT4, BOOL, 1122, 1134, false, false),
     (1134, "<=", FLOAT8, FLOAT4, BOOL, 1125, 1133, false, false),
     (1135, ">=", FLOAT8, FLOAT4, BOOL, 1124, 1132, false, false),
+    (1207, "~~", NAME, TEXT, BOOL, 0, 1208, false, false),
+    (1208, "!~~", NAME, TEXT, BOOL, 0, 1207, false, false),
     (1209, "~~", TEXT, TEXT, BOOL, 0, 1210, false, false),
     (1210, "!~~", TEXT, TEXT, BOOL, 0, 1209, false, false),
+    (1226, "~*", NAME, TEXT, BOOL, 0, 1227, false, false),
+    (1227, "!~*", NAME, TEXT, BOOL, 0, 1226, false, false),
     (1228, "~*", TEXT, TEXT, BOOL, 0, 1229, false, false),
     (1229, "!~*", TEXT, TEXT, BOOL, 0, 1228, false, false),
     (1320, "=", TIMESTAMPTZ, TIMESTAMPTZ, BOOL, 1320, 1321, true, true),
@@ -992,6 +1095,8 @@ pub(crate) const OPERATORS: &[Operator] = operators![
     (1323, "<=", TIMESTAMPTZ, TIMESTAMPTZ, BOOL, 1325, 1324, false, false),
     (1324, ">", TIMESTAMPTZ, TIMESTAMPTZ, BOOL, 1322, 1323, false, false),
     (1325, ">=", TIMESTAMPTZ, TIMESTAMPTZ, BOOL, 1323, 1322, false, false),
+    (1625, "~~*", NAME, TEXT, BOOL, 0, 1626, false, false),
+    (1626, "!~~*", NAME, TEXT, BOOL, 0, 1625, false, false),
     (1694, "<=", BOOL, BOOL, BOOL, 1695, 59, false, false),
     (1695, ">=", BOOL, BOOL, BOOL, 1694, 58, false, false),
     (1751, "-", NONE, NUMERIC, NUMERIC, 0, 0, false, false),
@@ -1061,6 +1166,12 @@ pub(crate) const OPERATORS: &[Operator] = operators![
     (2975, ">", UUID, UUID, BOOL, 2974, 2976, false, false),
     (2976, "<=", UUID, UUID, BOOL, 2977, 2975, false, false),
     (2977, ">=", UUID, UUID, BOOL, 2976, 2974, false, false),
+    (3240, "=", JSONB, JSONB, BOOL, 3240, 3241, true, true),
+    (3241, "<>", JSONB, JSONB, BOOL, 3241, 3240, false, false),
+    (3242, "<", JSONB, JSONB, BOOL, 3243, 3245, false, false),
+    (3243, ">", JSONB, JSONB, BOOL, 3242, 3244, false, false),
+    (3244, "<=", JSONB, JSONB, BOOL, 3245, 3243, false, false),
+    (3245, ">=", JSONB, JSONB, BOOL, 3244, 3242, false, false),
 ];
 
 #[cfg(test)]
@@ -1274,8 +1385,9 @@ mod tests {
             // operators of oid through its implicit cast to oid. It has none
             // for varchar either: varchar takes those of text.
             // FIXME(pg-catalog): The implicit cast of varchar to text is not a row of `CASTS` yet, so this test cannot look it up and names the two types. With that row, the test requires an implicit cast to a type that has rows, and the names go away.
+            // Json has no row because PostgreSQL has no comparison of json.
             assert!(
-                oid == VARCHAR || is_oid_alias(oid) || in_rows(oid),
+                oid == VARCHAR || oid == JSON || is_oid_alias(oid) || in_rows(oid),
                 "no row takes type {oid}, which CHECKED_TYPES names"
             );
         }

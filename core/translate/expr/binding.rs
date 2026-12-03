@@ -4,6 +4,7 @@ use crate::schema::{
     SCHEMA_TABLE_NAME, SCHEMA_TABLE_NAME_ALT, TEMP_SCHEMA_TABLE_NAME, TEMP_SCHEMA_TABLE_NAME_ALT,
 };
 use crate::translate::catalog::CatalogContext;
+use crate::translate::expand::expand_star;
 use crate::translate::plan::{
     is_schema_table, merge_columns, resolve_unqualified_column_except, unqualified_column_sources,
     ColumnLookup, OuterQueryReference, ResolvedColumn,
@@ -324,6 +325,7 @@ pub fn bind_and_rewrite_expr_except<'a>(
                             referenced_tables,
                             &normalized_table_name,
                             resolver,
+                            excluded,
                         )? {
                             *expr = make_field_access_expr(
                                 m.table_id,
@@ -440,7 +442,8 @@ pub fn bind_and_rewrite_expr_except<'a>(
                                 let is_rowid_alias = col.is_rowid_alias();
                                 let normalized_tbl_name = normalize_ident(&tbl_name_str);
                                 let matching_tbl = referenced_tables
-                                    .find_table_and_internal_id_by_identifier(&normalized_tbl_name);
+                                    .find_table_and_internal_id_by_identifier(&normalized_tbl_name)
+                                    .filter(|(tbl_id, _)| !excluded.contains(tbl_id));
 
                                 if let Some((tbl_id, _)) = matching_tbl {
                                     *expr = Expr::Column {
@@ -467,7 +470,8 @@ pub fn bind_and_rewrite_expr_except<'a>(
                         let normalized_col = normalize_ident(&tbl_name_str);
                         let field_name = normalize_ident(&col_name_str);
                         let matching_tbl = referenced_tables
-                            .find_table_and_internal_id_by_identifier(&normalized_tbl_name);
+                            .find_table_and_internal_id_by_identifier(&normalized_tbl_name)
+                            .filter(|(tbl_id, _)| !excluded.contains(tbl_id));
                         if let Some((tbl_id, tbl)) = matching_tbl {
                             let col_idx = tbl.columns().iter().position(|c| {
                                 c.name
@@ -514,6 +518,7 @@ pub fn bind_and_rewrite_expr_except<'a>(
                                 &mid_name,
                                 &leaf_field,
                                 resolver,
+                                excluded,
                             )?
                         {
                             *expr = nested_expr;
@@ -541,45 +546,33 @@ pub fn bind_and_rewrite_expr_except<'a>(
                             if func.needs_star_expansion() {
                                 // Only expand if there are actual tables - otherwise leave as
                                 // FunctionCallStar so translate_expr can generate the error
-                                let joined_tables = referenced_tables.joined_tables();
-                                if !joined_tables.is_empty() {
-                                    // Mark all columns as used so the optimizer doesn't
-                                    // create partial covering indexes that would miss columns
-                                    let joined_tables = referenced_tables.joined_tables_mut();
-                                    for table in joined_tables.iter_mut() {
-                                        for col_idx in 0..table.columns().len() {
-                                            table.mark_column_used(col_idx);
-                                        }
-                                    }
-
-                                    // Build arguments: alternating column_name (as string literal), column_value (as column reference)
+                                if !referenced_tables.joined_tables().is_empty() {
+                                    // Take the same columns as SELECT *, so a USING or
+                                    // NATURAL column appears once and a duplicate table
+                                    // is ambiguous.
+                                    let mut star_columns = Vec::new();
+                                    expand_star(
+                                        referenced_tables,
+                                        &mut star_columns,
+                                        false,
+                                        resolver,
+                                    )?;
                                     let mut args: Vec<Box<ast::Expr>> = Vec::new();
-
-                                    let joined_tables = referenced_tables.joined_tables();
-                                    for table in joined_tables.iter() {
-                                        for (col_idx, col) in table.columns().iter().enumerate() {
-                                            // Skip hidden columns (like rowid in some cases)
-                                            if col.hidden() {
-                                                continue;
-                                            }
-
-                                            // Add column name as a string literal
-                                            let col_name = col.name.clone().unwrap_or_else(|| {
-                                                format!("column{}", col_idx + 1)
-                                            });
-                                            let quoted_col_name = format!("'{col_name}'");
-                                            args.push(Box::new(ast::Expr::Literal(
-                                                ast::Literal::String(quoted_col_name),
-                                            )));
-
-                                            // Add column reference using Expr::Column
-                                            args.push(Box::new(ast::Expr::Column {
-                                                database: None,
-                                                table: table.internal_id,
-                                                column: col_idx,
-                                                is_rowid_alias: col.is_rowid_alias(),
-                                            }));
-                                        }
+                                    for column in star_columns {
+                                        let ast::ResultColumn::Expr(
+                                            column_expr,
+                                            Some(ast::As::As(column_name)),
+                                        ) = column
+                                        else {
+                                            unreachable!("star expansion names every column");
+                                        };
+                                        args.push(Box::new(ast::Expr::Literal(
+                                            ast::Literal::String(format!(
+                                                "'{}'",
+                                                column_name.as_str()
+                                            )),
+                                        )));
+                                        args.push(column_expr);
                                     }
 
                                     // Replace FunctionCallStar with expanded FunctionCall
@@ -608,7 +601,8 @@ pub fn bind_and_rewrite_expr_except<'a>(
                     args,
                     filter_over,
                     order_by,
-                    ..
+                    distinctness: _distinctness,
+                    within_group: _within_group,
                 } => {
                     validate_function_tail(
                         name.as_str(),
@@ -1119,9 +1113,12 @@ pub(super) fn resolve_typedef_from_column(
     resolver: &Resolver,
 ) -> Option<Arc<TypeDef>> {
     let ty_str = match expr {
-        ast::Expr::Column { table, column, .. } => {
-            resolve_column_type_str(*table, *column, referenced_tables, resolver)?
-        }
+        ast::Expr::Column {
+            table,
+            column,
+            database: _database,
+            is_rowid_alias: _is_rowid_alias,
+        } => resolve_column_type_str(*table, *column, referenced_tables, resolver)?,
         ast::Expr::Variable(var) => var.custom_type.as_ref()?.name.clone(),
         _ => return None,
     };
@@ -1148,9 +1145,21 @@ pub(super) fn resolve_struct_from_expr(
     resolver: &Resolver,
 ) -> Option<Arc<TypeDef>> {
     match expr {
-        ast::Expr::Column { .. } => resolve_typedef_from_column(expr, referenced_tables, resolver)
+        ast::Expr::Column {
+            database: _database,
+            table: _table,
+            column: _column,
+            is_rowid_alias: _is_rowid_alias,
+        } => resolve_typedef_from_column(expr, referenced_tables, resolver)
             .filter(|td| td.is_struct()),
-        ast::Expr::FunctionCall { name, args, .. } => {
+        ast::Expr::FunctionCall {
+            name,
+            args,
+            distinctness: _distinctness,
+            order_by: _order_by,
+            within_group: _within_group,
+            filter_over: _filter_over,
+        } => {
             let normalized = crate::util::normalize_ident(name.as_str());
             match normalized.as_str() {
                 // union_extract(col, 'tag') → variant's type
@@ -1216,17 +1225,21 @@ pub(super) struct CustomTypeColumnMatch<'a> {
     type_def: &'a crate::schema::TypeDef,
 }
 
-/// Search all joined tables for a column named `col_name` with a struct/union type.
+/// Search the joined tables, except those in `excluded`, for a column named `col_name` with a struct/union type.
 /// Errors on ambiguity (>1 match). Returns `None` if no match.
 #[turso_macros::trace_stack]
 pub(super) fn find_custom_type_column<'a>(
     referenced_tables: &TableReferences,
     col_name: &str,
     resolver: &'a Resolver<'a>,
+    excluded: &[TableInternalId],
 ) -> crate::Result<Option<CustomTypeColumnMatch<'a>>> {
     let mut result: Option<CustomTypeColumnMatch<'a>> = None;
     let mut match_count = 0usize;
     for joined_table in referenced_tables.joined_tables().iter() {
+        if excluded.contains(&joined_table.internal_id) {
+            continue;
+        }
         let cols = joined_table.table.columns();
         if let Some(col_idx) = cols.iter().position(|c| {
             c.name
@@ -1308,8 +1321,9 @@ pub(super) fn try_resolve_nested_field_access<'a>(
     mid_name: &str,
     leaf_name: &str,
     resolver: &'a Resolver<'a>,
+    excluded: &[TableInternalId],
 ) -> crate::Result<Option<(Expr, TableInternalId, usize)>> {
-    let m = find_custom_type_column(referenced_tables, col_name, resolver)?;
+    let m = find_custom_type_column(referenced_tables, col_name, resolver, excluded)?;
     let Some(m) = m else {
         return Ok(None);
     };
@@ -1386,10 +1400,10 @@ pub(super) fn validate_custom_type_function_call(
     let normalized = crate::util::normalize_ident(name);
     match normalized.as_str() {
         // Arrays
-        "array" | "array_element" | "array_set_element" | "array_length" | "array_append"
-        | "array_prepend" | "array_cat" | "array_remove" | "array_contains" | "array_position"
-        | "array_slice" | "string_to_array" | "array_to_string" | "array_overlap"
-        | "array_contains_all" => {
+        "array" | "array_element" | "array_set_element" | "array_length" | "cardinality"
+        | "array_append" | "array_prepend" | "array_cat" | "array_remove" | "array_contains"
+        | "array_position" | "array_slice" | "string_to_array" | "array_to_string"
+        | "array_overlap" | "array_contains_all" => {
             resolver.require_custom_types("Array features")?;
         }
         // Structs

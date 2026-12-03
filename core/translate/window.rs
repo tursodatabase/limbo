@@ -3,6 +3,7 @@ use crate::ast::Name;
 use crate::ast::{Expr, FrameBound, Literal, Over, SortOrder, TableInternalId};
 use crate::function::{AccumulatorFunc, AggFunc, WindowFunc};
 use crate::namespace::NamespaceRef;
+use crate::schema::ident::Ident;
 use crate::schema::{BTreeCharacteristics, BTreeTable, Index, IndexColumn, Table};
 use crate::schema::{RangeOffsets, TypeDef};
 use crate::sync::Arc;
@@ -498,9 +499,10 @@ fn rewrite_expr_referencing_current_window(
         Expr::FunctionCall {
             args,
             order_by,
-            within_group: _,
+            within_group: _within_group,
             filter_over,
-            ..
+            name: _name,
+            distinctness: _distinctness,
         } => {
             let evaluate_args_after_buffer = window_function_uses_subtypes(func);
             for arg in args.iter_mut() {
@@ -516,7 +518,10 @@ fn rewrite_expr_referencing_current_window(
             );
             filter_over
         }
-        Expr::FunctionCallStar { filter_over, .. } => filter_over,
+        Expr::FunctionCallStar {
+            filter_over,
+            name: _name,
+        } => filter_over,
         _ => unreachable!("only functions can reference windows"),
     };
 
@@ -714,7 +719,11 @@ fn allocate_window_minmax(
             .expect("min/max window calls must have one argument");
         let collation = ExprContext::new(Some(table_references), resolver).expr_collation(arg)?;
         let index = Arc::new(Index {
-            name: format!("window_minmax_{}_{}", program.offset().as_offset_int(), i),
+            name: Ident::new(format!(
+                "window_minmax_{}_{}",
+                program.offset().as_offset_int(),
+                i
+            )),
             table_name: String::new(),
             root_page: 0,
             columns: crate::alloc::vec![
@@ -1413,7 +1422,7 @@ impl EmitWindow {
             },
             src_column_count,
             expressions_referencing_subquery,
-            buffer_table_name: buffer_table.name.clone(),
+            buffer_table_name: buffer_table.name.to_ascii_lowercase(),
             minmax,
         }));
 
@@ -2023,7 +2032,12 @@ fn collect_expressions_referencing_subquery<'a>(
                             return Ok(WalkControl::SkipChildren);
                         }
                     }
-                    Expr::Column { column, table, .. } => {
+                    Expr::Column {
+                        column,
+                        table,
+                        database: _database,
+                        is_rowid_alias: _is_rowid_alias,
+                    } => {
                         turso_assert_eq!(
                             table,
                             subquery_id,
@@ -2133,7 +2147,12 @@ fn emit_load_order_by_columns(
         // here by copying the values into an array of registers.
         for (i, (expr, _, _)) in window.order_by.iter().enumerate() {
             match expr {
-                Expr::Column { column, .. } => {
+                Expr::Column {
+                    column,
+                    database: _database,
+                    table: _table,
+                    is_rowid_alias: _is_rowid_alias,
+                } => {
                     program.emit_insn(Insn::Copy {
                         src_reg: registers.src_columns_start + column,
                         dst_reg: reg_new_order_by_columns_start + i,
@@ -2331,6 +2350,7 @@ fn emit_window_agg_final(
             program.emit_insn(Insn::AggFinal {
                 register: acc_reg,
                 func: func.func.clone(),
+                collation: None,
             });
             program.emit_insn(Insn::Copy {
                 src_reg: acc_reg,
@@ -2346,6 +2366,7 @@ fn emit_window_agg_final(
                 acc_reg,
                 dest_reg: result_reg,
                 func: func.func.clone(),
+                collation: None,
             });
         }
     }
@@ -2721,7 +2742,7 @@ fn emit_window_range_test(
             reg2,
             target_pc,
             crate::vdbe::insn::CmpInsFlags::default(),
-            collation,
+            collation.clone(),
         );
     }
     if let Some(call) = &type_arithmetic {
@@ -3392,8 +3413,18 @@ fn emit_function_step(
         }
         let acc_reg = acc_start + i;
         let args: Vec<Expr> = match func.current_expr() {
-            Expr::FunctionCall { args, .. } => args.iter().map(|a| (**a).clone()).collect(),
-            Expr::FunctionCallStar { .. } => vec![],
+            Expr::FunctionCall {
+                args,
+                name: _name,
+                distinctness: _distinctness,
+                order_by: _order_by,
+                within_group: _within_group,
+                filter_over: _filter_over,
+            } => args.iter().map(|a| (**a).clone()).collect(),
+            Expr::FunctionCallStar {
+                name: _name,
+                filter_over: _filter_over,
+            } => vec![],
             _ => unreachable!("window functions are FunctionCall or FunctionCallStar expressions"),
         };
 
@@ -3546,8 +3577,18 @@ fn emit_function_inverse(
     for (i, func) in window.functions.iter().enumerate() {
         let acc_reg = acc_start + i;
         let args: Vec<Expr> = match func.current_expr() {
-            Expr::FunctionCall { args, .. } => args.iter().map(|a| (**a).clone()).collect(),
-            Expr::FunctionCallStar { .. } => vec![],
+            Expr::FunctionCall {
+                args,
+                name: _name,
+                distinctness: _distinctness,
+                order_by: _order_by,
+                within_group: _within_group,
+                filter_over: _filter_over,
+            } => args.iter().map(|a| (**a).clone()).collect(),
+            Expr::FunctionCallStar {
+                name: _name,
+                filter_over: _filter_over,
+            } => vec![],
             _ => unreachable!("window functions are FunctionCall or FunctionCallStar expressions"),
         };
 
@@ -3665,7 +3706,14 @@ fn emit_lag_lead_lookup(
         let result_reg = acc_result_start + i;
 
         let args: Vec<&Expr> = match func.current_expr() {
-            Expr::FunctionCall { args, .. } => args.iter().map(|a| a.as_ref()).collect(),
+            Expr::FunctionCall {
+                args,
+                name: _name,
+                distinctness: _distinctness,
+                order_by: _order_by,
+                within_group: _within_group,
+                filter_over: _filter_over,
+            } => args.iter().map(|a| a.as_ref()).collect(),
             _ => unreachable!("lag / lead are always Expr::FunctionCall"),
         };
 
@@ -3802,7 +3850,14 @@ fn emit_first_value_nth_value_lookup(
         let result_reg = acc_result_start + i;
 
         let args: Vec<&Expr> = match func.current_expr() {
-            Expr::FunctionCall { args, .. } => args.iter().map(|a| a.as_ref()).collect(),
+            Expr::FunctionCall {
+                args,
+                name: _name,
+                distinctness: _distinctness,
+                order_by: _order_by,
+                within_group: _within_group,
+                filter_over: _filter_over,
+            } => args.iter().map(|a| a.as_ref()).collect(),
             _ => unreachable!("first_value / nth_value are always Expr::FunctionCall"),
         };
         let arg_value_col = match args.first() {
