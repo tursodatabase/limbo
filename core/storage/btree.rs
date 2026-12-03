@@ -5890,12 +5890,20 @@ impl BTreeCursor {
                     match contents.is_leaf() {
                         //  For a leaf cell, clear the overflow pages associated with this cell
                         true => {
+                            // For a leaf cell without overflow pages, the
+                            // ClearOverflowPages and LoadPage states only
+                            // come back to ProcessPage. The loop stays in
+                            // ProcessPage, which moves to the next cell.
+                            let no_overflow = cell.first_overflow_page().is_none()
+                                && matches!(self.overflow_state, OverflowState::Start);
                             let destroy_info = self
                                 .state
                                 .mut_destroy_info()
                                 .expect("unable to get a mut reference to destroy state in cursor");
                             destroy_info.removed_entries += 1;
-                            destroy_info.state = DestroyState::ClearOverflowPages { cell };
+                            if !no_overflow {
+                                destroy_info.state = DestroyState::ClearOverflowPages { cell };
+                            }
                             continue;
                         }
                         //  For interior cells, check the type of cell to determine what to do
