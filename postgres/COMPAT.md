@@ -156,7 +156,10 @@ NULLIF and each pair of two row values), an arithmetic operator or a
 bit operator is refused with 42883 (`operator does not exist`) when no row of
 that name has operand types of the same type category (`pg_type.typcategory`)
 as the operands: `text_column = 1`, `timestamptz_column > 5`, `true = 1`,
-`-date_column`. A string literal or a parameter fits any type. The arithmetic and bit operators
+`-date_column`. A string literal or a parameter fits any type. A CASE, a COALESCE,
+a column of a VALUES list or an array whose values are string literals is
+text, as in PostgreSQL. A scalar subquery has no type yet when the operator is
+chosen, so it fits any type too. The arithmetic and bit operators
 with a date, or a numeric that has a precision such as `numeric(10, 2)`, are not
 decided by `pg_operator` but by the operator list of the engine, which fails
 with 42883 too; its message names the engine's type (`numeric % real` where
@@ -557,7 +560,8 @@ that pair, so Turso accepts a comparison that PostgreSQL rejects.
 | JSONB operators `#>` and `#>>` | 🟡 Partial | `#>` and `#>>` find the value at a path of field names and array indexes, and return it as `->` and `->>` do. A text value on the right is read as a text array literal, where PostgreSQL fails with `42883`. An unquoted element with a space inside, such as `{- 1}`, fails with `22P02`, and an array literal with two dimensions is read as an array with one dimension. Two string literals around `#>` or `#>>` work, where PostgreSQL fails with `42725`; `#>` reads the left one as json. A `CREATE INDEX` or a stored generated column that uses `#>` or `#>>` fails with `0A000` |
 | JSONB operators `?`, `?\|` and `?&` | 🟡 Partial | `?`, `?\|` and `?&` test the keys at the top level. A json or text value is read as jsonb for these operators too, where PostgreSQL has them only for jsonb and fails with `42883`. The right operand of `?` is read as text, so `j ? 1` tests the key `1`, where PostgreSQL fails with `42883`. A text value on the right of `?\|` and `?&` is read as a text array literal, where PostgreSQL fails with `42883`. An unquoted element with a space inside, such as `{- 1}`, fails with `22P02`, and an array literal with two dimensions is read as an array with one dimension. A `CREATE INDEX` or a stored generated column that uses `?`, `?\|` or `?&` fails with `0A000` |
 | JSONB operator `@@` | ❌ Not supported | It fails to translate |
-| JSONB-modifying operators and functions | ❌ Not supported | |
+| JSONB operator `-` | 🟡 Partial | `-` deletes from jsonb values. The rows of `jsonb - x` in pg_operator take a text, an integer or a text array on the right, so another right operand, such as a boolean, a uuid, a bigint, a json or a jsonb value, fails with `42883`, as in PostgreSQL. A cast to inet is a cast to text in tursopg, so `-` deletes a key by it, where PostgreSQL fails with `42883`. A parameter is read as text, as in PostgreSQL. A function result that has no type in core, such as `count(*)`, is read as text too, where PostgreSQL fails with `42883`. Another value that has no type in core, such as a scalar subquery, goes to `jsonb_delete` as it is, and the function chooses by the value what it deletes. A CHECK constraint that uses `-` on a jsonb value fails at CREATE TABLE with `42601`. A call of `jsonb_delete` by name fails with `42883`, where PostgreSQL runs it, because tursopg cannot check the types of its arguments |
+| JSONB-modifying operators and functions | ❌ Not supported | `\|\|` joins the texts of two jsonb values. `#-`, `jsonb_set`, `jsonb_insert` and the other functions that modify jsonb are not supported |
 | JSONB subscripting | ❌ Not supported | |
 | JSON data type | ✅ Supported | A value is stored as it is written, with its spaces, and only its syntax is checked, as in PostgreSQL. A cast to `json[]` checks each element so, and gives an array of json. Casts follow PostgreSQL's pg_cast rows |
 | array_to_json | ✅ Supported | |
