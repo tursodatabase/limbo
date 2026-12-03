@@ -4,8 +4,10 @@ import Vdbe
 `vdbe-check DUMP` reads a dump with one JSON program per line. It uses only the
 fields `nregs`, `cursors` (a list of strings, optional) and `insns[i].d`. For each program it prints one JSON line with
 the verdict, the rejected `(pc, reg)` pairs and the time in microseconds. At the
-end it prints a summary line. `vdbe-check --trace FILE` replays a differential
-trace on the model (`Vdbe/Tools/Trace.lean`).
+end it prints a summary line. A program with more than `VDBE_MAX_INSNS`
+instructions (default `defaultMaxInsns`) gets the verdict `skip`. The exit code is 1
+when a verdict is not `accept` or `skip`. `vdbe-check --trace FILE` replays a differential
+trace on the model (`Vdbe/Tools/Trace.lean`). Its exit code is 1 when a run fails.
 -/
 
 open Vdbe Vdbe.Debug
@@ -206,11 +208,17 @@ def esc (s : String) : String :=
       acc ++ "\\u" ++ String.ofList (List.replicate (4 - h.length) '0' ++ h)
     else acc.push ch) ""
 
+/-- The largest program that `vdbe-check DUMP` checks. The largest sqltest program has
+62947 instructions and takes 43 s. The search on a core test program with 158k
+instructions does not stop. -/
+def defaultMaxInsns : Nat := 100000
+
 /-- The verdict, the reason and the sink errors of one dump line. -/
-def run (line : ByteArray) (fuel : Nat) : IO (String × String × Array (Nat × Nat)) := do
+def run (line : ByteArray) (fuel maxInsns : Nat) : IO (String × String × Array (Nat × Nat)) := do
   match Json.program line with
   | .error e => return ("bad-json", e, #[])
   | .ok (nregs, kinds, ds) =>
+    if ds.size > maxInsns then return ("skip", s!"{ds.size} instructions", #[])
     match Decode.program nregs kinds ds with
     | .error e =>
       if e.endsWith "unknown opcode" then return ("unknown-opcode", e, #[])
@@ -235,13 +243,13 @@ def run (line : ByteArray) (fuel : Nat) : IO (String × String × Array (Nat × 
           let errs := errs.foldl (fun acc x => if acc.back? == some x then acc else acc.push x) #[]
           return if errs.isEmpty then ("undecided", "checkCert rejects", errs) else ("reject", "", errs)
 
-partial def loop (h : IO.FS.Handle) (out : IO.FS.Stream) (fuel idx : Nat)
+partial def loop (h : IO.FS.Handle) (out : IO.FS.Stream) (fuel maxInsns idx : Nat)
     (counts : Std.HashMap String Nat) (total : Nat) : IO (Std.HashMap String Nat × Nat × Nat) := do
   let line ← h.getLine
   if line.isEmpty then return (counts, total, idx)
   let bytes := line.toUTF8
   let t0 ← IO.monoNanosNow
-  let (v, why, errs) ← run bytes fuel
+  let (v, why, errs) ← run bytes fuel maxInsns
   -- Force the result before the clock stops.
   let n := v.length + why.length + errs.size
   let t1 ← IO.monoNanosNow
@@ -249,7 +257,7 @@ partial def loop (h : IO.FS.Handle) (out : IO.FS.Stream) (fuel idx : Nat)
   let es := ",".intercalate (errs.toList.map fun (p, r) => s!"[{p},{r}]")
   out.putStrLn s!"\{\"i\":{idx},\"v\":\"{v}\",\"e\":[{es}],\"why\":\"{esc why}\",\"us\":{us},\"n\":{n}}"
   out.flush
-  loop h out fuel (idx + 1) (counts.insert v (counts.getD v 0 + 1)) (total + us)
+  loop h out fuel maxInsns (idx + 1) (counts.insert v (counts.getD v 0 + 1)) (total + us)
 
 def showBits (n : Nat) : List Nat := (List.range n.log2.succ).filter n.testBit
 
@@ -370,7 +378,7 @@ def traceMain (path : String) : IO UInt32 := do
   let cs := ",".intercalate (fails.toList.map fun (k, v) => s!"\"{esc k}\":{v}")
   out.putStrLn (s!"\{\"summary\":\{\"programs\":{progs.size},\"runs\":{runs},\"steps\":{steps}," ++
     s!"\"ok\":{ok},\"failing\":{runs - ok},\"reasons\":\{{cs}}}}")
-  return 0
+  return if runs == ok then 0 else 1
 
 def main (args : List String) : IO UInt32 := do
   if let ["--trace", path] := args then
@@ -383,9 +391,11 @@ def main (args : List String) : IO UInt32 := do
     return 0
   let some path := args.head? | do IO.eprintln "usage: vdbe-check DUMP [FUEL]"; return 2
   let fuel := (args[1]?.bind String.toNat?).getD Decider.defaultFuel
+  let maxInsns := ((← IO.getEnv "VDBE_MAX_INSNS").bind String.toNat?).getD defaultMaxInsns
   let h ← IO.FS.Handle.mk path .read
   let out ← IO.getStdout
-  let (counts, total, n) ← loop h out fuel 0 {} 0
+  let (counts, total, n) ← loop h out fuel maxInsns 0 {} 0
   let cs := ",".intercalate (counts.toList.map fun (k, v) => s!"\"{k}\":{v}")
   out.putStrLn s!"\{\"summary\":\{\"programs\":{n},{cs},\"total_us\":{total}}}"
-  return 0
+  let bad := counts.fold (fun acc k v => if k == "accept" || k == "skip" then acc else acc + v) 0
+  return if bad == 0 then 0 else 1

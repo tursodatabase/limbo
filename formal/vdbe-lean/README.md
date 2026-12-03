@@ -35,3 +35,9 @@ register), `no branch matches` (no branch can change the registers as Turso did)
 branch goes to the next pc), `flags overflow`, `bad-pc`, `no-prog`, `bad-run` or `decode`. The
 trace does not contain the flags, so the replay keeps all flag stores that are possible (64 at
 most). The last line is a summary.
+
+`vdbe-check DUMP` gives the verdict `skip` to a program with more than `VDBE_MAX_INSNS`
+instructions (default `defaultMaxInsns` in `Main.lean`), because the search on a very large
+program does not stop in a useful time. A skip is not a failure. The exit code of
+`vdbe-check DUMP` is 1 when a verdict is not `accept` or `skip`. The exit code of
+`vdbe-check --trace` is 1 when a run fails.
