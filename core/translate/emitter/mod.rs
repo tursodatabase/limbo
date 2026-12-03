@@ -37,8 +37,8 @@ use crate::schema::{
 use crate::security::roles::RoleId;
 use crate::statement::StatementOrigin;
 use crate::translate::expr::expr_type::{column_type, BuiltinType, ExprType};
-use crate::translate::fkeys::FkActionCompileStack;
 use crate::translate::plan::{Aggregate, ColumnMask};
+use crate::translate::subprogram_cache::SubprogramCache;
 use crate::vdbe::{
     affinity::Affinity,
     builder::{
@@ -181,13 +181,10 @@ pub struct Resolver<'a> {
     pub defer_foreign_keys: bool,
     #[cfg(feature = "simulator")]
     subquery_unnesting_mode: crate::SubqueryUnnestingMode,
-    /// Foreign-key action programs currently being compiled by this resolver.
-    ///
-    /// This is shared with forked resolvers because `translate_inner` can fork
-    /// the resolver while compiling generated foreign-key action SQL. Without
-    /// shared state, a self-referential `ON DELETE CASCADE` could fail to see
-    /// that its own action program is already being built.
-    pub(super) fk_action_compile_stack: FkActionCompileStack,
+    /// The trigger programs and foreign key action programs that the
+    /// statement compiled. Forks share it, because they compile parts of the
+    /// same statement.
+    pub(crate) subprograms: SubprogramCache,
     /// Number of queries that the planner plans one inside the other: subqueries,
     /// the bodies of CTEs and views, and the subquery of each window. Forks
     /// share it, because they plan parts of the same statement.
@@ -419,6 +416,30 @@ impl<'a> Resolver<'a> {
         result
     }
 
+    /// Runs `f` to compile a trigger program or a foreign key action
+    /// program, and then restores the state. While `f` runs, the state that
+    /// refers to the registers of the calling program is empty. Thus the
+    /// program does not depend on the place that calls it, and the statement
+    /// can call the same program from other places (see
+    /// [crate::translate::subprogram_cache]).
+    pub(crate) fn for_other_program<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        // A self-table scope is set only while one expression compiles, and
+        // an expression does not fire a trigger or a foreign key action.
+        turso_assert!(
+            self.self_table_scope.get_mut().is_none(),
+            "a trigger or foreign key action program compiles outside a self-table scope"
+        );
+        let expr_to_reg_cache_enabled =
+            std::mem::replace(&mut self.expr_to_reg_cache_enabled, false);
+        let expr_to_reg_cache = std::mem::take(&mut self.expr_to_reg_cache);
+        let register_columns = std::mem::take(&mut self.register_columns);
+        let result = f(self);
+        self.expr_to_reg_cache_enabled = expr_to_reg_cache_enabled;
+        self.expr_to_reg_cache = expr_to_reg_cache;
+        self.register_columns = register_columns;
+        result
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         schema: &'a Schema,
@@ -458,7 +479,7 @@ impl<'a> Resolver<'a> {
             defer_foreign_keys: false,
             #[cfg(feature = "simulator")]
             subquery_unnesting_mode: crate::SubqueryUnnestingMode::Auto,
-            fk_action_compile_stack: FkActionCompileStack::default(),
+            subprograms: SubprogramCache::default(),
             query_nesting_depth: Rc::default(),
             role_is_not_superuser: false,
             row_security_role,
@@ -511,7 +532,7 @@ impl<'a> Resolver<'a> {
             defer_foreign_keys: self.defer_foreign_keys,
             #[cfg(feature = "simulator")]
             subquery_unnesting_mode: self.subquery_unnesting_mode,
-            fk_action_compile_stack: self.fk_action_compile_stack.clone(),
+            subprograms: self.subprograms.clone(),
             query_nesting_depth: self.query_nesting_depth.clone(),
             role_is_not_superuser: self.role_is_not_superuser,
             row_security_role: self.row_security_role,
@@ -534,7 +555,7 @@ impl<'a> Resolver<'a> {
             defer_foreign_keys: self.defer_foreign_keys,
             #[cfg(feature = "simulator")]
             subquery_unnesting_mode: self.subquery_unnesting_mode,
-            fk_action_compile_stack: self.fk_action_compile_stack.clone(),
+            subprograms: self.subprograms.clone(),
             query_nesting_depth: self.query_nesting_depth.clone(),
             role_is_not_superuser: self.role_is_not_superuser,
             row_security_role: self.row_security_role,

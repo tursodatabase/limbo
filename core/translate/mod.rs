@@ -43,6 +43,7 @@ pub(crate) mod schema;
 pub(crate) mod select;
 pub(crate) mod sequence;
 pub(crate) mod stmt_journal;
+pub(crate) mod subprogram_cache;
 pub(crate) mod subquery;
 pub(crate) mod transaction;
 pub(crate) mod trigger;

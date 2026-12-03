@@ -29,14 +29,15 @@ use turso_macros::Description;
 /// The program run by an `Insn::Program` instruction.
 ///
 /// Most callers already have a finished trigger or foreign-key action program.
-/// Recursive foreign-key actions are different: while compiling one action
-/// program, the generated SQL can need to emit a call back to that same action
-/// program before it has finished compiling.
+/// But a statement compiles each trigger and each foreign-key action one time
+/// (see `translate::subprogram_cache`), and the program can fire itself
+/// before it has finished compiling.
 #[derive(Debug, Clone)]
 pub enum Subprogram {
     /// A finished trigger or foreign-key action program.
     PreparedProgram(Arc<PreparedProgram>),
-    /// A recursive foreign-key action program that is still being compiled.
+    /// A trigger or foreign-key action program that is still being compiled.
+    /// The call is in that program, or in a program that it calls.
     ///
     /// Example: `t(id PRIMARY KEY, parent REFERENCES t(id) ON DELETE CASCADE)`.
     /// The action that deletes child rows from `t` can itself delete more rows
@@ -51,14 +52,13 @@ impl Subprogram {
     ///
     /// `Pending` must have been filled during compilation before execution
     /// reaches the instruction. If it has not been filled, compilation emitted
-    /// a recursive foreign-key action call without connecting it to the
-    /// finished action program.
+    /// a recursive call without connecting it to the finished program.
     pub(super) fn prepared_program(&self) -> crate::Result<Arc<PreparedProgram>> {
         match self {
             Self::PreparedProgram(program) => Ok(program.clone()),
             Self::Pending(program) => program.get().and_then(Weak::upgrade).ok_or_else(|| {
                 crate::LimboError::InternalError(
-                    "recursive foreign-key action subprogram was not resolved".into(),
+                    "recursive trigger or foreign-key action subprogram was not resolved".into(),
                 )
             }),
         }

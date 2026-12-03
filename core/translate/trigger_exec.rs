@@ -2,10 +2,12 @@ use crate::alloc::StatementAllocationSite;
 use crate::ast::{self, Expr, TriggerEvent, TriggerTime};
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{BTreeTable, Column, Trigger};
+use crate::security::roles::RoleId;
 use crate::sync::Arc;
 use crate::translate::collate::column_collation;
 use crate::translate::emitter::RegisterColumn;
 use crate::translate::expr::WalkControl;
+use crate::translate::subprogram_cache::ByAddress;
 use crate::translate::subquery::{
     emit_non_from_clause_subquery, plan_subqueries_in_expr_without_from_clause,
 };
@@ -25,6 +27,7 @@ use crate::vdbe::BranchOffset;
 use crate::{bail_parse_error, QueryMode, Result};
 use std::cell::RefCell;
 use std::num::NonZero;
+use std::rc::Rc;
 
 /// Context for trigger execution
 #[derive(Debug)]
@@ -121,38 +124,46 @@ impl TriggerRow {
     }
 }
 
-/// The parameters of one NEW or OLD row.
-#[derive(Debug)]
-struct RowParams<'a> {
-    /// The parent registers of the row: one per column, then the rowid.
-    registers: &'a [usize],
-    /// For each register, the assigned 1-based parameter index, or None if unreferenced.
-    params: Vec<Option<NonZero<usize>>>,
+/// The value of the NEW or OLD row that a parameter of a trigger program reads.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TriggerParam {
+    row: TriggerRow,
+    /// The column, or the number of columns for the rowid.
+    slot: usize,
+}
+
+impl TriggerParam {
+    /// The register that holds the value of the parameter at a firing with
+    /// `ctx`.
+    fn register(self, ctx: &TriggerContext) -> usize {
+        ctx.row_registers(self.row)
+            .expect("the key of a trigger program says which rows its firings have")[self.slot]
+    }
 }
 
 /// Allocates parameter indices on demand for NEW/OLD column references.
 /// Only columns actually referenced in the trigger body get assigned a parameter,
 /// reducing bind_at calls from N (total columns) to K (referenced columns).
 #[derive(Debug)]
-struct ParamAllocator<'a> {
-    new: Option<RowParams<'a>>,
-    old: Option<RowParams<'a>>,
-    /// The parent register that each parameter reads, in parameter order.
-    param_registers: Vec<usize>,
+struct ParamAllocator {
+    /// For each value of the NEW row (one per column, then the rowid), the
+    /// assigned 1-based parameter index, or None if unreferenced. None when
+    /// the trigger has no NEW row.
+    new: Option<Vec<Option<NonZero<usize>>>>,
+    /// The same for the OLD row.
+    old: Option<Vec<Option<NonZero<usize>>>>,
+    /// The value that each parameter reads, in parameter order.
+    params: Vec<TriggerParam>,
 }
 
-impl<'a> ParamAllocator<'a> {
-    fn new(ctx: &'a TriggerContext) -> Self {
-        let row_params = |registers: Option<&'a [usize]>| {
-            registers.map(|registers| RowParams {
-                registers,
-                params: vec![None; registers.len()],
-            })
-        };
+impl ParamAllocator {
+    fn new(ctx: &TriggerContext) -> Self {
+        let row_params =
+            |registers: Option<&[usize]>| registers.map(|registers| vec![None; registers.len()]);
         Self {
             new: row_params(ctx.row_registers(TriggerRow::New)),
             old: row_params(ctx.row_registers(TriggerRow::Old)),
-            param_registers: Vec::new(),
+            params: Vec::new(),
         }
     }
 
@@ -171,19 +182,19 @@ impl<'a> ParamAllocator<'a> {
             TriggerRow::Old => self.old.as_mut(),
         }
         .expect("trigger row parameters must be provided");
-        let slot = column.unwrap_or(row_params.registers.len() - 1);
-        *row_params.params[slot].get_or_insert_with(|| {
-            self.param_registers.push(row_params.registers[slot]);
-            NonZero::new(self.param_registers.len()).unwrap()
+        let slot = column.unwrap_or(row_params.len() - 1);
+        *row_params[slot].get_or_insert_with(|| {
+            self.params.push(TriggerParam { row, slot });
+            NonZero::new(self.params.len()).unwrap()
         })
     }
 }
 
 /// Context for compiling trigger subprograms - maps NEW/OLD to parameter indices
 #[derive(Debug)]
-struct TriggerSubprogramContext<'a> {
+struct TriggerSubprogramContext {
     /// Sparse parameter allocator (allocates on demand during AST rewrite)
-    param_alloc: RefCell<ParamAllocator<'a>>,
+    param_alloc: RefCell<ParamAllocator>,
     table: Arc<BTreeTable>,
     /// The custom type of each column. NEW and OLD parameters hold decoded
     /// values, so they say which custom type they hold.
@@ -448,8 +459,45 @@ fn rewrite_trigger_expr_single_for_subprogram(
     Ok(())
 }
 
-/// Execute trigger commands by compiling them as a subprogram and emitting Program instruction
-/// Returns true if there are triggers that will fire.
+/// What decides the program of a trigger firing. Firings with equal keys in
+/// one statement call the same program (see
+/// [crate::translate::subprogram_cache]). SQLite uses the trigger and the
+/// conflict resolution as the key. The other fields are also inputs of the
+/// compilation in Turso.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct TriggerProgramKey {
+    trigger: ByAddress<Trigger>,
+    /// The table of the trigger, and the namespace of the table.
+    table: ByAddress<BTreeTable>,
+    namespace: NamespaceRef,
+    /// The conflict resolution that replaces the conflict resolution of each
+    /// statement of the body. See [TriggerContext::override_conflict].
+    override_conflict: Option<ast::ResolveType>,
+    /// Whether the firing has a NEW row and an OLD row.
+    has_new: bool,
+    has_old: bool,
+    /// The role that row-level security limits, which a foreign key action
+    /// replaces with the superuser (see [Resolver::as_superuser]).
+    row_security_role: RoleId,
+    role_is_not_superuser: bool,
+}
+
+/// What the firings of a trigger program must know about the program.
+#[derive(Clone)]
+pub(crate) struct TriggerProgramInfo {
+    /// The value that each parameter reads, in parameter order.
+    params: Rc<[TriggerParam]>,
+    /// Whether the trigger body may raise an ABORT. A firing marks its
+    /// program with this value. While the program is in compilation, the
+    /// value is not known and is false. Only the firings inside the
+    /// compilation get the program then, and the firing that started the
+    /// compilation marks its program with the final value.
+    may_abort: bool,
+}
+
+/// Emits the call of the trigger program for one firing. The first firing of
+/// the statement with a key compiles the program, and the next firings with
+/// that key call the same program.
 #[turso_macros::trace_stack(detail = trigger_event_kind(&trigger.event))]
 fn execute_trigger_commands(
     program: &mut ProgramBuilder,
@@ -459,29 +507,59 @@ fn execute_trigger_commands(
     connection: &Arc<crate::Connection>,
     namespace: NamespaceRef,
     ignore_jump_target: BranchOffset,
-) -> Result<bool> {
-    struct TriggerCompilationGuard {
-        connection: Arc<crate::Connection>,
-    }
-
-    impl Drop for TriggerCompilationGuard {
-        fn drop(&mut self) {
-            self.connection.end_trigger_compilation();
+) -> Result<()> {
+    let key = TriggerProgramKey {
+        trigger: ByAddress(trigger.clone()),
+        table: ByAddress(ctx.table.clone()),
+        namespace,
+        override_conflict: ctx.override_conflict,
+        has_new: ctx.new_registers.is_some(),
+        has_old: ctx.old_registers.is_some(),
+        row_security_role: resolver.row_security_role,
+        role_is_not_superuser: resolver.role_is_not_superuser,
+    };
+    // A trigger that fires itself gets its program from the cache while the
+    // program is in compilation, so the compilation does not recurse without
+    // end. The call is skipped when the program executes (see op_program).
+    let cached = resolver.subprograms.triggers.get(&key);
+    let (subprogram, info) = match cached {
+        Some(cached) => cached,
+        None => {
+            let Some(depth) = program.nested_subprogram_depth() else {
+                resolver.subprograms.stop_reuse();
+                return Ok(());
+            };
+            compile_trigger_program(program, resolver, trigger, ctx, connection, key, depth)?
         }
-    }
-
-    if connection.trigger_is_compiling(trigger) {
-        // Do not recursively compile the same trigger
-        return Ok(false);
-    }
-    let Some(depth) = program.nested_subprogram_depth() else {
-        return Ok(true);
     };
-    connection.start_trigger_compilation(trigger.clone());
-    let _trigger_compilation_guard = TriggerCompilationGuard {
-        connection: connection.clone(),
-    };
+    emit_trigger_program_call(
+        program,
+        resolver,
+        subprogram,
+        &info,
+        ctx,
+        ignore_jump_target,
+    )
+}
 
+/// Compiles the program of `trigger` for the firings with `key`, and keeps it
+/// in the cache of the statement. `depth` is the nesting level of the program.
+///
+/// This function is not inlined, so that its values are not in the stack frame
+/// of [execute_trigger_commands]. The compilation of nested triggers recurses
+/// through both functions one time for each level (see
+/// [crate::translate::translate_inner]).
+#[inline(never)]
+fn compile_trigger_program(
+    program: &ProgramBuilder,
+    resolver: &mut Resolver,
+    trigger: &Arc<Trigger>,
+    ctx: &TriggerContext,
+    connection: &Arc<crate::Connection>,
+    key: TriggerProgramKey,
+    depth: usize,
+) -> Result<(Subprogram, TriggerProgramInfo)> {
+    let namespace = key.namespace;
     // Ordinary non-main triggers need unqualified DML targets rewritten into the
     // trigger's schema. Temp-backed triggers intentionally keep unqualified names
     // unresolved so they can follow SQLite's normal temp/main lookup rules.
@@ -506,7 +584,24 @@ fn execute_trigger_commands(
         override_conflict: ctx.override_conflict,
         db_name,
     };
-    // The compilation of nested triggers recurses one time for each level, so
+    // Rewrite every command before the first command compiles. Then the
+    // parameters are known when a command fires the trigger again, and that
+    // firing calls the program in compilation. An error of a command is
+    // returned when its turn comes, so the errors come in the order of the
+    // commands.
+    let statements: Vec<Result<Box<ast::Stmt>>> = trigger
+        .commands
+        .iter()
+        .map(|command| trigger_cmd_to_stmt_for_subprogram(command, &subprogram_ctx))
+        .collect();
+    let params: Rc<[TriggerParam]> = subprogram_ctx.param_alloc.into_inner().params.into();
+    let compilation = resolver.subprograms.triggers.start(
+        key,
+        TriggerProgramInfo {
+            params: params.clone(),
+            may_abort: false,
+        },
+    );
     // new_program_builder makes the large builder in its own stack frame, and
     // not in the frame of this function.
     let mut subprogram_builder = new_program_builder(
@@ -547,53 +642,51 @@ fn execute_trigger_commands(
     // body cannot abort does not make the firing statement use a statement
     // journal.
     let mut body_may_abort = false;
-    resolver.with_trigger_scope(trigger_namespace, trigger.name.clone(), |resolver| {
-        for command in trigger.commands.iter() {
-            let stmt = trigger_cmd_to_stmt_for_subprogram(command, &subprogram_ctx)?;
-            // The translation of an INSERT, UPDATE or DELETE sets the flag from
-            // its own analysis, or keeps this conservative value. A SELECT
-            // does not set it: it may abort only through the function calls
-            // and RAISE(ABORT) expressions that the builder records itself.
-            subprogram_builder.set_may_abort(!matches!(command, ast::TriggerCmd::Select(_)));
-            translate_inner(
-                stmt,
-                resolver,
-                &mut subprogram_builder,
-                connection,
-                "trigger subprogram",
-            )?;
-            body_may_abort |= subprogram_builder.may_abort();
-            if matches!(
-                command,
-                ast::TriggerCmd::Insert { .. }
-                    | ast::TriggerCmd::Update { .. }
-                    | ast::TriggerCmd::Delete { .. }
-            ) {
-                subprogram_builder.emit_insn(Insn::ResetCount);
+    resolver.for_other_program(|resolver| {
+        resolver.with_trigger_scope(trigger_namespace, trigger.name.clone(), |resolver| {
+            for (command, stmt) in trigger.commands.iter().zip(statements) {
+                let stmt = stmt?;
+                // The translation of an INSERT, UPDATE or DELETE sets the flag from
+                // its own analysis, or keeps this conservative value. A SELECT
+                // does not set it: it may abort only through the function calls
+                // and RAISE(ABORT) expressions that the builder records itself.
+                subprogram_builder.set_may_abort(!matches!(command, ast::TriggerCmd::Select(_)));
+                translate_inner(
+                    stmt,
+                    resolver,
+                    &mut subprogram_builder,
+                    connection,
+                    "trigger subprogram",
+                )?;
+                body_may_abort |= subprogram_builder.may_abort();
+                if matches!(
+                    command,
+                    ast::TriggerCmd::Insert { .. }
+                        | ast::TriggerCmd::Update { .. }
+                        | ast::TriggerCmd::Delete { .. }
+                ) {
+                    subprogram_builder.emit_insn(Insn::ResetCount);
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     })?;
     subprogram_builder.epilogue(resolver.schema());
-    if body_may_abort {
-        program.mark_may_abort();
-    }
     let built_subprogram =
         build_program(subprogram_builder, connection, true, "trigger subprogram")?;
-    emit_trigger_program_call(
-        program,
-        resolver,
-        &subprogram_ctx,
-        built_subprogram,
-        ignore_jump_target,
-    )?;
-    Ok(true)
+    let prepared = built_subprogram.prepared().clone();
+    let info = TriggerProgramInfo {
+        params,
+        may_abort: body_may_abort,
+    };
+    compilation.finish(&prepared, info.clone());
+    Ok((Subprogram::PreparedProgram(prepared), info))
 }
 
-/// Emits the Program instruction that runs a built trigger program, for
-/// [execute_trigger_commands]. It also starts the transactions that the
-/// trigger program needs, and gives the program the registers of the NEW and
-/// OLD columns that it reads.
+/// Emits the Program instruction that runs a trigger program, for
+/// [execute_trigger_commands], and gives the program the registers of the NEW
+/// and OLD values that it reads. For a finished program, it also starts the
+/// transactions that the program needs.
 ///
 /// This function is not inlined, so that its values are not in the stack frame
 /// of [execute_trigger_commands], which is on the recursive path of nested
@@ -602,42 +695,59 @@ fn execute_trigger_commands(
 fn emit_trigger_program_call(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
-    subprogram_ctx: &TriggerSubprogramContext,
-    built_subprogram: crate::Program,
+    subprogram: Subprogram,
+    info: &TriggerProgramInfo,
+    ctx: &TriggerContext,
     ignore_jump_target: BranchOffset,
 ) -> Result<()> {
-    let subprogram_prepared = built_subprogram.prepared();
-
-    // Trigger subprograms do not emit Transaction opcodes, so the parent statement
-    // must acquire any attached/temp database transactions the trigger body needs
-    // before OP_Program enters the subprogram.
-    for db_id in &subprogram_prepared.write_databases {
-        if db_id == crate::MAIN_DB_ID {
-            program.begin_write_operation()?;
-        } else {
-            let schema_cookie = resolver.with_schema(db_id, |s| s.schema_version);
-            program.begin_write_on_database(db_id, schema_cookie)?;
+    match &subprogram {
+        Subprogram::PreparedProgram(subprogram_prepared) => {
+            // Trigger subprograms do not emit Transaction opcodes, so the parent statement
+            // must acquire any attached/temp database transactions the trigger body needs
+            // before OP_Program enters the subprogram.
+            for db_id in &subprogram_prepared.write_databases {
+                if db_id == crate::MAIN_DB_ID {
+                    program.begin_write_operation()?;
+                } else {
+                    let schema_cookie = resolver.with_schema(db_id, |s| s.schema_version);
+                    program.begin_write_on_database(db_id, schema_cookie)?;
+                }
+            }
+            for db_id in &subprogram_prepared.read_databases {
+                if subprogram_prepared.write_databases.get(db_id) {
+                    continue;
+                }
+                if db_id == crate::MAIN_DB_ID {
+                    program.begin_read_operation()?;
+                } else {
+                    let schema_cookie = resolver.with_schema(db_id, |s| s.schema_version);
+                    program.begin_read_on_database(db_id, schema_cookie)?;
+                }
+            }
+            if info.may_abort {
+                program.mark_may_abort();
+            }
+        }
+        Subprogram::Pending(_) => {
+            // The program is in compilation, and this call is inside that
+            // compilation. The call that started the compilation starts the
+            // transactions of the program and marks whether it may abort,
+            // for the statement.
+            turso_assert!(
+                program.flags.is_subprogram(),
+                "a call to a trigger program in compilation is in a nested program"
+            );
         }
     }
-    for db_id in &subprogram_prepared.read_databases {
-        if subprogram_prepared.write_databases.get(db_id) {
-            continue;
-        }
-        if db_id == crate::MAIN_DB_ID {
-            program.begin_read_operation()?;
-        } else {
-            let schema_cookie = resolver.with_schema(db_id, |s| s.schema_version);
-            program.begin_read_on_database(db_id, schema_cookie)?;
-        }
-    }
 
-    // Each parameter reads the parent register that the allocator recorded for it.
-    let param_registers =
-        std::mem::take(&mut subprogram_ctx.param_alloc.borrow_mut().param_registers);
-
+    let param_registers = info
+        .params
+        .iter()
+        .map(|param| param.register(ctx))
+        .collect();
     program.emit_insn(Insn::Program {
         param_registers,
-        program: Subprogram::PreparedProgram(built_subprogram.prepared().clone()),
+        program: subprogram,
         ignore_jump_target,
     });
     Ok(())

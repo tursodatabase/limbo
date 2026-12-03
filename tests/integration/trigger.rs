@@ -2295,3 +2295,95 @@ fn test_trigger_compile_error_does_not_poison_future_insert_compilation() {
         "expected missing-table error, got: {err}"
     );
 }
+
+/// Each trigger of a chain fires the next trigger from two statements. A
+/// statement compiles each trigger one time, so the INSERT has one program
+/// for each trigger. Before, each place that fired a trigger compiled it
+/// again, and the INSERT had 2^k - 1 trigger programs for k triggers.
+/// https://github.com/tursodatabase/turso/issues/13083
+#[turso_macros::test]
+fn test_trigger_chain_compiles_each_trigger_one_time(db: TempDatabase) {
+    const TRIGGERS: usize = 10;
+    let conn = db.connect_limbo();
+    for i in 0..=TRIGGERS {
+        conn.execute(format!("CREATE TABLE t{i}(x)")).unwrap();
+    }
+    for i in 0..TRIGGERS {
+        let next = i + 1;
+        conn.execute(format!(
+            "CREATE TRIGGER r{i} AFTER INSERT ON t{i} BEGIN
+             INSERT INTO t{next} VALUES (new.x);
+             INSERT INTO t{next} VALUES (new.x + 1);
+            END"
+        ))
+        .unwrap();
+    }
+
+    let insert = "INSERT INTO t0 VALUES (1)";
+    assert_eq!(explained_program_count(&conn, insert), 1 + TRIGGERS);
+
+    conn.execute(insert).unwrap();
+    let rows: Vec<(i64, i64)> =
+        conn.exec_rows(&format!("SELECT count(*), sum(x) FROM t{TRIGGERS}"));
+    // Each row x of a table makes the rows x and x + 1 in the next table.
+    // Thus table k has 2^k rows, and the sum of their values is
+    // 2^k + k * 2^(k - 1).
+    let count = 1 << TRIGGERS;
+    assert_eq!(rows, vec![(count, count + TRIGGERS as i64 * count / 2)]);
+}
+
+/// Each table has two foreign keys to the table before it, with ON DELETE
+/// CASCADE. A statement compiles each foreign key action one time, so the
+/// DELETE has one program for each foreign key. Before, the DELETE had
+/// 2^(k+1) - 2 action programs for k tables.
+/// https://github.com/tursodatabase/turso/issues/13083
+#[turso_macros::test]
+fn test_fk_cascade_compiles_each_action_one_time(db: TempDatabase) {
+    const TABLES: usize = 10;
+    let conn = db.connect_limbo();
+    conn.execute("PRAGMA foreign_keys = ON").unwrap();
+    conn.execute("CREATE TABLE t0(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("INSERT INTO t0 VALUES (1), (2)").unwrap();
+    for i in 1..=TABLES {
+        let parent = i - 1;
+        conn.execute(format!(
+            "CREATE TABLE t{i}(id INTEGER PRIMARY KEY,
+             a REFERENCES t{parent}(id) ON DELETE CASCADE,
+             b REFERENCES t{parent}(id) ON DELETE CASCADE)"
+        ))
+        .unwrap();
+        // Row 1 refers to row 1 of the parent through a, and row 2 refers
+        // to it through b. Row 3 refers only to row 2 of the parent.
+        conn.execute(format!(
+            "INSERT INTO t{i} VALUES (1, 1, 2), (2, 2, 1), (3, 2, 2)"
+        ))
+        .unwrap();
+    }
+
+    let delete = "DELETE FROM t0 WHERE id = 1";
+    assert_eq!(explained_program_count(&conn, delete), 1 + 2 * TABLES);
+
+    conn.execute(delete).unwrap();
+    // Row 2 of t0 stays, so row 3 of t1 stays. In each later table, all the
+    // rows refer to row 1 or row 2 of the table before it, which the cascade
+    // deletes.
+    let rows: Vec<(i64,)> = conn.exec_rows("SELECT id FROM t0");
+    assert_eq!(rows, vec![(2,)]);
+    let rows: Vec<(i64,)> = conn.exec_rows("SELECT id FROM t1");
+    assert_eq!(rows, vec![(3,)]);
+    for i in 2..=TABLES {
+        let rows: Vec<(i64,)> = conn.exec_rows(&format!("SELECT id FROM t{i}"));
+        assert_eq!(rows, Vec::<(i64,)>::new(), "rows of t{i}");
+    }
+}
+
+/// The number of programs in the EXPLAIN output of `sql`: the program of the
+/// statement and each trigger or foreign key action program. Each program
+/// starts with an `Init` instruction, and EXPLAIN shows each program one time.
+fn explained_program_count(conn: &Arc<turso_core::Connection>, sql: &str) -> usize {
+    crate::common::limbo_exec_rows(conn, &format!("EXPLAIN {sql}"))
+        .iter()
+        .filter(|row| matches!(&row[1], rusqlite::types::Value::Text(op) if op.as_str() == "Init"))
+        .count()
+}
