@@ -111,6 +111,9 @@ def stepOp (R : Regs) (s : OpsState) : Op → OpsState
   | .set (.reg r) c => s.setReg r (.conc c)
   | .set l c => { s with F := s.F.put l c }
   | .copy d x => s.setReg d (s.get R x)
+  | .dec r d => match s.get R r with
+    | .conc (some (.int k)) => s.setReg r (.conc (some (.int (k - d))))
+    | _ => s.setFresh r .anyDef
   | .clearOnce lo hi =>
     { s with F := s.F.filter fun (l, _) => match l with
         | .once p => !(lo < p && p < hi)
@@ -150,7 +153,7 @@ def named (bs : List Branch) : List Nat :=
     (match b.cond.loc with | some (.reg r) => [r] | _ => []) ++
     (match b.tgt with | .dyn r _ => [r] | _ => []) ++
     b.ops.flatMap fun
-      | .sink r | .write r | .set (.reg r) _ => [r]
+      | .sink r | .write r | .set (.reg r) _ | .dec r _ => [r]
       | .derive d xs => d :: xs
       | .copy d x => [d, x]
       | _ => []

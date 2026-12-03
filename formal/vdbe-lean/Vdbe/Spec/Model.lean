@@ -85,7 +85,15 @@ inductive Op where
   | copy (dst src : Nat)
   /-- Clears each once flag `p` with `lo < p < hi` (execute.rs, op_reset_once). -/
   | clearOnce (lo hi : Nat)
+  /-- Subtracts `d` from the integer in register `r` (execute.rs op_if_pos).
+  When `r` does not hold an integer, it stores any defined value. -/
+  | dec (r d : Nat)
   deriving Repr, BEq, Inhabited
+
+/-- `o` can change register `a`. -/
+def Op.writesReg (a : Nat) : Op → Bool
+  | .write r | .derive r _ | .copy r _ | .set (.reg r) _ | .dec r _ => r == a
+  | _ => false
 
 inductive Cond where
   | always
@@ -195,6 +203,8 @@ inductive OpStep : Op → Store → Store → Prop
       (fun l => match l with
         | .once p => if lo < p ∧ p < hi then none else s l
         | _ => s l)
+  | dec : s (.reg r) = some (.int k) → OpStep (.dec r d) s (s.upd (.reg r) (some (.int (k - d))))
+  | decAny (v : Val) : (∀ k, s (.reg r) ≠ some (.int k)) → OpStep (.dec r d) s (s.upd (.reg r) (some v))
 
 inductive OpsStep : List Op → Store → Store → Prop
   | nil : OpsStep [] s s

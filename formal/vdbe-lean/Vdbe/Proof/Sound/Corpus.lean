@@ -43,7 +43,7 @@ theorem coro_safe : Safe coro := Sound.checkCert_sound (c := coro_ctx) (inv := c
 theorem gosub_safe : Safe gosub := Sound.checkCert_sound (c := gosub_ctx) (inv := gosub_inv) (by decide +kernel)
 theorem once_safe : Safe once := Sound.checkCert_sound (c := once_ctx) (inv := once_inv) (by decide +kernel)
 theorem once_halts : Halts once :=
-  Sound.checkHalt_sound (c := once_ctx) (inv := once_inv) (rk := #[#[5], #[3], #[2], #[1], #[0], #[4]])
+  Sound.checkHalt_sound (c := once_ctx) (inv := once_inv) (rk := #[#[{ rank := 5 }], #[{ rank := 3 }], #[{ rank := 2 }], #[{ rank := 1 }], #[{ rank := 0 }], #[{ rank := 4 }]])
     (by decide +kernel)
 
 end Vdbe.Corpus

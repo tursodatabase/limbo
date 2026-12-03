@@ -109,11 +109,6 @@ def minMaxStep (t : Tree) : Option (Nat × Nat) := do
   guard (a != x)
   pure (a, x)
 
-/-- `o` can change register `a`. -/
-def writesReg (a : Nat) : Op → Bool
-  | .write r | .derive r _ | .copy r _ | .set (.reg r) _ => r == a
-  | _ => false
-
 /-- An opcode that can give cursor `c` a saved position or a b-tree that other
 cursors share. Only `save_context` (btree.rs) saves a position. It runs
 in an insert, which restores the position before it returns (btree.rs), in a delete (btree.rs), and in a write through another
@@ -418,7 +413,7 @@ def curFlags (tr : Tracked) (pc : Nat) (t : Tree) (bs : Array Branch) :
     else pure []
   let flagOps (b : Branch) : List Op := tr.accs.filterMap fun a =>
     if nullRegs.contains a then some (.set (.cur .nullAcc a) (some (.int 1)))
-    else if b.ops.any (writesReg a) then some (.set (.cur .nullAcc a) none)
+    else if b.ops.any (Op.writesReg a) then some (.set (.cur .nullAcc a) none)
     else none
   let bs := bs.map fun b => { b with ops := b.ops ++ flagOps b }
   match minMaxStep t, bs.toList with

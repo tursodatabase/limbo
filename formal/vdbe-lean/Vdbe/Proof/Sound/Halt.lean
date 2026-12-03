@@ -5,9 +5,9 @@ import Vdbe.Proof.Sound.Main
 
 `checkHalt_sound`: when `checkHalt p c inv rk = true`, each run of `p` is
 finite for each bound on the fuel (`Halts p`). The proof is by induction on the
-fuel and then on the rank of the state of the invariant that covers the
-concrete state. A fuel step makes the fuel smaller. Another step goes to a
-state with a smaller rank (`checkRank`).
+fuel and then on the measure `(lvl, counter value, rank)` of the state of the
+invariant that covers the concrete state, in lexicographic order. A fuel step
+makes the fuel smaller. Another step makes the measure smaller (`edgeOk`).
 -/
 
 namespace Vdbe.Sound
@@ -21,21 +21,109 @@ theorem acc_high {p : Program} {s : State} (h : s.pc ≥ p.code.size) (k : Nat) 
   | mk hb => rw [branches_empty h] at hb; cases hb
   | fuel hb => rw [branches_empty h] at hb; cases hb
 
+/-- An operation that does not write register `r` keeps it. -/
+theorem op_frame {o : Op} {s t : Store} {r : Nat} (hs : OpStep o s t) (hw : o.writesReg r = false) :
+    t (.reg r) = s (.reg r) := by
+  have ne : ∀ {r'}, (r' == r) = false → r = r' → False := fun h e => by subst e; simp at h
+  cases hs with
+  | sink => rfl
+  | clearOnce => rfl
+  | @set l => cases l <;> simp_all [Op.writesReg, Store.upd] <;> exact ne hw
+  | _ => simp only [Op.writesReg] at hw; simp only [Store.upd]; rw [if_neg fun e => ne hw (Loc.reg.inj e)]
+
+theorem ops_frame {os : List Op} {s t : Store} {r : Nat} (hs : OpsStep os s t)
+    (hw : os.any (Op.writesReg r) = false) : t (.reg r) = s (.reg r) := by
+  induction hs with
+  | nil => rfl
+  | cons ho _ ih =>
+    simp only [List.any_cons, Bool.or_eq_false_iff] at hw
+    rw [ih hw.2, op_frame ho hw.1]
+
+/-- Operations that lower `r` make the integer in `r` smaller. -/
+theorem lowers_sound {os : List Op} {s t : Store} {r : Nat} (hs : OpsStep os s t) :
+    lowers r os = true → ∀ k, s (.reg r) = some (.int k) →
+      ∃ k', t (.reg r) = some (.int k') ∧ k' < k := by
+  induction hs with
+  | nil => intro h; cases h
+  | @cons o os s1 t1 u ho hos ih =>
+    intro hl k hk
+    simp only [lowers, Bool.or_eq_true, Bool.and_eq_true, Bool.not_eq_true'] at hl
+    rcases hl with ⟨hd, hw⟩ | ⟨hw, hl⟩
+    · cases o with
+      | dec r' d =>
+        simp only [decOf, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hd
+        obtain ⟨rfl, hd⟩ := hd
+        cases ho with
+        | dec hk' =>
+          rw [hk] at hk'; cases hk'
+          refine ⟨k - d, by rw [ops_frame hos hw]; simp [Store.upd], by omega⟩
+        | decAny v hn => exact absurd hk (hn k)
+      | _ => simp [decOf] at hd
+    · exact ih hl k (by rw [op_frame ho hw]; exact hk)
+
+/-- The value of the counter of a state with rank `q` in the store `st`. -/
+def cval (q : Rank) (st : Store) : Nat :=
+  if q.ctr = 0 then 0 else match st (.reg (q.ctr - 1)) with
+    | some (.int k) => k.toNat
+    | _ => 0
+
+/-- A step of a branch that `edgeOk` accepts makes the measure smaller. -/
+theorem edgeOk_lex {b : Branch} {q q' : Rank} {s t : Store} (he : edgeOk b q q' = true)
+    (hc : b.cond.holds s = true) (hs : OpsStep b.ops s t) :
+    q'.lvl < q.lvl ∨ (q'.lvl = q.lvl ∧
+      (cval q' t < cval q s ∨ (cval q' t = cval q s ∧ q'.rank < q.rank))) := by
+  simp only [edgeOk, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq,
+    bne_iff_ne, ne_eq, Bool.not_eq_true'] at he
+  rcases he with hl | ⟨⟨hl, hq⟩, ⟨hr, hw⟩ | ⟨h0, hlb⟩⟩
+  · exact Or.inl hl
+  · refine Or.inr ⟨hl, Or.inr ⟨?_, hr⟩⟩
+    unfold cval; rw [hq]
+    by_cases h0 : q.ctr = 0
+    · simp [h0]
+    · simp only [h0, false_or] at hw
+      simp only [h0, ite_false, ops_frame hs hw]
+  · refine Or.inr ⟨hl, Or.inl ?_⟩
+    simp only [lowersBy, Bool.and_eq_true] at hlb
+    obtain ⟨hpos, hlw⟩ := hlb
+    cases hcb : b.cond with
+    | pos r' =>
+      rw [hcb] at hpos hc; simp only [beq_iff_eq] at hpos; subst hpos
+      simp only [Cond.holds, Cond.loc, Cond.on] at hc
+      cases hv : s (.reg (q.ctr - 1)) with
+      | none => rw [hv] at hc; cases hc
+      | some v =>
+        cases v with
+        | int k =>
+          rw [hv] at hc; simp only [decide_eq_true_eq] at hc
+          obtain ⟨k', ht, hk'⟩ := lowers_sound hs hlw k hv
+          unfold cval; rw [hq]; simp only [h0, ite_false, ht, hv]; omega
+        | null => rw [hv] at hc; cases hc
+        | other => rw [hv] at hc; cases hc
+    | _ => rw [hcb] at hpos; cases hpos
+
 /-- The states with fuel `k` that the invariant covers, when the states that
 it covers with less fuel have no infinite run. -/
-theorem halt_step {c : Ctx} {p : Program} {inv : Inv} {rk : Array (Array Nat)} (hw : Wf c p)
+theorem halt_step {c : Ctx} {p : Program} {inv : Inv} {rk : Array (Array Rank)} (hw : Wf c p)
     (hpcs : ∀ pc, pc < p.code.size → checkPc c p inv pc = true) (hr : checkRank c p inv rk = true)
     (k : Nat) (ihk : ∀ k', k = k' + 1 → ∀ (s : State) (i : Nat), i < inv[s.pc]!.size →
       Gamma c inv[s.pc]![i]! s.st → Acc (fun y x => StepF p x y) (s, k'))
     (s : State) (i : Nat) (hi : i < inv[s.pc]!.size) (hg : Gamma c inv[s.pc]![i]! s.st) :
     Acc (fun y x => StepF p x y) (s, k) := by
   simp only [checkRank, List.all_eq_true, List.mem_range] at hr
-  suffices H : ∀ r (s : State) (i : Nat), rk[s.pc]![i]! = r → i < inv[s.pc]!.size →
-      Gamma c inv[s.pc]![i]! s.st → Acc (fun y x => StepF p x y) (s, k) from H _ s i rfl hi hg
-  intro r
-  induction r using Nat.strongRecOn with
-  | ind r ihr =>
-    intro s i hrk hi hg
+  suffices H : ∀ L C R (s : State) (i : Nat), rk[s.pc]![i]!.lvl = L →
+      cval rk[s.pc]![i]! s.st = C → rk[s.pc]![i]!.rank = R → i < inv[s.pc]!.size →
+      Gamma c inv[s.pc]![i]! s.st → Acc (fun y x => StepF p x y) (s, k) from
+    H _ _ _ s i rfl rfl rfl hi hg
+  intro L
+  induction L using Nat.strongRecOn with
+  | ind L ihL =>
+  intro C
+  induction C using Nat.strongRecOn with
+  | ind C ihC =>
+  intro R
+  induction R using Nat.strongRecOn with
+  | ind R ihR =>
+    intro s i hL hC hR hi hg
     refine Acc.intro _ fun y hy => ?_
     if hge : s.pc ≥ p.code.size then exact (acc_high hge k).inv hy else
     have hlt : s.pc < p.code.size := by omega
@@ -54,9 +142,13 @@ theorem halt_step {c : Ctx} {p : Program} {inv : Inv} {rk : Array (Array Nat)} (
         have := hall _ ha'
         simp only [rankOk, Bool.or_eq_true, decide_eq_true_eq, List.any_eq_true, List.mem_range,
           Bool.and_eq_true] at this
-        rcases this with hge | ⟨j, hj, hl, hlt'⟩
+        rcases this with hge | ⟨j, hj, hl, hok⟩
         · exact acc_high hge k
-        · exact ihr _ (hrk ▸ hlt') ⟨_, _⟩ j rfl hj (leq_sound hl hg')
+        · have hg2 := leq_sound hl hg'
+          rcases edgeOk_lex hok hc hs with h1 | ⟨h1, h2 | ⟨h2, h3⟩⟩
+          · exact ihL _ (hL ▸ h1) _ _ ⟨_, _⟩ j rfl rfl rfl hj hg2
+          · exact ihC _ (hC ▸ h2) _ ⟨_, _⟩ j (h1.trans hL) rfl rfl hj hg2
+          · exact ihR _ (hR ▸ h3) ⟨_, _⟩ j (h1.trans hL) (h2.trans hC) rfl hj hg2
       · cases this
     | fuel hb hc hs ht hf =>
       have hmem : inv[s.pc]![i]! ∈ inv[s.pc]! := by
@@ -66,7 +158,7 @@ theorem halt_step {c : Ctx} {p : Program} {inv : Inv} {rk : Array (Array Nat)} (
       · obtain ⟨j, hj, rfl⟩ := Array.getElem_of_mem ha'
         exact ihk _ rfl ⟨_, _⟩ j hj (by rw [getElem!_pos inv[_]! j hj]; exact hg')
 
-theorem halt_cover {c : Ctx} {p : Program} {inv : Inv} {rk : Array (Array Nat)} (hw : Wf c p)
+theorem halt_cover {c : Ctx} {p : Program} {inv : Inv} {rk : Array (Array Rank)} (hw : Wf c p)
     (hpcs : ∀ pc, pc < p.code.size → checkPc c p inv pc = true) (hr : checkRank c p inv rk = true) :
     ∀ (k : Nat) (s : State) (i : Nat), i < inv[s.pc]!.size → Gamma c inv[s.pc]![i]! s.st →
       Acc (fun y x => StepF p x y) (s, k) := by
@@ -75,7 +167,7 @@ theorem halt_cover {c : Ctx} {p : Program} {inv : Inv} {rk : Array (Array Nat)} 
   | zero => exact halt_step hw hpcs hr 0 (fun _ h => absurd h (by omega))
   | succ k ih => exact halt_step hw hpcs hr (k + 1) (fun k' h => by cases Nat.succ.inj h; exact ih)
 
-theorem checkHalt_sound {p : Program} {c : Ctx} {inv : Inv} {rk : Array (Array Nat)}
+theorem checkHalt_sound {p : Program} {c : Ctx} {inv : Inv} {rk : Array (Array Rank)}
     (h : checkHalt p c inv rk = true) : Halts p := by
   simp only [checkHalt, checkCert, Bool.and_eq_true] at h
   obtain ⟨⟨hwf, hinv⟩, hr⟩ := h

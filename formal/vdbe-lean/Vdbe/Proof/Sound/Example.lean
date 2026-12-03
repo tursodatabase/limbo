@@ -35,6 +35,10 @@ theorem op_total (o : Op) (s : Store) : ∃ t, OpStep o s t := by
   | set l v => exact ⟨_, .set⟩
   | copy d x => exact ⟨_, .copy⟩
   | clearOnce lo hi => exact ⟨_, .clearOnce⟩
+  | dec r d =>
+    by_cases h : ∃ k, s (.reg r) = some (.int k)
+    · obtain ⟨k, hk⟩ := h; exact ⟨_, .dec hk⟩
+    · exact ⟨_, .decAny .null fun k hk => h ⟨k, hk⟩⟩
 
 theorem ops_total : ∀ (os : List Op) (s : Store), ∃ t, OpsStep os s t
   | [], s => ⟨s, .nil⟩

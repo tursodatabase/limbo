@@ -455,6 +455,8 @@ theorem applyOp_sound {c : Ctx} {p : Program} (hw : Wf c p) {pc : Nat} {a : Abs}
   | set => exact ⟨_, rfl, setLoc_sound hw h _ _⟩
   | copy => exact ⟨_, rfl, copyReg_sound hw h⟩
   | clearOnce => exact ⟨_, rfl, clearOnce_sound hw h _ _⟩
+  | dec _ => exact ⟨_, rfl, defReg_sound hw h rfl⟩
+  | decAny v _ => exact ⟨_, rfl, defReg_sound hw h rfl⟩
 
 theorem applyOps_sound {c : Ctx} {p : Program} (hw : Wf c p) (pc : Nat) {os : List Op} {s u : Store}
     (hs : OpsStep os s u) : ∀ {a : Abs}, Gamma c a s → (applyOps c pc a os).2 = [] →

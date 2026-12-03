@@ -329,7 +329,7 @@ def applyOp (c : Ctx) (pc : Nat) (a : Abs) : Op → Option Abs × List (Nat × N
       | some a =>
         if tb a.defs r then (some a, [])
         else (some { a with defs := a.defs ||| bit r }, [(pc, r)])
-  | .write r => (some (defReg c a r), [])
+  | .write r | .dec r _ => (some (defReg c a r), [])
   | .derive d srcs => (some (deriveReg c a d srcs), [])
   | .copy d s => (some (copyReg c a d s), [])
   | .set l v => (some (setLoc c a l v), [])
@@ -663,34 +663,184 @@ def checkInv (c : Ctx) (p : Program) (inv : Inv) : Bool :=
 def checkCert (p : Program) (c : Ctx) (inv : Inv) : Bool :=
   c.wf p && checkInv c p inv
 
-/-- Successor `tb` of a state with rank `r` is out of the program, or a state
-of the invariant at `tb.1` covers it and has a smaller rank. -/
-def rankOk (inv : Inv) (rk : Array (Array Nat)) (n r : Nat) (tb : Nat × Abs) : Bool :=
+/-- The rank of one state of the invariant. The measure of a concrete state
+is `(lvl, the value of the counter, rank)` in lexicographic order. -/
+structure Rank where
+  lvl : Nat := 0
+  /-- `r + 1` when the state counts down register `r`, else `0`. -/
+  ctr : Nat := 0
+  rank : Nat
+  deriving Repr, Inhabited
+
+/-- `o` subtracts at least 1 from register `r`. -/
+def decOf (r : Nat) : Op → Bool
+  | .dec r' d => r' == r && decide (d ≥ 1)
+  | _ => false
+
+/-- The operations subtract at least 1 from register `r`, and no other
+operation changes `r`. -/
+def lowers (r : Nat) : List Op → Bool
+  | [] => false
+  | o :: os => (decOf r o && !os.any (Op.writesReg r)) || (!o.writesReg r && lowers r os)
+
+/-- The branch runs only when `r` holds an integer above 0, and it makes `r`
+smaller: the jump of `IfPos` with `decrement_by` above 0. -/
+def lowersBy (r : Nat) (b : Branch) : Bool :=
+  (match b.cond with
+    | .pos r' => r' == r
+    | _ => false) && lowers r b.ops
+
+/-- A step of branch `b` from a state with rank `q` to a state with rank `q'`
+makes the measure smaller: the level is smaller; or the level and the counter
+are the same, and `b` makes the counter smaller; or the level and the counter
+are the same, `b` does not change the counter, and the rank is smaller. -/
+def edgeOk (b : Branch) (q q' : Rank) : Bool :=
+  decide (q'.lvl < q.lvl) ||
+    (q'.lvl == q.lvl && q'.ctr == q.ctr &&
+      ((decide (q'.rank < q.rank) && (q.ctr == 0 || !b.ops.any (Op.writesReg (q.ctr - 1)))) ||
+        (q.ctr != 0 && lowersBy (q.ctr - 1) b)))
+
+/-- Successor `tb` of a step of branch `b` from a state with rank `q` is out
+of the program, or a state of the invariant at `tb.1` covers it and `edgeOk`
+holds for its rank. -/
+def rankOk (inv : Inv) (rk : Array (Array Rank)) (n : Nat) (b : Branch) (q : Rank)
+    (tb : Nat × Abs) : Bool :=
   decide (tb.1 ≥ n) || (List.range inv[tb.1]!.size).any fun j =>
-    leq tb.2 inv[tb.1]![j]! && decide (rk[tb.1]![j]! < r)
+    leq tb.2 inv[tb.1]![j]! && edgeOk b q rk[tb.1]![j]!
 
 /-- The trusted check of a rank certificate: `rk[pc][i]` is the rank of the
-state `inv[pc][i]`. Each step of a branch without `fuel` goes to a state with
-a smaller rank. So a run without fuel steps is finite. -/
-def checkRank (c : Ctx) (p : Program) (inv : Inv) (rk : Array (Array Nat)) : Bool :=
+state `inv[pc][i]`. Each step of a branch without `fuel` makes the measure
+smaller. So a run without fuel steps is finite. -/
+def checkRank (c : Ctx) (p : Program) (inv : Inv) (rk : Array (Array Rank)) : Bool :=
   (List.range p.code.size).all fun pc =>
     (List.range inv[pc]!.size).all fun i =>
       p.code[pc]!.toList.all fun b =>
         b.fuel || match stepBranch c pc inv[pc]![i]! none b with
-          | .ok (ss, es) => es.isEmpty && ss.all (rankOk inv rk p.code.size rk[pc]![i]!)
+          | .ok (ss, es) => es.isEmpty && ss.all (rankOk inv rk p.code.size b rk[pc]![i]!)
           | .error _ => false
 
 /-- The trusted check of termination. `Vdbe.Sound.checkHalt_sound` proves
 that `true` implies `Halts p`. -/
-def checkHalt (p : Program) (c : Ctx) (inv : Inv) (rk : Array (Array Nat)) : Bool :=
+def checkHalt (p : Program) (c : Ctx) (inv : Inv) (rk : Array (Array Rank)) : Bool :=
   checkCert p c inv && checkRank c p inv rk
+
+/-- Not trusted: the ranks of a graph with the strongly connected components
+of `adj`. The level of a node is the index of its component. Tarjan's
+algorithm gives the components in reverse topological order, so an edge to
+another component goes to a smaller level. A component with a cycle needs a
+counter register `r`: the edges that lower `r` (`lowersBy`) can close a cycle,
+and each other edge of the component must not change `r` and must not close a
+cycle. The rank is the length of the longest path without the edges that lower
+`r`. `edge u k` is the branch of edge `k` of node `u`. Returns `none` when a
+component has no such register. -/
+def ctrRanks (adj : Array (Array Nat)) (edge : Nat → Nat → Branch) : Option (Array Rank) :=
+  Id.run do
+  let m := adj.size
+  -- Tarjan's algorithm. `index` and `low` hold the index plus 1; 0 is not visited.
+  let mut index : Array Nat := Array.replicate m 0
+  let mut low : Array Nat := Array.replicate m 0
+  let mut onStack : Array Bool := Array.replicate m false
+  let mut sstack : Array Nat := #[]
+  let mut comp : Array Nat := Array.replicate m 0
+  let mut comps : Array (Array Nat) := #[]
+  let mut counter := 1
+  for root in [0:m] do
+    if index[root]! != 0 then continue
+    index := index.set! root counter
+    low := low.set! root counter
+    counter := counter + 1
+    sstack := sstack.push root
+    onStack := onStack.set! root true
+    let mut call : Array (Nat × Nat) := #[(root, 0)]
+    while !call.isEmpty do
+      let (u, k) := call.back!
+      if k < adj[u]!.size then
+        call := call.set! (call.size - 1) (u, k + 1)
+        let v := adj[u]![k]!
+        if index[v]! == 0 then
+          index := index.set! v counter
+          low := low.set! v counter
+          counter := counter + 1
+          sstack := sstack.push v
+          onStack := onStack.set! v true
+          call := call.push (v, 0)
+        else if onStack[v]! then
+          low := low.set! u (min low[u]! index[v]!)
+      else
+        call := call.pop
+        if let some (w, _) := call.back? then
+          low := low.set! w (min low[w]! low[u]!)
+        if low[u]! == index[u]! then
+          let mut cs : Array Nat := #[]
+          let mut go := true
+          while go do
+            let some x := sstack.back? | go := false
+            sstack := sstack.pop
+            onStack := onStack.set! x false
+            comp := comp.set! x comps.size
+            cs := cs.push x
+            if x == u then go := false
+          comps := comps.push cs
+  let mut out : Array Rank := Array.replicate m { rank := 0 }
+  for h : ci in [0:comps.size] do
+    let cs := comps[ci]
+    for u in cs do out := out.set! u { lvl := ci, rank := 0 }
+    -- The edges inside the component: (from, edge index, to).
+    let mut inner : Array (Nat × Nat × Nat) := #[]
+    for u in cs do
+      for k in [0:adj[u]!.size] do
+        let v := adj[u]![k]!
+        if comp[v]! == ci then inner := inner.push (u, k, v)
+    if inner.isEmpty then continue
+    let mut cands : Array Nat := #[]
+    for (u, k, _) in inner do
+      if let .pos r := (edge u k).cond then
+        if lowersBy r (edge u k) && !cands.contains r then cands := cands.push r
+    let mut found := false
+    for r in cands do
+      if found then break
+      if !inner.all fun (u, k, _) =>
+          lowersBy r (edge u k) || !(edge u k).ops.any (Op.writesReg r) then continue
+      -- The longest path over the edges that do not lower `r`. Depth-first
+      -- search: 1 is on the stack, 2 is done.
+      let mut sub : Std.HashMap Nat (Array Nat) := {}
+      for (u, k, v) in inner do
+        if !lowersBy r (edge u k) then sub := sub.insert u ((sub.getD u #[]).push v)
+      let mut color : Std.HashMap Nat Nat := {}
+      let mut rank : Std.HashMap Nat Nat := {}
+      let mut cyc := false
+      for root in cs do
+        if cyc then break
+        if color.getD root 0 != 0 then continue
+        color := color.insert root 1
+        let mut stack : Array (Nat × Nat) := #[(root, 0)]
+        while !stack.isEmpty && !cyc do
+          let (u, k) := stack.back!
+          let es := sub.getD u #[]
+          if k < es.size then
+            stack := stack.set! (stack.size - 1) (u, k + 1)
+            let v := es[k]!
+            let cv := color.getD v 0
+            if cv == 1 then cyc := true
+            else if cv == 0 then
+              color := color.insert v 1
+              stack := stack.push (v, 0)
+          else
+            stack := stack.pop
+            color := color.insert u 2
+            rank := rank.insert u (es.foldl (fun q v => max q (rank.getD v 0 + 1)) 0)
+      if cyc then continue
+      for u in cs do out := out.set! u { lvl := ci, ctr := r + 1, rank := rank.getD u 0 }
+      found := true
+    if !found then return none
+  return some out
 
 /-- Not trusted: computes a rank certificate for `checkRank`. The graph has a
 node for each state of `inv` and an edge for each step of a branch without
 `fuel`, to the first state that covers the successor. The rank of a node is
-the length of the longest path from it. A cycle gives an error with the pcs
-of the cycle. -/
-def rankSearch (c : Ctx) (p : Program) (inv : Inv) : Except (List Nat) (Array (Array Nat)) :=
+the length of the longest path from it. When the graph has a cycle, `ctrRanks`
+looks for counter registers. When it fails, the error has the pcs of the cycle. -/
+def rankSearch (c : Ctx) (p : Program) (inv : Inv) : Except (List Nat) (Array (Array Rank)) :=
   Id.run do
   let n := p.code.size
   let mut base : Array Nat := #[]
@@ -700,18 +850,25 @@ def rankSearch (c : Ctx) (p : Program) (inv : Inv) : Except (List Nat) (Array (A
     for _ in inv[pc]! do pcOf := pcOf.push pc
   let m := pcOf.size
   let mut adj : Array (Array Nat) := Array.replicate m #[]
+  -- The index of the branch of each edge.
+  let mut bix : Array (Array Nat) := Array.replicate m #[]
   for pc in [0:n] do
     for i in [0:inv[pc]!.size] do
       let mut es : Array Nat := #[]
-      for b in p.code[pc]! do
+      let mut bs : Array Nat := #[]
+      for bi in [0:p.code[pc]!.size] do
+        let b := p.code[pc]![bi]!
         if b.fuel then continue
         let .ok (ss, _) := stepBranch c pc inv[pc]![i]! none b | return .error [pc]
         for (t, a') in ss do
           if t ≥ n then continue
           match inv[t]!.findIdx? (leq a' ·) with
-          | some j => es := es.push (base[t]! + j)
+          | some j => es := es.push (base[t]! + j); bs := bs.push bi
           | none => return .error [pc, t]
       adj := adj.set! (base[pc]! + i) es
+      bix := bix.set! (base[pc]! + i) bs
+  let cert (rank : Array Rank) : Array (Array Rank) :=
+    (Array.range n).map fun pc => (Array.range inv[pc]!.size).map fun i => rank[base[pc]! + i]!
   -- Depth-first search: 1 is on the stack, 2 is done.
   let mut color : Array Nat := Array.replicate m 0
   let mut rank : Array Nat := Array.replicate m 0
@@ -725,6 +882,8 @@ def rankSearch (c : Ctx) (p : Program) (inv : Inv) : Except (List Nat) (Array (A
         stack := stack.set! (stack.size - 1) (u, k + 1)
         let v := adj[u]![k]!
         if color[v]! == 1 then
+          let edge (u k : Nat) : Branch := p.code[pcOf[u]!]![bix[u]![k]!]!
+          if let some rs := ctrRanks adj edge then return .ok (cert rs)
           let path := stack.map (·.1)
           let from_ := (path.findIdx? (· == v)).getD 0
           return .error ((path.extract from_ path.size).toList.map (pcOf[·]!))
@@ -735,8 +894,7 @@ def rankSearch (c : Ctx) (p : Program) (inv : Inv) : Except (List Nat) (Array (A
         stack := stack.pop
         color := color.set! u 2
         rank := rank.set! u (adj[u]!.foldl (fun r v => max r (rank[v]! + 1)) 0)
-  return .ok ((Array.range n).map fun pc =>
-    (Array.range inv[pc]!.size).map fun i => rank[base[pc]! + i]!)
+  return .ok (cert (rank.map ({ rank := · })))
 
 /-- Not trusted: the sink errors of an invariant, or the reason why it is not
 inductive. The runner uses it only to explain a result that is not "accept". -/
@@ -794,7 +952,7 @@ structure HaltRes where
   /-- The first invariant that `checkCert` accepts. -/
   safe : Option Inv
   /-- An invariant and a rank certificate that `checkRank` accepts. -/
-  cert : Option (Inv × Array (Array Nat))
+  cert : Option (Inv × Array (Array Rank))
   /-- The first cycle that `rankSearch` found. -/
   cycle : List Nat
   /-- The fuel that is left. -/

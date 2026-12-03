@@ -312,11 +312,13 @@ def insn (hi : HashInfo) (noRowid : List Nat) (pseudo : List (Nat × Nat × Nat)
   | "IfNeg" => do ff ((f.r (← nat fs "reg")).jump (← off fs "target_pc"))
   -- execute.rs op_if_pos: an integer above 0 jumps and subtracts
   -- decrement_by, another integer falls through, and a value that is not an
-  -- integer is an error.
+  -- integer is an error. op_if_pos casts decrement_by to i64, so a value above
+  -- i64::MAX is a write of any value.
   | "IfPos" => do
     let r ← nat fs "reg"
     let t ← off fs "target_pc"
-    let dec := if (← nat fs "decrement_by") == 0 then [] else [.write r]
+    let d ← nat fs "decrement_by"
+    let dec := if d == 0 then [] else if d < 2 ^ 63 then [.dec r d] else [.write r]
     pure #[br (.pos r) ([read r] ++ dec) (.pc t), br (.nonPos r) [read r] next,
            br (.notInt r) [read r] .halt]
   -- DecrJumpZero: rw(reg) jump.
