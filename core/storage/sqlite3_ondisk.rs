@@ -1576,6 +1576,7 @@ impl BuildSharedWal {
                     OverflowFallbackCoverage::default(),
                 )),
                 checkpoint_frame_cap: SpinLock::new(None),
+                sync_failed: AtomicBool::new(false),
                 #[cfg(test)]
                 frames_compared: AtomicU64::new(0),
             },
