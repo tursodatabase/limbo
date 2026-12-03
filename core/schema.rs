@@ -157,6 +157,7 @@ use std::collections::VecDeque;
 use std::sync::OnceLock;
 use tracing::trace;
 
+const CUSTOM_TYPES_REMOVED_ADVICE: &str = "Custom types were removed from this version of Turso. Open the database with an older version of Turso that supports custom types, and export the data.";
 pub const SCHEMA_TABLE_NAME: &str = "sqlite_schema";
 pub const SCHEMA_TABLE_NAME_ALT: &str = "sqlite_master";
 pub const TEMP_SCHEMA_TABLE_NAME: &str = "sqlite_temp_schema";
@@ -4325,10 +4326,9 @@ impl Schema {
     /// than the one it was built in.
     fn refuse_custom_types(&self) -> Result<()> {
         if self.has_table(NamespaceId::ROOT, TURSO_TYPES_TABLE_NAME) {
-            return Err(LimboError::ParseError(
-                "the database has a table of custom types (made by CREATE TYPE), which requires --experimental-custom-types flag"
-                    .to_string(),
-            ));
+            return Err(LimboError::ParseError(format!(
+                "the database has a table of custom types (made by CREATE TYPE). {CUSTOM_TYPES_REMOVED_ADVICE}"
+            )));
         }
         for table in self.all_tables() {
             let Some(btree) = table.btree().filter(|btree| btree.is_strict) else {
@@ -4340,7 +4340,7 @@ impl Schema {
                 .find(|column| column.is_array() || !is_builtin_strict_type(&column.ty_str))
             {
                 return Err(LimboError::ParseError(format!(
-                    "column {}.{} has a custom type, which requires --experimental-custom-types flag",
+                    "column {}.{} has a custom type. {CUSTOM_TYPES_REMOVED_ADVICE}",
                     btree.name.to_ascii_lowercase(),
                     column.name.as_deref().unwrap_or_default()
                 )));

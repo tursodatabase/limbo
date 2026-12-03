@@ -128,7 +128,7 @@ impl<'a> CatalogContext<'a> {
 
     pub fn require_custom_types(&self, feature: &str) -> Result<()> {
         if !self.enable_custom_types {
-            crate::bail_parse_error!("{} require --experimental-custom-types flag", feature);
+            crate::bail_parse_error!("{} are not supported in SQLite mode", feature);
         }
         Ok(())
     }
