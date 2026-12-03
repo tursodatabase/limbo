@@ -49,6 +49,38 @@ pub(crate) fn check_custom_operator(expr: &ast::Expr, env: &TypeEnv) -> Result<(
     find_operator_call(expr, &types, env).map(|_| ())
 }
 
+/// Applies the function that the dialect chooses for the aggregate call
+/// `expr` before the query lists the call. [read_literal_operands] casts the
+/// call to the type of the choice later.
+pub(crate) fn choose_aggregate_function(
+    expr: &mut ast::Expr,
+    tables: Option<&TableReferences>,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
+    if resolver.schema().type_registry.is_empty() {
+        return Ok(());
+    }
+    let ast::Expr::FunctionCall {
+        name,
+        args,
+        filter_over,
+        ..
+    } = expr
+    else {
+        return Ok(());
+    };
+    let context = ExprContext::new(tables, resolver);
+    let windowed = filter_over.over_clause.is_some();
+    choose_function_call(
+        name,
+        windowed,
+        args,
+        &context,
+        resolver.catalog.dialect.as_ref(),
+    )?;
+    Ok(())
+}
+
 /// Asks the dialect to choose the operator of each operator in `expr` and
 /// wraps each string literal operand in a CAST to the type the chosen
 /// operator takes, as PostgreSQL reads `1 = '1'` as `1 = '1'::int4`. The
