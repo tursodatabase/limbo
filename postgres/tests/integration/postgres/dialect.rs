@@ -3738,7 +3738,7 @@ fn test_postgres_select_now_and_uuid(db: TempDatabase) {
     let conn = db.connect_postgres();
 
     // SELECT now()
-    let mut stmt = conn.prepare("SELECT now()").unwrap();
+    let mut stmt = conn.prepare("SELECT now()::text").unwrap();
     let StepResult::Row = stmt.step().unwrap() else {
         panic!("expected row");
     };

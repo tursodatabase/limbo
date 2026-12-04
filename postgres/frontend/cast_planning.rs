@@ -214,13 +214,13 @@ fn table_cast(
         CastRule::Table(target) => target,
         // FIXME(pg-catalog): The translator lowers a CAST to numeric without a
         // modifier to a CAST to REAL, which the engine decides. A cast from
-        // jsonb has its own rules (`from_jsonb`), so it is the cast of
-        // `CASTS` to numeric. A numeric type that needs no modifier removes
-        // this case.
+        // jsonb has its own rules (`from_jsonb`), and a date or a timestamp
+        // has no cast to numeric, so those are the casts of `CASTS` to
+        // numeric. A numeric type that needs no modifier removes this case.
         CastRule::Engine
             if target_place == NamePlace::CastTarget
                 && is_lowered_numeric(target)
-                && is_jsonb(source()) =>
+                && (is_jsonb(source()) || is_time_type(source())) =>
         {
             Numeric
         }
@@ -302,6 +302,17 @@ fn is_numeric(source: CastSource) -> bool {
     }
 }
 
+fn is_time_type(source: CastSource) -> bool {
+    match source {
+        CastSource::Typed(source) => {
+            source.array_dimensions == 0
+                && matches!(&source.identity, TypeIdentity::Registered(type_def)
+                    if matches!(type_def.name.as_str(), "date" | "timestamp" | "timestamptz"))
+        }
+        _ => false,
+    }
+}
+
 fn is_jsonb(source: CastSource) -> bool {
     match source {
         CastSource::Typed(source) => {
@@ -359,7 +370,7 @@ fn type_arg(arg: &Register) -> Option<CastType> {
 fn needs_conversion(source: CastType, target: CastType) -> bool {
     !matches!(
         (source, target),
-        (Text, Timestamp | TimestampTz) | (Timestamp | TimestampTz, Timestamp | TimestampTz)
+        (Timestamp | TimestampTz, Timestamp | TimestampTz)
     )
 }
 
@@ -426,6 +437,7 @@ fn registered_cast_type(name: &str) -> Option<CastType> {
         "int2vector" => Int2Vector,
         "oidvector" => OidVector,
         "bytea" => Bytea,
+        "date" => Date,
         "timestamp" => Timestamp,
         "timestamptz" => TimestampTz,
         "json" => Json,
@@ -473,10 +485,9 @@ fn named_cast_type(name: &str, place: NamePlace) -> Option<CastType> {
     })
 }
 
-/// FIXME(pg-catalog): These built-in types have no rows in `CASTS`, so the engine decides their casts by `Dialect::text_input_types_refuse_other_kinds` and `check_cast_from_text_input_type` of core, and by the CAST function of the type. A type moves from this list to `CASTS` when its pg_cast rows and their conversions are written: date and time first, then inet and cidr. bytea and the reg types other than regclass and regtype need a registered type first. The list is empty when every built-in type is in pg_type and pg_cast.
+/// FIXME(pg-catalog): These built-in types have no rows in `CASTS`, so the engine decides their casts by `Dialect::text_input_types_refuse_other_kinds` and `check_cast_from_text_input_type` of core, and by the CAST function of the type. A type moves from this list to `CASTS` when its pg_cast rows and their conversions are written: time first, then inet and cidr. bytea and the reg types other than regclass and regtype need a registered type first. The list is empty when every built-in type is in pg_type and pg_cast.
 /// The built-in types whose casts the engine decides.
 const ENGINE_RULE_TYPES: &[&str] = &[
-    "date",
     "time",
     "inet",
     "cidr",
