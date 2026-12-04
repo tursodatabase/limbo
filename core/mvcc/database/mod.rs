@@ -1335,6 +1335,11 @@ pub(crate) struct TxSharedState {
     /// commit or abort.
     /// Hekaton Section 2.7: "A transaction cannot commit until this counter is zero."
     pub(crate) commit_dep_counter: AtomicU64,
+    /// Set by `MvStore::remove_tx` when the transaction leaves `txs`. After that no
+    /// transaction finds it in `txs` to decrement `commit_dep_counter` or to set
+    /// `abort_now`, so a statement that still runs cannot learn if the rows it read
+    /// commit.
+    pub(crate) ended: AtomicBool,
 }
 
 impl TxSharedState {
@@ -1343,11 +1348,13 @@ impl TxSharedState {
             writes: AtomicU64::new(0),
             abort_now: AtomicBool::new(false),
             commit_dep_counter: AtomicU64::new(0),
+            ended: AtomicBool::new(false),
         }
     }
 
     /// Whether a transaction that this transaction read from has not finished its commit.
-    /// Fails when one of them aborted.
+    /// Fails when one of them aborted, or when this transaction ended before they
+    /// finished, because then the statement cannot learn if they abort.
     #[inline]
     pub(crate) fn waits_for_commit_dependencies(&self) -> Result<bool> {
         if self.abort_now.load(Ordering::Acquire) {
@@ -1357,6 +1364,9 @@ impl TxSharedState {
         // counter is zero." Deadlock impossible: edges always go from higher
         // end_ts to lower end_ts, so the wait graph is acyclic.
         if self.commit_dep_counter.load(Ordering::Acquire) > 0 {
+            if self.ended.load(Ordering::Acquire) {
+                return Err(LimboError::TxTerminated);
+            }
             return Ok(true);
         }
         // Check abort_now AFTER counter reaches 0. Memory ordering:
@@ -7061,6 +7071,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 "committed writer must be visible in finalized_tx_states before leaving txs",
                 { "tx_id": tx_id }
             );
+            tx.shared.ended.store(true, Ordering::Release);
             self.txs.remove(&tx_id);
             if held_checkpoint_read {
                 self.blocking_checkpoint_lock.unlock();

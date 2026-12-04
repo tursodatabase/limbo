@@ -1811,11 +1811,12 @@ fn test_commit_dependency_aborted_statement_rolls_back_txn() {
     updater_conn
         .execute("INSERT INTO hot VALUES (2, 0)")
         .unwrap();
-    let rows = get_rows(&updater_conn, "SELECT n FROM hot WHERE id = 1");
-    assert_eq!(
-        rows,
-        vec![vec![Value::from_i64(100)]],
-        "the updater should read the Preparing writer's version"
+    let mut select = updater_conn
+        .prepare("SELECT n FROM hot WHERE id = 1")
+        .unwrap();
+    assert!(
+        matches!(select.step().unwrap(), turso_core::StepResult::Yield),
+        "the updater should wait for the Preparing writer before it returns its version"
     );
 
     mvcc_store.rollback_tx(
@@ -1824,6 +1825,8 @@ fn test_commit_dependency_aborted_statement_rolls_back_txn() {
         &writer_conn,
         turso_core::MAIN_DB_ID,
     );
+
+    drop(select);
 
     let result = updater_conn.execute("UPDATE hot SET n = n + 1 WHERE id = 1");
     assert!(
