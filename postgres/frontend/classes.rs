@@ -620,7 +620,7 @@ fn public_class_row(
     vec![
         Value::from_i64(class.oid),               // oid
         Value::build_text(class.relname.clone()), // relname
-        Value::from_i64(crate::catalog::namespace_oid(schema, class.relnamespace)),
+        Value::from_i64(crate::namespaces::namespace_oid(class.relnamespace)),
         Value::from_i64(0), // reltype
         Value::from_i64(0), // reloftype
         Value::from_i64(role_oid(class.relowner)),
@@ -881,6 +881,17 @@ impl Catalog for PostgresCatalog {
         ctx: &CmdContext<'_>,
         cmd: &CatalogCmd<'_>,
     ) -> turso_core::Result<()> {
+        // The schemas are stored in pg_namespace. The catalog of SQLite
+        // stores no namespaces.
+        match cmd {
+            CatalogCmd::CreateSchema(schema) => {
+                return crate::namespaces::emit_create_schema(program, ctx, schema)
+            }
+            CatalogCmd::DropSchema(schema) => {
+                return crate::namespaces::emit_drop_schema(program, ctx, schema)
+            }
+            _ => {}
+        }
         SqliteCatalog.emit(program, ctx, cmd)?;
         match cmd {
             CatalogCmd::CreateTable(table) => {
@@ -1055,6 +1066,10 @@ impl Catalog for PostgresCatalog {
             | CatalogCmd::DropSchema(_) => {}
         }
         Ok(())
+    }
+
+    fn namespace_rows_query(&self, schema: &Schema) -> Option<String> {
+        crate::namespaces::namespace_rows_query(schema)
     }
 
     fn provides_enum_label_ids(&self) -> bool {
@@ -1727,6 +1742,7 @@ pub(crate) fn translate_access_statement(
                     if namespace.is_root()
                         && (name.eq_ignore_ascii_case("pg_description")
                             || name.eq_ignore_ascii_case("pg_enum")
+                            || name.eq_ignore_ascii_case("pg_namespace")
                             || name.eq_ignore_ascii_case("pg_class"))
                     {
                         if !revoke && privileges.iter().all(|p| *p == ast::Privilege::Select) {
