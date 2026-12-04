@@ -912,6 +912,7 @@ impl TypeDef {
         }
     }
 
+    /// FIXME(pg-catalog): This is how `check_comparable` lets `text` compare with the types that have an implicit cast to it, such as name and bpchar. A lookup of the operator in pg_operator, which the dialect already does after this check, replaces it.
     /// Whether this is a built-in type that takes the plain type of its own
     /// name, as the registered `text` takes TEXT. It is the type that a
     /// plain value of that storage class has.
@@ -2337,35 +2338,23 @@ impl Schema {
     pub fn plain_value_type(&self, type_name: &str, value_type: &str) -> Result<StrictType> {
         let mut input_type = value_type.to_string();
         let mut seen = vec![type_name.to_lowercase()];
-        loop {
-            if self.names_its_own_storage_class(&input_type) {
-                break;
-            }
+        while let Some(next) = self
+            .resolve_type_unchecked(&input_type)?
+            .filter(ResolvedType::is_domain)
+        {
             if seen.contains(&input_type.to_lowercase()) {
                 return Err(LimboError::ParseError(format!(
                     "the value types of type {type_name} lead back to type {input_type}"
                 )));
             }
-            match self.resolve_type_unchecked(&input_type)? {
-                Some(next) => {
-                    seen.push(input_type.to_lowercase());
-                    input_type = next.input_type().to_string();
-                }
-                None => break,
-            }
+            seen.push(input_type.to_lowercase());
+            input_type = next.input_type().to_string();
         }
         StrictType::named(&input_type).ok_or_else(|| {
             LimboError::ParseError(format!(
                 "type {type_name} takes values of type {input_type}, which is not INTEGER, REAL, TEXT, BLOB, ANY or a custom type"
             ))
         })
-    }
-
-    /// Whether `type_name` is a built-in type that takes the plain type of
-    /// its own name, as the registered `text` takes TEXT.
-    fn names_its_own_storage_class(&self, type_name: &str) -> bool {
-        self.get_type_def_unchecked(type_name)
-            .is_some_and(|type_def| type_def.is_storage_class_type())
     }
 
     /// `type_def` itself, or the type a domain is based on: a domain stores,
@@ -2446,11 +2435,10 @@ impl Schema {
             match self.type_registry.get(&current) {
                 Some(td) => {
                     chain.try_push(Arc::clone(td))?;
-                    let base = type_registry_key(td.base());
-                    if td.is_storage_class_type() {
+                    current = type_registry_key(td.base());
+                    if !td.is_domain {
                         return Ok((current, chain));
                     }
-                    current = base;
                 }
                 None => {
                     // current is not in the registry — it's a primitive
