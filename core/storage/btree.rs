@@ -359,6 +359,9 @@ impl Default for BalanceState {
 #[derive(Debug)]
 enum WriteState {
     Start,
+    /// Seek from the root to the position of the key, because the page
+    /// stack does not show where the key goes.
+    Seek,
     /// Overwrite an existing cell.
     /// In addition to deleting the old cell and writing a new one,
     /// we may also need to clear the old cell's overflow pages
@@ -1486,6 +1489,10 @@ impl BTreeCursor {
                 EmptyTableState::ReadPage { page } => {
                     turso_assert!(page.is_loaded(), "page should be loaded");
                     let cell_count = page.get_contents().cell_count();
+                    // The next call must read the root page again, and the
+                    // peer save (try_save_position_for_external_balance)
+                    // must see that no operation is in progress.
+                    self.is_empty_table_state = EmptyTableState::Start;
                     break Ok(IOResult::Done(cell_count == 0));
                 }
             }
@@ -3266,6 +3273,17 @@ impl BTreeCursor {
             };
             match write_state {
                 WriteState::Start => {
+                    // A peer write saved the position of this cursor, or
+                    // cleared its page stack, so the stack does not show
+                    // where the key goes. sqlite3BtreeInsert() calls
+                    // moveToRoot() for a CURSOR_REQUIRESEEK cursor and then
+                    // seeks to the key.
+                    let position_saved = self.context.is_some()
+                        && !matches!(self.valid_state, CursorValidState::Valid);
+                    if position_saved || self.stack.current_page < 0 {
+                        *write_state = WriteState::Seek;
+                        continue;
+                    }
                     let page = self.stack.top();
 
                     // get page and find cell
@@ -3449,6 +3467,15 @@ impl BTreeCursor {
                     } else {
                         *write_state = WriteState::Finish;
                     }
+                    continue;
+                }
+                WriteState::Seek => {
+                    let seek_key = match bkey {
+                        BTreeKey::TableRowId((rowid, _)) => SeekKey::TableRowId(*rowid),
+                        BTreeKey::IndexKey(record) => SeekKey::IndexKey(record.reborrow()),
+                    };
+                    return_if_io!(self.seek(seek_key, SeekOp::GE { eq_only: true }));
+                    self.state = CursorState::Write(WriteState::Start);
                     continue;
                 }
                 WriteState::Balancing => {
@@ -6900,6 +6927,7 @@ impl BTreeCursor {
                 page.get().overflow_cells.clear();
             }
             CursorState::Write(WriteState::Start)
+            | CursorState::Write(WriteState::Seek)
             | CursorState::Write(WriteState::Balancing)
             | CursorState::Write(WriteState::Finish)
             | CursorState::Destroy(_)
@@ -16098,6 +16126,300 @@ mod tests {
                 }
             }
             assert!(bad.is_empty(), "(n, big, i, m, w, land): {bad:?}");
+        }
+
+        /// A cursor that found no row after row L, and then a peer deletes rows
+        /// from the start (as the trailing cursor of a window frame does) and
+        /// appends rows. The deletes can merge or free the leaf of the cursor.
+        /// Then `next` must find no row, as btreeNext returns SQLITE_DONE for
+        /// a cursor that is not on a row. Before, `next` read the stale leaf
+        /// and failed with "Invalid page type: 0".
+        #[test]
+        fn next_from_end_after_peer_delete_and_append_finds_no_row() {
+            for &(n, big) in &[
+                (3i64, false),
+                (5, true),
+                (8, true),
+                (20, true),
+                (60, false),
+                (300, false),
+                (40, true),
+            ] {
+                for del in [0i64, 1, 2, 5, 7, 30, 100, 300, 600] {
+                    for &k in &[0i64, 1, 2, 3, 8, 30, 300] {
+                        for interleave in [false, true] {
+                            // With `interleave` the trailing cursor can also delete the
+                            // appended rows, up to all rows of the tree.
+                            let del = del.min(if interleave { n + k } else { n });
+                            let case =
+                                format!("n={n} big={big} del={del} k={k} interleave={interleave}");
+                            let (pager, root_page) = empty_btree();
+                            let mut writer = make_registered_cursor(&pager, root_page, 1);
+                            let mut trail = make_registered_cursor(&pager, root_page, 1);
+                            let mut reader = make_registered_cursor(&pager, root_page, 1);
+                            let val = |r: i64| {
+                                if big {
+                                    Value::Blob(crate::alloc::vec![0u8; 1000])
+                                } else {
+                                    Value::from_i64(r)
+                                }
+                            };
+                            for r in 1..=n {
+                                insert_record(&mut writer, &pager, 10 * r, val(r)).unwrap();
+                            }
+                            run_until_done(|| reader.rewind(), pager.deref()).unwrap();
+                            let mut last = None;
+                            while reader.has_record() {
+                                last = run_until_done(|| reader.rowid(), pager.deref()).unwrap();
+                                run_until_done(|| reader.next(), pager.deref()).unwrap();
+                            }
+                            let base = 10 * n;
+                            assert_eq!(last, Some(base));
+                            // The trailing cursor deletes the first `del` rows. With
+                            // `interleave`, an append follows each `delete` and `next`, as in a
+                            // window frame.
+                            let mut next_key = base + 1;
+                            run_until_done(|| trail.rewind(), pager.deref()).unwrap();
+                            for i in 0..del {
+                                assert!(trail.has_record(), "{case} i={i}");
+                                run_until_done(|| trail.delete(), pager.deref()).unwrap();
+                                run_until_done(|| trail.next(), pager.deref()).unwrap();
+                                if interleave && next_key <= base + k {
+                                    insert_record(&mut writer, &pager, next_key, val(next_key))
+                                        .unwrap();
+                                    next_key += 1;
+                                }
+                            }
+                            for r in next_key..=base + k {
+                                insert_record(&mut writer, &pager, r, val(r)).unwrap();
+                            }
+                            run_until_done(|| reader.next(), pager.deref())
+                                .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                            let land = if reader.has_record() {
+                                run_until_done(|| reader.rowid(), pager.deref()).unwrap()
+                            } else {
+                                None
+                            };
+                            assert_eq!(land, None, "{case}");
+                        }
+                    }
+                }
+            }
+        }
+
+        /// The index b-tree form of
+        /// `next_from_end_after_peer_delete_and_append_finds_no_row`. The keys
+        /// have overflow chains.
+        #[test]
+        fn index_next_from_end_after_peer_delete_and_append_finds_no_key() {
+            for n in [3i64, 20] {
+                for &k in &[0i64, 1, 5] {
+                    for del in [0, 1, n, n + 1, n + k] {
+                        let del = del.min(n + k);
+                        let case = format!("n={n} k={k} del={del}");
+                        let (pager, _) = empty_btree();
+                        let root_page = run_until_done(
+                            || {
+                                pager.btree_create(
+                                    &crate::storage::pager::CreateBTreeFlags::new_index(),
+                                )
+                            },
+                            pager.deref(),
+                        )
+                        .unwrap() as i64;
+                        let index = Index {
+                            name: Ident::new("peer_index".to_string()),
+                            where_clause: None,
+                            prefilter: None,
+                            columns: IndexColumn::new_many(["k".to_string(), "v".to_string()]),
+                            table_name: "peer_table".to_string(),
+                            root_page,
+                            unique: false,
+                            ephemeral: false,
+                            has_rowid: false,
+                            index_method: None,
+                            on_conflict: None,
+                            constraint_name: None,
+                            bound: None,
+                        };
+                        let new_cursor = || {
+                            let cursor = Box::new(
+                                BTreeCursor::new_index(pager.clone(), root_page, &index, 2)
+                                    .unwrap(),
+                            );
+                            (*cursor).register_with_pager();
+                            cursor
+                        };
+                        let mut writer = new_cursor();
+                        let mut reader = new_cursor();
+                        // Keys larger than a page's max local payload, so the saved
+                        // key has an overflow chain.
+                        let key = |k: i64| {
+                            let registers = [
+                                Register::Value(Value::from_i64(k)),
+                                Register::Value(Value::Blob(crate::alloc::vec![0u8; 1500])),
+                            ];
+                            ImmutableRecord::from_registers(&registers, registers.len()).unwrap()
+                        };
+                        let seek_writer = |writer: &mut BTreeCursor, k: i64| {
+                            let record = key(k);
+                            run_until_done(
+                                || {
+                                    writer.seek(
+                                        SeekKey::IndexKey(record.as_record_ref()),
+                                        SeekOp::GE { eq_only: true },
+                                    )
+                                },
+                                pager.deref(),
+                            )
+                            .unwrap()
+                        };
+                        let insert = |writer: &mut BTreeCursor, k: i64| {
+                            seek_writer(writer, k);
+                            let record = key(k);
+                            run_until_done(
+                                || writer.insert(&BTreeKey::new_index_key(record.as_record_ref())),
+                                pager.deref(),
+                            )
+                            .unwrap();
+                        };
+                        let reader_key = |reader: &mut BTreeCursor| {
+                            run_until_done(
+                                || {
+                                    Ok(reader.record()?.map(|record| {
+                                        record.map(|record| match record.first_value().unwrap() {
+                                            ValueRef::Numeric(Numeric::Integer(k)) => k,
+                                            value => panic!("unexpected key {value:?}"),
+                                        })
+                                    }))
+                                },
+                                pager.deref(),
+                            )
+                            .unwrap()
+                        };
+                        for r in 1..=n {
+                            insert(&mut writer, 10 * r);
+                        }
+                        run_until_done(|| reader.rewind(), pager.deref()).unwrap();
+                        let mut last = None;
+                        while reader.has_record() {
+                            last = reader_key(&mut reader);
+                            run_until_done(|| reader.next(), pager.deref()).unwrap();
+                        }
+                        let base = 10 * n;
+                        assert_eq!(last, Some(base), "{case}");
+                        let all: Vec<i64> =
+                            (1..=n).map(|r| 10 * r).chain(base + 1..=base + k).collect();
+                        for &r in &all[n as usize..] {
+                            insert(&mut writer, r);
+                        }
+                        for &r in &all[..del as usize] {
+                            assert_eq!(seek_writer(&mut writer, r), SeekResult::Found, "{case}");
+                            run_until_done(|| writer.delete(), pager.deref()).unwrap();
+                        }
+                        run_until_done(|| reader.next(), pager.deref())
+                            .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                        assert_eq!(reader_key(&mut reader), None, "{case}");
+                    }
+                }
+            }
+        }
+
+        /// A cursor on an empty tree is not on a row, so a peer write releases
+        /// its page stack, and next() finds no row. Before, next() read the
+        /// old root page, which a balance had changed, and went to an
+        /// arbitrary row.
+        #[test]
+        fn next_on_empty_tree_after_peer_append_finds_no_row() {
+            for k in [1i64, 3, 30] {
+                let (pager, root_page) = empty_btree();
+                let mut writer = make_registered_cursor(&pager, root_page, 1);
+                let mut reader = make_registered_cursor(&pager, root_page, 1);
+                run_until_done(|| reader.rewind(), pager.deref()).unwrap();
+                assert!(!reader.has_record());
+                for r in 1..=k {
+                    insert_record(
+                        &mut writer,
+                        &pager,
+                        r,
+                        Value::Blob(crate::alloc::vec![0u8; 1000]),
+                    )
+                    .unwrap();
+                }
+                run_until_done(|| reader.next(), pager.deref()).unwrap();
+                let land = if reader.has_record() {
+                    run_until_done(|| reader.rowid(), pager.deref()).unwrap()
+                } else {
+                    None
+                };
+                assert_eq!(land, None, "k={k}");
+            }
+        }
+
+        /// NewRowid moves the cursor past the last row, and Insert without
+        /// REQUIRE_SEEK writes at that position. When a peer writes the tree
+        /// between them, the saved position replaces the page stack, so
+        /// insert() must seek to the key from the root, as
+        /// sqlite3BtreeInsert() calls moveToRoot() for a CURSOR_REQUIRESEEK
+        /// cursor. Before, insert() wrote to the old leaf: the row went to a
+        /// leaf that was no longer the rightmost one, or to a freed page.
+        #[test]
+        fn insert_from_end_after_peer_write_keeps_rowid_order() {
+            for n in [0i64, 1, 3, 20] {
+                for &(del, k) in &[
+                    (0i64, 0i64),
+                    (0, 1),
+                    (0, 5),
+                    (0, 30),
+                    (3, 0),
+                    (20, 0),
+                    (20, 5),
+                ] {
+                    let del = del.min(n);
+                    let case = format!("n={n} del={del} k={k}");
+                    let (pager, root_page) = empty_btree();
+                    let mut writer = make_registered_cursor(&pager, root_page, 1);
+                    let mut peer = make_registered_cursor(&pager, root_page, 1);
+                    let val = || Value::Blob(crate::alloc::vec![0u8; 1000]);
+                    for r in 1..=n {
+                        insert_record(&mut writer, &pager, r, val()).unwrap();
+                    }
+                    // The cursor moves as NewRowid moves it.
+                    run_until_done(|| writer.seek_to_last(), pager.deref()).unwrap();
+                    run_until_done(|| writer.next(), pager.deref()).unwrap();
+                    assert!(!writer.has_record(), "{case}");
+                    for r in 1..=del {
+                        let found = run_until_done(
+                            || peer.seek(SeekKey::TableRowId(r), SeekOp::GE { eq_only: true }),
+                            pager.deref(),
+                        )
+                        .unwrap();
+                        assert_eq!(found, SeekResult::Found, "{case}");
+                        run_until_done(|| peer.delete(), pager.deref()).unwrap();
+                    }
+                    for r in n + 1..=n + k {
+                        insert_record(&mut peer, &pager, r, val()).unwrap();
+                    }
+                    let new_rowid = n + k + 1;
+                    let regs = &[Register::Value(val())];
+                    let record = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
+                    run_until_done(
+                        || writer.insert(&BTreeKey::new_table_rowid(new_rowid, Some(&record))),
+                        pager.deref(),
+                    )
+                    .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                    let mut reader = make_registered_cursor(&pager, root_page, 1);
+                    run_until_done(|| reader.rewind(), pager.deref()).unwrap();
+                    let mut rowids = Vec::new();
+                    while reader.has_record() {
+                        rowids.push(run_until_done(|| reader.rowid(), pager.deref()).unwrap());
+                        run_until_done(|| reader.next(), pager.deref())
+                            .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                    }
+                    let expected: Vec<_> = (del + 1..=new_rowid).map(Some).collect();
+                    assert_eq!(rowids, expected, "{case}");
+                }
+            }
         }
     }
 
