@@ -63,6 +63,7 @@ const NATIVE: &[u32] = &[
     1347, // exp
     1362, // hostmask
     1368, // power
+    1376, // factorial
     1387, // pg_get_constraintdef
     1394, // abs
     1395, // abs
@@ -133,6 +134,7 @@ const NATIVE: &[u32] = &[
     2738, // cotd
     3058, // concat
     3059, // concat_ws
+    3281, // scale
     3539, // format
     3540, // format
     3551, // network_overlap
@@ -140,6 +142,8 @@ const NATIVE: &[u32] = &[
     4063, // inet_merge
     4071, // inet_same_family
     4112, // trunc
+    5042, // min_scale
+    5043, // trim_scale
     5044, // gcd
     5045, // gcd
     5046, // lcm

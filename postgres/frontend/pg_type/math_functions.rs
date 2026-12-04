@@ -17,6 +17,7 @@ use turso_pg_parser::sqlstate::SQLSTATE_AMBIGUOUS_FUNCTION;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Ty {
     Int4,
+    Int8,
     Float8,
     Numeric,
 }
@@ -25,6 +26,7 @@ impl Ty {
     fn registered_name(self) -> &'static str {
         match self {
             Ty::Int4 => "int4",
+            Ty::Int8 => "bigint",
             Ty::Float8 => "float8",
             Ty::Numeric => "numeric",
         }
@@ -42,7 +44,7 @@ pub(super) struct Row {
     pub function: &'static str,
 }
 
-use Ty::{Float8, Int4, Numeric};
+use Ty::{Float8, Int4, Int8, Numeric};
 
 macro_rules! rows {
     ($(($oid:expr, $name:expr, [$($param:expr),*], $result:expr, $function:expr)),* $(,)?) => {
@@ -66,6 +68,7 @@ rows! {
     (1346, "pow", [Float8, Float8], Float8, "pg_float8_power"),
     (1347, "exp", [Float8], Float8, "pg_float8_exp"),
     (1368, "power", [Float8, Float8], Float8, "pg_float8_power"),
+    (1376, "factorial", [Int8], Numeric, "pg_numeric_factorial"),
     (1481, "log10", [Numeric], Numeric, "pg_numeric_log10"),
     (1600, "asin", [Float8], Float8, "pg_float8_asin"),
     (1601, "acos", [Float8], Float8, "pg_float8_acos"),
@@ -100,6 +103,9 @@ rows! {
     (2736, "cosd", [Float8], Float8, "pg_float8_cosd"),
     (2737, "tand", [Float8], Float8, "pg_float8_tand"),
     (2738, "cotd", [Float8], Float8, "pg_float8_cotd"),
+    (3281, "scale", [Numeric], Int4, "pg_numeric_scale"),
+    (5042, "min_scale", [Numeric], Int4, "pg_numeric_min_scale"),
+    (5043, "trim_scale", [Numeric], Numeric, "pg_numeric_trim_scale"),
 }
 
 /// What is known about the type of an argument, as far as the resolution of
@@ -162,7 +168,10 @@ fn converts_implicitly(class: Class, ty: Ty) -> bool {
 fn is_exact(class: Class, ty: Ty) -> bool {
     matches!(
         (class, ty),
-        (Class::Int4, Ty::Int4) | (Class::Float8, Ty::Float8) | (Class::Numeric, Ty::Numeric)
+        (Class::Int4, Ty::Int4)
+            | (Class::Int8, Ty::Int8)
+            | (Class::Float8, Ty::Float8)
+            | (Class::Numeric, Ty::Numeric)
     )
 }
 
@@ -403,6 +412,10 @@ fn numeric_binary(name: &str, function: fn(&Num, &Num) -> Result<Num>) -> Regist
     })
 }
 
+fn integer_of(count: Option<i64>) -> Value {
+    count.map_or(Value::Null, Value::from_i64)
+}
+
 fn implementations() -> Vec<Registration> {
     let pi: Step<Value> = Arc::new(|_| Ok(Value::from_f64(float::dpi())));
     let float_width_bucket: Step<Value> = Arc::new(|args| {
@@ -477,10 +490,29 @@ fn implementations() -> Vec<Registration> {
         numeric_unary("pg_numeric_log10", numeric::numeric_log10),
         numeric_binary("pg_numeric_log", numeric::numeric_log),
         numeric_binary("pg_numeric_power", numeric::numeric_power),
+        numeric_function("pg_numeric_scale", 1, |args| {
+            Ok(integer_of(numeric::numeric_scale(&args[0])))
+        }),
+        numeric_function("pg_numeric_min_scale", 1, |args| {
+            Ok(integer_of(numeric::numeric_min_scale(&args[0])))
+        }),
+        numeric_function("pg_numeric_trim_scale", 1, |args| {
+            numeric::numeric_trim_scale(&args[0]).to_value()
+        }),
         (
             "pg_numeric_width_bucket".to_string(),
             FunctionArity::Exact(4),
             numeric_width_bucket,
+        ),
+        (
+            "pg_numeric_factorial".to_string(),
+            FunctionArity::Exact(1),
+            Arc::new(|args| {
+                if has_null(args) {
+                    return Ok(Value::Null);
+                }
+                numeric::stored(numeric::numeric_fac(read_integer(args[0].get_value())?))
+            }),
         ),
     ]
 }
@@ -517,6 +549,7 @@ mod tests {
     fn oid_of(ty: Ty) -> u32 {
         match ty {
             Ty::Int4 => 23,
+            Ty::Int8 => 20,
             Ty::Float8 => 701,
             Ty::Numeric => 1700,
         }
@@ -612,6 +645,8 @@ mod tests {
     fn a_call_that_no_row_takes_fails_with_42883() {
         for (name, args) in [
             ("log", vec![registered("float8"), registered("float8")]),
+            ("factorial", vec![registered("numeric")]),
+            ("scale", vec![registered("float8")]),
             ("sqrt", vec![registered("text")]),
             ("pi", vec![integer()]),
         ] {

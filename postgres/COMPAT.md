@@ -337,7 +337,8 @@ The mathematical functions run as PostgreSQL's float.c and numeric.c run
 them, from the rows of `pg_proc`: `sqrt`, `cbrt`, `exp`, `ln`, `log`, `log10`,
 `pow`, `power`, `pi`, `degrees`, `radians`, `sin`, `cos`, `tan`, `cot`, `asin`,
 `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, the
-variants in degrees (`sind` and the rest) and `width_bucket` of numbers. A call gets the row that
+variants in degrees (`sind` and the rest), `scale`, `min_scale`, `trim_scale`,
+`factorial` and `width_bucket` of numbers. A call gets the row that
 PostgreSQL's rules pick: `sqrt(4)` is a float8 and `sqrt(4.0)` is a numeric, a
 numeric next to a float8 is a float8, and `log(2.0::float8, 8.0::float8)` fails
 with 42883 because only `log(numeric, numeric)` takes two arguments. The

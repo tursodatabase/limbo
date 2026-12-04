@@ -1,10 +1,12 @@
 //! The functions of numeric in numeric.c that core does not have: `sqrt`,
-//! `exp`, `ln`, `log`, `log10`, `power` and `width_bucket`.
+//! `exp`, `ln`, `log`, `log10`, `power`, `scale`, `min_scale`, `trim_scale`,
+//! `factorial` and `width_bucket`.
 
 use super::numeric_var::{
-    div_var, estimate_ln_dweight, exp_var, ln_var, log_of_negative, log_var, mul_var, power_var,
-    sqrt_var, square_root_of_negative, zero_to_a_negative_power, Num, Var, DEC_DIGITS, LOG10_E,
-    MAX_DISPLAY_SCALE, MAX_RESULT_SCALE, MIN_DISPLAY_SCALE, MIN_SIG_DIGITS,
+    div_var, estimate_ln_dweight, exp_var, ln_var, log_of_negative, log_var, mul_var,
+    overflow_error, power_var, sqrt_var, square_root_of_negative, zero_to_a_negative_power, Num,
+    Var, DEC_DIGITS, LOG10_E, MAX_DISPLAY_SCALE, MAX_RESULT_SCALE, MIN_DISPLAY_SCALE,
+    MIN_SIG_DIGITS,
 };
 use crate::error::sqlstate_error;
 use std::cmp::Ordering;
@@ -178,6 +180,94 @@ pub(super) fn numeric_power(num1: &Num, num2: &Num) -> Result<Num> {
         unreachable!("both numbers are finite here");
     };
     Ok(Num::Finite(power_var(base, exp)?))
+}
+
+/// The count of digits after the point, NULL for NaN and the infinities.
+pub(super) fn numeric_scale(num: &Num) -> Option<i64> {
+    match num {
+        Num::Finite(var) => Some(i64::from(var.dscale)),
+        _ => None,
+    }
+}
+
+/// The least scale that shows the value without loss.
+fn min_scale_of(var: &Var) -> i32 {
+    let Some(last) = var.digits.iter().rposition(|digit| *digit != 0) else {
+        return 0;
+    };
+    let mut min_scale = (last as i32 - var.weight) * DEC_DIGITS;
+    if min_scale <= 0 {
+        return 0;
+    }
+    let mut last_digit = var.digits[last];
+    while last_digit % 10 == 0 {
+        min_scale -= 1;
+        last_digit /= 10;
+    }
+    min_scale
+}
+
+pub(super) fn numeric_min_scale(num: &Num) -> Option<i64> {
+    match num {
+        Num::Finite(var) => Some(i64::from(min_scale_of(var))),
+        _ => None,
+    }
+}
+
+pub(super) fn numeric_trim_scale(num: &Num) -> Num {
+    match num {
+        Num::Finite(var) => {
+            let mut trimmed = var.clone();
+            trimmed.dscale = min_scale_of(var);
+            Num::Finite(trimmed)
+        }
+        special => special.clone(),
+    }
+}
+
+/// The factorial of `num`.
+pub(super) fn numeric_fac(num: i64) -> Result<Num> {
+    if num < 0 {
+        return Err(sqlstate_error(
+            SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+            "factorial of a negative number is undefined",
+            None,
+        ));
+    }
+    if num <= 1 {
+        return Ok(Num::Finite(Var::one()));
+    }
+    if num > 32177 {
+        return Err(overflow_error());
+    }
+    const BASE: u64 = 10_000;
+    let last = num as u64;
+    let mut digits = vec![1u64];
+    let mut factor = 2;
+    while factor <= last {
+        let mut batch = 1;
+        while factor <= last && batch * factor < 100_000_000_000_000 {
+            batch *= factor;
+            factor += 1;
+        }
+        let mut carry = 0;
+        for digit in digits.iter_mut() {
+            let product = *digit * batch + carry;
+            *digit = product % BASE;
+            carry = product / BASE;
+        }
+        while carry > 0 {
+            digits.push(carry % BASE);
+            carry /= BASE;
+        }
+    }
+    digits.reverse();
+    Ok(Num::Finite(Var {
+        negative: false,
+        weight: digits.len() as i32 - 1,
+        dscale: 0,
+        digits: digits.into_iter().map(|digit| digit as i32).collect(),
+    }))
 }
 
 pub(super) fn width_bucket_numeric(
@@ -378,6 +468,28 @@ mod tests {
         assert!(
             text(numeric_power(&num("10"), &num("200000"))).contains("overflows numeric format")
         );
+    }
+
+    #[test]
+    fn scale_functions() {
+        assert_eq!(numeric_scale(&num("1.500")), Some(3));
+        assert_eq!(numeric_min_scale(&num("1.500")), Some(1));
+        assert_eq!(numeric_min_scale(&num("100")), Some(0));
+        assert_eq!(numeric_min_scale(&num("0.00")), Some(0));
+        assert_eq!(numeric_scale(&num("NaN")), None);
+        assert_eq!(numeric_min_scale(&num("Infinity")), None);
+        assert_eq!(text(Ok(numeric_trim_scale(&num("1.500")))), "1.5");
+        assert_eq!(text(Ok(numeric_trim_scale(&num("-0.0100")))), "-0.01");
+        assert_eq!(text(Ok(numeric_trim_scale(&num("0.00")))), "0");
+    }
+
+    #[test]
+    fn factorial_is_exact_and_bounded() {
+        assert_eq!(text(numeric_fac(0)), "1");
+        assert_eq!(text(numeric_fac(20)), "2432902008176640000");
+        assert_eq!(text(numeric_fac(25)), "15511210043330985984000000");
+        assert!(text(numeric_fac(-1)).contains("factorial of a negative number"));
+        assert!(text(numeric_fac(32178)).contains("overflows numeric format"));
     }
 
     #[test]
