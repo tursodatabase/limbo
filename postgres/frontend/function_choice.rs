@@ -8,10 +8,10 @@ use crate::error::{sqlstate_error, sqlstate_error_with_hint};
 use crate::functions::undefined_function;
 use crate::operators::operand_type_name;
 use crate::pg_type::{numeric_function_name, NUMERIC_AVG, NUMERIC_SUM};
-use crate::procs::PROCS;
 use turso_core::ast;
 use turso_core::dialect::{ChosenFunction, EngineType, FunctionChoice, OperandType};
 use turso_core::{Register, Result, Value};
+use turso_pg_catalog::PG_PROC;
 use turso_pg_parser::sqlstate::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_UNDEFINED_FUNCTION};
 
 /// What a call of a function does when an argument is a numeric.
@@ -135,9 +135,7 @@ pub(crate) fn choose_function(
     if name == "~~*" {
         return crate::operators::choose_ilike(&args);
     }
-    if PROCS.iter().any(|row| row.name == name) {
-        check_arguments_that_never_cast(&name, &args)?;
-    }
+    check_arguments_that_never_cast(&name, &args)?;
     // `numeric(numeric, int4)` gives a numeric.
     if name == "numeric" && args.len() == 2 {
         return Ok(cast_result("numeric"));
@@ -309,30 +307,38 @@ fn choose_numeric_call(
 const ANY: i64 = 2276;
 const ANYELEMENT: i64 = 2283;
 const ANYNONARRAY: i64 = 2776;
+const ANYCOMPATIBLE: i64 = 5077;
+const ANYCOMPATIBLENONARRAY: i64 = 5079;
 
-/// FIXME(pg-catalog): `PROCS` has the rows of some functions only, so a call of another function is left to the engine, and a call of one of these is checked here for the arguments whose type has no implicit cast. A lookup of every argument type in pg_proc, with the implicit casts of pg_cast, replaces this.
-/// Fails with 42883 when a function that `PROCS` has takes no argument of the
-/// registered type that an operand has. A type of category U, such as uuid,
-/// has no implicit cast to another type, so only a row of its own type, or of
-/// a polymorphic type, takes it.
+/// FIXME(pg-catalog): A lookup of every argument type in pg_proc, with the implicit casts of pg_cast, replaces this check for the arguments whose type has no implicit cast.
+/// Fails with 42883 when a function of PostgreSQL's `pg_proc` takes no argument
+/// of the registered type that an operand has. A type of category U, such as
+/// uuid, has no implicit cast to another type, so only a row of its own type,
+/// or of a polymorphic type, takes it.
 fn check_arguments_that_never_cast(name: &str, args: &[OperandType]) -> Result<()> {
     let oids: Vec<Option<i64>> = args.iter().map(oid_without_casts).collect();
     if oids.iter().all(Option::is_none) {
         return Ok(());
     }
-    let mut same_arity = PROCS
+    let mut same_arity = PG_PROC
         .iter()
-        .filter(|row| row.name == name && row.arg_types.len() == args.len())
+        .filter(|row| row.proname == name && row.proargtypes.len() == args.len())
         .peekable();
     if same_arity.peek().is_none() {
         return Ok(());
     }
-    let takes_arguments = |row: &crate::procs::Proc| {
-        row.arg_types
+    let takes_arguments = |row: &turso_pg_catalog::PgProc| {
+        row.proargtypes
             .iter()
             .zip(&oids)
             .all(|(&expected, oid)| match oid {
-                Some(oid) => expected == *oid || matches!(expected, ANY | ANYELEMENT | ANYNONARRAY),
+                Some(oid) => {
+                    i64::from(expected) == *oid
+                        || matches!(
+                            i64::from(expected),
+                            ANY | ANYELEMENT | ANYNONARRAY | ANYCOMPATIBLE | ANYCOMPATIBLENONARRAY
+                        )
+                }
                 None => true,
             })
     };

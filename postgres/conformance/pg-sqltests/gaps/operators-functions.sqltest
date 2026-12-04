@@ -1088,7 +1088,6 @@ expect @tursopg raw {
  12
 }
 
-@compat-gap "function:to_char"
 test to-char-jsonb-column {
     CREATE TABLE to_char_documents (doc jsonb);
     INSERT INTO to_char_documents VALUES ('12');
@@ -1097,9 +1096,6 @@ test to-char-jsonb-column {
 @sqlstate 42883
 expect error {
     function to_char\(jsonb, unknown\) does not exist
-}
-expect @tursopg raw {
- 12
 }
 
 # to_timestamp(double precision)

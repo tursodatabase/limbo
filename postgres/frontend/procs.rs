@@ -25,25 +25,25 @@ pub(crate) struct Proc {
 /// function has a row here when the frontend implements it, and not when
 /// it only runs through the engine.
 const NATIVE: &[u32] = &[
-    384, // array_to_string
-    395, // array_to_string
-    598, // abbrev
-    599, // abbrev
-    605, // set_masklen
-    635, // set_masklen
-    668, // bpchar
-    669, // varchar
-    683, // network
-    696, // netmask
-    697, // masklen
-    698, // broadcast
-    699, // host
-    711, // family
-    730, // text
-    927, // network_sub
-    928, // network_subeq
-    929, // network_sup
-    930, // network_supeq
+    384,  // array_to_string
+    395,  // array_to_string
+    598,  // abbrev
+    599,  // abbrev
+    605,  // set_masklen
+    635,  // set_masklen
+    668,  // bpchar
+    669,  // varchar
+    683,  // network
+    696,  // netmask
+    697,  // masklen
+    698,  // broadcast
+    699,  // host
+    711,  // family
+    730,  // text
+    927,  // network_sub
+    928,  // network_subeq
+    929,  // network_sup
+    930,  // network_supeq
     1081, // format_type
     1282, // quote_ident
     1299, // now
