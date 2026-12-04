@@ -440,6 +440,11 @@ where
     let some_fk_cols_are_virtual = child_positions
         .iter()
         .any(|&pos| child_tbl.columns()[pos].is_virtual_generated());
+    let parent_tbl = resolver
+        .with_schema(database_id, |s| {
+            s.get_btree_table(fk_ref.fk.parent_namespace, fk_ref.fk.parent_table.as_str())
+        })
+        .expect("parent btree");
 
     let ccur = open_read_table(program, child_tbl, database_id);
     let done = program.allocate_label();
@@ -486,10 +491,17 @@ where
             reg: tmp,
             target_pc: next_row,
         });
+        let child_value = emit_child_key_for_comparison(
+            program,
+            &child_tbl.columns()[pos],
+            &parent_tbl.columns()[fk_ref.parent_pos[i]],
+            tmp,
+            resolver,
+        )?;
 
         let cont = program.allocate_label();
         program.emit_insn(Insn::Eq {
-            lhs: tmp,
+            lhs: child_value,
             rhs: parent_key_start + i,
             target_pc: cont,
             flags: CmpInsFlags::default().with_affinity(fk_ref.key_affinities[i]),
@@ -854,6 +866,23 @@ pub(super) fn child_index_for_fk(
 ) -> Option<Arc<Index>> {
     let child_cols = &fk_ref.fk.child_columns;
     resolver.with_schema(database_id, |s| {
+        // An index orders a child key by its own type, so it cannot find the
+        // keys that the dialect compares after a cast to another type.
+        let parent_tbl =
+            s.get_btree_table(fk_ref.fk.parent_namespace, fk_ref.fk.parent_table.as_str())?;
+        let casts_a_child_key = fk_ref.child_pos.iter().zip(fk_ref.parent_pos.iter()).any(
+            |(&child_pos, &parent_pos)| {
+                child_key_cast(
+                    &fk_ref.child_table.columns()[child_pos],
+                    &parent_tbl.columns()[parent_pos],
+                    resolver,
+                )
+                .is_some()
+            },
+        );
+        if casts_a_child_key {
+            return None;
+        }
         s.get_indices(fk_ref.child_namespace, fk_ref.child_table.name.as_str())
             .find(|ix| {
                 ix.where_clause.is_none()
