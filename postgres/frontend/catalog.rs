@@ -9,12 +9,12 @@ use std::fmt::{self, Debug, Display, Formatter};
 use std::marker::PhantomData;
 use std::sync::Arc;
 use turso_core::ast::{self, RefAct, SortOrder};
-use turso_core::schema::RelationKind;
+use turso_core::schema::{ForeignKeyTargetProblem, RelationKind};
 use turso_core::{
     dialect::{
         call_builtin_scalar, identity_table_sql_marker, split_identity_table_sql_marker,
-        ClauseKind, DropColumnInTableForeignKey, ExistsQuery, ResultAliases, ScalarFuncContext,
-        Visibility, POSTGRES_TABLE_SQL_PREFIX,
+        ClauseKind, DropColumnInTableForeignKey, ExistsQuery, ForeignKeyColumnCountCheck,
+        ResultAliases, ScalarFuncContext, Visibility, POSTGRES_TABLE_SQL_PREFIX,
     },
     namespace::mangle_name,
     native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule},
@@ -32,13 +32,17 @@ use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
 use turso_pg_catalog::{CatalogTable, PgDescription, PgEnum};
 use turso_pg_parser::quote_identifier;
 use turso_pg_parser::sqlstate::{
-    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR, SQLSTATE_UNDEFINED_TABLE,
+    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR,
+    SQLSTATE_INVALID_FOREIGN_KEY, SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_OBJECT,
+    SQLSTATE_UNDEFINED_TABLE, SQLSTATE_WRONG_OBJECT_TYPE,
 };
 
-use crate::error::{sql_parse_error, sqlstate_error};
+use crate::error::{not_supported, sql_parse_error, sqlstate_error};
 
 use turso_pg_parser::translator::BOOTSTRAP_SUPERUSER_NAME;
-pub use turso_pg_parser::translator::{is_catalog_table_name, is_catalog_view_name};
+pub use turso_pg_parser::translator::{
+    is_catalog_relation_name, is_catalog_table_name, is_catalog_view_name,
+};
 use turso_pg_parser::translator::{PG_CLASS_OID, PG_NAMESPACE_OID};
 
 /// PostgreSQL uses OID zero when no object is referenced.
@@ -584,6 +588,10 @@ impl Dialect for PostgresDialect {
         DropColumnInTableForeignKey::DropConstraint
     }
 
+    fn foreign_key_column_count_check(&self) -> ForeignKeyColumnCountCheck {
+        ForeignKeyColumnCountCheck::AfterTargetLookup
+    }
+
     fn mod_of_integers_is_integer(&self) -> bool {
         true
     }
@@ -674,6 +682,84 @@ impl DialectChecks for PostgresDialect {
         column_type: &turso_core::dialect::TypeRef,
     ) -> Result<()> {
         crate::cast_planning::check_column_default(column_name, source, column_type)
+    }
+
+    fn check_foreign_key_target<'a>(
+        &self,
+        problem: &dyn Fn() -> Option<ForeignKeyTargetProblem<'a>>,
+    ) -> Result<()> {
+        let Some(problem) = problem() else {
+            return Ok(());
+        };
+        Err(match problem {
+            ForeignKeyTargetProblem::MissingRelation { relation } => sqlstate_error(
+                SQLSTATE_UNDEFINED_TABLE,
+                format!("relation \"{relation}\" does not exist"),
+                None,
+            ),
+            // FIXME(pg-catalog): PostgreSQL refuses a foreign key to a table
+            // of pg_catalog with 42501, because it is a system catalog, and to
+            // a view of pg_catalog with 42809, because it checks the relation
+            // kind first (ATAddForeignKeyConstraint). This code tells the two
+            // apart by name. It sees them only as virtual tables, because
+            // tursopg serves every catalog either as a virtual table or
+            // through a virtual table overlay, so a catalog stored as a plain
+            // B-tree table without an overlay would not be refused. A lookup
+            // of the relnamespace and relkind of the referenced relation in
+            // pg_class would replace it.
+            ForeignKeyTargetProblem::VirtualTable { table }
+                if is_catalog_relation_name(table) && !is_catalog_view_name(table) =>
+            {
+                sqlstate_error(
+                    SQLSTATE_INSUFFICIENT_PRIVILEGE,
+                    format!("permission denied: \"{table}\" is a system catalog"),
+                    None,
+                )
+            }
+            ForeignKeyTargetProblem::ViewOrSequence { relation }
+            | ForeignKeyTargetProblem::VirtualTable { table: relation } => sqlstate_error(
+                SQLSTATE_WRONG_OBJECT_TYPE,
+                format!("referenced relation \"{relation}\" is not a table"),
+                None,
+            ),
+            // PostgreSQL fails to open an index as a table before it checks
+            // the relation kind.
+            ForeignKeyTargetProblem::Index { index } => sqlstate_error(
+                SQLSTATE_WRONG_OBJECT_TYPE,
+                format!("cannot open relation \"{index}\""),
+                Some("This operation is not supported for indexes.".to_owned()),
+            ),
+            ForeignKeyTargetProblem::NoPrimaryKey { table } => sqlstate_error(
+                SQLSTATE_UNDEFINED_OBJECT,
+                format!("there is no primary key for referenced table \"{table}\""),
+                None,
+            ),
+            ForeignKeyTargetProblem::MissingColumn { column } => sqlstate_error(
+                SQLSTATE_UNDEFINED_COLUMN,
+                format!("column \"{column}\" referenced in foreign key constraint does not exist"),
+                None,
+            ),
+            ForeignKeyTargetProblem::RepeatedColumn => sqlstate_error(
+                SQLSTATE_INVALID_FOREIGN_KEY,
+                "foreign key referenced-columns list must not contain duplicates",
+                None,
+            ),
+            ForeignKeyTargetProblem::ColumnCountMismatch => sqlstate_error(
+                SQLSTATE_INVALID_FOREIGN_KEY,
+                "number of referencing and referenced columns for foreign key disagree",
+                None,
+            ),
+            ForeignKeyTargetProblem::ColumnsInOtherOrder { table } => not_supported(format!(
+                "a foreign key that references the columns of a unique constraint of table \"{table}\" in another order than the constraint"
+            )),
+            ForeignKeyTargetProblem::NoMatchingUniqueKey { table } => sqlstate_error(
+                SQLSTATE_INVALID_FOREIGN_KEY,
+                format!(
+                    "there is no unique constraint matching given keys for referenced table \"{table}\""
+                ),
+                None,
+            ),
+        })
     }
 }
 

@@ -10,8 +10,11 @@ pub(crate) use sqlite_schema_rows::{
 
 use crate::dialect::{
     AutomaticIndex, CatalogCmd, CmdContext, CreateSchema, CreateTable, CreateType,
-    CreateVirtualTable, DropSchema, DropTable, DropType, EnumLabelChange, TableText,
+    CreateVirtualTable, DropSchema, DropTable, DropType, EnumLabelChange,
+    ForeignKeyColumnCountCheck, TableText,
 };
+use std::collections::BTreeSet;
+
 use crate::sync::Arc;
 use crate::LimboError;
 
@@ -22,8 +25,9 @@ use crate::namespace::{NamespaceId, NamespaceRef};
 
 use crate::schema::{
     create_table, translate_ident_to_string_literal, type_registry_key, BTreeCharacteristics,
-    BTreeTable, ColDef, Column, ConstraintPlacement, Schema, SchemaObjectType, StructDef, Table,
-    Type, TypeDef, TypeDefKind, UnionDef, SQLITE_SEQUENCE_TABLE_NAME, TURSO_TYPES_TABLE_NAME,
+    BTreeTable, ColDef, Column, ConstraintPlacement, ForeignKey, ForeignKeyTargetProblem,
+    RelationKind, Schema, SchemaObjectType, StructDef, Table, Type, TypeDef, TypeDefKind, UnionDef,
+    SQLITE_SEQUENCE_TABLE_NAME, TURSO_TYPES_TABLE_NAME,
 };
 use crate::stats::STATS_TABLE;
 use crate::storage::pager::CreateBTreeFlags;
@@ -711,7 +715,13 @@ fn validate(
             check_column_type(c, table_name, is_strict, resolver.schema())?;
         }
 
-        let mut table = create_table(table_name, body, 0, resolver.dialect.supports_namespaces())?;
+        let mut table = create_table(
+            table_name,
+            body,
+            0,
+            resolver.dialect.supports_namespaces(),
+            resolver.dialect.foreign_key_column_count_check(),
+        )?;
         // As in SQLite's sqlite3EndTable, the CHECK constraints are bound
         // first and the generated columns after them.
         let self_table = Table::BTree(Arc::new(table.clone()));
@@ -804,11 +814,218 @@ fn validate(
             }
             table.resolve_custom_types(resolver.schema())?;
             table.check_collates_are_allowed(resolver.schema())?;
+            check_foreign_key_targets(&table, namespace, binder)?;
         }
         table.check_keys_are_not_lossy(resolver.schema())?;
         table.check_stored_columns_have_no_composite_types(resolver.schema())?;
     }
     Ok(())
+}
+
+/// Lets the dialect refuse a foreign key of the new table `table` that
+/// references a table or columns that cannot be its parent key.
+fn check_foreign_key_targets(
+    table: &BTreeTable,
+    namespace: NamespaceRef,
+    binder: &Resolver,
+) -> Result<()> {
+    for fk in &table.foreign_keys {
+        binder
+            .catalog
+            .dialect
+            .checks()
+            .check_foreign_key_target(&|| {
+                foreign_key_target_problem(fk, table, namespace, binder)
+            })?;
+    }
+    Ok(())
+}
+
+/// What is wrong with the table or columns that `fk`, a foreign key of the
+/// new table `table`, references. A foreign key may reference `table` itself.
+fn foreign_key_target_problem<'a>(
+    fk: &'a ForeignKey,
+    table: &BTreeTable,
+    namespace: NamespaceRef,
+    binder: &Resolver,
+) -> Option<ForeignKeyTargetProblem<'a>> {
+    use ForeignKeyTargetProblem::*;
+    let schema = binder.catalog.schema();
+    let parent_table = fk.parent_table.as_str();
+    let references_itself = fk.parent_namespace == namespace.id
+        && fk.parent_table.eq_ignore_ascii_case(table.name.as_str());
+    let existing_parent;
+    let parent = if references_itself {
+        table
+    } else {
+        // relation_kind tells a materialized view from its B-tree table.
+        match schema.relation_kind(fk.parent_namespace, parent_table) {
+            Some(RelationKind::Table) => {
+                // User statements see a table with an overlay as a virtual
+                // table, not as its stored B-tree table.
+                let parent_namespace = NamespaceRef {
+                    database_id: namespace.database_id,
+                    id: fk.parent_namespace,
+                };
+                if binder
+                    .table_overlay(parent_namespace, parent_table)
+                    .is_some()
+                {
+                    return Some(VirtualTable {
+                        table: parent_table,
+                    });
+                }
+                let Some(found) = schema.get_btree_table(fk.parent_namespace, parent_table) else {
+                    return Some(VirtualTable {
+                        table: parent_table,
+                    });
+                };
+                existing_parent = found;
+                existing_parent.as_ref()
+            }
+            Some(RelationKind::Index) => {
+                return Some(Index {
+                    index: parent_table,
+                })
+            }
+            Some(RelationKind::View | RelationKind::MaterializedView | RelationKind::Sequence) => {
+                return Some(ViewOrSequence {
+                    relation: parent_table,
+                });
+            }
+            None => {
+                return Some(MissingRelation {
+                    relation: parent_table,
+                })
+            }
+        }
+    };
+    // The referenced columns as positions in the parent table, in the order
+    // of the foreign key. `get_column` matches names as the engine does.
+    let parent_columns: Vec<usize> = if fk.parent_columns.is_empty() {
+        if parent.primary_key_columns.is_empty() {
+            return Some(NoPrimaryKey {
+                table: parent_table,
+            });
+        }
+        // A new table can name a key column that it does not have, in the
+        // PostgreSQL frontend. A later check of the table reports that.
+        key_column_positions(
+            parent,
+            parent.primary_key_columns.iter().map(|(name, _)| name),
+        )?
+    } else {
+        let mut positions = Vec::with_capacity(fk.parent_columns.len());
+        for name in fk.parent_columns.iter() {
+            let Some((position, _)) = parent.get_column(name) else {
+                return Some(MissingColumn { column: name });
+            };
+            positions.push(position);
+        }
+        positions
+    };
+    let parent_column_set: BTreeSet<usize> = parent_columns.iter().copied().collect();
+    // Only a column list that the foreign key writes is checked for repeats.
+    if !fk.parent_columns.is_empty() && parent_column_set.len() < parent_columns.len() {
+        return Some(RepeatedColumn);
+    }
+    let candidates = parent_key_candidates(parent, references_itself, schema, fk.parent_namespace);
+    // A candidate matches when it has the same columns. The length check keeps
+    // a key that repeats a column, such as (a, a), from matching (a).
+    let mut candidates_with_the_same_columns = candidates
+        .iter()
+        .filter(|candidate| {
+            candidate.columns.len() == parent_columns.len()
+                && candidate.column_set == parent_column_set
+        })
+        .peekable();
+    if candidates_with_the_same_columns.peek().is_none() {
+        return Some(NoMatchingUniqueKey {
+            table: parent_table,
+        });
+    }
+    // PostgreSQL looks for the unique key before it compares the column
+    // counts.
+    if parent_columns.len() != fk.child_columns.len() {
+        return Some(ColumnCountMismatch);
+    }
+    if !candidates_with_the_same_columns.any(|candidate| candidate.columns == parent_columns) {
+        return Some(ColumnsInOtherOrder {
+            table: parent_table,
+        });
+    }
+    None
+}
+
+/// A unique key of a parent table that can be the parent key of a foreign
+/// key: its primary key, a [crate::schema::UniqueSet], or a unique index. The
+/// foreign key check compares its columns by their positions in the table.
+struct ParentKeyCandidate {
+    /// The positions in the order of the key.
+    columns: Vec<usize>,
+    /// The same positions, as a set.
+    column_set: BTreeSet<usize>,
+}
+
+impl ParentKeyCandidate {
+    fn new(columns: Vec<usize>) -> Self {
+        let column_set = columns.iter().copied().collect();
+        Self {
+            columns,
+            column_set,
+        }
+    }
+}
+
+/// The parent key candidates of `table`: its primary key and its unique
+/// constraints, and for a table that exists already, its unique indexes. A
+/// partial index or an index on an expression is not one. A key that names a
+/// column the table does not have is left out; a later check of the table
+/// reports it.
+fn parent_key_candidates(
+    table: &BTreeTable,
+    is_new_table: bool,
+    schema: &Schema,
+    namespace: NamespaceId,
+) -> Vec<ParentKeyCandidate> {
+    let mut candidates = vec![];
+    if !table.primary_key_columns.is_empty() {
+        candidates.extend(
+            key_column_positions(
+                table,
+                table.primary_key_columns.iter().map(|(name, _)| name),
+            )
+            .map(ParentKeyCandidate::new),
+        );
+    }
+    if is_new_table {
+        candidates.extend(table.unique_sets.iter().filter_map(|set| {
+            key_column_positions(table, set.columns.iter().map(|column| &column.name))
+                .map(ParentKeyCandidate::new)
+        }));
+    } else {
+        candidates.extend(
+            schema
+                .get_indices(namespace, table.name.as_str())
+                .filter(|index| index.unique && index.where_clause.is_none())
+                .filter(|index| index.columns.iter().all(|c| c.expression().is_none()))
+                .map(|index| {
+                    ParentKeyCandidate::new(index.columns.iter().map(|c| c.pos_in_table).collect())
+                }),
+        );
+    }
+    candidates
+}
+
+/// The positions of the columns `names` of `table`, or None when `table` has
+/// no column of one of the names.
+fn key_column_positions<'a>(
+    table: &BTreeTable,
+    names: impl Iterator<Item = &'a String>,
+) -> Option<Vec<usize>> {
+    names
+        .map(|name| table.get_column(name).map(|(position, _)| position))
+        .collect()
 }
 
 /// Refuses a column type that a table cannot have. CREATE TABLE, ADD COLUMN
@@ -1109,6 +1326,8 @@ fn emit_ctas_insert(
         body,
         0,
         resolver.catalog.dialect.supports_namespaces(),
+        // CREATE TABLE AS has no foreign keys.
+        ForeignKeyColumnCountCheck::WhenParsed,
     )?);
     // SQLite applies the derived CTAS affinity in MakeRecord. This keeps each
     // stored value consistent with the declared type of the CTAS column.
@@ -1455,6 +1674,7 @@ pub fn translate_create_table(
         &body,
         0,
         resolver.catalog.dialect.supports_namespaces(),
+        resolver.catalog.dialect.foreign_key_column_count_check(),
     )?;
     // FIXME(pg-catalog): HACK. See refuse_timestamp_timestamptz_comparison_in_schema_expr.
     for column in table.columns() {

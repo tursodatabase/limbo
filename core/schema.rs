@@ -134,7 +134,7 @@ use crate::ast::{
     SortOrder, TypeOperator,
 };
 use crate::ast::{Cmd, CreateTableBody, Stmt};
-use crate::dialect::identity_table_sql_marker;
+use crate::dialect::{identity_table_sql_marker, ForeignKeyColumnCountCheck};
 use crate::storage::btree::{BTreeCursor, CursorTrait};
 use crate::sync::Arc;
 use crate::sync::Mutex;
@@ -6715,7 +6715,15 @@ impl BTreeTable {
         root_page: i64,
         supports_namespaces: bool,
     ) -> Result<BTreeTable> {
-        create_table(tbl_name.name.as_str(), body, root_page, supports_namespaces)
+        // CREATE TABLE refused a stored table whose foreign key columns do
+        // not match, so checking them when parsed finds nothing new.
+        create_table(
+            tbl_name.name.as_str(),
+            body,
+            root_page,
+            supports_namespaces,
+            ForeignKeyColumnCountCheck::WhenParsed,
+        )
     }
 
     /// Reconstruct the SQL for the table.
@@ -7590,11 +7598,14 @@ fn constraint_column_collation(expr: &Expr) -> Result<(&Expr, Option<TextCollati
 
 /// `supports_namespaces` says whether the database supports namespaces, so that
 /// a foreign key may name the mangled name of a table of one.
+/// `fk_column_count_check` says when a foreign key whose column lists differ
+/// in length is refused.
 pub fn create_table(
     tbl_name: &str,
     body: &CreateTableBody,
     root_page: i64,
     supports_namespaces: bool,
+    fk_column_count_check: ForeignKeyColumnCountCheck,
 ) -> Result<BTreeTable> {
     let table_name = normalize_ident(tbl_name);
     trace!("Creating table {}", table_name);
@@ -7743,7 +7754,10 @@ pub fn create_table(
                         .try_collect()?;
 
                     // Only check arity if parent columns were explicitly listed
-                    if !parent_columns.is_empty() && child_columns.len() != parent_columns.len() {
+                    if fk_column_count_check == ForeignKeyColumnCountCheck::WhenParsed
+                        && !parent_columns.is_empty()
+                        && child_columns.len() != parent_columns.len()
+                    {
                         crate::bail_parse_error!(
                             "foreign key on \"{}\" has {} child column(s) but {} parent column(s)",
                             tbl_name,
@@ -7958,6 +7972,7 @@ pub fn create_table(
                                 c_def,
                                 column_fk_order,
                                 supports_namespaces,
+                                fk_column_count_check,
                             )?;
                             foreign_keys.try_push(Arc::new(fk))?;
                             column_fk_order += 1;
@@ -8279,6 +8294,7 @@ impl ForeignKey {
         constraint: &ast::NamedColumnConstraint,
         decl_order: usize,
         supports_namespaces: bool,
+        column_count_check: ForeignKeyColumnCountCheck,
     ) -> Result<Self> {
         let ast::ColumnConstraint::ForeignKey {
             clause,
@@ -8287,7 +8303,8 @@ impl ForeignKey {
         else {
             unreachable!("from_column_constraint called with a constraint that is not REFERENCES");
         };
-        if clause.columns.len() > 1 {
+        if column_count_check == ForeignKeyColumnCountCheck::WhenParsed && clause.columns.len() > 1
+        {
             crate::bail_parse_error!(
                 "foreign key on {} should reference only one column of table {}",
                 child_column,
@@ -8340,6 +8357,37 @@ impl ForeignKey {
                 .is_some_and(|(pos, _)| updated_cols.get(pos))
         })
     }
+}
+
+/// What is wrong with the table or columns that a foreign key references.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForeignKeyTargetProblem<'a> {
+    /// No relation of any kind has the referenced name.
+    MissingRelation { relation: &'a str },
+    /// The referenced relation is a view, a materialized view or a sequence.
+    ViewOrSequence { relation: &'a str },
+    /// The referenced relation is an index.
+    Index { index: &'a str },
+    /// The referenced table is a virtual table, or a stored table read
+    /// through a virtual table overlay, so it has no plain B-tree to find
+    /// parent rows in.
+    VirtualTable { table: &'a str },
+    /// The foreign key names no referenced columns, and the referenced
+    /// table has no primary key.
+    NoPrimaryKey { table: &'a str },
+    /// A referenced column does not exist.
+    MissingColumn { column: &'a str },
+    /// The foreign key names a referenced column more than once.
+    RepeatedColumn,
+    /// The foreign key has a different number of columns than it references.
+    ColumnCountMismatch,
+    /// No primary key, unique constraint or unique index of the referenced
+    /// table has exactly the referenced columns. The table may have other
+    /// unique keys.
+    NoMatchingUniqueKey { table: &'a str },
+    /// A unique key of the referenced table has the referenced columns, but
+    /// only in another order, which foreign key enforcement cannot use.
+    ColumnsInOtherOrder { table: &'a str },
 }
 
 /// A single resolved foreign key where `parent_table == target`.

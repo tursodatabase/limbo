@@ -6,6 +6,7 @@
 
 use crate::ast;
 use crate::dialect::{CastSource, Dialect, DialectChecks, TypeRef};
+use crate::schema::ForeignKeyTargetProblem;
 use crate::sync::Arc;
 use crate::{LimboError, Result};
 use std::ops::Range;
@@ -67,6 +68,13 @@ impl DialectChecks for DialectThatCannotParse {
         _column_name: &str,
         _source: &dyn Fn() -> CastSource,
         _column_type: &TypeRef,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_foreign_key_target<'a>(
+        &self,
+        _problem: &dyn Fn() -> Option<ForeignKeyTargetProblem<'a>>,
     ) -> Result<()> {
         Ok(())
     }

@@ -945,6 +945,12 @@ pub trait Dialect: Send + Sync + 'static {
     fn converts_values_before_not_null(&self) -> bool {
         false
     }
+
+    /// When CREATE TABLE refuses a foreign key that has a different number
+    /// of columns than the column list after `REFERENCES`.
+    fn foreign_key_column_count_check(&self) -> ForeignKeyColumnCountCheck {
+        ForeignKeyColumnCountCheck::WhenParsed
+    }
 }
 
 /// The message of the default [Dialect::undefined_operator_error].
@@ -1196,6 +1202,19 @@ pub enum DropColumnInTableForeignKey {
     Refuse,
     /// The constraint goes away with the column, as in PostgreSQL.
     DropConstraint,
+}
+
+/// When CREATE TABLE refuses a foreign key that has a different number of
+/// columns than the column list after `REFERENCES`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForeignKeyColumnCountCheck {
+    /// When the foreign key is parsed, before the referenced table is
+    /// looked up, as in SQLite.
+    WhenParsed,
+    /// As [crate::schema::ForeignKeyTargetProblem::ColumnCountMismatch], after the
+    /// referenced table, its columns and its unique key are looked up, as in
+    /// PostgreSQL.
+    AfterTargetLookup,
 }
 
 /// Refuses table SQL stored by the PostgreSQL frontend. The SQL comment that
