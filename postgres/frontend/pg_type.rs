@@ -511,7 +511,7 @@ fn only_postgres_has_type(typname: &str) -> bool {
 }
 
 /// FIXME(pg-catalog): These are the types of `pg_catalog` in PostgreSQL 18 that have no row in `BUILT_IN_TYPES`, so that a name of one is refused as not supported and not as a type that does not exist. A name leaves this list when its type gets a row.
-const TYPES_ONLY_POSTGRES_HAS: [&str; 74] = [
+const TYPES_ONLY_POSTGRES_HAS: [&str; 73] = [
     "timetz",
     "point",
     "lseg",
@@ -565,7 +565,6 @@ const TYPES_ONLY_POSTGRES_HAS: [&str; 74] = [
     "record",
     "cstring",
     "any",
-    "void",
     "trigger",
     "language_handler",
     "internal",
