@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 pub mod cmdtag;
 pub mod copy;
 mod create_function;
