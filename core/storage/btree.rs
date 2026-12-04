@@ -956,6 +956,11 @@ pub struct BTreeCursor {
     noted_payload: NotedPayload,
     /// Information about the index key structure (sort order, collation, etc)
     pub index_info: Option<Arc<IndexInfo>>,
+    /// True when the cursor does not know if its b-tree is a table or an index b-tree, as for
+    /// the cursors that destroy, clear or dump a b-tree. Then [PageStack] checks each page
+    /// against the root page and not against the kind of the cursor. See
+    /// [Self::expected_kind_is_index].
+    any_kind: bool,
     /// Maintain count of the number of records in the btree. Used for the `Count` opcode
     count: usize,
     /// Stores the cursor context before rebalancing so that a seek can be done later
@@ -1335,6 +1340,16 @@ impl BTreeCursor {
         Self::new_with_index_info(pager, root_page, num_columns, None)
     }
 
+    /// Makes a cursor for a b-tree that can be a table or an index b-tree, for an operation
+    /// that does not use the keys, such as destroy, clear or dump. The cursor does not check
+    /// the kind of the root page, but each other page must be of the kind of the root page.
+    pub fn new_any_kind(pager: Arc<Pager>, root_page: i64, num_columns: usize) -> Self {
+        let mut cursor = Self::new(pager, root_page, num_columns);
+        cursor.any_kind = true;
+        cursor.stack.expected_kind_is_index = None;
+        cursor
+    }
+
     fn new_with_index_info(
         pager: Arc<Pager>,
         root_page: i64,
@@ -1360,6 +1375,7 @@ impl BTreeCursor {
             overflow_state: OverflowState::Start,
             stack: PageStack {
                 usable_space,
+                expected_kind_is_index: Some(index_info.is_some()),
                 current_page: -1,
                 node_states: [BTreeNodeState::default(); BTCURSOR_MAX_DEPTH + 1],
                 stack: std::mem::ManuallyDrop::new([const { None }; BTCURSOR_MAX_DEPTH + 1]),
@@ -1367,6 +1383,7 @@ impl BTreeCursor {
             reusable_immutable_record: None,
             noted_payload: NotedPayload::NONE,
             index_info,
+            any_kind: false,
             count: 0,
             context: None,
             valid_state,
@@ -2084,6 +2101,11 @@ impl BTreeCursor {
         self.seek_state = CursorSeekState::Start;
         self.going_upwards = false;
         tracing::trace!(root_page = self.root_page);
+        // Like moveToRoot in SQLite, the root page must be of the kind of the cursor. A corrupt
+        // schema can give a table cursor the root page of an index, or the reverse. The stack
+        // checks the root when it is loaded, in push or in check_top. The kind is set here
+        // because a caller can set index_info after it makes the cursor.
+        self.stack.expected_kind_is_index = self.expected_kind_is_index();
         // The stack still holds the pinned root page from the last descent
         // unless the cursor was invalidated, which clears the stack. Keep it
         // and drop the pages below it, like SQLite's moveToRoot, instead of
@@ -2096,6 +2118,16 @@ impl BTreeCursor {
         self.stack.clear();
         self.stack.push(mem_page)?;
         Ok(IOResult::Done(c))
+    }
+
+    /// The kind of b-tree that the root page must have: `Some(true)` for an index b-tree,
+    /// `Some(false)` for a table b-tree and `None` when the cursor accepts both.
+    fn expected_kind_is_index(&self) -> Option<bool> {
+        if self.any_kind {
+            None
+        } else {
+            Some(self.index_info.is_some())
+        }
     }
 
     /// Move the cursor to the rightmost record in the btree.
@@ -2167,24 +2199,15 @@ impl BTreeCursor {
     fn tablebtree_move_to(&mut self, rowid: i64, seek_op: SeekOp) -> IOResultOr<()> {
         loop {
             self.stack.check_top()?;
-            let (old_top_idx, is_index, is_leaf, cell_count) = {
+            let (old_top_idx, is_leaf, cell_count) = {
                 let page = self.stack.top_ref();
                 let contents = page.get_contents();
                 (
                     self.stack.current(),
-                    page.is_index()?,
                     contents.is_leaf(),
                     contents.cell_count(),
                 )
             };
-            // check_top makes a child page of the same kind as its parent,
-            // but a corrupt schema can give this seek the root page of a
-            // b-tree of the other kind.
-            crate::assert_or_bail_corrupt!(
-                !is_index,
-                "table seek reached page {} of the other b-tree kind",
-                self.stack.top_ref().get().id()
-            );
 
             if is_leaf {
                 self.seek_state = CursorSeekState::FoundLeaf { eq_seen: false };
@@ -2409,24 +2432,15 @@ impl BTreeCursor {
 
         loop {
             self.stack.check_top()?;
-            let (old_top_idx, is_index, is_leaf, cell_count) = {
+            let (old_top_idx, is_leaf, cell_count) = {
                 let page = self.stack.top_ref();
                 let contents = page.get_contents();
                 (
                     self.stack.current(),
-                    page.is_index()?,
                     contents.is_leaf(),
                     contents.cell_count(),
                 )
             };
-            // check_top makes a child page of the same kind as its parent,
-            // but a corrupt schema can give this seek the root page of a
-            // b-tree of the other kind.
-            crate::assert_or_bail_corrupt!(
-                is_index,
-                "index seek reached page {} of the other b-tree kind",
-                self.stack.top_ref().get().id()
-            );
 
             if is_leaf {
                 let eq_seen = match &self.seek_state {
@@ -9515,6 +9529,10 @@ struct PageStack {
     /// The usable space of a page. [check_btree_page_header] checks that the
     /// cell pointer array and the cell content area fit inside it.
     usable_space: usize,
+    /// The kind of each page on the stack: `Some(true)` for an index b-tree and `Some(false)`
+    /// for a table b-tree. `None` means that the root page decides the kind. See
+    /// [Self::check_page].
+    expected_kind_is_index: Option<bool>,
 }
 
 impl PageStack {
@@ -9541,10 +9559,7 @@ impl PageStack {
         // when the cursor first reads it.
         let header_checked = page.is_loaded();
         if header_checked {
-            let parent = self.stack[..(self.current_page + 1) as usize]
-                .last()
-                .and_then(|parent| parent.as_ref());
-            check_btree_page_header(&page, parent, self.usable_space)?;
+            self.check_page(&page, (self.current_page + 1) as usize)?;
         }
         self.populate_parent_cell_count();
         self.current_page += 1;
@@ -9615,12 +9630,38 @@ impl PageStack {
         if self.node_states[current].header_checked {
             return Ok(());
         }
-        let page = self.stack[current].as_ref().unwrap();
-        let parent = current
-            .checked_sub(1)
-            .and_then(|level| self.stack[level].as_ref());
-        check_btree_page_header(page, parent, self.usable_space)?;
+        self.check_page(self.stack[current].as_ref().unwrap(), current)?;
         self.node_states[current].header_checked = true;
+        Ok(())
+    }
+
+    /// Checks a loaded page that is, or will be, at `level` of the stack: its header with
+    /// [check_btree_page_header], and its b-tree kind. Each page must be of the kind of the
+    /// cursor, or of the kind of the root page when the cursor accepts both kinds. A child of
+    /// the other kind than its parent is not possible in a valid file, and the cursor would
+    /// read its cells as the wrong cell type.
+    #[inline(always)]
+    fn check_page(&self, page: &PageRef, level: usize) -> Result<()> {
+        check_btree_page_header(page, self.usable_space)?;
+        let is_index = page.is_index()?;
+        let expected = match self.expected_kind_is_index {
+            Some(expected) => Some(expected),
+            None if level > 0 => match self.stack[0].as_ref() {
+                Some(root) => Some(root.is_index()?),
+                None => None,
+            },
+            None => None,
+        };
+        if let Some(expected) = expected {
+            if unlikely(is_index != expected) {
+                crate::bail_corrupt_error!(
+                    "page {} at depth {level} is a {} page in {} b-tree",
+                    page.get().id(),
+                    if is_index { "index" } else { "table" },
+                    if expected { "an index" } else { "a table" }
+                );
+            }
+        }
         Ok(())
     }
 
@@ -9804,26 +9845,13 @@ impl Drop for PageStack {
 /// Checks the header of a b-tree page that a cursor moves to, as
 /// btreeInitPage in SQLite does. The page accessors trust the page type, the
 /// cell count and the start of the cell content area, so a corrupt file must
-/// give an error here and not make an accessor panic. `parent` is the page
-/// above it on the stack: a child page must be of the same kind as its
-/// parent, table or index. The cells are not checked here, so that the check
-/// costs a few reads for each page that the cursor moves to.
-fn check_btree_page_header(
-    page: &PageRef,
-    parent: Option<&PageRef>,
-    usable_space: usize,
-) -> Result<()> {
+/// give an error here and not make an accessor panic. The cells are not
+/// checked here, so that the check costs a few reads for each page that the
+/// cursor moves to.
+fn check_btree_page_header(page: &PageRef, usable_space: usize) -> Result<()> {
     let page_id = page.get().id();
     let contents = page.get_contents();
-    let page_type = contents.page_type()?;
-    if let Some(parent) = parent {
-        let is_index = matches!(page_type, PageType::IndexInterior | PageType::IndexLeaf);
-        crate::assert_or_bail_corrupt!(
-            is_index == parent.is_index()?,
-            "page {page_id} of type {page_type:?} is a child of page {} of the other b-tree kind",
-            parent.get().id()
-        );
-    }
+    contents.page_type()?;
     let cell_pointer_array_end = contents.unallocated_region_start();
     crate::assert_or_bail_corrupt!(
         cell_pointer_array_end <= usable_space,
