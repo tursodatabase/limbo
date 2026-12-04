@@ -88,6 +88,8 @@ pub struct DatabaseOpts {
     /// yet has its journal mode switched during open; read-only opens cannot
     /// write the conversion and keep the current mode.
     pub enable_mvcc: bool,
+    /// Use this database as a source for native MVCC replication.
+    pub enable_mvcc_replication: bool,
     pub enable_experimental_mvcc_passive_checkpoint: bool,
     pub unsafe_testing: bool,
     pub(crate) enable_load_extension: bool,
@@ -136,6 +138,14 @@ impl DatabaseOpts {
 
     pub fn with_mvcc(mut self, enable: bool) -> Self {
         self.enable_mvcc = enable;
+        self
+    }
+
+    /// Open in MVCC mode and keep that mode for the lifetime of the shared
+    /// database. Enables native checkpoint capture, log reads and explicit log
+    /// sync. Close every handle before enabling this on an already-open database.
+    pub fn with_mvcc_replication(mut self, enable: bool) -> Self {
+        self.enable_mvcc_replication = enable;
         self
     }
 
@@ -1151,6 +1161,11 @@ impl Database {
         opts: DatabaseOpts,
         has_external_page_codec: bool,
     ) -> Result<()> {
+        if has_external_page_codec && opts.enable_mvcc_replication {
+            return Err(LimboError::InvalidArgument(
+                "external page codecs are not supported with MVCC replication".into(),
+            ));
+        }
         if has_external_page_codec && opts.enable_multiprocess_wal {
             return Err(LimboError::InvalidArgument(
                 "external page codecs are not supported with experimental multiprocess WAL"
@@ -1160,7 +1175,25 @@ impl Database {
         Ok(())
     }
 
-    fn validate_open_options(options: &OpenOptions) -> Result<()> {
+    fn validate_replication_options(path: &str, options: &OpenOptions) -> Result<()> {
+        if is_memory_like(path)
+            || options
+                .flags
+                .intersects(OpenFlags::ReadOnly | OpenFlags::NoLock)
+            || options.db_opts.enable_multiprocess_wal
+            || options.db_opts.enable_experimental_mvcc_passive_checkpoint
+        {
+            return Err(LimboError::InvalidArgument(
+                "MVCC replication requires a writable, locked database file with exclusive-process blocking checkpoints".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_open_options(path: &str, options: &OpenOptions) -> Result<()> {
+        if options.db_opts.enable_mvcc_replication {
+            Self::validate_replication_options(path, options)?;
+        }
         Self::validate_external_page_codec_options(options.db_opts, options.page_codec.is_some())?;
         if options.encryption.is_some() && options.page_codec.is_some() {
             return Err(LimboError::InvalidArgument(
@@ -1295,13 +1328,7 @@ impl Database {
     /// Returns the cached Database if found, with encryption validation.
     /// This avoids opening a file (and acquiring a file lock) when the
     /// database is already open in this process.
-    fn lookup_in_registry(
-        path: &str,
-        encryption_opts: &Option<EncryptionOpts>,
-        dialect: &dyn Dialect,
-        page_codec: Option<&dyn PageCodec>,
-        requested_page_size: Option<PageSize>,
-    ) -> Result<Option<Arc<Database>>> {
+    fn lookup_in_registry(path: &str, options: &OpenOptions) -> Result<Option<Arc<Database>>> {
         if is_memory_like(path) {
             return Ok(None);
         }
@@ -1320,13 +1347,23 @@ impl Database {
         };
         drop(registry);
 
-        db.validate_encryption_options(encryption_opts.as_ref())?;
-        db.validate_page_codec(page_codec)?;
-
-        Self::check_registry_dialect(&db, dialect)?;
-        db.validate_requested_page_size(requested_page_size)?;
-
+        db.validate_registry_options(options)?;
         Ok(Some(db))
+    }
+
+    fn validate_registry_options(&self, options: &OpenOptions) -> Result<()> {
+        self.validate_encryption_options(options.encryption.as_ref())?;
+        self.validate_page_codec(options.page_codec.as_deref())?;
+        Self::check_registry_dialect(self, options.dialect.as_ref())?;
+        self.validate_requested_page_size(options.page_size)?;
+        if self.opts.enable_mvcc_replication {
+            Self::validate_replication_options(&self.path, options)?;
+        } else if options.db_opts.enable_mvcc_replication {
+            return Err(LimboError::InvalidArgument(
+                "database is already open without MVCC replication; close it before enabling replication".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn validate_encryption_options(&self, options: Option<&EncryptionOpts>) -> Result<()> {
@@ -1428,13 +1465,7 @@ impl Database {
         // Check the registry before opening the file to avoid acquiring a file
         // lock that would conflict with an already-open Database in this process.
         if use_registry {
-            if let Some(db) = Self::lookup_in_registry(
-                path,
-                &options.encryption,
-                options.dialect.as_ref(),
-                options.page_codec.as_deref(),
-                options.page_size,
-            )? {
+            if let Some(db) = Self::lookup_in_registry(path, options)? {
                 if options.durable_storage.is_some() && db.durable_storage.is_none() {
                     return Err(LimboError::InvalidArgument(
                         "database already open without custom durable storage; \
@@ -1519,7 +1550,7 @@ impl Database {
         // otherwise return the cached default-WAL instance and silently ignore
         // the custom wal_path before open_async runs its own check.
         Self::reject_wal_path_for_registry_open(&options)?;
-        Self::validate_open_options(&options)?;
+        Self::validate_open_options(path, &options)?;
         if options.storage.is_none() {
             if let Some(db) = Self::resolve_default_storage(&io, path, &mut options, true)? {
                 return Ok(db);
@@ -1558,7 +1589,7 @@ impl Database {
         options: &OpenOptions,
     ) -> IOResultOr<Arc<Database>> {
         Self::reject_wal_path_for_registry_open(options)?;
-        Self::validate_open_options(options)?;
+        Self::validate_open_options(path, options)?;
         let Some(storage) = options.storage.clone() else {
             return Err(LimboError::InvalidArgument(
                 "OpenOptions::storage is required for Database::open_async".to_string(),
@@ -1592,10 +1623,7 @@ impl Database {
                             drop(registry);
                             tracing::debug!("took database {path:?} from the registry");
 
-                            db.validate_encryption_options(options.encryption.as_ref())?;
-                            db.validate_page_codec(options.page_codec.as_deref())?;
-                            Self::check_registry_dialect(&db, options.dialect.as_ref())?;
-                            db.validate_requested_page_size(options.page_size)?;
+                            db.validate_registry_options(options)?;
                             return Ok(IOResult::Done(db));
                         }
                         // Weak ref expired — treat as absent, fall through to insert Opening.
@@ -1668,7 +1696,7 @@ impl Database {
     /// production code uses the registry-aware [`Database::open`].
     #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
     pub fn do_open(io: Arc<dyn IO>, path: &str, mut options: OpenOptions) -> Result<Arc<Database>> {
-        Self::validate_open_options(&options)?;
+        Self::validate_open_options(path, &options)?;
         if options.storage.is_none() {
             // `use_registry = false`: the raw path never consults the registry,
             // so this only opens the file and never returns a cached Database.
@@ -1696,7 +1724,7 @@ impl Database {
         path: &str,
         options: &OpenOptions,
     ) -> IOResultOr<Arc<Database>> {
-        Self::validate_open_options(options)?;
+        Self::validate_open_options(path, options)?;
         let Some(storage) = options.storage.clone() else {
             return Err(LimboError::InvalidArgument(
                 "OpenOptions::storage is required for Database::do_open_async".to_string(),
@@ -1969,7 +1997,7 @@ impl Database {
                     // the MvStore before it finishes, so `get_mv_store()` alone
                     // would route a resumed open into the bootstrap arm.
                     if state.mvcc_convert_stmt.is_some()
-                        || (db.opts.enable_mvcc
+                        || ((db.opts.enable_mvcc || db.opts.enable_mvcc_replication)
                             && db.get_mv_store().is_none()
                             && !db.open_flags.contains(OpenFlags::ReadOnly))
                     {
