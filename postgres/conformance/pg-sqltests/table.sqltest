@@ -311,6 +311,11 @@ expect {
     1|2|3
 }
 
+test table-check-cast-to-unknown-type-fails {
+    CREATE TABLE t (a text CHECK (CAST(a AS nosuchtype) > 0));
+}
+expect error {}
+
 test table-delete-row-with-numeric-expression-index {
     CREATE TABLE prices (id int PRIMARY KEY, val numeric(10,2));
     CREATE INDEX prices_doubled ON prices ((val * 2));

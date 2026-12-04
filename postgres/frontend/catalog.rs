@@ -85,6 +85,10 @@ impl Dialect for PostgresDialect {
         true
     }
 
+    fn casts_to_any_type_name(&self) -> bool {
+        false
+    }
+
     fn parse(&self, sql: &str) -> Result<(Option<turso_core::ast::Cmd>, usize)> {
         // Engine-generated helper statements and pragmas are canonical SQLite
         // text that pg_query rejects, so anything the PostgreSQL parser cannot
