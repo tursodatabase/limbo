@@ -977,7 +977,7 @@ fn check_comparable(
     if allow_timestamp_with_timestamptz && timestamp_compared_with_timestamptz(&x, &y) {
         return Ok(());
     }
-    if same_type_def(&x, &y) {
+    if same_type_def(&x, &y) || x.is_storage_class_type() || y.is_storage_class_type() {
         return Ok(());
     }
     if dialect_casts_to_compare(dialect, &x, &y) {
