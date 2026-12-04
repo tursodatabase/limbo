@@ -36,9 +36,9 @@ pub(crate) use byte_char::{char_from_int4, char_input, char_text, char_to_int4};
 pub(crate) use bytea_functions::{bytea_to_int, int_to_bytea, register_bytea_functions};
 pub(crate) use datetime::{
     date_out_of_range, date_text, date_to_timestamp, register_date_operator_functions,
-    timestamp_from_unix, timestamp_json_text, timestamp_out_of_range, timestamp_plus_interval,
-    timestamp_text, timestamp_to_date, timestamptz_json_text, timestamptz_text, truncate_timestamp,
-    DateOperator,
+    time_out_of_range, time_text, timestamp_from_unix, timestamp_json_text, timestamp_out_of_range,
+    timestamp_plus_interval, timestamp_text, timestamp_to_date, timestamp_to_time,
+    timestamptz_json_text, timestamptz_text, truncate_timestamp, DateOperator,
 };
 pub(crate) use float::convert_float;
 pub(crate) use float_operators::{register_float_operator_functions, FloatOperator, FloatType};
@@ -267,7 +267,7 @@ macro_rules! built_in_types {
 /// another type without reading its text, such as point, xml or money, and a
 /// type that it refuses as the type of a column, such as interval or time,
 /// has no row.
-pub(crate) static BUILT_IN_TYPES: [BuiltInType; 35] = built_in_types! {
+pub(crate) static BUILT_IN_TYPES: [BuiltInType; 36] = built_in_types! {
     (16, "bool", "B", true, 1, true, "c", "p", 1000, ",", Support::Registered(&boolean::Boolean), InformationSchemaFacts::None),
     (17, "bytea", "U", false, -1, false, "i", "x", 1001, ",", Support::Registered(&bytea::Bytea), InformationSchemaFacts::None),
     (18, "char", "Z", false, 1, true, "c", "p", 1002, ",", Support::Registered(&byte_char::ByteChar), InformationSchemaFacts::None),
@@ -293,6 +293,8 @@ pub(crate) static BUILT_IN_TYPES: [BuiltInType; 35] = built_in_types! {
     (1043, "varchar", "S", false, -1, false, "i", "x", 1015, ",", Support::Registered(&Varchar), InformationSchemaFacts::CharacterWithLength),
     // FIXME(registered-types): date has no array yet: `date[]` is refused, so typarray is 0 and not the 1182 of PostgreSQL.
     (1082, "date", "D", false, 4, true, "i", "p", 0, ",", Support::Registered(&datetime::DateTime::Date), InformationSchemaFacts::Date),
+    // FIXME(registered-types): time has no array yet: `time[]` is refused, so typarray is 0 and not the 1183 of PostgreSQL.
+    (1083, "time", "D", false, 8, true, "d", "p", 0, ",", Support::Registered(&datetime::DateTime::Time), InformationSchemaFacts::Timestamp),
     // FIXME(registered-types): timestamp has no array yet: `timestamp[]` is refused, so typarray is 0 and not the 1115 of PostgreSQL.
     (1114, "timestamp", "D", false, 8, true, "d", "p", 0, ",", Support::Registered(&datetime::DateTime::Timestamp), InformationSchemaFacts::Timestamp),
     // FIXME(registered-types): timestamptz has no array yet: `timestamptz[]` is refused, so typarray is 0 and not the 1185 of PostgreSQL.
@@ -323,9 +325,7 @@ impl BuiltInType {
 }
 
 /// FIXME(pg-catalog): These types have no row in `BUILT_IN_TYPES`, because tursopg does not have them, but `format_type` prints their names: an oid can reach it as a number. An entry goes away when its type gets a row.
-const NAMED_WITHOUT_A_ROW: [(i64, FormatName); 2] = [
-    // FIXME(pg-catalog): time is refused as the type of a column.
-    (1083, FormatName::Plain("time without time zone")),
+const NAMED_WITHOUT_A_ROW: [(i64, FormatName); 1] = [
     // FIXME(pg-catalog): interval is refused as the type of a column.
     (1186, FormatName::Plain("interval")),
 ];
@@ -507,8 +507,7 @@ fn only_postgres_has_type(typname: &str) -> bool {
 }
 
 /// FIXME(pg-catalog): These are the types of `pg_catalog` in PostgreSQL 18 that have no row in `BUILT_IN_TYPES`, so that a name of one is refused as not supported and not as a type that does not exist. A name leaves this list when its type gets a row.
-const TYPES_ONLY_POSTGRES_HAS: [&str; 76] = [
-    "time",
+const TYPES_ONLY_POSTGRES_HAS: [&str; 75] = [
     "timetz",
     "point",
     "lseg",

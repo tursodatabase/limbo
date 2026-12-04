@@ -186,6 +186,13 @@ pub(super) fn decode(text: &str, buffer_len: usize, now: Option<i64>) -> Parsed<
     decode_fields(&fields, now)
 }
 
+/// The time of day that `text` says, in microseconds, as `time_in` reads it:
+/// `DecodeTimeOnly`. A date and a time zone are read and left out.
+pub(super) fn decode_time_of_day(text: &str, buffer_len: usize, now: Option<i64>) -> Parsed<i64> {
+    let fields = parse_fields(text, buffer_len)?;
+    time_of_day(&fields, now)
+}
+
 fn is_c_punct(byte: u8) -> bool {
     byte.is_ascii_punctuation()
 }
@@ -621,6 +628,209 @@ fn decode_fields(fields: &[Field], now: Option<i64>) -> Parsed<Decoded> {
         fsec: parts.fsec,
         tz,
     })
+}
+
+fn time_of_day(fields: &[Field], now: Option<i64>) -> Parsed<i64> {
+    let count = fields.len();
+    let mut fmask = 0u32;
+    let mut prefix = Prefix::None;
+    let mut meridian: Option<bool> = None;
+    let mut is_julian = false;
+    let mut bc = false;
+    let mut parts = Parts::default();
+
+    for (index, field) in fields.iter().enumerate() {
+        let tmask: u32;
+        match field.kind {
+            FieldType::Date => {
+                if index == 0
+                    && count >= 2
+                    && (fields[count - 1].kind == FieldType::Date
+                        || fields[1].kind == FieldType::Time)
+                {
+                    tmask = decode_date(&field.text, fmask, &mut parts)?;
+                } else if field.text.as_bytes()[0].is_ascii_digit() {
+                    if (fmask & TIME_MASK) == TIME_MASK {
+                        return Err(DateTimeError::BadFormat);
+                    }
+                    let Some(dash) = field.text.find('-') else {
+                        return Err(DateTimeError::BadFormat);
+                    };
+                    decode_timezone(&field.text[dash..])?;
+                    let mask =
+                        decode_number_field(&field.text[..dash], fmask | DATE_MASK, &mut parts)?;
+                    tmask = mask | BIT_TZ;
+                } else {
+                    zone_name_offset(&field.text)?;
+                    tmask = BIT_TZ;
+                }
+            }
+            FieldType::Time => {
+                if prefix != Prefix::None {
+                    if prefix != Prefix::Time {
+                        return Err(DateTimeError::BadFormat);
+                    }
+                    prefix = Prefix::None;
+                }
+                tmask = decode_time(&field.text, &mut parts)?;
+            }
+            FieldType::Tz => {
+                decode_timezone(&field.text)?;
+                tmask = BIT_TZ;
+            }
+            FieldType::Number => {
+                if prefix != Prefix::None {
+                    let scanned = strtoint(&field.text);
+                    if scanned.overflow {
+                        return Err(DateTimeError::FieldOverflow);
+                    }
+                    if !scanned.rest.is_empty() && !scanned.rest.starts_with('.') {
+                        return Err(DateTimeError::BadFormat);
+                    }
+                    match prefix {
+                        Prefix::Julian => {
+                            if scanned.value < 0 {
+                                return Err(DateTimeError::FieldOverflow);
+                            }
+                            let mut mask = DATE_MASK;
+                            let (year, mon, mday) = j2date(scanned.value);
+                            parts.tm.year = year;
+                            parts.tm.mon = mon;
+                            parts.tm.mday = mday;
+                            is_julian = true;
+                            if scanned.rest.starts_with('.') {
+                                let fraction = parse_fraction(scanned.rest)?;
+                                set_time_of_day(&mut parts, fraction * USECS_PER_DAY as f64);
+                                mask |= TIME_MASK;
+                            }
+                            tmask = mask;
+                        }
+                        Prefix::Time => {
+                            let mask =
+                                decode_number_field(&field.text, fmask | DATE_MASK, &mut parts)?;
+                            if mask != TIME_MASK {
+                                return Err(DateTimeError::BadFormat);
+                            }
+                            tmask = mask;
+                        }
+                        _ => return Err(DateTimeError::BadFormat),
+                    }
+                    prefix = Prefix::None;
+                } else {
+                    let flen = field.text.len();
+                    tmask = if let Some(dot) = field.text.find('.') {
+                        if index == 0 && count >= 2 && fields[count - 1].kind == FieldType::Date {
+                            decode_date(&field.text, fmask, &mut parts)?
+                        } else if dot > 2 {
+                            decode_number_field(&field.text, fmask | DATE_MASK, &mut parts)?
+                        } else {
+                            return Err(DateTimeError::BadFormat);
+                        }
+                    } else if flen > 4 {
+                        decode_number_field(&field.text, fmask | DATE_MASK, &mut parts)?
+                    } else {
+                        decode_number(&field.text, false, fmask | DATE_MASK, &mut parts)?
+                    };
+                }
+            }
+            FieldType::String | FieldType::Special => {
+                let mask;
+                if let Some(abbreviation) = abbreviation(&field.text) {
+                    match abbreviation {
+                        Abbreviation::Fixed { is_dst, .. } => {
+                            mask = if is_dst { BIT_DTZ | BIT_TZ } else { BIT_TZ };
+                        }
+                        Abbreviation::Zone(name) => {
+                            return Err(DateTimeError::NotSupported(format!(
+                                "time zone abbreviation \"{name}\" is not supported"
+                            )));
+                        }
+                    }
+                } else {
+                    match lookup_token(&field.text) {
+                        None => return Err(DateTimeError::BadFormat),
+                        Some(Token::Ignore) => continue,
+                        Some(Token::Now) => {
+                            let Some((now_tm, now_fsec)) = now.and_then(timestamp_to_tm) else {
+                                return Err(DateTimeError::NotSupported(format!(
+                                    "the value \"{}\" is not supported",
+                                    field.text
+                                )));
+                            };
+                            mask = TIME_MASK;
+                            parts.tm.hour = now_tm.hour;
+                            parts.tm.min = now_tm.min;
+                            parts.tm.sec = now_tm.sec;
+                            parts.fsec = now_fsec;
+                        }
+                        Some(Token::Zulu) => {
+                            mask = TIME_MASK | BIT_TZ;
+                            parts.tm.hour = 0;
+                            parts.tm.min = 0;
+                            parts.tm.sec = 0;
+                        }
+                        Some(Token::DstModifier) => mask = BIT_DTZMOD | BIT_DTZ,
+                        Some(token @ (Token::Am | Token::Pm)) => {
+                            mask = BIT_AMPM;
+                            meridian = Some(matches!(token, Token::Pm));
+                        }
+                        Some(token @ (Token::Ad | Token::Bc)) => {
+                            mask = BIT_ADBC;
+                            bc = matches!(token, Token::Bc);
+                        }
+                        Some(token @ (Token::Julian | Token::OtherUnits | Token::IsoTime)) => {
+                            mask = 0;
+                            if prefix != Prefix::None {
+                                return Err(DateTimeError::BadFormat);
+                            }
+                            prefix = match token {
+                                Token::Julian => Prefix::Julian,
+                                Token::OtherUnits => Prefix::Other,
+                                _ => Prefix::Time,
+                            };
+                        }
+                        Some(_) => return Err(DateTimeError::BadFormat),
+                    }
+                }
+                tmask = mask;
+            }
+        }
+        if tmask & fmask != 0 {
+            return Err(DateTimeError::BadFormat);
+        }
+        fmask |= tmask;
+    }
+
+    if prefix != Prefix::None {
+        return Err(DateTimeError::BadFormat);
+    }
+
+    validate_date(fmask, is_julian, parts.is2digits, bc, &mut parts.tm)?;
+
+    if let Some(pm) = meridian {
+        if parts.tm.hour > HOURS_PER_DAY / 2 {
+            return Err(DateTimeError::FieldOverflow);
+        }
+        if !pm && parts.tm.hour == HOURS_PER_DAY / 2 {
+            parts.tm.hour = 0;
+        } else if pm && parts.tm.hour != HOURS_PER_DAY / 2 {
+            parts.tm.hour += HOURS_PER_DAY / 2;
+        }
+    }
+
+    if time_overflows(parts.tm.hour, parts.tm.min, parts.tm.sec, parts.fsec) {
+        return Err(DateTimeError::FieldOverflow);
+    }
+
+    if fmask & TIME_MASK != TIME_MASK {
+        return Err(DateTimeError::BadFormat);
+    }
+
+    Ok(
+        ((i64::from(parts.tm.hour) * 60 + i64::from(parts.tm.min)) * 60 + i64::from(parts.tm.sec))
+            * USECS_PER_SEC
+            + i64::from(parts.fsec),
+    )
 }
 
 /// Turns a fraction of a day, in microseconds, into the time of day.

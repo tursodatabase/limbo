@@ -819,3 +819,80 @@ test date-infinity {
 expect {
     infinity
 }
+
+test time-compared-with-date {
+    SELECT '10:00'::time = '2024-01-05'::date;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: time without time zone = date
+}
+
+test time-compared-with-timestamp {
+    SELECT '10:00'::time < '2024-01-05 10:00'::timestamp;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: time without time zone < timestamp without time zone
+}
+
+@compat-gap "operator:time - time"
+test time-minus-time {
+    SELECT '10:00'::time - '09:00'::time;
+}
+expect {
+    01:00:00
+}
+@sqlstate 42883
+expect @tursopg error {
+    operator does not exist: time without time zone - time without time zone
+}
+
+@compat-gap "function:sum"
+test sum-of-time {
+    SELECT sum('10:00'::time);
+}
+expect {
+    10:00:00
+}
+@sqlstate 0A000
+expect @tursopg error {
+    sum of a time is not supported
+}
+
+@compat-gap "function:avg"
+test avg-of-time {
+    SELECT avg('10:00'::time);
+}
+expect {
+    10:00:00
+}
+@sqlstate 0A000
+expect @tursopg error {
+    avg of a time is not supported
+}
+
+@compat-gap "type:time(2)"
+test time-with-a-precision {
+    SELECT '10:00:00.555555'::time(2)::text;
+}
+expect {
+    10:00:00.56
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a type modifier in a cast is not supported
+}
+
+@compat-gap "type:time"
+test time-input-with-a-zone-of-the-tz-database {
+    SELECT '10:00 Europe/Helsinki'::time;
+}
+@sqlstate 22007
+expect error {
+    invalid input syntax for type time: "10:00 Europe/Helsinki"
+}
+@sqlstate 0A000
+expect @tursopg error {
+    time zone "europe/helsinki" is not supported
+}

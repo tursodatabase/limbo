@@ -514,6 +514,7 @@ fn registered_time_type(arg: &OperandType) -> Option<&'static str> {
     }
     match ty.name.to_ascii_lowercase().as_str() {
         "date" => Some("date"),
+        "time" => Some("time"),
         "timestamp" => Some("timestamp"),
         "timestamptz" => Some("timestamptz"),
         _ => None,
@@ -528,6 +529,14 @@ fn refuse_time_types(name: &str, args: &[OperandType]) -> Result<()> {
     let Some(time_type) = args.first().and_then(registered_time_type) else {
         return Ok(());
     };
+    // FIXME(pg-interval): PostgreSQL runs sum and avg of a time as the aggregates of interval, because a time casts to interval implicitly. An interval type replaces this refusal.
+    if time_type == "time" && matches!(name, "sum" | "avg") {
+        return Err(sqlstate_error(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            format!("{name} of a time is not supported"),
+            None,
+        ));
+    }
     let type_name = crate::functions::format_type(
         crate::catalog::pg_type_oid(time_type).expect("a time type has a pg_type oid"),
         None,

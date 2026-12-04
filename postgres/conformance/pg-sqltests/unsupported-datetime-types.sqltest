@@ -49,16 +49,11 @@ expect {
     2024-01-01
 }
 
-@compat-gap "type:time"
 test localtime-returns-time {
     SELECT localtime IS NOT NULL;
 }
 expect {
     t
-}
-@sqlstate 0A000
-expect @tursopg error {
-    type "time" is not supported
 }
 
 @compat-gap "type:timetz"

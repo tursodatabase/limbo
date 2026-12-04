@@ -175,7 +175,7 @@ expect @tursopg error {
 }
 
 # C-13: time '12:34:56.789': raw value, inside json_build_object
-@compat-gap "type:time"
+@compat-gap "function:json_build_object"
 test time-with-milliseconds-raw-and-in-json-build-object {
     CREATE TABLE t (v time);
     INSERT INTO t VALUES ('12:34:56.789');
@@ -184,7 +184,7 @@ test time-with-milliseconds-raw-and-in-json-build-object {
 expect {
     12:34:56.789|{"v" : "12:34:56.789"}
 }
-@sqlstate 0A000
+@sqlstate 42883
 expect @tursopg error {}
 
 # C-14: timetz '12:34:56+02': raw value, inside json_build_object

@@ -2014,6 +2014,8 @@ enum JsonElement {
     RegType,
     /// A JSON string with the date as `2024-01-05`.
     Date,
+    /// A JSON string with the time as `10:00:00`.
+    Time,
     /// A JSON string with a `T` between the date and the time.
     Timestamp,
     /// Like Timestamp, followed by the UTC offset `+00:00`.
@@ -2041,6 +2043,7 @@ impl JsonElement {
             "regclass" => Self::RegClass,
             "regtype" => Self::RegType,
             "date" => Self::Date,
+            "time" => Self::Time,
             "timestamp" => Self::Timestamp,
             "timestamptz" => Self::Timestamptz,
             "anyarray" | "any" | "unknown" | "null" => Self::Unknown,
@@ -2141,6 +2144,11 @@ fn write_json_element(
                 .map(crate::pg_type::date_text)
                 .map_err(|_| LimboError::InternalError(format!("{days} is not a date")))?;
             write_json_string(&date, json)
+        }
+        (JsonElement::Time, Value::Numeric(Numeric::Integer(micros))) => {
+            let text = crate::pg_type::time_text(*micros)
+                .ok_or_else(|| LimboError::InternalError(format!("{micros} is not a time")))?;
+            write_json_string(&text, json)
         }
         (JsonElement::Timestamp, Value::Numeric(Numeric::Integer(micros))) => {
             let text = crate::pg_type::timestamp_json_text(*micros)

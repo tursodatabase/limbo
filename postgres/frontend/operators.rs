@@ -508,7 +508,7 @@ fn has_network(types: &[Option<Checked>]) -> bool {
 ///
 /// FIXME(pg-catalog): PostgreSQL runs the functions of these rows, such as `date_cmp_timestamp`, which turn an out-of-range date into infinity where the cast fails. The functions of pg_proc replace the casts.
 fn date_and_timestamp_comparison(op: &str, types: &[Option<Checked>]) -> Option<OperatorChoice> {
-    let is_time_type = |oid: i64| [DATE, TIMESTAMP, TIMESTAMPTZ].contains(&oid);
+    let is_time_type = |oid: i64| [DATE, TIME, TIMESTAMP, TIMESTAMPTZ].contains(&oid);
     if !COMPARISONS.contains(&op) {
         return None;
     }
@@ -1666,7 +1666,7 @@ fn check_operator(op: &str, types: &[Option<i64>], guesses: Guesses) -> Result<(
 /// operand finds no operator. Only the comparisons of json and jsonb are
 /// decided here, and `jsonb - x` in `jsonb_operator_choice`. text[] is listed
 /// for the row of `jsonb - text[]`.
-const CHECKED_TYPES: [i64; 31] = [
+const CHECKED_TYPES: [i64; 32] = [
     BOOL,
     BYTEA,
     CHAR,
@@ -1688,6 +1688,7 @@ const CHECKED_TYPES: [i64; 31] = [
     ANYCOMPATIBLE,
     ANYCOMPATIBLEARRAY,
     DATE,
+    TIME,
     TIMESTAMP,
     TIMESTAMPTZ,
     UUID,
@@ -1715,6 +1716,9 @@ fn fits(operand: Option<i64>, expected: i64, text_is_a_guess: bool) -> bool {
     let expected = pg_type_category(expected);
     match operand {
         None => true,
+        Some(operand) if pg_type_category(operand) == Some("D") && expected == Some("D") => {
+            operand == expected_oid || implicitly_casts(operand, expected_oid)
+        }
         // PostgreSQL has no comparison of json, and no implicit cast from
         // json, so a json operand takes no row.
         Some(JSON) => false,
@@ -1893,6 +1897,7 @@ const MACADDR8: i64 = 774;
 const MACADDR: i64 = 829;
 const INET: i64 = 869;
 const DATE: i64 = 1082;
+const TIME: i64 = 1083;
 const TIMESTAMP: i64 = 1114;
 const TIMESTAMPTZ: i64 = 1184;
 const NUMERIC: i64 = 1700;
@@ -2106,6 +2111,12 @@ pub(crate) const OPERATORS: &[Operator] = operators![
     (1099, "-", DATE, DATE, INT4, 0, 0, false, false),
     (1100, "+", DATE, INT4, DATE, 2555, 0, false, false),
     (1101, "-", DATE, INT4, DATE, 0, 0, false, false),
+    (1108, "=", TIME, TIME, BOOL, 1108, 1109, true, true),
+    (1109, "<>", TIME, TIME, BOOL, 1109, 1108, false, false),
+    (1110, "<", TIME, TIME, BOOL, 1112, 1113, false, false),
+    (1111, "<=", TIME, TIME, BOOL, 1113, 1112, false, false),
+    (1112, ">", TIME, TIME, BOOL, 1110, 1111, false, false),
+    (1113, ">=", TIME, TIME, BOOL, 1111, 1110, false, false),
     (1116, "+", FLOAT4, FLOAT8, FLOAT8, 1126, 0, false, false),
     (1117, "-", FLOAT4, FLOAT8, FLOAT8, 0, 0, false, false),
     (1118, "/", FLOAT4, FLOAT8, FLOAT8, 0, 0, false, false),
