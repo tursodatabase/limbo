@@ -4,7 +4,7 @@ use super::{FormatName, RegisteredType};
 use crate::error::sqlstate_error;
 use crate::functions::parse_pg_bool;
 use turso_core::ast;
-use turso_core::types::{Conversion, Order, Representation, TextInput, TextOutput, Type};
+use turso_core::types::{Conversion, Order, TextInput, TextOutput, Type};
 use turso_core::{Numeric, Result, Value};
 use turso_pg_parser::sqlstate::{SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_INVALID_TEXT_REPRESENTATION};
 
@@ -44,10 +44,6 @@ impl Type for Boolean {
 
     fn encode(&self) -> Option<Conversion> {
         Some(Conversion::Function(bool_encode))
-    }
-
-    fn representation(&self) -> Representation {
-        Representation::Encoded
     }
 
     fn cast(&self) -> Option<Conversion> {
@@ -129,7 +125,6 @@ mod tests {
 
     #[test]
     fn boolean_computes_with_its_stored_value() {
-        assert_eq!(Boolean.representation(), Representation::Encoded);
         assert!(Boolean.output().is_some());
     }
 }

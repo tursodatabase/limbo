@@ -415,15 +415,6 @@ impl ResolvedType {
             .all(|td| matches!(td.kind, TypeDefKind::Custom { .. }))
     }
 
-    /// The form of a value of the type that expressions compute with: that
-    /// of the type, or of the type a domain is based on.
-    pub fn representation(&self) -> crate::types::Representation {
-        self.base_type()
-            .map_or(crate::types::Representation::Decoded, |type_def| {
-                type_def.representation
-            })
-    }
-
     /// Find the first DEFAULT expression in the type chain (child first, then ancestors).
     /// Matches PostgreSQL: a child domain inherits the parent's DEFAULT when it
     /// doesn't declare its own.
@@ -484,9 +475,6 @@ pub struct TypeDef {
     /// OUTPUT of the type (see `Type::output`). None for a domain, a user
     /// type and a STRUCT or UNION.
     pub output: Option<crate::types::TextOutput>,
-    /// The form of a value of the type that expressions compute with (see
-    /// `Type::representation`). A domain takes that of its base type.
-    pub representation: crate::types::Representation,
     /// The subscripts of the type (see `Type::subscript`). None for a domain,
     /// a user type and a STRUCT or UNION.
     pub subscript: Option<crate::types::Subscript>,
@@ -816,7 +804,6 @@ impl TypeDef {
                     is_type_of_conditions: false,
                     casts_to_numbers_and_booleans: false,
                     output: None,
-                    representation: crate::types::Representation::Decoded,
                     subscript: None,
                     params_optional: false,
                     can_be_rowid_alias: false,
@@ -859,7 +846,6 @@ impl TypeDef {
                     is_type_of_conditions: false,
                     casts_to_numbers_and_booleans: false,
                     output: None,
-                    representation: crate::types::Representation::Decoded,
                     subscript: None,
                     params_optional: false,
                     can_be_rowid_alias: false,
@@ -896,7 +882,6 @@ impl TypeDef {
             is_type_of_conditions: ty.is_type_of_conditions(),
             casts_to_numbers_and_booleans: ty.casts_to_numbers_and_booleans(),
             output: ty.output(),
-            representation: ty.representation(),
             subscript: ty.subscript(),
             params_optional: ty.params_optional(),
             can_be_rowid_alias: ty.can_be_rowid_alias(),
@@ -940,7 +925,6 @@ impl TypeDef {
             is_type_of_conditions: false,
             casts_to_numbers_and_booleans: false,
             output: None,
-            representation: crate::types::Representation::Decoded,
             subscript: None,
             params_optional: false,
             can_be_rowid_alias: false,
@@ -9579,10 +9563,6 @@ mod tests {
 
         fn base(&self) -> &str {
             "text"
-        }
-
-        fn representation(&self) -> crate::types::Representation {
-            crate::types::Representation::Encoded
         }
 
         fn order(&self) -> crate::types::Order {

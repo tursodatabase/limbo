@@ -118,24 +118,6 @@ impl std::fmt::Display for Conversion {
     }
 }
 
-/// The form of a value of a type that expressions compute with.
-///
-/// FIXME(representation): `Decoded` is temporary. Computing with a decoded
-/// value is a mistake: it makes an expression work on the form that is shown
-/// to the user, and it makes an operator convert the value again. The goal is
-/// that every type is `Encoded`, with INPUT and OUTPUT at the edges, and then
-/// that this enum, DECODE and the `Decoded` code paths are deleted. A type
-/// is `Decoded` only until its callers can read the stored value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Representation {
-    /// The value DECODE gives. Reading a column runs DECODE.
-    #[default]
-    Decoded,
-    /// The stored value. The type has no DECODE, and its OUTPUT writes the
-    /// stored value where a value is shown.
-    Encoded,
-}
-
 /// The order of the values of a type.
 #[derive(Debug, Clone)]
 pub enum Order {
@@ -211,11 +193,6 @@ pub trait Type: Debug + Send + Sync {
     /// column.
     fn coerce(&self) -> Option<Conversion> {
         None
-    }
-
-    /// The form of a value of the type that expressions compute with.
-    fn representation(&self) -> Representation {
-        Representation::Decoded
     }
 
     /// Turns a value that a CAST to the type takes into a value that a
@@ -403,14 +380,6 @@ impl Type for UserType {
         self.enum_values
             .as_deref()
             .map(super::enum_type::enum_output)
-    }
-
-    fn representation(&self) -> Representation {
-        if self.enum_values.is_some() {
-            Representation::Encoded
-        } else {
-            Representation::Decoded
-        }
     }
 
     /// A user type takes a COLLATE when its values are text.
