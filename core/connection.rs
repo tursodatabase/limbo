@@ -2116,12 +2116,9 @@ impl Connection {
                 pager
                     .io
                     .block(|| {
-                        return_if_io!(pager.commit_wal(
-                            WalAutoActions::empty(),
-                            self.get_wal_autocheckpoint(),
-                            self.get_sync_mode(),
-                            self.get_data_sync_retry(),
-                        ));
+                        return_if_io!(
+                            pager.commit_wal(self.get_sync_mode(), self.get_data_sync_retry(),)
+                        );
                         pager.commit_wal_end();
                         Ok(IOResult::Done(()))
                     })

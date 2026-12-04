@@ -1,0 +1,579 @@
+//! Core of the WAL commit protocol.
+//!
+//! `CommitCore::step` runs the commit as a sequence of phases. One arm of the
+//! `match` in `step` is one atomic step: it does at most one operation on the
+//! shared WAL state, through `WalCommitShared`. When a phase needs I/O, `step`
+//! returns `Step::Emit` with an effect. The shell runs the effect, gives its
+//! result to `complete`, and calls `step` again. An effect does not change the
+//! shared WAL state; the arm that reads its result does.
+
+use crate::CompletionError;
+
+/// A WAL frame number. Frame numbers start at 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameNo(pub u64);
+
+/// The size of the database in pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DbSize(pub u32);
+
+/// The frames that one commit appends: `first..=last`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameRange {
+    pub first: FrameNo,
+    pub last: FrameNo,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommitCfg {
+    /// The commit fsyncs the WAL (synchronous=FULL).
+    pub sync_full: bool,
+    /// When false, a failed WAL fsync panics.
+    pub data_sync_retry: bool,
+    /// The auto-checkpoint threshold in frames.
+    pub ckpt_threshold: u32,
+    /// The commit runs an auto-checkpoint when the WAL reaches the threshold.
+    pub auto_ckpt: bool,
+    /// The commit releases the WAL read and write locks. A caller that
+    /// releases the locks itself sets this to false.
+    pub release_locks: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effect {
+    /// Write the WAL header and truncate the frames of an earlier WAL epoch.
+    WriteHeader,
+    /// Fsync the WAL header.
+    SyncHeader,
+    /// Read the database size from the database header.
+    ReadDbSize,
+    /// Find the dirty pages and read the pages that the cache evicted.
+    LoadDirtyPages,
+    /// Encode the dirty pages as frames `range` and write them to the WAL.
+    WriteFrames { range: FrameRange, db_size: DbSize },
+    /// Fsync the WAL.
+    SyncWal,
+    /// Mark the committed pages clean and tag them with their frames.
+    MarkPagesClean { range: FrameRange },
+    /// Run a passive checkpoint.
+    Checkpoint,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum EffectResult {
+    Ok,
+    DbSize(DbSize),
+    /// The number of dirty pages that `LoadDirtyPages` loaded.
+    Pages(u32),
+    Err(CompletionError),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CommitError {
+    Header(CompletionError),
+    HeaderSync(CompletionError),
+    Load(CompletionError),
+    Write(CompletionError),
+    Sync(CompletionError),
+    Aborted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Committed,
+    /// The commit is durable and an auto-checkpoint ran after it. The
+    /// checkpoint can have failed: that does not fail the commit.
+    CommittedNeedsCheckpoint,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Step {
+    Emit(Effect),
+    Done(Outcome),
+    Failed(CommitError),
+}
+
+/// The shared WAL state that a commit reads and changes. Each method is one
+/// atomic operation or one group of operations under one held lock.
+pub trait WalCommitShared {
+    fn wal_initialized(&self) -> bool;
+    fn mark_initialized(&self);
+    /// The last frame of this connection: the next commit appends after it.
+    fn local_max_frame(&self) -> FrameNo;
+    /// The WAL has frames that no successful fsync covered.
+    fn is_dirty(&self) -> bool;
+    fn clear_dirty(&self);
+    /// Make the frames of `range` visible in the frame cache and move the
+    /// local WAL position to `range.last`.
+    fn publish_frames(&self, range: FrameRange);
+    /// Publish the new max frame, checksum and transaction count.
+    fn publish_commit(&self);
+    fn release_locks(&self);
+    fn should_checkpoint(&self, threshold: u32) -> bool;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Phase {
+    CheckHeader,
+    AwaitHeader,
+    AwaitHeaderSync,
+    GetDbSize,
+    AwaitDbSize,
+    AwaitPages { db_size: DbSize },
+    ReserveRange { db_size: DbSize, pages: u32 },
+    AwaitWrites,
+    CheckSync,
+    AwaitSync,
+    PublishFrames,
+    PublishCommit,
+    ReleaseLocks,
+    CheckCheckpoint,
+    AwaitCheckpoint,
+    Done(Outcome),
+    Failed(CommitError),
+}
+
+#[derive(Debug)]
+pub struct CommitCore {
+    phase: Phase,
+    cfg: CommitCfg,
+    /// The frames that this commit appends. None when there are no dirty pages.
+    range: Option<FrameRange>,
+    /// The result of the last effect. The next arm reads it.
+    result: Option<EffectResult>,
+}
+
+impl CommitCore {
+    pub fn new(cfg: CommitCfg) -> Self {
+        Self {
+            phase: Phase::CheckHeader,
+            cfg,
+            range: None,
+            result: None,
+        }
+    }
+
+    pub fn step(&mut self, sh: &impl WalCommitShared) -> Step {
+        loop {
+            match self.phase {
+                Phase::CheckHeader => {
+                    if sh.wal_initialized() {
+                        self.phase = Phase::GetDbSize;
+                    } else {
+                        return self.emit(Phase::AwaitHeader, Effect::WriteHeader);
+                    }
+                }
+                Phase::AwaitHeader => match self.take_result() {
+                    EffectResult::Ok => {
+                        return self.emit(Phase::AwaitHeaderSync, Effect::SyncHeader);
+                    }
+                    EffectResult::Err(e) => self.phase = Phase::Failed(CommitError::Header(e)),
+                    r => self.unexpected(r),
+                },
+                Phase::AwaitHeaderSync => match self.take_result() {
+                    EffectResult::Ok => {
+                        sh.mark_initialized();
+                        self.phase = Phase::GetDbSize;
+                    }
+                    EffectResult::Err(e) => self.phase = Phase::Failed(CommitError::HeaderSync(e)),
+                    r => self.unexpected(r),
+                },
+                Phase::GetDbSize => return self.emit(Phase::AwaitDbSize, Effect::ReadDbSize),
+                Phase::AwaitDbSize => match self.take_result() {
+                    EffectResult::DbSize(db_size) => {
+                        return self.emit(Phase::AwaitPages { db_size }, Effect::LoadDirtyPages);
+                    }
+                    r => self.unexpected(r),
+                },
+                Phase::AwaitPages { db_size } => match self.take_result() {
+                    // No dirty pages, but frames written through
+                    // `write_frame_raw` can still owe an fsync.
+                    EffectResult::Pages(0) => self.phase = Phase::CheckSync,
+                    EffectResult::Pages(pages) => {
+                        self.phase = Phase::ReserveRange { db_size, pages }
+                    }
+                    EffectResult::Err(e) => self.phase = Phase::Failed(CommitError::Load(e)),
+                    r => self.unexpected(r),
+                },
+                Phase::ReserveRange { db_size, pages } => {
+                    let FrameNo(local) = sh.local_max_frame();
+                    let range = FrameRange {
+                        first: FrameNo(local + 1),
+                        last: FrameNo(local + u64::from(pages)),
+                    };
+                    self.range = Some(range);
+                    return self.emit(Phase::AwaitWrites, Effect::WriteFrames { range, db_size });
+                }
+                Phase::AwaitWrites => match self.take_result() {
+                    EffectResult::Ok => self.phase = Phase::CheckSync,
+                    EffectResult::Err(e) => self.phase = Phase::Failed(CommitError::Write(e)),
+                    r => self.unexpected(r),
+                },
+                // All writes finished before this phase: an fsync submitted
+                // before a partial write is resubmitted does not make the
+                // write durable.
+                Phase::CheckSync => {
+                    // The fsyncgate fix (7b75c455a3) adds the sync_failed poison check here.
+                    let owes_sync = self.range.is_some() || sh.is_dirty();
+                    if self.cfg.sync_full && owes_sync {
+                        return self.emit(Phase::AwaitSync, Effect::SyncWal);
+                    }
+                    self.phase = self.after_sync();
+                }
+                Phase::AwaitSync => match self.take_result() {
+                    EffectResult::Ok => {
+                        sh.clear_dirty();
+                        self.phase = self.after_sync();
+                    }
+                    EffectResult::Err(e) => {
+                        if !self.cfg.data_sync_retry {
+                            panic!("fsync error (data_sync_retry=off): {e:?}");
+                        }
+                        self.phase = Phase::Failed(CommitError::Sync(e));
+                    }
+                    r => self.unexpected(r),
+                },
+                Phase::PublishFrames => {
+                    sh.publish_frames(self.committed_range());
+                    self.phase = Phase::PublishCommit;
+                }
+                Phase::PublishCommit => {
+                    sh.publish_commit();
+                    let range = self.committed_range();
+                    return self.emit(Phase::ReleaseLocks, Effect::MarkPagesClean { range });
+                }
+                Phase::ReleaseLocks => {
+                    // A commit without frames comes here from the sync
+                    // phases, with no effect result.
+                    match self.result.take() {
+                        None | Some(EffectResult::Ok) => {}
+                        Some(r) => self.unexpected(r),
+                    }
+                    if self.cfg.release_locks {
+                        sh.release_locks();
+                    }
+                    self.phase = if self.range.is_some() {
+                        Phase::CheckCheckpoint
+                    } else {
+                        Phase::Done(Outcome::Committed)
+                    };
+                }
+                Phase::CheckCheckpoint => {
+                    if self.cfg.auto_ckpt && sh.should_checkpoint(self.cfg.ckpt_threshold) {
+                        return self.emit(Phase::AwaitCheckpoint, Effect::Checkpoint);
+                    }
+                    self.phase = Phase::Done(Outcome::Committed);
+                }
+                Phase::AwaitCheckpoint => match self.take_result() {
+                    // A failed checkpoint does not fail the commit: the commit
+                    // is already durable.
+                    EffectResult::Ok | EffectResult::Err(_) => {
+                        self.phase = Phase::Done(Outcome::CommittedNeedsCheckpoint);
+                    }
+                    r => self.unexpected(r),
+                },
+                Phase::Done(outcome) => return Step::Done(outcome),
+                Phase::Failed(e) => return Step::Failed(e),
+            }
+        }
+    }
+
+    /// Stores the result of the effect that the last `step` emitted.
+    pub fn complete(&mut self, r: EffectResult) {
+        assert!(
+            self.result.is_none(),
+            "the result of the previous effect was not read"
+        );
+        self.result = Some(r);
+    }
+
+    /// Stops a commit that waits for an effect. The next `step` returns
+    /// `Failed(Aborted)`.
+    pub fn abort(&mut self) {
+        if self.awaits_effect() {
+            self.result = None;
+            self.phase = Phase::Failed(CommitError::Aborted);
+        }
+    }
+
+    fn emit(&mut self, next: Phase, effect: Effect) -> Step {
+        self.phase = next;
+        Step::Emit(effect)
+    }
+
+    fn take_result(&mut self) -> EffectResult {
+        self.result
+            .take()
+            .expect("the shell calls complete before it steps an awaiting phase")
+    }
+
+    fn unexpected(&self, r: EffectResult) -> ! {
+        panic!("unexpected effect result {r:?} in phase {:?}", self.phase)
+    }
+
+    fn after_sync(&self) -> Phase {
+        if self.range.is_some() {
+            Phase::PublishFrames
+        } else {
+            Phase::ReleaseLocks
+        }
+    }
+
+    fn committed_range(&self) -> FrameRange {
+        self.range
+            .expect("only a commit with frames publishes them")
+    }
+
+    fn awaits_effect(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::AwaitHeader
+                | Phase::AwaitHeaderSync
+                | Phase::AwaitDbSize
+                | Phase::AwaitPages { .. }
+                | Phase::AwaitWrites
+                | Phase::AwaitSync
+                | Phase::AwaitCheckpoint
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    #[derive(Default)]
+    struct FakeShared {
+        initialized: Cell<bool>,
+        max_frame: Cell<u64>,
+        dirty: Cell<bool>,
+        checkpoint: Cell<bool>,
+        ops: RefCell<Vec<&'static str>>,
+    }
+
+    impl FakeShared {
+        fn log(&self, op: &'static str) {
+            self.ops.borrow_mut().push(op);
+        }
+    }
+
+    impl WalCommitShared for FakeShared {
+        fn wal_initialized(&self) -> bool {
+            self.initialized.get()
+        }
+        fn mark_initialized(&self) {
+            self.log("mark_initialized");
+            self.initialized.set(true);
+        }
+        fn local_max_frame(&self) -> FrameNo {
+            FrameNo(self.max_frame.get())
+        }
+        fn is_dirty(&self) -> bool {
+            self.dirty.get()
+        }
+        fn clear_dirty(&self) {
+            self.log("clear_dirty");
+            self.dirty.set(false);
+        }
+        fn publish_frames(&self, range: FrameRange) {
+            self.log("publish_frames");
+            self.max_frame.set(range.last.0);
+        }
+        fn publish_commit(&self) {
+            self.log("publish_commit");
+        }
+        fn release_locks(&self) {
+            self.log("release_locks");
+        }
+        fn should_checkpoint(&self, _threshold: u32) -> bool {
+            self.checkpoint.get()
+        }
+    }
+
+    fn cfg() -> CommitCfg {
+        CommitCfg {
+            sync_full: true,
+            data_sync_retry: true,
+            ckpt_threshold: 1000,
+            auto_ckpt: true,
+            release_locks: true,
+        }
+    }
+
+    fn io_err() -> CompletionError {
+        CompletionError::IOError(std::io::ErrorKind::Other, "test")
+    }
+
+    /// Steps the core and gives each emitted effect the result that
+    /// `result` returns. Returns the emitted effects and the final step.
+    fn run(
+        core: &mut CommitCore,
+        sh: &FakeShared,
+        mut result: impl FnMut(Effect) -> EffectResult,
+    ) -> (Vec<Effect>, Step) {
+        let mut effects = Vec::new();
+        loop {
+            match core.step(sh) {
+                Step::Emit(e) => {
+                    effects.push(e);
+                    sh.ops.borrow_mut().push("effect");
+                    core.complete(result(e));
+                }
+                step => return (effects, step),
+            }
+        }
+    }
+
+    fn happy(e: Effect) -> EffectResult {
+        match e {
+            Effect::ReadDbSize => EffectResult::DbSize(DbSize(7)),
+            Effect::LoadDirtyPages => EffectResult::Pages(3),
+            _ => EffectResult::Ok,
+        }
+    }
+
+    #[test]
+    fn happy_path_runs_phases_in_order() {
+        let sh = FakeShared {
+            max_frame: Cell::new(10),
+            ..Default::default()
+        };
+        let mut core = CommitCore::new(cfg());
+        let (effects, step) = run(&mut core, &sh, happy);
+        let range = FrameRange {
+            first: FrameNo(11),
+            last: FrameNo(13),
+        };
+        assert_eq!(
+            effects,
+            vec![
+                Effect::WriteHeader,
+                Effect::SyncHeader,
+                Effect::ReadDbSize,
+                Effect::LoadDirtyPages,
+                Effect::WriteFrames {
+                    range,
+                    db_size: DbSize(7)
+                },
+                Effect::SyncWal,
+                Effect::MarkPagesClean { range },
+            ]
+        );
+        assert_eq!(step, Step::Done(Outcome::Committed));
+        assert_eq!(
+            *sh.ops.borrow(),
+            vec![
+                "effect",
+                "effect",
+                "mark_initialized",
+                "effect",
+                "effect",
+                "effect",
+                "effect",
+                "clear_dirty",
+                "publish_frames",
+                "publish_commit",
+                "effect",
+                "release_locks",
+            ]
+        );
+        assert_eq!(sh.max_frame.get(), 13);
+    }
+
+    #[test]
+    fn write_error_fails_without_publishing() {
+        let sh = FakeShared {
+            initialized: Cell::new(true),
+            ..Default::default()
+        };
+        let mut core = CommitCore::new(cfg());
+        let (effects, step) = run(&mut core, &sh, |e| match e {
+            Effect::WriteFrames { .. } => EffectResult::Err(io_err()),
+            e => happy(e),
+        });
+        assert!(matches!(effects.last(), Some(Effect::WriteFrames { .. })));
+        assert_eq!(step, Step::Failed(CommitError::Write(io_err())));
+        assert_eq!(*sh.ops.borrow(), vec!["effect"; 3]);
+    }
+
+    #[test]
+    fn sync_error_fails_and_keeps_wal_dirty() {
+        let sh = FakeShared {
+            initialized: Cell::new(true),
+            dirty: Cell::new(true),
+            ..Default::default()
+        };
+        let mut core = CommitCore::new(cfg());
+        let (effects, step) = run(&mut core, &sh, |e| match e {
+            Effect::SyncWal => EffectResult::Err(io_err()),
+            e => happy(e),
+        });
+        assert_eq!(effects.last(), Some(&Effect::SyncWal));
+        assert_eq!(step, Step::Failed(CommitError::Sync(io_err())));
+        assert!(sh.dirty.get());
+        assert!(!sh.ops.borrow().contains(&"publish_frames"));
+        assert!(!sh.ops.borrow().contains(&"release_locks"));
+    }
+
+    #[test]
+    #[should_panic(expected = "fsync error (data_sync_retry=off)")]
+    fn sync_error_panics_without_data_sync_retry() {
+        let sh = FakeShared {
+            initialized: Cell::new(true),
+            ..Default::default()
+        };
+        let mut core = CommitCore::new(CommitCfg {
+            data_sync_retry: false,
+            ..cfg()
+        });
+        run(&mut core, &sh, |e| match e {
+            Effect::SyncWal => EffectResult::Err(io_err()),
+            e => happy(e),
+        });
+    }
+
+    #[test]
+    fn no_dirty_pages_with_dirty_wal_syncs_then_done() {
+        let sh = FakeShared {
+            initialized: Cell::new(true),
+            dirty: Cell::new(true),
+            checkpoint: Cell::new(true),
+            ..Default::default()
+        };
+        let mut core = CommitCore::new(cfg());
+        let (effects, step) = run(&mut core, &sh, |e| match e {
+            Effect::LoadDirtyPages => EffectResult::Pages(0),
+            e => happy(e),
+        });
+        assert_eq!(
+            effects,
+            vec![Effect::ReadDbSize, Effect::LoadDirtyPages, Effect::SyncWal]
+        );
+        assert_eq!(step, Step::Done(Outcome::Committed));
+        assert!(!sh.dirty.get());
+        assert_eq!(
+            *sh.ops.borrow(),
+            vec!["effect", "effect", "effect", "clear_dirty", "release_locks"]
+        );
+    }
+
+    #[test]
+    fn threshold_reached_emits_checkpoint_after_release() {
+        let sh = FakeShared {
+            initialized: Cell::new(true),
+            checkpoint: Cell::new(true),
+            ..Default::default()
+        };
+        let mut core = CommitCore::new(cfg());
+        let (effects, step) = run(&mut core, &sh, |e| match e {
+            // A failed checkpoint does not fail the commit.
+            Effect::Checkpoint => EffectResult::Err(io_err()),
+            e => happy(e),
+        });
+        assert_eq!(effects.last(), Some(&Effect::Checkpoint));
+        assert_eq!(step, Step::Done(Outcome::CommittedNeedsCheckpoint));
+        let ops = sh.ops.borrow();
+        assert_eq!(&ops[ops.len() - 2..], &["release_locks", "effect"]);
+    }
+}

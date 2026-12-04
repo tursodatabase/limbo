@@ -728,6 +728,17 @@ pub trait Wal: Debug + Send + Sync {
 
     fn prepare_wal_finish(&self, sync_type: FileSyncType) -> Result<Completion>;
 
+    /// Fsync the WAL header. Unlike `prepare_wal_finish`, a successful fsync
+    /// does not mark the WAL initialized: the caller does it with
+    /// `mark_wal_initialized` when it reads the result.
+    fn sync_wal_header(&self, sync_type: FileSyncType) -> Result<Completion>;
+
+    /// Whether the WAL header has been written and synced.
+    fn wal_is_initialized(&self) -> bool;
+
+    /// Mark the WAL header durable.
+    fn mark_wal_initialized(&self);
+
     /// Prepare a batch of WAL frames for durable commit/append to the log.
     fn prepare_frames(
         &self,
@@ -777,6 +788,11 @@ pub trait Wal: Debug + Send + Sync {
     ) -> Result<Option<Completion>>;
     fn publish_backfill(&self, max_frame: u64);
     fn sync(&self, sync_type: FileSyncType) -> Result<Completion>;
+    /// Fsync the WAL. Unlike `sync`, a successful fsync does not mark the WAL
+    /// clean: the caller does it with `clear_dirty` when it reads the result.
+    fn sync_keep_dirty(&self, sync_type: FileSyncType) -> Result<Completion>;
+    /// Mark the WAL clean: a successful fsync covered all appended frames.
+    fn clear_dirty(&self);
     fn is_syncing(&self) -> bool;
     /// Whether the WAL file is dirty: frames were appended that no successful
     /// WAL fsync has covered yet. A dirty WAL owes an fsync before a commit
@@ -4295,22 +4311,16 @@ impl Wal for WalFile {
 
     #[instrument(err, skip_all, level = Level::DEBUG)]
     fn sync(&self, sync_type: FileSyncType) -> Result<Completion> {
-        tracing::debug!("wal_sync");
-        let syncing = self.syncing.clone();
-        let dirty = self.dirty.clone();
-        let completion = Completion::new_sync(move |result| {
-            tracing::debug!("wal_sync finish");
-            if let Err(err) = result {
-                tracing::debug!("wal_sync failed: {err}");
-            } else {
-                dirty.store(false, Ordering::Release);
-            }
-            syncing.store(false, Ordering::Release);
-        });
-        let file = self.coordination.wal_file()?;
-        self.syncing.store(true, Ordering::Release);
-        let c = file.sync(completion, sync_type)?;
-        Ok(c)
+        self.start_sync(sync_type, true)
+    }
+
+    #[instrument(err, skip_all, level = Level::DEBUG)]
+    fn sync_keep_dirty(&self, sync_type: FileSyncType) -> Result<Completion> {
+        self.start_sync(sync_type, false)
+    }
+
+    fn clear_dirty(&self) {
+        self.dirty.store(false, Ordering::Release);
     }
 
     // Currently used for assertion purposes
@@ -4618,6 +4628,19 @@ impl Wal for WalFile {
             sync_type,
         )?;
         Ok(c)
+    }
+
+    fn sync_wal_header(&self, sync_type: FileSyncType) -> Result<Completion> {
+        let file = self.coordination.wal_file()?;
+        file.sync(Completion::new_sync(|_| {}), sync_type)
+    }
+
+    fn wal_is_initialized(&self) -> bool {
+        self.coordination.wal_is_initialized()
+    }
+
+    fn mark_wal_initialized(&self) {
+        self.coordination.mark_initialized();
     }
 
     /// Prepares a batch of dirty pages as WAL frames without modifying WAL state.
@@ -4945,6 +4968,25 @@ impl Wal for WalFile {
 }
 
 impl WalFile {
+    fn start_sync(&self, sync_type: FileSyncType, clear_dirty: bool) -> Result<Completion> {
+        tracing::debug!("wal_sync");
+        let syncing = self.syncing.clone();
+        let dirty = self.dirty.clone();
+        let completion = Completion::new_sync(move |result| {
+            tracing::debug!("wal_sync finish");
+            if let Err(err) = result {
+                tracing::debug!("wal_sync failed: {err}");
+            } else if clear_dirty {
+                dirty.store(false, Ordering::Release);
+            }
+            syncing.store(false, Ordering::Release);
+        });
+        let file = self.coordination.wal_file()?;
+        self.syncing.store(true, Ordering::Release);
+        let c = file.sync(completion, sync_type)?;
+        Ok(c)
+    }
+
     #[cfg(host_shared_wal)]
     pub(crate) fn new_with_shared_coordination(
         io: Arc<dyn IO>,
