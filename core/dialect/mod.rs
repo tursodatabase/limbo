@@ -775,9 +775,9 @@ pub trait Dialect: Send + Sync + 'static {
         false
     }
 
-    /// FIXME(pg-catalog): This hand-codes the absence of pg_cast entries from date, json and inet to numbers, booleans and bytea. It decides a CAST only when `apply_cast` gives `CastDecision::EngineRules`, which the PostgreSQL frontend gives for the types of its `ENGINE_RULE_TYPES`. It also decides what such a column stores, which no cast table covers. Rows for these types in the frontend's cast table replace the CAST half.
+    /// FIXME(pg-catalog): This hand-codes the absence of pg_cast entries from date and json to numbers, booleans and bytea. It decides a CAST only when `apply_cast` gives `CastDecision::EngineRules`, which the PostgreSQL frontend gives for the types of its `ENGINE_RULE_TYPES`. It also decides what such a column stores, which no cast table covers. Rows for these types in the frontend's cast table replace the CAST half.
     /// Whether a CAST from a custom type that reads text and has an ENCODE
-    /// (such as date, timestamp, json or inet) is refused when its target does
+    /// (such as date, timestamp or json) is refused when its target does
     /// not read text.
     ///
     /// PostgreSQL has no cast from these types to numbers, booleans or bytea:
@@ -856,7 +856,7 @@ pub trait Dialect: Send + Sync + 'static {
 
     /// Chooses the operator `op` for operands of the given types: one type
     /// for a prefix operator, two for the others. `op` is an arithmetic, bit
-    /// or comparison operator, `||`, `~~` (LIKE) or `@>`. An error refuses the
+    /// or comparison operator, `||`, `~~` (LIKE), `@>` or `&&`. An error refuses the
     /// operator. `operands` gives
     /// the types, and is only called by a dialect that needs them.
     fn choose_operator(
@@ -901,6 +901,15 @@ pub trait Dialect: Send + Sync + 'static {
         _args: &dyn Fn() -> Vec<OperandType>,
     ) -> Result<FunctionChoice> {
         Ok(FunctionChoice::LeftToTheEngine)
+    }
+
+    /// Whether the dialect chooses the calls of a function of this name
+    /// ([Dialect::choose_function]), although the engine has none. A call of
+    /// the name is not refused as an unknown function, for any number of
+    /// arguments: the choice refuses a call that no function takes, or gives
+    /// the function that runs it.
+    fn chooses_function_named(&self, _name: &str) -> bool {
+        false
     }
 
     /// Called when a string literal that nothing read is compared with a value
@@ -1101,7 +1110,7 @@ pub enum EngineType {
     /// A number that may be an integer or a real.
     Number,
     /// Text. It is also the type of a value that a cast to a registered type
-    /// such as uuid, json or inet gives.
+    /// such as uuid or json gives.
     Text,
     Blob,
 }

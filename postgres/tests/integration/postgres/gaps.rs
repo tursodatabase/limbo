@@ -751,6 +751,61 @@ fn gap_e_88_default_auth_uid_auth_email_fill_the_claims_afte(db: TempDatabase) {
     assert_eq!(out, "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11|a@b.co");
 }
 
+// A parameter of unknown type next to an inet is read as an inet, as in
+// PostgreSQL.
+#[turso_macros::test(views)]
+fn inet_param_next_to_an_inet_operand(db: TempDatabase) {
+    let out = GapCase {
+        setup: &[
+            "CREATE TABLE t (a inet)",
+            "INSERT INTO t VALUES ('10.0.0.10'), ('9.0.0.1')",
+        ],
+        sql: "SELECT count(*) FROM t WHERE a << $1",
+        params: &[P::Text("10.0.0.0/8")],
+        ..GapCase::default()
+    }
+    .run(db);
+    assert_eq!(out, "1");
+}
+
+#[turso_macros::test(views)]
+fn inet_param_as_the_integer_of_an_inet_sum(db: TempDatabase) {
+    let out = GapCase {
+        setup: &[
+            "CREATE TABLE t (a inet)",
+            "INSERT INTO t VALUES ('10.0.0.10')",
+        ],
+        sql: "SELECT host(a + $1) FROM t",
+        params: &[P::Int(1)],
+        ..GapCase::default()
+    }
+    .run(db);
+    assert_eq!(out, "10.0.0.11");
+}
+
+// The only function that has the name host takes an inet, so PostgreSQL
+// reads a parameter or a literal as one.
+#[turso_macros::test(views)]
+fn inet_function_reads_a_param_as_an_inet(db: TempDatabase) {
+    let out = GapCase {
+        sql: "SELECT host($1), masklen('10.1.2.3/20')",
+        params: &[P::Text("1.2.3.4/8")],
+        ..GapCase::default()
+    }
+    .run(db);
+    assert_eq!(out, "1.2.3.4|20");
+}
+
+#[turso_macros::test(views)]
+fn inet_function_refuses_a_call_with_another_number_of_arguments(db: TempDatabase) {
+    let out = GapCase {
+        sql: "SELECT host('10.0.0.1'::inet, 1)",
+        ..GapCase::default()
+    }
+    .run(db);
+    assert_eq!(out, "ERROR 42883");
+}
+
 /// A bound parameter: text, an integer or NULL.
 enum P {
     Text(&'static str),

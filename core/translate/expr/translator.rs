@@ -1953,7 +1953,6 @@ fn translate_function_call_expr(
                 | ScalarFunc::Rpad
                 | ScalarFunc::BooleanToInt
                 | ScalarFunc::IntToBoolean
-                | ScalarFunc::ValidateIpAddr
                 | ScalarFunc::EnumInvalidLabel
                 | ScalarFunc::NumericFit
                 | ScalarFunc::ArrayLength

@@ -2567,8 +2567,24 @@ mod tests {
     #[test]
     fn test_pg_bytes_to_value_unknown_type_as_text() {
         // Unknown types should be treated as text
-        let val = pg_bytes_to_value(b"some-cidr-value", &Type::CIDR, None).unwrap();
-        assert_eq!(val, Value::from_text("some-cidr-value".to_owned()));
+        let val = pg_bytes_to_value(b"some-point-value", &Type::POINT, None).unwrap();
+        assert_eq!(val, Value::from_text("some-point-value".to_owned()));
+    }
+
+    #[test]
+    fn test_pg_bytes_to_value_inet_and_cidr_are_read_by_their_input() {
+        let host = Value::from_slice(&[2, 32, 192, 168, 1, 5]).unwrap();
+        assert_eq!(
+            pg_bytes_to_value(b"192.168.1.5", &Type::INET, None).unwrap(),
+            host
+        );
+        let network = Value::from_slice(&[2, 24, 192, 168, 0, 0]).unwrap();
+        assert_eq!(
+            pg_bytes_to_value(b"192.168", &Type::CIDR, None).unwrap(),
+            network
+        );
+        assert!(pg_bytes_to_value(b"192.168.1.5/24", &Type::CIDR, None).is_err());
+        assert!(pg_bytes_to_value(b"not-an-address", &Type::INET, None).is_err());
     }
 
     #[test]

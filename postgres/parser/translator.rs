@@ -4532,6 +4532,11 @@ impl PostgreSQLTranslator {
                 };
                 return Ok(ast::Expr::Binary(lhs, ast::Operator::ArrayContains, rhs));
             }
+            "&&" if self.generation_expression_table.borrow().is_none()
+                && !self.translating_index.get() =>
+            {
+                return Ok(ast::Expr::Binary(left, ast::Operator::ArrayOverlap, right));
+            }
             "@>" | "<@" | "&&" => {
                 let (func_name, args) = match op_name {
                     "@>" => ("array_contains_all", vec![left, right]),
@@ -8279,6 +8284,8 @@ fn pg_type_name_to_ast_type(
         ("UUID", false) => "uuid",
         ("MACADDR", false) => "macaddr",
         ("MACADDR8", false) => "macaddr8",
+        ("INET", false) => "inet",
+        ("CIDR", false) => "cidr",
         ("OID", false) => "oid",
         ("NAME", _) => "name",
         ("REGCLASS", false) => "regclass",
@@ -8305,8 +8312,8 @@ fn pg_type_name_to_ast_type(
         ("JSONB", _) => "jsonb",
         // For CAST expressions, map all text-like PG types to TEXT.
         (
-            "TEXT" | "VARCHAR" | "CHAR" | "BPCHAR" | "UUID" | "INET" | "XML" | "CIDR" | "BIT"
-            | "VARBIT" | "TSVECTOR" | "TSQUERY",
+            "TEXT" | "VARCHAR" | "CHAR" | "BPCHAR" | "UUID" | "XML" | "BIT" | "VARBIT" | "TSVECTOR"
+            | "TSQUERY",
             _,
         ) => "TEXT",
         ("BYTEA", false) => "bytea",
@@ -13646,11 +13653,10 @@ mod tests {
         if let ast::Stmt::Select(select) = translated {
             if let ast::OneSelect::Select { where_clause, .. } = &select.body.select {
                 let wc = where_clause.as_ref().expect("Expected WHERE clause");
-                if let ast::Expr::FunctionCall { name, .. } = &**wc {
-                    assert_eq!(name.as_str(), "array_overlap");
-                } else {
-                    panic!("Expected FunctionCall for &&, got: {wc:?}");
-                }
+                assert!(
+                    matches!(&**wc, ast::Expr::Binary(_, ast::Operator::ArrayOverlap, _)),
+                    "Expected the operator for &&, got: {wc:?}"
+                );
             } else {
                 panic!("Expected Select variant");
             }

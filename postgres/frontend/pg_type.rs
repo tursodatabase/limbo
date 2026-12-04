@@ -14,6 +14,8 @@ mod integer_operators;
 mod json;
 mod macaddr;
 mod name;
+mod network;
+mod network_functions;
 mod numeric;
 mod numeric_operators;
 mod oid;
@@ -37,6 +39,8 @@ pub use integer::IntegerType;
 pub(crate) use integer_operators::{register_integer_operator_functions, IntegerOperator};
 pub(crate) use macaddr::mac_address_text;
 pub(crate) use name::name_input;
+pub(crate) use network::{inet_to_cidr, network_text};
+pub(crate) use network_functions::register_network_functions;
 pub use numeric::NumericType;
 pub(crate) use numeric_operators::{
     numeric_function_name, register_numeric_operator_functions, NUMERIC_AVG, NUMERIC_SUM,
@@ -231,15 +235,13 @@ pub(crate) static BUILT_IN_TYPES: [BuiltInType; 27] = built_in_types! {
     // FIXME(registered-types): oidvector has no array yet: `oidvector[]` is refused, so typarray is 0 and not the 1013 of PostgreSQL.
     (30, "oidvector", "A", false, -1, false, "i", "p", 0, ",", Support::Registered(&vector::Vector::Oid), InformationSchemaFacts::None),
     (114, "json", "U", false, -1, false, "i", "x", 199, ",", Support::Registered(&json::Json), InformationSchemaFacts::None),
-    // FIXME(registered-types): cidr: the frontend uses the type that core registers, which does not check its text. A cidr type registered in the frontend, with its INPUT, replaces this.
-    (650, "cidr", "I", false, -1, false, "i", "m", 651, ",", Support::NotRegistered(FormatName::Plain("cidr")), InformationSchemaFacts::None),
+    (650, "cidr", "I", false, -1, false, "i", "m", 651, ",", Support::Registered(&network::Network::Cidr), InformationSchemaFacts::None),
     (700, "float4", "N", false, 4, true, "i", "p", 1021, ",", Support::Registered(&float::Float4), InformationSchemaFacts::Float { precision: 24 }),
     // FIXME(pg-catalog): A function of a float4 or float8 has no registered result type, so its result is written as a plain REAL. Result types from pg_proc give it the type.
     (701, "float8", "N", true, 8, true, "d", "p", 1022, ",", Support::Registered(&float::Float8), InformationSchemaFacts::Float { precision: 53 }),
     (774, "macaddr8", "U", false, 8, false, "i", "p", 775, ",", Support::Registered(&macaddr::MacAddress::Eight), InformationSchemaFacts::None),
     (829, "macaddr", "U", false, 6, false, "i", "p", 1040, ",", Support::Registered(&macaddr::MacAddress::Six), InformationSchemaFacts::None),
-    // FIXME(registered-types): inet: the frontend uses the type that core registers, which reads text in its ENCODE and has no INPUT. A inet type registered in the frontend, with its INPUT, replaces this.
-    (869, "inet", "I", true, -1, false, "i", "m", 1041, ",", Support::NotRegistered(FormatName::Plain("inet")), InformationSchemaFacts::None),
+    (869, "inet", "I", true, -1, false, "i", "m", 1041, ",", Support::Registered(&network::Network::Inet), InformationSchemaFacts::None),
     // FIXME(registered-types): varchar with a length is the type that core registers, and without a length it is the TEXT of the engine. A varchar type registered in the frontend, with its INPUT, replaces this.
     (1043, "varchar", "S", false, -1, false, "i", "x", 1015, ",", Support::NotRegistered(FormatName::Length("character varying")), InformationSchemaFacts::CharacterWithLength),
     // FIXME(registered-types): date has no array yet: `date[]` is refused, so typarray is 0 and not the 1182 of PostgreSQL.

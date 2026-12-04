@@ -63,6 +63,7 @@ pub(crate) fn register_functions(options: OpenOptions) -> OpenOptions {
     let options = crate::pg_type::register_date_operator_functions(options);
     let options = crate::pg_type::register_bytea_functions(options);
     let options = crate::text_functions::register_text_functions(options);
+    let options = crate::pg_type::register_network_functions(options);
     options
         .extension_function(
             pg_scalar_function(
@@ -482,11 +483,37 @@ pub(crate) fn pg_scalar_function<O: ScalarReturn + 'static>(
     deterministic: bool,
     step: fn(&ScalarFuncContext<'_>, &[Register]) -> Result<O>,
 ) -> ExternalFunc {
+    native_scalar_function(name, arity, deterministic, step, true)
+}
+
+/// A PostgreSQL function that takes the stored form of a registered type
+/// that is not numeric. A blob that it gets is never a stored numeric, so the
+/// function does not look for one.
+pub(crate) fn pg_stored_value_function<O: ScalarReturn + 'static>(
+    name: &'static str,
+    arity: FunctionArity,
+    deterministic: bool,
+    step: fn(&ScalarFuncContext<'_>, &[Register]) -> Result<O>,
+) -> ExternalFunc {
+    native_scalar_function(name, arity, deterministic, step, false)
+}
+
+fn native_scalar_function<O: ScalarReturn + 'static>(
+    name: &'static str,
+    arity: FunctionArity,
+    deterministic: bool,
+    step: fn(&ScalarFuncContext<'_>, &[Register]) -> Result<O>,
+    rejects_stored_numeric: bool,
+) -> ExternalFunc {
     ExternalFunc::new_native_scalar(
         name.to_string(),
         arity,
         deterministic,
-        PgScalarFunction { name, step },
+        PgScalarFunction {
+            name,
+            step,
+            rejects_stored_numeric,
+        },
     )
     .expect("PostgreSQL function declarations have valid argument counts")
 }
@@ -495,6 +522,7 @@ pub(crate) fn pg_scalar_function<O: ScalarReturn + 'static>(
 struct PgScalarFunction<O> {
     name: &'static str,
     step: fn(&ScalarFuncContext<'_>, &[Register]) -> Result<O>,
+    rejects_stored_numeric: bool,
 }
 
 impl<O> fmt::Debug for PgScalarFunction<O> {
@@ -510,6 +538,7 @@ impl<O: ScalarReturn + 'static> ScalarFunction for PgScalarFunction<O> {
         Ok(Self {
             name: self.name,
             step: self.step,
+            rejects_stored_numeric: self.rejects_stored_numeric,
         })
     }
 }
@@ -518,7 +547,9 @@ impl<O: ScalarReturn + 'static> ScalarCall for PgScalarFunction<O> {
     type Output = O;
 
     fn step(&mut self, context: &ScalarFuncContext<'_>, args: &[Register]) -> IOResultOr<O> {
-        crate::function_choice::reject_stored_numeric(self.name, args)?;
+        if self.rejects_stored_numeric {
+            crate::function_choice::reject_stored_numeric(self.name, args)?;
+        }
         Ok(IOResult::Done((self.step)(context, args)?))
     }
 }
@@ -2657,10 +2688,10 @@ fn exec_pg_get_expr(args: &[Register]) -> Result<Option<String>> {
 /// The error of PostgreSQL for a call with arguments of types that no
 /// function of this name accepts.
 pub(crate) fn undefined_function(name: &str, arg_types: &[&str]) -> LimboError {
-    sqlstate_error(
+    sqlstate_error_with_hint(
         SQLSTATE_UNDEFINED_FUNCTION,
         format!("function {name}({}) does not exist", arg_types.join(", ")),
-        None,
+        "No function matches the given name and argument types. You might need to add explicit type casts.",
     )
 }
 
@@ -2834,27 +2865,6 @@ fn hand_written_input_error(
             } else {
                 // Plain text is valid bytea input (escape format)
                 None
-            }
-        }
-        "inet" | "cidr" => {
-            // Accept IP address with optional /prefix
-            let addr_part = trimmed.split('/').next().unwrap_or(trimmed);
-            if addr_part.parse::<std::net::IpAddr>().is_ok() {
-                // If there's a prefix, validate it
-                if let Some(prefix_str) = trimmed.split('/').nth(1) {
-                    if prefix_str.parse::<u8>().is_err() {
-                        return Some(Some((
-                            format!("invalid input syntax for type {typname}: \"{input}\""),
-                            "22P02".to_string(),
-                        )));
-                    }
-                }
-                None
-            } else {
-                Some((
-                    format!("invalid input syntax for type {typname}: \"{input}\""),
-                    "22P02".to_string(),
-                ))
             }
         }
         _ => return None,

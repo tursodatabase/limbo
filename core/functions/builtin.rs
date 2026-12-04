@@ -404,7 +404,6 @@ pub(crate) fn resolve_builtin_function_name(
         // Built-in type support functions
         "boolean_to_int" => Ok(Some(Func::Scalar(ScalarFunc::BooleanToInt))),
         "int_to_boolean" => Ok(Some(Func::Scalar(ScalarFunc::IntToBoolean))),
-        "validate_ipaddr" => Ok(Some(Func::Scalar(ScalarFunc::ValidateIpAddr))),
         "enum_invalid_label" => Ok(Some(Func::Scalar(ScalarFunc::EnumInvalidLabel))),
         "numeric_fit" => Ok(Some(Func::Scalar(ScalarFunc::NumericFit))),
         // Array construction / element access (desugared from syntax)
@@ -1071,10 +1070,6 @@ pub fn call_builtin_scalar(
                 _ => Value::build_text("true".to_string()),
             })
         }
-        ScalarFunc::ValidateIpAddr => {
-            check_arg_count(args, 1)?;
-            exec_validate_ipaddr(args[0].get_value())
-        }
         ScalarFunc::EnumInvalidLabel => {
             check_arg_count(args, 2)?;
             Err(LimboError::InvalidEnumLabel(Box::new(
@@ -1228,25 +1223,6 @@ pub(crate) fn exec_boolean_to_int(value: &Value) -> crate::Result<Value> {
         other => {
             return Err(LimboError::Constraint(format!(
                 "invalid input for type boolean: \"{other}\""
-            )));
-        }
-    })
-}
-
-/// `value` when it is the text of an IP address, and an error otherwise.
-pub(crate) fn exec_validate_ipaddr(value: &Value) -> crate::Result<Value> {
-    Ok(match value {
-        Value::Null => Value::Null,
-        Value::Text(t) => {
-            let v = &t.value;
-            v.parse::<std::net::IpAddr>().map_err(|_| {
-                LimboError::Constraint(format!("invalid input for type inet: \"{v}\""))
-            })?;
-            value.clone()
-        }
-        other => {
-            return Err(LimboError::Constraint(format!(
-                "invalid input for type inet: \"{other}\""
             )));
         }
     })
