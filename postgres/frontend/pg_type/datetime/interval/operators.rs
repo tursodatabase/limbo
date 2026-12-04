@@ -365,3 +365,28 @@ pub(crate) fn register_interval_operator_functions(mut options: OpenOptions) -> 
     }
     options
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_translator_refuses_every_operator_function_by_name() {
+        for operator in OPERATORS {
+            assert!(
+                turso_pg_parser::functions::is_operator_function_of_time(operator.function_name()),
+                "{} can be called by name",
+                operator.function_name()
+            );
+        }
+    }
+
+    #[test]
+    fn the_functions_that_a_statement_may_call_are_not_refused() {
+        for function in FUNCTIONS {
+            assert!(!turso_pg_parser::functions::is_operator_function_of_time(
+                function.function_name()
+            ));
+        }
+    }
+}
