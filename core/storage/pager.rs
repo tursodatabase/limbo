@@ -5,10 +5,6 @@ use crate::io::AtomicFileSyncType;
 use crate::io::FileSyncType;
 use crate::io::WriteBatch;
 use crate::storage::btree::PinGuard;
-use crate::storage::protocol::wal_commit::{
-    CommitCfg, CommitCore, CommitError, DbSize, Effect, EffectResult, FrameNo, FrameRange, Mode,
-    Outcome, Step, WalCommitShared,
-};
 use crate::storage::subjournal::Subjournal;
 use crate::storage::wal::{CheckpointLockSource, PreparedFrames};
 use crate::storage::{
@@ -44,6 +40,10 @@ use arc_swap::ArcSwapOption;
 use roaring::RoaringBitmap;
 use std::cell::UnsafeCell;
 use tracing::{instrument, trace, Level};
+use turso_protocols::wal_commit::{
+    CommitCfg, CommitCore, CommitError, DbSize, Effect, EffectResult, FrameNo, FrameRange, IoError,
+    Mode, Outcome, Step, WalCommitShared,
+};
 
 use super::btree::offset::{
     BTREE_CELL_CONTENT_AREA, BTREE_CELL_COUNT, BTREE_FIRST_FREEBLOCK, BTREE_FRAGMENTED_BYTES_COUNT,
@@ -1336,6 +1336,9 @@ struct CommitInfo {
     pending: Option<Completion>,
     /// The auto-checkpoint after the commit failed.
     checkpoint_failed: bool,
+    /// The error of the last failed effect. The core gets only
+    /// `IoError::Effect`, and a failed commit returns this error.
+    effect_error: Option<CompletionError>,
     collected_pages: Vec<PageRef>,
     page_sources: Vec<PageSource>,
     page_source_cursor: usize,
@@ -1370,6 +1373,7 @@ impl CommitInfo {
         self.effect = None;
         self.pending = None;
         self.checkpoint_failed = false;
+        self.effect_error = None;
         self.collected_pages.clear();
         self.page_sources.clear();
         self.prepared_frames.clear();
@@ -1462,9 +1466,10 @@ impl CommitExecutor<'_> {
                     Err(err) => {
                         tracing::debug!("auto-checkpoint failed: {err}");
                         self.info().write().checkpoint_failed = true;
-                        Ok(Submitted::Ready(EffectResult::Err(
-                            CompletionError::IOError(std::io::ErrorKind::Other, "checkpoint"),
-                        )))
+                        Ok(Submitted::Ready(self.failed(CompletionError::IOError(
+                            std::io::ErrorKind::Other,
+                            "checkpoint",
+                        ))))
                     }
                 }
             }
@@ -1484,7 +1489,7 @@ impl CommitExecutor<'_> {
     /// The result of an effect whose completion finished.
     fn finish(&self, effect: Effect, c: &Completion) -> EffectResult {
         let failed = |what| {
-            EffectResult::Err(
+            self.failed(
                 c.get_error()
                     .unwrap_or(CompletionError::IOError(std::io::ErrorKind::Other, what)),
             )
@@ -1509,6 +1514,13 @@ impl CommitExecutor<'_> {
                 unreachable!("{effect:?} has no pending completion")
             }
         }
+    }
+
+    /// Keeps the error of a failed effect for `commit_error` and returns the
+    /// result that the core gets.
+    fn failed(&self, err: CompletionError) -> EffectResult {
+        self.info().write().effect_error = Some(err);
+        EffectResult::Err(IoError::Effect)
     }
 
     /// Finds the dirty pages and reads the pages that the cache evicted.
@@ -1692,27 +1704,27 @@ struct PagerCommitShared<'a> {
 }
 
 impl WalCommitShared for PagerCommitShared<'_> {
-    fn wal_initialized(&self) -> bool {
+    fn wal_initialized(&mut self) -> bool {
         self.wal.wal_is_initialized()
     }
 
-    fn mark_initialized(&self) {
+    fn mark_initialized(&mut self) {
         self.wal.mark_wal_initialized();
     }
 
-    fn local_max_frame(&self) -> FrameNo {
+    fn local_max_frame(&mut self) -> FrameNo {
         FrameNo(self.wal.get_max_frame())
     }
 
-    fn is_dirty(&self) -> bool {
+    fn is_dirty(&mut self) -> bool {
         self.wal.is_dirty()
     }
 
-    fn clear_dirty(&self) {
+    fn clear_dirty(&mut self) {
         self.wal.clear_dirty();
     }
 
-    fn publish_frames(&self, range: FrameRange) {
+    fn publish_frames(&mut self, range: FrameRange) {
         turso_assert_eq!(
             self.prepared.last().map(|p| p.final_max_frame),
             Some(range.last.0),
@@ -1721,35 +1733,41 @@ impl WalCommitShared for PagerCommitShared<'_> {
         self.wal.commit_prepared_frames(self.prepared);
     }
 
-    fn publish_commit(&self) {
+    fn publish_commit(&mut self) {
         self.wal
             .finish_append_frames_commit()
             .expect("publishing a commit does not fail");
     }
 
-    fn release_locks(&self) {
+    fn release_locks(&mut self) {
         self.wal.end_write_tx();
         self.wal.end_read_tx();
     }
 
-    fn should_checkpoint(&self, threshold: u32) -> bool {
+    fn should_checkpoint(&mut self, threshold: u32) -> bool {
         self.wal.should_checkpoint(threshold)
     }
 
-    fn sync_failed(&self) -> bool {
+    fn sync_failed(&mut self) -> bool {
         self.wal.sync_failed()
     }
 
-    fn mark_sync_failed(&self) {
+    fn mark_sync_failed(&mut self) {
         self.wal.mark_sync_failed();
     }
 }
 
-/// The error that a failed commit returns to its caller.
-fn commit_error(err: CommitError) -> LimboError {
+/// The error that a failed commit returns to its caller. `effect_error` is the
+/// error of the last failed effect.
+fn commit_error(err: CommitError, effect_error: Option<CompletionError>) -> LimboError {
     match err {
         CommitError::Header(e) | CommitError::HeaderSync(e) | CommitError::Load(e) => {
-            LimboError::CompletionError(e)
+            LimboError::CompletionError(match e {
+                IoError::Effect => {
+                    effect_error.expect("the shell keeps the error of a failed effect")
+                }
+                IoError::SyncFailed => CompletionError::IOError(std::io::ErrorKind::Other, "sync"),
+            })
         }
         CommitError::Write(_) => LimboError::CompletionError(CompletionError::IOError(
             std::io::ErrorKind::Other,
@@ -4587,7 +4605,7 @@ impl Pager {
         self.commit_info.write().reset();
     }
 
-    /// Runs the WAL commit core (`protocol::wal_commit`) until the commit is
+    /// Runs the WAL commit core (`turso_protocols::wal_commit`) until the commit is
     /// done or waits for I/O. The commit state is in `commit_info`, so a
     /// re-entry after a yield continues the commit. An error resets the
     /// commit state. `before_checkpoint` runs once, before the
@@ -4730,13 +4748,13 @@ impl Pager {
                     prepared_frames,
                     ..
                 } = &mut *commit_info;
-                let shared = PagerCommitShared {
+                let mut shared = PagerCommitShared {
                     wal: wal.as_ref(),
                     prepared: prepared_frames,
                 };
                 core.as_mut()
                     .expect("the caller created the core")
-                    .step(&shared)
+                    .step(&mut shared)
             };
             trace!(?step);
             match step {
@@ -4747,7 +4765,10 @@ impl Pager {
                     }
                 }
                 Step::Done(outcome) => return Ok(IOResult::Done(outcome)),
-                Step::Failed(err) => return Err(commit_error(err).into()),
+                Step::Failed(err) => {
+                    let effect_error = info.write().effect_error.take();
+                    return Err(commit_error(err, effect_error).into());
+                }
             }
         }
     }
@@ -6766,11 +6787,11 @@ mod tests {
             auto_ckpt: false,
             release_locks: false,
         });
-        let shared = PagerCommitShared {
+        let mut shared = PagerCommitShared {
             wal: wal.as_ref(),
             prepared: &[],
         };
-        assert_eq!(core.step(&shared), Step::Emit(Effect::LoadDirtyPages));
+        assert_eq!(core.step(&mut shared), Step::Emit(Effect::LoadDirtyPages));
         // The read of an evicted page failed while the flush waited for it.
         let completion =
             Completion::new_read(Arc::new(Buffer::new_temporary(4096)), Box::new(|_| None));

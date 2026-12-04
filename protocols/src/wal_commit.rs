@@ -7,7 +7,16 @@
 //! result to `complete`, and calls `step` again. An effect does not change the
 //! shared WAL state; the arm that reads its result does.
 
-use crate::CompletionError;
+/// The error of a failed effect. The core only needs to know that an effect
+/// failed, so the shell keeps the details of the error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IoError {
+    /// The effect failed.
+    Effect,
+    /// The core did not submit a WAL fsync because an earlier WAL fsync
+    /// failed.
+    SyncFailed,
+}
 
 /// A WAL frame number. Frame numbers start at 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,22 +81,22 @@ pub enum Effect {
     Checkpoint,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EffectResult {
     Ok,
     DbSize(DbSize),
     /// The number of dirty pages that `LoadDirtyPages` loaded.
     Pages(u32),
-    Err(CompletionError),
+    Err(IoError),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommitError {
-    Header(CompletionError),
-    HeaderSync(CompletionError),
-    Load(CompletionError),
-    Write(CompletionError),
-    Sync(CompletionError),
+    Header(IoError),
+    HeaderSync(IoError),
+    Load(IoError),
+    Write(IoError),
+    Sync(IoError),
     Aborted,
 }
 
@@ -102,7 +111,7 @@ pub enum Outcome {
     Appended,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
     Emit(Effect),
     Done(Outcome),
@@ -110,28 +119,29 @@ pub enum Step {
 }
 
 /// The shared WAL state that a commit reads and changes. Each method is one
-/// atomic operation or one group of operations under one held lock.
+/// atomic operation or one group of operations under one held lock. The
+/// methods take `&mut self`, so that the core has no interior mutability.
 pub trait WalCommitShared {
-    fn wal_initialized(&self) -> bool;
-    fn mark_initialized(&self);
+    fn wal_initialized(&mut self) -> bool;
+    fn mark_initialized(&mut self);
     /// The last frame of this connection: the next commit appends after it.
-    fn local_max_frame(&self) -> FrameNo;
+    fn local_max_frame(&mut self) -> FrameNo;
     /// The WAL has frames that no successful fsync covered.
-    fn is_dirty(&self) -> bool;
-    fn clear_dirty(&self);
+    fn is_dirty(&mut self) -> bool;
+    fn clear_dirty(&mut self);
     /// Make the frames of `range` visible in the frame cache and move the
     /// local WAL position to `range.last`.
-    fn publish_frames(&self, range: FrameRange);
+    fn publish_frames(&mut self, range: FrameRange);
     /// Publish the new max frame, checksum and transaction count.
-    fn publish_commit(&self);
-    fn release_locks(&self);
-    fn should_checkpoint(&self, threshold: u32) -> bool;
+    fn publish_commit(&mut self);
+    fn release_locks(&mut self);
+    fn should_checkpoint(&mut self, threshold: u32) -> bool;
     /// A WAL fsync failed in this process.
-    fn sync_failed(&self) -> bool;
-    fn mark_sync_failed(&self);
+    fn sync_failed(&mut self) -> bool;
+    fn mark_sync_failed(&mut self);
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
     LoadPages,
     CheckHeader,
@@ -153,10 +163,6 @@ pub enum Phase {
     Done(Outcome),
     Failed(CommitError),
 }
-
-/// The error of a WAL fsync that the core does not submit because an earlier
-/// WAL fsync failed.
-const SYNC_FAILED: CompletionError = CompletionError::IOError(std::io::ErrorKind::Other, "sync");
 
 #[derive(Debug)]
 pub struct CommitCore {
@@ -193,7 +199,7 @@ impl CommitCore {
         }
     }
 
-    pub fn step(&mut self, sh: &impl WalCommitShared) -> Step {
+    pub fn step<S: WalCommitShared>(&mut self, sh: &mut S) -> Step {
         loop {
             match self.phase {
                 Phase::LoadPages => {
@@ -214,7 +220,7 @@ impl CommitCore {
                     // that the header is on disk. The shell also refuses the
                     // fsync, but the core does not depend on the shell for this.
                     EffectResult::Ok if sh.sync_failed() => {
-                        self.phase = Phase::Failed(CommitError::HeaderSync(SYNC_FAILED));
+                        self.phase = Phase::Failed(CommitError::HeaderSync(IoError::SyncFailed));
                     }
                     EffectResult::Ok => {
                         return self.emit(Phase::AwaitHeaderSync, Effect::SyncHeader);
@@ -291,7 +297,7 @@ impl CommitCore {
                         // them clean. Then a later fsync succeeds, but it
                         // does not prove that the frames are on disk.
                         if sh.sync_failed() {
-                            self.phase = self.sync_error(SYNC_FAILED);
+                            self.phase = self.sync_error(IoError::SyncFailed);
                             continue;
                         }
                         return self.emit(Phase::AwaitSync, Effect::SyncWal);
@@ -400,7 +406,7 @@ impl CommitCore {
 
     /// The phase after a failed WAL fsync. Without data_sync_retry, a failed
     /// fsync stops the process.
-    fn sync_error(&self, e: CompletionError) -> Phase {
+    fn sync_error(&self, e: IoError) -> Phase {
         if !self.cfg.data_sync_retry {
             panic!("fsync error (data_sync_retry=off): {e:?}");
         }
@@ -448,61 +454,60 @@ impl CommitCore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::{Cell, RefCell};
 
     #[derive(Default)]
     struct FakeShared {
-        initialized: Cell<bool>,
-        max_frame: Cell<u64>,
-        dirty: Cell<bool>,
-        checkpoint: Cell<bool>,
-        sync_failed: Cell<bool>,
-        ops: RefCell<Vec<&'static str>>,
+        initialized: bool,
+        max_frame: u64,
+        dirty: bool,
+        checkpoint: bool,
+        sync_failed: bool,
+        ops: Vec<&'static str>,
     }
 
     impl FakeShared {
-        fn log(&self, op: &'static str) {
-            self.ops.borrow_mut().push(op);
+        fn log(&mut self, op: &'static str) {
+            self.ops.push(op);
         }
     }
 
     impl WalCommitShared for FakeShared {
-        fn wal_initialized(&self) -> bool {
-            self.initialized.get()
+        fn wal_initialized(&mut self) -> bool {
+            self.initialized
         }
-        fn mark_initialized(&self) {
+        fn mark_initialized(&mut self) {
             self.log("mark_initialized");
-            self.initialized.set(true);
+            self.initialized = true;
         }
-        fn local_max_frame(&self) -> FrameNo {
-            FrameNo(self.max_frame.get())
+        fn local_max_frame(&mut self) -> FrameNo {
+            FrameNo(self.max_frame)
         }
-        fn is_dirty(&self) -> bool {
-            self.dirty.get()
+        fn is_dirty(&mut self) -> bool {
+            self.dirty
         }
-        fn clear_dirty(&self) {
+        fn clear_dirty(&mut self) {
             self.log("clear_dirty");
-            self.dirty.set(false);
+            self.dirty = false;
         }
-        fn publish_frames(&self, range: FrameRange) {
+        fn publish_frames(&mut self, range: FrameRange) {
             self.log("publish_frames");
-            self.max_frame.set(range.last.0);
+            self.max_frame = range.last.0;
         }
-        fn publish_commit(&self) {
+        fn publish_commit(&mut self) {
             self.log("publish_commit");
         }
-        fn release_locks(&self) {
+        fn release_locks(&mut self) {
             self.log("release_locks");
         }
-        fn should_checkpoint(&self, _threshold: u32) -> bool {
-            self.checkpoint.get()
+        fn should_checkpoint(&mut self, _threshold: u32) -> bool {
+            self.checkpoint
         }
-        fn sync_failed(&self) -> bool {
-            self.sync_failed.get()
+        fn sync_failed(&mut self) -> bool {
+            self.sync_failed
         }
-        fn mark_sync_failed(&self) {
+        fn mark_sync_failed(&mut self) {
             self.log("mark_sync_failed");
-            self.sync_failed.set(true);
+            self.sync_failed = true;
         }
     }
 
@@ -517,15 +522,15 @@ mod tests {
         }
     }
 
-    fn io_err() -> CompletionError {
-        CompletionError::IOError(std::io::ErrorKind::Other, "test")
+    fn io_err() -> IoError {
+        IoError::Effect
     }
 
     /// Steps the core and gives each emitted effect the result that
     /// `result` returns. Returns the emitted effects and the final step.
     fn run(
         core: &mut CommitCore,
-        sh: &FakeShared,
+        sh: &mut FakeShared,
         mut result: impl FnMut(Effect) -> EffectResult,
     ) -> (Vec<Effect>, Step) {
         let mut effects = Vec::new();
@@ -533,7 +538,7 @@ mod tests {
             match core.step(sh) {
                 Step::Emit(e) => {
                     effects.push(e);
-                    sh.ops.borrow_mut().push("effect");
+                    sh.ops.push("effect");
                     core.complete(result(e));
                 }
                 step => return (effects, step),
@@ -551,12 +556,12 @@ mod tests {
 
     #[test]
     fn happy_path_runs_phases_in_order() {
-        let sh = FakeShared {
-            max_frame: Cell::new(10),
+        let mut sh = FakeShared {
+            max_frame: 10,
             ..Default::default()
         };
         let mut core = CommitCore::new(cfg());
-        let (effects, step) = run(&mut core, &sh, happy);
+        let (effects, step) = run(&mut core, &mut sh, happy);
         let range = FrameRange {
             first: FrameNo(11),
             last: FrameNo(13),
@@ -578,7 +583,7 @@ mod tests {
         );
         assert_eq!(step, Step::Done(Outcome::Committed));
         assert_eq!(
-            *sh.ops.borrow(),
+            sh.ops,
             vec![
                 "effect",
                 "effect",
@@ -594,56 +599,56 @@ mod tests {
                 "release_locks",
             ]
         );
-        assert_eq!(sh.max_frame.get(), 13);
+        assert_eq!(sh.max_frame, 13);
     }
 
     #[test]
     fn write_error_fails_without_publishing() {
-        let sh = FakeShared {
-            initialized: Cell::new(true),
+        let mut sh = FakeShared {
+            initialized: true,
             ..Default::default()
         };
         let mut core = CommitCore::new(cfg());
-        let (effects, step) = run(&mut core, &sh, |e| match e {
+        let (effects, step) = run(&mut core, &mut sh, |e| match e {
             Effect::WriteFrames { .. } => EffectResult::Err(io_err()),
             e => happy(e),
         });
         assert!(matches!(effects.last(), Some(Effect::WriteFrames { .. })));
         assert_eq!(step, Step::Failed(CommitError::Write(io_err())));
-        assert_eq!(*sh.ops.borrow(), vec!["effect"; 3]);
+        assert_eq!(sh.ops, vec!["effect"; 3]);
     }
 
     #[test]
     fn sync_error_fails_and_keeps_wal_dirty() {
-        let sh = FakeShared {
-            initialized: Cell::new(true),
-            dirty: Cell::new(true),
+        let mut sh = FakeShared {
+            initialized: true,
+            dirty: true,
             ..Default::default()
         };
         let mut core = CommitCore::new(cfg());
-        let (effects, step) = run(&mut core, &sh, |e| match e {
+        let (effects, step) = run(&mut core, &mut sh, |e| match e {
             Effect::SyncWal => EffectResult::Err(io_err()),
             e => happy(e),
         });
         assert_eq!(effects.last(), Some(&Effect::SyncWal));
         assert_eq!(step, Step::Failed(CommitError::Sync(io_err())));
-        assert!(sh.dirty.get());
-        assert!(!sh.ops.borrow().contains(&"publish_frames"));
-        assert!(!sh.ops.borrow().contains(&"release_locks"));
+        assert!(sh.dirty);
+        assert!(!sh.ops.contains(&"publish_frames"));
+        assert!(!sh.ops.contains(&"release_locks"));
     }
 
     #[test]
     #[should_panic(expected = "fsync error (data_sync_retry=off)")]
     fn sync_error_panics_without_data_sync_retry() {
-        let sh = FakeShared {
-            initialized: Cell::new(true),
+        let mut sh = FakeShared {
+            initialized: true,
             ..Default::default()
         };
         let mut core = CommitCore::new(CommitCfg {
             data_sync_retry: false,
             ..cfg()
         });
-        run(&mut core, &sh, |e| match e {
+        run(&mut core, &mut sh, |e| match e {
             Effect::SyncWal => EffectResult::Err(io_err()),
             e => happy(e),
         });
@@ -651,53 +656,56 @@ mod tests {
 
     #[test]
     fn sync_error_fails_later_commits_without_sync() {
-        let sh = FakeShared {
-            initialized: Cell::new(true),
+        let mut sh = FakeShared {
+            initialized: true,
             ..Default::default()
         };
         let mut first = CommitCore::new(cfg());
-        let (_, step) = run(&mut first, &sh, |e| match e {
+        let (_, step) = run(&mut first, &mut sh, |e| match e {
             Effect::SyncWal => EffectResult::Err(io_err()),
             e => happy(e),
         });
         assert_eq!(step, Step::Failed(CommitError::Sync(io_err())));
-        assert!(sh.sync_failed.get());
+        assert!(sh.sync_failed);
 
         let mut second = CommitCore::new(cfg());
-        let (effects, step) = run(&mut second, &sh, happy);
+        let (effects, step) = run(&mut second, &mut sh, happy);
         assert!(!effects.contains(&Effect::SyncWal));
-        assert_eq!(step, Step::Failed(CommitError::Sync(SYNC_FAILED)));
-        assert!(!sh.ops.borrow().contains(&"publish_frames"));
+        assert_eq!(step, Step::Failed(CommitError::Sync(IoError::SyncFailed)));
+        assert!(!sh.ops.contains(&"publish_frames"));
     }
 
     #[test]
     fn header_sync_error_fails_later_header_writes() {
-        let sh = FakeShared::default();
+        let mut sh = FakeShared::default();
         let mut first = CommitCore::new(cfg());
-        let (_, step) = run(&mut first, &sh, |e| match e {
+        let (_, step) = run(&mut first, &mut sh, |e| match e {
             Effect::SyncHeader => EffectResult::Err(io_err()),
             e => happy(e),
         });
         assert_eq!(step, Step::Failed(CommitError::HeaderSync(io_err())));
-        assert!(sh.sync_failed.get());
+        assert!(sh.sync_failed);
 
         let mut second = CommitCore::new(cfg());
-        let (effects, step) = run(&mut second, &sh, happy);
+        let (effects, step) = run(&mut second, &mut sh, happy);
         assert_eq!(effects, vec![Effect::WriteHeader]);
-        assert_eq!(step, Step::Failed(CommitError::HeaderSync(SYNC_FAILED)));
-        assert!(!sh.initialized.get());
+        assert_eq!(
+            step,
+            Step::Failed(CommitError::HeaderSync(IoError::SyncFailed))
+        );
+        assert!(!sh.initialized);
     }
 
     #[test]
     fn no_dirty_pages_with_dirty_wal_syncs_then_done() {
-        let sh = FakeShared {
-            initialized: Cell::new(true),
-            dirty: Cell::new(true),
-            checkpoint: Cell::new(true),
+        let mut sh = FakeShared {
+            initialized: true,
+            dirty: true,
+            checkpoint: true,
             ..Default::default()
         };
         let mut core = CommitCore::new(cfg());
-        let (effects, step) = run(&mut core, &sh, |e| match e {
+        let (effects, step) = run(&mut core, &mut sh, |e| match e {
             Effect::LoadDirtyPages => EffectResult::Pages(0),
             e => happy(e),
         });
@@ -706,29 +714,29 @@ mod tests {
             vec![Effect::ReadDbSize, Effect::LoadDirtyPages, Effect::SyncWal]
         );
         assert_eq!(step, Step::Done(Outcome::Committed));
-        assert!(!sh.dirty.get());
+        assert!(!sh.dirty);
         assert_eq!(
-            *sh.ops.borrow(),
+            sh.ops,
             vec!["effect", "effect", "effect", "clear_dirty", "release_locks"]
         );
     }
 
     #[test]
     fn threshold_reached_emits_checkpoint_after_release() {
-        let sh = FakeShared {
-            initialized: Cell::new(true),
-            checkpoint: Cell::new(true),
+        let mut sh = FakeShared {
+            initialized: true,
+            checkpoint: true,
             ..Default::default()
         };
         let mut core = CommitCore::new(cfg());
-        let (effects, step) = run(&mut core, &sh, |e| match e {
+        let (effects, step) = run(&mut core, &mut sh, |e| match e {
             // A failed checkpoint does not fail the commit.
             Effect::Checkpoint => EffectResult::Err(io_err()),
             e => happy(e),
         });
         assert_eq!(effects.last(), Some(&Effect::Checkpoint));
         assert_eq!(step, Step::Done(Outcome::CommittedNeedsCheckpoint));
-        let ops = sh.ops.borrow();
+        let ops = &sh.ops;
         assert_eq!(&ops[ops.len() - 2..], &["release_locks", "effect"]);
     }
 
@@ -745,12 +753,12 @@ mod tests {
 
     #[test]
     fn append_happy_path_runs_phases_in_order() {
-        let sh = FakeShared {
-            max_frame: Cell::new(10),
+        let mut sh = FakeShared {
+            max_frame: 10,
             ..Default::default()
         };
         let mut core = CommitCore::new(append_cfg());
-        let (effects, step) = run(&mut core, &sh, happy);
+        let (effects, step) = run(&mut core, &mut sh, happy);
         let range = FrameRange {
             first: FrameNo(11),
             last: FrameNo(13),
@@ -770,7 +778,7 @@ mod tests {
         );
         assert_eq!(step, Step::Done(Outcome::Appended));
         assert_eq!(
-            *sh.ops.borrow(),
+            sh.ops,
             vec![
                 "effect",
                 "effect",
@@ -781,50 +789,50 @@ mod tests {
                 "effect",
             ]
         );
-        assert_eq!(sh.max_frame.get(), 13);
+        assert_eq!(sh.max_frame, 13);
     }
 
     #[test]
     fn append_without_pages_emits_nothing_after_load() {
-        let sh = FakeShared::default();
+        let mut sh = FakeShared::default();
         let mut core = CommitCore::new(append_cfg());
-        let (effects, step) = run(&mut core, &sh, |e| match e {
+        let (effects, step) = run(&mut core, &mut sh, |e| match e {
             Effect::LoadDirtyPages => EffectResult::Pages(0),
             e => happy(e),
         });
         assert_eq!(effects, vec![Effect::LoadDirtyPages]);
         assert_eq!(step, Step::Done(Outcome::Appended));
-        assert_eq!(*sh.ops.borrow(), vec!["effect"]);
-        assert!(!sh.initialized.get());
+        assert_eq!(sh.ops, vec!["effect"]);
+        assert!(!sh.initialized);
     }
 
     #[test]
     fn append_write_error_publishes_nothing() {
-        let sh = FakeShared {
-            initialized: Cell::new(true),
-            max_frame: Cell::new(4),
+        let mut sh = FakeShared {
+            initialized: true,
+            max_frame: 4,
             ..Default::default()
         };
         let mut core = CommitCore::new(append_cfg());
-        let (effects, step) = run(&mut core, &sh, |e| match e {
+        let (effects, step) = run(&mut core, &mut sh, |e| match e {
             Effect::WriteFrames { .. } => EffectResult::Err(io_err()),
             e => happy(e),
         });
         assert!(matches!(effects.last(), Some(Effect::WriteFrames { .. })));
         assert_eq!(step, Step::Failed(CommitError::Write(io_err())));
-        assert_eq!(*sh.ops.borrow(), vec!["effect"; 2]);
-        assert_eq!(sh.max_frame.get(), 4);
+        assert_eq!(sh.ops, vec!["effect"; 2]);
+        assert_eq!(sh.max_frame, 4);
     }
 
     #[test]
     fn append_never_syncs_reads_size_or_checkpoints() {
-        let sh = FakeShared {
-            dirty: Cell::new(true),
-            checkpoint: Cell::new(true),
+        let mut sh = FakeShared {
+            dirty: true,
+            checkpoint: true,
             ..Default::default()
         };
         let mut core = CommitCore::new(append_cfg());
-        let (effects, step) = run(&mut core, &sh, happy);
+        let (effects, step) = run(&mut core, &mut sh, happy);
         assert_eq!(step, Step::Done(Outcome::Appended));
         for e in &effects {
             assert!(
@@ -838,11 +846,11 @@ mod tests {
                 "an append emitted {e:?}"
             );
         }
-        let ops = sh.ops.borrow();
+        let ops = &sh.ops;
         assert!(!ops.contains(&"clear_dirty"));
         assert!(!ops.contains(&"publish_commit"));
         assert!(!ops.contains(&"release_locks"));
-        assert!(sh.dirty.get());
+        assert!(sh.dirty);
     }
 
     #[test]
