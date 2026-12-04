@@ -177,13 +177,17 @@ impl ToValue for bool {
     }
 }
 
-/// A `"char"`, which the generator makes sure is ASCII.
+/// A `"char"`, which the generator makes sure is ASCII. The zero byte is
+/// an empty text, as PostgreSQL prints it.
 impl ToValue for char {
     fn to_value(self) -> Value {
         assert!(
             self.is_ascii(),
             "a \"char\" of a catalog is ASCII: {self:?}"
         );
+        if self == '\0' {
+            return Value::from_text("");
+        }
         let byte = self as usize;
         Value::from_text(&ASCII[byte..byte + 1])
     }

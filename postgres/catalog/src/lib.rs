@@ -28,16 +28,17 @@
 //! types and the value of each type.
 //!
 //! The tables are generated from `upstream/postgres.bki`, which
-//! PostgreSQL's own build script produced, so the rows and their oids are
-//! PostgreSQL's. `upstream/README.md` says where the file comes from and
-//! how to update it. A test fails when `src/generated.rs` is not what the
-//! generator writes from that file.
+//! PostgreSQL's own build script produced, and from `upstream/initdb.bki`,
+//! which has the rows of a cluster that PostgreSQL's `initdb` made, so the
+//! rows and their oids are PostgreSQL's. `upstream/README.md` says where
+//! the files come from and how to update them. A test fails when
+//! `src/generated.rs` is not what the generator writes from those files.
 //!
 //! These rows say what PostgreSQL has, not what Turso implements: `pg_proc`
 //! lists every built-in function of PostgreSQL.
 //!
-//! `PG_CLASS`, `PG_ATTRIBUTE` and `PG_DATABASE` are empty although
-//! PostgreSQL has rows in them. The documentation of each says why.
+//! `PG_STATISTIC` and `PG_REWRITE` are empty although PostgreSQL has rows
+//! in them. The documentation of each says why.
 
 /// The identifier of a row of a system catalog.
 pub type Oid = u32;
@@ -60,8 +61,11 @@ mod tests {
 
     #[test]
     fn the_generated_file_is_what_the_generator_writes() {
-        let expected =
-            turso_pg_catalog_gen::generate(include_str!("../upstream/postgres.bki")).unwrap();
+        let expected = turso_pg_catalog_gen::generate(
+            include_str!("../upstream/postgres.bki"),
+            include_str!("../upstream/initdb.bki"),
+        )
+        .unwrap();
         assert!(
             expected == include_str!("generated.rs"),
             "src/generated.rs is out of date: run `cargo run -p turso_pg_catalog_gen`"
@@ -197,8 +201,11 @@ mod tests {
     /// from, for every row of every catalog.
     #[test]
     fn each_catalog_writes_the_values_of_the_generator() {
-        let expected =
-            turso_pg_catalog_gen::builtin_values(include_str!("../upstream/postgres.bki")).unwrap();
+        let expected = turso_pg_catalog_gen::builtin_values(
+            include_str!("../upstream/postgres.bki"),
+            include_str!("../upstream/initdb.bki"),
+        )
+        .unwrap();
         assert_eq!(expected.len(), BUILTIN_CATALOGS.len());
         for ((name, expected_rows), table) in expected.iter().zip(&BUILTIN_CATALOGS) {
             assert_eq!(name, table.name);
@@ -386,10 +393,8 @@ mod tests {
 
     #[test]
     fn a_catalog_whose_rows_are_left_out_is_empty() {
-        assert!(PG_CLASS.is_empty());
-        assert!(PG_ATTRIBUTE.is_empty());
-        assert!(PG_DATABASE.is_empty());
-        assert_eq!(PgClass::by_oid(1259), None);
+        assert!(PG_STATISTIC.is_empty());
+        assert!(PG_REWRITE.is_empty());
     }
 
     #[test]
