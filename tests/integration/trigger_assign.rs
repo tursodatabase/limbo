@@ -6,7 +6,7 @@
 use crate::common::{limbo_exec_rows, TempDatabase};
 use std::sync::Arc;
 use turso_core::ast::{Cmd, ColumnDefinition, CreateTableBody, QualifiedName, Stmt};
-use turso_core::dialect::{parse_trigger_assignments, Dialect};
+use turso_core::dialect::Dialect;
 use turso_core::schema::BTreeTable;
 use turso_core::{Connection, DialectChecks, Func, Result};
 use turso_sqlite::SqliteDialect;
@@ -20,21 +20,16 @@ impl Dialect for AssignDialect {
         "test-assign"
     }
 
-    fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
-        let (mut cmd, offset) = SqliteDialect.parse(sql)?;
-        if let Some(cmd) = &mut cmd {
-            parse_trigger_assignments(cmd);
-        }
-        Ok((cmd, offset))
+    fn trigger_assign_function(&self) -> Option<&'static str> {
+        Some("test_assign")
     }
 
-    // The schema reads a stored trigger with this method.
+    fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
+        SqliteDialect.parse(sql)
+    }
+
     fn parse_internal(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
-        let (mut cmd, offset) = SqliteDialect.parse_internal(sql)?;
-        if let Some(cmd) = &mut cmd {
-            parse_trigger_assignments(cmd);
-        }
-        Ok((cmd, offset))
+        SqliteDialect.parse_internal(sql)
     }
 
     fn parse_internal_column_definition(&self, sql: &str) -> Result<ColumnDefinition> {
@@ -495,8 +490,8 @@ fn create_trigger_refuses_unsupported_assignments() {
     );
 }
 
-/// The schema stores an assignment as the marker call, and the dialect reads
-/// it back when the database opens again.
+/// The schema stores the marker call as an ordinary SELECT, and the dialect
+/// reads it as an assignment again when the database opens again.
 #[test]
 fn assignment_survives_reopen() {
     let db = open(false);
@@ -542,8 +537,11 @@ fn sqlite_dialect_does_not_read_marker_call() {
     assert!(error(&conn, "INSERT INTO t VALUES (1, 2)").contains("no such function: test_assign"));
 }
 
+/// ALTER TABLE rewrites the value of an assignment, as it rewrites any SELECT
+/// of a trigger. The name of the assigned column is a string, so RENAME COLUMN
+/// does not change it: the marker is only for tests.
 #[test]
-fn alter_table_updates_assignments() {
+fn alter_table_updates_assigned_values() {
     let db = open(false);
     let conn = db.connect_limbo();
     conn.execute(
@@ -551,20 +549,17 @@ fn alter_table_updates_assignments() {
          CREATE TRIGGER tr BEFORE INSERT ON t BEGIN
            SELECT test_assign('b', (SELECT count(*) FROM t) + NEW.a);
          END;
-         ALTER TABLE t RENAME COLUMN b TO c;
+         ALTER TABLE t RENAME COLUMN a TO c;
          ALTER TABLE t RENAME TO u;
-         INSERT INTO u(a) VALUES (10), (20);",
+         INSERT INTO u(c) VALUES (10), (20);",
     )
     .unwrap();
     assert_eq!(
         rows(&conn, "SELECT sql FROM sqlite_schema WHERE name = 'tr'"),
-        ["'CREATE TRIGGER tr BEFORE INSERT ON u BEGIN\nSELECT test_assign ('c', (SELECT count (*) FROM u) + NEW.a);\nEND'"]
+        ["'CREATE TRIGGER tr BEFORE INSERT ON u BEGIN\nSELECT test_assign ('b', (SELECT count (*) FROM u) + NEW.c);\nEND'"]
     );
     assert_eq!(
-        rows(&conn, "SELECT a, c FROM u ORDER BY a"),
+        rows(&conn, "SELECT c, b FROM u ORDER BY c"),
         ["10|10", "20|21"]
     );
-
-    let error = error(&conn, "ALTER TABLE u DROP COLUMN c");
-    assert!(error.contains("NEW.c"), "{error}");
 }

@@ -601,7 +601,11 @@ pub fn translate_insert(
     );
     let mut columns_set_by_triggers = ColumnMask::default();
     for trigger in &relevant_before_triggers {
-        columns_set_by_triggers.union_with(&trigger_assigned_columns(trigger, &btree_table)?)?;
+        columns_set_by_triggers.union_with(&trigger_assigned_columns(
+            trigger,
+            &btree_table,
+            resolver.catalog.dialect.as_ref(),
+        )?)?;
     }
     let insertion = build_insertion(
         program,

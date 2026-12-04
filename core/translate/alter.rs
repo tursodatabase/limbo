@@ -3385,23 +3385,6 @@ impl TriggerColumnRename<'_> {
             ast::TriggerCmd::Select(select) => {
                 self.select(select, &TargetQualifiers::default())?;
             }
-            ast::TriggerCmd::Assign { column, value } => {
-                // The column is a column of NEW, so of the trigger's table.
-                if self.is_renaming_trigger_table
-                    && normalize_ident(column.as_str()) == *old_col_norm
-                {
-                    let Some(new_col_norm) = mode.rewritten_name() else {
-                        return Err(no_such_column_error(old_col_norm));
-                    };
-                    *column = ast::Name::from_string(new_col_norm);
-                }
-                self.expr(
-                    value,
-                    ColumnRenameExprTraversal::Normal,
-                    None,
-                    &TargetQualifiers::default(),
-                )?;
-            }
         }
 
         Ok(())
@@ -4093,17 +4076,6 @@ fn validate_trigger_columns_after_drop(
             }
             ast::TriggerCmd::Select(select) => {
                 if let Some(bad) = check.select(select, &[])? {
-                    return Ok(Some(bad));
-                }
-            }
-            ast::TriggerCmd::Assign { column, value } => {
-                // The column is a column of NEW, so of the trigger's table.
-                if let Some(columns) = &check.owning_table_columns {
-                    if !columns.contains(&normalize_ident(column.as_str())) {
-                        return Ok(Some(format!("NEW.{column}")));
-                    }
-                }
-                if let Some(bad) = check.expr(value, &[])? {
                     return Ok(Some(bad));
                 }
             }

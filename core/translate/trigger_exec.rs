@@ -15,17 +15,19 @@ use crate::translate::subquery::{
 use crate::translate::{
     build_program,
     emitter::Resolver,
-    expr::{self, expr_type::column_custom_type_names, translate_expr, walk_expr_mut},
+    expr::{
+        self, expr_type::column_custom_type_names, sanitize_string, translate_expr, walk_expr_mut,
+    },
     new_program_builder,
     planner::ROWID_STRS,
     translate_inner, ProgramBuilder, ProgramBuilderOpts,
 };
 use crate::turso_assert;
-use crate::util::normalize_ident;
+use crate::util::{normalize_ident, single_value_of};
 use crate::vdbe::builder::DmlRowForm;
 use crate::vdbe::insn::{Insn, Subprogram};
 use crate::vdbe::BranchOffset;
-use crate::{bail_parse_error, QueryMode, Result};
+use crate::{bail_parse_error, Dialect, QueryMode, Result};
 use std::cell::RefCell;
 use std::num::NonZero;
 
@@ -196,9 +198,9 @@ struct TriggerSubprogramContext<'a> {
     override_conflict: Option<ast::ResolveType>,
     /// Database name for the trigger's database (used to qualify unqualified table names in body)
     db_name: Option<ast::Name>,
-    /// The columns of NEW that the body sets with [ast::TriggerCmd::Assign].
-    /// A read of such a column is an [Expr::Variable], because its value
-    /// changes while the program runs.
+    /// The columns of NEW that the body sets (see [trigger_assignment]). A
+    /// read of such a column is an [Expr::Variable], because its value changes
+    /// while the program runs.
     assigned_columns: ColumnMask,
 }
 
@@ -389,9 +391,6 @@ fn trigger_cmd_to_stmt_for_subprogram(
             rewrite_expressions_in_select_for_subprogram(&mut select_clone, subprogram_ctx)?;
             Ok(Box::new(ast::Stmt::Select(select_clone)))
         }
-        ast::TriggerCmd::Assign { .. } => {
-            unreachable!("execute_trigger_commands emits an assignment, which is not a statement")
-        }
     }
 }
 
@@ -521,7 +520,11 @@ fn execute_trigger_commands(
         ),
         override_conflict: ctx.override_conflict,
         db_name,
-        assigned_columns: trigger_assigned_columns(trigger, &ctx.table)?,
+        assigned_columns: trigger_assigned_columns(
+            trigger,
+            &ctx.table,
+            resolver.catalog.dialect.as_ref(),
+        )?,
     };
     // The compilation of nested triggers recurses one time for each level, so
     // new_program_builder makes the large builder in its own stack frame, and
@@ -566,12 +569,14 @@ fn execute_trigger_commands(
     let mut body_may_abort = false;
     resolver.with_trigger_scope(trigger_namespace, trigger.name.clone(), |resolver| {
         for command in trigger.commands.iter() {
-            if let ast::TriggerCmd::Assign { column, value } = command {
+            if let Some((column, value)) =
+                trigger_assignment(command, resolver.catalog.dialect.as_ref())
+            {
                 // As for a SELECT, the builder records the function calls and
                 // RAISE(ABORT) expressions of the value that may abort.
                 subprogram_builder.set_may_abort(false);
                 emit_trigger_assignment(
-                    column,
+                    &column,
                     value,
                     &subprogram_ctx,
                     resolver,
@@ -622,21 +627,62 @@ fn execute_trigger_commands(
     Ok(true)
 }
 
-/// The columns of `table` that the [ast::TriggerCmd::Assign] commands of
-/// `trigger` set.
+/// The columns of `table` that the commands of `trigger` assign to NEW.
 pub(crate) fn trigger_assigned_columns(
     trigger: &Trigger,
     table: &BTreeTable,
+    dialect: &dyn Dialect,
 ) -> Result<ColumnMask> {
     let mut columns = ColumnMask::default();
     for command in &trigger.commands {
-        let ast::TriggerCmd::Assign { column, .. } = command else {
+        let Some((column, _)) = trigger_assignment(command, dialect) else {
             continue;
         };
-        let (index, _) = assigned_column(table, column)?;
+        let (index, _) = assigned_column(table, &column)?;
         columns.set(index)?;
     }
     Ok(columns)
+}
+
+/// The column and the value of a trigger command that assigns to NEW: the
+/// command `SELECT f('column', value)` with no other clause, where `f` is the
+/// assignment function of `dialect` (see [Dialect::trigger_assign_function]).
+/// None for any other command.
+pub(crate) fn trigger_assignment<'a>(
+    command: &'a ast::TriggerCmd,
+    dialect: &dyn Dialect,
+) -> Option<(ast::Name, &'a Expr)> {
+    let function = dialect.trigger_assign_function()?;
+    let ast::TriggerCmd::Select(select) = command else {
+        return None;
+    };
+    let Expr::FunctionCall {
+        name,
+        distinctness: None,
+        args,
+        order_by,
+        within_group,
+        filter_over,
+        ..
+    } = single_value_of(select)?
+    else {
+        return None;
+    };
+    if !name.as_str().eq_ignore_ascii_case(function)
+        || !order_by.is_empty()
+        || !within_group.is_empty()
+        || filter_over.filter_clause.is_some()
+        || filter_over.over_clause.is_some()
+    {
+        return None;
+    }
+    let [column, value] = args.as_slice() else {
+        return None;
+    };
+    let Expr::Literal(ast::Literal::String(column)) = column.as_ref() else {
+        return None;
+    };
+    Some((ast::Name::exact(sanitize_string(column)), value))
 }
 
 /// Emits `NEW.column := value` of a trigger body, for
@@ -703,7 +749,7 @@ fn emit_trigger_assignment(
 }
 
 /// The index and the definition of the column of `table` that an
-/// [ast::TriggerCmd::Assign] sets.
+/// assignment to NEW sets.
 pub(crate) fn assigned_column<'a>(
     table: &'a BTreeTable,
     column: &ast::Name,
@@ -1109,7 +1155,6 @@ fn trigger_command_kind(command: &ast::TriggerCmd) -> &'static str {
         ast::TriggerCmd::Update { .. } => "update",
         ast::TriggerCmd::Delete { .. } => "delete",
         ast::TriggerCmd::Select(_) => "select",
-        ast::TriggerCmd::Assign { .. } => "assign",
     }
 }
 

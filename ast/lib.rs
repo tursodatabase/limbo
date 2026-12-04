@@ -2587,22 +2587,7 @@ pub enum TriggerCmd {
     },
     /// `SELECT`
     Select(Select),
-    /// `NEW.column := value` in a BEFORE INSERT trigger. Not SQL syntax: only
-    /// a dialect makes it. The SQL text of the trigger has
-    /// `SELECT test_assign('column', value)` in its place (see
-    /// [TRIGGER_ASSIGN_FUNCTION]).
-    Assign {
-        /// The column of NEW that the command sets.
-        column: Name,
-        /// The new value of the column.
-        value: Box<Expr>,
-    },
 }
-
-/// The function that stands for a [TriggerCmd::Assign] in the SQL text of a
-/// trigger: `SELECT test_assign('column', value)`. Only tests make triggers
-/// that assign to NEW.
-pub const TRIGGER_ASSIGN_FUNCTION: &str = "test_assign";
 
 /// Conflict resolution types
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
