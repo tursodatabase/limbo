@@ -736,7 +736,7 @@ fn validate(
         });
         for expr in column_checks.chain(table_checks) {
             let expr = bind(expr, SelfReference::Check)?;
-            if is_strict {
+            if is_strict && resolver.dialect.core_checks_check_constraint_types() {
                 validate_check_types_in_expr(&expr, &col_refs, resolver)?;
             }
         }
@@ -865,7 +865,7 @@ pub(crate) fn check_column_type(
         Some(ast::TypeSize::MaxSize(_)) => 1,
         None => 0,
     };
-    if provided != expected {
+    if provided != expected && !(provided == 0 && td.params_optional) {
         bail_parse_error!(
             "type \"{}\" requires {} parameter(s), got {}",
             type_name,
@@ -3668,6 +3668,7 @@ pub(crate) fn type_def_uses_type(type_def: &TypeDef, registry_key: &str) -> Resu
         output: _,
         representation: _,
         subscript: _,
+        params_optional: _,
         can_be_rowid_alias: _,
         array_element: _,
         sql: _,

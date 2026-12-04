@@ -845,6 +845,8 @@ fn bind_aggregate_call(
     }
     let reads = reads.into_inner();
     let owner = reads.column_depth.unwrap_or(0);
+    // The aggregate is listed under the function the dialect chooses for it.
+    choose_aggregate_function(expr, binding.tables.as_deref(), resolver)?;
     let owner_clause = match add_aggregate_of_query(expr, name, scope, owner, resolver) {
         Ok(owner_clause) => owner_clause,
         Err(error) => {

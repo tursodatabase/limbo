@@ -1145,7 +1145,8 @@ fn custom_type_cast_chain(
 }
 
 /// Whether a CAST to `type_def`, written as `type_name`, is SQLite's CAST
-/// instead: the type takes arguments and `type_name` doesn't give all of them.
+/// instead: the type takes arguments and `type_name` doesn't give all of them,
+/// and the type does not allow a name without them.
 /// CAST(x AS NUMERIC) is a common SQLite idiom.
 pub(crate) fn is_sqlite_cast_to(type_def: &TypeDef, type_name: &ast::Type) -> bool {
     let type_arg_count = match &type_name.size {
@@ -1154,7 +1155,10 @@ pub(crate) fn is_sqlite_cast_to(type_def: &TypeDef, type_name: &ast::Type) -> bo
         None => 0,
     };
     let user_param_count = type_def.user_params().count();
-    !type_def.is_domain && user_param_count != 0 && type_arg_count != user_param_count
+    !type_def.is_domain
+        && user_param_count != 0
+        && type_arg_count != user_param_count
+        && !(type_arg_count == 0 && type_def.params_optional)
 }
 
 #[inline(never)]
@@ -1913,15 +1917,7 @@ fn translate_function_call_expr(
                 | ScalarFunc::ValidateIpAddr
                 | ScalarFunc::TemporalEncode
                 | ScalarFunc::EnumInvalidLabel
-                | ScalarFunc::NumericEncode
                 | ScalarFunc::NumericFit
-                | ScalarFunc::NumericDecode
-                | ScalarFunc::NumericAdd
-                | ScalarFunc::NumericSub
-                | ScalarFunc::NumericMul
-                | ScalarFunc::NumericDiv
-                | ScalarFunc::NumericMod
-                | ScalarFunc::NumericNeg
                 | ScalarFunc::DatePlus
                 | ScalarFunc::DateMinus
                 | ScalarFunc::DateDiff

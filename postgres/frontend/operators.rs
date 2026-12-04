@@ -180,9 +180,9 @@ fn check_enum_operands(op: &str, operands: &[OperandType]) -> Result<()> {
     Err(undefined_operator_of(op, &names))
 }
 
-/// FIXME(pg-catalog): PostgreSQL's `||` takes text and any other type (`anynonarray`), and writes the other operand with its output function. This casts a float operand to text when the other operand is a text, and leaves the other operands to the engine. The rows of `||` in pg_operator for `text` with `anynonarray`, and the cast to text of pg_cast, replace this.
-/// The choice of `||` when an operand is a float4 or a float8 next to a text:
-/// the float is written as text with the output function of its type.
+/// FIXME(pg-catalog): PostgreSQL's `||` takes text and any other type (`anynonarray`), and writes the other operand with its output function. This casts a numeric or float operand to text when the other operand is a text, and leaves the other operands to the engine. The rows of `||` in pg_operator for `text` with `anynonarray`, and the cast to text of pg_cast, replace this.
+/// The choice of `||` when an operand is a numeric, float4 or float8 next to a text:
+/// the number is written as text with the output function of its type.
 fn concatenate_float(operands: &[OperandType]) -> Option<OperatorChoice> {
     let [left, right] = operands else {
         return None;
@@ -199,7 +199,7 @@ fn concatenate_float(operands: &[OperandType]) -> Option<OperatorChoice> {
         )
     };
     let casts =
-        [left, right].map(|operand| crate::function_choice::registered_float(operand).is_some());
+        [left, right].map(|operand| crate::function_choice::registered_number(operand).is_some());
     let float_next_to_text = match casts {
         [true, false] => is_text(right),
         [false, true] => is_text(left),
@@ -646,8 +646,11 @@ fn is_float_arithmetic(op: &str, types: &[Option<Checked>]) -> bool {
 /// float8.
 fn casts_to_float(operand: Option<&Checked>, wanted: i64) -> bool {
     float_type(wanted).is_some()
-        && operand
-            .is_some_and(|operand| operand.engine.is_some() || integer_type(operand.oid).is_some())
+        && operand.is_some_and(|operand| {
+            operand.engine.is_some()
+                || integer_type(operand.oid).is_some()
+                || operand.oid == NUMERIC
+        })
 }
 
 /// FIXME(registered-types): Two integers that have no registered type, such as two integers written in the statement or count(*), are left to the engine, because one engine type stands for integer and bigint (see `engine_type_oid`). So `2147483647 + 1` gives 2147483648, where PostgreSQL fails with 22003. A type for an integer literal by its value, and for a function result from prorettype of its pg_proc row, replace this.
@@ -960,19 +963,19 @@ fn is_run_by_core(op: &str, types: &[Option<Checked>]) -> bool {
             .any(|ty| ty.engine.is_none() && OPERATORS_RUN_BY_CORE.contains(&ty.oid))
 }
 
-/// FIXME(registered-types): The engine stores numeric and double precision both as REAL, and cannot hold NaN or an exponent past a double, so these spellings are compared as text and give false. Once numeric is a registered type with its own storage, the input function of the type reads every spelling and this function goes away.
+/// FIXME(registered-types): The engine types a value that has no registered type, such as a decimal literal or the result of a function, REAL, which cannot hold NaN or an exponent past a double, so these spellings are compared as text and give false. Once every value has a registered type, the input function of the type reads every spelling and this function goes away.
 /// Whether `literal` is a value of the type `oid` that PostgreSQL reads but
 /// the engine cannot store or the input check here does not know. The integer
-/// types and oid, and a registered float4 or float8, read every spelling
-/// themselves. For a numeric it is a number in the hex, octal or binary
+/// types and oid, and a registered float4, float8 or numeric, read every
+/// spelling themselves. For a value of the engine it is a number in the hex, octal or binary
 /// spelling or with underscores between digits, NaN and the infinities, and a
 /// number with an exponent past the range of a double, which a numeric holds.
 /// The engine names a numeric REAL, so that exponent is not refused. The
 /// operator is left to the engine for these, as for any literal.
 fn is_spelling_left_to_the_engine(literal: &str, ty: &Checked) -> bool {
     let oid = ty.oid;
-    let is_registered_float = ty.engine.is_none() && [FLOAT4, FLOAT8].contains(&oid);
-    if [INT2, INT4, INT8, OID].contains(&oid) || is_registered_float {
+    let reads_every_spelling = ty.engine.is_none() && [FLOAT4, FLOAT8, NUMERIC].contains(&oid);
+    if [INT2, INT4, INT8, OID].contains(&oid) || reads_every_spelling {
         return false;
     }
     let text = literal.trim();
@@ -1226,8 +1229,15 @@ fn fits_oid(operand: Option<i64>, expected: i64) -> bool {
 }
 
 /// Whether casting `operand`, an operand of unknown type when it is `None`, to
-/// the type `wanted` wraps a negative integer around.
+/// the type `wanted` changes the value the engine holds: it wraps a negative
+/// integer around, or it turns a numeric, which the engine holds as a stored
+/// numeric, into a float.
 fn casts_wrapping(operand: Option<&Checked>, wanted: i64) -> bool {
+    if operand.is_some_and(|operand| {
+        operand.engine.is_none() && operand.oid == NUMERIC && [FLOAT4, FLOAT8].contains(&wanted)
+    }) {
+        return true;
+    }
     let source = match operand {
         Some(operand) => match cast_type_of(operand.oid) {
             Some(source) => Some(source),

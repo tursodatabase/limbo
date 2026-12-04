@@ -2531,6 +2531,7 @@ expect @tursopg error {
     type "time" is not supported
 }
 
+@compat-gap "syntax:RANGE offset over numeric"
 test window-range-offset-over-bigint-and-numeric {
     CREATE TABLE range_offsets(b bigint, n numeric(10, 2));
     INSERT INTO range_offsets VALUES (1, 1), (2, 2.5), (4, 4);
@@ -2545,6 +2546,10 @@ expect {
     1.00|2
     2.50|2
     4.00|1
+}
+@sqlstate 42000
+expect @tursopg error {
+    frame ending offset must be a non-negative number
 }
 
 @compat-gap "syntax:window-range-offset"

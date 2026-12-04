@@ -226,6 +226,13 @@ pub trait Type: Debug + Send + Sync {
         false
     }
 
+    /// Whether a column or a CAST may name the type without its parameters,
+    /// as PostgreSQL's `numeric`, which then has no limits. When it may not,
+    /// the bare name is SQLite's own type, as in `CAST(x AS NUMERIC)`.
+    fn params_optional(&self) -> bool {
+        false
+    }
+
     /// Whether a PRIMARY KEY of one column of the type is the rowid of its
     /// table, as `INTEGER PRIMARY KEY` is. Such a type has BASE integer and
     /// no ENCODE or DECODE, so the rowid is the value.
