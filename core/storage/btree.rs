@@ -1277,6 +1277,10 @@ crate::assert::assert_sync!(BTreeCursor);
 struct BTreeNodeState {
     cell_idx: i32,
     cell_count: Option<i32>,
+    /// Whether [check_btree_page_header] accepted the page at this level.
+    /// A page that is pushed while its read is in flight is checked later,
+    /// by [PageStack::check_top], when the cursor first reads it.
+    header_checked: bool,
 }
 
 impl BTreeNodeState {
@@ -1321,6 +1325,7 @@ impl BTreeCursor {
             balance_state: BalanceState::default(),
             overflow_state: OverflowState::Start,
             stack: PageStack {
+                usable_space,
                 current_page: -1,
                 node_states: [BTreeNodeState::default(); BTCURSOR_MAX_DEPTH + 1],
                 stack: std::mem::ManuallyDrop::new([const { None }; BTCURSOR_MAX_DEPTH + 1]),
@@ -1518,6 +1523,7 @@ impl BTreeCursor {
                     }
                     continue;
                 }
+                self.stack.check_top()?;
                 let (old_top_idx, page_type, is_index, is_leaf, cell_count) = {
                     let page = self.stack.top_ref();
                     let contents = page.get_contents();
@@ -1852,6 +1858,7 @@ impl BTreeCursor {
                     }
                     continue;
                 }
+                self.stack.check_top()?;
                 let mem_page = self.stack.top_ref();
                 let contents = mem_page.get_contents();
                 let cell_idx = self.stack.current_cell_index();
@@ -2085,6 +2092,7 @@ impl BTreeCursor {
                     }
                 }
                 MoveToRightState::ProcessPage => {
+                    self.stack.check_top()?;
                     let mem_page = self.stack.top_ref();
                     let page_idx = mem_page.get().id();
                     let contents = mem_page.get_contents();
@@ -2124,15 +2132,25 @@ impl BTreeCursor {
     #[cfg_attr(debug_assertions, instrument(skip(self), level = Level::DEBUG))]
     fn tablebtree_move_to(&mut self, rowid: i64, seek_op: SeekOp) -> IOResultOr<()> {
         loop {
-            let (old_top_idx, is_leaf, cell_count) = {
+            self.stack.check_top()?;
+            let (old_top_idx, is_index, is_leaf, cell_count) = {
                 let page = self.stack.top_ref();
                 let contents = page.get_contents();
                 (
                     self.stack.current(),
+                    page.is_index()?,
                     contents.is_leaf(),
                     contents.cell_count(),
                 )
             };
+            // check_top makes a child page of the same kind as its parent,
+            // but a corrupt schema can give this seek the root page of a
+            // b-tree of the other kind.
+            crate::assert_or_bail_corrupt!(
+                !is_index,
+                "table seek reached page {} of the other b-tree kind",
+                self.stack.top_ref().get().id()
+            );
 
             if is_leaf {
                 self.seek_state = CursorSeekState::FoundLeaf { eq_seen: false };
@@ -2356,15 +2374,25 @@ impl BTreeCursor {
         let tie_breaker = get_tie_breaker_from_seek_op(cmp);
 
         loop {
-            let (old_top_idx, is_leaf, cell_count) = {
+            self.stack.check_top()?;
+            let (old_top_idx, is_index, is_leaf, cell_count) = {
                 let page = self.stack.top_ref();
                 let contents = page.get_contents();
                 (
                     self.stack.current(),
+                    page.is_index()?,
                     contents.is_leaf(),
                     contents.cell_count(),
                 )
             };
+            // check_top makes a child page of the same kind as its parent,
+            // but a corrupt schema can give this seek the root page of a
+            // b-tree of the other kind.
+            crate::assert_or_bail_corrupt!(
+                is_index,
+                "index seek reached page {} of the other b-tree kind",
+                self.stack.top_ref().get().id()
+            );
 
             if is_leaf {
                 let eq_seen = match &self.seek_state {
@@ -5933,7 +5961,7 @@ impl BTreeCursor {
                     destroy_info.state = DestroyState::LoadPage;
                 }
                 DestroyState::LoadPage => {
-                    let _page = self.stack.top_ref();
+                    self.stack.check_top()?;
 
                     let destroy_info = self
                         .state
@@ -7884,6 +7912,7 @@ impl CursorTrait for BTreeCursor {
                     }
                 }
                 CountState::Loop => {
+                    self.stack.check_top()?;
                     self.stack.advance();
                     mem_page = self.stack.top_ref();
                     contents = mem_page.get_contents();
@@ -8261,6 +8290,7 @@ impl CursorTrait for BTreeCursor {
                     }
                 }
                 SeekEndState::ProcessPage => {
+                    self.stack.check_top()?;
                     let mem_page = self.stack.top_ref();
                     let contents = mem_page.get_contents();
                     if contents.is_leaf() {
@@ -9399,6 +9429,9 @@ struct PageStack {
     ///  If node_states[current_page] = -1, it indicates that the current iteration has reached the start of the current_page
     ///  If node_states[current_page] = `cell_count`, it means that the current iteration has reached the end of the current_page
     node_states: [BTreeNodeState; BTCURSOR_MAX_DEPTH + 1],
+    /// The usable space of a page. [check_btree_page_header] checks that the
+    /// cell pointer array and the cell content area fit inside it.
+    usable_space: usize,
 }
 
 impl PageStack {
@@ -9418,6 +9451,18 @@ impl PageStack {
         if on_path {
             crate::bail_corrupt_error!("page {page_id} is its own ancestor in the b-tree");
         }
+        // The page accessors trust the page header. Check it before the
+        // page goes on the stack, so that a corrupt header gives an error
+        // and the stack keeps only pages that passed the check. A page whose
+        // read is still in flight has no header yet: check_top checks it
+        // when the cursor first reads it.
+        let header_checked = page.is_loaded();
+        if header_checked {
+            let parent = self.stack[..(self.current_page + 1) as usize]
+                .last()
+                .and_then(|parent| parent.as_ref());
+            check_btree_page_header(&page, parent, self.usable_space)?;
+        }
         self.populate_parent_cell_count();
         self.current_page += 1;
         turso_assert_greater_than_or_equal!(self.current_page, 0);
@@ -9435,6 +9480,7 @@ impl PageStack {
         self.node_states[current] = BTreeNodeState {
             cell_idx: starting_cell_idx,
             cell_count: None, // we don't know the cell count yet, so we set it to None. any code pushing a child page onto the stack MUST set the parent page's cell_count.
+            header_checked,
         };
         Ok(())
     }
@@ -9473,6 +9519,26 @@ impl PageStack {
 
     fn push_backwards(&mut self, page: PageRef) -> Result<()> {
         self._push(page, i32::MAX)
+    }
+
+    /// Checks the header of the page at the top of the stack if [Self::_push]
+    /// could not, because the read of the page was in flight. A state machine
+    /// calls this where it first reads the top page after it waited for that
+    /// read. The flag stays false when the check fails, so each later call
+    /// fails again.
+    #[inline(always)]
+    fn check_top(&mut self) -> Result<()> {
+        let current = self.current();
+        if self.node_states[current].header_checked {
+            return Ok(());
+        }
+        let page = self.stack[current].as_ref().unwrap();
+        let parent = current
+            .checked_sub(1)
+            .and_then(|level| self.stack[level].as_ref());
+        check_btree_page_header(page, parent, self.usable_space)?;
+        self.node_states[current].header_checked = true;
+        Ok(())
     }
 
     /// Pop a page off the stack.
@@ -9640,6 +9706,7 @@ impl PageStack {
         self.node_states[0] = BTreeNodeState {
             cell_idx: -1,
             cell_count: None,
+            header_checked: self.node_states[0].header_checked,
         };
         self.current_page = 0;
     }
@@ -9649,6 +9716,43 @@ impl Drop for PageStack {
     fn drop(&mut self) {
         self.unpin_all_and_clear_slots();
     }
+}
+
+/// Checks the header of a b-tree page that a cursor moves to, as
+/// btreeInitPage in SQLite does. The page accessors trust the page type, the
+/// cell count and the start of the cell content area, so a corrupt file must
+/// give an error here and not make an accessor panic. `parent` is the page
+/// above it on the stack: a child page must be of the same kind as its
+/// parent, table or index. The cells are not checked here, so that the check
+/// costs a few reads for each page that the cursor moves to.
+fn check_btree_page_header(
+    page: &PageRef,
+    parent: Option<&PageRef>,
+    usable_space: usize,
+) -> Result<()> {
+    let page_id = page.get().id();
+    let contents = page.get_contents();
+    let page_type = contents.page_type()?;
+    if let Some(parent) = parent {
+        let is_index = matches!(page_type, PageType::IndexInterior | PageType::IndexLeaf);
+        crate::assert_or_bail_corrupt!(
+            is_index == parent.is_index()?,
+            "page {page_id} of type {page_type:?} is a child of page {} of the other b-tree kind",
+            parent.get().id()
+        );
+    }
+    let cell_pointer_array_end = contents.unallocated_region_start();
+    crate::assert_or_bail_corrupt!(
+        cell_pointer_array_end <= usable_space,
+        "page {page_id}: cell count {} is too large for usable space {usable_space}",
+        contents.cell_count()
+    );
+    let cell_content_area = contents.cell_content_area() as usize;
+    crate::assert_or_bail_corrupt!(
+        cell_pointer_array_end <= cell_content_area && cell_content_area <= usable_space,
+        "page {page_id}: cell content area starts at {cell_content_area}, outside {cell_pointer_array_end}..={usable_space}"
+    );
+    Ok(())
 }
 
 /// Used for redistributing cells during a balance operation.
