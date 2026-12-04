@@ -32,7 +32,7 @@ pub(super) fn translate_between_expr(
     expr_vector_size(between_expr)?;
     let lhs_arity = expr_vector_size(lhs)?;
     if lhs_arity > 1
-        && !expr_has_any_subquery(lhs)
+        && !expr_contains_subquery(lhs)
         && !expr_contains_nondeterministic_scalar_function(lhs, resolver)?
     {
         let expr = ast::Expr::Binary(Box::new(lower_expr), combine_op, Box::new(upper_expr));

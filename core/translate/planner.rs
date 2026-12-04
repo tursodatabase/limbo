@@ -14,7 +14,7 @@ use crate::translate::{
     emitter::Resolver,
     expr::{
         build_between_terms, expr_contains_function_that_changes_within_statement,
-        expr_contains_nondeterministic_scalar_function, expr_has_any_subquery, expr_vector_size,
+        expr_contains_nondeterministic_scalar_function, expr_contains_subquery, expr_vector_size,
         find_result_column_by_alias, BindScope, WalkControl,
     },
     plan::{NonFromClauseSubquery, SubqueryOrigin, SubqueryState},
@@ -731,7 +731,7 @@ fn between_lhs_can_be_copied(
     resolver: Option<&Resolver<'_>>,
     aliases: Option<(&TableReferences, &BindScope<'_>)>,
 ) -> Result<bool> {
-    if expr_has_any_subquery(lhs) {
+    if expr_contains_subquery(lhs) {
         return Ok(false);
     }
     let Some(resolver) = resolver else {
@@ -792,7 +792,7 @@ fn between_lhs_can_be_copied(
     {
         return Ok(false);
     }
-    Ok(!expr_has_any_subquery(&lhs) && is_stable(&lhs))
+    Ok(!expr_contains_subquery(&lhs) && is_stable(&lhs))
 }
 
 /// In a dialect with custom types, such as PostgreSQL, the pass that reads literals as the

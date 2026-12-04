@@ -17,8 +17,8 @@ use crate::turso_assert;
 
 use super::{
     expr::{
-        find_unqualified_column, for_each_outer_read, walk_expr, BindScope, QueryBindContext,
-        WalkControl,
+        expr_contains_subquery, find_unqualified_column, for_each_outer_read, walk_expr, BindScope,
+        QueryBindContext, WalkControl,
     },
     plan::{
         alias_or_stored_name, left_using_column_sources, merge_columns, query_output_columns,
@@ -39,7 +39,6 @@ use crate::translate::collate::check_comparable_results;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::expr_type::ExprType;
 use crate::translate::expr_context::ExprContext;
-use crate::translate::insert::expr_contains_subquery;
 use crate::translate::{roles, row_security};
 use crate::{
     incremental::view::IncrementalView,
