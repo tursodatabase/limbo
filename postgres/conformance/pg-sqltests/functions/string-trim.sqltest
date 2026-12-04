@@ -1,0 +1,92 @@
+# btrim, ltrim and rtrim of text and of bytea.
+# The answers are those of PostgreSQL 18 with a UTF8 database.
+
+@database :memory:
+
+test btrim-removes-the-characters-of-the-set-at-both-ends {
+    SELECT '<' || btrim('xxhixx', 'x') || '>', '<' || btrim('xyxhiyx', 'xy') || '>', '<' || btrim('  hi ') || '>', '<' || btrim('ééaéé', 'é') || '>', '<' || btrim('xxx', 'x') || '>', '<' || btrim('hi', '') || '>', '<' || btrim('', 'x') || '>';
+}
+expect {
+    <hi>|<hi>|<hi>|<a>|<>|<hi>|<>
+}
+
+test ltrim-removes-the-characters-of-the-set-at-the-start {
+    SELECT '<' || ltrim('xxhixx', 'x') || '>', '<' || ltrim('  hi ') || '>', '<' || ltrim('xyxhi', 'yx') || '>', '<' || ltrim('', 'x') || '>', '<' || ltrim('hi', '') || '>';
+}
+expect {
+    <hixx>|<hi >|<hi>|<>|<hi>
+}
+
+test rtrim-removes-the-characters-of-the-set-at-the-end {
+    SELECT '<' || rtrim('xxhixx', 'x') || '>', '<' || rtrim('  hi ') || '>', '<' || rtrim('hiyxy', 'xy') || '>', '<' || rtrim('', 'x') || '>', '<' || rtrim('hi', '') || '>';
+}
+expect {
+    <xxhi>|<  hi>|<hi>|<>|<hi>
+}
+
+test trim-syntax-calls-the-trim-functions {
+    SELECT '<' || trim('  x  ') || '>', '<' || trim(both 'x' from 'xax') || '>', '<' || trim(leading 'x' from 'xax') || '>', '<' || trim(trailing 'x' from 'xax') || '>';
+}
+expect {
+    <x>|<a>|<ax>|<xa>
+}
+
+test trim-of-char-types {
+    SELECT '<' || btrim('ab  '::char(6)) || '>', '<' || ltrim('  ab'::varchar) || '>', '<' || rtrim('abxx'::name, 'x') || '>', '<' || btrim('xaxx'::char(6), 'x') || '>';
+}
+expect {
+    <ab>|<ab>|<ab>|<a>
+}
+
+test trim-of-null-is-null {
+    SELECT (btrim(NULL)) IS NULL, (ltrim('a', NULL)) IS NULL, (rtrim(NULL, 'a')) IS NULL;
+}
+expect {
+    t|t|t
+}
+
+test bytea-trims-remove-the-bytes-of-the-set {
+    SELECT btrim('\\xff00ff'::bytea, '\\xff'::bytea), ltrim('\\x0000aa00'::bytea, '\\x00'::bytea), rtrim('\\x0000aa00'::bytea, '\\x00'::bytea), btrim('\\x6162'::bytea, ''::bytea), btrim(''::bytea, '\\x00'::bytea);
+}
+expect {
+    \\x00|\\xaa00|\\x0000aa|\\x6162|\\x
+}
+
+test bytea-trims-read-a-string-literal-as-bytea {
+    SELECT btrim('\\x6162'::bytea, 'a'), ltrim('xxa', 'x'::bytea);
+}
+expect {
+    \\x62|\\x61
+}
+
+test btrim-of-bytea-with-one-argument-does-not-exist {
+    SELECT btrim('\\x61'::bytea);
+}
+@sqlstate 42883
+expect error {
+    function btrim\\(bytea\\) does not exist
+}
+
+test btrim-of-bytea-and-text-does-not-exist {
+    SELECT btrim('a'::bytea, 'b'::text);
+}
+@sqlstate 42883
+expect error {
+    function btrim\\(bytea, text\\) does not exist
+}
+
+test ltrim-of-an-integer-does-not-exist {
+    SELECT ltrim(1);
+}
+@sqlstate 42883
+expect error {
+    function ltrim\\(integer\\) does not exist
+}
+
+test rtrim-with-three-arguments-does-not-exist {
+    SELECT rtrim('a', 'b', 'c');
+}
+@sqlstate 42883
+expect error {
+    function rtrim\\(unknown, unknown, unknown\\) does not exist
+}

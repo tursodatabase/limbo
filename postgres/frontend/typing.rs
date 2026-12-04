@@ -255,6 +255,9 @@ fn custom_operator_type(
 }
 
 fn function_type(name: &ast::Name, args: &[Box<ast::Expr>], typer: &ExprTyper) -> ExprType {
+    if let Some(ty) = crate::string_choice::text_or_bytea_call_type(name.as_str(), args, typer) {
+        return ty;
+    }
     let Ok(Some(func)) = typer.resolve_function(name.as_str(), args.len()) else {
         return ExprType::Builtin(BuiltinType::Any);
     };

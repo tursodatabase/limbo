@@ -1,0 +1,78 @@
+# lower, upper and initcap map one character at a time, as a libc collation of a UTF8 database does.
+# The answers are those of PostgreSQL 18 with a UTF8 database.
+
+@database :memory:
+
+test lower-and-upper-map-ascii-and-accented-letters {
+    SELECT '<' || lower('ABC déF ÀÉ') || '>', '<' || upper('abc déf àé') || '>', '<' || lower('') || '>', '<' || upper('') || '>', '<' || lower('123 _-') || '>';
+}
+expect {
+    <abc déf àé>|<ABC DÉF ÀÉ>|<>|<>|<123 _->
+}
+
+test lower-and-upper-map-one-character-at-a-time {
+    SELECT '<' || lower('ΑΣ') || '>', '<' || lower('Σ') || '>', '<' || upper('ß') || '>', '<' || upper('ǆ') || '>', '<' || upper('ÿ') || '>';
+}
+expect {
+    <ασ>|<σ>|<ß>|<Ǆ>|<Ÿ>
+}
+
+test lower-upper-of-varchar-char-and-name {
+    SELECT '<' || lower('AB '::varchar) || '>', '<' || upper('ab  '::char(5)) || '>', '<' || lower('AB'::name) || '>', '<' || upper('é'::varchar(3)) || '>';
+}
+expect {
+    <ab >|<AB>|<ab>|<É>
+}
+
+test initcap-capitalizes-each-word {
+    SELECT '<' || initcap('hello wORLD') || '>', '<' || initcap('hi-there you_all') || '>', '<' || initcap('it''s 2nd') || '>', '<' || initcap('élan vital') || '>', '<' || initcap('') || '>', '<' || initcap('  a') || '>';
+}
+expect {
+    <Hello World>|<Hi-There You_All>|<It'S 2nd>|<Élan Vital>|<>|<  A>
+}
+
+test initcap-of-char-drops-the-spaces-at-the-end {
+    SELECT '<' || initcap('ab cd'::char(8)) || '>';
+}
+expect {
+    <Ab Cd>
+}
+
+test case-functions-of-null-are-null {
+    SELECT (lower(NULL)) IS NULL, (upper(NULL::text)) IS NULL, (initcap(NULL)) IS NULL;
+}
+expect {
+    t|t|t
+}
+
+test lower-of-an-integer-does-not-exist {
+    SELECT lower(1);
+}
+@sqlstate 42883
+expect error {
+    function lower\\(integer\\) does not exist
+}
+
+test upper-of-a-date-does-not-exist {
+    SELECT upper('2020-01-01'::date);
+}
+@sqlstate 42883
+expect error {
+    function upper\\(date\\) does not exist
+}
+
+test initcap-of-bytea-does-not-exist {
+    SELECT initcap('\\x61'::bytea);
+}
+@sqlstate 42883
+expect error {
+    function initcap\\(bytea\\) does not exist
+}
+
+test lower-with-two-arguments-does-not-exist {
+    SELECT lower('a', 'b');
+}
+@sqlstate 42883
+expect error {
+    function lower\\(unknown, unknown\\) does not exist
+}

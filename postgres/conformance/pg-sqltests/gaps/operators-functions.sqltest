@@ -797,15 +797,11 @@ expect {
 }
 
 # B-94: lower/upper non-ASCII
-@compat-gap "function:upper"
 test lower-upper-non-ascii {
     SELECT upper('äb'), lower('ÄB');
 }
 expect {
     ÄB|äb
-}
-expect @tursopg {
-    äB|Äb
 }
 
 # B-95: string comparison order

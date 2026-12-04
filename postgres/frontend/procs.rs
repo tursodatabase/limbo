@@ -43,6 +43,19 @@ const NATIVE: &[u32] = &[
     720, // octet_length
     730, // text
     753, // trunc
+    870, // lower
+    871, // upper
+    872, // initcap
+    873, // lpad
+    874, // rpad
+    875, // ltrim
+    876, // rtrim
+    879, // lpad
+    880, // rpad
+    881, // ltrim
+    882, // rtrim
+    884, // btrim
+    885, // btrim
     927, // network_sub
     928, // network_subeq
     929, // network_sup
@@ -116,6 +129,7 @@ const NATIVE: &[u32] = &[
     2006, // byteanlike
     2010, // length
     2011, // byteacat
+    2015, // btrim
     2167, // ceiling
     2169, // power
     2170, // width_bucket
@@ -162,6 +176,8 @@ const NATIVE: &[u32] = &[
     5047, // lcm
     5048, // gcd
     5049, // lcm
+    6195, // ltrim
+    6196, // rtrim
     6367, // bytea
     6368, // bytea
     6369, // bytea

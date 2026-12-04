@@ -39,7 +39,7 @@ pub(crate) use arithmetic_functions::{
     choose_arithmetic_function, is_arithmetic_function_name, register_arithmetic_functions,
 };
 pub use bpchar::BpChar;
-pub(crate) use bytea_functions::{bytea_to_int, int_to_bytea, register_bytea_functions};
+pub(crate) use bytea_functions::{bytea_to_int, int_to_bytea, register_bytea_functions, Bytea};
 pub(crate) use datetime::{
     date_out_of_range, date_text, date_to_timestamp, register_date_operator_functions,
     timestamp_from_unix, timestamp_json_text, timestamp_out_of_range, timestamp_plus_interval,
