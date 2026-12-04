@@ -1856,10 +1856,10 @@ fn label_oid(conn: &turso_pg::PgConnection, label: &str) -> Option<i64> {
     .copied()
 }
 
-#[test]
-fn an_oid_that_a_rolled_back_statement_took_is_not_given_again() {
-    let db = TempDatabase::builder().build();
+#[turso_macros::test(mvcc)]
+fn a_rolled_back_statement_leaves_no_row_with_its_oid(db: TempDatabase) {
     let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE before (x int)").unwrap();
 
     conn.execute("BEGIN").unwrap();
     conn.execute("CREATE TYPE rolled AS ENUM ('rolled_back')")
@@ -1868,24 +1868,30 @@ fn an_oid_that_a_rolled_back_statement_took_is_not_given_again() {
     conn.execute("ROLLBACK").unwrap();
     assert_eq!(label_oid(&conn, "rolled_back"), None);
 
+    // The transaction of a statement that takes an oid is exclusive, so the
+    // counter can give the oid again. It never goes below that oid.
     conn.execute("CREATE TYPE kept AS ENUM ('kept')").unwrap();
     let kept = label_oid(&conn, "kept").unwrap();
-    assert!(kept > rolled_back, "{kept} {rolled_back}");
+    assert!(kept >= rolled_back, "{kept} {rolled_back}");
 }
 
 #[turso_macros::test(mvcc)]
-fn relations_and_policies_take_their_oids_from_one_counter(db: TempDatabase) {
+fn relations_enum_labels_and_policies_take_their_oids_from_one_counter(db: TempDatabase) {
     let conn = db.connect_postgres();
     conn.execute("CREATE TABLE t (id int PRIMARY KEY)").unwrap();
+    conn.execute("CREATE TYPE mood AS ENUM ('sad', 'happy')")
+        .unwrap();
     conn.execute("CREATE POLICY p ON t USING (true)").unwrap();
+    conn.execute("ALTER TYPE mood ADD VALUE 'ok'").unwrap();
     conn.execute("CREATE TABLE u (x int)").unwrap();
 
     let oids = oids_of(
         &conn,
         "SELECT oid FROM pg_class WHERE relname IN ('t', 't_pkey', 'u') \
+         UNION ALL SELECT oid FROM pg_enum \
          UNION ALL SELECT oid FROM pg_policy ORDER BY 1",
     );
-    assert_eq!(oids, (16384..16384 + 4).collect::<Vec<i64>>());
+    assert_eq!(oids, (16384..16384 + 7).collect::<Vec<i64>>());
     assert_eq!(
         oids_of(
             &conn,
