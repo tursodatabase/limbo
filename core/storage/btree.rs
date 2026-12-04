@@ -557,6 +557,9 @@ enum OverflowState {
     Start,
     ProcessPage {
         next_page: PageRef,
+        /// The number of pages that the walk can still free after this one.
+        /// See [overflow_chain_step].
+        remaining: u32,
     },
     /// Transitional state used to make `OverflowState::ProcessPage`
     /// re-entry-safe across yields. Once `free_page` has returned `Done` for
@@ -565,6 +568,7 @@ enum OverflowState {
     /// that is already in the freelist.
     ReadNext {
         next: u32,
+        remaining: u32,
     },
     Done,
 }
@@ -5693,7 +5697,11 @@ impl BTreeCursor {
                         // No mutations precede this read in the Start branch,
                         // so a spill yield safely re-enters here.
                         let (page, c) = return_if_io!(self.read_page(next_page as i64));
-                        self.overflow_state = OverflowState::ProcessPage { next_page: page };
+                        // A chain holds at most every page except page 1.
+                        self.overflow_state = OverflowState::ProcessPage {
+                            next_page: page,
+                            remaining: database_size - 2,
+                        };
                         if let Some(c) = c {
                             io_yield_one!(c);
                         }
@@ -5701,7 +5709,10 @@ impl BTreeCursor {
                         self.overflow_state = OverflowState::Done;
                     }
                 }
-                OverflowState::ProcessPage { next_page: page } => {
+                OverflowState::ProcessPage {
+                    next_page: page,
+                    remaining,
+                } => {
                     turso_assert!(page.is_loaded(), "page should be loaded");
 
                     let contents = page.get_contents();
@@ -5713,13 +5724,21 @@ impl BTreeCursor {
                     // free_page returned `Done` — commit `next` to state
                     // BEFORE any fallible IO so re-entry cannot invoke
                     // `free_page` again on the now-freed page.
-                    if next != 0 {
-                        self.overflow_state = OverflowState::ReadNext { next };
-                    } else {
-                        self.overflow_state = OverflowState::Done;
+                    match overflow_chain_step(next, remaining) {
+                        OverflowStep::Next { remaining } => {
+                            self.overflow_state = OverflowState::ReadNext { next, remaining };
+                        }
+                        OverflowStep::End => self.overflow_state = OverflowState::Done,
+                        OverflowStep::TooLong => {
+                            self.overflow_state = OverflowState::Start;
+                            return Err(LimboError::Corrupt(
+                                "Overflow chain has more pages than the database".into(),
+                            )
+                            .into());
+                        }
                     }
                 }
-                OverflowState::ReadNext { next } => {
+                OverflowState::ReadNext { next, remaining } => {
                     let database_size =
                         return_if_io!(self.overflow_database_size(&mut database_size));
                     if unlikely(!Self::valid_overflow_page_id(next, database_size)) {
@@ -5729,7 +5748,10 @@ impl BTreeCursor {
                         );
                     }
                     let (page, c) = return_if_io!(self.pager.read_page(next as i64));
-                    self.overflow_state = OverflowState::ProcessPage { next_page: page };
+                    self.overflow_state = OverflowState::ProcessPage {
+                        next_page: page,
+                        remaining,
+                    };
                     if let Some(c) = c {
                         io_yield_one!(c);
                     }
@@ -6850,6 +6872,39 @@ impl BTreeCursor {
     pub fn allocate_page(&self, page_type: PageType, offset: usize) -> IOResultOr<PageRef> {
         self.pager
             .do_allocate_page(page_type, offset, BtreePageAllocMode::Any)
+    }
+}
+
+/// The result of [overflow_chain_step].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverflowStep {
+    /// The chain ends.
+    End,
+    /// Free the next page. Then the walk can free `remaining` more pages.
+    Next { remaining: u32 },
+    /// The chain has more pages than the database, so the file is corrupt.
+    TooLong,
+}
+
+/// Decides the next step of a walk that frees an overflow chain. `next` is the
+/// next pointer of the page that the walk freed last, and `remaining` is the
+/// number of pages that the walk can still free.
+///
+/// A corrupt file can have a chain with a cycle, and each free changes the
+/// freelist, so the walk cannot detect the cycle from the pages. The decrease
+/// of `remaining` is what makes the walk stop.
+#[spec(ensures: |out| match *out {
+    OverflowStep::End => next == 0,
+    OverflowStep::Next { remaining: r } => next != 0 && r < remaining,
+    OverflowStep::TooLong => next != 0 && remaining == 0,
+})]
+fn overflow_chain_step(next: u32, remaining: u32) -> OverflowStep {
+    if next == 0 {
+        return OverflowStep::End;
+    }
+    match remaining.checked_sub(1) {
+        Some(remaining) => OverflowStep::Next { remaining },
+        None => OverflowStep::TooLong,
     }
 }
 
