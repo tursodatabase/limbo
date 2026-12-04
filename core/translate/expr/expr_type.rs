@@ -2107,6 +2107,10 @@ mod tests {
             });
             binary.chain(prefix).collect()
         }
+
+        fn order(&self) -> crate::types::Order {
+            crate::types::Order::Stored
+        }
     }
 
     /// A numeric type that has the parameters, the order and the operators of
@@ -2140,8 +2144,8 @@ mod tests {
             crate::schema::RangeOffsets::Numeric
         }
 
-        fn ordering(&self) -> Option<crate::type_ordering::TypeOrdering> {
-            Some(crate::type_ordering::TypeOrdering::numeric())
+        fn order(&self) -> crate::types::Order {
+            crate::types::Order::Own(crate::type_ordering::TypeOrdering::numeric())
         }
 
         fn operator_signatures(&self) -> Vec<crate::schema::OperatorSignature> {

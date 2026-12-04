@@ -5,7 +5,7 @@ use crate::error::sqlstate_error;
 use crate::functions::{float4_text, float8_text};
 use turso_core::ast;
 use turso_core::schema::{OperatorArg, OperatorSignature};
-use turso_core::types::{Conversion, TextInput, TextOutput, Type};
+use turso_core::types::{Conversion, Order, TextInput, TextOutput, Type};
 use turso_core::{LimboError, Numeric, Result, Value};
 use turso_pg_parser::sqlstate::{
     SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_INVALID_TEXT_REPRESENTATION,
@@ -35,13 +35,6 @@ impl Type for Float8 {
         "real"
     }
 
-    fn operators(&self) -> Vec<ast::TypeOperator> {
-        vec![ast::TypeOperator {
-            op: "<".to_string(),
-            func_name: None,
-        }]
-    }
-
     fn input(&self) -> Option<TextInput> {
         Some(|_, text| parse_float_text(text, Precision::Double).map(Value::from_f64))
     }
@@ -61,6 +54,10 @@ impl Type for Float8 {
     fn operator_signatures(&self) -> Vec<OperatorSignature> {
         float_operators()
     }
+
+    fn order(&self) -> Order {
+        Order::Stored
+    }
 }
 
 impl Type for Float4 {
@@ -74,13 +71,6 @@ impl Type for Float4 {
 
     fn base(&self) -> &str {
         "real"
-    }
-
-    fn operators(&self) -> Vec<ast::TypeOperator> {
-        vec![ast::TypeOperator {
-            op: "<".to_string(),
-            func_name: None,
-        }]
     }
 
     fn input(&self) -> Option<TextInput> {
@@ -101,6 +91,10 @@ impl Type for Float4 {
 
     fn operator_signatures(&self) -> Vec<OperatorSignature> {
         float_operators()
+    }
+
+    fn order(&self) -> Order {
+        Order::Stored
     }
 }
 

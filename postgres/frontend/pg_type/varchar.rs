@@ -2,7 +2,7 @@
 
 use super::{type_param, FormatName, RegisteredType};
 use turso_core::ast;
-use turso_core::types::{TextInput, Type};
+use turso_core::types::{Order, TextInput, Type};
 use turso_core::Value;
 
 /// Text of at most `maxlen` characters. A column declared `varchar`, without
@@ -36,13 +36,6 @@ impl Type for Varchar {
         "text"
     }
 
-    fn operators(&self) -> Vec<ast::TypeOperator> {
-        vec![ast::TypeOperator {
-            op: "<".to_string(),
-            func_name: None,
-        }]
-    }
-
     fn input(&self) -> Option<TextInput> {
         Some(|_, text| Ok(Value::build_text(text.to_string())))
     }
@@ -51,11 +44,11 @@ impl Type for Varchar {
         true
     }
 
-    fn stored_form_sorts_in_value_order(&self) -> bool {
+    fn accepts_collate(&self) -> bool {
         true
     }
 
-    fn accepts_collate(&self) -> bool {
-        true
+    fn order(&self) -> Order {
+        Order::Stored
     }
 }

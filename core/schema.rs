@@ -270,10 +270,6 @@ pub enum TypeDefKind {
         /// What a CAST to the type does to its value before the type stores
         /// it (see `Type::cast`).
         cast: Option<Conversion>,
-        /// How values of the type compare, for built-in types that have their
-        /// own order, such as numeric. `None` compares the stored values as
-        /// SQLite does.
-        ordering: Option<TypeOrdering>,
         /// The kinds of value the type reads as and stores. `None` only while
         /// the type is being registered (see Schema::update_value_types).
         kinds: Option<BuiltinType>,
@@ -470,12 +466,9 @@ pub struct TypeDef {
     /// Whether values of the type take a COLLATE, as PostgreSQL's text types
     /// do. None for a domain, which takes the answer of its base type.
     pub accepts_collate: Option<bool>,
-    /// Whether the stored form of the type sorts in the same order as its
-    /// values, so an index on a column of the type can serve a range or ORDER
-    /// BY even though the type has no ordering of its own. True only for the
-    /// built-in date and time types, which store one text form with a 4-digit
-    /// year. False for a domain, whose index then serves only `=`.
-    pub stored_form_sorts_in_value_order: bool,
+    /// The order of the values of the type (see `Type::order`). A domain
+    /// takes the order of its base type, and a STRUCT or UNION has none.
+    pub order: crate::types::Order,
     /// Whether a comparison and the other conditions give a value of this
     /// type (see `Type::is_type_of_conditions`). False for a domain, a user
     /// type and a STRUCT or UNION.
@@ -615,9 +608,9 @@ impl TypeDef {
 
     /// How values of the type compare, when it has its own order.
     pub fn ordering(&self) -> Option<TypeOrdering> {
-        match &self.kind {
-            TypeDefKind::Custom { ordering, .. } => ordering.clone(),
-            TypeDefKind::Struct(_) | TypeDefKind::Union(_) => None,
+        match &self.order {
+            crate::types::Order::Own(ordering) => Some(ordering.clone()),
+            crate::types::Order::Stored | crate::types::Order::Unordered => None,
         }
     }
 
@@ -654,12 +647,10 @@ impl TypeDef {
         }
     }
 
-    /// Whether ORDER BY and CREATE INDEX accept values of the type. A type
-    /// with its own order sorts in it. Otherwise values sort by their stored
-    /// value, which only keeps the order of the values when the type says so
-    /// with OPERATOR '<'.
+    /// Whether ORDER BY and CREATE INDEX accept values of the type: it has an
+    /// order.
     pub fn is_sortable(&self) -> bool {
-        self.ordering().is_some() || self.operators().iter().any(|op| op.op == "<")
+        !matches!(self.order, crate::types::Order::Unordered)
     }
 
     /// Returns the operators (Custom types only, empty for Struct/Union).
@@ -821,7 +812,7 @@ impl TypeDef {
                     is_domain: false,
                     range_offsets: Some(RangeOffsets::None),
                     accepts_collate: Some(false),
-                    stored_form_sorts_in_value_order: false,
+                    order: crate::types::Order::Unordered,
                     is_type_of_conditions: false,
                     casts_to_numbers_and_booleans: false,
                     output: None,
@@ -864,7 +855,7 @@ impl TypeDef {
                     is_domain: false,
                     range_offsets: Some(RangeOffsets::None),
                     accepts_collate: Some(false),
-                    stored_form_sorts_in_value_order: false,
+                    order: crate::types::Order::Unordered,
                     is_type_of_conditions: false,
                     casts_to_numbers_and_booleans: false,
                     output: None,
@@ -901,7 +892,7 @@ impl TypeDef {
             is_domain: false,
             range_offsets: Some(ty.range_offsets()),
             accepts_collate: Some(ty.accepts_collate()),
-            stored_form_sorts_in_value_order: ty.stored_form_sorts_in_value_order(),
+            order: ty.order(),
             is_type_of_conditions: ty.is_type_of_conditions(),
             casts_to_numbers_and_booleans: ty.casts_to_numbers_and_booleans(),
             output: ty.output(),
@@ -918,7 +909,6 @@ impl TypeDef {
                 encode: ty.encode(),
                 coerce: ty.coerce(),
                 cast: ty.cast(),
-                ordering: ty.ordering(),
                 kinds,
                 operators: ty.operators(),
                 operator_signatures: ty.operator_signatures(),
@@ -946,7 +936,7 @@ impl TypeDef {
             is_domain: true,
             range_offsets: None,
             accepts_collate: None,
-            stored_form_sorts_in_value_order: false,
+            order: crate::types::Order::Stored,
             is_type_of_conditions: false,
             casts_to_numbers_and_booleans: false,
             output: None,
@@ -964,8 +954,7 @@ impl TypeDef {
                 coerce: None,
                 // A CAST to a domain converts as the type it is based on.
                 cast: None,
-                // A domain has the order and arithmetic of the type it is based on.
-                ordering: None,
+                // A domain has the arithmetic of the type it is based on.
                 kinds: None,
                 operators: std::vec::Vec::new(),
                 operator_signatures: std::vec::Vec::new(),
@@ -8945,7 +8934,7 @@ impl Column {
         ordering.is_none()
             && schema
                 .get_type_def(&self.ty_str, is_strict)
-                .is_some_and(|type_def| !type_def.stored_form_sorts_in_value_order)
+                .is_some_and(|type_def| !matches!(type_def.order, crate::types::Order::Stored))
     }
     /// Fill in what a column of a STRICT table gets from its custom type: the
     /// type, affinity and key order of the type it is stored as. Every path
@@ -9594,6 +9583,10 @@ mod tests {
 
         fn representation(&self) -> crate::types::Representation {
             crate::types::Representation::Encoded
+        }
+
+        fn order(&self) -> crate::types::Order {
+            crate::types::Order::Unordered
         }
     }
 

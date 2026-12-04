@@ -287,7 +287,7 @@ pub fn translate_create_index(
                         && !resolver.schema().type_is_sortable(type_def)
                     {
                         bail_parse_error!(
-                            "cannot create index on column '{}' of type '{}': type does not declare OPERATOR '<'",
+                            "cannot create index on column '{}' of type '{}': type has no order",
                             col.name,
                             type_def.name
                         );

@@ -4,7 +4,7 @@ use super::{type_param, FormatName, RegisteredType};
 use turso_core::ast;
 use turso_core::schema::{OperatorArg, OperatorSignature, RangeOffsets};
 use turso_core::type_ordering::TypeOrdering;
-use turso_core::types::{TextInput, TextOutput, Type};
+use turso_core::types::{Order, TextInput, TextOutput, Type};
 use turso_core::{
     fit_stored_numeric, format_numeric_text, stored_numeric_from_text, stored_numeric_text,
     LimboError, Numeric, Result, Value,
@@ -66,8 +66,8 @@ impl Type for NumericType {
         RangeOffsets::Numeric
     }
 
-    fn ordering(&self) -> Option<TypeOrdering> {
-        Some(TypeOrdering::numeric())
+    fn order(&self) -> Order {
+        Order::Own(TypeOrdering::numeric())
     }
 
     /// FIXME(pg-catalog): `numeric op x` and `x op numeric` for `+ - * / %`, and `-numeric`, compute exactly and give a numeric, as the rows of `pg_operator` for numeric say. With a REAL value `+ - * /` run SQLite's operator and give a REAL, as PostgreSQL gives a float8; `%` with a REAL value does not exist, and a numeric has no other operators. The rows of `pg_operator` and the implicit casts of `pg_cast` replace this.

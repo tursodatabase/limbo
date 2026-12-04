@@ -95,7 +95,7 @@ impl EmitOrderBy {
                     && !t_ctx.resolver.schema().type_is_sortable(&type_def)
                 {
                     crate::bail_parse_error!(
-                        "cannot ORDER BY column '{}' of type '{}': type does not declare OPERATOR '<'",
+                        "cannot ORDER BY column '{}' of type '{}': type has no order",
                         col.name.as_deref().unwrap_or("?"),
                         type_def.name
                     );

@@ -136,6 +136,17 @@ pub enum Representation {
     Encoded,
 }
 
+/// The order of the values of a type.
+#[derive(Debug, Clone)]
+pub enum Order {
+    /// The stored forms sort in the order of the values.
+    Stored,
+    /// The type compares its values with an order of its own.
+    Own(TypeOrdering),
+    /// The values have no order. ORDER BY and CREATE INDEX refuse the type.
+    Unordered,
+}
+
 /// What a type takes, stores and reads back.
 ///
 /// A column of the type stores a value in three steps. ENCODE turns the value
@@ -244,11 +255,6 @@ pub trait Type: Debug + Send + Sync {
         RangeOffsets::None
     }
 
-    /// Whether the stored form sorts in the same order as the values.
-    fn stored_form_sorts_in_value_order(&self) -> bool {
-        false
-    }
-
     /// FIXME(pg-catalog): This hand-codes the pg_cast entries from jsonb to boolean, smallint, integer, bigint, real, double precision and numeric. A lookup in a pg_cast table replaces this.
     /// Whether values of the type may be cast to number and boolean types, as
     /// PostgreSQL casts jsonb to the integer types, real, double precision,
@@ -276,11 +282,9 @@ pub trait Type: Debug + Send + Sync {
         None
     }
 
-    /// How values of the type compare, when the stored forms do not compare
-    /// in the order of the values.
-    fn ordering(&self) -> Option<TypeOrdering> {
-        None
-    }
+    /// The order of the values of the type, for ORDER BY, indexes and
+    /// comparisons. Every type declares it.
+    fn order(&self) -> Order;
 
     /// The labels of an enum type, in the order the type sorts them, each
     /// with the integer a column stores for it.
@@ -379,8 +383,12 @@ impl Type for UserType {
         self.operators.clone()
     }
 
-    fn ordering(&self) -> Option<TypeOrdering> {
-        self.ordering.clone()
+    fn order(&self) -> Order {
+        match &self.ordering {
+            Some(ordering) => Order::Own(ordering.clone()),
+            None if self.operators.iter().any(|op| op.op == "<") => Order::Stored,
+            None => Order::Unordered,
+        }
     }
 
     fn enum_values(&self) -> Option<Vec<EnumValue>> {

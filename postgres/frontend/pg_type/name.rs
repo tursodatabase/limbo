@@ -2,7 +2,7 @@
 
 use super::{FormatName, RegisteredType};
 use turso_core::ast;
-use turso_core::types::{Conversion, Subscript, TextInput, Type};
+use turso_core::types::{Conversion, Order, Subscript, TextInput, Type};
 use turso_core::{Result, Value};
 use turso_pg_parser::translator::clip_to_identifier_length;
 
@@ -30,13 +30,6 @@ impl Type for Name {
         "text"
     }
 
-    fn operators(&self) -> Vec<ast::TypeOperator> {
-        vec![ast::TypeOperator {
-            op: "<".to_string(),
-            func_name: None,
-        }]
-    }
-
     fn input(&self) -> Option<TextInput> {
         Some(|_, text| name_input(text))
     }
@@ -51,6 +44,10 @@ impl Type for Name {
 
     fn accepts_collate(&self) -> bool {
         true
+    }
+
+    fn order(&self) -> Order {
+        Order::Stored
     }
 }
 

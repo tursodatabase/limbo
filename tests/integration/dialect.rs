@@ -20,6 +20,7 @@ use turso_core::type_ordering::{EnumRanks, OrderingDef, RankSource, TypeOrdering
 use turso_core::types::Conversion;
 use turso_core::types::EnumValue;
 use turso_core::types::IOResultOr;
+use turso_core::types::Order;
 use turso_core::types::Type;
 use turso_core::vdbe::Register;
 use turso_core::ConnectOpts;
@@ -2067,6 +2068,10 @@ impl Type for Loud {
             Ok(Value::build_text(value.to_string().to_uppercase()))
         }))
     }
+
+    fn order(&self) -> Order {
+        Order::Stored
+    }
 }
 
 /// A boolean that reads `si` as true and `no` as false. A CAST to it also
@@ -2108,6 +2113,10 @@ impl Type for SiNoBoolean {
             other => Ok(other.clone()),
         }))
     }
+
+    fn order(&self) -> Order {
+        Order::Stored
+    }
 }
 
 /// The type of conditions: it stores the integers 1 and 0 as they are.
@@ -2130,6 +2139,10 @@ impl Type for Truth {
     fn is_type_of_conditions(&self) -> bool {
         true
     }
+
+    fn order(&self) -> Order {
+        Order::Stored
+    }
 }
 
 /// A second type of conditions, which a schema refuses.
@@ -2151,6 +2164,10 @@ impl Type for Verdict {
 
     fn is_type_of_conditions(&self) -> bool {
         true
+    }
+
+    fn order(&self) -> Order {
+        Order::Stored
     }
 }
 
@@ -2181,6 +2198,10 @@ impl Type for Percent {
     fn can_be_rowid_alias(&self) -> bool {
         true
     }
+
+    fn order(&self) -> Order {
+        Order::Stored
+    }
 }
 
 /// A type with BASE real.
@@ -2206,6 +2227,10 @@ impl Type for SignedReal {
             Value::Numeric(Numeric::Float(_)) => Ok(value.clone()),
             other => Err(LimboError::Constraint(format!("{other} is not a number"))),
         }))
+    }
+
+    fn order(&self) -> Order {
+        Order::Stored
     }
 }
 
@@ -2233,6 +2258,10 @@ impl Type for EncodedRowid {
 
     fn can_be_rowid_alias(&self) -> bool {
         true
+    }
+
+    fn order(&self) -> Order {
+        Order::Stored
     }
 }
 
@@ -2631,8 +2660,8 @@ impl Type for MagnitudeInt {
         }))
     }
 
-    fn ordering(&self) -> Option<TypeOrdering> {
-        Some(TypeOrdering::new(&BY_MAGNITUDE))
+    fn order(&self) -> Order {
+        Order::Own(TypeOrdering::new(&BY_MAGNITUDE))
     }
 }
 
@@ -2890,8 +2919,8 @@ impl Type for Labelled {
         }))
     }
 
-    fn ordering(&self) -> Option<TypeOrdering> {
-        Some(self.0.clone())
+    fn order(&self) -> Order {
+        Order::Own(self.0.clone())
     }
 }
 

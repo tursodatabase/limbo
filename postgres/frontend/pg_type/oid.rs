@@ -4,7 +4,7 @@ use super::integer::{integer_text_out_of_range, read_integer_text, IntegerSpelli
 use super::{FormatName, RegisteredType};
 use crate::error::sqlstate_error;
 use turso_core::ast;
-use turso_core::types::{Conversion, TextInput, Type};
+use turso_core::types::{Conversion, Order, TextInput, Type};
 use turso_core::{Numeric, Result, Value};
 use turso_pg_parser::sqlstate::SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE;
 
@@ -28,19 +28,16 @@ impl Type for Oid {
         "integer"
     }
 
-    fn operators(&self) -> Vec<ast::TypeOperator> {
-        vec![ast::TypeOperator {
-            op: "<".to_string(),
-            func_name: None,
-        }]
-    }
-
     fn input(&self) -> Option<TextInput> {
         Some(|_, text| oid_input(text))
     }
 
     fn coerce(&self) -> Option<Conversion> {
         Some(Conversion::Function(oid_coerce))
+    }
+
+    fn order(&self) -> Order {
+        Order::Stored
     }
 }
 

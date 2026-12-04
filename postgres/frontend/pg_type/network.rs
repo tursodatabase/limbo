@@ -11,7 +11,9 @@ use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 use turso_core::ast;
 use turso_core::type_ordering::{OrderingDef, TypeOrdering};
-use turso_core::types::{Conversion, Representation, TextInput, TextOutput, TextOutputFn, Type};
+use turso_core::types::{
+    Conversion, Order, Representation, TextInput, TextOutput, TextOutputFn, Type,
+};
 use turso_core::{Result, Value, ValueRef};
 use turso_pg_parser::sqlstate::{
     SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_INVALID_BINARY_REPRESENTATION,
@@ -86,15 +88,8 @@ impl Type for Network {
         Representation::Encoded
     }
 
-    fn operators(&self) -> Vec<ast::TypeOperator> {
-        vec![ast::TypeOperator {
-            op: "<".to_string(),
-            func_name: None,
-        }]
-    }
-
-    fn ordering(&self) -> Option<TypeOrdering> {
-        Some(TypeOrdering::new(&NETWORK_ORDERING))
+    fn order(&self) -> Order {
+        Order::Own(TypeOrdering::new(&NETWORK_ORDERING))
     }
 }
 
