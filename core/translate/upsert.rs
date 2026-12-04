@@ -655,13 +655,7 @@ pub fn emit_upsert(
         &row_checks.conflicting_row,
         table_references,
         ctx.conflict_rowid_reg,
-        table.columns().iter().enumerate().map(|(idx, col)| {
-            if col.is_rowid_alias() {
-                (col, ctx.conflict_rowid_reg)
-            } else {
-                (col, layout.to_register(current_start, idx))
-            }
-        }),
+        layout.row_registers(table.columns(), current_start, ctx.conflict_rowid_reg),
     )?;
 
     // Apply SET; capture rowid change if any. As in UPDATE, the subqueries are
@@ -887,13 +881,7 @@ pub fn emit_upsert(
             &row_checks.updated_row,
             table_references,
             rowid_reg,
-            bt.columns().iter().enumerate().map(|(idx, col)| {
-                if col.is_rowid_alias() {
-                    (col, rowid_reg)
-                } else {
-                    (col, layout.to_register(new_start, idx))
-                }
-            }),
+            layout.row_registers(bt.columns(), new_start, rowid_reg),
         )?;
 
         // Evaluate CHECK constraints on the new values
@@ -1740,12 +1728,10 @@ fn with_rows_in_registers(
             rowid_reg,
             false,
         );
-        for (i, column) in table.columns().iter().enumerate() {
-            let reg = if column.is_rowid_alias() {
-                rowid_reg
-            } else {
-                layout.to_register(columns_start, i)
-            };
+        for (i, (column, reg)) in layout
+            .row_registers(table.columns(), columns_start, rowid_reg)
+            .enumerate()
+        {
             let expr = ast::Expr::Column {
                 database: None,
                 table: table_id,
@@ -1935,28 +1921,13 @@ fn eval_partial_pred_for_row_image(
     let Some(expr) = idx.bound_where_clause() else {
         return Ok(None);
     };
-    let columns = table.columns();
     let bt = table.require_btree()?;
-
-    let column_regs: Vec<usize> = columns
-        .iter()
-        .enumerate()
-        .map(|(i, col)| {
-            if col.is_rowid_alias() {
-                rowid_reg
-            } else {
-                layout.to_register(row_start, i)
-            }
-        })
-        .collect();
-
     let r = prg.alloc_register();
     crate::translate::expr::emit_dml_partial_index_where(
         prg,
         resolver,
         expr,
-        columns,
-        &column_regs,
+        layout.row_registers(table.columns(), row_start, rowid_reg),
         rowid_reg,
         &bt,
         r,
@@ -1975,26 +1946,12 @@ fn emit_upsert_expr_index_value(
     dest_reg: usize,
     layout: &ColumnLayout,
 ) -> crate::Result<()> {
-    let columns = table.columns();
     let bt = table.require_btree()?;
-
-    let column_regs: Vec<usize> = columns
-        .iter()
-        .enumerate()
-        .map(|(i, col)| {
-            if col.is_rowid_alias() {
-                rowid_reg
-            } else {
-                layout.to_register(row_start, i)
-            }
-        })
-        .collect();
     crate::translate::expr::emit_dml_expr_index_value(
         program,
         resolver,
         expr,
-        columns,
-        &column_regs,
+        layout.row_registers(table.columns(), row_start, rowid_reg),
         rowid_reg,
         &bt,
         dest_reg,

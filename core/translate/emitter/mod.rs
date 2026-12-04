@@ -2273,23 +2273,11 @@ fn emit_index_column_value_new_image(
 ) -> Result<()> {
     let idx_col = &index.columns[pos];
     if let Some(expr) = index.bound_key_expr(pos) {
-        let column_regs: Vec<usize> = columns
-            .iter()
-            .enumerate()
-            .map(|(i, col)| {
-                if col.is_rowid_alias() {
-                    rowid_reg
-                } else {
-                    layout.to_register(columns_start_reg, i)
-                }
-            })
-            .collect();
         crate::translate::expr::emit_dml_expr_index_value(
             program,
             resolver,
             expr,
-            columns,
-            &column_regs,
+            layout.row_registers(columns, columns_start_reg, rowid_reg),
             rowid_reg,
             table,
             dest_reg,
@@ -2298,13 +2286,13 @@ fn emit_index_column_value_new_image(
         let col_in_table = columns
             .get(idx_col.pos_in_table)
             .expect("column index out of bounds");
-        let src_reg = if col_in_table.is_rowid_alias() {
-            rowid_reg
-        } else {
-            layout.to_register(columns_start_reg, idx_col.pos_in_table)
-        };
         program.emit_insn(Insn::Copy {
-            src_reg,
+            src_reg: layout.column_register(
+                columns_start_reg,
+                rowid_reg,
+                idx_col.pos_in_table,
+                col_in_table,
+            ),
             dst_reg: dest_reg,
             extra_amount: 0,
         });

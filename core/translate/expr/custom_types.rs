@@ -551,32 +551,22 @@ pub(crate) fn emit_untyped_operand_store(
 }
 
 /// Evaluate an index expression in a DML context (INSERT/UPDATE/UPSERT) from
-/// the row's stored values in `column_regs` and its rowid in `rowid_reg`.
-/// Reading a custom-type column in the expression decodes it, so the
-/// expression sees the user's values.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_dml_expr_index_value(
+/// the row's stored values in the registers that `row` gives for each column,
+/// and its rowid in `rowid_reg`. Reading a custom-type column in the
+/// expression decodes it, so the expression sees the user's values.
+pub(crate) fn emit_dml_expr_index_value<'a>(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     expr: &ast::Expr,
-    columns: &[Column],
-    column_regs: &[usize],
+    row: impl Iterator<Item = (&'a Column, usize)>,
     rowid_reg: usize,
     table: &Arc<BTreeTable>,
     dest_reg: usize,
 ) -> Result<()> {
-    with_dml_row(
-        program,
-        resolver,
-        columns,
-        column_regs,
-        rowid_reg,
-        table,
-        |program| {
-            translate_expr(program, None, expr, dest_reg, resolver)?;
-            Ok(())
-        },
-    )
+    with_dml_row(program, resolver, row, rowid_reg, table, |program| {
+        translate_expr(program, None, expr, dest_reg, resolver)?;
+        Ok(())
+    })
 }
 
 /// Evaluate the WHERE clause `expr` of a partial index in a DML context, as
@@ -584,52 +574,39 @@ pub(crate) fn emit_dml_expr_index_value(
 /// set to 1 when the row belongs in the index, and to 0 when the clause is
 /// false or NULL. As in SQLite, the clause is coded as jumps, so an AND or OR
 /// does not run an operand that cannot change its result.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_dml_partial_index_where(
+pub(crate) fn emit_dml_partial_index_where<'a>(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     expr: &ast::Expr,
-    columns: &[Column],
-    column_regs: &[usize],
+    row: impl Iterator<Item = (&'a Column, usize)>,
     rowid_reg: usize,
     table: &Arc<BTreeTable>,
     dest_reg: usize,
 ) -> Result<()> {
-    with_dml_row(
-        program,
-        resolver,
-        columns,
-        column_regs,
-        rowid_reg,
-        table,
-        |program| {
-            emit_schema_condition_flag(
-                program,
-                &TableReferences::new_empty(),
-                expr,
-                dest_reg,
-                resolver,
-            )
-        },
-    )
+    with_dml_row(program, resolver, row, rowid_reg, table, |program| {
+        emit_schema_condition_flag(
+            program,
+            &TableReferences::new_empty(),
+            expr,
+            dest_reg,
+            resolver,
+        )
+    })
 }
 
 /// Runs `emit` with the columns of a schema expression reading the row in
-/// `column_regs` and `rowid_reg`.
-#[allow(clippy::too_many_arguments)]
-fn with_dml_row(
+/// the registers that `row` gives for each column, and in `rowid_reg`.
+fn with_dml_row<'a>(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
-    columns: &[Column],
-    column_regs: &[usize],
+    row: impl Iterator<Item = (&'a Column, usize)>,
     rowid_reg: usize,
     table: &Arc<BTreeTable>,
     emit: impl FnOnce(&mut ProgramBuilder) -> Result<()>,
 ) -> Result<()> {
-    let pairs = columns.iter().zip(column_regs.iter().copied());
     let ctx = SelfTableContext::ForDML {
         dml_ctx: DmlColumnContext::from_column_reg_mapping(
-            pairs,
+            row,
             Some(rowid_reg),
             DmlRowForm::Stored,
         ),
