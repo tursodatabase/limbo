@@ -3,10 +3,9 @@
 
 use crate::dialect::ScalarFuncContext;
 use crate::functions::datetime::{
-    exec_date, exec_date_diff, exec_date_minus, exec_date_plus, exec_datetime_full, exec_julianday,
-    exec_strftime, exec_time, exec_timediff, exec_unixepoch,
+    exec_date, exec_datetime_full, exec_julianday, exec_strftime, exec_time, exec_timediff,
+    exec_unixepoch,
 };
-use crate::functions::datetime_input::exec_temporal_encode;
 use crate::functions::math::{exec_gcd, exec_lcm};
 use crate::functions::printf::exec_printf;
 use crate::functions::string::{exec_lpad, exec_repeat, exec_rpad};
@@ -406,12 +405,8 @@ pub(crate) fn resolve_builtin_function_name(
         "boolean_to_int" => Ok(Some(Func::Scalar(ScalarFunc::BooleanToInt))),
         "int_to_boolean" => Ok(Some(Func::Scalar(ScalarFunc::IntToBoolean))),
         "validate_ipaddr" => Ok(Some(Func::Scalar(ScalarFunc::ValidateIpAddr))),
-        "temporal_encode" => Ok(Some(Func::Scalar(ScalarFunc::TemporalEncode))),
         "enum_invalid_label" => Ok(Some(Func::Scalar(ScalarFunc::EnumInvalidLabel))),
         "numeric_fit" => Ok(Some(Func::Scalar(ScalarFunc::NumericFit))),
-        "date_plus" => Ok(Some(Func::Scalar(ScalarFunc::DatePlus))),
-        "date_minus" => Ok(Some(Func::Scalar(ScalarFunc::DateMinus))),
-        "date_diff" => Ok(Some(Func::Scalar(ScalarFunc::DateDiff))),
         // Array construction / element access (desugared from syntax)
         "array" => Ok(Some(Func::Scalar(ScalarFunc::Array))),
         "array_element" => Ok(Some(Func::Scalar(ScalarFunc::ArrayElement))),
@@ -1080,10 +1075,6 @@ pub fn call_builtin_scalar(
             check_arg_count(args, 1)?;
             exec_validate_ipaddr(args[0].get_value())
         }
-        ScalarFunc::TemporalEncode => {
-            check_arg_count(args, 2)?;
-            exec_temporal_encode(args[0].get_value(), args[1].get_value())
-        }
         ScalarFunc::EnumInvalidLabel => {
             check_arg_count(args, 2)?;
             Err(LimboError::InvalidEnumLabel(Box::new(
@@ -1100,17 +1091,6 @@ pub fn call_builtin_scalar(
                 args[1].get_value(),
                 args[2].get_value(),
             )
-        }
-        ScalarFunc::DatePlus | ScalarFunc::DateMinus | ScalarFunc::DateDiff => {
-            check_arg_count(args, 2)?;
-            let lhs = args[0].get_value();
-            let rhs = args[1].get_value();
-            match func {
-                ScalarFunc::DatePlus => exec_date_plus(context.clock, lhs, rhs),
-                ScalarFunc::DateMinus => exec_date_minus(context.clock, lhs, rhs),
-                ScalarFunc::DateDiff => exec_date_diff(context.clock, lhs, rhs),
-                _ => unreachable!(),
-            }
         }
         ScalarFunc::ArrayAppend => {
             check_arg_count(args, 2)?;

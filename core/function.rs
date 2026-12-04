@@ -1105,14 +1105,9 @@ pub enum ScalarFunc {
     BooleanToInt,
     IntToBoolean,
     ValidateIpAddr,
-    TemporalEncode,
     EnumInvalidLabel,
     // Numeric type functions
     NumericFit,
-    // Date type functions
-    DatePlus,
-    DateMinus,
-    DateDiff,
     // Array construction / element access (desugared from ARRAY[…] and expr[n] syntax)
     Array,
     ArrayElement,
@@ -1231,12 +1226,8 @@ impl Deterministic for ScalarFunc {
             ScalarFunc::BooleanToInt
             | ScalarFunc::IntToBoolean
             | ScalarFunc::ValidateIpAddr
-            | ScalarFunc::TemporalEncode
             | ScalarFunc::EnumInvalidLabel
-            | ScalarFunc::NumericFit
-            | ScalarFunc::DatePlus
-            | ScalarFunc::DateMinus
-            | ScalarFunc::DateDiff => true,
+            | ScalarFunc::NumericFit => true,
             ScalarFunc::Array
             | ScalarFunc::ArrayElement
             | ScalarFunc::ArraySetElement
@@ -1314,7 +1305,6 @@ impl ScalarFunc {
             | Self::Gcd
             | Self::Lcm
             | Self::BooleanToInt
-            | Self::DateDiff
             | Self::ArrayLength
             | Self::Cardinality
             | Self::ArrayLower
@@ -1361,12 +1351,9 @@ impl ScalarFunc {
             | Self::Repeat
             | Self::Lpad
             | Self::Rpad
-            | Self::TemporalEncode
             | Self::EnumInvalidLabel
             | Self::IntToBoolean
             | Self::ValidateIpAddr
-            | Self::DatePlus
-            | Self::DateMinus
             | Self::ArrayToString
             | Self::TestUintEncode
             | Self::StatGet
@@ -1485,12 +1472,8 @@ impl ScalarFunc {
             | Self::BooleanToInt
             | Self::IntToBoolean
             | Self::ValidateIpAddr
-            | Self::TemporalEncode
             | Self::EnumInvalidLabel
             | Self::NumericFit
-            | Self::DatePlus
-            | Self::DateMinus
-            | Self::DateDiff
             | Self::ArrayElement
             | Self::ArrayLength
             | Self::Cardinality
@@ -1615,12 +1598,8 @@ impl Display for ScalarFunc {
             Self::BooleanToInt => "boolean_to_int",
             Self::IntToBoolean => "int_to_boolean",
             Self::ValidateIpAddr => "validate_ipaddr",
-            Self::TemporalEncode => "temporal_encode",
             Self::EnumInvalidLabel => "enum_invalid_label",
             Self::NumericFit => "numeric_fit",
-            Self::DatePlus => "date_plus",
-            Self::DateMinus => "date_minus",
-            Self::DateDiff => "date_diff",
             Self::Array => "array",
             Self::ArrayElement => "array_element",
             Self::ArraySetElement => "array_set_element",
@@ -1758,11 +1737,7 @@ impl ScalarFunc {
             Self::TestUintEncode | Self::TestUintDecode | Self::StringReverse => &[1],
             // Built-in type functions
             Self::BooleanToInt | Self::IntToBoolean | Self::ValidateIpAddr => &[1],
-            Self::TemporalEncode
-            | Self::EnumInvalidLabel
-            | Self::DatePlus
-            | Self::DateMinus
-            | Self::DateDiff => &[2],
+            Self::EnumInvalidLabel => &[2],
             Self::NumericFit => &[3],
             // Array construction / element access
             Self::Array => &[-1], // variable arity
