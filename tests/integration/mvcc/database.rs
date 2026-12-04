@@ -7380,6 +7380,151 @@ fn pending_journal_header_write(
 }
 
 #[test]
+fn journal_mode_switch_excludes_raw_wal_import() {
+    let path = "journal-mode-raw-wal-import.db";
+    let io = Arc::new(QueuedIo::new());
+    let db = Database::open_file(io.clone(), path, Arc::new(SqliteDialect)).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    let importer = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE t(x); PRAGMA user_version=7")
+        .unwrap();
+    let mut page1 = [0; WAL_FRAME_HEADER_SIZE + 4096];
+    let last = conn.wal_state().unwrap().max_frame;
+    let info = conn.wal_get_frame(last, &mut page1).unwrap();
+    assert_eq!(info.page_no, 1);
+    assert!(info.is_commit_frame());
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+
+    let mut switch = conn.prepare("PRAGMA journal_mode=mvcc").unwrap();
+    let wait = pending_journal_header_write(&mut switch, &io, path);
+    let frame = importer.wal_insert_frame(1, &page1);
+    let begin = importer.wal_insert_begin();
+    assert!(matches!(begin, Err(LimboError::Busy)), "{begin:?}");
+    assert!(matches!(frame, Err(LimboError::Busy)), "{frame:?}");
+    wait.wait(io.as_ref()).unwrap();
+    switch.run_ignore_rows().unwrap();
+
+    // A new import can start once the header change is complete.
+    importer.wal_insert_begin().unwrap();
+    importer.wal_insert_end(false).unwrap();
+    importer.execute("INSERT INTO t VALUES (7)").unwrap();
+    drop((switch, importer, conn, db));
+    let reopened = Database::open_file(io, path, Arc::new(SqliteDialect)).unwrap();
+    let conn = reopened
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    assert_eq!(
+        get_rows(&conn, "PRAGMA journal_mode")[0][0].to_string(),
+        "mvcc"
+    );
+    assert_eq!(get_rows(&conn, "SELECT x FROM t")[0][0].as_int(), Some(7));
+}
+
+#[test]
+fn raw_wal_frame_keeps_its_writer_until_io_finishes() {
+    for raw_session in [true, false] {
+        let io = Arc::new(QueuedIo::new());
+        let path = format!("raw-wal-frame-{raw_session}.db");
+        let db = Database::open_file(io.clone(), &path, Arc::new(SqliteDialect)).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        conn.execute("CREATE TABLE t(x); INSERT INTO t VALUES (7)")
+            .unwrap();
+        let last = conn.wal_state().unwrap().max_frame;
+        let mut frame = [0; WAL_FRAME_HEADER_SIZE + 4096];
+        assert_eq!(conn.wal_get_frame(last, &mut frame).unwrap().page_no, 2);
+        if raw_session {
+            conn.wal_insert_begin().unwrap();
+        } else {
+            conn.execute("BEGIN IMMEDIATE").unwrap();
+        }
+
+        // Run a competing end and close while the frame write is in the VFS queue.
+        let signal = io.open_file("signal", OpenFlags::Create, false).unwrap();
+        let check = Completion::new_sync({
+            let conn = Arc::downgrade(&conn);
+            let io = Arc::downgrade(&io);
+            move |_| {
+                let conn = conn.upgrade().unwrap();
+                let io = io.upgrade().unwrap();
+                assert!(io.pending_events().iter().any(|event| {
+                    event.kind == QueuedIoOpKind::Pwrite && event.path.ends_with("-wal")
+                }));
+                assert!(!conn.try_wal_insert_end(false).unwrap());
+                assert!(matches!(conn.wal_insert_end(false), Err(LimboError::Busy)));
+                assert!(matches!(conn.close(), Err(LimboError::Busy)));
+            }
+        });
+        let check = signal
+            .sync(check, turso_core::io::FileSyncType::Fsync)
+            .unwrap();
+        conn.wal_insert_frame(last + 1, &frame).unwrap();
+        assert!(check.succeeded());
+        if raw_session {
+            conn.wal_insert_end(false).unwrap();
+        } else {
+            conn.execute("COMMIT").unwrap();
+        }
+        assert_eq!(get_rows(&conn, "SELECT x FROM t")[0][0].as_int(), Some(7));
+    }
+}
+
+#[test]
+fn journal_mode_waits_for_raw_wal_session_end() {
+    let path = "journal-mode-raw-wal-session.db";
+    let io = Arc::new(QueuedIo::new());
+    let db = Database::open_file(io.clone(), path, Arc::new(SqliteDialect)).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    let peer = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE t(x)").unwrap();
+    for force_commit in [true, false] {
+        conn.wal_insert_begin().unwrap();
+        conn.execute("INSERT INTO t VALUES (1)").unwrap();
+        let switch = peer.execute("PRAGMA journal_mode=mvcc");
+        assert!(matches!(switch, Err(LimboError::Busy)), "{switch:?}");
+        conn.wal_insert_end(force_commit).unwrap();
+        peer.execute("PRAGMA journal_mode=mvcc; PRAGMA journal_mode=wal")
+            .unwrap();
+    }
+
+    // SQL can end the underlying transaction before the raw session is closed.
+    // The session still owns its journal mode until wal_insert_end returns.
+    conn.wal_insert_begin().unwrap();
+    conn.execute("ROLLBACK").unwrap();
+    let switch = peer.execute("PRAGMA journal_mode=mvcc");
+    assert!(matches!(switch, Err(LimboError::Busy)), "{switch:?}");
+    assert!(matches!(
+        conn.wal_insert_end(false),
+        Err(LimboError::TxError(_))
+    ));
+
+    conn.wal_insert_begin().unwrap();
+    conn.execute("INSERT INTO t VALUES (2)").unwrap();
+    io.fault_after(format!("{path}-wal"), QueuedIoOpKind::Pwritev, 0);
+    assert!(matches!(
+        conn.wal_insert_end(true),
+        Err(LimboError::CompletionError(_))
+    ));
+    peer.execute("PRAGMA journal_mode=mvcc").unwrap();
+    assert_eq!(
+        get_rows(&peer, "SELECT x FROM t"),
+        [vec![Value::from_i64(1)]]
+    );
+    conn.wal_insert_begin().unwrap();
+    conn.close().unwrap();
+    peer.execute("PRAGMA journal_mode=wal").unwrap();
+}
+
+#[test]
 fn journal_mode_cancelled_header_write_blocks_reopen_until_the_vfs_finishes() {
     let path = "journal-mode-cancelled-header.db";
     let io = Arc::new(QueuedIo::new());

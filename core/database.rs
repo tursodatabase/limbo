@@ -3187,6 +3187,7 @@ impl Database {
             database_schemas: RwLock::new(HashMap::default()),
             auto_commit: AtomicBool::new(true),
             explicit_transaction_start: RwLock::new(None),
+            explicit_transaction_generation: AtomicU64::new(0),
             command_times: RwLock::new(None),
             transaction_state: AtomicTransactionState::new(TransactionState::None),
             poisoned_tx: AtomicBool::new(false),
@@ -3248,6 +3249,8 @@ impl Database {
             journal_mode_generation: AtomicU64::new(
                 self.journal_mode_generation.load(Ordering::Acquire),
             ),
+            #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
+            wal_insert_session: Mutex::new(None),
             is_mvcc_bootstrap_connection: AtomicBool::new(is_mvcc_bootstrap_connection),
             full_column_names: AtomicBool::new(false),
             short_column_names: AtomicBool::new(true),
