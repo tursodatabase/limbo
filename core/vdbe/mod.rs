@@ -2888,17 +2888,8 @@ impl Program {
                     }
                 }
                 loop {
-                    // This step of the countdown also counts the instruction
-                    // as a VM step (see ProgramState::sync_step_counts).
-                    state.check_countdown = state.check_countdown.wrapping_sub(1);
-                    if state.check_countdown == 0 {
-                        if let Some(result) = program.periodic_checks(state, connection, pager) {
-                            return result;
-                        }
-                        // periodic_checks reloaded the countdown and synced
-                        // the metrics without this instruction, which runs
-                        // now without a countdown step of its own.
-                        state.countdown_synced = state.countdown_synced.wrapping_add(1);
+                    if let Some(result) = program.count_vm_step(state, connection, pager) {
+                        return result;
                     }
 
                     let insn = &insns[state.pc as usize];
@@ -3180,6 +3171,29 @@ impl Program {
         }
         connection.set_cdc_transaction_id(-1);
         Ok(IOResult::Done(()))
+    }
+
+    /// Takes one step of the countdown of the periodic checks. The step also counts the
+    /// instruction at pc as a VM step (see ProgramState::sync_step_counts). Some means
+    /// that a check ends the statement.
+    #[inline(always)]
+    fn count_vm_step(
+        &self,
+        state: &mut ProgramState,
+        connection: &Arc<Connection>,
+        pager: &Arc<Pager>,
+    ) -> Option<ProgramStep> {
+        state.check_countdown = state.check_countdown.wrapping_sub(1);
+        if state.check_countdown == 0 {
+            if let Some(result) = self.periodic_checks(state, connection, pager) {
+                return Some(result);
+            }
+            // periodic_checks reloaded the countdown and synced the metrics
+            // without this instruction, which runs now without a countdown
+            // step of its own.
+            state.countdown_synced = state.countdown_synced.wrapping_add(1);
+        }
+        None
     }
 
     #[inline(never)]
