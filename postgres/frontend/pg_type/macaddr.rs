@@ -3,7 +3,7 @@
 use super::{is_c_space, FormatName, RegisteredType};
 use crate::error::sqlstate_error;
 use turso_core::ast;
-use turso_core::types::{Conversion, Representation, StorageClass, TextInput, TextOutput, Type};
+use turso_core::types::{Conversion, Representation, TextInput, TextOutput, Type};
 use turso_core::{Result, Value};
 use turso_pg_parser::sqlstate::{
     SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_INVALID_TEXT_REPRESENTATION,
@@ -89,10 +89,6 @@ impl Type for MacAddress {
 
     fn stored_form_sorts_in_value_order(&self) -> bool {
         true
-    }
-
-    fn reads_as(&self) -> Option<StorageClass> {
-        Some(StorageClass::Blob)
     }
 }
 

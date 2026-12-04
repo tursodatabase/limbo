@@ -2,7 +2,7 @@
 
 use super::{type_param, FormatName, RegisteredType};
 use turso_core::ast;
-use turso_core::types::{StorageClass, TextInput, Type};
+use turso_core::types::{TextInput, Type};
 use turso_core::Value;
 
 /// Text of at most `maxlen` characters. A column declared `varchar`, without
@@ -42,10 +42,6 @@ impl Type for Varchar {
 
     fn params_optional(&self) -> bool {
         true
-    }
-
-    fn reads_as(&self) -> Option<StorageClass> {
-        Some(StorageClass::Text)
     }
 
     fn stored_form_sorts_in_value_order(&self) -> bool {

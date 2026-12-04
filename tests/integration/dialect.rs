@@ -2067,10 +2067,6 @@ impl Type for Loud {
             Ok(Value::build_text(value.to_string().to_uppercase()))
         }))
     }
-
-    fn reads_as(&self) -> Option<turso_core::types::StorageClass> {
-        Some(turso_core::types::StorageClass::Text)
-    }
 }
 
 /// A boolean that reads `si` as true and `no` as false. A CAST to it also
@@ -2635,10 +2631,6 @@ impl Type for MagnitudeInt {
         }))
     }
 
-    fn reads_as(&self) -> Option<turso_core::types::StorageClass> {
-        Some(turso_core::types::StorageClass::Integer)
-    }
-
     fn ordering(&self) -> Option<TypeOrdering> {
         Some(TypeOrdering::new(&BY_MAGNITUDE))
     }
@@ -2896,10 +2888,6 @@ impl Type for Labelled {
             id.map(Value::from_i64)
                 .ok_or_else(|| LimboError::Constraint(format!("{value} is not a label")))
         }))
-    }
-
-    fn reads_as(&self) -> Option<turso_core::types::StorageClass> {
-        Some(turso_core::types::StorageClass::Text)
     }
 
     fn ordering(&self) -> Option<TypeOrdering> {

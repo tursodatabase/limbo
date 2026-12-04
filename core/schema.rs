@@ -20,7 +20,7 @@ use crate::translate::schema::type_def_uses_type;
 use crate::type_ordering::TypeOrdering;
 use crate::types::IOResultOr;
 use crate::types::StrictType;
-use crate::types::{Conversion, StorageClass, UserType};
+use crate::types::{Conversion, UserType};
 use crate::types::{IOResult, ImmutableRecord, ImmutableRecordRef};
 use crate::util::{is_builtin_strict_type, normalize_ident};
 use crate::vdbe::affinity::Affinity;
@@ -140,7 +140,7 @@ use crate::sync::Arc;
 use crate::sync::Mutex;
 use crate::translate::collate::{key_collation, CollationSeq, TextCollation};
 use crate::translate::expr::expr_type::{
-    base_value_type, column_type, primitive_value_type, stored_value_type, BuiltinType, ExprType,
+    column_type, primitive_value_type, stored_value_type, BuiltinType, ExprType,
 };
 use crate::translate::plan::{BitSet, ColumnMask, Plan};
 use crate::util::{
@@ -276,7 +276,7 @@ pub enum TypeDefKind {
         ordering: Option<TypeOrdering>,
         /// The kinds of value the type reads as and stores. `None` only while
         /// the type is being registered (see Schema::update_value_types).
-        kinds: Option<ValueKinds>,
+        kinds: Option<BuiltinType>,
         operators: std::vec::Vec<TypeOperator>,
         /// How operators such as `+` and `-x` run on values of this type.
         operator_signatures: std::vec::Vec<OperatorSignature>,
@@ -288,15 +288,6 @@ pub enum TypeDefKind {
     },
     Struct(StructDef),
     Union(UnionDef),
-}
-
-/// The kinds of value a custom type reads as and stores.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ValueKinds {
-    /// The value a read gives. A domain reads as the type it is based on.
-    pub read: BuiltinType,
-    /// That of the BASE, which for a domain is the type it is based on.
-    pub stored: BuiltinType,
 }
 
 /// One way an operator runs when an operand has a custom type: `args[0] op
@@ -388,7 +379,7 @@ impl ResolvedType {
         match self.ordering() {
             Some(ordering) if ordering.compares_operands_unconverted() => Affinity::None,
             Some(_) => Affinity::affinity(&self.primitive),
-            None => self.leaf().value_type().affinity(),
+            None => self.leaf().stored_type().affinity(),
         }
     }
 
@@ -630,14 +621,9 @@ impl TypeDef {
         }
     }
 
-    /// The kind of value the type reads as. STRUCT and UNION values are blobs.
-    pub(crate) fn value_type(&self) -> BuiltinType {
-        self.kinds().read
-    }
-
     /// The kind of value the type stores. STRUCT and UNION values are blobs.
     pub(crate) fn stored_type(&self) -> BuiltinType {
-        self.kinds().stored
+        self.kinds()
     }
 
     /// Whether the type's kinds are still to be worked out, which is only
@@ -646,7 +632,7 @@ impl TypeDef {
         matches!(self.kind, TypeDefKind::Custom { kinds: None, .. })
     }
 
-    fn kinds(&self) -> ValueKinds {
+    fn kinds(&self) -> BuiltinType {
         match &self.kind {
             TypeDefKind::Custom {
                 kinds: Some(kinds), ..
@@ -655,14 +641,11 @@ impl TypeDef {
                 "kinds of type {} were read before they were worked out",
                 self.name
             ),
-            TypeDefKind::Struct(_) | TypeDefKind::Union(_) => ValueKinds {
-                read: BuiltinType::Blob,
-                stored: BuiltinType::Blob,
-            },
+            TypeDefKind::Struct(_) | TypeDefKind::Union(_) => BuiltinType::Blob,
         }
     }
 
-    fn set_kinds(&mut self, new_kinds: ValueKinds) {
+    fn set_kinds(&mut self, new_kinds: BuiltinType) {
         match &mut self.kind {
             TypeDefKind::Custom { kinds, .. } => *kinds = Some(new_kinds),
             TypeDefKind::Struct(_) | TypeDefKind::Union(_) => {
@@ -768,25 +751,13 @@ impl TypeDef {
                 ty.base()
             )));
         };
-        let read = match ty.reads_as() {
-            Some(StorageClass::Integer) => BuiltinType::Integer,
-            Some(StorageClass::Real) => BuiltinType::Real,
-            Some(StorageClass::Text) => BuiltinType::Text,
-            Some(StorageClass::Blob) => BuiltinType::Blob,
-            None => stored,
-        };
         if ty.can_be_rowid_alias() && !(stored == BuiltinType::Integer && ty.encode().is_none()) {
             return Err(crate::LimboError::InternalError(format!(
                 "built-in type {} can be a rowid alias, so it must have BASE integer and no ENCODE",
                 ty.name()
             )));
         }
-        Ok(Self::from_type(
-            ty,
-            true,
-            Some(ValueKinds { read, stored }),
-            String::new(),
-        ))
+        Ok(Self::from_type(ty, true, Some(stored), String::new()))
     }
 
     /// Construct a TypeDef from a parsed CREATE TYPE statement.
@@ -923,7 +894,7 @@ impl TypeDef {
     fn from_type(
         ty: &dyn crate::types::Type,
         is_builtin: bool,
-        kinds: Option<ValueKinds>,
+        kinds: Option<BuiltinType>,
         sql: String,
     ) -> Self {
         Self {
@@ -2714,14 +2685,8 @@ impl Schema {
                         type_def.name
                     )));
                 };
-                let Some(read) = base_value_type(type_def.base(), self) else {
-                    return Err(LimboError::ParseError(format!(
-                        "cannot tell what kind of value type {} reads as",
-                        type_def.name
-                    )));
-                };
                 let mut updated = (**type_def).clone();
-                updated.set_kinds(ValueKinds { read, stored });
+                updated.set_kinds(stored);
                 self.type_registry.insert(key, Arc::new(updated));
             }
             waits_for = waiting;
@@ -9667,7 +9632,7 @@ mod tests {
             String::new(),
         )
         .unwrap();
-        price.value_type();
+        price.stored_type();
     }
 
     #[test]

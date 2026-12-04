@@ -4,7 +4,7 @@ use super::{FormatName, RegisteredType};
 use crate::error::sqlstate_error;
 use crate::functions::{invalid_json, jsonb_text};
 use turso_core::ast;
-use turso_core::types::{Conversion, Representation, StorageClass, TextInput, Type};
+use turso_core::types::{Conversion, Representation, TextInput, Type};
 use turso_core::{LimboError, Result, Value};
 use turso_pg_parser::sqlstate::SQLSTATE_FEATURE_NOT_SUPPORTED;
 
@@ -41,10 +41,6 @@ impl Type for Json {
 
     fn representation(&self) -> Representation {
         Representation::Encoded
-    }
-
-    fn reads_as(&self) -> Option<StorageClass> {
-        Some(StorageClass::Text)
     }
 }
 
@@ -127,10 +123,6 @@ impl Type for Jsonb {
 
     fn representation(&self) -> Representation {
         Representation::Encoded
-    }
-
-    fn reads_as(&self) -> Option<StorageClass> {
-        Some(StorageClass::Text)
     }
 
     fn casts_to_numbers_and_booleans(&self) -> bool {

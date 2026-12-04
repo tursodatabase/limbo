@@ -4,7 +4,7 @@ use super::{FormatName, RegisteredType};
 use crate::error::sqlstate_error;
 use turso_core::ast;
 use turso_core::type_ordering::TypeOrdering;
-use turso_core::types::{Conversion, StorageClass, TextInput, Type};
+use turso_core::types::{Conversion, TextInput, Type};
 use turso_core::{ArrayValue, Numeric, Result, Value};
 use turso_pg_parser::sqlstate::{
     SQLSTATE_CANNOT_COERCE, SQLSTATE_INVALID_TEXT_REPRESENTATION,
@@ -197,10 +197,6 @@ impl Type for Vector {
             Vector::Int2 => TypeOrdering::stored_array(),
             Vector::Oid => TypeOrdering::stored_vector(),
         })
-    }
-
-    fn reads_as(&self) -> Option<StorageClass> {
-        Some(StorageClass::Blob)
     }
 }
 

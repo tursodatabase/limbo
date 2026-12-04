@@ -447,7 +447,10 @@ fn check_string_literal_against_blob_type(
 ) -> Result<()> {
     let stored_as_blob = matches!(
         &type_def.kind,
-        TypeDefKind::Custom { kinds: Some(kinds), .. } if kinds.stored == BuiltinType::Blob
+        TypeDefKind::Custom {
+            kinds: Some(BuiltinType::Blob),
+            ..
+        }
     );
     if stored_as_blob
         && type_def.ordering().is_none()

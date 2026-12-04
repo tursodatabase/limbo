@@ -5,7 +5,7 @@
 //! CREATE TYPE, which is [`UserType`]. The schema keeps a
 //! [`TypeDef`](crate::schema::TypeDef) for each registered type.
 
-use super::{EnumValue, StorageClass};
+use super::EnumValue;
 use crate::ast;
 use crate::schema::{OperatorSignature, RangeOffsets};
 use crate::type_ordering::TypeOrdering;
@@ -291,13 +291,6 @@ pub trait Type: Debug + Send + Sync {
     /// The identity of an enum type, which stays the same when its labels
     /// change.
     fn enum_identity(&self) -> Option<u64> {
-        None
-    }
-
-    /// The kind of value DECODE gives. A type whose DECODE is a Rust function
-    /// has to say it. Without one, a built-in type reads as the kind it
-    /// stores, and the kind of a [`UserType`] is worked out from its DECODE.
-    fn reads_as(&self) -> Option<StorageClass> {
         None
     }
 

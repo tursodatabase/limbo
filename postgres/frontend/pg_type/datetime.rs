@@ -24,9 +24,7 @@ use input::{DateTimeError, Decoded};
 pub(crate) use operators::{register_date_operator_functions, DateOperator};
 use std::sync::Arc;
 use turso_core::ast;
-use turso_core::types::{
-    Conversion, Representation, StorageClass, TextInput, TextOutput, TextOutputFn, Type,
-};
+use turso_core::types::{Conversion, Representation, TextInput, TextOutput, TextOutputFn, Type};
 use turso_core::{Connection, Numeric, Result, Value};
 use turso_pg_parser::sqlstate::{
     SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_DATETIME_FIELD_OVERFLOW, SQLSTATE_FEATURE_NOT_SUPPORTED,
@@ -133,10 +131,6 @@ impl Type for DateTime {
 
     fn stored_form_sorts_in_value_order(&self) -> bool {
         true
-    }
-
-    fn reads_as(&self) -> Option<StorageClass> {
-        Some(StorageClass::Integer)
     }
 }
 

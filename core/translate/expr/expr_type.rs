@@ -962,10 +962,10 @@ fn custom_operator_type(expr: &ast::Expr, types: &[ExprType], env: &TypeEnv) -> 
 
 /// The type an operand has for SQLite's own arithmetic. A custom value that no
 /// function of its type runs goes to SQLite's operator as the kind of value its
-/// type reads as: `smallint * 2` is an integer. A decimal written in the
+/// type stores: `smallint * 2` is an integer. A decimal written in the
 /// statement is a REAL to SQLite.
 pub(super) fn sqlite_operand_type(ty: ExprType) -> ExprType {
-    operand_type(ty, read_type)
+    operand_type(ty, stored_type)
 }
 
 /// Like [`sqlite_operand_type`], for a value in its stored form: a custom
@@ -991,11 +991,6 @@ fn operand_type(ty: ExprType, custom_type: impl FnOnce(&TypeDef) -> ExprType) ->
     }
 }
 
-/// The built-in type of the values a custom type reads as.
-fn read_type(type_def: &TypeDef) -> ExprType {
-    ExprType::Builtin(type_def.value_type())
-}
-
 /// The type of `-x` and `abs(x)`. Negating a decimal written in the statement
 /// gives a decimal, as `-0.5` is one.
 fn negated_type(ty: ExprType) -> ExprType {
@@ -1018,14 +1013,6 @@ fn negated_type(ty: ExprType) -> ExprType {
 /// The built-in type a custom type's values are stored as.
 fn stored_type(type_def: &TypeDef) -> ExprType {
     ExprType::Builtin(type_def.stored_type())
-}
-
-/// The kind of value a BASE holds: that of a type it names, or of a SQLite type.
-pub(crate) fn base_value_type(base: &str, schema: &Schema) -> Option<BuiltinType> {
-    match schema.get_type_def_unchecked(base) {
-        Some(type_def) => Some(type_def.value_type()),
-        None => primitive_value_type(base),
-    }
 }
 
 /// The kind of value a type stores: that of its BASE, which is a SQLite type
@@ -1580,7 +1567,7 @@ fn common_scalar_type(a: ExprType, b: ExprType, schema: &Schema) -> ExprType {
         ),
         // Two different types that compute with exact numbers.
         (ExprType::Custom { type_def, .. }, other) | (other, ExprType::Custom { type_def, .. }) => {
-            common_scalar_type(read_type(&type_def), other, schema)
+            common_scalar_type(stored_type(&type_def), other, schema)
         }
         _ => ExprType::Builtin(BuiltinType::Any),
     }
@@ -1592,7 +1579,7 @@ fn lacks_exact_numbers(ty: &ExprType) -> bool {
 
 fn read_type_unless_exact_numbers(ty: ExprType) -> ExprType {
     match &ty {
-        ExprType::Custom { type_def, .. } if lacks_exact_numbers(&ty) => read_type(type_def),
+        ExprType::Custom { type_def, .. } if lacks_exact_numbers(&ty) => stored_type(type_def),
         ExprType::Custom { .. }
         | ExprType::Builtin(_)
         | ExprType::Array { .. }
@@ -1643,7 +1630,7 @@ pub(crate) fn without_domain(ty: ExprType, schema: &Schema) -> ExprType {
             type_def,
             params: Vec::new(),
         },
-        None => read_type(type_def),
+        None => stored_type(type_def),
     }
 }
 
