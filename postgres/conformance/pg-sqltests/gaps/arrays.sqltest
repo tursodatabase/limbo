@@ -44,17 +44,12 @@ expect @tursopg {
 
 }
 
-# tursopg returns the bytes of the binary record as text.
-@compat-gap "cast:int[] -> text"
 @setup t_arr
 test array-column-cast-to-text {
     SELECT CASE WHEN a::text = '{5,6}' THEN '{5,6}' ELSE 'other text' END FROM t WHERE id = 1;
 }
 expect {
     {5,6}
-}
-expect @tursopg {
-    other text
 }
 
 @compat-gap "cast:int[] -> integer"

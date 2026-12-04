@@ -1184,15 +1184,11 @@ expect {
     {1,2}
 }
 
-@compat-gap "cast:_int4 -> text"
 test cast-int4-array-to-text {
     SELECT ARRAY[1,2]::text = '{1,2}';
 }
 expect {
     t
-}
-expect @tursopg {
-    f
 }
 
 @compat-gap "cast:_int4 -> int4"
