@@ -1333,22 +1333,30 @@ fn finish_select_plan(
     if let Some(error) = order_by_error {
         *codegen_error.borrow_mut() = Some(error);
     }
-    let read = crate::translate::optimizer::collect_subquery_ids_from_exprs(
-        plan.result_columns
-            .iter()
-            .map(|column| &column.expr)
-            .chain(plan.order_by.iter().map(|(expr, _, _)| expr.as_ref()))
-            .chain(plan.aggregates.iter().flat_map(|agg| agg.input_exprs()))
-            .chain(windows.iter().flat_map(|window| {
-                window
-                    .partition_by
-                    .iter()
-                    .chain(window.order_by.iter().map(|(expr, _, _)| expr))
-            })),
-    )?;
-    plan.non_from_clause_subqueries.retain(|subquery| {
-        subquery.origin != SubqueryOrigin::SelectOrderBy || read.get(subquery.internal_id)
-    });
+    // Only an ORDER BY subquery can be removed, so the walk is necessary only
+    // when there is one.
+    if plan
+        .non_from_clause_subqueries
+        .iter()
+        .any(|subquery| subquery.origin == SubqueryOrigin::SelectOrderBy)
+    {
+        let read = crate::translate::optimizer::collect_subquery_ids_from_exprs(
+            plan.result_columns
+                .iter()
+                .map(|column| &column.expr)
+                .chain(plan.order_by.iter().map(|(expr, _, _)| expr.as_ref()))
+                .chain(plan.aggregates.iter().flat_map(|agg| agg.input_exprs()))
+                .chain(windows.iter().flat_map(|window| {
+                    window
+                        .partition_by
+                        .iter()
+                        .chain(window.order_by.iter().map(|(expr, _, _)| expr))
+                })),
+        )?;
+        plan.non_from_clause_subqueries.retain(|subquery| {
+            subquery.origin != SubqueryOrigin::SelectOrderBy || read.get(subquery.internal_id)
+        });
+    }
     let distinct_on_key_count = distinct_on_expr_count.min(plan.order_by.len());
     if distinct_on_key_count > 0 {
         check_distinct_on_can_run_after_the_sort(&plan, distinct_on_key_count, resolver)?;
