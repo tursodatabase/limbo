@@ -8619,6 +8619,18 @@ pub enum IntegrityCheckError {
         this_page_depth: usize,
         other_page_depth: usize,
     },
+    #[error("Page {page_id} cell pointer array ends at {array_end}, after the usable space end {usable_space}")]
+    CellPointerArrayOutOfRange {
+        page_id: i64,
+        array_end: usize,
+        usable_space: usize,
+    },
+    #[error("Page {page_id} cell content area starts at {content_area}, after the usable space end {usable_space}")]
+    CellContentAreaOutOfRange {
+        page_id: i64,
+        content_area: usize,
+        usable_space: usize,
+    },
     #[error("Page {page_id} detected freeblock that extends page start={start} end={end}")]
     FreeBlockOutOfRange {
         page_id: i64,
@@ -9045,10 +9057,40 @@ pub fn integrity_check(
         // 4. We append pages to the stack to check later.
         // 5. In case of leaf page, check if the current level(depth) is equal to other leaf pages we
         //    have seen.
+        //
+        // The header values below come from the file. Check them before any read that uses them,
+        // so that a corrupt page is reported and does not make the check panic.
+        let (array_start, array_size) = contents.cell_pointer_array_offset_and_size();
+        if array_start + array_size > usable_space {
+            push_integrity_error(
+                errors,
+                IntegrityCheckError::CellPointerArrayOutOfRange {
+                    page_id: page.get().id() as i64,
+                    array_end: array_start + array_size,
+                    usable_space,
+                },
+            )?;
+            continue;
+        }
+        if contents.cell_content_area() as usize > usable_space {
+            push_integrity_error(
+                errors,
+                IntegrityCheckError::CellContentAreaOutOfRange {
+                    page_id: page.get().id() as i64,
+                    content_area: contents.cell_content_area() as usize,
+                    usable_space,
+                },
+            )?;
+            continue;
+        }
         let mut next_rowid = max_intkey;
         for cell_idx in (0..contents.cell_count()).rev() {
             let (cell_start, cell_length) = contents.cell_get_raw_region(cell_idx, usable_space)?;
-            if cell_start < contents.cell_content_area() as usize || cell_start > usable_space - 4 {
+            let mut cell_is_bad = false;
+            if cell_start < contents.cell_content_area() as usize
+                || cell_start > usable_space.saturating_sub(4)
+            {
+                cell_is_bad = true;
                 push_integrity_error(
                     errors,
                     IntegrityCheckError::CellOutOfRange {
@@ -9062,6 +9104,7 @@ pub fn integrity_check(
                 )?;
             }
             if cell_start + cell_length > usable_space {
+                cell_is_bad = true;
                 push_integrity_error(
                     errors,
                     IntegrityCheckError::CellOverflowsPage {
@@ -9073,6 +9116,10 @@ pub fn integrity_check(
                         usable_space,
                     },
                 )?;
+            }
+            if cell_is_bad {
+                // Parsing a cell that is not inside the page reads outside the page.
+                continue;
             }
             coverage_checker.add_cell(cell_start, cell_start + cell_length);
             let cell = contents.cell_get(cell_idx, usable_space)?;
@@ -9249,10 +9296,21 @@ pub fn integrity_check(
         if first_freeblock > 0 {
             let mut pc = first_freeblock;
             while pc > 0 {
+                // The 4-byte header of the freeblock must be inside the page before we read it.
+                if pc > usable_space.saturating_sub(4) {
+                    push_integrity_error(
+                        errors,
+                        IntegrityCheckError::FreeBlockOutOfRange {
+                            page_id: page.get().id() as i64,
+                            start: pc,
+                            end: pc + 4,
+                        },
+                    )?;
+                    break;
+                }
                 let next = contents.read_u16_no_offset(pc) as usize;
                 let size = contents.read_u16_no_offset(pc + 2) as usize;
-                // check it doesn't go out of range
-                if pc > usable_space - 4 {
+                if pc + size > usable_space {
                     push_integrity_error(
                         errors,
                         IntegrityCheckError::FreeBlockOutOfRange {
@@ -11487,6 +11545,14 @@ fn delete_may_need_balancing(
     ],
 )]
 fn drop_cell(page: &mut PageContent, cell_idx: usize, usable_space: usize) -> Result<()> {
+    // The cell count comes from the file. If the cell pointer array does not fit in the page,
+    // shifting the pointers would copy past the end of the page. Check this before we change
+    // the page, as SQLite does when it decodes the page header.
+    let array_end = page.unallocated_region_start();
+    crate::assert_or_bail_corrupt!(
+        array_end <= usable_space,
+        "drop_cell: cell pointer array ends at {array_end}, after usable space {usable_space}"
+    );
     let (cell_start, cell_len) = page.cell_get_raw_region(cell_idx, usable_space)?;
     free_cell_range(page, cell_start, cell_len, usable_space)?;
     if page.cell_count() > 1 {
