@@ -30,15 +30,8 @@ pub fn index_expression_position(
     // can differ from the value of its expression (by affinity or custom type
     // encoding). As in SQLite's whereIndexExprTrans, only a reference to the
     // column reads that key, so only key expressions are compared here.
-    (0..index.columns.len()).position(|pos| {
-        schema_expr_is(
-            index
-                .bound_key_expr(pos)
-                .expect("the planner reads only a usable index"),
-            expr,
-            table_reference,
-        )
-    })
+    (0..index.columns.len())
+        .position(|pos| schema_expr_is(index.bound_key_expr(pos), expr, table_reference))
 }
 
 /// Whether `schema_expr`, a stored bound expression of `table_reference`'s

@@ -2165,7 +2165,7 @@ pub(crate) fn emit_index_column_value_old_image(
     dest_reg: usize,
 ) -> Result<()> {
     let idx_col = &index.columns[pos];
-    if let Some(expr) = index.bound_key_expr(pos)? {
+    if let Some(expr) = index.bound_key_expr(pos) {
         let expr = bound_to_table(expr, table_internal_id);
         let self_table_context = SelfTableContext::ForSelect {
             table_ref_id: table_internal_id,
@@ -2218,7 +2218,7 @@ pub(crate) fn emit_partial_index_where_old_image(
     table_internal_id: TableInternalId,
     index: &Index,
 ) -> Result<Option<usize>> {
-    let Some(where_clause) = index.bound_where_clause()? else {
+    let Some(where_clause) = index.bound_where_clause() else {
         return Ok(None);
     };
     let where_clause = bound_to_table(where_clause, table_internal_id);
@@ -2272,7 +2272,7 @@ fn emit_index_column_value_new_image(
     table: &Arc<BTreeTable>,
 ) -> Result<()> {
     let idx_col = &index.columns[pos];
-    if let Some(expr) = index.bound_key_expr(pos)? {
+    if let Some(expr) = index.bound_key_expr(pos) {
         let column_regs: Vec<usize> = columns
             .iter()
             .enumerate()
@@ -2409,7 +2409,7 @@ pub(crate) fn emit_check_constraints<'a>(
     let mut read_columns = ColumnUsedMask::default();
     let mut bound_checks = Vec::with_capacity(check_constraints.len());
     for check in check_constraints {
-        let expr = bound_to_table(check.bound_expr()?, target.internal_id);
+        let expr = bound_to_table(check.bound_expr(), target.internal_id);
         if let Some((_, columns)) = single_table_column_usage(&expr) {
             read_columns.union_with(&columns)?;
         }

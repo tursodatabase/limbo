@@ -138,7 +138,7 @@ fn index_column_value_type(
     pos: usize,
     resolver: &Resolver<'_>,
 ) -> crate::Result<ExprType> {
-    match index.bound_key_expr(pos)? {
+    match index.bound_key_expr(pos) {
         Some(expr) => {
             let expr = bound_to_table(expr, table.internal_id);
             Ok(type_of(&expr, &TypeEnv::new(Some(tables), resolver)))

@@ -789,7 +789,7 @@ fn collect_indexes_to_update(
         let mut expression_cols_used = ColumnUsedMask::default();
 
         for (pos, col) in idx.columns.iter().enumerate() {
-            if let Some(expr) = idx.index_column_expr(pos, table.columns())? {
+            if let Some(expr) = idx.index_column_expr(pos, table.columns()) {
                 let cols_used = expression_index_column_usage(expr);
                 expression_cols_used.union_with(&cols_used)?;
 
@@ -810,7 +810,7 @@ fn collect_indexes_to_update(
         }
 
         if !must_update {
-            if let Some(where_expr) = idx.bound_where_clause()? {
+            if let Some(where_expr) = idx.bound_where_clause() {
                 let cols_used = expression_index_column_usage(where_expr);
                 must_update = affected_cols.as_ref().is_some_and(|affected_cols| {
                     cols_used.iter().any(|cidx| affected_cols.get(cidx))

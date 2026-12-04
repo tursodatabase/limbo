@@ -116,7 +116,6 @@ impl AvailableIndexes {
                     resolver.with_schema(jt.namespace.database_id, |schema| {
                         schema
                             .indices_including_backing(jt.namespace.id, &jt.table.legacy_name())
-                            .filter(|index| index.is_usable())
                             .cloned()
                             .collect()
                     });
@@ -4762,7 +4761,7 @@ fn ephemeral_index_build(
         index_method: None,
         on_conflict: None,
         constraint_name: None,
-        bound: Some(Ok(bound)),
+        bound: Some(bound),
     };
 
     Ok(ephemeral_index)

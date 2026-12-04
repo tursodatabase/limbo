@@ -17601,10 +17601,11 @@ pub fn op_drop_column(
         Ok(())
     })?;
 
-    // Shift left pos_in_table in all indexes, and self-table placeholders in generated column
-    // expressions, to account for the dropped column. For example, if the dropped column had index
-    // 2, then anything that was indexed on column 3 or higher should be decremented by 1.
-    conn.with_database_schema_mut(*db, |schema| -> Result<()> {
+    // Shift left pos_in_table in all indexes to account for the dropped column. For example, if
+    // the dropped column had index 2, then anything that was indexed on column 3 or higher should
+    // be decremented by 1. The expressions of an index are as written, and
+    // rebind_table_expressions below binds them again.
+    conn.with_database_schema_mut(*db, |schema| {
         for index in schema.indices_of_table_mut(*namespace, &normalized_table_name) {
             let index = Arc::make_mut(index);
             for index_column in index.columns.iter_mut() {
@@ -17613,23 +17614,9 @@ pub fn op_drop_column(
                 {
                     index_column.pos_in_table -= 1;
                 }
-                if let Some(ref mut expr) = index_column.expr {
-                    crate::translate::expr::walk_expr_mut(expr, &mut |e| {
-                        if let ast::Expr::Column {
-                            table, column: c, ..
-                        } = e
-                        {
-                            if table.is_self_table() && *c > *column_index {
-                                *c -= 1;
-                            }
-                        }
-                        Ok(crate::translate::expr::WalkControl::Continue)
-                    })?;
-                }
             }
         }
-        Ok(())
-    })??;
+    })?;
     let dialect = conn.dialect();
     conn.with_database_schema_mut(*db, |schema| {
         schema.rebind_table_expressions(

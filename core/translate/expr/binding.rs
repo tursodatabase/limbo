@@ -439,9 +439,6 @@ pub(crate) fn bind_stored_self_reference(
     kind: SelfReference,
     resolver: &Resolver<'_>,
 ) -> Result<()> {
-    if kind != SelfReference::RowSecurityPolicy {
-        drop_ignored_clauses(expr, resolver);
-    }
     bind_self_reference_of(
         expr,
         table,
@@ -451,49 +448,6 @@ pub(crate) fn bind_stored_self_reference(
         resolver,
         true,
     )
-}
-
-/// Removes FILTER and ORDER BY from each call of a known function that is not
-/// an aggregate or a window function in `expr`, a stored CHECK constraint,
-/// index expression, partial index WHERE clause or generated column. Older
-/// Turso versions accepted these clauses there and ignored them, and SQLite
-/// refuses such a schema. Their databases must still open, and the
-/// expression must keep the value that those versions computed.
-/// A function that the connection does not have keeps its clauses, so that
-/// the bind refuses them as SQLite does.
-fn drop_ignored_clauses(expr: &mut ast::Expr, resolver: &Resolver<'_>) {
-    walk_expr_mut(expr, &mut |e: &mut Expr| -> Result<WalkControl> {
-        let (name, argc, filter_over, order_by) = match e {
-            Expr::FunctionCall {
-                name,
-                distinctness: _distinctness,
-                args,
-                order_by,
-                within_group: _within_group,
-                filter_over,
-                schema_expr: _schema_expr,
-            } => (name, args.len(), filter_over, Some(order_by)),
-            Expr::FunctionCallStar {
-                name,
-                filter_over,
-                schema_expr: _schema_expr,
-            } => (name, 0, filter_over, None),
-            _ => return Ok(WalkControl::Continue),
-        };
-        // Older Turso versions also stored calls with a wrong argument
-        // count, and the lookup without the count finds their function.
-        let func = resolver
-            .resolve_function(name.as_str(), argc)
-            .or_else(|_| Func::resolve_function(name.as_str(), argc));
-        if matches!(func, Ok(Some(f)) if !f.is_aggregate() && !matches!(f, Func::Window(_))) {
-            filter_over.filter_clause = None;
-            if let Some(order_by) = order_by {
-                order_by.clear();
-            }
-        }
-        Ok(WalkControl::Continue)
-    })
-    .expect("the closure does not fail");
 }
 
 /// A copy of `expr`, a schema expression that is bound to
@@ -699,13 +653,7 @@ fn bind_call(
     scope: &BindScope<'_>,
     resolver: &Resolver<'_>,
 ) -> Result<()> {
-    // A call in the stored schema is checked by check_schema_expr_node only,
-    // as SQLite checks it while init.busy is set.
-    let mut error = if scope.stored_schema {
-        None
-    } else {
-        function_call_error(expr, resolver)
-    };
+    let mut error = function_call_error(expr, scope.stored_schema, resolver);
     if let (None, Some(kind)) = (&error, scope.self_reference) {
         error = check_schema_expr_node(expr, kind, scope.stored_schema, resolver).err();
     }
@@ -1560,7 +1508,14 @@ fn expand_star_arguments(
 /// between 0.0 and 1.0. SQLite reports these when it resolves
 /// names (resolve.c:1109, resolveExprStep for TK_FUNCTION), so also in an
 /// expression that is never evaluated, such as a result column of EXISTS.
-fn function_call_error(expr: &Expr, resolver: &Resolver<'_>) -> Option<LimboError> {
+/// In the stored schema (`stored_schema`), a function that does not exist
+/// is not an error, as in SQLite while init.busy is set, but FILTER, OVER and
+/// ORDER BY on it are.
+fn function_call_error(
+    expr: &Expr,
+    stored_schema: bool,
+    resolver: &Resolver<'_>,
+) -> Option<LimboError> {
     let (name, args, filter_over, has_order_by, within_group) = match expr {
         Expr::FunctionCall {
             name,
@@ -1614,6 +1569,16 @@ fn function_call_error(expr: &Expr, resolver: &Resolver<'_>) -> Option<LimboErro
         {
             None
         }
+        Ok(None) if stored_schema => refused_clause(
+            None,
+            filter_over.filter_clause.is_some(),
+            filter_over.over_clause.is_some(),
+            has_order_by,
+        )
+        .map(|clause| LimboError::InvalidFunctionType {
+            name: name.as_str().to_string(),
+            clause,
+        }),
         Ok(None) => Some(LimboError::ParseError(format!(
             "no such function: {}",
             name.as_str()
@@ -1625,7 +1590,7 @@ fn function_call_error(expr: &Expr, resolver: &Resolver<'_>) -> Option<LimboErro
 
 /// The error for `probability`, the second argument of likelihood(), when it
 /// is not a constant between 0.0 and 1.0.
-pub(super) fn likelihood_probability_error(probability: &Expr) -> Option<LimboError> {
+fn likelihood_probability_error(probability: &Expr) -> Option<LimboError> {
     (!is_probability(probability)).then(|| {
         LimboError::ParseError(
             "second argument to likelihood() must be a constant between 0.0 and 1.0".to_string(),
@@ -1667,80 +1632,12 @@ fn check_schema_expr_node(
     }
     let expr: &Expr = expr;
     not_valid_in_schema(expr, kind, &|name, argc| {
-        let func = match resolver.catalog.resolve_function(name, argc) {
-            // SQLite refuses a stored schema with a wrong argument count. But
-            // Turso wrote such schemas with a scalar function until 256dc14014
-            // refused them in CREATE and ALTER, and those databases must
-            // still open. So the call fails only when a statement translates
-            // it. Like SQLite's sqlite3FindFunction with nArg -2, the lookup
-            // without the argument count finds the function.
-            Err(err) if stored_schema => match Func::resolve_function(name, argc) {
-                Ok(Some(func)) if matches!(&func, Func::Scalar(f) if !f.takes(argc)) => {
-                    refuse_clauses_of_non_aggregate(expr, Some(&func), true)?;
-                    return Ok(None);
-                }
-                _ => return Err(err),
-            },
-            result => result?,
-        };
-        if stored_schema {
-            refuse_clauses_of_non_aggregate(expr, func.as_ref(), false)?;
-        } else if func.is_none() {
+        let func = resolver.catalog.resolve_function(name, argc)?;
+        if func.is_none() && !stored_schema {
             crate::bail_parse_error!("no such function: {name}");
         }
         Ok(func)
     })
-}
-
-/// Refuses FILTER, OVER and ORDER BY on `expr`, a call of `func` in the stored
-/// schema, when `func` is not an aggregate or a window function, or the
-/// connection does not have it. `wrong_argument_count` tells that `func` does
-/// not take the arguments of the call. SQLite's resolveExprStep refuses these
-/// clauses while init.busy is set, and then the schema does not load. The
-/// error is [LimboError::Corrupt], which makes the schema load fail.
-fn refuse_clauses_of_non_aggregate(
-    expr: &Expr,
-    func: Option<&Func>,
-    wrong_argument_count: bool,
-) -> Result<()> {
-    let (name, filter_over, has_order_by) = match expr {
-        Expr::FunctionCall {
-            name,
-            filter_over,
-            order_by,
-            args: _args,
-            distinctness: _distinctness,
-            within_group: _within_group,
-            schema_expr: _schema_expr,
-        } => (name, filter_over, !order_by.is_empty()),
-        Expr::FunctionCallStar {
-            name,
-            filter_over,
-            schema_expr: _schema_expr,
-        } => (name, filter_over, false),
-        _ => return Ok(()),
-    };
-    if func.is_some_and(|func| func.is_aggregate() || matches!(func, Func::Window(_))) {
-        return Ok(());
-    }
-    // SQLite checks the clauses in this order. A call with FILTER or OVER is
-    // EP_WinFunc, and a function that SQLite does not find has no window
-    // form to check. SQLite reports a wrong argument count before FILTER and
-    // ORDER BY. Turso does not refuse a wrong argument count alone.
-    let has_clause =
-        filter_over.filter_clause.is_some() || filter_over.over_clause.is_some() || has_order_by;
-    let error = if func.is_some() && filter_over.over_clause.is_some() {
-        format!("{name}() may not be used as a window function")
-    } else if wrong_argument_count && has_clause {
-        format!("wrong number of arguments to function {name}()")
-    } else if filter_over.filter_clause.is_some() || filter_over.over_clause.is_some() {
-        format!("FILTER may not be used with non-aggregate {name}()")
-    } else if has_order_by {
-        format!("ORDER BY may not be used with non-aggregate {name}()")
-    } else {
-        return Ok(());
-    };
-    Err(LimboError::Corrupt(error))
 }
 
 /// Refuses `expr`, one node of a schema expression of `kind`, as SQLite's
@@ -2375,24 +2272,22 @@ pub(crate) fn validate_function_tail(
     if !has_order_by && !has_filter && !has_over {
         return Ok(());
     }
-    // SQLite refuses ORDER BY together with OVER when it parses the call. In
-    // the other calls it reports OVER first, then FILTER, then ORDER BY.
-    let error = || LimboError::InvalidFunctionType {
+    let error = |clause| LimboError::InvalidFunctionType {
         name: name.to_string(),
-        clause: if has_over && !has_order_by {
-            AggregateClause::Over
-        } else if has_filter && !has_over {
-            AggregateClause::Filter
-        } else {
-            AggregateClause::OrderBy
-        },
+        clause,
+    };
+    let refused = |func: &Func| {
+        error(
+            refused_clause(Some(func), has_filter, has_over, has_order_by)
+                .expect("the call has a clause"),
+        )
     };
     let func = match resolver.resolve_function(name, arg_count) {
         Ok(func) => func,
         // SQLite reports OVER on a scalar function before a wrong argument count.
         Err(err) if has_over => {
             match crate::functions::builtin::resolve_builtin_function_name(name, arg_count) {
-                Ok(Some(Func::Scalar(_))) => return Err(error()),
+                Ok(Some(func @ Func::Scalar(_))) => return Err(refused(&func)),
                 _ => return Err(err),
             }
         }
@@ -2400,15 +2295,46 @@ pub(crate) fn validate_function_tail(
     };
     match func {
         Some(Func::Agg(_) | Func::Window(_)) => Ok(()),
-        // SQLite refuses ORDER BY together with OVER when it parses the call,
-        // before it looks the function up.
-        None if has_order_by && has_over => {
-            crate::bail_parse_error!("ORDER BY may not be used with non-aggregate {name}()")
-        }
-        None => Ok(()),
+        // A function that does not exist fails later with "no such
+        // function", unless the parser already refuses the call.
+        None => clause_refused_by_parser(has_over, has_order_by)
+            .map_or(Ok(()), |clause| Err(error(clause))),
         Some(Func::External(func)) if func.func.is_aggregate() => Ok(()),
-        _ => Err(error()),
+        Some(func) => Err(refused(&func)),
     }
+}
+
+/// The clause that SQLite reports on a call that has FILTER (`has_filter`),
+/// OVER (`has_over`) or ORDER BY (`has_order_by`) when the function is not an
+/// aggregate or a window function. `func` is the function, or None when
+/// SQLite does not find it. None when the call has none of these clauses.
+fn refused_clause(
+    func: Option<&Func>,
+    has_filter: bool,
+    has_over: bool,
+    has_order_by: bool,
+) -> Option<AggregateClause> {
+    // In the calls that the parser does not refuse, SQLite reports OVER
+    // first, then FILTER, then ORDER BY. A call with FILTER or OVER is
+    // EP_WinFunc, and a function that SQLite does not find has no window form
+    // to check, so OVER on it is reported as FILTER.
+    if let Some(clause) = clause_refused_by_parser(has_over, has_order_by) {
+        Some(clause)
+    } else if has_over && func.is_some() {
+        Some(AggregateClause::Over)
+    } else if has_filter || has_over {
+        Some(AggregateClause::Filter)
+    } else if has_order_by {
+        Some(AggregateClause::OrderBy)
+    } else {
+        None
+    }
+}
+
+/// The clause that SQLite refuses when it parses a call, before it looks the
+/// function up: ORDER BY together with OVER (`has_over`, `has_order_by`).
+fn clause_refused_by_parser(has_over: bool, has_order_by: bool) -> Option<AggregateClause> {
+    (has_over && has_order_by).then_some(AggregateClause::OrderBy)
 }
 
 /// The clause where an alias of an enclosing query was found, and the number

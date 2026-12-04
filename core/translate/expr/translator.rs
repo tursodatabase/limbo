@@ -1883,26 +1883,6 @@ fn translate_function_call_expr(
                             "likelihood() function must have exactly 2 arguments",
                         );
                     }
-                    // The binder refuses a bad probability, but not in the
-                    // stored schema, so that the statements that do not
-                    // evaluate the call still work. SQLite refuses to open
-                    // such a schema. As main did, a CHECK constraint or an
-                    // index that has such a call fails when it is evaluated,
-                    // and a generated column keeps working.
-                    if matches!(
-                        schema_expr.0,
-                        Some(
-                            ast::SchemaExprKind::Check
-                                | ast::SchemaExprKind::IndexExpression
-                                | ast::SchemaExprKind::PartialIndexWhere
-                        )
-                    ) {
-                        if let Some(error) = super::binding::likelihood_probability_error(&args[1])
-                        {
-                            return Err(error);
-                        }
-                    }
-
                     translate_expr(
                         program,
                         referenced_tables,

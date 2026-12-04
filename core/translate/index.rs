@@ -327,20 +327,17 @@ pub fn translate_create_index(
             )?);
         }
     }
-    // The terms were checked above. A refill of the index returns an error
-    // that the check skipped.
-    let bound = columns
-        .iter()
-        .map(|c| {
-            c.expression()
-                .map(|expr| bind(expr, SelfReference::IndexExpression))
-                .transpose()
-        })
-        .try_collect::<crate::Result<_>>()?
-        .map(|keys| BoundIndexExpressions {
-            keys,
-            where_clause: bound_where_clause,
-        });
+    let bound = BoundIndexExpressions {
+        keys: columns
+            .iter()
+            .map(|c| {
+                c.expression()
+                    .map(|expr| bind(expr, SelfReference::IndexExpression))
+                    .transpose()
+            })
+            .try_collect::<crate::Result<_>>()??,
+        where_clause: bound_where_clause,
+    };
     let idx = Arc::new(Index {
         // The name as the statement wrote it, as in SQLite.
         name: Ident::new(original_idx_name.name.as_str().to_string()),
@@ -512,7 +509,7 @@ pub(crate) fn emit_refill_index(
         vec![],
     );
     let where_clause = idx
-        .bound_where_clause()?
+        .bound_where_clause()
         .map(|where_clause| bound_to_table(where_clause, table_ref));
 
     if idx
@@ -1296,7 +1293,7 @@ fn emit_index_column_value_from_cursor(
         .expect("CREATE INDEX reads one table")
         .internal_id;
     let idx_col = &index.columns[pos];
-    if let Some(expr) = index.bound_key_expr(pos)? {
+    if let Some(expr) = index.bound_key_expr(pos) {
         let expr = bound_to_table(expr, table_ref_id);
         let self_table_context = SelfTableContext::ForSelect {
             table_ref_id,

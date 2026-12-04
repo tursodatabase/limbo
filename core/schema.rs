@@ -4406,25 +4406,22 @@ impl Schema {
     /// sqlite3ResolveSelfReference does when it reads the schema. Each is bound
     /// one time, and each statement that uses it uses the bound expression. As
     /// in SQLite while init.busy is set, a call of an unknown function is not
-    /// an error. A generated column that does not bind fails the pass, as in
-    /// SQLite. Another error is kept, and a statement that uses the expression
-    /// returns it: an older database whose stored schema has such an
-    /// expression still opens. When `only` names a table, the pass looks only
-    /// at that table and its indexes, so one ALTER TABLE does not walk the
-    /// whole schema.
+    /// an error. Each other error fails the pass with SQLite's "malformed
+    /// database schema" message, because SQLite does not load such a schema.
+    /// When `only` names a table, the pass looks only at that table and its
+    /// indexes, so one ALTER TABLE does not walk the whole schema.
     pub fn bind_schema_expressions(
         &mut self,
         dialect: &Arc<dyn crate::dialect::Dialect>,
         syms: &SymbolTable,
         only: Option<(NamespaceId, &str)>,
     ) -> Result<()> {
-        type Checks = Vec<Option<Result<Expr>>>;
+        type Checks = Vec<Option<Expr>>;
         // The position of each generated column, and its bound expression.
         type GeneratedColumns = Vec<(usize, Expr)>;
         let mut bound_checks: Vec<(NamespaceId, String, Checks)> = vec![];
         let mut bound_generated: Vec<(NamespaceId, String, GeneratedColumns)> = vec![];
-        let mut bound_indexes: Vec<(NamespaceId, String, usize, Result<BoundIndexExpressions>)> =
-            vec![];
+        let mut bound_indexes: Vec<(NamespaceId, String, usize, BoundIndexExpressions)> = vec![];
         {
             let database_schemas = RwLock::new(HashMap::default());
             let temp_database = RwLock::new(None);
@@ -4445,26 +4442,23 @@ impl Schema {
                 crate::statement::StatementOrigin::InternalHelper,
             );
             // `name` is the name of the schema row that holds the expression.
-            // A Corrupt error means that SQLite does not load the schema, and
-            // then this pass fails. Another error is kept with the expression.
             let bind = |expr: &Expr,
                         table: &Table,
                         id: NamespaceId,
                         kind: SelfReference,
                         name: &str|
-             -> Result<Result<Expr>> {
+             -> Result<Expr> {
                 let mut expr = expr.clone();
                 let namespace = crate::namespace::NamespaceRef {
                     database_id: crate::MAIN_DB_ID,
                     id,
                 };
-                match bind_stored_self_reference(&mut expr, table, namespace, kind, &resolver) {
-                    Ok(()) => Ok(Ok(expr)),
-                    Err(LimboError::Corrupt(err)) => Err(LimboError::Corrupt(format!(
-                        "malformed database schema ({name}) - {err}"
-                    ))),
-                    Err(err) => Ok(Err(err)),
-                }
+                bind_stored_self_reference(&mut expr, table, namespace, kind, &resolver).map_err(
+                    |err| {
+                        LimboError::Corrupt(format!("malformed database schema ({name}) - {err}"))
+                    },
+                )?;
+                Ok(expr)
             };
             let skip = |id: NamespaceId, name: &str| only.is_some_and(|o| o != (id, name));
             for (&id, namespace) in &self.namespaces {
@@ -4475,8 +4469,22 @@ impl Schema {
                     let Some(btree) = table.btree() else {
                         continue;
                     };
-                    // SQLite does not load a schema whose generated column
-                    // does not bind, so each error here fails this pass.
+                    // As in SQLite's sqlite3EndTable, the CHECK constraints
+                    // are bound before the generated columns.
+                    if btree.check_constraints.iter().any(|c| c.bound.is_none()) {
+                        let checks = btree
+                            .check_constraints
+                            .iter()
+                            .map(|c| match c.bound {
+                                Some(_) => Ok(None),
+                                None => {
+                                    let kind = SelfReference::Check;
+                                    bind(&c.expr, table, id, kind, btree.name.as_str()).map(Some)
+                                }
+                            })
+                            .try_collect::<Result<_>>()??;
+                        bound_checks.push((id, name.clone(), checks));
+                    }
                     let generated = btree
                         .columns()
                         .iter()
@@ -4487,46 +4495,13 @@ impl Schema {
                             _ => None,
                         })
                         .map(|(pos, expr)| {
-                            match bind(
-                                expr,
-                                table,
-                                id,
-                                SelfReference::GeneratedColumn,
-                                btree.name.as_str(),
-                            )? {
-                                Ok(expr) => Ok((pos, expr)),
-                                Err(LimboError::ParseError(err)) => {
-                                    Err(LimboError::Corrupt(format!(
-                                        "malformed database schema ({}) - {err}",
-                                        btree.name.as_str()
-                                    )))
-                                }
-                                Err(err) => Err(err),
-                            }
+                            let kind = SelfReference::GeneratedColumn;
+                            bind(expr, table, id, kind, btree.name.as_str()).map(|e| (pos, e))
                         })
                         .try_collect::<Result<Vec<_>>>()??;
                     if !generated.is_empty() {
                         bound_generated.push((id, name.clone(), generated));
                     }
-                    if btree.check_constraints.iter().all(|c| c.bound.is_some()) {
-                        continue;
-                    }
-                    let checks = btree
-                        .check_constraints
-                        .iter()
-                        .map(|c| match c.bound {
-                            Some(_) => Ok(None),
-                            None => bind(
-                                &c.expr,
-                                table,
-                                id,
-                                SelfReference::Check,
-                                btree.name.as_str(),
-                            )
-                            .map(Some),
-                        })
-                        .try_collect::<Result<_>>()??;
-                    bound_checks.push((id, name.clone(), checks));
                 }
                 for (table_name, indexes) in &namespace.indexes {
                     if skip(id, table_name) {
@@ -4540,6 +4515,15 @@ impl Schema {
                             continue;
                         };
                         let name = index.name.as_str();
+                        // As in SQLite's sqlite3CreateIndex, the WHERE clause
+                        // is bound before the indexed terms.
+                        let where_clause = index
+                            .where_clause
+                            .as_deref()
+                            .map(|expr| {
+                                bind(expr, table, id, SelfReference::PartialIndexWhere, name)
+                            })
+                            .transpose()?;
                         let keys = index
                             .columns
                             .iter()
@@ -4551,26 +4535,12 @@ impl Schema {
                                     .transpose()
                             })
                             .try_collect::<Result<Vec<_>>>()??;
-                        let where_clause = index
-                            .where_clause
-                            .as_deref()
-                            .map(|expr| {
-                                bind(expr, table, id, SelfReference::PartialIndexWhere, name)
-                            })
-                            .transpose()?;
-                        // The first expression that does not bind makes the
-                        // index not usable.
-                        let bound = keys
-                            .into_iter()
-                            .map(Option::transpose)
-                            .try_collect::<Result<_>>()?
-                            .and_then(|keys| {
-                                Ok(BoundIndexExpressions {
-                                    keys,
-                                    where_clause: where_clause.transpose()?,
-                                })
-                            });
-                        bound_indexes.push((id, table_name.clone(), pos, bound));
+                        bound_indexes.push((
+                            id,
+                            table_name.clone(),
+                            pos,
+                            BoundIndexExpressions { keys, where_clause },
+                        ));
                     }
                 }
             }
@@ -4608,7 +4578,7 @@ impl Schema {
                 if let GeneratedType::Virtual { bound, .. } | GeneratedType::Stored { bound, .. } =
                     &mut columns[pos].generated_type
                 {
-                    *bound = Some(Ok(Box::new(expr)));
+                    *bound = Some(Box::new(expr));
                 }
             }
         }
@@ -6080,7 +6050,7 @@ pub struct UniqueSetColumn {
 pub struct CheckConstraint {
     /// Optional constraint name
     pub name: Option<String>,
-    /// CHECK expression
+    /// The CHECK expression as written. `bound` has it bound.
     pub expr: ast::Expr,
     /// The expression's source text exactly as the user wrote it between the
     /// CHECK parens (whitespace-trimmed). SQLite reports an unnamed failed
@@ -6095,18 +6065,16 @@ pub struct CheckConstraint {
 
 /// A schema expression, or the expressions of an index, bound once to
 /// [ast::TableInternalId::SELF_TABLE] by [Schema::bind_schema_expressions] or by the
-/// statement that creates it, or the error of that binding. None until then.
-pub type Bound<T> = Option<Result<T>>;
+/// statement that creates it. None until then. An expression that does not
+/// bind fails the bind pass, as SQLite does not load such a schema.
+pub type Bound<T> = Option<T>;
 
 /// The value of `bound`. Each schema expression that a statement can see is
 /// bound.
-pub fn bound<T>(bound: &Bound<T>) -> Result<&T> {
+pub fn bound<T>(bound: &Bound<T>) -> &T {
     let bound = bound.as_ref();
     turso_assert!(bound.is_some(), "schema expression is not bound");
-    bound
-        .expect("asserted above")
-        .as_ref()
-        .map_err(Clone::clone)
+    bound.expect("asserted above")
 }
 
 impl CheckConstraint {
@@ -6127,7 +6095,7 @@ impl CheckConstraint {
 
     /// The bound expression. A statement that evaluates the constraint uses
     /// it. Each CHECK constraint that a statement can see is bound.
-    pub fn bound_expr(&self) -> Result<&ast::Expr> {
+    pub fn bound_expr(&self) -> &ast::Expr {
         bound(&self.bound)
     }
 
@@ -7159,7 +7127,7 @@ impl BTreeTable {
                         SelfReference::GeneratedColumn,
                         resolver,
                     )?;
-                    *bound = Some(Ok(bound_expr));
+                    *bound = Some(bound_expr);
                 }
             }
         }
@@ -7541,14 +7509,10 @@ impl FromClauseSubquery {
     }
 }
 
-fn collect_column_refs(expr: &Expr) -> HashSet<String> {
-    collect_column_dependencies_of_expr(expr, &[])
-}
-
 /// Extract all column name references from an expression as a set.
-/// `columns` is used to resolve pre-resolved `Expr::Column { SELF_TABLE }` back to names.
+/// `expr` is a schema expression as written, which names its columns.
 //TODO all this usage of [normalize_ident] should be replaced with a proper [Identifier] domain type.
-pub fn collect_column_dependencies_of_expr(expr: &Expr, columns: &[Column]) -> HashSet<String> {
+pub fn collect_column_dependencies_of_expr(expr: &Expr) -> HashSet<String> {
     let mut refs = HashSet::default();
 
     let _ = walk_expr(expr, &mut |e| match e {
@@ -7558,14 +7522,6 @@ pub fn collect_column_dependencies_of_expr(expr: &Expr, columns: &[Column]) -> H
         }
         Expr::Qualified(_, col) | Expr::DoublyQualified(_, _, col) => {
             refs.insert(normalize_ident(col.as_str()));
-            Ok(WalkControl::Continue)
-        }
-        Expr::Column { table, column, .. } if table.is_self_table() => {
-            if let Some(col) = columns.get(*column) {
-                if let Some(name) = &col.name {
-                    refs.insert(normalize_ident(name));
-                }
-            }
             Ok(WalkControl::Continue)
         }
         Expr::Subquery(_)
@@ -7578,12 +7534,11 @@ pub fn collect_column_dependencies_of_expr(expr: &Expr, columns: &[Column]) -> H
     refs
 }
 
+/// Sets in `out` the position in `columns` of each column that `expr`, a
+/// generation expression as written, names.
 fn collect_column_dependencies_of_gencol(expr: &Expr, columns: &[Column], out: &mut BitSet) {
     let _ = walk_expr(expr, &mut |e| {
         match e {
-            Expr::Column { table, column, .. } if table.is_self_table() => {
-                out.set(*column)?;
-            }
             Expr::Id(name) | Expr::Name(name) => {
                 if let Some(idx) = find_column_index_by_name(columns, name.as_str()) {
                     out.set(idx)?;
@@ -8027,7 +7982,7 @@ pub fn create_table(
                         );
                     }
 
-                    let referenced_cols = collect_column_refs(gen_expr);
+                    let referenced_cols = collect_column_dependencies_of_expr(gen_expr);
                     let current_col_name = normalize_ident(&name);
 
                     if referenced_cols.iter().any(|c| c == &current_col_name) {
@@ -8919,12 +8874,11 @@ impl Column {
     }
 
     /// The generation expression bound by [Schema::bind_schema_expressions].
-    /// A generated column that does not bind fails that pass, so each
-    /// generated column that a statement can see is bound.
+    /// Each generated column that a statement can see is bound.
     pub fn bound_generated_expr(&self) -> Option<&Expr> {
         match &self.generated_type {
             GeneratedType::Virtual { bound: b, .. } | GeneratedType::Stored { bound: b, .. } => {
-                Some(bound(b).expect("a generated column that does not bind fails the bind pass"))
+                Some(bound(b).as_ref())
             }
             GeneratedType::NotGenerated => None,
         }
@@ -9273,9 +9227,10 @@ pub struct IndexColumn {
     /// collation has changed since, as after ALTER COLUMN.
     pub explicit_collation: Option<TextCollation>,
     pub default: Option<Box<Expr>>,
-    /// Expression for expression indexes. None for simple column indexes.
-    /// A column that is a virtual generated column also has its expression
-    /// here, but it is still a column: see [IndexColumn::expression].
+    /// Expression for expression indexes, as written. None for simple column
+    /// indexes. A column that is a virtual generated column also has its
+    /// expression as written here, but it is still a column: see
+    /// [IndexColumn::expression]. [Index::bound] has the bound expressions.
     pub expr: Option<Box<Expr>>,
 }
 
@@ -9464,44 +9419,29 @@ impl Index {
 
     /// The bound expression of the key column at `pos`, or None when the
     /// column is not an expression.
-    pub fn bound_key_expr(&self, pos: usize) -> Result<Option<&Expr>> {
-        if self.columns[pos].expression().is_none() {
-            return Ok(None);
-        }
-        Ok(bound(&self.bound)?.keys[pos].as_ref())
+    pub fn bound_key_expr(&self, pos: usize) -> Option<&Expr> {
+        self.columns[pos].expression()?;
+        bound(&self.bound).keys[pos].as_ref()
     }
 
     /// The bound expression whose value the key column at `pos` holds: the
     /// key expression, or the expression of a virtual generated column of
     /// the table, whose columns are `columns`. None for a column that has no
     /// expression.
-    pub fn index_column_expr<'a>(
-        &'a self,
-        pos: usize,
-        columns: &'a [Column],
-    ) -> Result<Option<&'a Expr>> {
+    pub fn index_column_expr<'a>(&'a self, pos: usize, columns: &'a [Column]) -> Option<&'a Expr> {
         match self.columns[pos].expression() {
             Some(_) => self.bound_key_expr(pos),
-            None => Ok(columns
+            None => columns
                 .get(self.columns[pos].pos_in_table)
                 .filter(|column| column.is_virtual_generated())
-                .and_then(Column::bound_generated_expr)),
+                .and_then(Column::bound_generated_expr),
         }
     }
 
     /// The bound WHERE clause of a partial index.
-    pub fn bound_where_clause(&self) -> Result<Option<&Expr>> {
-        if self.where_clause.is_none() {
-            return Ok(None);
-        }
-        Ok(bound(&self.bound)?.where_clause.as_ref())
-    }
-
-    /// Whether the planner can read the index. An index whose expressions did
-    /// not bind is not: SQLite does not load such a schema. A statement that
-    /// writes the table returns the error.
-    pub fn is_usable(&self) -> bool {
-        !self.has_expressions() || matches!(self.bound, Some(Ok(_)))
+    pub fn bound_where_clause(&self) -> Option<&Expr> {
+        self.where_clause.as_ref()?;
+        bound(&self.bound).where_clause.as_ref()
     }
 
     /// Whether the index has an expression that [Schema::bind_schema_expressions]

@@ -955,9 +955,7 @@ pub(super) fn btree_access_order_consumed(
                     collation: column.collation.clone(),
                     // A virtual generated column matches only a reference
                     // to the column, as in SQLite.
-                    expr: index
-                        .bound_key_expr(pos)
-                        .expect("the planner reads only a usable index"),
+                    expr: index.bound_key_expr(pos),
                 }),
             index.columns.len(),
             index.has_rowid,

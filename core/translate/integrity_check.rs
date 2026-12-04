@@ -300,12 +300,12 @@ fn translate_integrity_check_for_schema(
             let expected_count_reg = program.alloc_register();
             program.emit_int(0, expected_count_reg);
 
-            let where_expr = index.bound_where_clause()?.map(bind);
+            let where_expr = index.bound_where_clause().map(bind);
 
             let mut columns = Vec::with_capacity(index.columns.len());
             let mut unique_nullable = Vec::with_capacity(index.columns.len());
             for (pos, col) in index.columns.iter().enumerate() {
-                if let Some(expr) = index.bound_key_expr(pos)? {
+                if let Some(expr) = index.bound_key_expr(pos) {
                     columns.push(BoundIndexColumn::Expr(Box::new(bind(expr))));
                     unique_nullable.push(true);
                 } else {
@@ -326,7 +326,7 @@ fn translate_integrity_check_for_schema(
 
         let mut bound_checks = Vec::with_capacity(btree_table.check_constraints.len());
         for check in &btree_table.check_constraints {
-            bound_checks.push(bind(check.bound_expr()?));
+            bound_checks.push(bind(check.bound_expr()));
         }
 
         let row_number_reg = program.alloc_register();

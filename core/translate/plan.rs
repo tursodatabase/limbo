@@ -2210,15 +2210,7 @@ impl TableReferences {
             .map(|index| index.name.as_str().to_string())
             .collect();
         let where_clause_indexes = indexes()
-            .filter(|index| {
-                schema_expr_is(
-                    index
-                        .bound_where_clause()
-                        .expect("the planner reads only a usable index"),
-                    expr,
-                    table_ref,
-                )
-            })
+            .filter(|index| schema_expr_is(index.bound_where_clause(), expr, table_ref))
             .map(|index| index.name.as_str().to_string())
             .collect();
         if let Some(table_ref_mut) = self.find_joined_table_by_internal_id_mut(table_id) {

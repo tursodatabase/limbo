@@ -134,11 +134,11 @@ fn upsert_index_is_affected(
     };
     let mut referenced_cols = ColumnUsedMask::default();
     for pos in 0..idx.columns.len() {
-        if let Some(expr) = idx.index_column_expr(pos, target.table.columns())? {
+        if let Some(expr) = idx.index_column_expr(pos, target.table.columns()) {
             referenced_cols.union_with(&expression_index_column_usage(expr))?;
         }
     }
-    if let Some(expr) = idx.bound_where_clause()? {
+    if let Some(expr) = idx.bound_where_clause() {
         referenced_cols.union_with(&expression_index_column_usage(expr))?;
     }
     for ic in idx.columns.iter().filter(|ic| ic.expr.is_none()) {
@@ -263,7 +263,7 @@ pub fn resolve_upsert_target(
         if !idx.unique || idx.columns.len() != targets.len() {
             continue;
         }
-        if let Some(index_where) = idx.bound_where_clause()? {
+        if let Some(index_where) = idx.bound_where_clause() {
             if !target_where.as_ref().is_some_and(|target_where| {
                 exprs_are_equivalent_as_written(target_where, index_where)
             }) {
@@ -271,7 +271,7 @@ pub fn resolve_upsert_target(
             }
         }
         for (pos, ic) in idx.columns.iter().enumerate() {
-            let key = idx.bound_key_expr(pos)?;
+            let key = idx.bound_key_expr(pos);
             let key_collation = ic.collation.to_string();
             let is_key = |(target, collation): &(&ast::Expr, Option<&str>)| {
                 collation.is_none_or(|c| c.eq_ignore_ascii_case(&key_collation))
@@ -1264,7 +1264,7 @@ pub fn emit_upsert(
             // NEW key (use NEW rowid if present)
             let ins = program.alloc_registers(k + 1);
             for (i, ic) in idx_meta.columns.iter().enumerate() {
-                if let Some(expr) = idx_meta.bound_key_expr(i)? {
+                if let Some(expr) = idx_meta.bound_key_expr(i) {
                     emit_upsert_expr_index_value(
                         program,
                         resolver,
@@ -1392,7 +1392,7 @@ pub fn emit_upsert(
             // DELETE old key
             let del = program.alloc_registers(k + 1);
             for (i, ic) in pending.idx_meta.columns.iter().enumerate() {
-                if let Some(expr) = pending.idx_meta.bound_key_expr(i)? {
+                if let Some(expr) = pending.idx_meta.bound_key_expr(i) {
                     emit_upsert_expr_index_value(
                         program,
                         resolver,
@@ -1939,7 +1939,7 @@ fn eval_partial_pred_for_row_image(
     resolver: &Resolver,
     layout: &ColumnLayout,
 ) -> crate::Result<Option<usize>> {
-    let Some(expr) = idx.bound_where_clause()? else {
+    let Some(expr) = idx.bound_where_clause() else {
         return Ok(None);
     };
     let columns = table.columns();

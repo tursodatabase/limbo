@@ -547,7 +547,7 @@ fn emit_column_constraints_validation(
                 SelfReference::Check,
                 resolver,
             )?;
-            check.bound = Some(Ok(expr));
+            check.bound = Some(expr);
         }
         let mut check_resolver = resolver.fork();
         let skip_row_label = program.allocate_label();
@@ -793,7 +793,7 @@ pub fn translate_alter_table(
                 }
                 // Referenced in expression index
                 for pos in 0..index.columns.len() {
-                    if let Some(expr) = index.index_column_expr(pos, btree.columns())? {
+                    if let Some(expr) = index.index_column_expr(pos, btree.columns()) {
                         if reads_dropped_column(expr) {
                             return Err(LimboError::ParseError(format!(
                                 "error in index {} after drop column: no such column: {column_name}",
@@ -803,7 +803,7 @@ pub fn translate_alter_table(
                     }
                 }
                 // Referenced in partial index
-                if let Some(where_clause) = index.bound_where_clause()? {
+                if let Some(where_clause) = index.bound_where_clause() {
                     if reads_dropped_column(where_clause) {
                         return Err(LimboError::ParseError(format!(
                             "cannot drop column \"{column_name}\": indexed"
@@ -878,7 +878,7 @@ pub fn translate_alter_table(
                     // Constraint on the dropped column: removed below
                     continue;
                 }
-                if !name_means_rowid_after_drop && reads_dropped_column(check.bound_expr()?) {
+                if !name_means_rowid_after_drop && reads_dropped_column(check.bound_expr()) {
                     return Err(LimboError::ParseError(format!(
                         "error in table {table_name} after drop column: no such column: {column_name}"
                     )));
@@ -2259,7 +2259,7 @@ fn reject_change_of_indexed_column_order(
                 // expression names columns by position, which ALTER COLUMN
                 // does not change.
                 let expr = index
-                    .bound_key_expr(pos)?
+                    .bound_key_expr(pos)
                     .expect("expression index column must have an expression");
                 expression_type_ordering(expr, original_table, schema, syms)
                     != expression_type_ordering(expr, rewritten_table, schema, syms)
@@ -2306,12 +2306,7 @@ fn indexes_affected_by_column_rewrite(
     Ok(indexes
         .iter()
         .filter(|index| {
-            index_references_rewritten_column(
-                index.as_ref(),
-                original_table,
-                &affected_columns,
-                &affected_names,
-            )
+            index_references_rewritten_column(index.as_ref(), &affected_columns, &affected_names)
         })
         .map(|index| {
             rewrite_index_for_column_rewrite(
@@ -2350,7 +2345,6 @@ fn affected_column_names(
 // `x NUMERIC -> y TEXT`, even though `x` is not part of the stored index key.
 fn index_references_rewritten_column(
     index: &Index,
-    table: &BTreeTable,
     affected_columns: &ColumnMask,
     affected_names: &HashSet<String>,
 ) -> bool {
@@ -2359,7 +2353,7 @@ fn index_references_rewritten_column(
             return true;
         }
         if let Some(expr) = &column.expr {
-            if expr_references_any_affected_column(expr, table, affected_names) {
+            if expr_references_any_affected_column(expr, affected_names) {
                 return true;
             }
         }
@@ -2368,15 +2362,11 @@ fn index_references_rewritten_column(
     index
         .where_clause
         .as_ref()
-        .is_some_and(|expr| expr_references_any_affected_column(expr, table, affected_names))
+        .is_some_and(|expr| expr_references_any_affected_column(expr, affected_names))
 }
 
-fn expr_references_any_affected_column(
-    expr: &ast::Expr,
-    table: &BTreeTable,
-    affected_names: &HashSet<String>,
-) -> bool {
-    collect_column_dependencies_of_expr(expr, table.columns())
+fn expr_references_any_affected_column(expr: &ast::Expr, affected_names: &HashSet<String>) -> bool {
+    collect_column_dependencies_of_expr(expr)
         .iter()
         .any(|name| affected_names.contains(name))
 }

@@ -1534,7 +1534,7 @@ fn emit_partial_index_check(
     insertion: &Insertion,
     table: &Arc<BTreeTable>,
 ) -> Result<Option<BranchOffset>> {
-    let Some(expr) = index.bound_where_clause()? else {
+    let Some(expr) = index.bound_where_clause() else {
         return Ok(None);
     };
     let columns: Vec<Column> = insertion
@@ -4147,7 +4147,7 @@ fn emit_index_column_value_for_insert(
     dest_reg: usize,
 ) -> Result<()> {
     let idx_col = &index.columns[pos];
-    if let Some(expr) = index.bound_key_expr(pos)? {
+    if let Some(expr) = index.bound_key_expr(pos) {
         let columns: Vec<Column> = insertion
             .col_mappings
             .iter()

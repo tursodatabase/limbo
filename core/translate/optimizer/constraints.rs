@@ -1837,7 +1837,6 @@ pub(super) fn partial_index_predicate_terms(
 ) -> Option<SmallVec<[usize; 4]>> {
     let index_where = index
         .bound_where_clause()
-        .expect("the planner reads only a usable index")
         .expect("partial_index_predicate_terms requires a partial index");
     let usable_terms = || {
         query_where_clause
@@ -1907,9 +1906,6 @@ pub(crate) fn partial_index(index: Option<&Arc<Index>>) -> Option<&Index> {
 /// the partial index). The expression is bound to the table's column space
 /// first so that leaf comparisons can dispatch through the standard
 /// `estimate_selectivity` path — picking up ANALYZE stats when available.
-///
-/// Return None when the WHERE clause does not bind. Then the index is not
-/// usable, as in [partial_index_predicate_terms].
 pub fn estimate_partial_index_where_selectivity(
     index: &Index,
     table_reference: &JoinedTable,
@@ -1919,7 +1915,6 @@ pub fn estimate_partial_index_where_selectivity(
 ) -> f64 {
     let where_expr = index
         .bound_where_clause()
-        .expect("the planner reads only a usable index")
         .expect("estimate_partial_index_where_selectivity requires a partial index");
     let bound = bound_to_table(where_expr, table_reference.internal_id);
     estimate_bound_expr_selectivity(&bound, table_reference, schema, available_indexes, params)

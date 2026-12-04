@@ -56,16 +56,14 @@ use crate::function::{AggFunc, Func, MathFunc, ScalarFunc, VectorFunc, WindowFun
 /// surface regardless of the frontend dialect.
 pub fn resolve_builtin_function(name: &str, arg_count: usize) -> crate::Result<Option<Func>> {
     let func = resolve_builtin_function_name(name, arg_count)?;
-    if let Some(Func::Scalar(srf)) = &func {
-        if !srf.takes(arg_count) {
-            crate::bail_parse_error!("wrong number of arguments to function {}()", name)
-        }
+    if func.as_ref().is_some_and(|func| !func.takes(arg_count)) {
+        crate::bail_parse_error!("wrong number of arguments to function {}()", name)
     }
     Ok(func)
 }
 
 /// Resolves a built-in function by name without checking the argument count
-/// of scalar functions.
+/// of a function that is not an aggregate or a window function.
 pub(crate) fn resolve_builtin_function_name(
     name: &str,
     arg_count: usize,
@@ -108,7 +106,7 @@ pub(crate) fn resolve_builtin_function_name(
             }
             Ok(Some(Func::Agg(AggFunc::Min)))
         }
-        "nullif" if arg_count == 2 => Ok(Some(Func::Scalar(ScalarFunc::Nullif))),
+        "nullif" => Ok(Some(Func::Scalar(ScalarFunc::Nullif))),
         "string_agg" => {
             if arg_count != 2 {
                 crate::bail_parse_error!("wrong number of arguments to function {}()", name)
@@ -210,18 +208,8 @@ pub(crate) fn resolve_builtin_function_name(
         "json_group_object" => Ok(Some(Func::Agg(AggFunc::JsonGroupObject))),
         "char" | "chr" => Ok(Some(Func::Scalar(ScalarFunc::Char))),
         "coalesce" => Ok(Some(Func::Scalar(ScalarFunc::Coalesce))),
-        "concat" => {
-            if arg_count == 0 {
-                crate::bail_parse_error!("wrong number of arguments to function {}()", name)
-            }
-            Ok(Some(Func::Scalar(ScalarFunc::Concat)))
-        }
-        "concat_ws" => {
-            if arg_count < 2 {
-                crate::bail_parse_error!("wrong number of arguments to function {}()", name)
-            }
-            Ok(Some(Func::Scalar(ScalarFunc::ConcatWs)))
-        }
+        "concat" => Ok(Some(Func::Scalar(ScalarFunc::Concat))),
+        "concat_ws" => Ok(Some(Func::Scalar(ScalarFunc::ConcatWs))),
         "changes" => Ok(Some(Func::Scalar(ScalarFunc::Changes))),
         "total_changes" => Ok(Some(Func::Scalar(ScalarFunc::TotalChanges))),
         "glob" => Ok(Some(Func::Scalar(ScalarFunc::Glob))),

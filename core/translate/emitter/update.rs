@@ -1783,7 +1783,7 @@ fn emit_update_insns<'a>(
             .collect();
         let expr_references_virtual = |expr: &ast::Expr| {
             !virtual_col_names.is_empty()
-                && !collect_column_dependencies_of_expr(expr, cols).is_disjoint(&virtual_col_names)
+                && !collect_column_dependencies_of_expr(expr).is_disjoint(&virtual_col_names)
         };
         let index_references_virtual_column = indexes_to_update.iter().any(|idx| {
             idx.columns.iter().any(|col| {
@@ -1991,7 +1991,7 @@ fn emit_update_insns<'a>(
             for check in &btree_table.check_constraints {
                 let mut reads_changed = false;
                 walk_expr(
-                    check.bound_expr()?,
+                    check.bound_expr(),
                     &mut |e: &ast::Expr| -> Result<WalkControl> {
                         reads_changed |= match e {
                             ast::Expr::Column {
@@ -2568,7 +2568,7 @@ fn emit_update_index_and_fk_checks(
             // allowing resolve_union_from_column to find type definitions for custom type
             // functions like union_tag() in the WHERE clause.
             let new_where_expr = index
-                .bound_where_clause()?
+                .bound_where_clause()
                 .expect("checked where clause to exist");
             let columns = target_table.table.columns();
             let column_regs: Vec<usize> = columns
