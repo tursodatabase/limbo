@@ -12,11 +12,12 @@ use std::sync::Arc;
 use turso_core::namespace::NamespaceId;
 use turso_core::schema::Schema;
 use turso_core::{
-    to_u32, BranchOffset, CursorType, IdxInsertFlags, InsertFlags, Insn, LimboError,
+    to_u32, BranchOffset, CmdContext, CursorType, IdxInsertFlags, InsertFlags, Insn, LimboError,
     ProgramBuilder, RegisterOrLiteral, Result, MAIN_DB_ID, SQLITE_CONSTRAINT_UNIQUE, SQLITE_ERROR,
 };
 
 use crate::catalog_table::Catalog;
+use crate::oids::emit_allocate_oid;
 
 /// The cursors of one statement's writes to the stored table of a catalog.
 pub(crate) struct CatalogWriter {
@@ -156,6 +157,25 @@ impl CatalogWriter {
             dest_end: (self.column_count > 1).then(|| row.columns + self.column_count - 1),
         });
         row
+    }
+
+    /// The registers of a new row whose rowid is the next oid of the
+    /// database. The rowid of a catalog table is the oid of the object that
+    /// the row describes, so every catalog takes its oids here, from the one
+    /// counter of [`crate::oids`].
+    pub(crate) fn alloc_row_with_oid(
+        &self,
+        program: &mut ProgramBuilder,
+        ctx: &CmdContext<'_>,
+    ) -> Result<RowRegs> {
+        let row = self.alloc_row(program);
+        let oid_reg = emit_allocate_oid(program, ctx)?;
+        program.emit_insn(Insn::Copy {
+            src_reg: oid_reg,
+            dst_reg: row.rowid,
+            extra_amount: 0,
+        });
+        Ok(row)
     }
 
     /// Inserts `row`. Fails when a unique index already has its key.
