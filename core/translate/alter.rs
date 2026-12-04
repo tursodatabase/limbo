@@ -1,7 +1,7 @@
 use crate::alloc::{TursoFromIterator, TursoIteratorExt};
 use crate::ast::{self, TableInternalId};
 use crate::dialect::{
-    AccessStatement, AddColumn, AlterColumn, CatalogCmd, CmdContext, DropColumn,
+    AccessStatement, AddColumn, AlterColumn, CatalogCmd, CmdContext, Dialect, DropColumn,
     DropColumnInTableForeignKey, ForeignKeyColumnCountCheck, NewOwner, RenameColumn, RenameTable,
     RewrittenTrigger, RewrittenView, TempTriggerOfRenamedTable,
 };
@@ -155,7 +155,7 @@ fn default_requires_empty_table(expr: &ast::Expr) -> bool {
     }
 }
 
-pub(crate) fn literal_default_value(literal: &ast::Literal) -> Result<Value> {
+pub fn literal_default_value(literal: &ast::Literal) -> Result<Value> {
     match literal {
         ast::Literal::Numeric(val) => parse_numeric_literal(val),
         ast::Literal::String(s) => Ok(Value::from_text(crate::translate::expr::sanitize_string(s))),
@@ -1725,6 +1725,7 @@ pub fn translate_alter_table(
                     column_index,
                     resolver.schema(),
                     resolver.catalog.symbol_table,
+                    resolver.catalog.dialect.as_ref(),
                 )?;
             }
 
@@ -2241,6 +2242,7 @@ fn reject_change_of_indexed_column_order(
     column_index: usize,
     schema: &Schema,
     syms: &SymbolTable,
+    dialect: &dyn Dialect,
 ) -> Result<()> {
     let column_name = original_table.columns()[column_index]
         .name
@@ -2271,8 +2273,8 @@ fn reject_change_of_indexed_column_order(
                 let expr = index
                     .bound_key_expr(pos)
                     .expect("expression index column must have an expression");
-                expression_type_ordering(expr, original_table, schema, syms)
-                    != expression_type_ordering(expr, rewritten_table, schema, syms)
+                expression_type_ordering(expr, original_table, schema, syms, dialect)
+                    != expression_type_ordering(expr, rewritten_table, schema, syms, dialect)
             } else {
                 false
             };

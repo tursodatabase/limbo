@@ -981,6 +981,14 @@ mod tests {
     });
 
     impl Dialect for RowSecurityInSchemasWithState {
+        fn type_of(
+            &self,
+            expr: &crate::ast::Expr,
+            typer: &crate::dialect::ExprTyper,
+        ) -> crate::dialect::ExprType {
+            crate::translate::expr::expr_type::type_of_for_tests(expr, typer)
+        }
+
         fn name(&self) -> &'static str {
             "row-security-in-schemas-with-state"
         }

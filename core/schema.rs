@@ -327,18 +327,6 @@ pub enum OperatorArg {
 pub const BINARY_OPERATORS: [&str; 9] = ["+", "-", "*", "/", "%", "&", "|", "<<", ">>"];
 pub const PREFIX_OPERATORS: [&str; 2] = ["-", "~"];
 
-/// SQLite's binary operator `op` on a value of the type and an operand `other`.
-#[cfg(test)]
-pub(crate) fn sqlite_operator(op: &'static str, other: OperatorArg) -> [OperatorSignature; 2] {
-    use OperatorArg::Value;
-    [[Value, other], [other, Value]].map(|args| OperatorSignature {
-        op,
-        args: args.to_vec(),
-        func: None,
-        result: None,
-    })
-}
-
 /// Custom type definition, loaded from sqlite_turso_types
 #[derive(Debug, Clone)]
 /// A fully-resolved custom type: the chain of TypeDefs from the named type
@@ -603,7 +591,7 @@ impl TypeDef {
     }
 
     /// The kind of value the type stores. STRUCT and UNION values are blobs.
-    pub(crate) fn stored_type(&self) -> BuiltinType {
+    pub fn stored_type(&self) -> BuiltinType {
         self.kinds()
     }
 
@@ -2535,14 +2523,6 @@ impl Schema {
         sql: &str,
     ) -> crate::Result<()> {
         self.insert_type_from_sql(dialect, sql, crate::type_ordering::RankSource::Added)?;
-        self.update_value_types()
-    }
-
-    /// Adds a type to the in-memory registry.
-    #[cfg(test)]
-    pub(crate) fn add_type(&mut self, type_def: TypeDef) -> crate::Result<()> {
-        self.type_registry
-            .insert(type_registry_key(&type_def.name), Arc::new(type_def));
         self.update_value_types()
     }
 
@@ -9308,7 +9288,7 @@ impl Index {
                 ..
             })) => {
                 let index_name = normalize_ident(idx_name.name.as_str());
-                let index_columns = resolve_sorted_columns(table, &columns, schema, syms)?;
+                let index_columns = resolve_sorted_columns(table, &columns, schema, syms, dialect)?;
                 if let Some(using) = using {
                     if where_clause.is_some() {
                         bail_parse_error!("custom index module do not support partial indices");
@@ -9730,6 +9710,14 @@ mod tests {
     }
 
     impl crate::dialect::Dialect for StoredViewsDialect {
+        fn type_of(
+            &self,
+            expr: &crate::ast::Expr,
+            typer: &crate::dialect::ExprTyper,
+        ) -> crate::dialect::ExprType {
+            crate::translate::expr::expr_type::type_of_for_tests(expr, typer)
+        }
+
         fn name(&self) -> &'static str {
             "stored-views"
         }
