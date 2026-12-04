@@ -102,36 +102,39 @@ inductive CurFlag where
   `next_from_end_after_peer_append_goes_after_last_row` (btree.rs) checks this
   also when the inserts split the leaf or the root. -/
   | endAt
-  /-- Register `c` holds a key above each key of the b-tree of cursor `q` and of
-  each `OpenDup` peer of `q`. `NewRowid` stores the largest rowid plus 1, or 1
+  /-- Register `c` holds a key above each key of the b-tree of the ephemeral
+  cursor `q`. `NewRowid` stores the largest rowid plus 1, or 1
   for an empty b-tree (execute.rs new_rowid_inner). An ephemeral cursor is a
   `BTreeCursor` also in MVCC mode, so `NewRowid` uses this path. The random
   rowid of that function comes only when the largest rowid is `i64::MAX`, so
   the flag is set only when `anyKey` is not set: then each key came from
-  `NewRowid`, and the largest key is the number of inserts. `q` is the smallest
-  cursor of the `OpenDup` class. -/
+  `NewRowid`, and the largest key is the number of inserts. -/
   | newKey (q : Nat)
-  /-- Flag of the smallest cursor `c` of an `OpenDup` class: an insert into the
-  b-tree of the class used a key without `newKey`. At the start of the program
-  no b-tree exists, and `OpenEphemeral` makes an empty one (execute.rs
-  op_open_ephemeral). -/
+  /-- An insert into the b-tree of the ephemeral cursor `c` can have used a key
+  without `newKey`. A new ephemeral b-tree has no rows (execute.rs
+  op_open_ephemeral), and `OpenDup` copies the flag of the original cursor. -/
   | anyKey
   /-- The ephemeral cursor has no record and no saved position: `Next` did not
   find a row, or `Rewind` found an empty b-tree. A write through another cursor
   does not change it (btree.rs try_save_position_for_external_balance). -/
   | eof
-  /-- Slot `c` can hold a cursor that is not a `NullRow` placeholder. Each open
-  opcode sets the flag, and `Close` clears it (execute.rs op_close sets the slot
-  to `None`). So a clear flag means an empty slot or a placeholder. -/
+  /-- Slot `c` can hold a cursor that is not a `NullRow` placeholder. Open opcodes
+  set the flag, and `Close` clears it (execute.rs op_close). -/
   | slot
-  /-- The cursor in slot `c` reaches an ephemeral b-tree, which has its own
-  pager (execute.rs op_open_ephemeral). `OpenEphemeral` and `OpenAutoindex` on
-  a slot with no cursor make such a b-tree, and `OpenDup` gives the b-tree of
-  its original cursor to the new cursor (execute.rs op_open_dup). -/
+  /-- The cursor in slot `c` reaches an ephemeral b-tree with its own pager
+  (execute.rs op_open_ephemeral on an empty slot, op_open_dup). -/
   | eph
   /-- The cursor in slot `c` has no rowid: `has_rowid` is false, so
   execute.rs op_insert does not read `key_reg`. -/
   | noRowid
+  /-- Cursors `c` and `b` can reach the same b-tree; with `eph` on both, they do.
+  Only `OpenDup` gives a cursor the ephemeral b-tree of another (execute.rs
+  op_open_dup), and it sets the flag. The flag of `(a, b)`, `a < b`, is at `a`. -/
+  | shr (b : Nat)
+  /-- The cursor can have a saved position (btree.rs save_context: a delete, or a
+  write through a peer, save_peer_positions). It gives a fact only with `eph`:
+  other b-trees can have peers that the program does not see. -/
+  | saved
   deriving DecidableEq, Hashable, Repr, Inhabited
 
 inductive Loc where
