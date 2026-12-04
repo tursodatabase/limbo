@@ -4,7 +4,7 @@ mod bytea;
 mod case;
 mod text;
 
-use crate::functions::{pg_stored_value_function, undefined_function};
+use crate::functions::{pg_stored_value_function, undefined_function, Boolean};
 use crate::pg_type::Bytea;
 use turso_core::alloc::TursoTryWithCapacityExt;
 use turso_core::dialect::ScalarFuncContext;
@@ -17,10 +17,12 @@ type Step<O> = fn(&ScalarFuncContext<'_>, &[Register]) -> Result<O>;
 
 const TWO_OR_THREE: FunctionArity = FunctionArity::OneOf(&[2, 3]);
 const ONE_OR_TWO: FunctionArity = FunctionArity::OneOf(&[1, 2]);
+const THREE_OR_FOUR: FunctionArity = FunctionArity::OneOf(&[3, 4]);
 
 pub(crate) fn register_string_functions(options: OpenOptions) -> OpenOptions {
     let one = FunctionArity::Exact(1);
     let two = FunctionArity::Exact(2);
+    let three = FunctionArity::Exact(3);
     options
         .extension_function(function("lower", one, lower))
         .extension_function(function("upper", one, upper))
@@ -36,6 +38,23 @@ pub(crate) fn register_string_functions(options: OpenOptions) -> OpenOptions {
         .extension_function(function("byteaoctetlen", one, bytea_length))
         .extension_function(function("bit_length", one, bit_length))
         .extension_function(function("bytea_bit_length", one, bytea_bit_length))
+        .extension_function(function("substr", TWO_OR_THREE, substr))
+        .extension_function(function("substring", TWO_OR_THREE, substring))
+        .extension_function(function("bytea_substr", TWO_OR_THREE, bytea_substr))
+        .extension_function(function("left", two, left))
+        .extension_function(function("right", two, right))
+        .extension_function(function("overlay", THREE_OR_FOUR, overlay))
+        .extension_function(function("bytea_overlay", THREE_OR_FOUR, bytea_overlay))
+        .extension_function(function("strpos", two, strpos))
+        .extension_function(function("position", two, position))
+        .extension_function(function("bytea_position", two, bytea_position))
+        .extension_function(function("starts_with", two, starts_with))
+        .extension_function(function("replace", three, replace))
+        .extension_function(function("translate", three, translate))
+        .extension_function(function("repeat", two, repeat))
+        .extension_function(function("reverse", one, reverse))
+        .extension_function(function("bytea_reverse", one, bytea_reverse))
+        .extension_function(function("split_part", three, split_part))
         .extension_function(function("lpad", TWO_OR_THREE, lpad))
         .extension_function(function("rpad", TWO_OR_THREE, rpad))
         .extension_function(function("ltrim", ONE_OR_TWO, ltrim))
@@ -112,6 +131,126 @@ fn bit_length(_: &ScalarFuncContext<'_>, args: &[Register]) -> Result<Option<i64
         .text(0)?
         .map(|text| text::bit_length(text.len()))
         .transpose()
+}
+
+fn substr(_: &ScalarFuncContext<'_>, args: &[Register]) -> Result<Option<String>> {
+    substring_of(Call::new("substr", args))
+}
+
+fn bytea_substr(_: &ScalarFuncContext<'_>, args: &[Register]) -> Result<Option<Bytea>> {
+    let call = Call::new("substr", args);
+    let (Some(bytes), Some(start), Some(length)) =
+        (call.bytes(0)?, call.int4(1)?, call.optional_int4(2)?)
+    else {
+        return Ok(None);
+    };
+    bytea(&bytea::substring(bytes, start, length)?).map(Some)
+}
+
+fn left(_: &ScalarFuncContext<'_>, args: &[Register]) -> Result<Option<String>> {
+    let call = Call::new("left", args);
+    let (Some(text), Some(count)) = (call.text(0)?, call.int4(1)?) else {
+        return Ok(None);
+    };
+    Ok(Some(text::left(text, count)))
+}
+
+fn right(_: &ScalarFuncContext<'_>, args: &[Register]) -> Result<Option<String>> {
+    let call = Call::new("right", args);
+    let (Some(text), Some(count)) = (call.text(0)?, call.int4(1)?) else {
+        return Ok(None);
+    };
+    Ok(Some(text::right(text, count)))
+}
+
+fn bytea_overlay(_: &ScalarFuncContext<'_>, args: &[Register]) -> Result<Option<Bytea>> {
+    let call = Call::new("overlay", args);
+    let (Some(bytes), Some(replacement), Some(start), Some(length)) = (
+        call.bytes(0)?,
+        call.bytes(1)?,
+        call.int4(2)?,
+        call.optional_int4(3)?,
+    ) else {
+        return Ok(None);
+    };
+    bytea(&bytea::overlay(bytes, replacement, start, length)?).map(Some)
+}
+
+fn overlay(_: &ScalarFuncContext<'_>, args: &[Register]) -> Result<Option<String>> {
+    let call = Call::new("overlay", args);
+    let (Some(text), Some(replacement), Some(start), Some(length)) = (
+        call.text(0)?,
+        call.text(1)?,
+        call.int4(2)?,
+        call.optional_int4(3)?,
+    ) else {
+        return Ok(None);
+    };
+    text::overlay(text, replacement, start, length).map(Some)
+}
+
+fn strpos(_: &ScalarFuncContext<'_>, args: &[Register]) -> Result<Option<i64>> {
+    text_position(Call::new("strpos", args))
+}
+
+fn bytea_position(_: &ScalarFuncContext<'_>, args: &[Register]) -> Result<Option<i64>> {
+    let call = Call::new("position", args);
+    let (Some(bytes), Some(needle)) = (call.bytes(0)?, call.bytes(1)?) else {
+        return Ok(None);
+    };
+    Ok(Some(bytea::position(bytes, needle)))
+}
+
+fn starts_with(_: &ScalarFuncContext<'_>, args: &[Register]) -> Result<Option<Boolean>> {
+    let call = Call::new("starts_with", args);
+    let (Some(text), Some(prefix)) = (call.text(0)?, call.text(1)?) else {
+        return Ok(None);
+    };
+    Ok(Some(Boolean(text.starts_with(prefix))))
+}
+
+fn replace(_: &ScalarFuncContext<'_>, args: &[Register]) -> Result<Option<String>> {
+    let call = Call::new("replace", args);
+    let (Some(text), Some(from), Some(to)) = (call.text(0)?, call.text(1)?, call.text(2)?) else {
+        return Ok(None);
+    };
+    text::replace(text, from, to).map(Some)
+}
+
+fn translate(_: &ScalarFuncContext<'_>, args: &[Register]) -> Result<Option<String>> {
+    let call = Call::new("translate", args);
+    let (Some(text), Some(from), Some(to)) = (call.text(0)?, call.text(1)?, call.text(2)?) else {
+        return Ok(None);
+    };
+    text::translate(text, from, to).map(Some)
+}
+
+fn repeat(_: &ScalarFuncContext<'_>, args: &[Register]) -> Result<Option<String>> {
+    let call = Call::new("repeat", args);
+    let (Some(text), Some(count)) = (call.text(0)?, call.int4(1)?) else {
+        return Ok(None);
+    };
+    text::repeat(text, count).map(Some)
+}
+
+fn bytea_reverse(_: &ScalarFuncContext<'_>, args: &[Register]) -> Result<Option<Bytea>> {
+    Call::new("reverse", args)
+        .bytes(0)?
+        .map(|bytes| bytea(&bytea::reverse(bytes)?))
+        .transpose()
+}
+
+fn reverse(_: &ScalarFuncContext<'_>, args: &[Register]) -> Result<Option<String>> {
+    Ok(Call::new("reverse", args).text(0)?.map(text::reverse))
+}
+
+fn split_part(_: &ScalarFuncContext<'_>, args: &[Register]) -> Result<Option<String>> {
+    let call = Call::new("split_part", args);
+    let (Some(text), Some(delimiter), Some(field)) = (call.text(0)?, call.text(1)?, call.int4(2)?)
+    else {
+        return Ok(None);
+    };
+    Ok(Some(text::split_part(text, delimiter, field)?.to_string()))
 }
 
 fn lpad(_: &ScalarFuncContext<'_>, args: &[Register]) -> Result<Option<String>> {
@@ -223,6 +362,14 @@ impl<'a> Call<'a> {
         }
     }
 
+    /// The optional integer at `index`, or None for NULL.
+    fn optional_int4(&self, index: usize) -> Result<Option<Option<i32>>> {
+        if index >= self.args.len() {
+            return Ok(Some(None));
+        }
+        Ok(self.int4(index)?.map(Some))
+    }
+
     /// The optional text at `index`, or `default` when absent, or None for NULL.
     fn optional_text(&self, index: usize, default: &'static str) -> Result<Option<&'a str>> {
         if index >= self.args.len() {
@@ -259,4 +406,28 @@ fn char_length(_: &ScalarFuncContext<'_>, args: &[Register]) -> Result<Option<i6
     Ok(Call::new("char_length", args)
         .text(0)?
         .map(text::char_length))
+}
+
+fn substring(_: &ScalarFuncContext<'_>, args: &[Register]) -> Result<Option<String>> {
+    substring_of(Call::new("substring", args))
+}
+
+fn substring_of(call: Call<'_>) -> Result<Option<String>> {
+    let (Some(text), Some(start), Some(length)) =
+        (call.text(0)?, call.int4(1)?, call.optional_int4(2)?)
+    else {
+        return Ok(None);
+    };
+    text::substring(text, start, length).map(Some)
+}
+
+fn position(_: &ScalarFuncContext<'_>, args: &[Register]) -> Result<Option<i64>> {
+    text_position(Call::new("position", args))
+}
+
+fn text_position(call: Call<'_>) -> Result<Option<i64>> {
+    let (Some(text), Some(needle)) = (call.text(0)?, call.text(1)?) else {
+        return Ok(None);
+    };
+    Ok(Some(text::position(text, needle)))
 }

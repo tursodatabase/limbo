@@ -1,0 +1,86 @@
+# overlay of text and of bytea.
+# The answers are those of PostgreSQL 18 with a UTF8 database.
+
+@database :memory:
+
+test overlay-replaces-a-range-of-characters {
+    SELECT '<' || overlay('abcdef' placing 'XX' from 2 for 3) || '>', '<' || overlay('abcdef' placing 'XX' from 2) || '>', '<' || overlay('abcdef' placing '' from 2 for 0) || '>', '<' || overlay('abc' placing 'XYZ' from 5 for 1) || '>', '<' || overlay('abcdef' placing 'X' from 1 for -5) || '>', '<' || overlay('héllo' placing 'é' from 2) || '>', '<' || overlay('日本語' placing 'x' from 2 for 1) || '>';
+}
+expect {
+    <aXXef>|<aXXdef>|<abcdef>|<abcXYZ>|<Xabcdef>|<héllo>|<日x語>
+}
+
+test overlay-with-a-start-past-the-end-appends {
+    SELECT '<' || overlay('abc' placing 'Z' from 10) || '>', '<' || overlay('abc' placing 'Z' from 4 for 5) || '>', '<' || overlay('' placing 'Z' from 1) || '>';
+}
+expect {
+    <abcZ>|<abcZ>|<Z>
+}
+
+test overlay-of-bytea-replaces-a-range-of-bytes {
+    SELECT overlay('\\x00010203'::bytea placing '\\xffff'::bytea from 2 for 2), overlay('\\x00010203'::bytea placing '\\xff'::bytea from 2), overlay('\\x0001'::bytea placing '\\xff'::bytea from 9);
+}
+expect {
+    \\x00ffff03|\\x00ff0203|\\x0001ff
+}
+
+test overlay-of-char-types {
+    SELECT '<' || overlay('abcd  '::char(6) placing 'X' from 2 for 1) || '>', '<' || overlay('abc'::varchar placing 'X'::char(3) from 2 for 1) || '>';
+}
+expect {
+    <aXcd>|<aXc>
+}
+
+test overlay-of-null-is-null {
+    SELECT (overlay(NULL placing 'x' from 1)) IS NULL, (overlay('a' placing NULL from 1)) IS NULL, (overlay('a' placing 'x' from NULL)) IS NULL, (overlay('a' placing 'x' from 1 for NULL)) IS NULL;
+}
+expect {
+    t|t|t|t
+}
+
+test overlay-with-a-start-of-zero-fails {
+    SELECT overlay('abc' placing 'x' from 0);
+}
+@sqlstate 22011
+expect error {
+    negative substring length not allowed
+}
+
+test overlay-with-a-negative-start-fails {
+    SELECT overlay('abc' placing 'x' from -1 for 1);
+}
+@sqlstate 22011
+expect error {
+    negative substring length not allowed
+}
+
+test overlay-with-an-overflowing-end-fails {
+    SELECT overlay('abc' placing 'x' from 2147483647 for 1);
+}
+@sqlstate 22003
+expect error {
+    integer out of range
+}
+
+test overlay-of-bytea-with-a-start-of-zero-fails {
+    SELECT overlay('\\x01'::bytea placing '\\x02'::bytea from 0);
+}
+@sqlstate 22011
+expect error {
+    negative substring length not allowed
+}
+
+test overlay-of-bytea-and-text-does-not-exist {
+    SELECT overlay('abc'::bytea, 'x'::text, 1);
+}
+@sqlstate 42883
+expect error {
+    function overlay\\(bytea, text, integer\\) does not exist
+}
+
+test overlay-function-call-syntax {
+    SELECT '<' || overlay('abc', 'x', 2) || '>', '<' || overlay('abc', 'x', 2, 1) || '>';
+}
+expect {
+    <axc>|<axc>
+}

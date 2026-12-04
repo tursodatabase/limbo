@@ -42,7 +42,11 @@ const NATIVE: &[u32] = &[
     711, // family
     720, // octet_length
     730, // text
+    749, // overlay
+    752, // overlay
     753, // trunc
+    849, // position
+    868, // strpos
     870, // lower
     871, // upper
     872, // initcap
@@ -50,16 +54,21 @@ const NATIVE: &[u32] = &[
     874, // rpad
     875, // ltrim
     876, // rtrim
+    877, // substr
+    878, // translate
     879, // lpad
     880, // rpad
     881, // ltrim
     882, // rtrim
+    883, // substr
     884, // btrim
     885, // btrim
     927, // network_sub
     928, // network_subeq
     929, // network_sup
     930, // network_supeq
+    936, // substring
+    937, // substring
     940, // mod
     941, // mod
     947, // mod
@@ -92,6 +101,8 @@ const NATIVE: &[u32] = &[
     1396, // abs
     1397, // abs
     1398, // abs
+    1404, // overlay
+    1405, // overlay
     1481, // log10
     1598, // random
     1600, // asin
@@ -105,6 +116,7 @@ const NATIVE: &[u32] = &[
     1608, // degrees
     1609, // radians
     1610, // pi
+    1622, // repeat
     1703, // numeric
     1705, // abs
     1706, // sign
@@ -129,7 +141,14 @@ const NATIVE: &[u32] = &[
     2006, // byteanlike
     2010, // length
     2011, // byteacat
+    2012, // substring
+    2013, // substring
+    2014, // position
     2015, // btrim
+    2085, // substr
+    2086, // substr
+    2087, // replace
+    2088, // split_part
     2167, // ceiling
     2169, // power
     2170, // width_bucket
@@ -160,10 +179,14 @@ const NATIVE: &[u32] = &[
     2738, // cotd
     3058, // concat
     3059, // concat_ws
+    3060, // left
+    3061, // right
+    3062, // reverse
     3281, // scale
     3539, // format
     3540, // format
     3551, // network_overlap
+    3696, // starts_with
     3810, // pg_is_in_recovery
     4063, // inet_merge
     4071, // inet_same_family
@@ -184,6 +207,7 @@ const NATIVE: &[u32] = &[
     6370, // int2
     6371, // int4
     6372, // int8
+    6382, // reverse
 ];
 
 /// The rows of the functions in [NATIVE], as PostgreSQL 18 has them.

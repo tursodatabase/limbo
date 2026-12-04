@@ -24,6 +24,10 @@ const NAME: i64 = 19;
 /// function that runs each.
 const FUNCTIONS: &[(i64, &str)] = &[
     (720, "byteaoctetlen"),
+    (749, "bytea_overlay"),
+    (752, "bytea_overlay"),
+    (849, "position"),
+    (868, "strpos"),
     (870, "lower"),
     (871, "upper"),
     (872, "initcap"),
@@ -31,12 +35,17 @@ const FUNCTIONS: &[(i64, &str)] = &[
     (874, "rpad"),
     (875, "ltrim"),
     (876, "rtrim"),
+    (877, "substr"),
+    (878, "translate"),
     (879, "lpad"),
     (880, "rpad"),
     (881, "ltrim"),
     (882, "rtrim"),
+    (883, "substr"),
     (884, "btrim"),
     (885, "btrim"),
+    (936, "substring"),
+    (937, "substring"),
     (1317, "length"),
     (1318, "bpcharlen"),
     (1367, "bpcharlen"),
@@ -45,16 +54,39 @@ const FUNCTIONS: &[(i64, &str)] = &[
     (1374, "octet_length"),
     (1375, "octet_length"),
     (1381, "char_length"),
+    (1404, "overlay"),
+    (1405, "overlay"),
+    (1622, "repeat"),
     (1810, "bytea_bit_length"),
     (1811, "bit_length"),
     (2010, "byteaoctetlen"),
+    (2012, "bytea_substr"),
+    (2013, "bytea_substr"),
+    (2014, "bytea_position"),
     (2015, "bytea_btrim"),
+    (2085, "bytea_substr"),
+    (2086, "bytea_substr"),
+    (2087, "replace"),
+    (2088, "split_part"),
+    (3060, "left"),
+    (3061, "right"),
+    (3062, "reverse"),
+    (3696, "starts_with"),
     (6195, "bytea_ltrim"),
     (6196, "bytea_rtrim"),
+    (6382, "bytea_reverse"),
 ];
 
 /// The functions that have a row for text and a row for bytea.
-const TEXT_OR_BYTEA_RESULT: &[&str] = &["btrim", "ltrim", "rtrim"];
+const TEXT_OR_BYTEA_RESULT: &[&str] = &[
+    "substr",
+    "substring",
+    "overlay",
+    "btrim",
+    "ltrim",
+    "rtrim",
+    "reverse",
+];
 
 /// What a call knows about an operand.
 #[derive(Clone, Copy)]
@@ -400,6 +432,19 @@ mod tests {
     }
 
     #[test]
+    fn unknown_arguments_prefer_text() {
+        assert_eq!(chosen("btrim", &[literal(), literal()]), (None, vec![]));
+        assert_eq!(chosen("position", &[literal(), literal()]), (None, vec![]));
+        assert_eq!(
+            chosen("position", &[registered("bytea"), literal()]),
+            (
+                Some("bytea_position".to_string()),
+                vec![None, Some("bytea".to_string())]
+            )
+        );
+    }
+
+    #[test]
     fn a_bpchar_is_cast_to_text_where_the_row_takes_text() {
         assert_eq!(
             chosen("lower", &[registered("bpchar")]),
@@ -408,6 +453,17 @@ mod tests {
         assert_eq!(
             chosen("lpad", &[registered("bpchar"), integer()]),
             (None, vec![Some("text".to_string()), None])
+        );
+    }
+
+    #[test]
+    fn varchar_and_name_run_as_text_without_a_cast() {
+        assert_eq!(
+            chosen(
+                "replace",
+                &[registered("varchar"), registered("name"), text()]
+            ),
+            (None, vec![])
         );
     }
 
