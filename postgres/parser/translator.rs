@@ -4140,7 +4140,19 @@ impl PostgreSQLTranslator {
                 pg_query::protobuf::a_const::Val::Fval(f) => {
                     let text =
                         non_decimal_literal_as_decimal(&f.fval).unwrap_or_else(|| f.fval.clone());
-                    Ok(ast::Expr::Literal(ast::Literal::Numeric(text)))
+                    if text.parse::<i64>().is_ok() {
+                        return Ok(ast::Expr::Literal(ast::Literal::Numeric(text)));
+                    }
+                    Ok(ast::Expr::Cast {
+                        expr: Box::new(ast::Expr::Literal(ast::Literal::String(format!(
+                            "'{text}'"
+                        )))),
+                        type_name: Some(ast::Type {
+                            name: "numeric".to_string(),
+                            size: None,
+                            array_dimensions: 0,
+                        }),
+                    })
                 }
                 pg_query::protobuf::a_const::Val::Boolval(b) => Ok(ast::Expr::Cast {
                     expr: Box::new(ast::Expr::Literal(ast::Literal::Numeric(
@@ -4982,10 +4994,11 @@ impl PostgreSQLTranslator {
             _ => func_name,
         };
 
-        // FIXME(pg-catalog): This hand-codes the pg_proc functions named after a type (float8, float4, int4, int2, int8, bool, text) as casts, and casts float4 to the wider REAL. Function resolution in pg_proc, which finds the cast functions of pg_cast, replaces this.
+        // FIXME(pg-catalog): This hand-codes the pg_proc functions named after a type (float8, float4, int4, int2, int8, bool, text) as casts. Function resolution in pg_proc, which finds the cast functions of pg_cast, replaces this.
         // PG type-cast functions: float8(x) → CAST(x AS REAL), int4(x) → CAST(x AS int4), etc.
         let cast_type = match func_name.to_uppercase().as_str() {
-            "FLOAT8" | "FLOAT4" => Some("REAL"),
+            "FLOAT8" => Some("float8"),
+            "FLOAT4" => Some("float4"),
             "INT2" => Some("smallint"),
             "INT4" => Some("int4"),
             "INT8" => Some("bigint"),
@@ -5036,6 +5049,30 @@ impl PostgreSQLTranslator {
             (vec![], within_group)
         } else {
             (translated_order, vec![])
+        };
+
+        let args = if func_call.agg_within_group
+            && ["percentile_cont", "percentile_disc"]
+                .iter()
+                .any(|name| func_name.eq_ignore_ascii_case(name))
+        {
+            args.into_iter()
+                .map(|fraction| {
+                    if matches!(*fraction, ast::Expr::Array { .. }) {
+                        return fraction;
+                    }
+                    Box::new(ast::Expr::Cast {
+                        expr: fraction,
+                        type_name: Some(ast::Type {
+                            name: "float8".to_string(),
+                            size: None,
+                            array_dimensions: 0,
+                        }),
+                    })
+                })
+                .collect()
+        } else {
+            args
         };
 
         Ok(ast::Expr::FunctionCall {
@@ -5615,8 +5652,16 @@ impl PostgreSQLTranslator {
             None => None,
         };
 
+        // OFFSET NULL stays in the query as OFFSET 0: it skips no row, but
+        // EXISTS evaluates the result columns of a query with OFFSET
+        // (simplify_EXISTS_query).
         let offset = match limit_offset {
-            Some(node) => self.translate_limit_value(node, "OFFSET", "0")?,
+            Some(node) => Some(
+                self.translate_limit_value(node, "OFFSET", "0")?
+                    .unwrap_or_else(|| {
+                        Box::new(ast::Expr::Literal(ast::Literal::Numeric("0".into())))
+                    }),
+            ),
             None => None,
         };
 
@@ -5653,6 +5698,14 @@ impl PostgreSQLTranslator {
             }
             _ => {}
         }
+        let value = ast::Expr::Cast {
+            expr: Box::new(value),
+            type_name: Some(ast::Type {
+                name: "bigint".to_string(),
+                size: None,
+                array_dimensions: 0,
+            }),
+        };
         let checked_value = function_call(
             "pg_limit_value",
             vec![
@@ -7520,7 +7573,7 @@ fn is_serial_type(pg_type: &str) -> bool {
 /// built-in Turso type exists, otherwise returns the base SQLite type.
 /// For array types (e.g. `INTEGER[]`, `_int4`), returns the base scalar type
 /// with `array_dimensions > 0` so native Turso arrays are used.
-// FIXME(pg-catalog): This maps PostgreSQL type names to Turso or SQLite type names by hand, and lowers types Turso does not have to another type: money to REAL; point, bit and xml to TEXT; oid and the reg types to INTEGER. It also maps numeric without a precision to REAL and char without a length to TEXT, where pg_type keeps numeric and makes char a bpchar of length 1. A pg_type lookup replaces this.
+// FIXME(pg-catalog): This maps PostgreSQL type names to Turso or SQLite type names by hand, and lowers types Turso does not have to another type: money to REAL; point, bit and xml to TEXT; oid and the reg types to INTEGER. It also maps char without a length to TEXT, where pg_type keeps numeric and makes char a bpchar of length 1. A pg_type lookup replaces this.
 pub fn map_pg_type(pg_type: &str, params: &[i64]) -> Option<PgTypeMapping> {
     // Check for array types first
     if pg_type.ends_with("[]") || pg_type.starts_with('_') {
@@ -7568,7 +7621,7 @@ pub fn map_pg_type(pg_type: &str, params: &[i64]) -> Option<PgTypeMapping> {
             return match params {
                 [p, s] => Some(PgTypeMapping::with_params("numeric", vec![*p, *s])),
                 [p] => Some(PgTypeMapping::with_params("numeric", vec![*p, 0])),
-                _ => Some(PgTypeMapping::scalar("REAL")),
+                _ => Some(PgTypeMapping::scalar("numeric")),
             };
         }
 
@@ -7577,7 +7630,8 @@ pub fn map_pg_type(pg_type: &str, params: &[i64]) -> Option<PgTypeMapping> {
         "SMALLSERIAL" | "SERIAL2" => "smallint".into(),
 
         // Base types (no Turso custom type needed)
-        "REAL" | "FLOAT4" | "DOUBLE PRECISION" | "FLOAT8" => "REAL".into(),
+        "REAL" | "FLOAT4" => "float4".into(),
+        "DOUBLE PRECISION" | "FLOAT8" => "float8".into(),
         "TEXT" | "BPCHAR" => "TEXT".into(),
         "BLOB" => "BLOB".into(),
 
@@ -8205,7 +8259,7 @@ fn non_decimal_literal_as_decimal(literal: &str) -> Option<String> {
     Some(format!("{sign}{digits}"))
 }
 
-/// FIXME(pg-catalog): This lowers PostgreSQL types to SQLite types in the parser (oid and the serial types to INTEGER; numeric and money to REAL; varchar and inet to TEXT; the element type of most arrays), so the PostgreSQL type is gone before the cast is checked. float4, float8, text and uuid keep their PostgreSQL name, which the cast table of the frontend reads, and the integer types keep the name they are registered with. Once every type is registered, each cast keeps the name of its type and this map goes away.
+/// FIXME(pg-catalog): This lowers PostgreSQL types to SQLite types in the parser (oid and the serial types to INTEGER; money to REAL; varchar and inet to TEXT; the element type of most arrays), so the PostgreSQL type is gone before the cast is checked. float4, float8, text and uuid keep their PostgreSQL name, which the cast table of the frontend reads, and the integer types keep the name they are registered with. Once every type is registered, each cast keeps the name of its type and this map goes away.
 /// Convert a pg_query TypeName to a Turso AST Type for use in CAST expressions.
 /// A type that the frontend registers, such as boolean, keeps its name, and
 /// so do other names, so that enums and domains resolve to their custom type.
@@ -8223,16 +8277,16 @@ fn pg_type_name_to_ast_type(
         ("DOUBLE PRECISION" | "FLOAT8", false) => "float8",
         ("TEXT", false) => "text",
         ("UUID", false) => "uuid",
+        ("MACADDR", false) => "macaddr",
+        ("MACADDR8", false) => "macaddr8",
         ("OID", false) => "oid",
         ("NAME", _) => "name",
         ("REGCLASS", false) => "regclass",
         ("REGTYPE", false) => "regtype",
         ("SERIAL" | "SMALLSERIAL" | "OID" | "REGCLASS" | "REGTYPE", _) => "INTEGER",
         ("BIGSERIAL", _) => "BIGINT",
-        (
-            "REAL" | "FLOAT4" | "DOUBLE PRECISION" | "FLOAT8" | "NUMERIC" | "DECIMAL" | "MONEY",
-            _,
-        ) => "REAL",
+        ("NUMERIC" | "DECIMAL", _) => "numeric",
+        ("REAL" | "FLOAT4" | "DOUBLE PRECISION" | "FLOAT8" | "MONEY", _) => "REAL",
         // The frontend registers these types, so the cast names the type
         // and converts the value as a column of the type does.
         ("SMALLINT" | "INT2", _) => "smallint",
@@ -8251,8 +8305,8 @@ fn pg_type_name_to_ast_type(
         ("JSONB", _) => "jsonb",
         // For CAST expressions, map all text-like PG types to TEXT.
         (
-            "TEXT" | "VARCHAR" | "CHAR" | "BPCHAR" | "UUID" | "INET" | "XML" | "CIDR" | "MACADDR"
-            | "BIT" | "VARBIT" | "TSVECTOR" | "TSQUERY",
+            "TEXT" | "VARCHAR" | "CHAR" | "BPCHAR" | "UUID" | "INET" | "XML" | "CIDR" | "BIT"
+            | "VARBIT" | "TSVECTOR" | "TSQUERY",
             _,
         ) => "TEXT",
         ("BYTEA", false) => "bytea",
@@ -8291,7 +8345,8 @@ fn supported_type_name(type_name: &pg_query::protobuf::TypeName) -> Result<Strin
 }
 
 /// Refuses the date and time types that tursopg does not support, and arrays
-/// of every date and time type. `_name` is PostgreSQL's name for the array of
+/// of every date and time type and of numeric, whose elements core cannot
+/// order. `_name` is PostgreSQL's name for the array of
 /// `name`. The names are compared without regard to case, so a quoted `"DATE"`
 /// is refused too, although PostgreSQL would not find a type of that name.
 fn check_type_is_supported(name: &str, array_dimensions: usize) -> Result<(), ParseError> {
@@ -8310,8 +8365,13 @@ fn check_type_is_supported(name: &str, array_dimensions: usize) -> Result<(), Pa
         None => (name, array_dimensions > 0),
     };
     let element = element.to_ascii_lowercase();
-    let is_supported = !DATETIME_TYPES.contains(&element.as_str())
-        || (!is_array && SUPPORTED_DATETIME_TYPES.contains(&element.as_str()));
+    let is_supported = match element.as_str() {
+        "numeric" | "decimal" => !is_array,
+        _ => {
+            !DATETIME_TYPES.contains(&element.as_str())
+                || (!is_array && SUPPORTED_DATETIME_TYPES.contains(&element.as_str()))
+        }
+    };
     if is_supported {
         return Ok(());
     }
@@ -11486,7 +11546,13 @@ mod tests {
         // Base types (no Turso custom type)
         assert_eq!(map_pg_type("INTEGER", no_params), Some(s("int4")));
         assert_eq!(map_pg_type("SERIAL", no_params), Some(s("int4")));
-        assert_eq!(map_pg_type("REAL", no_params), Some(s("REAL")));
+        assert_eq!(map_pg_type("REAL", no_params), Some(s("float4")));
+        assert_eq!(map_pg_type("FLOAT4", no_params), Some(s("float4")));
+        assert_eq!(map_pg_type("FLOAT8", no_params), Some(s("float8")));
+        assert_eq!(
+            map_pg_type("DOUBLE PRECISION", no_params),
+            Some(s("float8"))
+        );
         assert_eq!(map_pg_type("TEXT", no_params), Some(s("TEXT")));
         assert_eq!(map_pg_type("BLOB", no_params), Some(s("BLOB")));
 
@@ -11521,7 +11587,7 @@ mod tests {
             map_pg_type("NUMERIC", &[10]),
             Some(PgTypeMapping::with_params("numeric", vec![10, 0]))
         );
-        assert_eq!(map_pg_type("NUMERIC", no_params), Some(s("REAL")));
+        assert_eq!(map_pg_type("NUMERIC", no_params), Some(s("numeric")));
 
         // Network types → custom types
         assert_eq!(map_pg_type("CIDR", no_params), Some(s("cidr")));
@@ -11959,12 +12025,16 @@ mod tests {
                     panic!("Expected expression result column");
                 }
 
-                // Check float literal
+                // A decimal literal is a numeric, as in PostgreSQL
                 if let ast::ResultColumn::Expr(expr, _) = &columns[2] {
-                    if let ast::Expr::Literal(ast::Literal::Numeric(n)) = &**expr {
-                        assert_eq!(n, "3.14");
+                    if let ast::Expr::Cast { expr, type_name } = &**expr {
+                        assert!(matches!(
+                            &**expr,
+                            ast::Expr::Literal(ast::Literal::String(s)) if s == "'3.14'"
+                        ));
+                        assert_eq!(type_name.as_ref().unwrap().name, "numeric");
                     } else {
-                        panic!("Expected numeric literal");
+                        panic!("Expected a cast to numeric");
                     }
                 } else {
                     panic!("Expected expression result column");

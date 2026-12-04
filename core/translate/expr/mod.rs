@@ -43,6 +43,10 @@ mod arrays;
 mod binary;
 mod binding;
 pub(crate) use binding::validate_function_tail;
+pub(crate) use binding::{
+    bind_self_reference, bind_stored_self_reference, not_valid_in_schema, QueryBindContext,
+    SelfReference,
+};
 mod columns;
 mod condition;
 mod custom_type_operators;
@@ -97,21 +101,20 @@ pub(crate) use arrays::{
     emit_custom_type_encode_columns, ArrayInput,
 };
 pub(crate) use binary::{row_value_component_expr, row_value_len};
-pub(crate) use binding::check_custom_types;
-pub use binding::{bind_and_rewrite_expr, rewrite_expr_leaving_names_unbound, BindScope};
-pub(super) use binding::{find_unqualified_column, lookup_unqualified_column};
+pub use binding::{bind_and_rewrite_expr, bind_names_and_subqueries, BindScope};
+pub(super) use binding::{find_unqualified_column, for_each_outer_read, lookup_unqualified_column};
 pub(crate) use columns::{emit_encoded_default, DefaultTarget};
 pub use columns::{emit_stored_column, emit_table_column};
 pub use condition::translate_condition_expr;
 pub(crate) use custom_type_operators::{
-    check_custom_operator, check_in_subquery_operator, custom_operator_call,
-    emit_operator_call_on_registers, read_literal_operands,
+    check_custom_operator, check_in_subquery_operator, choose_aggregate_function,
+    custom_operator_call, emit_operator_call_on_registers, read_literal_operands,
 };
 pub(crate) use custom_types::read_untyped_operand_as;
 pub(crate) use custom_types::{
-    emit_coerce_rowid, emit_constraint_values_decode, emit_conversion, emit_decode,
-    emit_dml_expr_index_value, emit_encode_for_comparison, emit_store_value,
-    emit_trigger_decode_registers, emit_untyped_operand_store, emit_user_facing_column_value,
+    emit_coerce_rowid, emit_column_expression_form, emit_constraint_values_decode, emit_conversion,
+    emit_dml_expr_index_value, emit_encode_for_comparison, emit_expression_form, emit_store_value,
+    emit_trigger_decode_registers, emit_untyped_operand_store,
 };
 pub(crate) use custom_types::{runs_custom_type_function, takes_input_of_type};
 pub use emission::{

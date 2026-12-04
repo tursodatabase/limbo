@@ -1,0 +1,16 @@
+@database :memory:
+
+# SQLite accepts a date and time call in a partial index WHERE clause, and
+# fails the call when it reads the clock or the local time zone as it runs.
+# Turso cannot fail it as it runs, so CREATE INDEX refuses the call. If the
+# call were accepted, a row with the value 'now' would give an index that
+# does not match its table.
+
+@skip-if sqlite "SQLite accepts the index and fails the INSERT of 'now'; Turso refuses the index until it can fail the call at run time"
+test partial-index-strftime-of-column {
+    CREATE TABLE t1(a);
+    CREATE INDEX i1 ON t1(a) WHERE strftime('%S', a) % 20 < 10;
+}
+expect error {
+    ^non-deterministic functions prohibited in partial index WHERE clauses$
+}

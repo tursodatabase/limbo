@@ -433,7 +433,6 @@ expect {
     f
 }
 
-@compat-gap "type:numeric"
 @setup operands
 test string-literal-with-more-digits-than-a-double-next-to-a-numeric-column-errors {
     CREATE TABLE doubles (n numeric);
@@ -442,10 +441,6 @@ test string-literal-with-more-digits-than-a-double-next-to-a-numeric-column-erro
 }
 expect {
     f
-}
-@sqlstate 0A000
-expect @tursopg error {
-    has more digits than a double keeps
 }
 
 @setup operands
@@ -803,10 +798,6 @@ test numeric-modulo-double-precision-errors {
 expect error {
     operator does not exist: numeric % double precision
 }
-@sqlstate 42883
-expect @tursopg error {
-    operator does not exist: numeric % real
-}
 
 # tursopg gives the type text to a jsonb or inet value that a cast returns.
 # Those types have a `+` or a `-`, so tursopg does not refuse the arithmetic
@@ -824,9 +815,6 @@ expect @tursopg {
     2
 }
 
-# tursopg does not know the implicit casts of PostgreSQL, so it runs an
-# operator on two number types when pg_operator has it for any number types.
-@compat-gap "operator:float8 % int4"
 @setup operands
 test double-precision-modulo-integer-errors {
     SELECT f % 2 FROM operands;
@@ -834,9 +822,6 @@ test double-precision-modulo-integer-errors {
 @sqlstate 42883
 expect error {
     operator does not exist: double precision % integer
-}
-expect @tursopg {
-    1.0
 }
 
 # tursopg gives the type text to a uuid that a cast returns, so it compares a
@@ -1090,17 +1075,12 @@ expect @tursopg error {
     cannot compare type oid with type int4
 }
 
-@compat-gap "operator:oid = int4"
 @setup oid_paths
 test oid-equals-scalar-subquery-of-integer-column {
     SELECT count(*) FROM t WHERE o = (SELECT i FROM t);
 }
 expect {
     1
-}
-@sqlstate 0A000
-expect @tursopg error {
-    cannot compare type oid with type int4
 }
 
 @compat-gap "operator:oid = int4"
@@ -1327,10 +1307,6 @@ test oid-equals-numeric-errors {
 @sqlstate 42883
 expect error {
     operator does not exist: oid = numeric
-}
-@sqlstate 42883
-expect @tursopg error {
-    operator does not exist: oid = double precision
 }
 
 @setup oid_operands

@@ -81,6 +81,24 @@ impl std::fmt::Display for Conversion {
     }
 }
 
+/// The form of a value of a type that expressions compute with.
+///
+/// FIXME(representation): `Decoded` is temporary. Computing with a decoded
+/// value is a mistake: it makes an expression work on the form that is shown
+/// to the user, and it makes an operator convert the value again. The goal is
+/// that every type is `Encoded`, with INPUT and OUTPUT at the edges, and then
+/// that this enum, DECODE and the `Decoded` code paths are deleted. A type
+/// is `Decoded` only until its callers can read the stored value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Representation {
+    /// The value DECODE gives. Reading a column runs DECODE.
+    #[default]
+    Decoded,
+    /// The stored value. The type has no DECODE, and its OUTPUT writes the
+    /// stored value where a value is shown.
+    Encoded,
+}
+
 /// What a type takes, stores and reads back.
 ///
 /// A column of the type stores a value in three steps. ENCODE turns the value
@@ -153,6 +171,11 @@ pub trait Type: Debug + Send + Sync {
         None
     }
 
+    /// The form of a value of the type that expressions compute with.
+    fn representation(&self) -> Representation {
+        Representation::Decoded
+    }
+
     /// Turns a value that a CAST to the type takes into a value that a
     /// column of the type takes. The CAST then stores the result as a column
     /// does, with ENCODE and COERCE. Without one, a CAST takes the values
@@ -200,6 +223,13 @@ pub trait Type: Debug + Send + Sync {
     /// PostgreSQL casts jsonb to the integer types, real, double precision,
     /// numeric and boolean.
     fn casts_to_numbers_and_booleans(&self) -> bool {
+        false
+    }
+
+    /// Whether a column or a CAST may name the type without its parameters,
+    /// as PostgreSQL's `numeric`, which then has no limits. When it may not,
+    /// the bare name is SQLite's own type, as in `CAST(x AS NUMERIC)`.
+    fn params_optional(&self) -> bool {
         false
     }
 

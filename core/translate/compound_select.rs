@@ -844,6 +844,7 @@ fn create_dedupe_index(
         unique: false,
         has_rowid: false,
         where_clause: None,
+        prefilter: None,
         index_method: None,
         on_conflict: None,
         constraint_name: None,
@@ -1047,6 +1048,7 @@ fn create_collection_index(
         unique: false,
         has_rowid: true, // Allow duplicates for UNION ALL
         where_clause: None,
+        prefilter: None,
         index_method: None,
         on_conflict: None,
         constraint_name: None,

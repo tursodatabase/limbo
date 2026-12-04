@@ -89,7 +89,6 @@ expect {
 @sqlstate 42883
 expect @tursopg error {}
 
-@compat-gap "syntax:update"
 @setup todo_schema
 test todos-update-from {
     UPDATE todos t SET priority = 3 FROM todo_tags tt WHERE tt.todo_id = t.id AND tt.tag_id = 3 RETURNING t.id;
@@ -97,8 +96,6 @@ test todos-update-from {
 expect {
     1
 }
-@sqlstate 42P01
-expect @tursopg error {}
 
 @compat-gap "type:timestamptz"
 @setup todo_schema

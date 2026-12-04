@@ -3206,7 +3206,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
     /// references resolve via `txs[tx_id]` for visibility/conflict checks.
     #[spec(
         ensures: |out| !matches!(out, Ok(TransitionResult::Continue))
-            || !mvcc_store.store_has_txid_ref(self.tx_id),
+            || !mvcc_store.store_has_txid_ref(
+                self.tx_id,
+                &mvcc_store.spec_write_set_chains(self.tx_id),
+            ),
     )]
     fn step_rewrite_live_versions(
         &mut self,
@@ -7197,7 +7200,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         verify = "test",
         id = "rollback_transfers_frozen_write_set"
     )]
-    #[spec(ensures: !self.store_has_txid_ref(tx_id))]
+    #[spec(
+        captures: self.spec_write_set_chains(tx_id) as write_set,
+        ensures: !self.store_has_txid_ref(tx_id, &write_set),
+    )]
     fn rollback_tx_inner(&self, tx_id: TxID, connection: Option<&Connection>, db: usize) {
         let tx_unlocked = self
             .txs
@@ -7447,7 +7453,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// a commit statement dropped mid-`RewriteLiveVersions` must finish
     /// publishing its timestamps before the tx is removed from `txs`, so no
     /// row version is left referencing a TxID that no longer resolves.
-    #[spec(ensures: !self.store_has_txid_ref(tx_id))]
+    #[spec(ensures: !self.store_has_txid_ref(tx_id, &self.spec_write_set_chains(tx_id)))]
     fn rewrite_live_versions_for_committed_tx(&self, tx_id: TxID, end_ts: u64) {
         let Some(tx_entry) = self.txs.get(&tx_id) else {
             return;
@@ -10524,25 +10530,48 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .map_or(table_id, |root_page| root_page as i64)
     }
 
-    /// Spec helper: true when a version chain in the store still has a `TxID`
-    /// stamp of `tx_id`. It takes each chain lock for reading, one at a time.
-    /// It looks at most at `SPEC_STORE_SCAN_LIMIT` chains and returns false for
-    /// the rest, so that specs stay cheap on big stores.
+    /// Spec helper: true when a version chain still has a `TxID` stamp of
+    /// `tx_id`. It looks at each chain of `write_set`, and at most at
+    /// `SPEC_TXID_SCAN_LIMIT` other chains of the store. It takes each chain
+    /// lock for reading, one at a time.
+    ///
+    /// Commits and rollbacks change only the chains of the write set, so the
+    /// write set must be free of stamps. The scan of the store also finds a
+    /// stamp in a chain that is missing from the write set. The specs run this
+    /// on each commit and rollback, so a larger scan limit makes the tests that
+    /// commit many times on a big store quadratic.
     #[cfg(anodized_panic)]
-    fn store_has_txid_ref(&self, tx_id: TxID) -> bool {
-        const SPEC_STORE_SCAN_LIMIT: usize = 100_000;
+    fn store_has_txid_ref(&self, tx_id: TxID, write_set: &[RowVersions<A>]) -> bool {
+        const SPEC_TXID_SCAN_LIMIT: usize = 1024;
         let table_chains = self.rows.iter().map(|entry| entry.value().clone());
         let index_chains = self.index_rows.iter().flat_map(|index| {
             index
                 .value()
                 .iter()
+                .take(SPEC_TXID_SCAN_LIMIT)
                 .map(|entry| entry.value().clone())
                 .collect::<Vec<_>>()
         });
-        table_chains
-            .chain(index_chains)
-            .take(SPEC_STORE_SCAN_LIMIT)
+        let store_chains = table_chains.chain(index_chains).take(SPEC_TXID_SCAN_LIMIT);
+        write_set
+            .iter()
+            .cloned()
+            .chain(store_chains)
             .any(|chain| chain_has_version_written_by(&chain.read(), tx_id))
+    }
+
+    /// Spec helper: the version chains in the write set of `tx_id`, or none
+    /// when the transaction is not in the store.
+    #[cfg(anodized_panic)]
+    fn spec_write_set_chains(&self, tx_id: TxID) -> Vec<RowVersions<A>> {
+        self.txs.get(&tx_id).map_or_else(Vec::new, |tx| {
+            tx.value()
+                .write_set
+                .lock()
+                .iter()
+                .map(|(_, chain)| chain.clone())
+                .collect()
+        })
     }
 
     /// Spec helper: up to `SPEC_STORE_SCAN_LIMIT` version chains of the store.

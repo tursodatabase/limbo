@@ -7,6 +7,7 @@ use super::{
     },
 };
 use crate::ast::{self, Expr, Over, TableInternalId};
+use crate::dialect::ClauseKind;
 use crate::translate::plan::BitSet;
 use crate::translate::plan::{Window, WindowFunction};
 use crate::translate::{
@@ -15,322 +16,161 @@ use crate::translate::{
         expr_contains_function_that_changes_within_statement,
         expr_contains_nondeterministic_scalar_function, expr_vector_size, BindScope, WalkControl,
     },
-    plan::{NonFromClauseSubquery, SubqueryState},
+    plan::{NonFromClauseSubquery, SubqueryOrigin, SubqueryState},
+    select::{bare_name, clause_visibility},
 };
 use crate::{
     ast::Limit,
     function::Func,
     util::{exprs_are_equivalent, normalize_ident},
-    AggregateClause, LimboError, Result,
+    Result,
 };
 use crate::{
     function::{AccumulatorFunc, AggFunc, WindowFunc},
-    translate::expr::bind_and_rewrite_expr,
+    sync::Arc,
+    translate::expr::bind_names_and_subqueries,
+    vdbe::builder::ProgramBuilder,
 };
 
 /// Valid ways to refer to the rowid of a btree table.
 pub const ROWID_STRS: [&str; 3] = ["rowid", "_rowid_", "oid"];
 
-/// This function walks the expression tree and identifies aggregate
-/// and window functions.
-///
-/// # Window functions
-/// - If `windows` is `Some`, window functions will be resolved against the
-///   provided set of windows or added to it if not present.
-/// - If `windows` is `None`, any encountered window function is treated
-///   as a misuse and results in a parse error.
-///
-/// # Aggregates
-/// Aggregate functions are always allowed. They are collected in `aggs`.
-///
-/// # Returns
-/// - `Ok(true)` if at least one aggregate function was found.
-/// - `Ok(false)` if no aggregates were found.
-/// - `Err(..)` if an invalid function usage is detected (e.g., window
-///   function encountered while `windows` is `None`).
-pub fn resolve_window_and_aggregate_functions(
-    top_level_expr: &Expr,
-    resolver: &Resolver,
+/// Adds the aggregate call `expr`, which has no OVER clause, to `aggs` unless
+/// an equivalent call is there, as SQLite's analyzeAggregate adds it to the
+/// AggInfo of its query.
+pub(crate) fn add_aggregate(
     aggs: &mut Vec<Aggregate>,
-    mut windows: Option<&mut Vec<Window>>,
-    named_windows: &mut [crate::translate::plan::NamedWindowDef],
-) -> Result<bool> {
-    let mut contains_aggregates = false;
-    walk_expr(top_level_expr, &mut |expr: &Expr| -> Result<WalkControl> {
-        match expr {
-            Expr::FunctionCall {
-                name,
-                args,
-                distinctness,
-                filter_over,
-                order_by,
-                within_group,
-            } => {
-                let ordered_set_func = ordered_set_agg_func(&normalize_ident(name.as_str()));
-
-                if !within_group.is_empty() {
-                    let new_agg = build_ordered_set_aggregate(
-                        name,
-                        args,
-                        distinctness.as_ref(),
-                        order_by,
-                        within_group,
-                        filter_over,
-                        ordered_set_func,
-                    )?;
-                    add_aggregate_if_not_exists(
-                        aggs,
-                        expr,
-                        &new_agg.args,
-                        Distinctness::NonDistinct,
-                        new_agg.func,
-                        filter_over.filter_clause.as_deref().cloned(),
-                    )?;
-                    contains_aggregates = true;
-                    return Ok(WalkControl::SkipChildren);
-                }
-
-                // Ordered-set aggregates are only meaningful with WITHIN GROUP. mode() in
-                // particular has no plain-aggregate form, so reject it early with a clear error.
-                if matches!(ordered_set_func, Some(AggFunc::Mode)) {
-                    crate::bail_parse_error!(
-                        "mode() requires a WITHIN GROUP (ORDER BY ...) clause"
-                    );
-                }
-
-                if !order_by.is_empty() && filter_over.over_clause.is_some() {
-                    crate::bail_parse_error!(
-                        "ORDER BY may not be used with non-aggregate {}()",
-                        name.as_str()
-                    );
-                }
-                let args_count = args.len();
-                let distinctness = Distinctness::from_ast(distinctness.as_ref());
-
-                match Func::resolve_function(name.as_str(), args_count)? {
-                    Some(Func::Agg(f)) => {
-                        if let Some(over_clause) = filter_over.over_clause.as_ref() {
-                            link_with_window(
-                                windows.as_deref_mut(),
-                                named_windows,
-                                resolver,
-                                expr,
-                                AccumulatorFunc::Agg(f),
-                                over_clause,
-                                filter_over.filter_clause.as_deref(),
-                                distinctness,
-                            )?;
-                        } else {
-                            add_aggregate_if_not_exists(
-                                aggs,
-                                expr,
-                                args,
-                                distinctness,
-                                f,
-                                filter_over.filter_clause.as_deref().cloned(),
-                            )?;
-                            contains_aggregates = true;
-                        }
-                        return Ok(WalkControl::SkipChildren);
-                    }
-                    Some(Func::Window(f)) => {
-                        if let Some(over_clause) = filter_over.over_clause.as_ref() {
-                            link_with_window(
-                                windows.as_deref_mut(),
-                                named_windows,
-                                resolver,
-                                expr,
-                                AccumulatorFunc::Window(f),
-                                over_clause,
-                                filter_over.filter_clause.as_deref(),
-                                distinctness,
-                            )?;
-                        } else {
-                            crate::bail_parse_error!("misuse of window function {}()", f);
-                        }
-                        return Ok(WalkControl::SkipChildren);
-                    }
-                    None => {
-                        if let Some(f) = resolver
-                            .catalog
-                            .symbol_table
-                            .resolve_function(name.as_str(), args_count)
-                        {
-                            let func = AggFunc::External(f.func.clone().into());
-                            if f.func.is_aggregate() {
-                                if let Some(over_clause) = filter_over.over_clause.as_ref() {
-                                    link_with_window(
-                                        windows.as_deref_mut(),
-                                        named_windows,
-                                        resolver,
-                                        expr,
-                                        AccumulatorFunc::Agg(func),
-                                        over_clause,
-                                        filter_over.filter_clause.as_deref(),
-                                        distinctness,
-                                    )?;
-                                } else {
-                                    add_aggregate_if_not_exists(
-                                        aggs,
-                                        expr,
-                                        args,
-                                        distinctness,
-                                        func,
-                                        filter_over.filter_clause.as_deref().cloned(),
-                                    )?;
-                                    contains_aggregates = true;
-                                }
-                                return Ok(WalkControl::SkipChildren);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-                if !order_by.is_empty() {
-                    // SQLite reports a function that does not exist before
-                    // the ORDER BY in its call.
-                    if resolver
-                        .catalog
-                        .resolve_function(name.as_str(), args_count)?
-                        .is_none()
-                    {
-                        crate::bail_parse_error!("no such function: {}", name.as_str());
-                    }
-                    return Err(LimboError::InvalidFunctionType {
-                        name: name.as_str().to_string(),
-                        clause: AggregateClause::OrderBy,
-                    });
-                }
-            }
-            Expr::FunctionCallStar { name, filter_over } => {
-                match Func::resolve_function(name.as_str(), 0)? {
-                    Some(Func::Agg(f)) => {
-                        if let Some(over_clause) = filter_over.over_clause.as_ref() {
-                            link_with_window(
-                                windows.as_deref_mut(),
-                                named_windows,
-                                resolver,
-                                expr,
-                                AccumulatorFunc::Agg(f),
-                                over_clause,
-                                filter_over.filter_clause.as_deref(),
-                                Distinctness::NonDistinct,
-                            )?;
-                        } else {
-                            add_aggregate_if_not_exists(
-                                aggs,
-                                expr,
-                                &[],
-                                Distinctness::NonDistinct,
-                                f,
-                                filter_over.filter_clause.as_deref().cloned(),
-                            )?;
-                            contains_aggregates = true;
-                        }
-                        return Ok(WalkControl::SkipChildren);
-                    }
-                    Some(Func::Window(f)) => {
-                        if let Some(over_clause) = filter_over.over_clause.as_ref() {
-                            link_with_window(
-                                windows.as_deref_mut(),
-                                named_windows,
-                                resolver,
-                                expr,
-                                AccumulatorFunc::Window(f),
-                                over_clause,
-                                filter_over.filter_clause.as_deref(),
-                                Distinctness::NonDistinct,
-                            )?;
-                        } else {
-                            crate::bail_parse_error!("misuse of window function {}()", f);
-                        }
-                        return Ok(WalkControl::SkipChildren);
-                    }
-                    Some(func) => {
-                        // Check if the function supports (*) syntax using centralized logic
-                        if func.supports_star_syntax() {
-                            return Ok(WalkControl::Continue);
-                        } else {
-                            crate::bail_parse_error!(
-                                "wrong number of arguments to function {}()",
-                                name.as_str()
-                            );
-                        }
-                    }
-                    None => {
-                        if let Some(f) = resolver
-                            .catalog
-                            .symbol_table
-                            .resolve_function(name.as_str(), 0)
-                        {
-                            let func = AggFunc::External(f.func.clone().into());
-                            if f.func.is_aggregate() {
-                                if let Some(over_clause) = filter_over.over_clause.as_ref() {
-                                    link_with_window(
-                                        windows.as_deref_mut(),
-                                        named_windows,
-                                        resolver,
-                                        expr,
-                                        AccumulatorFunc::Agg(func),
-                                        over_clause,
-                                        filter_over.filter_clause.as_deref(),
-                                        Distinctness::NonDistinct,
-                                    )?;
-                                } else {
-                                    add_aggregate_if_not_exists(
-                                        aggs,
-                                        expr,
-                                        &[],
-                                        Distinctness::NonDistinct,
-                                        func,
-                                        filter_over.filter_clause.as_deref().cloned(),
-                                    )?;
-                                    contains_aggregates = true;
-                                }
-                                return Ok(WalkControl::SkipChildren);
-                            }
-                        } else {
-                            crate::bail_parse_error!("no such function: {}", name.as_str());
-                        }
-                    }
-                }
-            }
-            _ => {}
+    expr: &Expr,
+    resolver: &Resolver,
+) -> Result<()> {
+    let (name, args, distinctness, filter_over, order_by, within_group) = match expr {
+        Expr::FunctionCall {
+            name,
+            args,
+            distinctness,
+            filter_over,
+            order_by,
+            within_group,
+        } => (
+            name,
+            args.as_slice(),
+            distinctness.as_ref(),
+            filter_over,
+            order_by.as_slice(),
+            within_group.as_slice(),
+        ),
+        Expr::FunctionCallStar { name, filter_over } => {
+            (name, &[][..], None, filter_over, &[][..], &[][..])
         }
-
-        Ok(WalkControl::Continue)
-    })?;
-
-    Ok(contains_aggregates)
+        _ => unreachable!("an aggregate call is a function call"),
+    };
+    let filter_expr = filter_over.filter_clause.as_deref().cloned();
+    if !within_group.is_empty() {
+        let ordered_set = build_ordered_set_aggregate(
+            name,
+            args,
+            distinctness,
+            order_by,
+            within_group,
+            filter_over,
+        )?;
+        return add_aggregate_if_not_exists(
+            aggs,
+            expr,
+            &ordered_set.args,
+            Distinctness::NonDistinct,
+            ordered_set.func,
+            filter_expr,
+        );
+    }
+    let func = match resolver.resolve_function(name.as_str(), args.len())? {
+        Some(Func::Agg(f)) => f,
+        Some(Func::External(f)) if f.func.is_aggregate() => {
+            AggFunc::External(f.func.clone().into())
+        }
+        _ => unreachable!("aggregate_call_name found an aggregate"),
+    };
+    add_aggregate_if_not_exists(
+        aggs,
+        expr,
+        args,
+        Distinctness::from_ast(distinctness),
+        func,
+        filter_expr,
+    )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn link_with_window(
+/// Links the window function call `expr` to its window in `windows`, as
+/// SQLite's sqlite3WindowLink. `windows` is `None` in a clause that cannot
+/// call a window function (SQLite's NC_AllowWin is not set). Does nothing
+/// when `expr` is not a call of a known window or aggregate function.
+pub(crate) fn link_window_function(
     windows: Option<&mut Vec<Window>>,
     named_windows: &mut [crate::translate::plan::NamedWindowDef],
     resolver: &Resolver,
     expr: &Expr,
-    func: AccumulatorFunc,
-    over_clause: &Over,
-    filter_clause: Option<&Expr>,
-    distinctness: Distinctness,
 ) -> Result<()> {
-    if distinctness.is_distinct() {
+    let (name, args_count, distinctness, filter_over, order_by, within_group) = match expr {
+        Expr::FunctionCall {
+            name,
+            args,
+            distinctness,
+            filter_over,
+            order_by,
+            within_group,
+        } => (
+            name,
+            args.len(),
+            distinctness.as_ref(),
+            filter_over,
+            order_by.as_slice(),
+            within_group.as_slice(),
+        ),
+        Expr::FunctionCallStar { name, filter_over } => {
+            (name, 0, None, filter_over, &[][..], &[][..])
+        }
+        _ => return Ok(()),
+    };
+    if !within_group.is_empty() {
+        // The builder reports the first error that SQL with WITHIN GROUP and
+        // OVER has. For a function that is not an ordered-set aggregate, such
+        // as sum(), that is "WITHIN GROUP is not supported", not the OVER error.
+        build_ordered_set_aggregate(name, &[], distinctness, order_by, within_group, filter_over)?;
+        unreachable!("an ordered-set aggregate cannot have an OVER clause");
+    }
+    let func = match resolver.resolve_function(name.as_str(), args_count)? {
+        Some(Func::Agg(f)) => AccumulatorFunc::Agg(f),
+        Some(Func::Window(f)) => AccumulatorFunc::Window(f),
+        Some(Func::External(f)) if f.func.is_aggregate() => {
+            AccumulatorFunc::Agg(AggFunc::External(f.func.clone().into()))
+        }
+        _ => return Ok(()),
+    };
+    let Some(over_clause) = filter_over.over_clause.as_deref() else {
+        crate::bail_parse_error!("misuse of window function {}()", name.as_str());
+    };
+    if !order_by.is_empty() {
+        crate::bail_parse_error!(
+            "ORDER BY may not be used with non-aggregate {}()",
+            name.as_str()
+        );
+    }
+    if distinctness.is_some() {
         crate::bail_parse_error!("DISTINCT is not supported for window functions");
     }
-    if let AccumulatorFunc::Agg(AggFunc::External(_)) = &func {
-        let name = match expr {
-            Expr::FunctionCall { name, .. } | Expr::FunctionCallStar { name, .. } => name.as_str(),
-            _ => "extension aggregate",
-        };
+    if windows.is_none() {
+        crate::bail_parse_error!("misuse of window function {}()", name.as_str());
+    }
+    if matches!(func, AccumulatorFunc::Agg(AggFunc::External(_))) {
         crate::bail_parse_error!(
-            "{name}() is an extension aggregate and cannot be used as a window function"
+            "{}() is an extension aggregate and cannot be used as a window function",
+            name.as_str()
         );
     }
     // FILTER decides which input rows contribute to a running aggregate, so
     // it is only meaningful for aggregating window functions. Non-aggregate
     // ones (`row_number`/`lag`/`lead`) have nothing to filter.
-    if matches!(func, AccumulatorFunc::Window(_)) && filter_clause.is_some() {
+    if matches!(func, AccumulatorFunc::Window(_)) && filter_over.filter_clause.is_some() {
         crate::bail_parse_error!("FILTER clause may only be used with aggregate window functions");
     }
     expr_vector_size(expr)?;
@@ -418,12 +258,6 @@ fn link_with_window(
             original_expr: expr.clone(),
             rewritten: None,
         });
-    } else {
-        let func_name = match &func {
-            AccumulatorFunc::Agg(f) => f.as_str().to_string(),
-            AccumulatorFunc::Window(f) => f.to_string(),
-        };
-        crate::bail_parse_error!("misuse of window function {}()", func_name);
     }
     Ok(())
 }
@@ -674,9 +508,8 @@ fn build_ordered_set_aggregate(
     order_by: &[ast::SortedColumn],
     within_group: &[ast::SortedColumn],
     filter_over: &ast::FunctionTail,
-    ordered_set_func: Option<AggFunc>,
 ) -> Result<OrderedSetAggregate> {
-    let Some(func) = ordered_set_func else {
+    let Some(func) = ordered_set_agg_func(&normalize_ident(name.as_str())) else {
         crate::bail_parse_error!(
             "WITHIN GROUP is not supported for function {}()",
             name.as_str()
@@ -735,49 +568,33 @@ pub fn parse_where(
     scope: &BindScope,
     out_where_clause: &mut Vec<WhereTerm>,
     resolver: &Resolver,
+    program: &mut ProgramBuilder,
+    connection: &crate::sync::Arc<crate::Connection>,
 ) -> Result<()> {
-    if let Some(where_expr) = where_clause {
-        let start_idx = out_where_clause.len();
-        break_predicate_at_and_boundaries(*where_expr, out_where_clause);
-        for expr in out_where_clause[start_idx..].iter_mut() {
-            rewrite_between_exprs(&mut expr.expr, Some(resolver))?;
-            bind_and_rewrite_expr(&mut expr.expr, Some(table_references), scope, resolver)?;
-        }
-        // BETWEEN in WHERE is rewritten to binary terms here so each side can be
+    if let Some(mut where_expr) = where_clause {
+        // BETWEEN is rewritten to binary terms here so each side can be
         // considered independently by constraint extraction and range planning.
-        // Re-break any ANDs that were created so they become separate WhereTerms for
-        // constraint extraction.
-        let mut i = start_idx;
-        while i < out_where_clause.len() {
-            if matches!(
-                &out_where_clause[i].expr,
-                Expr::Binary(_, ast::Operator::And, _)
-            ) {
-                let term = out_where_clause.remove(i);
-                let mut new_terms: Vec<WhereTerm> = Vec::new();
-                break_predicate_at_and_boundaries(term.expr, &mut new_terms);
-                // Preserve the source from the original term.
-                for new_term in new_terms.iter_mut() {
-                    new_term.origin = term.origin;
-                }
-                let count = new_terms.len();
-                for (j, new_term) in new_terms.into_iter().enumerate() {
-                    out_where_clause.insert(i + j, new_term);
-                }
-                i += count;
-            } else {
-                i += 1;
-            }
-        }
-        Ok(())
-    } else {
-        Ok(())
+        rewrite_between_exprs(&mut where_expr, Some(resolver))?;
+        // SQLite resolves the names of the whole WHERE expression in one walk
+        // (resolveSelectStep), and the order of the walk decides which error
+        // it reports. So the expression is split into terms after binding.
+        bind_names_and_subqueries(
+            &mut where_expr,
+            Some(table_references),
+            scope,
+            resolver,
+            program,
+            connection,
+        )?;
+        break_predicate_at_and_boundaries(*where_expr, out_where_clause);
     }
+    Ok(())
 }
 
 /// Binds the names of the ON terms in `where_terms`. They can name the tables
 /// that [TableReferences::tables_hidden_from_term] does not hide, and in
-/// SQLite also `aliases` and the tables to the right of their join. `scope`
+/// SQLite also the tables to the right of their join. They can name the
+/// `aliases` that [crate::dialect::Dialect::clause_scope] allows. `scope`
 /// is the scope of the SELECT core without its aliases.
 ///
 /// Like SQLite, a term of an outer join, or of any join in a FROM clause that
@@ -788,6 +605,8 @@ pub(crate) fn bind_join_conditions(
     aliases: &[ResultSetColumn],
     scope: &BindScope,
     resolver: &Resolver,
+    program: &mut ProgramBuilder,
+    connection: &Arc<crate::Connection>,
 ) -> Result<()> {
     let reads_only_tables_since_comma = resolver
         .catalog
@@ -829,20 +648,25 @@ pub(crate) fn bind_join_conditions(
                     .map(|table| table.internal_id),
             );
         }
+        let (aliases, enclosing_queries) = clause_visibility(
+            resolver,
+            ClauseKind::On,
+            bare_name(&term.expr).is_some(),
+            aliases,
+        );
+        assert!(enclosing_queries, "ON is bound with the enclosing queries");
         let term_scope = BindScope {
-            aliases: if reads_only_tables_since_comma {
-                &[]
-            } else {
-                aliases
-            },
+            aliases,
             hidden_tables: &hidden_tables,
             ..*scope
         };
-        bind_and_rewrite_expr(
+        bind_names_and_subqueries(
             &mut term.expr,
             Some(table_references),
             &term_scope,
             resolver,
+            program,
+            connection,
         )?;
         if join.is_outer() || has_right_or_full_join {
             let mut names_table_to_the_right = false;
@@ -1103,16 +927,16 @@ pub fn table_mask_from_expr(
                 };
                 match &subquery.state {
                     SubqueryState::Unevaluated { plan } => {
-                        let outer_ref_ids = plan.as_ref().unwrap().used_outer_query_ref_ids();
-                        for outer_ref_id in &outer_ref_ids {
+                        for_each_outer_read_id(plan.as_ref().unwrap(), &mut |outer_ref_id| {
                             if let Some(table_idx) = table_references
                                 .joined_tables()
                                 .iter()
-                                .position(|t| t.internal_id == *outer_ref_id)
+                                .position(|t| t.internal_id == outer_ref_id)
                             {
                                 mask.set(table_idx)?;
                             }
-                        }
+                            Ok(())
+                        })?;
                     }
                     SubqueryState::Evaluated { outer_ref_ids, .. } => {
                         // Now hash-join plans can now translate some correlated subqueries early, we
@@ -1140,6 +964,49 @@ pub fn table_mask_from_expr(
     })?;
 
     Ok(mask)
+}
+
+/// Calls `f` with the id of each table of the enclosing queries that `plan`
+/// and the subqueries in it read. A subquery that is bound but whose query is
+/// not planned yet has not planned its own subqueries, so their reads are not
+/// in the outer tables of `plan` yet. The ORDER BY of a query looks at its
+/// subqueries before the query is planned.
+fn for_each_outer_read_id(
+    plan: &crate::translate::plan::Plan,
+    f: &mut dyn FnMut(TableInternalId) -> Result<()>,
+) -> Result<()> {
+    use crate::translate::plan::Plan;
+    for id in plan.used_outer_query_ref_ids() {
+        f(id)?;
+    }
+    let arms: Vec<&crate::translate::plan::SelectPlan> = match plan {
+        Plan::Select(select) => vec![select],
+        Plan::CompoundSelect {
+            left, right_most, ..
+        } => left
+            .iter()
+            .map(|(arm, _)| arm)
+            .chain(std::iter::once(&**right_most))
+            .collect(),
+        Plan::RecursiveCte(cte) => {
+            for_each_outer_read_id(&cte.initial_query, f)?;
+            return for_each_outer_read_id(&cte.recursive_query, f);
+        }
+        Plan::Delete(_) | Plan::Update(_) => vec![],
+    };
+    for arm in arms {
+        for subquery in &arm.non_from_clause_subqueries {
+            if let SubqueryState::Unevaluated { plan: Some(plan) } = &subquery.state {
+                for_each_outer_read_id(plan, f)?;
+            }
+        }
+        for table in arm.table_references.joined_tables() {
+            if let crate::schema::Table::FromClauseSubquery(subquery) = &table.table {
+                for_each_outer_read_id(&subquery.plan, f)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn expr_reads_an_outer_query(
@@ -1270,6 +1137,8 @@ pub(crate) fn append_vtab_predicates_to_where_clause(
     scope: &BindScope,
     out_where_clause: &mut Vec<WhereTerm>,
     resolver: &Resolver,
+    program: &mut ProgramBuilder,
+    connection: &Arc<crate::Connection>,
 ) -> Result<()> {
     let reads_only_earlier_tables = resolver
         .catalog
@@ -1292,7 +1161,14 @@ pub(crate) fn append_vtab_predicates_to_where_clause(
         } else {
             *scope
         };
-        bind_and_rewrite_expr(&mut expr, Some(table_references), &argument_scope, resolver)?;
+        bind_names_and_subqueries(
+            &mut expr,
+            Some(table_references),
+            &argument_scope,
+            resolver,
+            program,
+            connection,
+        )?;
 
         // SQLite treats a table-function argument as an ON term for that table.
         // This keeps the term with the table when a later RIGHT JOIN adds NULL rows.
@@ -1398,12 +1274,21 @@ where
 #[turso_macros::trace_stack]
 pub fn parse_limit(
     mut limit: Limit,
+    scope: &BindScope,
     resolver: &Resolver,
+    program: &mut ProgramBuilder,
+    connection: &Arc<crate::Connection>,
 ) -> Result<(Option<Box<Expr>>, Option<Box<Expr>>)> {
-    // Like SQLite, LIMIT and OFFSET cannot name any column or alias.
-    bind_and_rewrite_expr(&mut limit.expr, None, &BindScope::default(), resolver)?;
-    if let Some(ref mut off_expr) = limit.offset {
-        bind_and_rewrite_expr(off_expr, None, &BindScope::default(), resolver)?;
+    // Like SQLite, LIMIT and OFFSET cannot name any column or alias. A
+    // subquery in them can read the CTEs of the query.
+    let scope = BindScope {
+        ctes: scope.ctes,
+        clause: SubqueryOrigin::SelectLimitOffset,
+        query: scope.query,
+        ..BindScope::default()
+    };
+    for expr in std::iter::once(&mut limit.expr).chain(limit.offset.as_mut()) {
+        bind_names_and_subqueries(expr, None, &scope, resolver, program, connection)?;
     }
     Ok((Some(limit.expr), limit.offset))
 }

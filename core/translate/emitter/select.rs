@@ -92,6 +92,9 @@ pub fn emit_query<'a>(
     plan: &'a mut SelectPlan,
     t_ctx: &mut TranslateCtx<'a>,
 ) -> Result<usize> {
+    if let Some(error) = plan.codegen_error.take() {
+        return Err(error);
+    }
     let after_main_loop_label = program.allocate_label();
     t_ctx.label_main_loop_end = Some(after_main_loop_label);
 
@@ -589,6 +592,7 @@ pub(crate) fn emit_materialized_build_inputs(
             &spec.key_exprs,
             &spec.payload_columns,
             &build_inputs,
+            resolver,
         )?;
 
         // Make the materialization plan show up as a subtree in EXPLAIN QUERY PLAN output.
@@ -941,6 +945,7 @@ fn build_materialized_build_input_plan(
     key_exprs: &[Expr],
     payload_columns: &[MaterializedColumnRef],
     materialized_build_inputs: &HashMap<usize, MaterializedBuildInput>,
+    resolver: &Resolver,
 ) -> Result<SelectPlan> {
     // Build a materialization subplan that only includes the join prefix
     // (all tables prior to the probe + the build table). The resulting plan
@@ -1103,6 +1108,7 @@ fn build_materialized_build_input_plan(
                 joined_table,
                 &mut where_clause,
                 is_outer_join,
+                resolver,
             );
         }
     }
@@ -1192,7 +1198,9 @@ fn build_materialized_build_input_plan(
             cursor_id,
             table,
             rowid_mode: match mode {
-                MaterializedBuildInputMode::RowidOnly => EphemeralRowidMode::FromResultColumns,
+                MaterializedBuildInputMode::RowidOnly => EphemeralRowidMode::FromResultColumns {
+                    skip_null_key: false,
+                },
                 MaterializedBuildInputMode::KeyPayload { .. } => EphemeralRowidMode::Auto,
             },
         },
@@ -1204,6 +1212,7 @@ fn build_materialized_build_input_plan(
         estimated_output_rows: None,
         estimated_cost: None,
         simple_aggregate: None,
+        codegen_error: None,
     };
 
     prune_join_order_for_materialized_inputs(&mut materialize_plan, materialized_build_inputs)?;

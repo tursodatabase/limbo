@@ -241,6 +241,9 @@ fn translate_expr_by_kind(
         ast::Expr::Column { .. } => {
             translate_column_expr(program, referenced_tables, expr, target_register, resolver)
         }
+        ast::Expr::RowId { table, .. } if table.is_self_table() => {
+            translate_self_table_rowid_expr(program, target_register, resolver)
+        }
         ast::Expr::RowId { .. } => {
             translate_rowid_expr(program, referenced_tables, expr, target_register)
         }
@@ -290,6 +293,28 @@ fn translate_expr_by_kind(
         }
         ast::Expr::Variable(_) => translate_variable_expr(program, expr, target_register),
         ast::Expr::Register { .. } => translate_register_expr(program, expr, target_register),
+        // The value that the enclosing query computed for the aggregate. Like
+        // SQLite (expr.c:5487, TK_AGG_FUNCTION), an aggregate whose query
+        // computes no value for it here is misused.
+        ast::Expr::AggregateOfEnclosingQuery { call, queries_out } => {
+            let Some(cached) = resolver.resolve_aggregate_of_query_reg(call, *queries_out) else {
+                let (ast::Expr::FunctionCall { name, .. }
+                | ast::Expr::FunctionCallStar { name, .. }) = call.as_ref()
+                else {
+                    unreachable!("an aggregate of an enclosing query is a function call");
+                };
+                crate::bail_parse_error!("misuse of aggregate: {}()", name.as_str());
+            };
+            copy_cached_expr_reg(
+                program,
+                referenced_tables,
+                call,
+                target_register,
+                resolver,
+                cached,
+            )?;
+            Ok(target_register)
+        }
         ast::Expr::Default => {
             crate::bail_parse_error!("DEFAULT is only valid in INSERT VALUES");
         }
@@ -326,7 +351,7 @@ fn copy_cached_expr_reg(
                 if let Some((_, table)) = referenced_tables.find_table_by_internal_id(*table_ref_id)
                 {
                     if let Some(col) = table.get_column_at(*column) {
-                        emit_user_facing_column_value(
+                        emit_column_expression_form(
                             program,
                             target_register,
                             target_register,
@@ -621,6 +646,7 @@ fn translate_subquery_result_expr(
         SubqueryType::RowValue {
             result_reg_start,
             num_regs,
+            column,
             row_count_reg,
         } => {
             if *num_regs != 1 {
@@ -637,7 +663,7 @@ fn translate_subquery_result_expr(
                 });
             }
             program.emit_insn(Insn::Copy {
-                src_reg: *result_reg_start,
+                src_reg: result_reg_start + column,
                 dst_reg: target_register,
                 extra_amount: 0,
             });
@@ -1082,7 +1108,7 @@ fn emit_custom_type_cast(
         Coerce::WithArgs(&ty_params),
         resolver,
     )?;
-    emit_decode(program, &resolved, reg, resolver)?;
+    emit_expression_form(program, &resolved, reg, resolver)?;
     // The domain's CHECKs see the value after DECODE, as they do on a
     // column of the domain.
     if is_domain {
@@ -1119,7 +1145,8 @@ fn custom_type_cast_chain(
 }
 
 /// Whether a CAST to `type_def`, written as `type_name`, is SQLite's CAST
-/// instead: the type takes arguments and `type_name` doesn't give all of them.
+/// instead: the type takes arguments and `type_name` doesn't give all of them,
+/// and the type does not allow a name without them.
 /// CAST(x AS NUMERIC) is a common SQLite idiom.
 pub(crate) fn is_sqlite_cast_to(type_def: &TypeDef, type_name: &ast::Type) -> bool {
     let type_arg_count = match &type_name.size {
@@ -1128,7 +1155,10 @@ pub(crate) fn is_sqlite_cast_to(type_def: &TypeDef, type_name: &ast::Type) -> bo
         None => 0,
     };
     let user_param_count = type_def.user_params().count();
-    !type_def.is_domain && user_param_count != 0 && type_arg_count != user_param_count
+    !type_def.is_domain
+        && user_param_count != 0
+        && type_arg_count != user_param_count
+        && !(type_arg_count == 0 && type_def.params_optional)
 }
 
 #[inline(never)]
@@ -1207,16 +1237,13 @@ fn translate_function_call_expr(
     };
 
     match &func_ctx.func {
+        // An aggregate that no query computes, as SQLite's TK_AGG_FUNCTION
+        // with no AggInfo (expr.c).
+        func if func.is_aggregate() && filter_over.over_clause.is_none() => {
+            crate::bail_parse_error!("misuse of aggregate: {}()", name.as_str())
+        }
         func if func.is_aggregate() => {
-            crate::bail_parse_error!(
-                "misuse of {} function {}()",
-                if filter_over.over_clause.is_some() {
-                    "window"
-                } else {
-                    "aggregate"
-                },
-                name.as_str()
-            )
+            crate::bail_parse_error!("misuse of window function {}()", name.as_str())
         }
         Func::Agg(_) => unreachable!("is_aggregate() is true for every built-in aggregate"),
         Func::Window(_) => {
@@ -1816,21 +1843,6 @@ fn translate_function_call_expr(
                         );
                     }
 
-                    // SQLite accepts only a floating point literal here, not an integer
-                    // (exprProbability in resolve.c).
-                    let is_probability = match unwrap_parens(&args[1])? {
-                        ast::Expr::Literal(ast::Literal::Numeric(value)) => matches!(
-                            parse_numeric_literal(value),
-                            Ok(Value::Numeric(Numeric::Float(probability)))
-                                if (0.0..=1.0).contains(&f64::from(probability))
-                        ),
-                        _ => false,
-                    };
-                    if !is_probability {
-                        crate::bail_parse_error!(
-                            "second argument to likelihood() must be a constant between 0.0 and 1.0",
-                        );
-                    }
                     translate_expr(
                         program,
                         referenced_tables,
@@ -1905,15 +1917,7 @@ fn translate_function_call_expr(
                 | ScalarFunc::ValidateIpAddr
                 | ScalarFunc::TemporalEncode
                 | ScalarFunc::EnumInvalidLabel
-                | ScalarFunc::NumericEncode
                 | ScalarFunc::NumericFit
-                | ScalarFunc::NumericDecode
-                | ScalarFunc::NumericAdd
-                | ScalarFunc::NumericSub
-                | ScalarFunc::NumericMul
-                | ScalarFunc::NumericDiv
-                | ScalarFunc::NumericMod
-                | ScalarFunc::NumericNeg
                 | ScalarFunc::DatePlus
                 | ScalarFunc::DateMinus
                 | ScalarFunc::DateDiff
@@ -2139,16 +2143,11 @@ fn translate_function_call_star_expr(
 
     // Check if this function supports the (*) syntax by verifying it can be called with 0 args
     let args = match &func {
+        Func::Agg(_) if filter_over.over_clause.is_none() => {
+            crate::bail_parse_error!("misuse of aggregate: {}()", name.as_str())
+        }
         Func::Agg(_) => {
-            crate::bail_parse_error!(
-                "misuse of {} function {}(*)",
-                if filter_over.over_clause.is_some() {
-                    "window"
-                } else {
-                    "aggregate"
-                },
-                name.as_str()
-            )
+            crate::bail_parse_error!("misuse of window function {}(*)", name.as_str())
         }
         Func::Window(_) => {
             crate::bail_parse_error!("misuse of window function {}()", name.as_str())
@@ -2301,7 +2300,7 @@ fn translate_self_table_column_expr(
                 let src_reg = dml_ctx.to_column_reg(*column);
                 let table_column = &table.columns()[*column];
                 if dml_ctx.holds_stored_value(*column) {
-                    emit_user_facing_column_value(
+                    emit_column_expression_form(
                         program,
                         src_reg,
                         target_register,
@@ -2565,7 +2564,7 @@ fn translate_column_expr(
                 // for types without a `<` operator, so the sorter sorts on encoded values,
                 // and in statements that read stored values)
                 if program.flags.decodes_custom_type_columns() {
-                    emit_user_facing_column_value(
+                    emit_column_expression_form(
                         program,
                         target_register,
                         target_register,
@@ -2684,6 +2683,26 @@ fn translate_column_expr(
             Ok(target_register)
         }
     }
+}
+
+/// The rowid of the row that a DML statement writes, named by the WHERE clause
+/// of a partial index. Only that clause names the rowid of SELF_TABLE.
+fn translate_self_table_rowid_expr(
+    program: &mut ProgramBuilder,
+    target_register: usize,
+    resolver: &Resolver,
+) -> Result<usize> {
+    let src_reg = resolver.with_existing_self_table_context(|ctx| match ctx {
+        Some(SelfTableContext::ForDML { dml_ctx, .. }) => Ok(dml_ctx.rowid_reg()),
+        _ => Ok(None),
+    })?;
+    let src_reg = src_reg.expect("a DML statement gives the rowid of SELF_TABLE");
+    program.emit_insn(Insn::Copy {
+        src_reg,
+        dst_reg: target_register,
+        extra_amount: 0,
+    });
+    Ok(target_register)
 }
 
 #[inline(never)]

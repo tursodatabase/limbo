@@ -577,6 +577,27 @@ expect {
     1|6|7
 }
 
+setup upsert_returning_join {
+    CREATE TABLE upsert_rj_t (a int PRIMARY KEY, b int);
+    CREATE TABLE upsert_rj_u (x int);
+    CREATE TABLE upsert_rj_w (p int);
+    INSERT INTO upsert_rj_t VALUES (1, 10);
+    INSERT INTO upsert_rj_u VALUES (1), (2);
+    INSERT INTO upsert_rj_w VALUES (1), (2), (3);
+}
+
+# The DO UPDATE arm codes its own copy of the RETURNING subquery, so the join
+# in it reads its own hash table.
+@setup upsert_returning_join
+test table-upsert-returning-subquery-join {
+    INSERT INTO upsert_rj_t VALUES (1, 0), (5, 0) ON CONFLICT (a) DO UPDATE SET b = excluded.b
+    RETURNING a, (SELECT count(*) FROM upsert_rj_u JOIN upsert_rj_w ON upsert_rj_w.p = upsert_rj_u.x);
+}
+expect {
+    1|2
+    5|2
+}
+
 @setup upsert
 test table-upsert-existing-row-updated-twice-rejected {
     INSERT INTO upsert_t VALUES (1, 10, 1), (1, 11, 5) ON CONFLICT (a) DO UPDATE SET b = excluded.b;

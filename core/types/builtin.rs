@@ -3,16 +3,12 @@
 
 use super::{Conversion, StorageClass, Type};
 use crate::ast::{self, ResolveType};
-use crate::functions::builtin::{
-    exec_boolean_to_int, exec_numeric_decode, exec_numeric_encode, exec_numeric_fit,
-    exec_validate_ipaddr,
-};
+use crate::functions::builtin::{exec_boolean_to_int, exec_validate_ipaddr};
 use crate::functions::datetime_input::exec_temporal_encode;
 use crate::schema::{
     sqlite_operator, OperatorArg, OperatorSignature, RangeOffsets, BINARY_OPERATORS,
     PREFIX_OPERATORS,
 };
-use crate::type_ordering::TypeOrdering;
 use crate::{LimboError, Result, Value};
 
 /// The built-in types, in the order they are registered.
@@ -43,10 +39,7 @@ pub(crate) fn builtin_types() -> Vec<Box<dyn Type>> {
         Box::new(Bigint),
         Box::new(Inet),
         Box::new(UncheckedText("cidr")),
-        Box::new(UncheckedText("macaddr")),
-        Box::new(UncheckedText("macaddr8")),
         Box::new(Bytea),
-        Box::new(Numeric),
     ]
 }
 
@@ -496,8 +489,7 @@ fn inet_encode(value: &Value, _params: &[Value]) -> Result<Value> {
     exec_validate_ipaddr(value)
 }
 
-/// A type that stores the text that was written and does not check it: cidr,
-/// macaddr and macaddr8.
+/// A type that stores the text that was written and does not check it: cidr.
 #[derive(Debug)]
 struct UncheckedText(&'static str);
 
@@ -543,96 +535,6 @@ impl Type for Bytea {
     fn operators(&self) -> Vec<ast::TypeOperator> {
         less_than()
     }
-}
-
-/// An exact decimal number. `numeric(precision, scale)` limits the digits; a
-/// column declared `numeric` has no limits. It is stored as a blob, which
-/// does not sort in the order of the numbers, and read as text.
-#[derive(Debug)]
-struct Numeric;
-
-impl Type for Numeric {
-    fn name(&self) -> &str {
-        "numeric"
-    }
-
-    fn params(&self) -> Vec<ast::TypeParam> {
-        vec![
-            value_param("any"),
-            param("precision", "integer"),
-            param("scale", "integer"),
-        ]
-    }
-
-    fn base(&self) -> &str {
-        "blob"
-    }
-
-    fn encode(&self) -> Option<Conversion> {
-        Some(Conversion::Function(numeric_encode))
-    }
-
-    fn coerce(&self) -> Option<Conversion> {
-        Some(Conversion::Function(numeric_coerce))
-    }
-
-    fn decode(&self) -> Option<Conversion> {
-        Some(Conversion::Function(numeric_decode))
-    }
-
-    fn range_offsets(&self) -> RangeOffsets {
-        RangeOffsets::Numeric
-    }
-
-    fn ordering(&self) -> Option<TypeOrdering> {
-        Some(TypeOrdering::numeric())
-    }
-
-    fn reads_as(&self) -> Option<StorageClass> {
-        Some(StorageClass::Text)
-    }
-
-    /// `numeric op x` and `x op numeric` for `+ - * / %`, and `-numeric`,
-    /// compute exactly, and the result is a numeric. The functions read plain
-    /// values as they are, so nothing is encoded first: encoding a literal to
-    /// the column's type would round it to the column's scale first
-    /// (`n * 0.005` would be `n * 0.01`). With a REAL value `+ - * /` are
-    /// SQLite's operators and give a REAL, as PostgreSQL gives double
-    /// precision; `%` with a REAL value does not exist, as in PostgreSQL. A
-    /// numeric has no other operators: `numeric & 1` is an error, as in
-    /// PostgreSQL.
-    fn operator_signatures(&self) -> Vec<OperatorSignature> {
-        use OperatorArg::{Exact, Real, Value};
-        let mut signatures = Vec::new();
-        for (op, func) in [
-            ("+", "numeric_add"),
-            ("-", "numeric_sub"),
-            ("*", "numeric_mul"),
-            ("/", "numeric_div"),
-            ("%", "numeric_mod"),
-        ] {
-            for args in [[Value, Value], [Value, Exact], [Exact, Value]] {
-                signatures.push(call(op, &args, func, "numeric"));
-            }
-            if op != "%" {
-                signatures.extend(sqlite_operator(op, Real));
-            }
-        }
-        signatures.push(call("-", &[Value], "numeric_neg", "numeric"));
-        signatures
-    }
-}
-
-fn numeric_encode(value: &Value, _params: &[Value]) -> Result<Value> {
-    exec_numeric_encode(value)
-}
-
-fn numeric_coerce(value: &Value, params: &[Value]) -> Result<Value> {
-    exec_numeric_fit(value, &params[0], &params[1])
-}
-
-fn numeric_decode(value: &Value, _params: &[Value]) -> Result<Value> {
-    exec_numeric_decode(value)
 }
 
 /// The `value` parameter of a type that takes values of type `ty`.

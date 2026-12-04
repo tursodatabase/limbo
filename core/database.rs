@@ -929,6 +929,9 @@ impl<A: alloc::ConcurrentAllocator, F: alloc::ConcurrentAllocator> Drop for Data
     }
 }
 
+const CUSTOM_TYPES_REMOVED: &str =
+    "the custom types flag is no longer supported: custom types were removed from SQLite mode. Remove the flag";
+
 impl Database {
     /// Returns true if this database is backed by MemoryIO.
     pub fn is_in_memory_db(&self) -> bool {
@@ -950,6 +953,11 @@ impl Database {
         dialect: Arc<dyn Dialect>,
         native_extensions: &crate::native_ext::NativeExtensions,
     ) -> Result<Self> {
+        if opts.enable_custom_types && !dialect.requires_custom_types() {
+            return Err(LimboError::InvalidArgument(
+                CUSTOM_TYPES_REMOVED.to_string(),
+            ));
+        }
         let path = path.into();
         let wal_path = wal_path.into();
         let shared_wal = WalFileShared::new_noop();
@@ -3110,8 +3118,8 @@ impl Database {
                 crate::incremental::vdbe_maintenance::MaintenanceProgramCache::new(),
             metrics: RwLock::new(ConnectionMetrics::new()),
             nestedness: AtomicI32::new(0),
-            compiling_triggers: RwLock::new(Vec::new()),
-            executing_triggers: RwLock::new(Vec::new()),
+            compiling_triggers: crate::connection::TriggerStack::new("compilation"),
+            executing_triggers: crate::connection::TriggerStack::new("execution"),
             encryption_key,
             sync_mode: AtomicSyncMode::new(SyncMode::Full),
             temp_store: AtomicTempStore::new(TempStore::Default),

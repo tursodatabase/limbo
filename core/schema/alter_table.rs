@@ -26,7 +26,8 @@ pub fn rewrite_fk_parent_cols_if_self_ref(
 /// Rewrite column name references; used in e.g. ALTER TABLE RENAME COLUMN
 /// to rewrite references to the old column name to the new column name.
 /// Replaces `Id(old)` and `Name(old)` with `Id(new)`, and updates the
-/// column name in `Qualified(tbl, old)` references.
+/// column name in `Qualified(tbl, old)` and `DoublyQualified(schema, tbl, old)`
+/// references.
 pub fn rename_identifiers(expr: &mut ast::Expr, from: &str, to: &str) {
     // The closure is infallible, so walk_expr_mut cannot fail.
     let _ = walk_expr_mut(
@@ -43,6 +44,14 @@ pub fn rename_identifiers(expr: &mut ast::Expr, from: &str, to: &str) {
                 {
                     let tbl = tbl.clone();
                     *e = ast::Expr::Qualified(tbl, ast::Name::exact(to.to_owned()));
+                }
+                // SQLite binds `schema.tbl.col` in a CHECK, a generated column
+                // or an index WHERE to the own table whatever the schema name
+                // is, so the schema name does not decide here.
+                ast::Expr::DoublyQualified(_, _, ref mut col_name)
+                    if col_name.as_str().eq_ignore_ascii_case(from) =>
+                {
+                    *col_name = ast::Name::exact(to.to_owned());
                 }
                 _ => {}
             }
@@ -1546,6 +1555,18 @@ impl<'a> TableRenameScope<'a> {
         self.new_qualifier.is_none() && self.qualifier_is_table && self.is_old_name(name)
     }
 
+    /// Renames `tbl` in the column reference `[schema.]tbl.col` when it names
+    /// the renamed table, as SQLite does. A scope without a list of
+    /// qualifiers takes any schema name: SQLite binds a CHECK or an index
+    /// WHERE to its own table whatever the schema name is.
+    fn rename_column_table(&self, schema: Option<&ast::Name>, tbl: &mut ast::Name) {
+        if self.renames_qualifier(tbl)
+            && schema.is_none_or(|schema| self.qualifier_names_table_namespace(schema))
+        {
+            *tbl = self.new_name();
+        }
+    }
+
     fn renames_table_function(&self, name: &ast::QualifiedName) -> bool {
         self.new_qualifier.is_none() && self.renames_table(name)
     }
@@ -1707,11 +1728,9 @@ fn rewrite_expr_table_refs(expr: &mut ast::Expr, scope: TableRenameScope) {
         expr,
         &mut |e: &mut ast::Expr| -> crate::Result<WalkControl> {
             match e {
-                ast::Expr::Qualified(tbl, col) => {
-                    if scope.renames_qualifier(tbl) {
-                        let col = col.clone();
-                        *e = ast::Expr::Qualified(scope.new_name(), col);
-                    }
+                ast::Expr::Qualified(tbl, _) => scope.rename_column_table(None, tbl),
+                ast::Expr::DoublyQualified(schema, tbl, _) => {
+                    scope.rename_column_table(Some(schema), tbl)
                 }
                 ast::Expr::Exists(select) | ast::Expr::Subquery(select) => {
                     rewrite_select_in_scope(select, scope);
