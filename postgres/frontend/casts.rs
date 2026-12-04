@@ -16,9 +16,10 @@ use crate::pg_type::{
     int_to_bytea, name_input, type_input, IntegerType, NumericType,
 };
 use crate::pg_type::{
-    date_out_of_range, date_text, date_to_timestamp, inet_to_cidr, interval_text, mac_address_text,
-    network_text, regtype_text, time_out_of_range, time_text, timestamp_out_of_range,
-    timestamp_text, timestamp_to_date, timestamp_to_time, timestamptz_text, vector_text, Interval,
+    date_out_of_range, date_text, date_to_timestamp, inet_to_cidr, interval_text, interval_to_time,
+    mac_address_text, network_text, regtype_text, time_out_of_range, time_text, time_to_interval,
+    timestamp_out_of_range, timestamp_text, timestamp_to_date, timestamp_to_time, timestamptz_text,
+    vector_text, Interval,
 };
 use crate::text::encode_bytea;
 use std::sync::Arc;
@@ -302,6 +303,8 @@ const CASTS: &[Cast] = &[
     cast(Timestamp, TimestampTz, I),
     cast(TimestampTz, Timestamp, A),
     cast(Timestamp, Time, A),
+    cast(Time, Interval, I),
+    cast(Interval, Time, A),
     cast(TimestampTz, Time, A),
     cast(Json, Jsonb, A),
     cast(Jsonb, Json, A),
@@ -484,6 +487,9 @@ pub(crate) fn convert(
     if let Some(converted) = between_date_and_timestamps(value, source, target) {
         return converted;
     }
+    if let Some(converted) = between_time_and_interval(value, source, target) {
+        return converted;
+    }
     if let (Inet, Cidr) = (source, target) {
         return inet_to_cidr(value);
     }
@@ -535,6 +541,26 @@ fn between_date_and_timestamps(
         (Timestamp | TimestampTz, Time) => {
             Some(timestamp_to_time(*stored).map(|time| time.map_or(Value::Null, Value::from_i64)))
         }
+        _ => None,
+    }
+}
+
+/// The cast between time and interval: a time is the interval since midnight,
+/// and an interval is the time of its fraction of a day.
+fn between_time_and_interval(
+    value: &Value,
+    source: CastType,
+    target: CastType,
+) -> Option<Result<Value>> {
+    match (source, target, value) {
+        (Time, Interval, Value::Numeric(Numeric::Integer(stored))) => {
+            Some(Ok(time_to_interval(*stored).to_value()))
+        }
+        (Interval, Time, Value::Blob(_)) => Some(
+            crate::pg_type::Interval::from_value(value)
+                .and_then(interval_to_time)
+                .map(Value::from_i64),
+        ),
         _ => None,
     }
 }

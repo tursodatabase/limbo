@@ -35,8 +35,8 @@ pub use bpchar::BpChar;
 pub(crate) use byte_char::{char_from_int4, char_input, char_text, char_to_int4};
 pub(crate) use bytea_functions::{bytea_to_int, int_to_bytea, register_bytea_functions};
 pub(crate) use datetime::interval::{
-    interval_text, register_interval_operator_functions, timestamp_age, Interval, IntervalOperator,
-    StoredInterval,
+    interval_text, interval_to_time, register_interval_operator_functions, time_to_interval,
+    timestamp_age, Interval, IntervalOperator, StoredInterval,
 };
 pub(crate) use datetime::{
     date_out_of_range, date_text, date_to_timestamp, register_date_operator_functions,

@@ -6,8 +6,8 @@ use super::super::arithmetic::{
     date_to_timestamp, is_infinite_timestamp, timestamp_out_of_range, timestamp_plus_interval,
 };
 use super::super::calendar::{
-    days_in_month, timestamp_to_tm, HOURS_PER_DAY, SECS_PER_MINUTE, USECS_PER_DAY, USECS_PER_HOUR,
-    USECS_PER_MINUTE, USECS_PER_SEC,
+    days_in_month, is_valid_timestamp, timestamp_to_tm, HOURS_PER_DAY, SECS_PER_MINUTE,
+    USECS_PER_DAY, USECS_PER_HOUR, USECS_PER_MINUTE, USECS_PER_SEC,
 };
 use super::Interval;
 use crate::error::sqlstate_error;
@@ -515,4 +515,75 @@ pub(crate) fn timestamp_age(first: i64, second: i64) -> Result<Interval> {
         day: sign * mday,
         time,
     })
+}
+
+fn infinite_interval_with_time(message: &str) -> turso_core::LimboError {
+    sqlstate_error(SQLSTATE_DATETIME_FIELD_OVERFLOW, message, None)
+}
+
+/// The time of day of `time` plus `micros`, wrapped into a day.
+fn wrap_time(time: i64, micros: i64) -> i64 {
+    let sum = time.wrapping_add(micros);
+    let wrapped = sum - sum / USECS_PER_DAY * USECS_PER_DAY;
+    if wrapped < 0 {
+        wrapped + USECS_PER_DAY
+    } else {
+        wrapped
+    }
+}
+
+/// `time_pl_interval`.
+pub(crate) fn time_plus_interval(time: i64, span: Interval) -> Result<i64> {
+    if !span.is_finite() {
+        return Err(infinite_interval_with_time(
+            "cannot add infinite interval to time",
+        ));
+    }
+    Ok(wrap_time(time, span.time))
+}
+
+/// `time_mi_interval`.
+pub(crate) fn time_minus_interval(time: i64, span: Interval) -> Result<i64> {
+    if !span.is_finite() {
+        return Err(infinite_interval_with_time(
+            "cannot subtract infinite interval from time",
+        ));
+    }
+    Ok(wrap_time(time, span.time.wrapping_neg()))
+}
+
+/// `time_mi_time`.
+pub(crate) fn time_difference(first: i64, second: i64) -> Interval {
+    Interval {
+        month: 0,
+        day: 0,
+        time: first - second,
+    }
+}
+
+/// `time_interval`: the interval of the time since midnight.
+pub(crate) fn time_to_interval(time: i64) -> Interval {
+    time_difference(time, 0)
+}
+
+/// `interval_time`: the fraction of a day of the interval, as a time.
+pub(crate) fn interval_to_time(span: Interval) -> Result<i64> {
+    if !span.is_finite() {
+        return Err(infinite_interval_with_time(
+            "cannot convert infinite interval to time",
+        ));
+    }
+    Ok(span.time.rem_euclid(USECS_PER_DAY))
+}
+
+/// `datetime_timestamp`: the date at midnight plus the time.
+pub(crate) fn date_plus_time(days: i32, time: i64) -> Result<i64> {
+    let midnight = date_to_timestamp(days)?;
+    if is_infinite_timestamp(midnight) {
+        return Ok(midnight);
+    }
+    midnight
+        .checked_add(time)
+        .filter(|timestamp| is_valid_timestamp(*timestamp))
+        .ok_or_else(timestamp_out_of_range)
 }

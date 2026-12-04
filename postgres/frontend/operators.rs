@@ -589,7 +589,9 @@ fn time_operator_with_unknown_operand(
         [None, Some(known)] => (known, true),
         _ => return None,
     };
-    if known.engine.is_some() || ![DATE, TIMESTAMP, TIMESTAMPTZ, INTERVAL].contains(&known.oid) {
+    if known.engine.is_some()
+        || ![DATE, TIME, TIMESTAMP, TIMESTAMPTZ, INTERVAL].contains(&known.oid)
+    {
         return None;
     }
     let known_side = |row: &Operator| if unknown_is_left { row.right } else { row.left };
@@ -639,6 +641,20 @@ fn time_operator_with_unknown_operand(
                     .filter(|row| pg_type_category(unknown_side(row)) == wanted_category)
                     .collect()
             };
+            let rest = if rest.len() > 1 {
+                let accepting: Vec<&Operator> = rest
+                    .iter()
+                    .copied()
+                    .filter(|row| implicitly_casts(known.oid, unknown_side(row)))
+                    .collect();
+                if accepting.is_empty() {
+                    rest
+                } else {
+                    accepting
+                }
+            } else {
+                rest
+            };
             match rest[..] {
                 [row] => row,
                 [] => return None,
@@ -654,14 +670,7 @@ fn time_operator_with_unknown_operand(
             }
         }
     };
-    let wanted = |oid: i64| ast::Type {
-        name: pg_type_name(oid)
-            .expect("a row names types of pg_type")
-            .to_string(),
-        size: None,
-        array_dimensions: 0,
-    };
-    let converts_date = known.oid == DATE && known_side(row) != DATE;
+    let converts_date = converts_stored_form(Some(known), known_side(row));
     let (left_casts, right_casts) = if unknown_is_left {
         (true, converts_date)
     } else {
@@ -669,7 +678,7 @@ fn time_operator_with_unknown_operand(
     };
     Some(Ok(OperatorChoice::Chosen(ChosenOperator {
         id: row.oid,
-        operands: vec![wanted(row.left), wanted(row.right)],
+        operands: vec![row_type(row.left), row_type(row.right)],
         cast_operands: vec![left_casts, right_casts],
         function: row_function(row),
     })))
@@ -844,6 +853,56 @@ fn bytea_row_choice(row: &Operator) -> OperatorChoice {
     })
 }
 
+/// Whether casting the operand to the type `wanted` changes its stored form: a
+/// date becomes the timestamp at its midnight, and a time becomes the interval
+/// since midnight.
+fn converts_stored_form(operand: Option<&Checked>, wanted: i64) -> bool {
+    operand.is_some_and(|operand| {
+        operand.engine.is_none()
+            && matches!(
+                (operand.oid, wanted),
+                (DATE, TIMESTAMP | TIMESTAMPTZ) | (TIME, INTERVAL)
+            )
+    })
+}
+
+/// The choice of a prefix operator for an operand that no row takes as it is
+/// but that casts implicitly to the operand of one, such as `-time`, which is
+/// `-interval`.
+fn prefix_implicit_cast_choice(op: &str, operand: &Checked) -> Option<OperatorChoice> {
+    let has_exact_row = OPERATORS
+        .iter()
+        .any(|row| row.name == op && row.left == NONE && row.right == operand.oid);
+    if has_exact_row {
+        return None;
+    }
+    let rows: Vec<&Operator> = OPERATORS
+        .iter()
+        .filter(|row| row.name == op && row.left == NONE)
+        .filter(|row| implicitly_casts(operand.oid, row.right))
+        .collect();
+    let [row] = rows[..] else {
+        return None;
+    };
+    Some(OperatorChoice::Chosen(ChosenOperator {
+        id: row.oid,
+        operands: vec![row_type(row.right)],
+        cast_operands: vec![converts_stored_form(Some(operand), row.right)],
+        function: row_function(row),
+    }))
+}
+
+/// The type of `oid` as a type of the operands of a choice.
+fn row_type(oid: i64) -> ast::Type {
+    ast::Type {
+        name: pg_type_name(oid)
+            .expect("a row names types of pg_type")
+            .to_string(),
+        size: None,
+        array_dimensions: 0,
+    }
+}
+
 /// FIXME(registered-types): The engine casts an operand that is not a string literal only when the choice says so (`cast_operands`), and this says so for a cast that wraps a negative integer, which is the cast of an integer to oid, for the cast of a number to a float in the arithmetic of a registered float, and for a cast that writes the operand as text (see `writes_as_text`). The cast of any other operand to the type of the row is left to the engine, which compares the stored values. Once the operand casts come from the operator that `id` names, the choice of any operator says so.
 /// PostgreSQL's choice of an operator for operands that no row takes as they
 /// are (`oper_select_candidate` in parse_oper.c). An operand of unknown type,
@@ -859,6 +918,9 @@ fn bytea_row_choice(row: &Operator) -> OperatorChoice {
 /// given when a cast changes an operand, and the operands that it casts are
 /// those.
 fn implicit_cast_choice(op: &str, types: &[Option<Checked>]) -> Result<Option<OperatorChoice>> {
+    if let [Some(operand)] = types {
+        return Ok(prefix_implicit_cast_choice(op, operand));
+    }
     let [left, right] = types else {
         return Ok(None);
     };
@@ -895,20 +957,13 @@ fn implicit_cast_choice(op: &str, types: &[Option<Checked>]) -> Result<Option<Op
         unknown_array(right, left, row.right),
     ];
     let function = row_function(row);
-    // A function of the frontend takes the stored form of the types of its
-    // row, so a date that the row takes as a timestamp is converted.
-    let converts_date = |operand: Option<&Checked>, wanted: i64| {
-        function.is_some()
-            && wanted != DATE
-            && operand.is_some_and(|operand| operand.engine.is_none() && operand.oid == DATE)
-    };
     let cast_operands = vec![
         casts(left.as_ref(), row.left)
             || array_of_the_other[0].is_some()
-            || converts_date(left.as_ref(), row.left),
+            || converts_stored_form(left.as_ref(), row.left),
         casts(right.as_ref(), row.right)
             || array_of_the_other[1].is_some()
-            || converts_date(right.as_ref(), row.right),
+            || converts_stored_form(right.as_ref(), row.right),
     ];
     if !cast_operands.contains(&true) && function.is_none() {
         return Ok(None);
@@ -1561,7 +1616,8 @@ fn casts_implicitly(from: i64, to: i64) -> bool {
 }
 
 /// FIXME(pg-catalog): This hand-codes the rows of pg_cast with castcontext 'i' between the types of `CHECKED_TYPES`. A lookup in pg_cast replaces it, and `fits`, which takes the implicit casts to be every cast within a typcategory, uses the same lookup.
-const IMPLICIT_CASTS: [(i64, i64); 18] = [
+const IMPLICIT_CASTS: [(i64, i64); 19] = [
+    (TIME, INTERVAL),
     (DATE, TIMESTAMP),
     (DATE, TIMESTAMPTZ),
     (TIMESTAMP, TIMESTAMPTZ),
@@ -1880,6 +1936,7 @@ fn fits(operand: Option<i64>, expected: i64, text_is_a_guess: bool) -> bool {
         Some(operand) if pg_type_category(operand) == Some("D") && expected == Some("D") => {
             operand == expected_oid || implicitly_casts(operand, expected_oid)
         }
+        Some(operand) if casts_implicitly(operand, expected_oid) => true,
         // PostgreSQL has no comparison of json, and no implicit cast from
         // json, so a json operand takes no row.
         Some(JSON) => false,
@@ -2345,6 +2402,9 @@ pub(crate) const OPERATORS: &[Operator] = operators![
     (1336, "-", NONE, INTERVAL, INTERVAL, 0, 0, false, false),
     (1337, "+", INTERVAL, INTERVAL, INTERVAL, 1337, 0, false, false),
     (1338, "-", INTERVAL, INTERVAL, INTERVAL, 0, 0, false, false),
+    (1360, "+", DATE, TIME, TIMESTAMP, 1363, 0, false, false),
+    (1363, "+", TIME, DATE, TIMESTAMP, 1360, 0, false, false),
+    (1399, "-", TIME, TIME, INTERVAL, 0, 0, false, false),
     (1583, "*", INTERVAL, FLOAT8, INTERVAL, 1584, 0, false, false),
     (1584, "*", FLOAT8, INTERVAL, INTERVAL, 1583, 0, false, false),
     (1585, "/", INTERVAL, FLOAT8, INTERVAL, 0, 0, false, false),
@@ -2368,6 +2428,9 @@ pub(crate) const OPERATORS: &[Operator] = operators![
     (1760, "*", NUMERIC, NUMERIC, NUMERIC, 1760, 0, false, false),
     (1761, "/", NUMERIC, NUMERIC, NUMERIC, 0, 0, false, false),
     (1762, "%", NUMERIC, NUMERIC, NUMERIC, 0, 0, false, false),
+    (1800, "+", TIME, INTERVAL, TIME, 1849, 0, false, false),
+    (1801, "-", TIME, INTERVAL, TIME, 0, 0, false, false),
+    (1849, "+", INTERVAL, TIME, TIME, 1800, 0, false, false),
     (1862, "=", INT2, INT8, BOOL, 1868, 1863, true, true),
     (1863, "<>", INT2, INT8, BOOL, 1869, 1862, false, false),
     (1864, "<", INT2, INT8, BOOL, 1871, 1867, false, false),
@@ -2783,6 +2846,67 @@ mod tests {
         assert!(error
             .to_string()
             .contains("operator is not unique: date + unknown"));
+    }
+
+    #[test]
+    fn a_time_casts_to_an_interval_where_no_row_takes_it() {
+        let integer = || engine(EngineType::Integer);
+        let time = || registered("time");
+        let interval = || registered("interval");
+        let chosen = |op: &str, operands: &[OperandType]| match choose_operator(op, operands) {
+            Ok(OperatorChoice::Chosen(chosen)) => {
+                let mut casts = chosen.cast_operands;
+                casts.resize(chosen.operands.len(), false);
+                (
+                    chosen.id,
+                    chosen.function.map(|function| function.name),
+                    casts,
+                )
+            }
+            _ => panic!("a row takes {op}"),
+        };
+        assert_eq!(
+            chosen("+", &[time(), interval()]),
+            (
+                1800,
+                Some("time_pl_interval".to_string()),
+                vec![false, false]
+            )
+        );
+        assert_eq!(
+            chosen("-", &[time(), time()]),
+            (1399, Some("time_mi_time".to_string()), vec![false, false])
+        );
+        assert_eq!(
+            chosen("+", &[registered("date"), time()]),
+            (1360, Some("datetime_pl".to_string()), vec![false, false])
+        );
+        assert_eq!(
+            chosen("=", &[time(), interval()]),
+            (1330, None, vec![true, false])
+        );
+        assert_eq!(
+            chosen("*", &[time(), integer()]),
+            (1583, Some("interval_mul".to_string()), vec![true, false])
+        );
+        assert_eq!(
+            chosen("-", &[time()]),
+            (1336, Some("interval_um".to_string()), vec![true])
+        );
+        assert_eq!(
+            chosen("-", &[registered("date"), time()]),
+            (
+                1077,
+                Some("date_mi_interval".to_string()),
+                vec![false, true]
+            )
+        );
+        let error = choose_operator("+", &[time(), time()]).expect_err("two rows take it");
+        assert!(error
+            .to_string()
+            .contains("operator is not unique: time without time zone + time without time zone"));
+        let error = choose_operator("+", &[time(), integer()]).expect_err("no row takes it");
+        assert!(error.to_string().contains("operator does not exist"));
     }
 
     #[test]

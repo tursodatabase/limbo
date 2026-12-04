@@ -4,10 +4,11 @@
 
 use super::super::arithmetic::date_out_of_range;
 use super::{
-    date_minus_interval, date_plus_interval, interval_difference, interval_divide,
+    date_minus_interval, date_plus_interval, date_plus_time, interval_difference, interval_divide,
     interval_justify_days, interval_justify_hours, interval_justify_interval, interval_minus,
-    interval_multiply, interval_negate, interval_plus, make_interval, timestamp_minus_interval,
-    timestamp_plus_interval_of, Interval,
+    interval_multiply, interval_negate, interval_plus, make_interval, time_difference,
+    time_minus_interval, time_plus_interval, timestamp_minus_interval, timestamp_plus_interval_of,
+    Interval,
 };
 use crate::error::sqlstate_error;
 use turso_core::dialect::ScalarFuncContext;
@@ -36,6 +37,12 @@ pub(crate) enum IntervalOperator {
     DatePlusInterval,
     DateMinusInterval,
     IntervalPlusDate,
+    TimePlusInterval,
+    TimeMinusInterval,
+    IntervalPlusTime,
+    TimeMinusTime,
+    DatePlusTime,
+    TimePlusDate,
     TimestampMinusTimestamp,
     TimestamptzMinusTimestamptz,
     JustifyDays,
@@ -44,7 +51,7 @@ pub(crate) enum IntervalOperator {
     MakeInterval,
 }
 
-const OPERATORS: [IntervalOperator; 17] = [
+const OPERATORS: [IntervalOperator; 23] = [
     IntervalOperator::IntervalPlus,
     IntervalOperator::IntervalMinus,
     IntervalOperator::IntervalNegate,
@@ -60,6 +67,12 @@ const OPERATORS: [IntervalOperator; 17] = [
     IntervalOperator::DatePlusInterval,
     IntervalOperator::DateMinusInterval,
     IntervalOperator::IntervalPlusDate,
+    IntervalOperator::TimePlusInterval,
+    IntervalOperator::TimeMinusInterval,
+    IntervalOperator::IntervalPlusTime,
+    IntervalOperator::TimeMinusTime,
+    IntervalOperator::DatePlusTime,
+    IntervalOperator::TimePlusDate,
     IntervalOperator::TimestampMinusTimestamp,
     IntervalOperator::TimestamptzMinusTimestamptz,
 ];
@@ -93,6 +106,12 @@ impl IntervalOperator {
             ("+", Some("date"), "interval") => DatePlusInterval,
             ("-", Some("date"), "interval") => DateMinusInterval,
             ("+", Some("interval"), "date") => IntervalPlusDate,
+            ("+", Some("time"), "interval") => TimePlusInterval,
+            ("-", Some("time"), "interval") => TimeMinusInterval,
+            ("+", Some("interval"), "time") => IntervalPlusTime,
+            ("-", Some("time"), "time") => TimeMinusTime,
+            ("+", Some("date"), "time") => DatePlusTime,
+            ("+", Some("time"), "date") => TimePlusDate,
             ("-", Some("timestamp"), "timestamp") => TimestampMinusTimestamp,
             ("-", Some("timestamptz"), "timestamptz") => TimestamptzMinusTimestamptz,
             _ => return None,
@@ -117,6 +136,12 @@ impl IntervalOperator {
             DatePlusInterval => "date_pl_interval",
             DateMinusInterval => "date_mi_interval",
             IntervalPlusDate => "interval_pl_date",
+            TimePlusInterval => "time_pl_interval",
+            TimeMinusInterval => "time_mi_interval",
+            IntervalPlusTime => "interval_pl_time",
+            TimeMinusTime => "time_mi_time",
+            DatePlusTime => "datetime_pl",
+            TimePlusDate => "timedate_pl",
             TimestampMinusTimestamp => "timestamp_mi",
             TimestamptzMinusTimestamptz => "timestamptz_mi",
             JustifyDays => "justify_days",
@@ -138,7 +163,10 @@ impl IntervalOperator {
             | IntervalPlusTimestamp
             | DatePlusInterval
             | DateMinusInterval
-            | IntervalPlusDate => "timestamp",
+            | IntervalPlusDate
+            | DatePlusTime
+            | TimePlusDate => "timestamp",
+            TimePlusInterval | TimeMinusInterval | IntervalPlusTime => "time",
             _ => "interval",
         }
     }
@@ -168,7 +196,7 @@ impl IntervalOperator {
         let interval = |index: usize| Interval::from_value(&args[index]);
         let integer = |index: usize| stored_integer(&args[index]);
         let float = |index: usize| stored_float(&args[index]);
-        let timestamp = |value: Result<i64>| value.map(Value::from_i64);
+        let stored = |value: Result<i64>| value.map(Value::from_i64);
         match self {
             IntervalPlus => interval_plus(interval(0)?, interval(1)?).map(Interval::to_value),
             IntervalMinus => interval_minus(interval(0)?, interval(1)?).map(Interval::to_value),
@@ -183,20 +211,26 @@ impl IntervalOperator {
                 interval_divide(interval(0)?, float(1)?).map(Interval::to_value)
             }
             TimestampPlusInterval | TimestamptzPlusInterval => {
-                timestamp(timestamp_plus_interval_of(integer(0)?, interval(1)?))
+                stored(timestamp_plus_interval_of(integer(0)?, interval(1)?))
             }
             IntervalPlusTimestamp | IntervalPlusTimestamptz => {
-                timestamp(timestamp_plus_interval_of(integer(1)?, interval(0)?))
+                stored(timestamp_plus_interval_of(integer(1)?, interval(0)?))
             }
             TimestampMinusInterval | TimestamptzMinusInterval => {
-                timestamp(timestamp_minus_interval(integer(0)?, interval(1)?))
+                stored(timestamp_minus_interval(integer(0)?, interval(1)?))
             }
-            DatePlusInterval => timestamp(date_plus_interval(date(integer(0)?)?, interval(1)?)),
-            IntervalPlusDate => timestamp(date_plus_interval(date(integer(1)?)?, interval(0)?)),
-            DateMinusInterval => timestamp(date_minus_interval(date(integer(0)?)?, interval(1)?)),
+            DatePlusInterval => stored(date_plus_interval(date(integer(0)?)?, interval(1)?)),
+            IntervalPlusDate => stored(date_plus_interval(date(integer(1)?)?, interval(0)?)),
+            DateMinusInterval => stored(date_minus_interval(date(integer(0)?)?, interval(1)?)),
             TimestampMinusTimestamp | TimestamptzMinusTimestamptz => {
                 interval_difference(integer(0)?, integer(1)?).map(Interval::to_value)
             }
+            TimePlusInterval => stored(time_plus_interval(integer(0)?, interval(1)?)),
+            IntervalPlusTime => stored(time_plus_interval(integer(1)?, interval(0)?)),
+            TimeMinusInterval => stored(time_minus_interval(integer(0)?, interval(1)?)),
+            TimeMinusTime => Ok(time_difference(integer(0)?, integer(1)?).to_value()),
+            DatePlusTime => stored(date_plus_time(date(integer(0)?)?, integer(1)?)),
+            TimePlusDate => stored(date_plus_time(date(integer(1)?)?, integer(0)?)),
             JustifyDays => interval_justify_days(interval(0)?).map(Interval::to_value),
             JustifyHours => interval_justify_hours(interval(0)?).map(Interval::to_value),
             JustifyInterval => interval_justify_interval(interval(0)?).map(Interval::to_value),

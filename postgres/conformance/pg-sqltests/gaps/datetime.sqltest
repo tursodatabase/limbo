@@ -822,16 +822,11 @@ expect error {
     operator does not exist: time without time zone < timestamp without time zone
 }
 
-@compat-gap "operator:time - time"
 test time-minus-time {
     SELECT '10:00'::time - '09:00'::time;
 }
 expect {
     01:00:00
-}
-@sqlstate 42883
-expect @tursopg error {
-    operator does not exist: time without time zone - time without time zone
 }
 
 @compat-gap "function:sum"
