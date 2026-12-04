@@ -829,28 +829,18 @@ expect {
     01:00:00
 }
 
-@compat-gap "function:sum"
 test sum-of-time {
     SELECT sum('10:00'::time);
 }
 expect {
     10:00:00
 }
-@sqlstate 0A000
-expect @tursopg error {
-    sum of a time is not supported
-}
 
-@compat-gap "function:avg"
 test avg-of-time {
     SELECT avg('10:00'::time);
 }
 expect {
     10:00:00
-}
-@sqlstate 0A000
-expect @tursopg error {
-    avg of a time is not supported
 }
 
 @compat-gap "type:time(2)"

@@ -63,6 +63,7 @@ pub(crate) fn register_functions(options: OpenOptions) -> OpenOptions {
     let options = crate::pg_type::register_numeric_operator_functions(options);
     let options = crate::pg_type::register_date_operator_functions(options);
     let options = crate::pg_type::register_interval_operator_functions(options);
+    let options = crate::pg_type::register_interval_aggregates(options);
     let options = crate::pg_type::register_bytea_functions(options);
     let options = crate::text_functions::register_text_functions(options);
     let options = crate::pg_type::register_network_functions(options);

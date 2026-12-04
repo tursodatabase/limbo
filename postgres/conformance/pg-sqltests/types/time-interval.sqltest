@@ -273,6 +273,139 @@ expect {
 }
 
 @setup tv
+test sum-of-time {
+    SELECT sum(t)::text FROM t;
+}
+expect {
+    34:29:59.5
+}
+
+@setup tv
+test avg-of-time {
+    SELECT avg(t)::text FROM t;
+}
+expect {
+    17:14:59.75
+}
+
+@setup tv
+test sum-of-interval {
+    SELECT sum(i)::text FROM t;
+}
+expect {
+    1 day -01:00:00
+}
+
+@setup tv
+test avg-of-interval {
+    SELECT avg(i)::text FROM t;
+}
+expect {
+    11:30:00
+}
+
+@setup tv
+test sum-of-nothing-is-null {
+    SELECT sum(i) IS NULL, avg(t) IS NULL FROM t WHERE id = 3;
+}
+expect {
+    t|t
+}
+
+test sum-of-intervals-adds-the-fields {
+    SELECT sum(i)::text FROM (VALUES (interval '1 month 1 day'), (interval '1 month 25 hours'), (interval '-1 day')) v(i);
+}
+expect {
+    2 mons 25:00:00
+}
+
+test avg-of-intervals-divides-the-fields {
+    SELECT avg(i)::text FROM (VALUES (interval '1 month'), (interval '2 months 1 day'), (interval '3 hours')) v(i);
+}
+expect {
+    1 mon 09:00:00
+}
+
+test sum-of-infinite-intervals {
+    SELECT sum(i)::text FROM (VALUES (interval 'infinity'), (interval '1 day')) v(i);
+}
+expect {
+    infinity
+}
+
+test sum-of-opposite-infinities {
+    SELECT sum(i) FROM (VALUES (interval 'infinity'), (interval '-infinity')) v(i);
+}
+@sqlstate 22008
+expect error {}
+
+test avg-of-infinite-intervals {
+    SELECT avg(i)::text FROM (VALUES (interval '-infinity'), (interval '1 day')) v(i);
+}
+expect {
+    -infinity
+}
+
+test sum-of-intervals-overflow {
+    SELECT sum(i) FROM (VALUES (interval '2147483647 months'), (interval '1 month')) v(i);
+}
+@sqlstate 22008
+expect error {}
+
+@setup tv
+test sum-of-interval-grouped {
+    SELECT id % 2, sum(i)::text FROM t GROUP BY id % 2 ORDER BY 1;
+}
+expect {
+    0|-03:00:00
+    1|1 day 02:00:00
+}
+
+test sum-of-interval-distinct {
+    SELECT sum(DISTINCT i)::text FROM (VALUES (interval '1 day'), (interval '24 hours'), (interval '2 days')) v(i);
+}
+expect {
+    3 days
+}
+
+@compat-gap "function:sum"
+@setup tv
+test sum-of-interval-window {
+    SELECT id, sum(i) OVER (ORDER BY id)::text FROM t ORDER BY id;
+}
+expect {
+    1|1 day 02:00:00
+    2|1 day -01:00:00
+    3|1 day -01:00:00
+}
+@sqlstate 0A000
+expect @tursopg error {
+    sum of an interval as a window function is not supported
+}
+
+@compat-gap "function:avg"
+@setup tv
+test avg-of-interval-window {
+    SELECT id, avg(i) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)::text FROM t ORDER BY id;
+}
+expect {
+    1|1 day 02:00:00
+    2|11:30:00
+    3|-03:00:00
+}
+@sqlstate 0A000
+expect @tursopg error {
+    avg of an interval as a window function is not supported
+}
+
+@setup tv
+test sum-of-date-is-refused {
+    SELECT sum(d) FROM t;
+}
+@sqlstate 42883
+expect error {}
+
+@setup tv
 test min-max-of-time {
     SELECT min(t)::text, max(t)::text FROM t;
 }

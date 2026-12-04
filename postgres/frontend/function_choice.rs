@@ -7,7 +7,7 @@ use crate::catalog::{pg_type_category, pg_type_oid};
 use crate::error::{sqlstate_error, sqlstate_error_with_hint};
 use crate::functions::undefined_function;
 use crate::operators::operand_type_name;
-use crate::pg_type::{numeric_function_name, NUMERIC_AVG, NUMERIC_SUM};
+use crate::pg_type::{numeric_function_name, INTERVAL_AVG, INTERVAL_SUM, NUMERIC_AVG, NUMERIC_SUM};
 use crate::procs::PROCS;
 use turso_core::ast;
 use turso_core::dialect::{ChosenFunction, EngineType, FunctionChoice, OperandType};
@@ -131,6 +131,9 @@ pub(crate) fn choose_function(
     if name == NUMERIC_SUM || name == NUMERIC_AVG {
         return Ok(cast_result("numeric"));
     }
+    if name == INTERVAL_SUM || name == INTERVAL_AVG {
+        return Ok(cast_result("interval"));
+    }
     let args = args();
     if name == "~~*" {
         return crate::operators::choose_ilike(&args);
@@ -179,15 +182,37 @@ pub(crate) fn choose_function(
                 cast_result: None,
             })
         }
-        "sum" | "avg" if args.first().and_then(registered_time_type) == Some("interval") => {
-            // FIXME(pg-catalog): PostgreSQL has sum(interval) and avg(interval), whose
-            // aggregates are not ported, so the engine would add the stored bytes. The pg_proc
-            // rows interval_sum and interval_avg replace this.
-            return Err(sqlstate_error(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
-                format!("function {name}(interval) is not supported"),
-                None,
-            ));
+        "sum" | "avg"
+            if matches!(
+                args.first().and_then(registered_time_type),
+                Some("interval" | "time")
+            ) =>
+        {
+            // FIXME(pg-catalog): A native aggregate cannot be a window function yet, as for numeric.
+            if windowed {
+                return Err(sqlstate_error(
+                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                    format!("{name} of an interval as a window function is not supported"),
+                    None,
+                ));
+            }
+            // A time has no sum or avg of its own: it casts to interval implicitly.
+            let cast_args = match args.first().and_then(registered_time_type) {
+                Some("time") => vec![Some(type_named("interval"))],
+                _ => vec![],
+            };
+            FunctionChoice::Chosen(ChosenFunction {
+                function: Some(
+                    if name == "sum" {
+                        INTERVAL_SUM
+                    } else {
+                        INTERVAL_AVG
+                    }
+                    .to_string(),
+                ),
+                cast_args,
+                cast_result: Some(type_named("interval")),
+            })
         }
         "justify_days" | "justify_hours" | "justify_interval"
             if matches!(
@@ -596,14 +621,6 @@ fn refuse_time_types(name: &str, args: &[OperandType]) -> Result<()> {
     let Some(time_type) = args.first().and_then(registered_time_type) else {
         return Ok(());
     };
-    // FIXME(pg-interval): PostgreSQL runs sum and avg of a time as the aggregates of interval, because a time casts to interval implicitly. An interval type replaces this refusal.
-    if time_type == "time" && matches!(name, "sum" | "avg") {
-        return Err(sqlstate_error(
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
-            format!("{name} of a time is not supported"),
-            None,
-        ));
-    }
     let type_name = crate::functions::format_type(
         crate::catalog::pg_type_oid(time_type).expect("a time type has a pg_type oid"),
         None,
