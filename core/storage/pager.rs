@@ -1005,6 +1005,10 @@ const PAGE_DIRTY: usize = 0b1000;
 const PAGE_LOADED: usize = 0b10000;
 /// Page has been spilled to WAL (can be evicted even though dirty).
 const PAGE_SPILLED: usize = 0b100000;
+/// The b-tree page header was checked, as SQLite's `MemPage.isInit`. Each load of the page
+/// contents and each [Pager::add_dirty] clears it, so the bit is set only while the contents
+/// are the ones that were checked, or a b-tree page that Turso made with `btree_init_page`.
+const PAGE_BTREE_HEADER_CHECKED: usize = 0b1000000;
 
 impl Page {
     pub fn new(id: i64) -> Self {
@@ -1101,15 +1105,42 @@ impl Page {
         self.get().flags.load(Ordering::Acquire) & PAGE_LOADED != 0
     }
 
+    /// Marks the contents as loaded. The contents are new, so the b-tree header check must run
+    /// again.
     #[inline]
     pub fn set_loaded(&self) {
+        self.clear_btree_header_checked();
         self.get().flags.fetch_or(PAGE_LOADED, Ordering::Release);
     }
 
     #[inline]
     pub fn clear_loaded(&self) {
         tracing::debug!("clear loaded {}", self.get().id());
-        self.get().flags.fetch_and(!PAGE_LOADED, Ordering::Release);
+        self.get().flags.fetch_and(
+            !(PAGE_LOADED | PAGE_BTREE_HEADER_CHECKED),
+            Ordering::Release,
+        );
+    }
+
+    /// Whether the b-tree page header of the current contents was checked. See
+    /// [PAGE_BTREE_HEADER_CHECKED].
+    #[inline(always)]
+    pub fn is_btree_header_checked(&self) -> bool {
+        self.get().flags.load(Ordering::Acquire) & PAGE_BTREE_HEADER_CHECKED != 0
+    }
+
+    #[inline]
+    pub fn set_btree_header_checked(&self) {
+        self.get()
+            .flags
+            .fetch_or(PAGE_BTREE_HEADER_CHECKED, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn clear_btree_header_checked(&self) {
+        self.get()
+            .flags
+            .fetch_and(!PAGE_BTREE_HEADER_CHECKED, Ordering::Release);
     }
 
     #[inline]
@@ -4067,6 +4098,10 @@ impl Pager {
             "page must be loaded in add_dirty() so its contents can be subjournaled",
             { "page_id": page.get().id() }
         );
+        // The caller changes the page next. The change can make it a page of another kind,
+        // such as an overflow, freelist or pointer map page, so the b-tree header check must
+        // run again before a cursor uses the page as a b-tree page.
+        page.clear_btree_header_checked();
         self.subjournal_page_if_required(page)?;
         self.pages_dirtied_count.fetch_add(1, Ordering::Relaxed);
         let mut dirty_pages = self.dirty_pages.write();

@@ -1316,10 +1316,6 @@ crate::assert::assert_sync!(BTreeCursor);
 struct BTreeNodeState {
     cell_idx: i32,
     cell_count: Option<i32>,
-    /// Whether [check_btree_page_header] accepted the page at this level.
-    /// A page that is pushed while its read is in flight is checked later,
-    /// by [PageStack::check_top], when the cursor first reads it.
-    header_checked: bool,
 }
 
 impl BTreeNodeState {
@@ -9553,12 +9549,10 @@ impl PageStack {
             crate::bail_corrupt_error!("page {page_id} is its own ancestor in the b-tree");
         }
         // The page accessors trust the page header. Check it before the
-        // page goes on the stack, so that a corrupt header gives an error
-        // and the stack keeps only pages that passed the check. A page whose
-        // read is still in flight has no header yet: check_top checks it
-        // when the cursor first reads it.
-        let header_checked = page.is_loaded();
-        if header_checked {
+        // page goes on the stack, so that a corrupt header gives an error.
+        // A page whose read is still in flight has no header yet: check_top
+        // checks it when the cursor first reads it.
+        if page.is_loaded() {
             self.check_page(&page, (self.current_page + 1) as usize)?;
         }
         self.populate_parent_cell_count();
@@ -9578,7 +9572,6 @@ impl PageStack {
         self.node_states[current] = BTreeNodeState {
             cell_idx: starting_cell_idx,
             cell_count: None, // we don't know the cell count yet, so we set it to None. any code pushing a child page onto the stack MUST set the parent page's cell_count.
-            header_checked,
         };
         Ok(())
     }
@@ -9619,30 +9612,26 @@ impl PageStack {
         self._push(page, i32::MAX)
     }
 
-    /// Checks the header of the page at the top of the stack if [Self::_push]
-    /// could not, because the read of the page was in flight. A state machine
-    /// calls this where it first reads the top page after it waited for that
-    /// read. The flag stays false when the check fails, so each later call
-    /// fails again.
+    /// Checks the page at the top of the stack with [Self::check_page]. [Self::_push] cannot
+    /// check a page whose read is in flight, so a state machine calls this where it first
+    /// reads the top page after it waited for that read. A check that fails sets no state,
+    /// so each later call fails again.
     #[inline(always)]
-    fn check_top(&mut self) -> Result<()> {
+    fn check_top(&self) -> Result<()> {
         let current = self.current();
-        if self.node_states[current].header_checked {
-            return Ok(());
-        }
-        self.check_page(self.stack[current].as_ref().unwrap(), current)?;
-        self.node_states[current].header_checked = true;
-        Ok(())
+        self.check_page(self.stack[current].as_ref().unwrap(), current)
     }
 
     /// Checks a loaded page that is, or will be, at `level` of the stack: its header with
-    /// [check_btree_page_header], and its b-tree kind. Each page must be of the kind of the
-    /// cursor, or of the kind of the root page when the cursor accepts both kinds. A child of
-    /// the other kind than its parent is not possible in a valid file, and the cursor would
-    /// read its cells as the wrong cell type.
+    /// [check_btree_page], and its b-tree kind. Each page must be of the kind of the cursor,
+    /// or of the kind of the root page when the cursor accepts both kinds. A child of the
+    /// other kind than its parent is not possible in a valid file, and the cursor would read
+    /// its cells as the wrong cell type. The kind is not part of the bit that
+    /// [check_btree_page] sets, because a page can be on the stacks of cursors that expect
+    /// different kinds.
     #[inline(always)]
     fn check_page(&self, page: &PageRef, level: usize) -> Result<()> {
-        check_btree_page_header(page, self.usable_space)?;
+        check_btree_page(page, self.usable_space)?;
         let is_index = page.is_index()?;
         let expected = match self.expected_kind_is_index {
             Some(expected) => Some(expected),
@@ -9830,7 +9819,6 @@ impl PageStack {
         self.node_states[0] = BTreeNodeState {
             cell_idx: -1,
             cell_count: None,
-            header_checked: self.node_states[0].header_checked,
         };
         self.current_page = 0;
     }
@@ -9842,12 +9830,26 @@ impl Drop for PageStack {
     }
 }
 
-/// Checks the header of a b-tree page that a cursor moves to, as
-/// btreeInitPage in SQLite does. The page accessors trust the page type, the
-/// cell count and the start of the cell content area, so a corrupt file must
-/// give an error here and not make an accessor panic. The cells are not
-/// checked here, so that the check costs a few reads for each page that the
-/// cursor moves to.
+/// Checks the header of a loaded b-tree page before Turso reads it as a b-tree page, once for
+/// each load of the page, like btreeInitPage and the `isInit` flag in SQLite. The result is
+/// kept in the page flags (see [Page::is_btree_header_checked]): a load of new contents and
+/// [Pager::add_dirty] clear it, so the check runs again after the contents change. A check
+/// that fails sets no flag, so each later call fails again.
+#[inline(always)]
+fn check_btree_page(page: &PageRef, usable_space: usize) -> Result<()> {
+    if page.is_btree_header_checked() {
+        return Ok(());
+    }
+    check_btree_page_header(page, usable_space)?;
+    page.set_btree_header_checked();
+    Ok(())
+}
+
+/// Checks the header of a b-tree page, as btreeInitPage in SQLite does. The
+/// page accessors trust the page type, the cell count and the start of the
+/// cell content area, so a corrupt file must give an error here and not make
+/// an accessor panic. The cells are not checked here, so that the check costs
+/// a few reads for each load of a page.
 fn check_btree_page_header(page: &PageRef, usable_space: usize) -> Result<()> {
     let page_id = page.get().id();
     let contents = page.get_contents();
@@ -10052,6 +10054,8 @@ pub fn btree_init_page(page: &PageRef, page_type: PageType, offset: usize, usabl
         // this is no op if usable_space == buffer_len
         buf[usable_space..buffer_len].fill(0);
     }
+    // Turso wrote a valid header, so a cursor does not have to check it.
+    page.set_btree_header_checked();
 }
 
 fn to_static_buf(buf: &mut [u8]) -> &'static mut [u8] {
