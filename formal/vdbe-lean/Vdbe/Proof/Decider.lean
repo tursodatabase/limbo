@@ -972,7 +972,9 @@ def haltRounds : Nat := 4
 that holds 0 on the first pass of a loop and 1 on the second pass looks like
 it can hold 0 again. Thus it searches again and keeps apart the states that
 differ in a guard that a branch on the cycle tests. It stops when the cycle
-adds no guard. `w` is the fuel predicate of `checkRank`. -/
+adds no guard. It also searches again when `checkCert` rejects the invariant,
+because the same join can cause the rejection: a constant that a branch on the
+cycle tests is lost. `w` is the fuel predicate of `checkRank`. -/
 def haltCert (w : Branch → Bool) (c : Ctx) (p : Program) (fuel : Nat) (t : Nat × Bool × Bool) :
     HaltRes := Id.run do
   let mut r : HaltRes := { first := none, safe := none, cert := none, cycle := [], fuel }
@@ -983,10 +985,11 @@ def haltCert (w : Branch → Bool) (c : Ctx) (p : Program) (fuel : Nat) (t : Nat
       return { r with fuel := l, first := r.first <|> some (.error e) }
     | .ok (inv, l) =>
       r := { r with fuel := l, first := r.first <|> some (.ok inv) }
-      if !checkCert p c inv then return r
-      r := { r with safe := r.safe <|> some inv }
+      let safe := checkCert p c inv
+      if safe then r := { r with safe := r.safe <|> some inv }
       match rankSearch w c p inv with
-      | .ok rk => return if checkRank w c p inv rk then { r with cert := some (inv, rk) } else r
+      | .ok rk =>
+        return if safe && checkRank w c p inv rk then { r with cert := some (inv, rk) } else r
       | .error cy =>
         if r.cycle.isEmpty then r := { r with cycle := cy }
         let s := split ||| cycleGuards c p cy
