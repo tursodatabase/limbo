@@ -966,7 +966,12 @@ pub struct BTreeCursor {
     /// leaf. A corrupt child pointer can put a subtree with smaller rowids after a leaf. A
     /// write that balances the tree seeks its rowid again, and the seek can go back to an
     /// earlier leaf, so a one-pass UPDATE can then scan the same rows again and again.
+    /// Only a cursor that wrote checks this. A read-only scan of such a tree ends, and
+    /// SQLite does not stop it: `integrity_check` must report the bad child pointer as a
+    /// row, not stop with an error.
     next_scan_prev_rowid: Option<i64>,
+    /// Set by the first insert or delete through this cursor.
+    wrote: bool,
     /// Maintain count of the number of records in the btree. Used for the `Count` opcode
     count: usize,
     /// Stores the cursor context before rebalancing so that a seek can be done later
@@ -1387,6 +1392,7 @@ impl BTreeCursor {
             index_info,
             any_kind: false,
             next_scan_prev_rowid: None,
+            wrote: false,
             count: 0,
             context: None,
             valid_state,
@@ -1945,7 +1951,12 @@ impl BTreeCursor {
                 );
 
                 let is_index = mem_page.is_index()?;
-                if is_leaf && !is_index && cell_count > 0 && cell_idx + 1 >= cell_count as i32 {
+                if self.wrote
+                    && is_leaf
+                    && !is_index
+                    && cell_count > 0
+                    && cell_idx + 1 >= cell_count as i32
+                {
                     // The scan leaves this leaf. The next leaf must start with a larger rowid.
                     self.next_scan_prev_rowid =
                         Some(contents.cell_table_leaf_read_rowid(cell_count - 1)?);
@@ -7469,6 +7480,7 @@ impl CursorTrait for BTreeCursor {
     #[cfg_attr(debug_assertions, instrument(skip_all, level = Level::DEBUG))]
     fn insert(&mut self, key: &BTreeKey) -> IOResultOr<()> {
         tracing::debug!(valid_state = ?self.valid_state, cursor_state = ?self.state, is_write_in_progress = self.is_write_in_progress());
+        self.wrote = true;
         self.noted_payload = NotedPayload::NONE;
         // invalidateOverflowCache in sqlite3BtreeInsert and sqlite3BtreeDelete:
         // the write may change the cells under the cursor.
@@ -7497,6 +7509,7 @@ impl CursorTrait for BTreeCursor {
     /// 9. SeekAfterBalancing -> adjust the cursor to a node that is closer to the deleted value. go to Finish
     /// 10. Finish -> Delete operation is done. Return CursorResult(Ok())
     fn delete(&mut self) -> IOResultOr<()> {
+        self.wrote = true;
         self.noted_payload = NotedPayload::NONE;
         self.blob_cache.reset();
         if let CursorState::None = &self.state {
@@ -11764,7 +11777,7 @@ fn page_layout_consistent(
         checker.add_free_block(pc, pc + size);
         pc = next;
     }
-    let mut errors = crate::alloc::Vec::new();
+    let mut errors = crate::alloc::vec![];
     checker
         .analyze(
             usable_space,
