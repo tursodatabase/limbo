@@ -28,6 +28,13 @@ impl Type for Text {
         "text"
     }
 
+    fn operators(&self) -> Vec<ast::TypeOperator> {
+        vec![ast::TypeOperator {
+            op: "<".to_string(),
+            func_name: None,
+        }]
+    }
+
     fn input(&self) -> Option<TextInput> {
         Some(|_, text| Ok(Value::build_text(text.to_string())))
     }

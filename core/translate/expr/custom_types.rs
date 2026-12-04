@@ -1,7 +1,7 @@
 use super::*;
 use crate::dialect::{CastSource, TypeIdentity, TypeRef};
 use crate::schema::{ResolvedType, TypeDefKind};
-use crate::types::{Conversion, Representation, StorageClass, StrictType};
+use crate::types::{Conversion, StorageClass, StrictType};
 
 /// FIXME(pg-catalog): This types literals by the rules of SQLite: TRUE and FALSE are integer and 1.5 is real, where PostgreSQL types them boolean and numeric. The type decides whether an operator of a custom type encodes the literal to that type. A typed expression tree that gives literals the types of the dialect replaces this.
 /// Get the effective type name of a literal expression.
@@ -641,9 +641,8 @@ pub(crate) fn emit_output_for_assignment(
 
 /// Emits the OUTPUT of the value in `reg`, of type `source`, when the value
 /// becomes a value of the type named `target_name`, a type that reads text
-/// other than `source`. Only a type that computes with stored values has its
-/// OUTPUT run here, so the other type takes the text of the value. A domain
-/// is its base type for both.
+/// other than `source`, so the other type takes the text of the value. A
+/// domain is its base type for both.
 pub(crate) fn emit_output_for_other_type(
     program: &mut ProgramBuilder,
     source: &TypeDef,
@@ -655,9 +654,6 @@ pub(crate) fn emit_output_for_other_type(
     let Some(source) = schema.resolve_type_unchecked(&source.name)? else {
         return Ok(());
     };
-    if source.representation() != Representation::Encoded {
-        return Ok(());
-    }
     let Some(base) = source.base_type() else {
         return Ok(());
     };

@@ -28,6 +28,13 @@ impl Type for Oid {
         "integer"
     }
 
+    fn operators(&self) -> Vec<ast::TypeOperator> {
+        vec![ast::TypeOperator {
+            op: "<".to_string(),
+            func_name: None,
+        }]
+    }
+
     fn input(&self) -> Option<TextInput> {
         Some(|_, text| oid_input(text))
     }

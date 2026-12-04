@@ -35,6 +35,13 @@ impl Type for Float8 {
         "real"
     }
 
+    fn operators(&self) -> Vec<ast::TypeOperator> {
+        vec![ast::TypeOperator {
+            op: "<".to_string(),
+            func_name: None,
+        }]
+    }
+
     fn input(&self) -> Option<TextInput> {
         Some(|_, text| parse_float_text(text, Precision::Double).map(Value::from_f64))
     }
@@ -67,6 +74,13 @@ impl Type for Float4 {
 
     fn base(&self) -> &str {
         "real"
+    }
+
+    fn operators(&self) -> Vec<ast::TypeOperator> {
+        vec![ast::TypeOperator {
+            op: "<".to_string(),
+            func_name: None,
+        }]
     }
 
     fn input(&self) -> Option<TextInput> {

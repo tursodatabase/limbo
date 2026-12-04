@@ -54,6 +54,13 @@ impl Type for OidAlias {
         "integer"
     }
 
+    fn operators(&self) -> Vec<ast::TypeOperator> {
+        vec![ast::TypeOperator {
+            op: "<".to_string(),
+            func_name: None,
+        }]
+    }
+
     fn input(&self) -> Option<TextInput> {
         Some(match self {
             OidAlias::RegClass => |connection, text| OidAlias::RegClass.read(connection, text),

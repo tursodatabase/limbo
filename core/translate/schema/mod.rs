@@ -479,11 +479,6 @@ fn resolve_type_name(type_name: &str, resolver: &CatalogContext) -> Result<Check
     }
     // Check if it's a known custom type
     if let Ok(Some(resolved)) = resolver.schema().resolve_type_unchecked(type_name) {
-        if resolved.representation() == crate::types::Representation::Encoded {
-            if let Some(base) = resolved.base_type() {
-                return Ok(CheckExprType::CustomType(base.name.to_lowercase()));
-            }
-        }
         // Domains are transparent wrappers — resolve to the base primitive type
         // so CHECK constraint type checking compares primitives, not domain names.
         if resolved.is_domain() || resolved.reads_stored_values_unchanged() {

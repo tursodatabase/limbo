@@ -657,12 +657,9 @@ impl TypeDef {
     /// Whether ORDER BY and CREATE INDEX accept values of the type. A type
     /// with its own order sorts in it. Otherwise values sort by their stored
     /// value, which only keeps the order of the values when the type says so
-    /// with OPERATOR '<', or computes with decoded values, so the two are the
-    /// same.
+    /// with OPERATOR '<'.
     pub fn is_sortable(&self) -> bool {
-        self.ordering().is_some()
-            || self.representation == crate::types::Representation::Decoded
-            || self.operators().iter().any(|op| op.op == "<")
+        self.ordering().is_some() || self.operators().iter().any(|op| op.op == "<")
     }
 
     /// Returns the operators (Custom types only, empty for Struct/Union).
@@ -2209,8 +2206,7 @@ impl Schema {
     }
 
     /// Whether ORDER BY and CREATE INDEX accept values of `type_def`. A domain
-    /// over a type that computes with stored values is as sortable as that
-    /// type.
+    /// is as sortable as its base type.
     pub fn type_is_sortable(&self, type_def: &TypeDef) -> bool {
         if !type_def.is_domain {
             return type_def.is_sortable();
@@ -2219,7 +2215,6 @@ impl Schema {
             .ok()
             .flatten()
             .and_then(|resolved| resolved.base_type().cloned())
-            .filter(|base| base.representation == crate::types::Representation::Encoded)
             .map_or_else(|| type_def.is_sortable(), |base| base.is_sortable())
     }
 
