@@ -4,10 +4,8 @@
 //! `pg_enum` is a catalog of [`crate::catalog_table`]: the statements of the
 //! engine write its stored table, and the user reads it through its overlay.
 //! The oid of a label is the rowid of its row, so it is also the id that a
-//! column stores. An oid comes from the next rowid of the table, never below
-//! [`FIRST_NORMAL_OBJECT_ID`]. Under MVCC the rowid allocator of a table does
-//! not go back when a transaction is rolled back, so an oid that a
-//! rolled-back statement took is not given again.
+//! column stores. An oid comes from the oid counter of [`crate::oids`], so a
+//! label never has the oid of another object.
 //!
 //! The bytecode writes the table and its two indexes with a
 //! [`CatalogWriter`].
@@ -22,7 +20,6 @@ use turso_pg_catalog::{CatalogTable, PgEnum};
 use crate::catalog::user_type_oid;
 use crate::catalog_table::catalog;
 use crate::catalog_writer::{CatalogWriter, Duplicates, RowRegs};
-use crate::classes::FIRST_NORMAL_OBJECT_ID;
 
 const TYPID_COLUMN: usize = 1;
 const SORTORDER_COLUMN: usize = 2;
@@ -45,15 +42,15 @@ pub(crate) fn emit_enum_labels(
             .iter()
             .enumerate()
             .map(|(position, label)| {
-                emit_insert_label(program, &writer, typid_reg, position as i64 + 1, label)
+                emit_insert_label(program, ctx, &writer, typid_reg, position as i64 + 1, label)
             })
-            .collect()),
+            .collect::<Result<_>>()?),
         EnumLabelChange::Add { label, position } => {
             let sortorder = position as i64 + 1;
             emit_shift_from(program, &writer, typid_reg, sortorder);
             Ok(vec![emit_insert_label(
-                program, &writer, typid_reg, sortorder, label,
-            )])
+                program, ctx, &writer, typid_reg, sortorder, label,
+            )?])
         }
         EnumLabelChange::Rename { from, to } => {
             emit_rename_label(program, &writer, typid_reg, from, to);
@@ -85,23 +82,13 @@ pub(crate) fn emit_delete_enum_labels(
 /// of its oid.
 fn emit_insert_label(
     program: &mut ProgramBuilder,
+    ctx: &CmdContext<'_>,
     writer: &CatalogWriter,
     typid_reg: usize,
     sortorder: i64,
     label: &str,
-) -> usize {
-    let row = writer.alloc_row(program);
-    program.emit_insn(Insn::NewRowid {
-        cursor: writer.table_cursor(),
-        rowid_reg: row.rowid,
-        prev_largest_reg: 0,
-    });
-    let floor_reg = program.alloc_register();
-    program.emit_int(FIRST_NORMAL_OBJECT_ID, floor_reg);
-    program.emit_insn(Insn::MemMax {
-        dest_reg: row.rowid,
-        src_reg: floor_reg,
-    });
+) -> Result<usize> {
+    let row = writer.alloc_row_with_oid(program, ctx)?;
     program.emit_insn(Insn::Copy {
         src_reg: typid_reg,
         dst_reg: row.column(TYPID_COLUMN),
@@ -116,7 +103,7 @@ fn emit_insert_label(
         dest: row.column(LABEL_COLUMN),
     });
     writer.insert(program, &row);
-    row.rowid
+    Ok(row.rowid)
 }
 
 /// Moves every label of the type from `sortorder` on one place later, so
