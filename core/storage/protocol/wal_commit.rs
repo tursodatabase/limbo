@@ -25,7 +25,17 @@ pub struct FrameRange {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Append the dirty pages as a transaction that ends with a commit frame.
+    Commit,
+    /// Append pages as frames without a commit frame: a cache spill or a
+    /// cacheflush. The frames become part of the next commit.
+    Append,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommitCfg {
+    pub mode: Mode,
     /// The commit fsyncs the WAL (synchronous=FULL).
     pub sync_full: bool,
     /// When false, a failed WAL fsync panics.
@@ -55,6 +65,9 @@ pub enum Effect {
     SyncWal,
     /// Mark the committed pages clean and tag them with their frames.
     MarkPagesClean { range: FrameRange },
+    /// Tag the appended pages with their frames. A spill also marks them
+    /// spilled, so that the cache can evict them while they are dirty.
+    MarkPagesSpilled { range: FrameRange },
     /// Run a passive checkpoint.
     Checkpoint,
 }
@@ -84,6 +97,9 @@ pub enum Outcome {
     /// The commit is durable and an auto-checkpoint ran after it. The
     /// checkpoint can have failed: that does not fail the commit.
     CommittedNeedsCheckpoint,
+    /// The appended frames are written and published. Nothing is durable
+    /// until a later commit fsyncs the WAL.
+    Appended,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -114,6 +130,7 @@ pub trait WalCommitShared {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Phase {
+    LoadPages,
     CheckHeader,
     AwaitHeader,
     AwaitHeaderSync,
@@ -126,6 +143,7 @@ pub enum Phase {
     AwaitSync,
     PublishFrames,
     PublishCommit,
+    AwaitMarkSpilled,
     ReleaseLocks,
     CheckCheckpoint,
     AwaitCheckpoint,
@@ -139,16 +157,31 @@ pub struct CommitCore {
     cfg: CommitCfg,
     /// The frames that this commit appends. None when there are no dirty pages.
     range: Option<FrameRange>,
+    /// The number of pages that an append loaded before it wrote the header.
+    pages: u32,
     /// The result of the last effect. The next arm reads it.
     result: Option<EffectResult>,
 }
 
 impl CommitCore {
     pub fn new(cfg: CommitCfg) -> Self {
+        // An append loads the pages first, so that an append without pages
+        // does not write the WAL header.
+        let phase = match cfg.mode {
+            Mode::Commit => Phase::CheckHeader,
+            Mode::Append => {
+                assert!(
+                    !cfg.sync_full && !cfg.auto_ckpt && !cfg.release_locks,
+                    "an append does not sync, checkpoint or release the locks"
+                );
+                Phase::LoadPages
+            }
+        };
         Self {
-            phase: Phase::CheckHeader,
+            phase,
             cfg,
             range: None,
+            pages: 0,
             result: None,
         }
     }
@@ -156,9 +189,15 @@ impl CommitCore {
     pub fn step(&mut self, sh: &impl WalCommitShared) -> Step {
         loop {
             match self.phase {
+                Phase::LoadPages => {
+                    return self.emit(
+                        Phase::AwaitPages { db_size: DbSize(0) },
+                        Effect::LoadDirtyPages,
+                    );
+                }
                 Phase::CheckHeader => {
                     if sh.wal_initialized() {
-                        self.phase = Phase::GetDbSize;
+                        self.phase = self.after_header();
                     } else {
                         return self.emit(Phase::AwaitHeader, Effect::WriteHeader);
                     }
@@ -173,7 +212,7 @@ impl CommitCore {
                 Phase::AwaitHeaderSync => match self.take_result() {
                     EffectResult::Ok => {
                         sh.mark_initialized();
-                        self.phase = Phase::GetDbSize;
+                        self.phase = self.after_header();
                     }
                     EffectResult::Err(e) => self.phase = Phase::Failed(CommitError::HeaderSync(e)),
                     r => self.unexpected(r),
@@ -186,11 +225,22 @@ impl CommitCore {
                     r => self.unexpected(r),
                 },
                 Phase::AwaitPages { db_size } => match self.take_result() {
-                    // No dirty pages, but frames written through
-                    // `write_frame_raw` can still owe an fsync.
-                    EffectResult::Pages(0) => self.phase = Phase::CheckSync,
+                    EffectResult::Pages(0) => {
+                        self.phase = match self.cfg.mode {
+                            // No dirty pages, but frames written through
+                            // `write_frame_raw` can still owe an fsync.
+                            Mode::Commit => Phase::CheckSync,
+                            Mode::Append => Phase::Done(Outcome::Appended),
+                        }
+                    }
                     EffectResult::Pages(pages) => {
-                        self.phase = Phase::ReserveRange { db_size, pages }
+                        self.phase = match self.cfg.mode {
+                            Mode::Commit => Phase::ReserveRange { db_size, pages },
+                            Mode::Append => {
+                                self.pages = pages;
+                                Phase::CheckHeader
+                            }
+                        }
                     }
                     EffectResult::Err(e) => self.phase = Phase::Failed(CommitError::Load(e)),
                     r => self.unexpected(r),
@@ -205,7 +255,13 @@ impl CommitCore {
                     return self.emit(Phase::AwaitWrites, Effect::WriteFrames { range, db_size });
                 }
                 Phase::AwaitWrites => match self.take_result() {
-                    EffectResult::Ok => self.phase = Phase::CheckSync,
+                    EffectResult::Ok => {
+                        self.phase = match self.cfg.mode {
+                            Mode::Commit => Phase::CheckSync,
+                            // An append does not fsync: the next commit does.
+                            Mode::Append => Phase::PublishFrames,
+                        }
+                    }
                     EffectResult::Err(e) => self.phase = Phase::Failed(CommitError::Write(e)),
                     r => self.unexpected(r),
                 },
@@ -234,14 +290,25 @@ impl CommitCore {
                     r => self.unexpected(r),
                 },
                 Phase::PublishFrames => {
-                    sh.publish_frames(self.committed_range());
-                    self.phase = Phase::PublishCommit;
+                    let range = self.committed_range();
+                    sh.publish_frames(range);
+                    match self.cfg.mode {
+                        Mode::Commit => self.phase = Phase::PublishCommit,
+                        Mode::Append => {
+                            return self
+                                .emit(Phase::AwaitMarkSpilled, Effect::MarkPagesSpilled { range });
+                        }
+                    }
                 }
                 Phase::PublishCommit => {
                     sh.publish_commit();
                     let range = self.committed_range();
                     return self.emit(Phase::ReleaseLocks, Effect::MarkPagesClean { range });
                 }
+                Phase::AwaitMarkSpilled => match self.take_result() {
+                    EffectResult::Ok => self.phase = Phase::Done(Outcome::Appended),
+                    r => self.unexpected(r),
+                },
                 Phase::ReleaseLocks => {
                     // A commit without frames comes here from the sync
                     // phases, with no effect result.
@@ -311,6 +378,16 @@ impl CommitCore {
         panic!("unexpected effect result {r:?} in phase {:?}", self.phase)
     }
 
+    fn after_header(&self) -> Phase {
+        match self.cfg.mode {
+            Mode::Commit => Phase::GetDbSize,
+            Mode::Append => Phase::ReserveRange {
+                db_size: DbSize(0),
+                pages: self.pages,
+            },
+        }
+    }
+
     fn after_sync(&self) -> Phase {
         if self.range.is_some() {
             Phase::PublishFrames
@@ -333,6 +410,7 @@ impl CommitCore {
                 | Phase::AwaitPages { .. }
                 | Phase::AwaitWrites
                 | Phase::AwaitSync
+                | Phase::AwaitMarkSpilled
                 | Phase::AwaitCheckpoint
         )
     }
@@ -393,6 +471,7 @@ mod tests {
 
     fn cfg() -> CommitCfg {
         CommitCfg {
+            mode: Mode::Commit,
             sync_full: true,
             data_sync_retry: true,
             ckpt_threshold: 1000,
@@ -575,5 +654,127 @@ mod tests {
         assert_eq!(step, Step::Done(Outcome::CommittedNeedsCheckpoint));
         let ops = sh.ops.borrow();
         assert_eq!(&ops[ops.len() - 2..], &["release_locks", "effect"]);
+    }
+
+    fn append_cfg() -> CommitCfg {
+        CommitCfg {
+            mode: Mode::Append,
+            sync_full: false,
+            data_sync_retry: true,
+            ckpt_threshold: 1000,
+            auto_ckpt: false,
+            release_locks: false,
+        }
+    }
+
+    #[test]
+    fn append_happy_path_runs_phases_in_order() {
+        let sh = FakeShared {
+            max_frame: Cell::new(10),
+            ..Default::default()
+        };
+        let mut core = CommitCore::new(append_cfg());
+        let (effects, step) = run(&mut core, &sh, happy);
+        let range = FrameRange {
+            first: FrameNo(11),
+            last: FrameNo(13),
+        };
+        assert_eq!(
+            effects,
+            vec![
+                Effect::LoadDirtyPages,
+                Effect::WriteHeader,
+                Effect::SyncHeader,
+                Effect::WriteFrames {
+                    range,
+                    db_size: DbSize(0)
+                },
+                Effect::MarkPagesSpilled { range },
+            ]
+        );
+        assert_eq!(step, Step::Done(Outcome::Appended));
+        assert_eq!(
+            *sh.ops.borrow(),
+            vec![
+                "effect",
+                "effect",
+                "effect",
+                "mark_initialized",
+                "effect",
+                "publish_frames",
+                "effect",
+            ]
+        );
+        assert_eq!(sh.max_frame.get(), 13);
+    }
+
+    #[test]
+    fn append_without_pages_emits_nothing_after_load() {
+        let sh = FakeShared::default();
+        let mut core = CommitCore::new(append_cfg());
+        let (effects, step) = run(&mut core, &sh, |e| match e {
+            Effect::LoadDirtyPages => EffectResult::Pages(0),
+            e => happy(e),
+        });
+        assert_eq!(effects, vec![Effect::LoadDirtyPages]);
+        assert_eq!(step, Step::Done(Outcome::Appended));
+        assert_eq!(*sh.ops.borrow(), vec!["effect"]);
+        assert!(!sh.initialized.get());
+    }
+
+    #[test]
+    fn append_write_error_publishes_nothing() {
+        let sh = FakeShared {
+            initialized: Cell::new(true),
+            max_frame: Cell::new(4),
+            ..Default::default()
+        };
+        let mut core = CommitCore::new(append_cfg());
+        let (effects, step) = run(&mut core, &sh, |e| match e {
+            Effect::WriteFrames { .. } => EffectResult::Err(io_err()),
+            e => happy(e),
+        });
+        assert!(matches!(effects.last(), Some(Effect::WriteFrames { .. })));
+        assert_eq!(step, Step::Failed(CommitError::Write(io_err())));
+        assert_eq!(*sh.ops.borrow(), vec!["effect"; 2]);
+        assert_eq!(sh.max_frame.get(), 4);
+    }
+
+    #[test]
+    fn append_never_syncs_reads_size_or_checkpoints() {
+        let sh = FakeShared {
+            dirty: Cell::new(true),
+            checkpoint: Cell::new(true),
+            ..Default::default()
+        };
+        let mut core = CommitCore::new(append_cfg());
+        let (effects, step) = run(&mut core, &sh, happy);
+        assert_eq!(step, Step::Done(Outcome::Appended));
+        for e in &effects {
+            assert!(
+                !matches!(
+                    e,
+                    Effect::SyncWal
+                        | Effect::ReadDbSize
+                        | Effect::Checkpoint
+                        | Effect::MarkPagesClean { .. }
+                ),
+                "an append emitted {e:?}"
+            );
+        }
+        let ops = sh.ops.borrow();
+        assert!(!ops.contains(&"clear_dirty"));
+        assert!(!ops.contains(&"publish_commit"));
+        assert!(!ops.contains(&"release_locks"));
+        assert!(sh.dirty.get());
+    }
+
+    #[test]
+    #[should_panic(expected = "an append does not sync")]
+    fn append_with_sync_full_panics() {
+        CommitCore::new(CommitCfg {
+            sync_full: true,
+            ..append_cfg()
+        });
     }
 }

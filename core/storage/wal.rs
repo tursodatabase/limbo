@@ -758,12 +758,6 @@ pub trait Wal: Debug + Send + Sync {
     /// Return a handle to the underlying File.
     fn wal_file(&self) -> Result<Arc<dyn File>>;
 
-    /// Write a bunch of frames to the WAL.
-    /// db_size is the database size in pages after the transaction finishes.
-    /// db_size is set  -> last frame written in transaction
-    /// db_size is none -> non-last frame written in transaction
-    fn append_frames_vectored(&self, pages: Vec<PageRef>, page_sz: PageSize) -> Result<Completion>;
-
     /// Complete append of frames by updating shared wal state. Before this
     /// all changes were stored locally.
     fn finish_append_frames_commit(&self) -> Result<()>;
@@ -4816,134 +4810,6 @@ impl Wal for WalFile {
         self.coordination.wal_file()
     }
 
-    /// Use pwritev to append many frames to the log at once.
-    ///
-    /// # Safety:
-    /// this method should only be used for cacheflush/spilling,
-    /// the commit path should use prepare_frames + commit_prepared_frames instead,
-    /// as it prevents prematurely modifing WAL state before durability is ensured.
-    fn append_frames_vectored(&self, pages: Vec<PageRef>, page_sz: PageSize) -> Result<Completion> {
-        turso_assert!(
-            pages.len() <= IOV_MAX,
-            "we limit number of iovecs to IOV_MAX"
-        );
-        turso_assert!(
-            self.coordination.wal_is_initialized(),
-            "WAL must be prepared with prepare_wal_start/prepare_wal_finish method"
-        );
-
-        let header = self.coordination.wal_header();
-        let shared_page_size = header.page_size;
-        let epoch = self.coordination.checkpoint_epoch();
-        turso_assert!(
-            shared_page_size == page_sz.get(),
-            "page size mismatch, tried to change page size after WAL header was already initialized",
-            { "shared_page_size": shared_page_size, "page_size": page_sz.get() }
-        );
-
-        // Prepare write buffers and bookkeeping
-        let mut iovecs: Vec<Arc<Buffer>> = Vec::with_capacity(pages.len());
-        let mut page_frame_and_checksum: Vec<(PageRef, u64, (u32, u32))> =
-            Vec::with_capacity(pages.len());
-        let page_transform = self.io_ctx.read().page_transform().clone();
-
-        // Rolling checksum input to each frame build
-        let mut next_frame_id = self.max_frame.load(Ordering::Acquire) + 1;
-        let mut rolling_checksum = if next_frame_id == 1 {
-            (header.checksum_1, header.checksum_2)
-        } else {
-            self.last_checksum()
-        };
-        // Build every frame in order, updating the rolling checksum
-        for page in pages.iter() {
-            tracing::debug!("append_frames_vectored: page_id={}", page.get().id());
-            let page_id = page.get().id();
-            let plain = page.get_contents().as_ptr();
-
-            let frame_db_size = 0; // this method is not used for the commit path
-            let page_number = u32::try_from(page_id).map_err(|_| LimboError::IntegerOverflow)?;
-            let (new_checksum, frame_bytes) = Self::prepare_transformed_frame(
-                &self.buffer_pool,
-                &header,
-                rolling_checksum,
-                page_number,
-                frame_db_size,
-                plain,
-                &page_transform,
-            )?;
-            iovecs.push(frame_bytes);
-
-            // (page, assigned_frame_id, cumulative_checksum_at_this_frame)
-            page_frame_and_checksum.push((page.clone(), next_frame_id, new_checksum));
-
-            // Advance for the next frame
-            rolling_checksum = new_checksum;
-            next_frame_id += 1;
-        }
-
-        let first_frame_id = self.max_frame.load(Ordering::Acquire) + 1;
-        let start_off = self.frame_offset(first_frame_id);
-
-        // single completion for the whole batch
-        let total_len: i32 = iovecs.iter().map(|b| b.len() as i32).sum();
-        let page_frame_for_cb = page_frame_and_checksum.clone();
-        // Make the frames readable only once the write is durable. `find_frame`
-        // (reads) and `iter_latest_frames` (checkpoint) resolve a page->frame
-        // only through the frame cache, so populating it here — from the write
-        // completion callback — is what publishes the frames. Doing it before
-        // durability would let a reader or a checkpoint pick up a frame whose
-        // bytes are not on disk yet. On write failure `res` is `Err`, so we
-        // publish nothing.
-        let coordination = self.coordination.clone();
-        let on_complete = move |res: Result<i32, CompletionError>| {
-            let Ok(bytes_written) = res else {
-                return;
-            };
-            turso_assert!(
-                bytes_written == total_len,
-                "pwritev wrote unexpected number of bytes",
-                { "bytes_written": bytes_written, "expected": total_len }
-            );
-
-            for (page, fid, _csum) in &page_frame_for_cb {
-                page.set_wal_tag(*fid, epoch);
-                coordination.cache_frame(page.get().id() as u64, *fid);
-            }
-        };
-
-        let c = Completion::new_write(on_complete);
-
-        let file = self.coordination.wal_file()?;
-        let c = file.pwritev(start_off, iovecs, c)?;
-
-        // Advance the connection-private write cursor (max_frame / rolling
-        // checksum / dirty) synchronously so a following batch in the same
-        // flush chains onto the correct frame ids and checksum.
-        //
-        // These are optimistic in-memory bookkeeping fields, not durable state,
-        // and they do not make the frame visible (visibility is the frame
-        // cache, published from the completion callback above only after the
-        // write succeeds). So advancing them before the write lands is safe:
-        // if the write fails the transaction unwinds and `rollback()` restores
-        // max_frame / last_checksum from the committed watermark and drops
-        // cached frames above it; nothing is durable until a commit frame is
-        // fsynced, and crash recovery rebuilds max_frame by scanning only
-        // committed, checksum-valid frames. `dirty` is conservative — it only
-        // forces an fsync before the next commit is reported durable.
-        //
-        // Must NOT block for durability here: the returned completion is awaited
-        // by the caller's state machine (spill: `SpillState::WritingToWal`;
-        // cacheflush: the collected completions). A synchronous drain would
-        // deadlock a caller that drives I/O from a single-threaded event loop.
-        if let Some((_, last_frame_id, last_checksum)) = page_frame_and_checksum.last() {
-            self.dirty.store(true, Ordering::Release);
-            self.set_last_checksum(*last_checksum);
-            self.max_frame.store(*last_frame_id, Ordering::Release);
-        }
-
-        Ok(c)
-    }
-
     #[cfg(any(test, debug_assertions, feature = "test_helper"))]
     fn as_any(&self) -> &dyn std::any::Any {
         self
@@ -6727,89 +6593,6 @@ pub mod test {
         (io, buffer_pool, wal)
     }
 
-    /// Like `make_initialized_memory_wal`, but backed by `MemoryYieldIO`, which
-    /// writes bytes synchronously yet defers every I/O *completion* until the
-    /// next `io.step()`. That makes the "write submitted but not yet durable"
-    /// window observable in a single-threaded test.
-    #[cfg(feature = "io_memory_yield")]
-    fn make_initialized_memory_yield_wal(
-        page_size: u32,
-    ) -> (Arc<dyn IO>, Arc<BufferPool>, WalFile) {
-        let io: Arc<dyn IO> = Arc::new(crate::io::MemoryYieldIO::new());
-        let buffer_pool = BufferPool::begin_init(&io, BufferPool::TEST_ARENA_SIZE);
-        buffer_pool
-            .finalize_with_page_size(page_size as usize)
-            .unwrap();
-        let file = io
-            .open_file("spill-visibility.db-wal", OpenFlags::Create, false)
-            .unwrap();
-        let shared = WalFileShared::new_shared(file).unwrap();
-        let wal = WalFile::new(io.clone(), shared, ((0, 0), 0), buffer_pool.clone());
-        let page_size = PageSize::new(page_size).unwrap();
-
-        if let Some(c) = wal.prepare_wal_start(page_size).unwrap() {
-            io.wait_for_completion(c).unwrap();
-        }
-        let c = wal.prepare_wal_finish(FileSyncType::Fsync).unwrap();
-        io.wait_for_completion(c).unwrap();
-
-        (io, buffer_pool, wal)
-    }
-
-    /// Regression test for the cache-spill WAL append path: a frame appended via
-    /// `append_frames_vectored` must not become resolvable by `find_frame`
-    /// (reads) or `iter_latest_frames` (checkpoint) until its write is durable.
-    ///
-    /// An earlier version of the async spill fix published the page->frame
-    /// mapping (`cache_frame`) synchronously at submission, before the write
-    /// landed on disk — so a reader or a concurrent checkpoint could resolve a
-    /// frame whose bytes were not yet written. `MemoryYieldIO` defers the write
-    /// completion until `io.step()`, so this test can observe the frame while
-    /// the write is still in flight: the mapping must not be visible yet.
-    #[cfg(feature = "io_memory_yield")]
-    #[test]
-    fn append_frames_vectored_frame_hidden_until_write_is_durable() {
-        let page_size = 512;
-        let (io, buffer_pool, wal) = make_initialized_memory_yield_wal(page_size);
-        let page = page_with_pattern(7, 0x70, &buffer_pool);
-
-        let completion = wal
-            .append_frames_vectored(vec![page], PageSize::new(page_size).unwrap())
-            .unwrap();
-
-        // The write cursor advances synchronously (so a following batch chains
-        // correctly), but the completion has not fired: the write is not durable.
-        assert!(
-            !completion.succeeded(),
-            "MemoryYieldIO must defer the write completion until io.step()"
-        );
-        assert_eq!(
-            wal.get_max_frame(),
-            1,
-            "write cursor advances synchronously"
-        );
-
-        // The frame must NOT be resolvable before the write is durable. The
-        // buggy version cached the mapping at submission and returned Some(1)
-        // here, exposing bytes that were not on disk yet.
-        assert_eq!(
-            wal.find_frame(7, None).unwrap(),
-            None,
-            "frame must not be visible to readers before its write is durable"
-        );
-
-        // Drive the deferred completion: the write is now durable and the
-        // completion callback publishes the page->frame mapping.
-        io.step().unwrap();
-        assert!(completion.succeeded());
-
-        assert_eq!(
-            wal.find_frame(7, None).unwrap(),
-            Some(1),
-            "frame must be visible once its write is durable"
-        );
-    }
-
     fn page_with_pattern(page_id: i64, seed: u8, buffer_pool: &Arc<BufferPool>) -> PageRef {
         let page = allocate_new_page(page_id, buffer_pool);
         for (idx, byte) in page.get_contents().as_ptr().iter_mut().enumerate() {
@@ -6972,16 +6755,31 @@ pub mod test {
         expected
     }
 
+    /// Write the pages as non-commit frames and publish them after the write
+    /// finishes, as a cache spill does.
+    fn spill_test_pages(io: &Arc<dyn IO>, wal: &WalFile, page_size: u32, pages: &[PageRef]) {
+        let prepared = wal
+            .prepare_frames(pages, PageSize::new(page_size).unwrap(), None, None)
+            .unwrap();
+        let file = wal.wal_file().unwrap();
+        let c = file
+            .pwritev(
+                prepared.offset,
+                prepared.bufs.clone(),
+                Completion::new_write(|_| {}),
+            )
+            .unwrap();
+        io.wait_for_completion(c).unwrap();
+        wal.commit_prepared_frames(&[prepared]);
+    }
+
     #[test]
-    fn append_frames_vectored_spill_frames_are_not_reused_by_next_prepare() {
+    fn spill_frames_are_not_reused_by_next_prepare() {
         let page_size = 512;
-        let (_io, buffer_pool, wal) = make_initialized_memory_wal(page_size);
+        let (io, buffer_pool, wal) = make_initialized_memory_wal(page_size);
         let spill_page = page_with_pattern(7, 0x70, &buffer_pool);
 
-        let completion = wal
-            .append_frames_vectored(vec![spill_page], PageSize::new(page_size).unwrap())
-            .unwrap();
-        assert!(completion.succeeded());
+        spill_test_pages(&io, &wal, page_size, &[spill_page]);
         assert_eq!(wal.get_max_frame(), 1);
         assert_eq!(wal.get_max_frame_in_wal(), 0);
 
@@ -7090,17 +6888,14 @@ pub mod test {
     }
 
     #[test]
-    fn page_codec_round_trips_vectored_wal_spill_frames() {
+    fn page_codec_round_trips_wal_spill_frames() {
         let page_size = 512;
         let (io, buffer_pool, wal) = make_initialized_memory_wal(page_size);
         set_test_page_codec(&wal, Arc::new(TestPageCodec::Xor(0xa5)));
         let source_page = page_with_pattern(32, 0x10, &buffer_pool);
         let expected = source_page.get_contents().as_ptr().to_vec();
 
-        let completion = wal
-            .append_frames_vectored(vec![source_page], PageSize::new(page_size).unwrap())
-            .unwrap();
-        io.wait_for_completion(completion).unwrap();
+        spill_test_pages(&io, &wal, page_size, &[source_page]);
 
         let target_page = Arc::new(crate::Page::new(32));
         let completion = wal
@@ -7111,7 +6906,7 @@ pub mod test {
     }
 
     #[test]
-    fn page_codec_vectored_spill_encode_error_does_not_advance_wal() {
+    fn page_codec_spill_encode_error_does_not_advance_wal() {
         let page_size = 512;
         let (_io, buffer_pool, wal) = make_initialized_memory_wal(page_size);
         set_test_page_codec(
@@ -7127,9 +6922,10 @@ pub mod test {
             page_with_pattern(33, 0x20, &buffer_pool),
         ];
 
-        let err = wal
-            .append_frames_vectored(pages, PageSize::new(page_size).unwrap())
-            .unwrap_err();
+        let Err(err) = wal.prepare_frames(&pages, PageSize::new(page_size).unwrap(), None, None)
+        else {
+            panic!("the encode of page 33 must fail");
+        };
 
         assert!(err.to_string().contains("codec encode failed"));
         assert_eq!(wal.get_max_frame(), 0);
