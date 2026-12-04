@@ -141,15 +141,11 @@ leaves out every other operator of jsonb, `<<=` and `>>=` of inet, every operato
 time, interval, json and the array types, and every other
 operator name, such as `^` and `@`, and `~~` and `!~~` of any type but text and bytea. `oprcode`, `oprrest` and `oprjoin`
 are 0, because `pg_proc` does not have PostgreSQL's functions under their oids.
-`pg_proc` has the rows of PostgreSQL 18, with PostgreSQL's oids, for 95 functions:
-the aggregates `count`, `sum`, `avg`, `min`, `max`, `stddev` and `string_agg` over
-the number, text, bytea, date, timestamp and timestamptz types that tursopg
-accepts, `abs` for the six number types, and `now`, `quote_ident`,
-`format_type`, `pg_get_constraintdef` and `pg_is_in_recovery`, and the functions of bytea: `byteacat`,
-`bytealike`, `byteanlike` and the casts `bytea(int2)`, `bytea(int4)`, `bytea(int8)`, `int2(bytea)`, `int4(bytea)` and
-`int8(bytea)`, and the functions of inet: `host`, `text`, `abbrev`, `masklen`, `family`, `broadcast`, `network`, `netmask`, `hostmask`, `set_masklen`, `cidr`, `inet_merge`, `inet_same_family` and the functions of its operators. It does not list
-the other functions of PostgreSQL, and it does not list any function that
-only tursopg has.
+`pg_proc` has the rows of PostgreSQL 18, with PostgreSQL's oids, for the functions
+that the frontend implements itself, such as the functions of bytea and inet,
+`concat`, `format`, `now` and `quote_ident`. It has no row for an aggregate or a
+window function, which the engine runs, for a function that only the SQLite
+functions of the engine implement, nor for a function that only tursopg has.
 A comparison (also of BETWEEN, an IN list, `IN (SELECT ...)`, `CASE x WHEN`,
 NULLIF and each pair of two row values), an arithmetic operator or a
 bit operator is refused with 42883 (`operator does not exist`) when no row of

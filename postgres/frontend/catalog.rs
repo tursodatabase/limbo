@@ -2389,7 +2389,7 @@ impl SnapshotRows for PgProcTable {
                     Value::from_i64(proc.arg_types.len() as i64),
                     Value::from_i64(0),
                     Value::from_i64(proc.result),
-                    crate::pg_type::oidvector_value(proc.arg_types),
+                    crate::pg_type::oidvector_value(&proc.arg_types),
                     Value::Null,
                     Value::Null,
                     Value::Null,
