@@ -51,7 +51,7 @@ use crate::Value;
 use crate::{io::FileSyncType, io_yield_one, return_if_io};
 use crate::{
     turso_assert, turso_assert_eq, turso_assert_less_than, turso_assert_reachable,
-    turso_debug_assert,
+    turso_assert_unreachable, turso_debug_assert,
 };
 use crate::{Connection, Pager, SyncMode};
 use rustc_hash::FxHashMap as HashMap;
@@ -11058,10 +11058,15 @@ fn is_begin_visible<A: ConcurrentAllocator>(
                         );
                     }
                     None => {
-                        // Transaction was removed from the map after converting its TxID refs
-                        // to Timestamps. The begin field should have been updated but we still
-                        // see the stale TxID. Conservative fallback.
-                        false
+                        // Commit and rollback rewrite every marker of a transaction under the
+                        // chain lock before it leaves `txs`, and GC prunes only the finalized
+                        // states of transactions that left `txs`. The caller holds the chain
+                        // lock, so a marker it sees names a transaction that one of the two
+                        // maps still holds.
+                        turso_assert_unreachable!(
+                            "is_begin_visible: TxID marker names a transaction that is in neither txs nor the finalized cache",
+                            { "tx_id": rv_begin }
+                        );
                     }
                 },
             };
@@ -11128,9 +11133,11 @@ fn is_end_visible<A: ConcurrentAllocator>(
                         );
                     }
                     None => {
-                        // Transaction was removed after converting its TxID refs to Timestamps.
-                        // The end field should have been updated. Conservative fallback.
-                        true
+                        // See the same case in `is_begin_visible`.
+                        turso_assert_unreachable!(
+                            "is_end_visible: TxID marker names a transaction that is in neither txs nor the finalized cache",
+                            { "tx_id": rv_end }
+                        );
                     }
                 },
             };
