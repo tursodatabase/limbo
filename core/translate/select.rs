@@ -894,15 +894,15 @@ fn finish_select_plan(
                     )?;
                     let contains_aggregates =
                         first_aggregate_without_over_clause(&expr, resolver)?.is_some();
-                    let (alias, implicit_column_name, written_name) = match &maybe_alias {
+                    let (alias, implicit_column_name, written_name) = match maybe_alias {
                         Some(ast::As::As(name)) | Some(ast::As::Elided(name)) => {
-                            (Some(name.as_str().to_string()), None, None)
+                            (Some(name.into_string()), None, None)
                         }
                         Some(ast::As::ImplicitColumnName(name)) => {
-                            (None, Some(name.as_str().to_string()), written_name)
+                            (None, Some(name.into_string()), written_name)
                         }
                         Some(ast::As::ReplacedColumnName(name)) => {
-                            (None, None, Some(name.as_str().to_string()))
+                            (None, None, Some(name.into_string()))
                         }
                         None => (None, None, written_name),
                     };

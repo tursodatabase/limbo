@@ -2474,7 +2474,11 @@ pub(super) fn expand_star(
     resolver: &Resolver<'_>,
 ) -> crate::Result<()> {
     let tables = table_references.joined_tables();
-    let mut used_columns = Vec::new();
+    // Each column of each table adds at most one result column, and almost
+    // always one read. Reserve the space once, not once per doubling.
+    let column_count = tables.iter().map(|table| table.columns().len()).sum();
+    out_columns.reserve(column_count);
+    let mut used_columns = Vec::with_capacity(column_count);
     for (table_index, table) in tables.iter().enumerate() {
         // Semi/anti-join tables are internal (from EXISTS/NOT EXISTS unnesting)
         // and should not contribute columns to SELECT *.
@@ -2647,7 +2651,8 @@ fn expand_table_star(
         crate::bail_parse_error!("no such table: {}", table_name);
     }
 
-    let mut used_columns = Vec::new();
+    out_columns.reserve(matching_columns.len());
+    let mut used_columns = Vec::with_capacity(matching_columns.len());
     for (table_index, mut column_index) in matching_columns {
         let table = &tables[table_index];
         // SQLite cannot add a nameless column to a qualified star result.
