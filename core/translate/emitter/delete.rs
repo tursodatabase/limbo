@@ -19,8 +19,8 @@ use crate::{
             ReturningBufferCtx,
         },
         fkeys::{
-            build_index_affinity_string, emit_guarded_fk_decrement, open_read_index,
-            open_read_table, ForeignKeyActions,
+            emit_child_key_probe, emit_guarded_fk_decrement, open_read_index, open_read_table,
+            ForeignKeyActions,
         },
         main_loop::{CloseLoop, InitLoop, OpenLoop},
         plan::{
@@ -506,19 +506,19 @@ pub fn emit_fk_child_decrement_for_key(
 
         // Build probe from current child row
         let n = fk_ref.fk.child_columns.len();
-        let probe = program.alloc_registers(n);
-        for (i, &pos) in child_positions.iter().enumerate() {
-            program.emit_insn(Insn::Copy {
-                src_reg: child_key.to_column_reg(pos),
-                dst_reg: probe + i,
-                extra_amount: 0,
-            });
-        }
-        program.emit_insn(Insn::Affinity {
-            start_reg: probe,
-            count: std::num::NonZeroUsize::new(n).unwrap(),
-            affinities: build_index_affinity_string(idx, &parent_tbl),
-        });
+        let child_regs: Vec<usize> = child_positions
+            .iter()
+            .map(|&pos| child_key.to_column_reg(pos))
+            .collect();
+        let probe = emit_child_key_probe(
+            program,
+            child_tbl,
+            &child_positions,
+            &child_regs,
+            &parent_tbl,
+            idx,
+            resolver,
+        )?;
 
         let ok = program.allocate_label();
         program.emit_insn(Insn::Found {

@@ -2,9 +2,7 @@ use crate::alloc::{vec, Arc, TursoIteratorExt, Vec};
 use crate::namespace::NamespaceId;
 use crate::schema::{BTreeTable, FkCheckItem, FkCheckParent, Index, Schema, Table};
 use crate::translate::emitter::{emit_columns_and_dependencies, Resolver};
-use crate::translate::fkeys::{
-    copy_context_columns_with_affinity, open_read_index, open_read_table,
-};
+use crate::translate::fkeys::{emit_child_key_probe, open_read_index, open_read_table};
 use crate::vdbe::{builder::ProgramBuilder, insn::Insn};
 use crate::{LimboError, Result};
 
@@ -183,13 +181,20 @@ fn emit_check_of_child(
                 index,
             } => {
                 let key_len = item.child_pos.len();
-                let key_start = copy_context_columns_with_affinity(
+                let child_regs: Vec<usize> = item
+                    .child_pos
+                    .iter()
+                    .map(|&pos| columns.to_column_reg(pos))
+                    .try_collect()?;
+                let key_start = emit_child_key_probe(
                     program,
-                    &columns,
+                    &child.table,
                     &item.child_pos,
-                    index,
+                    &child_regs,
                     parent_tbl,
-                );
+                    index,
+                    resolver,
+                )?;
                 program.emit_insn(Insn::Found {
                     cursor_id: *cursor_id,
                     target_pc: next_fk,

@@ -9,16 +9,21 @@ use crate::translate::emitter::{
     delete::{emit_fk_child_decrement_for_key, emit_fk_child_decrement_on_delete},
     emit_columns_and_dependencies,
 };
-use crate::translate::expr::{emit_constraint_values_decode, emit_stored_column};
+use crate::translate::expr::expr_type::{
+    cast_source_of_column_type, column_modifiers, type_ref_of_name,
+};
+use crate::translate::expr::{emit_constraint_values_decode, emit_stored_column, translate_expr};
 use crate::translate::plan::ColumnMask;
 use crate::turso_assert;
 use crate::{
+    dialect::{CastContext, CastDecision},
     error::SQLITE_CONSTRAINT_FOREIGNKEY,
-    schema::{BTreeTable, ColumnLayout, ForeignKey, Index, ResolvedFkRef},
+    schema::{BTreeTable, Column, ColumnLayout, ForeignKey, Index, ResolvedFkRef},
     sync::{Arc, OnceLock, Weak},
     translate::{collate::CollationSeq, emitter::Resolver},
     vdbe::{
-        builder::{CursorType, DmlColumnContext, QueryMode},
+        affinity::Affinity,
+        builder::{CursorType, QueryMode},
         insn::{CmpInsFlags, ConstraintInfo, Insn, Subprogram},
         BranchOffset, PreparedProgram,
     },
@@ -262,34 +267,6 @@ fn copy_with_affinity(
         });
     }
     if let Some(count) = NonZeroUsize::new(len) {
-        program.emit_insn(Insn::Affinity {
-            start_reg: dst,
-            count,
-            affinities: build_index_affinity_string(idx, aff_from_tbl),
-        });
-    }
-    dst
-}
-
-/// Build an unpacked key for opcodes that require adjacent registers; rowid aliases
-/// may resolve outside the compact column block.
-#[inline]
-pub(crate) fn copy_context_columns_with_affinity(
-    program: &mut ProgramBuilder,
-    dml_ctx: &DmlColumnContext,
-    column_positions: &[usize],
-    idx: &Index,
-    aff_from_tbl: &BTreeTable,
-) -> usize {
-    let dst = program.alloc_registers(column_positions.len());
-    for (i, pos) in column_positions.iter().enumerate() {
-        program.emit_insn(Insn::Copy {
-            src_reg: dml_ctx.to_column_reg(*pos),
-            dst_reg: dst + i,
-            extra_amount: 0,
-        });
-    }
-    if let Some(count) = NonZeroUsize::new(column_positions.len()) {
         program.emit_insn(Insn::Affinity {
             start_reg: dst,
             count,
@@ -1198,26 +1175,27 @@ pub fn emit_fk_child_update_counters(
             let icur = open_read_index(program, idx, database_id);
 
             // Build NEW probe (in FK child column order, aligns with parent index columns)
-            let probe = {
-                let start = program.alloc_registers(ncols);
-                for (k, cname) in fk_ref.fk.child_columns.iter().enumerate() {
-                    let (i, col) = child_tbl.get_column(cname).unwrap();
-                    program.emit_insn(Insn::Copy {
-                        src_reg: layout.column_register(new_start_reg, new_rowid_reg, i, col),
-                        dst_reg: start + k,
-                        extra_amount: 0,
-                    });
-                }
-                // Apply affinities of the parent index/table
-                if let Some(cnt) = NonZeroUsize::new(ncols) {
-                    program.emit_insn(Insn::Affinity {
-                        start_reg: start,
-                        count: cnt,
-                        affinities: build_index_affinity_string(idx, &parent_tbl),
-                    });
-                }
-                start
-            };
+            let child_regs: Vec<usize> = fk_ref
+                .child_pos
+                .iter()
+                .map(|&pos| {
+                    layout.column_register(
+                        new_start_reg,
+                        new_rowid_reg,
+                        pos,
+                        &child_tbl.columns()[pos],
+                    )
+                })
+                .collect();
+            let probe = emit_child_key_probe(
+                program,
+                child_tbl,
+                &fk_ref.child_pos,
+                &child_regs,
+                &parent_tbl,
+                idx,
+                resolver,
+            )?;
 
             // FOUND: ok, unless it is the OLD key of this row; NOT FOUND: violation path
             index_probe(
@@ -2467,6 +2445,125 @@ pub fn emit_fk_drop_child_table_check(
     });
     program.preassign_label_to_next_insn(done);
     Ok(())
+}
+
+/// Builds the probe of `idx`, the index of a parent key in `parent_tbl`, for
+/// a child key: copies the values in `child_regs`, of the child key columns
+/// `child_pos` of `child_tbl`, to a new block of registers, each value as the
+/// dialect compares it with the parent key ([emit_child_key_for_comparison]),
+/// and gives the block the affinities of the index. The index has the parent
+/// key columns in the order of the child key. Returns the first register of
+/// the block.
+pub(crate) fn emit_child_key_probe(
+    program: &mut ProgramBuilder,
+    child_tbl: &BTreeTable,
+    child_pos: &[usize],
+    child_regs: &[usize],
+    parent_tbl: &BTreeTable,
+    idx: &Index,
+    resolver: &Resolver,
+) -> Result<usize> {
+    turso_assert!(
+        child_pos.len() == child_regs.len() && child_regs.len() == idx.columns.len(),
+        "a child key probe has one value for each column of the parent key index"
+    );
+    let start = program.alloc_registers(child_regs.len());
+    for (k, ((&pos, &reg), index_column)) in child_pos
+        .iter()
+        .zip(child_regs)
+        .zip(idx.columns.iter())
+        .enumerate()
+    {
+        let value = emit_child_key_for_comparison(
+            program,
+            &child_tbl.columns()[pos],
+            &parent_tbl.columns()[index_column.pos_in_table],
+            reg,
+            resolver,
+        )?;
+        program.emit_insn(Insn::Copy {
+            src_reg: value,
+            dst_reg: start + k,
+            extra_amount: 0,
+        });
+    }
+    if let Some(count) = NonZeroUsize::new(child_regs.len()) {
+        program.emit_insn(Insn::Affinity {
+            start_reg: start,
+            count,
+            affinities: build_index_affinity_string(idx, parent_tbl),
+        });
+    }
+    Ok(start)
+}
+
+/// The register that holds the value of child key column `child` in `reg` as
+/// the dialect compares it with a value of parent key column `parent`: `reg`
+/// itself, or a new register with the value cast to the type that
+/// [child_key_cast] gives.
+pub(crate) fn emit_child_key_for_comparison(
+    program: &mut ProgramBuilder,
+    child: &Column,
+    parent: &Column,
+    reg: usize,
+    resolver: &Resolver,
+) -> Result<usize> {
+    let Some(cast) = child_key_cast(child, parent, resolver) else {
+        return Ok(reg);
+    };
+    let schema = resolver.schema();
+    let target = type_ref_of_name(&cast.name, cast.array_dimensions, Vec::new(), schema);
+    let operand = Expr::Register {
+        register: reg,
+        custom_type: None,
+    };
+    let source = || cast_source_of_column_type(child, schema);
+    let cast_value = program.alloc_register();
+    match resolver
+        .catalog
+        .dialect
+        .apply_cast(&operand, &source, &target, CastContext::Implicit)?
+    {
+        CastDecision::Applied(converted) => {
+            translate_expr(program, None, &converted, cast_value, resolver)?;
+        }
+        CastDecision::EngineRules => {
+            program.emit_insn(Insn::Copy {
+                src_reg: reg,
+                dst_reg: cast_value,
+                extra_amount: 0,
+            });
+            program.emit_insn(Insn::Cast {
+                reg: cast_value,
+                affinity: Affinity::of_written_type(&cast.name),
+            });
+        }
+    }
+    Ok(cast_value)
+}
+
+/// The type that the dialect casts a value of child key column `child` to
+/// before it compares the value with a value of parent key column `parent`
+/// ([crate::dialect::Dialect::foreign_key_comparison_cast]), or None when it
+/// compares the stored values.
+pub(crate) fn child_key_cast(
+    child: &Column,
+    parent: &Column,
+    resolver: &Resolver,
+) -> Option<ast::Type> {
+    let schema = resolver.schema();
+    let type_of = |column: &Column| {
+        type_ref_of_name(
+            &column.ty_str,
+            column.array_dimensions(),
+            column_modifiers(column),
+            schema,
+        )
+    };
+    resolver
+        .catalog
+        .dialect
+        .foreign_key_comparison_cast(&type_of(child), &type_of(parent))
 }
 
 #[cfg(test)]
