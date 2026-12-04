@@ -50,7 +50,7 @@ mod sink;
 use sink::{emit_terminal_delta, ViewSink};
 
 mod output;
-use output::NodeOutput;
+use output::{MaintenanceNode, NodeOutput};
 
 mod source;
 use source::{materialize_node_output, scan_node_output};
@@ -299,10 +299,12 @@ fn emit_plan_nodes(
     let operator_states = plan.operator_states();
     let mut outputs: Vec<Option<NodeOutput>> = vec![None; dag.nodes.len()];
     for node_id in 0..dag.nodes.len() {
-        let operator_state = operator_states.for_node(node_id)?;
-        let output_contract = &operator_state.output;
+        let node = MaintenanceNode {
+            view_name,
+            state: operator_states.for_node(node_id)?,
+        };
         let output = match &dag.nodes[node_id] {
-            dag::OpNode::Scan { .. } => scan_node_output(dag, node_id, output_contract, schema)?,
+            dag::OpNode::Scan { .. } => scan_node_output(dag, node_id, node.output(), schema)?,
             dag::OpNode::Filter {
                 input: upstream,
                 predicate,
@@ -315,16 +317,7 @@ fn emit_plan_nodes(
                 })?;
                 let upstream =
                     materialize_node_output(program, view_name, upstream_id, upstream, input)?;
-                emit_filter(
-                    program,
-                    view_name,
-                    node_id,
-                    &upstream,
-                    output_contract,
-                    predicate,
-                    schema,
-                    connection,
-                )?
+                emit_filter(program, node, &upstream, predicate, schema, connection)?
             }
             dag::OpNode::Project {
                 input: upstream,
@@ -343,16 +336,7 @@ fn emit_plan_nodes(
                     upstream_output,
                     input,
                 )?;
-                emit_project(
-                    program,
-                    view_name,
-                    node_id,
-                    &upstream,
-                    projections,
-                    output_contract,
-                    schema,
-                    connection,
-                )?
+                emit_project(program, node, &upstream, projections, schema, connection)?
             }
             dag::OpNode::Alias {
                 input: upstream, ..
@@ -370,7 +354,7 @@ fn emit_plan_nodes(
                     upstream_output,
                     input,
                 )?;
-                emit_alias(program, view_name, node_id, &upstream, output_contract)?
+                emit_alias(program, node, &upstream)?
             }
             dag::OpNode::Join { inputs, on, kind } => {
                 let declared_input = |input_id: dag::NodeId| {
@@ -383,27 +367,11 @@ fn emit_plan_nodes(
                 let declared_inputs = [declared_input(inputs[0])?, declared_input(inputs[1])?];
                 let contract = JoinContract::from_outputs(declared_inputs, on)?;
                 match kind {
-                    dag::JoinKind::Inner => emit_inner_join(
-                        program,
-                        view_name,
-                        node_id,
-                        output_contract,
-                        &contract,
-                        input,
-                        schema,
-                        connection,
-                    )?,
+                    dag::JoinKind::Inner => {
+                        emit_inner_join(program, node, &contract, input, schema, connection)?
+                    }
                     dag::JoinKind::Semi | dag::JoinKind::Anti => emit_semi_or_anti_join(
-                        program,
-                        view_name,
-                        node_id,
-                        *kind,
-                        &contract,
-                        output_contract,
-                        input,
-                        operator_state,
-                        schema,
-                        connection,
+                        program, node, *kind, &contract, input, schema, connection,
                     )?,
                 }
             }
@@ -425,14 +393,7 @@ fn emit_plan_nodes(
                     upstream_output,
                     input,
                 )?;
-                emit_pad(
-                    program,
-                    view_name,
-                    node_id,
-                    &upstream,
-                    before,
-                    output_contract,
-                )?
+                emit_pad(program, node, &upstream, before)?
             }
             dag::OpNode::SetOp {
                 inputs: set_inputs,
@@ -458,14 +419,11 @@ fn emit_plan_nodes(
                 }
                 emit_set_op(
                     program,
-                    view_name,
-                    node_id,
+                    node,
                     &channels,
                     operators,
                     *prefix_len,
                     key_columns,
-                    output_contract,
-                    operator_state,
                     schema,
                 )?
             }
@@ -488,8 +446,7 @@ fn emit_plan_nodes(
                     materialize_node_output(program, view_name, upstream_id, upstream, input)?;
                 emit_group_aggregate(
                     program,
-                    view_name,
-                    node_id,
+                    node,
                     &upstream,
                     group_exprs,
                     group_keys,
@@ -497,22 +454,12 @@ fn emit_plan_nodes(
                     multiset_keys,
                     *scalar,
                     input,
-                    output_contract,
-                    operator_state,
                     schema,
                     connection,
                 )?
             }
         };
-        let output = publish_node_output(
-            program,
-            view_name,
-            node_id,
-            output,
-            input,
-            operator_state,
-            schema,
-        )?;
+        let output = publish_node_output(program, node, output, input, schema)?;
         outputs[node_id] = Some(output);
     }
 
