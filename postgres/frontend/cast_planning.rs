@@ -433,6 +433,25 @@ fn needs_conversion(source: CastType, target: CastType) -> bool {
     )
 }
 
+/// FIXME(pg-catalog): PostgreSQL compares a child key with its parent key through the `=` of the btree operator class of the parent key (conpfeqop in pg_constraint). When the family of that class has no `=` for the type of the child key, PostgreSQL casts the child key to the input type of the class first. The family text_ops, which has the classes text_ops and varchar_ops, has no `=` for character, so a bpchar child key of a text or varchar parent key is cast to text by text(character), which removes the spaces at the end. This hand-codes that cast, because tursopg stores a bpchar with these spaces. A domain over bpchar gets no cast. A lookup of the class in pg_opclass and pg_amop, and of the cast in pg_cast, replaces this.
+/// The type that a foreign key casts a child key of type `child` to before
+/// it compares the key with a parent key of type `parent`, or None when it
+/// compares the stored keys.
+pub(crate) fn foreign_key_comparison_cast(child: &TypeRef, parent: &TypeRef) -> Option<ast::Type> {
+    let cast_type = |ty: &TypeRef| match cast_rule(ty, NamePlace::Column) {
+        Ok(CastRule::Table(cast_type)) => Some(cast_type),
+        Ok(CastRule::Engine) | Err(_) => None,
+    };
+    match (cast_type(child)?, cast_type(parent)?) {
+        (BpChar, Text | Varchar) => Some(ast::Type {
+            name: Text.name().to_string(),
+            size: None,
+            array_dimensions: 0,
+        }),
+        _ => None,
+    }
+}
+
 /// Who decides a cast from or to a type.
 enum CastRule {
     /// `CASTS` decides, and a pair of types it does not list has no cast.
