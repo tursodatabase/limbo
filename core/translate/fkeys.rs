@@ -1067,13 +1067,19 @@ pub fn emit_fk_child_update_counters(
         if is_self_ref && !fk_ref.parent_uses_rowid {
             let self_mismatch = program.allocate_label();
             for (idx, &child_pos) in fk_ref.child_pos.iter().enumerate() {
-                let child_reg = layout.column_register(
-                    new_start_reg,
-                    new_rowid_reg,
-                    child_pos,
-                    &child_tbl.columns()[child_pos],
-                );
                 let parent_pos = fk_ref.parent_pos[idx];
+                let child_reg = emit_child_key_for_comparison(
+                    program,
+                    &child_tbl.columns()[child_pos],
+                    &child_tbl.columns()[parent_pos],
+                    layout.column_register(
+                        new_start_reg,
+                        new_rowid_reg,
+                        child_pos,
+                        &child_tbl.columns()[child_pos],
+                    ),
+                    resolver,
+                )?;
                 let parent_reg = layout.column_register(
                     new_start_reg,
                     new_rowid_reg,

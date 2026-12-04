@@ -35,10 +35,10 @@ use crate::{
             NoConstantOptReason, ReturningBufferCtx, WalkControl,
         },
         fkeys::{
-            build_index_affinity_string, child_index_for_fk, emit_child_key_probe,
-            emit_fk_restrict_halt, emit_fk_violation, emit_guarded_fk_decrement,
-            emit_skip_if_any_null, fk_constraint_info, index_probe, index_scan_match_any,
-            open_read_index, open_read_table, table_scan_match_any,
+            build_index_affinity_string, child_index_for_fk, emit_child_key_for_comparison,
+            emit_child_key_probe, emit_fk_restrict_halt, emit_fk_violation,
+            emit_guarded_fk_decrement, emit_skip_if_any_null, fk_constraint_info, index_probe,
+            index_scan_match_any, open_read_index, open_read_table, table_scan_match_any,
         },
         plan::{
             ColumnMask, ColumnUsedMask, EvalAt, JoinedTable, NonFromClauseSubquery, Operation,
@@ -4501,13 +4501,19 @@ pub fn emit_fk_child_insert_checks(
                 // that SQLite rejects.
                 let mismatch = program.allocate_label();
                 for (i, &child_pos) in fk_ref.child_pos.iter().enumerate() {
-                    let child_reg = layout.column_register(
-                        new_start_reg,
-                        new_rowid_reg,
-                        child_pos,
-                        &child_tbl.columns()[child_pos],
-                    );
                     let parent_pos = fk_ref.parent_pos[i];
+                    let child_reg = emit_child_key_for_comparison(
+                        program,
+                        &child_tbl.columns()[child_pos],
+                        &child_tbl.columns()[parent_pos],
+                        layout.column_register(
+                            new_start_reg,
+                            new_rowid_reg,
+                            child_pos,
+                            &child_tbl.columns()[child_pos],
+                        ),
+                        resolver,
+                    )?;
                     let parent_reg = layout.column_register(
                         new_start_reg,
                         new_rowid_reg,
