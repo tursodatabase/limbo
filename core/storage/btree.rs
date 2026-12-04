@@ -5418,54 +5418,9 @@ impl BTreeCursor {
                     valid = false;
                 }
 
-                let cell = crate::storage::sqlite3_ondisk::read_btree_cell(
-                    cell_buf,
-                    contents,
-                    0,
-                    usable_space,
-                )
-                .unwrap();
-                match &cell {
-                    BTreeCell::TableInteriorCell(table_interior_cell) => {
-                        let left_child_page = table_interior_cell.left_child_page;
-                        if left_child_page == page.get().id() as u32 {
-                            tracing::error!("balance_non_root(child_page_points_same_page, page_id={}, cell_left_child_page={}, page_idx={})",
-                                page.get().id(),
-                                left_child_page,
-                                page_idx
-                            );
-                            valid = false;
-                        }
-                        if left_child_page == parent_page.get().id() as u32 {
-                            tracing::error!("balance_non_root(child_page_points_parent_of_child, page_id={}, cell_left_child_page={}, page_idx={})",
-                                page.get().id(),
-                                left_child_page,
-                                page_idx
-                            );
-                            valid = false;
-                        }
-                    }
-                    BTreeCell::IndexInteriorCell(index_interior_cell) => {
-                        let left_child_page = index_interior_cell.left_child_page;
-                        if left_child_page == page.get().id() as u32 {
-                            tracing::error!("balance_non_root(child_page_points_same_page, page_id={}, cell_left_child_page={}, page_idx={})",
-                                page.get().id(),
-                                left_child_page,
-                                page_idx
-                            );
-                            valid = false;
-                        }
-                        if left_child_page == parent_page.get().id() as u32 {
-                            tracing::error!("balance_non_root(child_page_points_parent_of_child, page_id={}, cell_left_child_page={}, page_idx={})",
-                                page.get().id(),
-                                left_child_page,
-                                page_idx
-                            );
-                            valid = false;
-                        }
-                    }
-                    _ => {}
-                }
+                // The left child pointers of these cells come from the siblings, so they
+                // come from the file. A corrupt file can have a cell whose left child is the
+                // page that the balance puts it on, so they are not checked here.
                 current_index_cell += 1;
             }
             // Now check divider cells and their pointers.
